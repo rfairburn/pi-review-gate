@@ -3,13 +3,15 @@ import {
   DEFERRED_TOOL_SEARCH_NAME,
   DEFAULT_EXECUTOR_INITIAL_TOOL_ORDER,
   createExecutorToolCatalog,
+  executorToolCatalogsEqual,
+  launchToolRulePermits,
   type ExecutorToolCatalog,
 } from "./execution/tool-catalog";
 import { loadHostPeerModule, resolveHostPeerFile } from "./host-peer-loader";
 import { RESEARCH_ALLOWED_TOOLS } from "./execution/tool";
 import { GIT_READ_TOOL_NAME } from "./git-read/tool";
 import { DEFAULT_OPERATING_MODE, type OperatingMode } from "./config";
-import { CODEMODE_TOOL_NAME, renderAuthorizedToolInventory } from "./tool-inventory";
+import { CODEMODE_TOOL_NAME, NATIVE_MCP_RESOURCE_HELPER_NAMES, renderAuthorizedToolInventory } from "./tool-inventory";
 import { deferredToolSearchRenderResult } from "./deferred-tools-result-renderer";
 import { isNativePowerShellBuiltinEntry, probeNativePowerShellHostSupport } from "./native-powershell-support";
 import { isMcpInputSchemaDeclarable } from "./native-mcp-schema";
@@ -58,11 +60,6 @@ const TOOL_EXPOSURES = new Set(["direct", "model-only", "codemode", "deferred", 
  * never callable from scripts).
  */
 const NATIVE_CALLABLE_EXPOSURES = new Set(["codemode", "deferred"]);
-const NATIVE_MCP_RESOURCE_HELPER_NAMES = new Set([
-  "list_mcp_resources",
-  "list_mcp_resource_templates",
-  "read_mcp_resource",
-]);
 
 interface ToolMetadata {
   name: string;
@@ -114,9 +111,13 @@ interface AuthorizationBoundary {
    * still decides what setActiveTools() declares, and tool_search confirms
    * that from Pi's public active set rather than presuming it.
    * Frozen (configured worker): the immutable `allowedToolCatalog` ceiling,
-   * never expanded, never mutated.
+   * never expanded, never mutated. With a captured launch tool rule (#1208) it
+   * also holds the live registry names that immutable rule permits, derived
+   * afresh on every reconciliation.
    */
   authorizedNames: ReadonlySet<string>;
+  /** Frozen worker only: the normalized catalog exactly as captured at admission. */
+  configuredCatalog?: ExecutorToolCatalog;
   /**
    * Frozen worker initial-active subset (durable catalog). Unused for dynamic
    * boundaries, whose baseline is recomputed from the live authority.
@@ -485,7 +486,7 @@ export class DeferredToolManager {
     const boundary = this.boundary;
     if (!trimmed || !boundary || boundary.dynamic || this.registryUnreadable) return undefined;
     if (trimmed === DEFERRED_TOOL_SEARCH_NAME) return undefined;
-    if (boundary.authorizedNames.has(trimmed)) return undefined;
+    if (capturedCeilingPermits(boundary, trimmed)) return undefined;
     return `review gate: this ${nested ? "nested " : ""}tool call to "${trimmed}" is not in this executor's captured tool permissions for this admitted task, `
       + "so nothing was executed. That captured permission ceiling is fixed when the task is admitted and cannot be widened: retrying it, "
       + "searching or activating it with tool_search, or reaching it through codemode or another wrapper cannot grant a tool the ceiling omits. "
@@ -518,7 +519,7 @@ export class DeferredToolManager {
     for (const call of calls) {
       if (!isRecord(call) || typeof call.name !== "string") continue;
       const nestedName = call.name.trim();
-      if (nestedName && !boundary.authorizedNames.has(nestedName)
+      if (nestedName && !capturedCeilingPermits(boundary, nestedName)
         && call.status === "error" && call.error === `Tool ${nestedName} not found`) {
         omitted.add(nestedName);
       }
@@ -532,7 +533,7 @@ export class DeferredToolManager {
     }
     if (record.isError !== true) return undefined;
     const name = typeof record.toolName === "string" ? record.toolName.trim() : "";
-    if (!name || boundary.authorizedNames.has(name)) return undefined;
+    if (!name || capturedCeilingPermits(boundary, name)) return undefined;
     const text = content.length === 1
       && isRecord(content[0]) && content[0].type === "text" && typeof content[0].text === "string"
       ? content[0].text
@@ -762,6 +763,9 @@ export class DeferredToolManager {
     configuredCatalog?: ExecutorToolCatalog,
     requireConfiguredCatalog = false,
     deferredEnabled = configuredCatalog === undefined
+      // A launch tool rule states its own activation: the exact lists alone
+      // cannot show deferral for names they do not contain (#1208).
+      || (configuredCatalog.launchToolRule !== undefined && configuredCatalog.launchToolRule.initialActive !== "all")
       || configuredCatalog.initialActiveTools.length < configuredCatalog.allowedToolCatalog.length,
   ): boolean {
     // Never retain a prior session's authority if this manager is reused and
@@ -878,8 +882,9 @@ export class DeferredToolManager {
   private baselineNames(): readonly string[] {
     const boundary = this.boundary;
     if (!boundary) return [];
-    if (!boundary.dynamic) return boundary.initialActiveNames;
-    return dynamicBaselineNames(boundary.authorizedNames);
+    return boundary.dynamic
+      ? dynamicBaselineNames(boundary.authorizedNames)
+      : frozenBaselineNames(boundary, boundary.authorizedNames);
   }
 
   /** Apply a local settings change immediately within the current boundary. */
@@ -1415,7 +1420,8 @@ export class DeferredToolManager {
    *   the active set widens or narrows it: a tool Pi registers later joins,
    *   and a removed, hidden, or excluded one leaves. Withdrawn names lose any
    *   loaded selection, so a later reappearance needs tool_search again.
-   * - Frozen (configured worker): the ceiling never changes authority; the
+   * - Frozen (configured worker): the captured ceiling, exact names plus any
+   *   launch tool rule (#1208), never changes; the
    *   live visible set (and every catalog derived from it) is the ceiling's
    *   intersection with the current non-hidden registry, withdrawn selections
    *   are pruned, and baseline tools resume when a permitted re-enable makes
@@ -1456,7 +1462,7 @@ export class DeferredToolManager {
         [...registryEntries.values()].some((entry) => entry.nativePowerShell === true)
           && this.nativePowerShellHostSupported(),
       )
-      : boundary.authorizedNames;
+      : frozenAuthorizedNames(boundary, registryEntries);
     let desired = this.desiredActiveNames;
 
     // Withdrawal reconciles live for both boundary kinds: names the registry
@@ -1497,7 +1503,7 @@ export class DeferredToolManager {
       .map((tool) => tool.name));
     const baseline = boundary.dynamic
       ? dynamicBaselineNames(authorizedNames)
-      : boundary.initialActiveNames;
+      : frozenBaselineNames(boundary, authorizedNames);
     const rebuiltBase = (this.sessionDeferred ? baseline : [...authorizedNames])
       .filter((name) => liveAvailable(name)
         && !nativeCallableNames.has(name)
@@ -1522,6 +1528,7 @@ export class DeferredToolManager {
       authorizedNames,
       initialActiveNames: boundary.initialActiveNames,
       dynamic: boundary.dynamic,
+      configuredCatalog: boundary.configuredCatalog,
       registryEntries,
     });
     this.boundary = next;
@@ -1788,6 +1795,7 @@ function createAuthorizationBoundary(input: {
   authorizedNames: ReadonlySet<string>;
   initialActiveNames: readonly string[];
   dynamic: boolean;
+  configuredCatalog?: ExecutorToolCatalog;
   registryEntries: ReadonlyMap<string, ToolMetadata>;
 }): AuthorizationBoundary {
   return {
@@ -1795,6 +1803,7 @@ function createAuthorizationBoundary(input: {
     authorizedNames: new Set(input.authorizedNames),
     initialActiveNames: Object.freeze([...input.initialActiveNames]),
     dynamic: input.dynamic,
+    ...(input.configuredCatalog === undefined ? {} : { configuredCatalog: input.configuredCatalog }),
     registryEntries: new Map(input.registryEntries),
   };
 }
@@ -1832,6 +1841,39 @@ function dynamicAuthorizedNames(
     names.add(name);
   }
   return names;
+}
+
+/**
+ * Worker authority from one registry snapshot: the exact captured ceiling,
+ * plus (#1208) the live names the captured launch tool rule permits. The live
+ * candidates come from the same derivation the top level uses, so a Pi parent
+ * and a parent without a Pi registry agree on what a registry offers. The rule
+ * never changes after admission. Pi's native `powershell` is only ever admitted
+ * by exact name, after the owner's host-support check.
+ */
+function frozenAuthorizedNames(
+  boundary: AuthorizationBoundary,
+  registryEntries: ReadonlyMap<string, ToolMetadata>,
+): ReadonlySet<string> {
+  const rule = boundary.configuredCatalog?.launchToolRule;
+  if (!rule) return boundary.authorizedNames;
+  return new Set([
+    ...boundary.configuredCatalog!.allowedToolCatalog,
+    ...[...dynamicAuthorizedNames(registryEntries, false)].filter((name) => launchToolRulePermits(rule, name)),
+  ]);
+}
+
+/** Whether the ceiling captured at admission permits the name, registered or not. */
+function capturedCeilingPermits(boundary: AuthorizationBoundary, name: string): boolean {
+  const rule = boundary.configuredCatalog?.launchToolRule;
+  return boundary.authorizedNames.has(name) || (rule !== undefined && launchToolRulePermits(rule, name));
+}
+
+/** The captured initial subset, plus the launch-resolved names the rule starts active. */
+function frozenBaselineNames(boundary: AuthorizationBoundary, authorizedNames: ReadonlySet<string>): readonly string[] {
+  const initialActive = boundary.configuredCatalog?.launchToolRule?.initialActive;
+  if (initialActive === undefined || initialActive === "all") return boundary.initialActiveNames;
+  return [...new Set([...boundary.initialActiveNames, ...initialActive.filter((name) => authorizedNames.has(name))])];
 }
 
 /**
@@ -1893,6 +1935,7 @@ function captureConfiguredAuthorizationBoundary(
     normalized = createExecutorToolCatalog(
       configuredCatalog.allowedToolCatalog,
       configuredCatalog.initialActiveTools,
+      configuredCatalog.launchToolRule,
     );
   } catch {
     return undefined;
@@ -1951,8 +1994,10 @@ function captureConfiguredAuthorizationBoundary(
     authorizedNames,
     initialActiveNames: normalized.initialActiveTools,
     // The configured ceiling is frozen authority: reconciliation never
-    // expands it; the visible set below is the registry intersection.
+    // changes the exact names or the launch tool rule, only which live
+    // registry names they cover.
     dynamic: false,
+    configuredCatalog: normalized,
     registryEntries: metadataByName,
   });
 }
@@ -1961,17 +2006,15 @@ function configuredCatalogMatchesBoundary(
   configuredCatalog: ExecutorToolCatalog,
   boundary: AuthorizationBoundary,
 ): boolean {
-  if (boundary.dynamic) return false;
+  if (boundary.dynamic || !boundary.configuredCatalog) return false;
   try {
     const normalized = createExecutorToolCatalog(
       configuredCatalog.allowedToolCatalog,
       configuredCatalog.initialActiveTools,
+      configuredCatalog.launchToolRule,
     );
     return !normalized.allowedToolCatalog.includes(DEFERRED_TOOL_SEARCH_NAME)
-      && boundary.authorizedNames.size === normalized.allowedToolCatalog.length
-      && normalized.allowedToolCatalog.every((name) => boundary.authorizedNames.has(name))
-      && boundary.initialActiveNames.length === normalized.initialActiveTools.length
-      && boundary.initialActiveNames.every((name, index) => name === normalized.initialActiveTools[index]);
+      && executorToolCatalogsEqual(normalized, boundary.configuredCatalog);
   } catch {
     return false;
   }

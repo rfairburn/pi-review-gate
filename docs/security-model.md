@@ -1092,7 +1092,16 @@ For delegated workers and research subtasks:
   value; worker values are captured from the orchestrator's authorized Pi tools
   (its live registry-derived authorization at task start — see
   [Native Pi tools](native-pi-tools.md#native-pi-tools-mcp-and-codemode)) and
-  narrowed further for research. Research workers intersect the parent's
+  narrowed further for research. A hosted Claude Code or Codex parent has no live
+  Pi registry, so its execute workers instead capture the known names plus a fixed
+  rule for MCP, extension, and codemode names. Pi then registers its tools through
+  a `--tools` pattern with every withheld name in `--exclude-tools`, and the worker
+  refuses any name the rule does not permit. The denials are as fixed as a captured
+  list, but a permitted tool registered after admission becomes available. This
+  trades an exact name list for parity with Pi-launched workers; use
+  `tools.executorDeny` to withhold a specific tool (see
+  [Native Pi tools](native-pi-tools.md#workers-launched-from-hosted-claude-code-or-codex)).
+  Research workers intersect the parent's
   authorization with a read-only allowlist that excludes `ApplyPatch`, the
   `codemode` transport, and every MCP tool name — no callable MCP tools and no
   default MCP exposure for research, with no `readOnlyHint`-based opt-in and no
@@ -1120,7 +1129,7 @@ For delegated workers and research subtasks:
   remains reachable through its native channels while undeclared, is reconciled
   into the gate's discovery and activation view (see
   [Native Pi tools](native-pi-tools.md#reconciliation-during-a-running-session)),
-  and never overrides an explicit restriction. Configured worker catalogs are
+  and never overrides an explicit restriction. Exact configured worker catalogs are
   never expanded beyond the inherited durable catalog: a later MCP registration,
   `/mcp` re-enablement, or reconfiguration inside a worker session applies only
   within it — removed, hidden, or never-captured names stay absent and unusable,

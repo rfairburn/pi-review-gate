@@ -84,10 +84,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { assertNoPiToolPolicyArgs } from "../src/pi-tool-policy";
 import {
-  DEFERRED_TOOL_SEARCH_NAME,
   EXECUTOR_TOOL_CATALOG_ENV,
   createExecutorToolCatalog,
   createPiWorkerToolCatalog,
+  piWorkerToolArgs,
   type ExecutorToolCatalog,
 } from "../src/execution/tool-catalog";
 import {
@@ -352,17 +352,7 @@ const FIXTURE_TOOL_POLICY_ARG_CONTEXT = "Native MCP fixture piArgs";
  * throws here, never at spawn.
  */
 function prepareExecutorToolCatalog(catalog: ExecutorToolCatalog): ExecutorToolCatalog {
-	return createPiWorkerToolCatalog(createExecutorToolCatalog(catalog.allowedToolCatalog, catalog.initialActiveTools));
-}
-
-/**
- * The single native `--tools` allowlist the helper owns for executor-role
- * launches, byte-for-byte like the production adapter's childArgs: every
- * captured allowed capability plus `tool_search` (the sole control tool
- * outside the durable capability catalog), deduplicated, never auto-widened.
- */
-function executorLaunchToolList(catalog: ExecutorToolCatalog): string[] {
-	return [...new Set([...catalog.allowedToolCatalog, DEFERRED_TOOL_SEARCH_NAME])];
+	return createPiWorkerToolCatalog(createExecutorToolCatalog(catalog.allowedToolCatalog, catalog.initialActiveTools, catalog.launchToolRule));
 }
 
 /**
@@ -746,14 +736,11 @@ export class NativeMcpFixture {
 	 * Restart the native pi PROCESS against the same scratch tree (project,
 	 * agent dir, session dir, MCP config, fixture state), appending
 	 * `extraArgs` for this launch only — e.g. `["--continue"]` resumes the
-	 * most recent session from disk exactly as a user restart would. Not
-	 * supported for executor-role launches (their settlement identity is
-	 * one-shot per child).
+	 * most recent session from disk exactly as a user restart would. An
+	 * executor-role child resumes its own session id with a fresh settlement
+	 * identity, because that identity is one-shot per child.
 	 */
 	async respawn(extraArgs: string[] = []): Promise<void> {
-		if (this.options.executorToolCatalog !== undefined) {
-			throw new Error("respawn() is not supported for executor-role launches (one-shot settlement identity)");
-		}
 		const previous = this.child;
 		this.child = undefined;
 		if (previous && previous.exitCode === null && previous.signalCode === null) {
@@ -775,6 +762,7 @@ export class NativeMcpFixture {
 		}
 		this.rejectAllPending("pi child respawned");
 		this.childDied = undefined;
+		await this.prepareExecutorSettlementBootstrap();
 		this.spawnPiChild(extraArgs);
 		await this.ensureScriptedModel();
 	}
@@ -1034,7 +1022,7 @@ export class NativeMcpFixture {
 	 */
 	private async prepareExecutorSettlementBootstrap(): Promise<void> {
 		if (this.options.executorToolCatalog === undefined) return;
-		const sessionId = randomUUID();
+		const sessionId = this.executorSessionId ?? randomUUID();
 		await mkdir(this.paths.executorArtifactDir, { recursive: true });
 		const bootstrap = createPiSettlementBootstrap(this.paths.executorArtifactDir, sessionId);
 		await removePiSettlementReceipt(bootstrap);
@@ -1089,12 +1077,11 @@ export class NativeMcpFixture {
 		if (extraArgs.length > 0) args.push(...extraArgs);
 		// Executor-role launch shape, byte-for-byte like the production adapter's
 		// childArgs: the synthetic session id is the settlement identity's
-		// session anchor, and ONE --tools allowlist carries the captured allowed
-		// capabilities plus tool_search (the catalog is authoritative; nothing
-		// is auto-widened).
+		// session anchor, and the production helper builds the tool-policy flags
+		// from the catalog (the catalog is authoritative; nothing is auto-widened).
 		if (executorLaunch) {
 			args.push("--session-id", executorLaunch.sessionId);
-			args.push("--tools", executorLaunchToolList(executorLaunch.catalog).join(","));
+			args.push(...piWorkerToolArgs(executorLaunch.catalog));
 		}
 		// Allowlisted hermetic environment: no inherited PI_REVIEW_GATE_*
 		// variables (the candidate must run against the scratch agent dir, never

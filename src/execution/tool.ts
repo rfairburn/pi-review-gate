@@ -54,8 +54,13 @@ import { hasDispatchCardWatcher, watchDispatchCards } from "./dispatch-cards";
 import {
   assignExecutorToolCatalog,
   createExecutorToolCatalog,
+  DEFAULT_EXECUTOR_INITIAL_TOOL_ORDER,
+  launchToolRulePermits,
+  normalizeLaunchToolRule,
   defaultExecutorInitialActiveTools,
   resolveExecutorToolCatalog,
+  type ExecutorLaunchToolRule,
+  type LaunchToolRule,
 } from "./tool-catalog";
 import { GIT_READ_TOOL_NAME } from "../git-read/tool";
 import { isToolCallFingerprint, toolCallFingerprint, type StartLiveness, type SubmittedToolCallFingerprint } from "../tool-call-fingerprint";
@@ -323,6 +328,7 @@ interface ManagedHandlerBinding {
 interface AdmittedStartSettings {
   readonly config: ReviewGateConfig;
   readonly authorizedTools: readonly string[];
+  readonly launchToolRule?: LaunchToolRule;
 }
 
 /**
@@ -423,6 +429,14 @@ export interface ManagedToolAdmittedCall {
 export interface ManagedStartSettings {
   readonly config: ReviewGateConfig;
   readonly authorizedTools: readonly string[];
+  /**
+   * #1208: the owner's authority over names only a running Pi can report,
+   * because the owner has no live Pi registry to list them from. The boundary
+   * narrows it with the same role filters and executor deny list as
+   * `authorizedTools`, and the Pi worker resolves it against its own registry
+   * at launch. Omitted, only `authorizedTools` is ever admitted.
+   */
+  readonly launchToolRule?: LaunchToolRule;
 }
 
 /** One call through a shared tool. The call id must be one the owner's admission issued. */
@@ -1866,6 +1880,15 @@ export class ExecutionToolManager {
         explicitInitial ?? (deferredPiToolsEnabled(config)
           ? defaultExecutorInitialActiveTools(childTools)
           : childTools),
+        kind === "research" || settings?.launchToolRule === undefined
+          ? undefined
+          : childLaunchToolRule(
+            settings.launchToolRule,
+            allowedTools,
+            childTools,
+            executorDenied,
+            explicitInitial !== undefined ? "none" : deferredPiToolsEnabled(config) ? "conservative" : "all",
+          ),
       );
       // Build the durable definition from known fields only: stale pre-cutover
       // keys on a supplied input never enter a new record.
@@ -1883,6 +1906,35 @@ export class ExecutionToolManager {
       return definition;
     });
   }
+}
+
+/**
+ * #1208: narrow an owner's launch tool rule to one execute/in-place child.
+ * Everything the role filters and the executor deny list removed from the
+ * exact ceiling is withheld here too, so a denied name stays denied whether
+ * the parent could list it or not. Research never receives a rule: its
+ * read-only policy admits no MCP, codemode, or unknown extension tool.
+ */
+function childLaunchToolRule(
+  rule: LaunchToolRule,
+  parentTools: readonly string[],
+  childTools: readonly string[],
+  executorDenied: ReadonlySet<string>,
+  activation: "all" | "conservative" | "none",
+): ExecutorLaunchToolRule {
+  const exact = new Set(childTools);
+  const narrowed: LaunchToolRule = {
+    ...rule,
+    withheld: [...new Set([...rule.withheld, ...parentTools.filter((tool) => !exact.has(tool)), ...executorDenied])],
+  };
+  return {
+    ...narrowed,
+    initialActive: activation === "all"
+      ? "all"
+      : activation === "none"
+        ? []
+        : DEFAULT_EXECUTOR_INITIAL_TOOL_ORDER.filter((name) => !exact.has(name) && launchToolRulePermits(narrowed, name)),
+  };
 }
 
 /**
@@ -2940,6 +2992,7 @@ function copyStartSettings(raw: unknown): AdmittedStartSettings | undefined {
     if (!isRecord(raw)) return undefined;
     const config: unknown = raw.config;
     const tools: unknown = raw.authorizedTools;
+    const rule: unknown = raw.launchToolRule;
     if (!isRecord(config) || !Array.isArray(tools)) return undefined;
     const copiedTools = structuredClone(tools) as unknown[];
     if (!copiedTools.every((value) => typeof value === "string")) return undefined;
@@ -2949,7 +3002,11 @@ function copyStartSettings(raw: unknown): AdmittedStartSettings | undefined {
     // lease; refuse here, before any group exists, a snapshot it cannot
     // digest (for example one with a cycle, which structuredClone accepts).
     configDigest(copiedConfig);
-    return Object.freeze({ config: copiedConfig, authorizedTools });
+    return Object.freeze({
+      config: copiedConfig,
+      authorizedTools,
+      ...(rule === undefined ? {} : { launchToolRule: normalizeLaunchToolRule(rule) }),
+    });
   } catch {
     return undefined;
   }

@@ -12,9 +12,12 @@
  *   same offline enumeration as the sidebar Review Settings tool choices (the
  *   installed public Pi SDK's native builtin definitions, the canonical
  *   codemode name, and the shipped review-gate registration names), with
- *   per-name provenance. Nothing else adds a name. Dynamic MCP and extension
- *   tools are absent (follow-up #740), as are saved or retained deny-only
- *   names.
+ *   per-name provenance. Nothing else adds a name.
+ * - **Names only a running Pi can report** (MCP servers, third-party
+ *   extensions, native codemode) are never listed here. The ceiling carries a
+ *   {@link LaunchToolRule} instead (#1208): what the host's own restrictions
+ *   permit and withhold. The Pi worker admits a live registry name only when
+ *   that rule, narrowed by the shared role and deny filters, permits it.
  * - **Host launch restrictions** come from the host's ACTUAL forwarded Pi
  *   launch arguments, parsed by the installed SDK's own `parseArgs` (the
  *   same public parser the sidebar uses for `--models`). See
@@ -32,9 +35,9 @@
  * reads no MCP configuration, trust, auth, or model catalog; it caches
  * nothing (each call is one request-time snapshot, never a stored grant); it
  * adds no setting, per-tool UI, or native grant; and it enables nothing at
- * runtime. The returned ceiling is eligibility, not discovery and not
- * authority: it is an upper bound for the existing seams below, which may
- * only narrow it.
+ * runtime. The returned ceiling and rule are eligibility, not discovery and
+ * not authority: they are an upper bound for the existing seams below, which
+ * may only narrow them.
  *
  * What applies here versus in the remaining canonical owners:
  *
@@ -44,7 +47,9 @@
  * | Host `--tools`/`-t`, `--exclude-tools`/`-xt`, `--no-tools`/`-nt` restrictions | here (SDK-parsed; refused when unconfirmed) |
  * | Wildcard or `+`/`-` modifier entries in those lists | here: refused (no supported matcher is reused) |
  * | `--no-extensions`/`-ne` | here: native `codemode` withheld unless `builtin:codemode` is explicitly selected |
- * | Native `codemode` availability beyond host CLI restrictions (Pi `extensions` settings overrides such as `-builtin:codemode`; worker launches do not inherit a host `-e builtin:codemode`) | owner-confirmed for both host and worker (`nativeCodemodeAvailable`); otherwise withheld here |
+ * | `--no-mcp`, `--no-approve`/`-na`, and `--no-extensions` for MCP and extension tools | here: the launch tool rule admits none of the names the host itself would lack |
+ * | Native `codemode` availability beyond host CLI restrictions (Pi `extensions` settings overrides such as `-builtin:codemode`) | an exact ceiling name when owner-confirmed (`nativeCodemodeAvailable`); otherwise left to the launch tool rule and the worker's registry |
+ * | MCP, extension, and unconfirmed codemode names | launch tool rule here; resolved by the Pi worker child against its live registry |
  * | `--no-builtin-tools`/`-nbt` | here: acknowledged, no ceiling effect (documented initial-activity-only semantics) |
  * | Reserved `tool_search` loader | here: never in the ceiling; refused when the host withholds it |
  * | Host-only capabilities (`SessionSpawn`, `SessionHosts`, `SessionPeers`, `SessionSend`, `Subtasks*`) | here: never in the ceiling |
@@ -63,6 +68,7 @@ import { DEFAULT_CONFIG, type ReviewGateConfig } from "../config";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import { NATIVE_POWERSHELL_TOOL_NAME, probeNativePowerShellHostSupport } from "../native-powershell-support";
 import { piToolPolicyFlagKind, type PiToolPolicyFlagKind } from "../pi-tool-policy";
+import { isNativeMcpToolName, type LaunchToolRule } from "../execution/tool-catalog";
 import { isRecord } from "../record-guard";
 import { CODEMODE_TOOL_NAME, DEFERRED_TOOL_SEARCH_NAME } from "../tool-inventory";
 import { WEB_TOOL_NAMES } from "../web/tool-names";
@@ -103,8 +109,9 @@ export interface NativeWorkerToolPolicyInput {
    * (`extensions: ["-builtin:codemode"]` in global or trusted-project
    * settings, which this offline adapter does not read), and an explicit
    * host extension selection is not forwarded to the worker launch. Unset or
-   * anything but `true` withholds codemode; the offline candidate alone never
-   * establishes it. Host CLI restrictions still take precedence.
+   * anything but `true` keeps codemode out of the exact ceiling; the launch
+   * tool rule then lets the worker's own registry decide. Host CLI
+   * restrictions still take precedence.
    */
   nativeCodemodeAvailable?: boolean;
 }
@@ -129,7 +136,7 @@ export type NativeWorkerToolWithheldReason =
   | "worker-unregistered"
   /** Not registered or not permitted under the request-time settings snapshot. */
   | "feature-disabled"
-  /** Native codemode without an owner fact confirming it in both host and worker. */
+  /** Native codemode the owner did not confirm: not promised by name, left to the launch tool rule. */
   | "native-codemode-unavailable"
   /** Pi's native `powershell` builtin on a host that cannot run it. */
   | "platform-unsupported";
@@ -149,6 +156,14 @@ export interface NativeWorkerLaunchRestrictions {
    * review-gate extension through an explicit `--extension`.
    */
   codemodeWithheld: boolean;
+  /**
+   * Whether the host's flags keep third-party extension tools from it
+   * (`--no-extensions`), or make them impossible to tell apart from
+   * project-local ones it refused (`--no-approve`).
+   */
+  extensionToolsWithheld: boolean;
+  /** Whether the host's flags keep Pi's MCP tools from it, or `--no-approve` does as above. */
+  mcpToolsWithheld: boolean;
   /** Whether `--no-builtin-tools` was given; acknowledged with no ceiling effect. */
   noBuiltinToolsIgnored: boolean;
 }
@@ -161,6 +176,11 @@ export interface NativeWorkerToolCeiling {
    * Eligibility only — never discovery, activation, or a stored grant.
    */
   parentCeiling: readonly string[];
+  /**
+   * Authority over names only a running Pi can report (#1208), or undefined
+   * when the host's restrictions leave none. Never a list of discovered tools.
+   */
+  launchToolRule?: LaunchToolRule;
   /** Every other offline candidate with the first reason it was withheld. */
   withheld: readonly { name: string; reason: NativeWorkerToolWithheldReason }[];
   /** The confirmed host restrictions this ceiling applied. */
@@ -233,6 +253,12 @@ const NO_EXTENSIONS_FLAGS: ReadonlySet<string> = new Set(["--no-extensions", "-n
 /** The explicit Pi extension selection that keeps native codemode under `--no-extensions`. */
 const CODEMODE_BUILTIN_EXTENSION = `builtin:${CODEMODE_TOOL_NAME}`;
 
+/** The explicit Pi extension selection that keeps native MCP under `--no-extensions`. */
+const MCP_BUILTIN_EXTENSION = "builtin:mcp";
+
+/** Pi's flags that ignore project-local configuration for one run. */
+const NO_APPROVE_FLAGS: ReadonlySet<string> = new Set(["--no-approve", "-na"]);
+
 /**
  * A restriction entry this adapter can compare exactly: a plain tool name.
  * Pi matches policy lists with wildcards and accepts `+name`/`-name`
@@ -265,6 +291,13 @@ const PLAIN_TOOL_NAME = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
  *   lists exactly `builtin:codemode`. Review-gate's own registrations are
  *   unaffected (the host always passes its extension explicitly). Nothing is
  *   loaded or activated to decide this.
+ * - `--no-extensions`, `--no-mcp` (`parsed.noMcp`), and `--no-approve`/`-na`
+ *   (`parsed.projectTrustOverride` `false`) also narrow the launch tool rule:
+ *   the worker launch does not inherit them, so its registry may hold extension
+ *   or MCP tools the host itself would not have. For the last two either the
+ *   token or the parsed field counts, since they can only narrow. A tool's
+ *   name does not say whether project-local configuration supplied it, so
+ *   `--no-approve` withholds every MCP and extension tool.
  * - `--no-tools`/`-nt` (`parsed.noTools` `true` or `"all"`): Pi's registry
  *   keeps no tool at all, so nothing is eligible — and the discovery loader
  *   is withheld, which the caller refuses. Combined with `--tools`, the
@@ -298,7 +331,14 @@ export function resolveNativeWorkerLaunchRestrictions(
     refuse("invalid-input", "the forwarded Pi launch arguments must be an array of strings");
   }
   if (launchArgs.length === 0) {
-    return Object.freeze({ excluded: Object.freeze([]), noTools: false, codemodeWithheld: false, noBuiltinToolsIgnored: false });
+    return Object.freeze({
+      excluded: Object.freeze([]),
+      noTools: false,
+      codemodeWithheld: false,
+      extensionToolsWithheld: false,
+      mcpToolsWithheld: false,
+      noBuiltinToolsIgnored: false,
+    });
   }
   const spelled = new Set<PiToolPolicyFlagKind | "noExtensions">();
   for (const arg of launchArgs) {
@@ -351,8 +391,12 @@ export function resolveNativeWorkerLaunchRestrictions(
   if (extensionsField !== undefined && (!Array.isArray(extensionsField) || extensionsField.some((entry) => typeof entry !== "string"))) {
     refuse("launch-restriction-unconfirmed", "Pi reported --extension selections in an unsupported shape");
   }
-  const codemodeWithheld = noExtensionsField === true
-    && !(extensionsField as string[] | undefined ?? []).includes(CODEMODE_BUILTIN_EXTENSION);
+  const selectedExtensions = extensionsField as string[] | undefined ?? [];
+  const codemodeWithheld = noExtensionsField === true && !selectedExtensions.includes(CODEMODE_BUILTIN_EXTENSION);
+  const projectIgnored = parsed.projectTrustOverride === false || launchArgs.some((arg) => NO_APPROVE_FLAGS.has(arg));
+  const extensionToolsWithheld = noExtensionsField === true || projectIgnored;
+  const mcpToolsWithheld = projectIgnored || parsed.noMcp === true || launchArgs.includes("--no-mcp")
+    || (noExtensionsField === true && !selectedExtensions.includes(MCP_BUILTIN_EXTENSION));
 
   if (spelled.has("allowlist") && allowlist === undefined) {
     refuse("launch-restriction-unconfirmed", "a --tools/-t token was not confirmed as an allowlist by Pi's parser");
@@ -376,6 +420,8 @@ export function resolveNativeWorkerLaunchRestrictions(
     excluded: Object.freeze(excluded),
     noTools,
     codemodeWithheld,
+    extensionToolsWithheld,
+    mcpToolsWithheld,
     noBuiltinToolsIgnored,
   });
 }
@@ -419,7 +465,8 @@ function parsedNameList(value: unknown, flag: string): string[] | undefined {
  * `powershell` builtin (`native-builtin` provenance only) on a
  * host the canonical probe reports unsupported. Names never come from the
  * restrictions or settings: a restriction or deny entry naming a non-candidate
- * adds nothing.
+ * adds nothing to the ceiling. The accompanying launch tool rule covers those
+ * names (see {@link composeLaunchToolRule}).
  */
 export function composeNativeWorkerToolCeiling(
   candidates: readonly OfflineToolCandidate[],
@@ -470,11 +517,44 @@ export function composeNativeWorkerToolCeiling(
     if (reason === undefined) parentCeiling.push(name);
     else withheld.push(Object.freeze({ name, reason }));
   }
+  const launchToolRule = composeLaunchToolRule(restrictions, withheld);
   return Object.freeze({
+    ...(launchToolRule === undefined ? {} : { launchToolRule }),
     parentCeiling: Object.freeze([...new Set(parentCeiling)].sort(compareNames)),
     withheld: Object.freeze(withheld),
     launchRestrictions: restrictions,
   });
+}
+
+/**
+ * The host's authority over names it cannot enumerate, with Pi's own flag
+ * semantics: a `--tools` allowlist admits an extension tool only by name, but
+ * filters MCP tools only when one of its entries starts with `mcp__`. Known
+ * names the ceiling withheld stay withheld, with two exceptions the worker's
+ * registry answers: codemode that merely lacked confirmation, and names whose
+ * review-gate registrar never runs in a worker, where only a third-party tool
+ * can hold the name.
+ */
+function composeLaunchToolRule(
+  restrictions: NativeWorkerLaunchRestrictions,
+  withheld: readonly { name: string; reason: NativeWorkerToolWithheldReason }[],
+): LaunchToolRule | undefined {
+  const { allowlist } = restrictions;
+  let ordinary: LaunchToolRule["ordinary"] = allowlist?.filter((name) => !isNativeMcpToolName(name)) ?? "any";
+  if (restrictions.extensionToolsWithheld) {
+    ordinary = !restrictions.codemodeWithheld && (ordinary === "any" || ordinary.includes(CODEMODE_TOOL_NAME)) ? [CODEMODE_TOOL_NAME] : [];
+  }
+  const mcp: LaunchToolRule["mcp"] = restrictions.mcpToolsWithheld
+    ? []
+    : allowlist?.some((name) => name.startsWith("mcp__")) ? allowlist.filter(isNativeMcpToolName) : "any";
+  if (ordinary !== "any" && ordinary.length === 0 && mcp !== "any" && mcp.length === 0) return undefined;
+  const names = new Set(restrictions.excluded);
+  for (const { name, reason } of withheld) {
+    // The worker launch supplies the loader itself, outside any catalog.
+    if (reason === "reserved-discovery-loader" || reason === "native-codemode-unavailable" || reason === "worker-unregistered") continue;
+    names.add(name);
+  }
+  return Object.freeze({ withheld: [...names].sort(compareNames), ordinary, mcp });
 }
 
 /**

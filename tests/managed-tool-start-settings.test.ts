@@ -553,6 +553,7 @@ test("Start settings are refused when malformed or supplied for any action but S
       { config: settings(R1), authorizedTools: ["read", 7] },
       { config: settings(R1), authorizedTools: "read" },
       { config: { fn: () => 1 }, authorizedTools: ["read"] },
+      { config: settings(R1), authorizedTools: ["read"], launchToolRule: { withheld: [], ordinary: "any" } },
       { get config(): never { throw new Error("accessor"); }, authorizedTools: ["read"] },
     ];
     let index = 0;
@@ -584,6 +585,34 @@ test("Start settings are refused when malformed or supplied for any action but S
     const inspected = await h.manager.sharedManagedTool("inspect", h.admission).invoke({ toolCallId: "inspect-call" }) as Record<string, any>;
     assert.equal(inspected.isError, true);
     assert.match(inspected.content[0].text, /cannot be honored by this action/);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("#1208 the shared role filters and executor deny list narrow a launch tool rule; research never receives one", async () => {
+  const h = await harness(settings(LIVE));
+  try {
+    const config = settings({ ...R1, executorDeny: ["bash", "mcp__a__denied"] });
+    config.execution!.workerResources!.pi = { selection: { source: "pi", model: "provider/model" }, maxConcurrent: 1 };
+    config.execution!.routes!.research = [{ resourceId: "pi" }];
+    const snapshot = {
+      config,
+      authorizedTools: ["read", "bash", "GitRead", "SubtasksInspect"],
+      launchToolRule: { withheld: ["AskUserQuestion"], ordinary: "any", mcp: "any" },
+    };
+    const catalogFor = async (kind: string) => {
+      const started = await h.sharedStart(`rule-${kind}`, { kind, tasks: [queuedTask(kind)] }, snapshot);
+      assert.equal(started.isError, false, started.content[0].text);
+      return taskByTitle(h.controller, started.details.executionId as string, kind).definition.executorToolCatalog!;
+    };
+    assert.deepEqual((await catalogFor("execute")).launchToolRule, {
+      withheld: ["AskUserQuestion", "bash", "GitRead", "mcp__a__denied"], ordinary: "any", mcp: "any", initialActive: "all",
+    });
+    assert.deepEqual((await catalogFor("inplace")).launchToolRule?.withheld, ["AskUserQuestion", "bash", "GitRead", "SubtasksInspect", "mcp__a__denied"]);
+    const research = await catalogFor("research");
+    assert.deepEqual(research.allowedToolCatalog, ["read", "GitRead"]);
+    assert.equal(research.launchToolRule, undefined);
   } finally {
     await h.dispose();
   }

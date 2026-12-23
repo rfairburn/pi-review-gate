@@ -23,6 +23,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import type { ExecutionToolManager } from "../src/execution/tool";
+import { launchToolRulePermits, type ExecutorToolCatalog } from "../src/execution/tool-catalog";
 import type { NativeMcpLaneContext, NativeMcpLaneRunScope } from "../src/session-host/instances";
 import { readNativeManagedAssociations } from "../src/session-host/native-managed-association-store";
 import {
@@ -43,7 +44,7 @@ const startArgs = (title: string) => ({ tasks: [queuedTask(title)] });
 const text = (result: { readonly content: readonly Record<string, unknown>[] } | undefined) => String(result?.content.map((item) => item.text).join("\n"));
 
 type ControllerInternals = {
-  groups: Map<string, { tasks: Array<{ taskId: string; definition: { executorToolCatalog?: { allowedToolCatalog: string[] } } }> }>;
+  groups: Map<string, { tasks: Array<{ taskId: string; definition: { executorToolCatalog?: ExecutorToolCatalog } }> }>;
   groupSettings: WeakMap<object, { maxCorrectionCycles: number }>;
   scopedModels: string[];
 };
@@ -96,9 +97,14 @@ function makeEnv(t: { after(fn: () => void | Promise<void>): void }): Env {
   t.after(async () => {
     const groupRoots = new Set<string>();
     for (const manager of managers) {
-      const associations = manager.associations();
-      for (const groupRoot of [...associations.groupRoots ?? [], ...associations.waveRoots]) groupRoots.add(groupRoot);
+      const collect = () => {
+        const associations = manager.associations();
+        for (const groupRoot of [...associations.groupRoots ?? [], ...associations.waveRoots]) groupRoots.add(groupRoot);
+      };
+      collect();
       await manager.shutdown().catch(() => undefined);
+      // A task still starting can record its wave root only during shutdown.
+      collect();
       await manager.detach().catch(() => undefined);
     }
     for (const groupRoot of groupRoots) await rm(groupRoot, { recursive: true, force: true });
@@ -312,6 +318,38 @@ test("each Start reads one fresh saved snapshot and its ceiling; earlier groups 
   assert.ok(secondCeiling.includes("WebFetch"), "web on in the fresh snapshot makes them eligible");
   assert.ok(!secondCeiling.includes("SubtasksStart"), "no host-only control is handed down");
   assert.equal(baseConfigOf(manager).maxCorrectionCycles, 3, "the base snapshot is never rewritten");
+});
+
+test("#1208 Claude and Codex owners admit the same launch tool rule, narrowed by the executor deny list, for Start and Add", async (t) => {
+  const catalogs: ExecutorToolCatalog[][] = [];
+  for (const backend of ["claude", "codex"] as const) {
+    const env = makeEnv(t);
+    env.writeSettings(savedSettings({ tools: { topLevelDeny: ["mcp__blender__top"], executorDeny: ["mcp__blender__denied", "denied_extension"] } }));
+    const { run } = env.run();
+    const identity = Object.freeze({ ...env.identity, backend });
+    const owner = env.owner(run, { identity });
+    const prepared = await owner.prepare();
+    assert.equal(prepared.status, "ready");
+    const manager = (prepared as { manager: ExecutionToolManager }).manager;
+    env.retain(manager);
+    const context = env.lane(run, { backend }).context;
+    const started = await owner.delegate.callTool(context, { name: "SubtasksStart", arguments: startArgs("first") });
+    assert.equal(started?.isError, false, text(started));
+    const executionId = (manager.startLiveness(toolCallFingerprint("SubtasksStart", startArgs("first"))!) as { identity: string }).identity;
+    const added = await owner.delegate.callTool(context, { name: "SubtasksAdd", arguments: { executionId, ...startArgs("second") } });
+    assert.equal(added?.isError, false, text(added));
+    catalogs.push(controllerOf(manager).groups.get(executionId)!.tasks.map((task) => task.definition.executorToolCatalog!));
+  }
+  assert.deepEqual(catalogs[0], catalogs[1], "the backend decides nothing");
+  for (const catalog of catalogs.flat()) {
+    const rule = catalog.launchToolRule!;
+    for (const name of ["mcp__blender__create_mesh", "third_party", "codemode", "mcp__blender__top"]) assert.ok(launchToolRulePermits(rule, name), name);
+    for (const name of ["mcp__blender__denied", "denied_extension", "GitRead", "SessionSpawn", "SessionSend", "SubtasksStart"]) {
+      assert.equal(launchToolRulePermits(rule, name), false, name);
+    }
+    assert.ok(Array.isArray(rule.initialActive) && rule.initialActive.includes("codemode"));
+    assert.ok(!catalog.allowedToolCatalog.some((name) => name.startsWith("mcp__")), "no undiscovered name is recorded as available");
+  }
 });
 
 test("disabled or unreadable settings fail closed at construction and at each Start", async (t) => {

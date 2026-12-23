@@ -935,7 +935,9 @@ concise rules:
   See [Tool denial fields](#tool-denial-fields).
 - Delegated Pi workers inherit `codemode` only through the parent's captured
   worker catalog; the captured worker ceiling never widens after capture, and
-  withdrawn or hidden names become absent and unusable within it. Review-gate
+  withdrawn or hidden names become absent and unusable within it. Workers launched
+  from hosted Claude Code or Codex capture a fixed rule for these names instead
+  ([details](native-pi-tools.md#workers-launched-from-hosted-claude-code-or-codex)). Review-gate
   adds no MCP server manager, project-trust grant, credential flow, exposure
   editor, or annotation-based permission policy: server configuration, trust,
   credentials, exposure, and permissions stay with Pi. Enabled, permitted MCP

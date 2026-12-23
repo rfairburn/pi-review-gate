@@ -82,6 +82,7 @@ import {
   type ManagedStartSettings,
   type SharedManagedToolAction,
 } from "../execution/tool";
+import { normalizeLaunchToolRule } from "../execution/tool-catalog";
 import type { NativeMcpLaneContext, NativeMcpLaneDelegate, NativeMcpLaneToolCall } from "./instances";
 import type { NativeMcpCallToolResult, NativeMcpToolDescriptor } from "./native-mcp-stdio";
 import type { NativeCliBackend } from "./session-backend";
@@ -509,6 +510,7 @@ function readAdmissionSettings(scope: ResolvedScope): ManagedStartSettings | Sta
     if (!isRecord(raw)) return "invalid";
     const config: unknown = raw.config;
     const authorizedTools: unknown = raw.authorizedTools;
+    const launchToolRule: unknown = raw.launchToolRule;
     if (!isRecord(config) || !Array.isArray(authorizedTools)) return "invalid";
     const copiedConfig: unknown = structuredClone(config);
     const copiedTools: unknown = structuredClone(authorizedTools);
@@ -522,6 +524,8 @@ function readAdmissionSettings(scope: ResolvedScope): ManagedStartSettings | Sta
     return Object.freeze({
       config: validatedConfig,
       authorizedTools: copiedTools as readonly string[],
+      // Throws on a malformed rule, refusing the Start instead of widening it.
+      ...(launchToolRule === undefined ? {} : { launchToolRule: normalizeLaunchToolRule(launchToolRule) }),
     });
   } catch {
     return "invalid";

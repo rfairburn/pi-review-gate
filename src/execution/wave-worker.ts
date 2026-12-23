@@ -103,10 +103,7 @@ export function rewriteTaskPaths(
       : undefined,
     backgroundKind: task.backgroundKind,
     reviewEvidencePolicy: task.reviewEvidencePolicy ? { ...task.reviewEvidencePolicy } : undefined,
-    executorToolCatalog: task.executorToolCatalog ? {
-      allowedToolCatalog: [...task.executorToolCatalog.allowedToolCatalog],
-      initialActiveTools: [...task.executorToolCatalog.initialActiveTools],
-    } : undefined,
+    executorToolCatalog: task.executorToolCatalog ? structuredClone(task.executorToolCatalog) : undefined,
     authoritativeUpdates: task.authoritativeUpdates?.map((item) => ({
       ...item,
       instruction: rewriteSourcePaths(item.instruction, sourceRoot, workerRoot),

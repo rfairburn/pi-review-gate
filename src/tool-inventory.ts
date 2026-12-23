@@ -21,6 +21,13 @@ export const DEFERRED_TOOL_SEARCH_NAME = "tool_search";
  */
 export const CODEMODE_TOOL_NAME = "codemode";
 
+/** Pi's MCP resource tools: native MCP names without the `mcp__` prefix. */
+export const NATIVE_MCP_RESOURCE_HELPER_NAMES: ReadonlySet<string> = new Set([
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource",
+]);
+
 export interface ToolInventoryEntry {
   name: string;
   /** Canonical host metadata description; only a compact purpose is rendered. */

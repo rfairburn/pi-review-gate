@@ -23,10 +23,10 @@ import type { TrackedBackgroundProcess } from "../../background-process-readines
 import { assertNoPiToolPolicyArgs } from "../../pi-tool-policy";
 import { verifyWindowsProcessLineage } from "../windows-process-lineage";
 import {
-  DEFERRED_TOOL_SEARCH_NAME,
   EXECUTOR_TOOL_CATALOG_ENV,
   createExecutorToolCatalog,
   createPiWorkerToolCatalog,
+  piWorkerToolArgs,
   rejectPreCutoverRequestFields,
   type ExecutorToolCatalog,
 } from "../tool-catalog";
@@ -134,13 +134,13 @@ export class PiExecutorAdapter implements ExecutorAdapter {
     const durableToolCatalog = createExecutorToolCatalog(
       request.executorToolCatalog.allowedToolCatalog,
       request.executorToolCatalog.initialActiveTools,
+      request.executorToolCatalog.launchToolRule,
     );
     const toolCatalog = createPiWorkerToolCatalog(durableToolCatalog);
-    // The native CLI allowlist remains the hard launch boundary. tool_search
-    // is the sole control tool added outside the durable capability catalog;
-    // the extension receives the validated initial subset through a private
-    // child environment bootstrap.
-    const launchTools = [...new Set([...toolCatalog.allowedToolCatalog, DEFERRED_TOOL_SEARCH_NAME])];
+    // The native CLI allowlist remains the hard launch boundary (see
+    // piWorkerToolArgs); the extension receives the validated initial subset
+    // and any launch tool rule through a private child environment bootstrap.
+    const toolArgs = piWorkerToolArgs(toolCatalog);
     const sessionId = request.session?.id ?? randomUUID();
     // Pi resolves fresh sessions; continuation uses the child's recorded file.
     const resumeSessionFile = request.session === undefined
@@ -159,7 +159,7 @@ export class PiExecutorAdapter implements ExecutorAdapter {
           sessionId,
           sessionFile: resumeSessionFile,
           cwd: request.cwd,
-          args: childArgs(this.options.args ?? [], launchTools),
+          args: childArgs(this.options.args ?? [], toolArgs),
           timeoutMs: Math.min(this.options.timeoutMs ?? 1_800_000, 300_000),
           env: executorEnv(toolCatalog, this.options.toolProtection),
           signal: request.signal,
@@ -186,7 +186,7 @@ export class PiExecutorAdapter implements ExecutorAdapter {
       "--mode", "rpc",
       "--thinking", thinkingLevel,
       ...(resumeSessionFile !== undefined ? ["--session", resumeSessionFile] : ["--session-id", sessionId]),
-      ...childArgs(this.options.args ?? [], launchTools),
+      ...childArgs(this.options.args ?? [], toolArgs),
     ];
     const timeoutMs = this.options.timeoutMs ?? 1_800_000;
     const settlementBootstrap = createPiSettlementBootstrap(request.artifactDir, sessionId);
@@ -2281,11 +2281,11 @@ function abortError(signal?: AbortSignal): Error {
   return signal?.reason instanceof Error ? signal.reason : new Error("Executor recovery was cancelled.");
 }
 
-function childArgs(args: readonly string[], allowedTools: readonly string[]): string[] {
+function childArgs(args: readonly string[], toolArgs: readonly string[]): string[] {
   return [
     ...args,
     "--extension", resolve(__dirname, "../../index.js"),
-    "--tools", allowedTools.join(","),
+    ...toolArgs,
   ];
 }
 

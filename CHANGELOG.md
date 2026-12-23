@@ -15,6 +15,146 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.402]
+
+- Give Pi workers the same MCP, extension and codemode tools whether Pi, hosted
+  Claude Code or hosted Codex launched them.
+
+  A Pi worker launched from hosted Claude Code or Codex previously lost every
+  tool that only a running Pi can list, such as a Blender MCP server's tools.
+  The worker now checks its own Pi tools at launch against the rules captured
+  when the task was admitted.
+
+  - Tools denied under **Executor tools** stay excluded for every parent, and
+    research workers still receive no MCP, codemode or other extension tools.
+  - A tool must be available in the worker's own Pi, under Pi's configuration
+    and project trust. Finding a tool never grants access to it.
+  - For these workers, a permitted tool that Pi registers after the task starts
+    is also available, including when the task is continued. Denying that tool
+    affects only new tasks. Workers launched from Pi stay limited to the tools their
+    parent had at task start.
+  - Starting the session host with `--no-mcp`, `--no-extensions` or
+    `--no-approve` withholds the matching tools from these workers too.
+
+- Apply the same parent review rules to landed subtask work in Pi, hosted Claude
+  Code and hosted Codex.
+
+  - In Claude Code and Codex rows, independently reviewed subtask changes no
+    longer return in the parent's next automatic review. Unrelated parent edits
+    stay in it.
+  - **Review landed changes** now follows the parent provider's own automatic
+    primary review toggle instead of Pi's, and can be changed while any of the
+    three is on. Off removes landed changes from the parent review in every
+    harness. On keeps landings without a successful subtask review, and holds
+    the review while a landing conflict in the parent's workspace is unresolved.
+    Defaults are unchanged.
+  - A landing is no longer missed when its subtask started before the current
+    review opened, for example when automatic review was turned On while the
+    subtask was running. If that landing was already reviewed, or the option is
+    off, it does not start a review but can appear in the next one.
+  - Conflict markers from a landing now always hold later work until
+    `SubtasksMarkClean`, even if updating the parent's review record fails.
+  - In Claude Code and Codex rows, a turn without tool calls now reports the
+    review as deferred while a subtask is still running.
+
+- Apply explicit Primary evidence-method changes to open Claude Code and Codex
+  review windows as in Pi. Switching to Tools only warns and resets collected
+  evidence without clearing findings. Switching back retains tool history and
+  starts snapshot coverage from the new baseline.
+
+- Report automatic review errors without treating incomplete work as approved.
+  Distinguish reviewer timeouts from hook deadlines and report disconnected
+  review hooks without assuming the user cancelled.
+
+- Restore pending primary reviews when the same Claude Code or Codex
+  conversation resumes in the same workspace. Pi and hosted reviews keep the
+  original correction budget and apply snapshot failure settings instead of
+  starting over when a pending review's checkpoint cannot be verified.
+
+- Track automatic review feedback across restarts in Pi, Claude Code and Codex. Recover unsent feedback only in its original review context, avoid duplicate handoffs and report uncertain delivery without replaying it. (#1218)
+
+- Distinguish active automatic review from a saved preference. Local Review settings now report which hosted sessions need a relaunch or are awaiting their first review hook, without adding review hooks to sessions launched with review off. (#1219)
+
+- Give queued and immediately sent user messages priority over unfinished automatic review when the host reports them. Keep outstanding work for the next review and preserve recorded feedback. (#1220)
+
+- Give reviewers the same evidence for equivalent edits in Pi, hosted Claude Code
+  and hosted Codex.
+
+  - Pi reviews now show the actual before-and-after diff of an edited file
+    outside the workspace instead of `outside_workspace`. The content passes the
+    existing redaction when it is captured, and can now reach the configured
+    reviewers.
+  - Codex file changes carry the provider's own diff, and Claude Code edits keep
+    hunks longer than 20 lines. A diff that is missing or too large is reported
+    as omitted.
+  - An outcome the provider did not report, such as an interrupted or background
+    shell command, is shown as "not reported" instead of success. This includes
+    web searches and dynamic tools in hosted and delegated Codex. A delegated
+    dynamic tool that failed is no longer shown as successful, and a delegated
+    MCP call that succeeded is no longer shown as an error.
+  - Hosted Codex collaboration, image and sleep calls, and results that could
+    not be read, now keep their tool name and outcome. Their prompts and
+    payloads are still never read.
+  - What starts a review is unchanged.
+
+- Offer Claude Opus 5.6, Sonnet 5.6 and Haiku 5.5 for external Claude Code
+  workers in `/review-settings`, as the shared model or as a separate review or
+  execution model.
+
+  All three offer Low, Medium, High, Extra High and Max reasoning. Anthropic
+  says to use Claude Code 2.1.354 or later with Opus 5.6 and Sonnet 5.6, and
+  Enterprise organizations must allow those two first. Existing workers keep
+  their saved model.
+
+- Update the managed Pi fallback, packaged TUI, and locked CI runtimes to
+  1.11.0. Executable selection and the Pi 1.0.4 minimum are unchanged.
+
+  - Keep explaining why Review Gate refused a tool. Pi 1.11's codemode answers
+    a direct call to a script-only tool with advice to call it from a script,
+    which replaced the settings or captured-permissions explanation for denied
+    tools. Both the primary agent and subtasks now report the real reason.
+  - Keep a leading `@` in ApplyPatch paths, as Codex and Pi 1.11's own file
+    tools do. `@types/x.d.ts` now names a file in the `@types` directory, where
+    ApplyPatch previously used `types/x.d.ts`. Review evidence follows the same
+    path. A patch that used `@` only as a prefix must now leave it out.
+  - With Pi 1.11, choosing a file from the `@` picker in Review Gate's settings
+    and question fields inserts the plain path without the `@`, as in Pi's own
+    editor.
+
+- Keep a Claude Code session's sidebar status at `idle` when you change `/effort`.
+
+  Claude records commands it runs itself as user messages, and the sidebar read
+  them as a new prompt it had missed. The status then showed `unknown` until the
+  next turn. Those records are now recognized by their markers and leave the
+  status unchanged.
+
+  - `/model`, `/mcp`, and `/clear` record themselves the same way and are fixed
+    too.
+  - Real work still counts: a `!` shell command, a prompt, or model output after
+    such a command updates the status as before.
+
+- Keep a hosted Claude Code session's `bg tasks` and `shells` counts known instead of
+  showing `unknown`.
+
+  Counts now follow one rule: the host tracks everything the Claude process is known to
+  be running, and every complete list Claude sends corrects it.
+
+  - Work started or stopped by subagents counts like any other, including a watchdog
+    Monitor a subagent runs.
+  - Open questions and their follow-ups, Monitor output, and late updates leave the
+    counts alone. Work that ends while a question is open is counted right away.
+  - A Monitor leaves the count as soon as Claude records its end: it expired, printed too
+    much, lost its WebSocket, or was stopped.
+  - `/clear`, `/resume`, and compaction no longer reset the counts, because Claude keeps
+    background work running through them.
+  - After a real loss, such as a refused hook, both counts come back with the next list
+    from the main conversation or a subagent. Before, the task count could stay
+    `unknown` until a new conversation.
+
+  A command that prints Claude's exact Monitor end notice lowers the task count by one
+  until a later list. The host records why a count becomes `unknown`, as a fixed reason
+  code, in its private diagnostics log.
+
 ## [0.1.0-dev.401]
 
 - Keep interrupted writes and pending automatic reviews tied to their original

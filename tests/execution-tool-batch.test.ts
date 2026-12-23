@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import test from "node:test";
+import test, { after, before } from "node:test";
 import { normalizeConfig } from "../src/config";
 import {
   BACKGROUND_TASK_STATES,
@@ -19,6 +19,7 @@ import { createExecutorToolCatalog, type ExecutorToolCatalog } from "../src/exec
 import { createState } from "../src/state";
 import { NativeToolCallPreflight } from "../src/tool-call-preflight";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
+import { initGitRepo } from "./helpers/background-controller-fixtures";
 
 const executionToolNames = [
   "SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue",
@@ -36,6 +37,20 @@ function executionTool(tools: Array<Record<string, any>>, name: string): Record<
   assert.ok(tool, `${name} was not registered`);
   return tool;
 }
+
+/** Disposable committed repository the harness tasks capture (#1261): the live
+ *  checkout holds other test files' temporary entries, which capture may
+ *  correctly reject before these tests observe the task. */
+let captureWorkspace = "";
+
+before(async () => {
+  captureWorkspace = await mkdtemp(join(tmpdir(), "pi-review-tool-batch-source-"));
+  await initGitRepo(captureWorkspace);
+});
+
+after(async () => {
+  if (captureWorkspace) await rm(captureWorkspace, { recursive: true, force: true });
+});
 
 function harness(options: {
   /** Explicit isolated source for tests that must keep a task alive through capture. */
@@ -131,7 +146,7 @@ function harness(options: {
     pi,
     config,
     state: createState(),
-    cwd: () => options.cwd ?? process.cwd(),
+    cwd: () => options.cwd ?? captureWorkspace,
     submittedFingerprintFor: options.submittedFingerprintFor,
     onNativeToolError: options.onNativeToolError,
     authorizedTools: options.authorizedTools,
@@ -602,7 +617,7 @@ maxWorkers: 1,
     },
     config,
     state: createState(),
-    cwd: () => process.cwd(),
+    cwd: () => captureWorkspace,
   });
   manager.sync();
   const start = executionTool(tools, "SubtasksStart").execute as ExecuteTool;

@@ -28,6 +28,7 @@ import { renderSubtaskResultExpanded, SUBMITTED_INSTRUCTIONS_MARKER } from "../s
 import { newTask } from "../src/execution/task-state";
 import { ExecutionToolManager } from "../src/execution/tool";
 import { createState } from "../src/state";
+import { initGitRepo } from "./helpers/background-controller-fixtures";
 
 const THEME = { bold: (text: string) => text, fg: (_color: string, text: string) => text };
 
@@ -97,6 +98,19 @@ function envelope(summary: string, details: Record<string, any>, isError = false
 // Harness: real registered execution tools with a fake executor
 // ---------------------------------------------------------------------------
 
+/**
+ * Disposable committed repository every default harness captures (#1261).
+ * Dispatched tasks run the real isolated capture of their `cwd`, so the live
+ * checkout must never be the default: other test files create and remove
+ * entries there concurrently, and capture correctly rejects some of them.
+ */
+let captureWorkspace: string | undefined;
+
+function defaultCaptureWorkspace(): string {
+  assert.ok(captureWorkspace, "the disposable capture workspace must be initialized");
+  return captureWorkspace;
+}
+
 function harness(options: { notifySink?: (message: string) => void; cwd?: () => string } = {}) {
   const tools: Array<Record<string, any>> = [];
   const pi: Record<string, any> = {
@@ -127,7 +141,7 @@ function harness(options: { notifySink?: (message: string) => void; cwd?: () => 
     pi,
     config,
     state: createState(),
-    cwd: options.cwd ?? (() => process.cwd()),
+    cwd: options.cwd ?? defaultCaptureWorkspace,
     notify: options.notifySink ?? (() => {}),
   });
   manager.sync();
@@ -193,6 +207,9 @@ before(async () => {
   };
   const sourceRoot = join(base, "source");
   await mkdir(sourceRoot, { recursive: true });
+  const workspace = await mkdirFresh(join(base, "capture-workspace"));
+  await initGitRepo(workspace);
+  captureWorkspace = workspace;
 
   // Group 1: rich evidence (paired call/result, in-flight call, worker claim,
   // process outcome, operation record, review report with a secret to redact).

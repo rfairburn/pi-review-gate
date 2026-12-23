@@ -14,11 +14,15 @@
  * `expandableResult` wrapper, so these cards must never contain their own hint.
  */
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { normalizeConfig } from "../src/config";
 import { renderSubtaskResultCollapsed } from "../src/execution/subtask-result-collapsed";
 import { ExecutionToolManager } from "../src/execution/tool";
 import { createState } from "../src/state";
+import { initGitRepo } from "./helpers/background-controller-fixtures";
 
 const THEME = { bold: (text: string) => text, fg: (_color: string, text: string) => text };
 
@@ -90,7 +94,7 @@ function harness() {
     pi,
     config,
     state: createState(),
-    cwd: () => process.cwd(),
+    cwd: () => captureWorkspace,
     notify: () => {},
   });
   manager.sync();
@@ -99,14 +103,25 @@ function harness() {
 
 const state: { manager?: ExecutionToolManager; tools: Array<Record<string, any>> } = { tools: [] };
 
+/** Disposable committed repository the harness tasks capture (#1261): the live
+ *  checkout holds other test files' temporary entries, which capture may
+ *  correctly reject before these tests observe the task. */
+let captureWorkspace = "";
+
 before(async () => {
+  captureWorkspace = await mkdtemp(join(tmpdir(), "pi-review-collapsed-source-"));
+  await initGitRepo(captureWorkspace);
   const harness_ = harness();
   state.manager = harness_.manager;
   state.tools = harness_.tools;
 });
 
 after(async () => {
-  if (state.manager) await state.manager.shutdown();
+  try {
+    if (state.manager) await state.manager.shutdown();
+  } finally {
+    if (captureWorkspace) await rm(captureWorkspace, { recursive: true, force: true });
+  }
 });
 
 function execute(name: string): ExecuteTool {

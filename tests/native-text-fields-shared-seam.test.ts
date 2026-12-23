@@ -33,7 +33,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import test from "node:test";
+import test, { after, before } from "node:test";
 import { normalizeConfig } from "../src/config";
 import { ExecutionToolManager } from "../src/execution/tool";
 import { createState } from "../src/state";
@@ -53,6 +53,7 @@ import {
   typeText,
 } from "./bridge-fakes";
 import type { BridgeComponent } from "./bridge-fakes";
+import { initGitRepo } from "./helpers/background-controller-fixtures";
 import { setNativeEditorHost, __resetActiveNativeEditorFieldForTest } from "../src/native-editor-bridge";
 import type { NativeEditorFieldUi } from "../src/native-editor-bridge";
 
@@ -67,6 +68,20 @@ function executionTool(tools: Array<Record<string, any>>, name: string): Record<
   assert.ok(tool, `${name} was not registered`);
   return tool;
 }
+
+/** Disposable committed repository the harness tasks capture (#1261): the live
+ *  checkout holds other test files' temporary entries, which capture may
+ *  correctly reject before these tests observe the task. */
+let captureWorkspace = "";
+
+before(async () => {
+  captureWorkspace = await mkdtemp(join(tmpdir(), "prg-native-field-source-"));
+  await initGitRepo(captureWorkspace);
+});
+
+after(async () => {
+  if (captureWorkspace) await rm(captureWorkspace, { recursive: true, force: true });
+});
 
 function executionHarness(options: { slowExecutor?: boolean } = {}) {
   const tools: Array<Record<string, any>> = [];
@@ -108,7 +123,7 @@ function executionHarness(options: { slowExecutor?: boolean } = {}) {
     pi,
     config,
     state: createState(),
-    cwd: () => process.cwd(),
+    cwd: () => captureWorkspace,
     notify: () => {},
   });
   manager.sync();

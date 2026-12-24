@@ -1,1 +1,0 @@
-- Distinguish active automatic review from a saved preference. Local Review settings now report which hosted sessions need a relaunch or are awaiting their first review hook, without adding review hooks to sessions launched with review off. (#1219)

@@ -112,7 +112,8 @@
  *    is taken: an edge refused as `stale-session`, `stale-prompt`, or
  *    `scope-closed` drives no acquisition effect whatsoever — no published count,
  *    no transcript rebind, no armed read, and no retirement of a live one. Only
- *    an admitted event can move acquisition state.
+ *    an admitted event can move acquisition state. The one thing a `scope-closed`
+ *    edge can do is end an idle claim still waiting for its `/resume` start (1b).
  * 4. New accepted root work retires the armed read. A newer `UserPromptSubmit`
  *    or a positively observed root `PreToolUse` retires the arm, its generation,
  *    and any in-flight result, independently of whether any prompt correlation
@@ -887,7 +888,8 @@ const MAX_QUESTION_CLOSURES_PER_WINDOW = 32;
  * Reduction outcomes that mean the landed reducer refused this edge as belonging
  * to a session, prompt, or scope it positively observed is no longer current.
  * Such an event is not evidence for anything, so it drives no acquisition side
- * effect at all: no counts, no transcript rebind, no arm, and no retire.
+ * effect at all: no counts, no transcript rebind, no arm, and no retire. A
+ * `scope-closed` edge can only end an idle claim held for a `/resume` start.
  */
 const STALE_REDUCTION_REASONS: ReadonlySet<NativeClaudeReduceReason> = new Set([
   "stale-session",

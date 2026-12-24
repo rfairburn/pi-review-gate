@@ -797,8 +797,8 @@ Genuine holes in the ledger withdraw exactly as described below.
   the switch does not make it idle, and the agent stays `unknown` until the next
   prompt or turn end proves otherwise. The resumed history is never read as current
   activity. If Claude's start notice for the resumed conversation is lost, the next
-  prompt, root tool use, turn end, or question the host sees ends the claim, and
-  agent and input both become `unknown`.
+  prompt, root tool use, turn end, or question the host sees ends the claim. Agent
+  and input both become `unknown` and stay so until Claude reports another start.
 - A transcript row belongs to the conversation its `sessionId` names. Claude also
   writes `session_id`, which keeps naming the session the process was launched with
   after `/resume`, `/clear`, or `/branch`. The host uses it only on a row that has no

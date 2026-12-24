@@ -43,6 +43,7 @@ import type {
 	PeerRenameController,
 } from "../src/session-host/network/peer-rename";
 import type { PeerUiHost, PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
+import { SidebarController, type SidebarNativeRefreshResult } from "../src/session-host/sidebar";
 import type { PeerByteChannel } from "../src/session-host/network/channel";
 import { decodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
 import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
@@ -868,6 +869,69 @@ test("a probing owner is described as probed and an explicit refresh lands only 
 	assert.deepEqual(p.piCalls, []);
 });
 
+test("a refresh made for something else never changes the New form's selected provider", async (t) => {
+	const p = await pair(t, [], { native: true, availability: true, targets: () => [CLAUDE_TARGET] });
+	const local = { id: "claude", backend: "claude" as const, label: "Claude Code (default)" };
+	let settled = 0;
+	const form = new SidebarController({
+		workspaceBasePath: "/", initialVisible: false, freshNativeTargets: true,
+		onAction: (action) => {
+			if (action.type !== "new-form-native-refresh") return;
+			const settle = (result: SidebarNativeRefreshResult): void => {
+				form.settleNewFormNativeRefresh(action.refreshId, result);
+				settled += 1;
+			};
+			if (action.hostId === undefined) queueMicrotask(() => settle({ kind: "local", targets: [local] }));
+			else {
+				void refresh(p.requester)(action.hostId).then((result) => settle(result.kind === "refreshed"
+					? { kind: "remote", hostRunId: result.hostRunId } : { kind: "unavailable" }));
+			}
+		},
+	});
+	// The form sees every published snapshot, in order, exactly as Main hands them over.
+	const { snapshots } = p.requester.log;
+	let seen = snapshots.length;
+	const providers: string[] = [];
+	const drawn = (): string => form.render(100, 24).lines
+		.map((line) => line.replace(/\x1b\[[0-9;]*m/gu, "")).find((line) => /^[> ] Provider /u.test(line))?.slice(2).trim() ?? "";
+	const publish = snapshots.push.bind(snapshots);
+	snapshots.push = (...next) => {
+		for (const snapshot of next) {
+			form.setPeerUiSnapshot(snapshot);
+			providers.push(drawn());
+		}
+		return publish(...next);
+	};
+	form.setPeerUiSnapshot(p.requester.coordinator.read());
+	form.updateItems([]);
+	form.handleInput("\x1b[1;3D");
+	void form.render(40, 24);
+	form.handleInput("\r");
+	await pollUntil(() => settled === 1, "the Local check");
+	void drawn();
+	form.handleInput("\x1b[Z"); // Workspace
+	form.handleInput("\x1b[Z"); // Provider
+	form.handleInput("\x1b[B");
+	assert.match(drawn(), /\[ Claude Code \(default\) /u);
+	form.handleInput("\x1b[Z"); // Host
+	form.handleInput("\x1b[C");
+	await pollUntil(() => settled === 2, "the owner's check");
+	assert.match(drawn(), /\[ Claude/u);
+	assert.doesNotMatch(drawn(), /checking/u);
+
+	seen = snapshots.length;
+	providers.length = 0;
+	assert.equal((await refresh(p.requester)(p.hostId)).kind, "refreshed");
+	assert.ok(snapshots.length > seen, "the refresh really published its steps");
+	for (const line of providers) assert.match(line, /\[ Claude/u, JSON.stringify(providers));
+	assert.doesNotMatch(drawn(), /checking/u);
+	assert.equal(settled, 2, "the form asked nothing more");
+	for (const snapshot of snapshots.slice(seen)) {
+		const host = hostOf(snapshot, p.hostId);
+		if (host.roster.state === "current") assert.deepEqual(host.nativeCli?.targets, [CLAUDE_TARGET]);
+	}
+});
+
 test("a configuration-only owner stays unknown and is never refreshed as if probed", async (t) => {
 	const p = await pair(t, [], { native: true });
 	assert.equal(hostOf(p.requester.coordinator.read(), p.hostId).nativeCli?.availability, "unknown");
@@ -912,7 +976,7 @@ test("a refresh refuses while a create is in flight, and creates refuse while a 
 	assert.equal(reads, 2);
 	const refreshing = refresh(p.requester)(p.hostId);
 	await pollUntil(() => holdProbe !== null, "the refresh's publication probe is outstanding");
-	assert.deepEqual(await refresh(p.requester)(p.hostId), { kind: "not-sent", reason: "busy" }, "one refresh at a time");
+	const shared = refresh(p.requester)(p.hostId);
 	const target = { hostId: p.hostId, hostRunId: p.hostRunId, workspace: "/srv/b" };
 	assert.deepEqual(await controller.createSession(target, STILL_CURRENT), { kind: "not-sent", reason: "busy" });
 	assert.deepEqual(await controller.createNativeSession!({ ...target, backend: "claude", targetId: "claude" }, STILL_CURRENT),
@@ -921,6 +985,8 @@ test("a refresh refuses while a create is in flight, and creates refuse while a 
 		{ kind: "not-sent", reason: "busy" });
 	(holdProbe as unknown as (targets: readonly RemoteNativeCliTarget[]) => void)([CLAUDE_TARGET]);
 	assert.deepEqual(await refreshing, { kind: "refreshed", hostRunId: p.hostRunId });
+	assert.deepEqual(await shared, { kind: "refreshed", hostRunId: p.hostRunId });
+	assert.equal(reads, 3, "a second request shares the one refresh in flight");
 	assert.equal(p.nativeCalls.length, 1, "nothing was queued or replayed behind the refresh");
 	assert.deepEqual(p.piCalls, []);
 });

@@ -230,12 +230,13 @@ test("the Provider line is drawn between Host and Workspace and costs the pane o
     // height with the hint footer on the last row.
     assert.equal(provider.length, plain.length);
     assert.deepEqual(provider.slice(0, 3), plain.slice(0, 3));
-    for (let index = 3; index <= 7; index += 1) {
+    for (let index = 3; index <= 8; index += 1) {
       assert.equal(provider[index + 1], plain[index],
         `row ${index} moved: ${JSON.stringify({ plain: plain[index], provider: provider[index + 1] })}`);
     }
-    for (let index = 9; index < plain.length - 1; index += 1) assert.equal(provider[index], "", `row ${index}`);
-    assert.equal(provider.at(-1), " Tab complete · Shift+Tab previous · Enter create · Esc cancel");
+    assert.equal(provider[9], `${" ".repeat(17)}[ Create session ]`);
+    for (let index = 10; index < plain.length - 1; index += 1) assert.equal(provider[index], "", `row ${index}`);
+    assert.equal(provider.at(-1), " Tab complete · Shift+Tab previous · Enter next · Esc cancel");
     assert.equal(provider.at(-1), plain.at(-1));
   }
 });
@@ -247,6 +248,7 @@ test("the Provider line is drawn between Host and Workspace and costs the pane o
 test("a pending create keeps its Starting row beside the drawn Provider line", () => {
   const harness = makeHarness({ targets: TARGETS });
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const pane = trimmed(harness.pane(MAIN_PANE_COLS, MAIN_PANE_ROWS));
   const providerRow = pane.indexOf(choiceRow("Provider", "Pi"));
@@ -261,6 +263,7 @@ test("a pending create keeps its Starting row beside the drawn Provider line", (
 test("a create error keeps its notice row beside the drawn Provider line", () => {
   const harness = makeHarness({ targets: TARGETS });
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const create = harness.actions.find((action) => action.type === "create");
   assert.ok(create?.type === "create");
@@ -273,13 +276,14 @@ test("a create error keeps its notice row beside the drawn Provider line", () =>
   assert.equal(pane.length, MAIN_PANE_ROWS);
 });
 
-// The smallest New form: header, Host, a three-row Path field, one status row,
-// and the one-row footer. A status leaves no spare row for optional selectors.
-const TIGHT_ROWS = 7;
+// The smallest New form: header, Host, a three-row Path field, Create session,
+// one status row, and the one-row footer. A status leaves no spare row for optional selectors.
+const TIGHT_ROWS = 8;
 
 test("a pane with no spare row draws no Provider row and never displaces the status or footer", () => {
   const harness = makeHarness({ targets: TARGETS });
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const pending = trimmed(harness.pane(MAIN_PANE_COLS, TIGHT_ROWS));
   assert.equal(pending.some((line) => line.includes("Provider")), false,
@@ -298,13 +302,16 @@ test("a pane with no spare row draws no Provider row and never displaces the sta
     `an optional selector was drawn behind the error: ${JSON.stringify(errored)}`);
   assert.equal(errored.length, TIGHT_ROWS);
   assert.ok(errored.at(-1)!.includes("Enter create"), "the hint footer stayed on the last row");
-  assert.ok(errored.some((line) => line.startsWith("> Path           /workspace")), JSON.stringify(errored));
+  assert.ok(errored.some((line) => line.startsWith("  Path           /workspace")), JSON.stringify(errored));
+  assert.ok(errored.includes(`${">".padEnd(17)}[ Create session ]`), "a failed create keeps the button ready to retry");
 
   // The focus ring still works and stops only on drawn controls.
+  harness.send(SHIFT_TAB); // Path
   harness.send(SHIFT_TAB);
   const onHost = trimmed(harness.pane(MAIN_PANE_COLS, TIGHT_ROWS));
   assert.ok(onHost.includes(choiceRow("Host", "Local", true)),
     `the Host line stopped being reachable: ${JSON.stringify(onHost)}`);
+  harness.send(SHIFT_TAB); // Create session
   harness.send(SHIFT_TAB);
   const afterRing = trimmed(harness.pane(MAIN_PANE_COLS, TIGHT_ROWS));
   assert.equal(afterRing.some((line) => line.startsWith("> ") && !line.startsWith("> Path")), false,
@@ -331,6 +338,7 @@ test("a pane with no spare row draws no Provider row and never displaces the sta
   assert.equal(trimmed(harness.pane(MAIN_PANE_COLS, TIGHT_ROWS)).some((line) => line.startsWith("> ")
     && !line.startsWith("> Path")), false, "a refused press moved no focus");
 
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.actions.filter((action) => action.type === "create").at(-1),
     { type: "create", requestId: 2, workspace: "/workspace/x" },
@@ -340,8 +348,10 @@ test("a pane with no spare row draws no Provider row and never displaces the sta
 test("losing the Provider row while it holds focus hands keyboard ownership back to the workspace", () => {
   const harness = makeHarness({ targets: TARGETS });
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   harness.controller.failCreate(1, "workspace could not be opened");
+  harness.send(SHIFT_TAB); // from Create session back to Path
 
   // One row taller than the tightest pane spares exactly the Provider line (the
   // Workspace selector needs a second spare row), so one Shift+Tab from Path
@@ -382,6 +392,7 @@ test("losing the Provider row while it holds focus hands keyboard ownership back
   // Arrows and Enter belong to the Path editor again, and the provider choice
   // is untouched: one ordinary Pi create, no backend fields.
   harness.send(DOWN);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.actions.filter((action) => action.type === "create").at(-1),
     { type: "create", requestId: 2, workspace: "/workspace" },
@@ -434,6 +445,7 @@ test("the real native field keeps default Path focus, typing, and single-Enter c
   assert.equal(openedText.some((line) => line.startsWith("> ") && line !== "> Path"), false);
 
   controller.handleInput("/workspace");
+  controller.handleInput(ENTER); // move to Create session
   controller.handleInput(ENTER);
   assert.deepEqual(actions.filter((action) => action.type === "create"),
     [{ type: "create", requestId: 1, workspace: "/workspace" }],
@@ -462,6 +474,7 @@ test("the drawn Provider line still selects an explicit native target", () => {
   assert.ok(onWorkspace.includes(choiceRow("Workspace", "Use existing directory", true)), JSON.stringify(onWorkspace));
   harness.send(ESCAPE); // a selector's Escape returns to Path, which still submits
   assert.ok(trimmed(harness.pane(MAIN_PANE_COLS, MAIN_PANE_ROWS)).some((line) => line.startsWith("> Path")));
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const create = harness.actions.find((action) => action.type === "create");
   assert.ok(create?.type === "create");

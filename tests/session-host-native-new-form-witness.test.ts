@@ -28,7 +28,9 @@ import {
   newFormWorkspaceValue,
   observeFreshStart,
   observeWorkspaceSubmitWitness,
-  requiresSecondWorkspaceEnter,
+  newFormCreateReady,
+  requiresAnotherWorkspaceEnter,
+  submitWorkspaceWithEnter,
   type StartEventCandidate,
   type WorkspaceSubmitWitness,
 } from "./helpers/session-host-native-new-form-witness";
@@ -45,7 +47,9 @@ const OUTER_COLUMNS = 120;
 const ROSTER_COLUMNS = SIDEBAR_COLUMNS;
 const FORM_PANE_COLUMNS = OUTER_COLUMNS - NATIVE_PANE_START;
 /** The New form's own footer, drawn only while the New form is on screen (#857). */
-const NEW_FORM_FOOTER = " Tab complete · Shift+Tab previous · Enter create · Esc cancel";
+const NEW_FORM_FOOTER = " Tab complete · Shift+Tab previous · Enter next · Esc cancel";
+/** The Create session button drawn directly below the Path field (#1059). */
+const CREATE_ROW = "                 [ Create session ]";
 /** The New form's Local Host selector exactly as drawn (#857). */
 const LOCAL_HOST_ROW = "  Host           [ Local                      ]";
 /** The wide Local form's default Workspace selector, drawn above Path (#857). */
@@ -92,7 +96,7 @@ function editorBox(fieldValue: string): string[] {
  * geometry defect can be isolated from everything else about the frame.
  */
 function formWithEditor(box: readonly string[]): string {
-  return hostFrame([" New session ", LOCAL_HOST_ROW, EXISTING_WORKSPACE_ROW, ...box, NEW_FORM_FOOTER]);
+  return hostFrame([" New session ", LOCAL_HOST_ROW, EXISTING_WORKSPACE_ROW, ...box, CREATE_ROW, NEW_FORM_FOOTER]);
 }
 
 /**
@@ -106,7 +110,7 @@ function newFormFrame(fieldValue: string | undefined, options: {
   readonly pending?: boolean;
 } = {}): string {
   const pane = [" New session ", LOCAL_HOST_ROW, EXISTING_WORKSPACE_ROW];
-  if (fieldValue !== undefined) pane.push(...editorBox(fieldValue));
+  if (fieldValue !== undefined) pane.push(...editorBox(fieldValue), CREATE_ROW);
   if (options.pending === true) pane.push(" Starting (request 1) ");
   if (options.footer !== false) pane.push(NEW_FORM_FOOTER);
   return hostFrame(pane);
@@ -139,7 +143,7 @@ test("positive witnesses ignore an empty, partial, or marker-missing redraw", ()
   assert.equal(observeWorkspaceSubmitWitness(newFormFrame(COMPLETED, { footer: false }), noFreshStart), undefined,
     "a completed field in a footer-less partial repaint is not a complete-form witness");
   assert.equal(completeNewFormDrawn(newFormFrame(COMPLETED, { footer: false })), false);
-  assert.equal(requiresSecondWorkspaceEnter(undefined), false,
+  assert.equal(requiresAnotherWorkspaceEnter(undefined), false,
     "no witness never authorises a further Enter");
 });
 
@@ -155,7 +159,7 @@ test("positive witnesses recognize the exact completed owned folder in a complet
   assert.ok(witness !== undefined && witness.kind === "owned-folder-completion");
   assert.equal(witness.completedPath, COMPLETED);
   assert.equal(witness.frame, frame, "the matched frame is captured with the witness, not re-read later");
-  assert.equal(requiresSecondWorkspaceEnter(witness), true,
+  assert.equal(requiresAnotherWorkspaceEnter(witness), true,
     "only the observed owned-folder completion authorises the one intended second Enter");
 
   // Anything else in the field is not this workspace's completion.
@@ -194,7 +198,7 @@ test("a completion witness needs the complete bordered Editor body, not just a l
     // A body row that stops short of the Editor's own field column.
     {
       name: "clipped body row",
-      frame: rawHostFrame([" Session host ", ...[" New session ", LOCAL_HOST_ROW, ...box, NEW_FORM_FOOTER]
+      frame: rawHostFrame([" Session host ", ...[" New session ", LOCAL_HOST_ROW, ...box, CREATE_ROW, NEW_FORM_FOOTER]
         .map(unwrappedPaneRow)]),
     },
     // A scrolled Editor replaces its top rule with its own scroll indicator.
@@ -213,7 +217,7 @@ test("a completion witness needs the complete bordered Editor body, not just a l
       `${name}: an incomplete, clipped, or ambiguous Editor body is not completion evidence`);
     assert.equal(observeWorkspaceSubmitWitness(frame, noFreshStart), undefined,
       `${name}: the frame proves nothing, so the caller keeps waiting`);
-    assert.equal(requiresSecondWorkspaceEnter(observeWorkspaceSubmitWitness(frame, noFreshStart)), false,
+    assert.equal(requiresAnotherWorkspaceEnter(observeWorkspaceSubmitWitness(frame, noFreshStart)), false,
       `${name}: no further Enter is authorised by a broken Editor box`);
   }
 
@@ -238,7 +242,7 @@ test("positive witnesses recognize the host's real pending-create row as a submi
   assert.equal(newFormPendingCreateDrawn(frame), true);
   const witness = observeWorkspaceSubmitWitness(frame, { completedPath: COMPLETED, freshStart: () => startRecord() });
   assert.equal(witness?.kind, "pending-create", "the drawn pending-create row is the positive submission witness");
-  assert.equal(requiresSecondWorkspaceEnter(witness), false, "a pending create never receives a further Enter");
+  assert.equal(requiresAnotherWorkspaceEnter(witness), false, "a pending create never receives a further Enter");
 
   // The same row with no Workspace row at all still witnesses the submission.
   assert.equal(observeWorkspaceSubmitWitness(newFormFrame(undefined, { pending: true }), noFreshStart)?.kind,
@@ -258,7 +262,7 @@ test("positive witnesses recognize a freshly reported start for this exact works
   assert.equal(witness?.kind, "fresh-start");
   assert.ok(witness !== undefined && witness.kind === "fresh-start");
   assert.equal(witness.start, start, "the matched record is captured with the witness");
-  assert.equal(requiresSecondWorkspaceEnter(witness), false,
+  assert.equal(requiresAnotherWorkspaceEnter(witness), false,
     "a start the real host already took never receives a further Enter");
 
   // A fresh start outranks a still-drawn completed field, so the second Enter is
@@ -268,7 +272,7 @@ test("positive witnesses recognize a freshly reported start for this exact works
     freshStart: () => start,
   });
   assert.equal(both?.kind, "fresh-start", "an already-taken submission outranks the completion witness");
-  assert.equal(requiresSecondWorkspaceEnter(both), false);
+  assert.equal(requiresAnotherWorkspaceEnter(both), false);
   // The pending-create row outranks both, and short-circuits the journal read.
   let journalReads = 0;
   const counted = observeWorkspaceSubmitWitness(newFormFrame(COMPLETED, { pending: true }), {
@@ -314,7 +318,7 @@ test("a pre-existing record can never stand in for this create's fresh child", (
   // submission: the key choreography ends here, with no further Enter.
   const fresh = witness(startRecord({ pid: 5150, sessionId: "conv-5150" }));
   assert.equal(fresh?.kind, "fresh-start");
-  assert.equal(requiresSecondWorkspaceEnter(fresh), false, "the fresh start ends the key choreography");
+  assert.equal(requiresAnotherWorkspaceEnter(fresh), false, "the fresh start ends the key choreography");
 
   // A fixture that reports no conversation id is fenced by its own fresh PID.
   const fixtureFence = captureStartIdentities([{ type: "hello", cwd: WORKSPACE, pid: 4242 }]);
@@ -339,7 +343,7 @@ test("positive witnesses read the real production New form and reject its partia
   assert.equal(completeNewFormDrawn(frame), true);
   assert.equal(newFormWorkspaceValue(frame), COMPLETED);
   assert.equal(nativeEditorBodyShowsCompletion(frame, COMPLETED), true);
-  assert.equal(requiresSecondWorkspaceEnter(observeWorkspaceSubmitWitness(frame, noFreshStart)), true);
+  assert.equal(requiresAnotherWorkspaceEnter(observeWorkspaceSubmitWitness(frame, noFreshStart)), true);
 
   // The bottom rule not yet repainted, or the footer not yet repainted, proves nothing.
   const blank = (index: number): string => hostFrame(pane.map((row, at) => at === index ? "" : row));
@@ -356,7 +360,50 @@ test("positive witnesses read the real production New form and reject its partia
   assert.equal(observeWorkspaceSubmitWitness(selector, noFreshStart), undefined);
 });
 
-test("the second-Enter witness reads the whole real Editor body and only a settled complete form (#857)", () => {
+test("Create session authorises its Enter only while it owns focus over the exact folder (#1059)", () => {
+  const focused = (typed: string): string => hostFrame(renderRealNewFormPane({
+    cols: FORM_PANE_COLUMNS, rows: 20, typed, keys: ["\r"],
+  }));
+  for (const typed of [WORKSPACE, COMPLETED]) {
+    const frame = focused(typed);
+    assert.equal(newFormCreateReady(frame, COMPLETED), true, frame);
+    assert.equal(completeNewFormDrawn(frame), false, "Path no longer owns focus");
+    const witness = observeWorkspaceSubmitWitness(frame, noFreshStart);
+    assert.equal(witness?.kind, "create-focused");
+    assert.equal(requiresAnotherWorkspaceEnter(witness), true);
+    assert.equal(observeWorkspaceSubmitWitness(frame, { completedPath: COMPLETED, freshStart: () => startRecord() })?.kind,
+      "fresh-start", "a start already taken outranks the drawn button");
+  }
+  assert.equal(newFormCreateReady(focused(`${WORKSPACE}x`), COMPLETED), false, "another path never creates");
+  assert.equal(newFormCreateReady(focused(COMPLETED).replace("Enter create", "Enter"), COMPLETED), false, "a clipped footer");
+});
+
+test("the shared submit presses Enter once per positive state and never into a started child (#1059)", async () => {
+  const path = newFormFrame(COMPLETED);
+  const button = hostFrame(renderRealNewFormPane({ cols: FORM_PANE_COLUMNS, rows: 20, typed: COMPLETED, keys: ["\r"] }));
+  const pending = newFormFrame(COMPLETED, { pending: true });
+  for (const [name, presses] of [
+    // Each press is the frames one Enter produced, repaints of the old state included.
+    ["completion, button, create", [[path], [path, button], [button, path, pending]]],
+    ["button, create", [["", button], [button, pending]]],
+    ["already taken", [[pending]]],
+  ] as const) {
+    let pressed = 0;
+    const last = await submitWorkspaceWithEnter({
+      observe: (frame) => observeWorkspaceSubmitWitness(frame, noFreshStart),
+      press: async (accept) => {
+        const frames = presses[pressed++];
+        assert.ok(frames !== undefined, `${name}: an Enter too many`);
+        const at = frames.findIndex((frame) => accept(frame));
+        assert.equal(at, frames.length - 1, `${name}: press ${pressed} accepts only the new state`);
+      },
+    });
+    assert.equal(pressed, presses.length, name);
+    assert.equal(last.kind, "pending-create", name);
+  }
+});
+
+test("the next-Enter witness reads the whole real Editor body and only a settled complete form (#857)", () => {
   // A completed path longer than one body row wraps in the real Editor. Its
   // first row alone is not the path, yet the whole body is, so the one intended
   // second Enter is authorised instead of the driver timing out.
@@ -369,19 +416,22 @@ test("the second-Enter witness reads the whole real Editor body and only a settl
   assert.notEqual(newFormWorkspaceValue(frame), wrappedPath, "the first body row alone is not the path");
   const witness = observeWorkspaceSubmitWitness(frame, { completedPath: wrappedPath, freshStart: () => undefined });
   assert.equal(witness?.kind, "owned-folder-completion");
-  assert.equal(requiresSecondWorkspaceEnter(witness), true);
+  assert.equal(requiresAnotherWorkspaceEnter(witness), true);
 
   // The same real frame with a required Local selector not yet repainted, its
-  // bottom rule not yet repainted, its footer clipped after `Enter create`, or
+  // bottom rule not yet repainted, its footer clipped after `Enter next`, or
   // its completion menu still open below the Editor proves nothing: no witness, no Enter, and not a complete form.
   const footer = pane.length - 1;
-  const menuRow = bottom + 1;
-  assert.equal(pane[menuRow]!.trim(), "", "the real pane leaves a blank row below the Editor");
+  const createRow = bottom + 1;
+  const menuRow = bottom + 2;
+  assert.equal(pane[createRow]!.trimEnd(), CREATE_ROW, "the real button is the fixture's row");
+  assert.equal(pane[menuRow]!.trim(), "", "the real pane leaves a blank row below the button");
   const variants: readonly (readonly [string, string[]])[] = [
     ["missing Host selector", pane.map((row) => row.trimEnd() === LOCAL_HOST_ROW ? "" : row)],
     ["missing Workspace selector", pane.map((row) => row.trimEnd() === EXISTING_WORKSPACE_ROW ? "" : row)],
     ["missing bottom rule", pane.map((row, index) => index === bottom ? "" : row)],
-    ["clipped footer", pane.map((row, index) => index === footer ? row.slice(0, row.indexOf("Enter create") + 12) : row)],
+    ["missing Create session button", pane.map((row, index) => index === createRow ? "" : row)],
+    ["clipped footer", pane.map((row, index) => index === footer ? row.slice(0, row.indexOf("Enter next") + 10) : row)],
     ["open completion menu", pane.map((row, index) => index === menuRow ? `${" ".repeat(17)}→ workspace-alpha/` : row)],
   ];
   for (const [name, rows] of variants) {

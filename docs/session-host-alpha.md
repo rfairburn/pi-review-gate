@@ -645,8 +645,8 @@ action is admitted, and the remembered active entry becomes the active Main
 input owner only when no deliberate user action happened while restoration was
 still running, so a slow restoration can never take over a user's own focus or
 action. Each terminal **New session** draws, top to bottom, one **Host** line, one
-**Provider** line when offered, a **Workspace** selector, and the workspace fields;
-there is no separate host display-label field. The form opens focused on **Path**. The
+**Provider** line when offered, a **Workspace** selector, the workspace fields, and
+a **Create session** button; there is no separate host display-label field. The form opens focused on **Path**. The
 Provider line names **Pi** every time the form opens, so a native
 **Claude Code**/**Codex CLI** row is always a deliberate choice (see
 [Native Claude Code and Codex rows](#native-claude-code-and-codex-rows)). The
@@ -662,8 +662,21 @@ owner's freshly probed catalog reports (see
 [Remote native create and provider names](#remote-native-create-and-provider-names)).
 An offered choice is an observation, not a grant: the destination still
 revalidates it at submission, and a kind that became unavailable in between is
-refused. An explicit native choice is never reinterpreted for another destination
-or a replaced owner run — it is dropped and stated, never quietly turned into Pi.
+refused.
+
+One rule sets the provider whenever what the chosen host offers changes, whether you
+changed **Host**, a check finished, the host reconnected or restarted, or it stopped
+offering a kind: the selection stays while the host offers it; otherwise it becomes
+**Pi** if the host can start Pi; otherwise the line reads `choose` and nothing can be
+created until you select a provider or another host. The form says when it changed the
+selection, and **Create session** always starts the provider the line shows. While the
+host has not said what it offers, because its check is still running, it is
+disconnected, or its session list is not current, the selection stays, reads
+`(checking)`, and cannot be created. Each owner run is checked once: a check that fails,
+for example because the host is busy or its connection was lost meanwhile, offers no
+native kind and is not repeated until you choose another host and come back, reopen the
+form, or its owner restarts. A kind that is offered again later is not selected for you.
+
 The **Workspace** selector is drawn while the selected host supports directory
 creation or cloning, or while a non-default choice is selected. It cycles, in this
 order and only through offered choices, **Use existing directory** (the default),
@@ -672,22 +685,39 @@ order and only through offered choices, **Use existing directory** (the default)
 `(default)`), and **Destination**, in that order between shared horizontal rules,
 where Destination is the exact checkout path. A choice the selected host does not
 support stays selected and visible until you change it; it is refused at submission,
-never downgraded. By default, `Tab` moves forward except in Local **Path** and
-**Destination**, where it completes paths. If you bind `tui.input.submit` to
-`Tab`, it submits from editable fields and still advances from selectors.
-`Shift+Tab` moves back in drawn order
-and wraps: from **Path** it reaches **Workspace** and **Provider** when drawn, then
-**Host**. `Up`/`Down` cycle the focused selector and `Space` also cycles
+never downgraded.
+
+Only **Create session** creates. The submit key (`Enter` by default) accepts an
+open completion first; otherwise, in a field, it moves to the next one, and from
+**Path** or **Destination** to **Create session**. Pressing `Enter` or the submit key
+there, or clicking the button, creates the session. By default, `Tab` moves forward
+except in Local **Path** and **Destination**, where it completes paths; if you bind
+`tui.input.submit` to `Tab`, it moves on from every control and `Enter` creates. `Shift+Tab`
+moves back in drawn order and wraps: from **Path** it reaches **Workspace** and
+**Provider** when drawn, then **Host**, then **Create session**. The arrow keys cycle the
+focused selector and `Space` also cycles
 **Workspace**; a selector cycled by key keeps focus, and `Tab` from **Workspace** enters
-the first field. `Esc` on a selector returns to **Path** or **Destination**.
-The submit key (`Enter` by default) accepts an open completion first. A click on the **Provider** or
+the first field. `Esc` on a selector or on **Create session** returns to **Path** or
+**Destination**.
+
+With **Host** focused, `Left`/`Right` cycle the hosts in place. `Enter`, or a click on
+the bracketed Host value, opens a list of **Local** and every connected destination.
+It starts on the current host. Type to filter it by name, with the same query grammar
+as the Saved picker; move with `Up`/`Down`,
+`Page Up`/`Page Down`, or the wheel; and choose with `Enter` or a click. `Esc` closes it
+without changing the host. Either way the form stays open with **Host** focused, and
+nothing is created or cancelled. A highlighted host that disconnects is not replaced by
+another one: `Enter` does nothing until you highlight a listed host or it comes back.
+
+A click on the **Provider** or
 **Workspace** label focuses it, and a click on its bracketed value cycles from the
 presentation currently drawn; on **Workspace** that click focuses **Repository** when entering clone mode
 and **Path** when leaving it. Clicking inside a field's own text places the insertion
 caret there (see
 [Clicking editable text places the caret](#clicking-editable-text-places-the-caret)).
-The **Provider** line appears when the host offers native targets and there
-is room above the path editor. Keyboard and mouse navigation skip hidden controls.
+The **Provider** line appears when the host offers native targets, or while the
+selection is anything but a confirmed **Pi**, and there is room above the path editor.
+Keyboard and mouse navigation skip hidden controls.
 Short panes drop spacing and extra rules first. If a repository or branch
 cannot be displayed in full, enlarge the pane before submitting. The Host line names
 **Local** every time the form opens: a Local submission asks for an explicit
@@ -695,9 +725,10 @@ workspace directory (existing unless creation or cloning is selected), keeps
 the native path editor and its completion, and immediately makes the created child the
 active Main input owner
 without a second row Enter, with the sidebar still visible. A previous remote
-choice is never carried forward, an actual Host change clears the entered
-workspace path, and choosing the same Host again is a no-op, so no per-host history is
-kept. Choosing one already-connected saved destination makes **Path** and
+Host choice is never carried forward to the next form. Changing the Host keeps
+everything already entered: the path, the **Workspace** choice, and the Git fields. The
+same text then names a location on the new host, so check the path before creating.
+Choosing one already-connected saved destination makes **Path** and
 **Destination** plain bounded text for that owner's filesystem and submits a single create request to
 that owner, which creates one blank child of the chosen kind in its own run with no
 initial prompt (see
@@ -1222,7 +1253,7 @@ A native row is deliberately a plain provider child rather than a Pi child:
   host's own choices, and never a blend — and submitting sends one native
   owner-create request instead of a Pi one (see
   [Remote native create and provider names](#remote-native-create-and-provider-names)).
-  An owner that offers no native kind draws no Provider line at all and keeps its
+  An owner that offers only Pi draws no Provider line at all and keeps its
   ordinary Pi-only behavior. The Saved picker and the standalone launchers keep
   creating Pi sessions unchanged, and a native row contributes nothing to the
   saved-conversation censuses. An authorized remote viewer **can**
@@ -2276,11 +2307,17 @@ backend, that one advertised target id, the workspace, and the optional
 native launch path as its own local New. No target is ever selected, activated, or
 focused, and a native remote create never becomes a Pi create.
 
-A native choice never survives into a destination it was not made for. Changing the
-**Host** line, reconnecting, a replacement owner run, or a target the owner withdrew
-makes the old choice inapplicable: it is dropped and stated, and the submission is
-refused rather than quietly reinterpreted as a Local id of the same name or as Pi.
-An owner that advertises no target draws no Provider line and keeps its ordinary
+Changing the **Host** line, a reconnect, a replacement owner run, and a target the owner
+withdrew all follow the one provider rule in
+[Starting and owning sessions](#starting-and-owning-sessions). A native selection stays
+only as the same built-in kind, Claude Code or Codex CLI, and is sent only after the
+destination's current catalog, checked for its current run, shows that it offers it. A
+configured id is never matched to another machine's id of the same name. When the form
+changes the selection itself it says so, and only a form written after that change can
+create, for **Local** too, so a screen still naming the old provider never starts Pi.
+A native request already sent when that owner's connection, run, or catalog moves is
+still reported as uncertain, never resent.
+An owner that offers only Pi draws no Provider line and keeps its ordinary
 Pi-only path, and a remote destination whose channel never negotiated the native
 lane reports one fixed unsupported notice and sends nothing.
 
@@ -2829,18 +2866,20 @@ over the detached view. `n` is a roster-focus control: inside a form field it
 stays ordinary typed text.
 
 In the Local New session form, Enter (or the configured native submit binding)
-in a field submits; the native Editor provides **Path** and **Destination**
+in a field moves to the next control, and only on **Create session** does it create
+the session; the native Editor provides **Path** and **Destination**
 completion and its current Pi editing bindings. A New form whose Host line names a
 destination keeps the same native editing bindings but no requester filesystem
 completion, and its Path or Destination text is forwarded verbatim. The form's
 single Host line is one host-owned selection control, reached and left through the
 focus order in [Starting and owning sessions](#starting-and-owning-sessions); Up/Left
 and Down/Right step through Local and the connected saved destinations while it
-holds that focus. Every other press there is consumed instead of editing hidden
+holds that focus, and Enter opens the searchable list of them. Every other press
+there is consumed instead of editing hidden
 field text, and a bracketed paste is consumed too. A single left
-press on the Host value the render actually drew cycles that one selection; a
+press on the Host value the render actually drew opens that list; a
 press elsewhere on that same drawn row only focuses the control, and any other
-row, geometry, or option list refuses. Changing the Host clears the entered
+row, geometry, or option list refuses. Changing the Host keeps the entered
 workspace path, and a chosen destination that later disconnects stays named but cannot be
 submitted. A successful Local
 submission activates the created child as the active Main input owner, while a
@@ -2853,8 +2892,8 @@ that native menu and keeps the form; the next fresh Escape cancels only New and
 returns to the visible roster without hiding the sidebar. New and Edit
 cancellation are both local to their own form: the active Main owner, native
 process, native input draft, persisted name, selection, and geometry are
-preserved, a retained Local New **Path** draft is still offered by a later
-Local form, a previous remote Host choice resets to Local and clears that draft,
+preserved, the entered **Path** draft is still offered by a later form, which
+starts on Local again whichever Host was chosen,
 and the held Escape's repeat/release neither hides the roster nor reaches the
 child as native input. A form can also be abandoned while a launch/rename result
 is pending; that changes UI ownership only and does not stop or roll back the

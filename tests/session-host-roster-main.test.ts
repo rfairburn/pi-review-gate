@@ -783,6 +783,7 @@ function submitFirstNew(harness: Harness, workspace: string): void {
   harness.terminal.emitInput(ENTER);
   harness.terminal.emitInput("\x15");
   harness.terminal.emitInput(workspace);
+  harness.terminal.emitInput(ENTER); // move to Create session
   harness.terminal.emitInput(ENTER);
 }
 
@@ -794,11 +795,13 @@ function submitAnotherNew(harness: Harness, workspace: string): void {
   harness.terminal.emitInput(ENTER);
   harness.terminal.emitInput("\x15");
   harness.terminal.emitInput(workspace);
+  harness.terminal.emitInput(ENTER); // move to Create session
   harness.terminal.emitInput(ENTER);
 }
 
 async function quit(harness: Harness): Promise<number> {
-  if (harness.sidebar?.focus === "form") harness.terminal.emitInput(ESC);
+  // From Create session one Escape goes back to Path and the next cancels.
+  for (let press = 0; press < 2 && harness.sidebar?.focus === "form"; press += 1) harness.terminal.emitInput(ESC);
   if (harness.sidebar?.focus === "main") harness.terminal.emitInput(ALT_LEFT);
   harness.terminal.emitInput("q");
   harness.terminal.emitInput("y");
@@ -2319,6 +2322,7 @@ async function submitNativeNew(harness: Harness, workspace: string, cycles = 1, 
   for (let index = 0; index < cycles; index += 1) harness.terminal.emitInput(DOWN);
   harness.terminal.emitInput("\x1b"); // back to the path field
   harness.terminal.emitInput(workspace);
+  harness.terminal.emitInput(ENTER); // move to Create session
   harness.terminal.emitInput(ENTER);
 }
 
@@ -2997,12 +3001,14 @@ test("#919 a local New on a missing workspace shows the fixed notice with no row
 
     // Claude in the same still-open form, after its fresh launch probe.
     await until(() => probed, "the New form's native launch probe");
+    harness.terminal.emitInput(SHIFT_TAB); // Create session kept the focus: back to Path
     harness.terminal.emitInput(SHIFT_TAB); // Workspace selector
     harness.terminal.emitInput(SHIFT_TAB); // the Provider line
     harness.terminal.emitInput(DOWN); // Claude
     harness.terminal.emitInput("\x1b"); // back to the path field
     harness.terminal.emitInput("\x15");
     harness.terminal.emitInput(missingClaude);
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await until(() => unwrapped().includes(missingClaude) && formText().includes(CREATE_MISSING_WORKSPACE_NOTICE),
       "the Claude missing-workspace notice");
@@ -3019,8 +3025,10 @@ test("#919 a local New on a missing workspace shows the fixed notice with no row
     assert.equal(formText().includes("Session could not be started"), false, "the generic launch failure is not shown");
 
     // Control: the same open form on a clean existing directory starts normally.
+    harness.terminal.emitInput(SHIFT_TAB); // back to Path
     harness.terminal.emitInput("\x15");
     harness.terminal.emitInput(workspace);
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await until(() => manager!.list().some((view) => view.lifecycle === "alive"
       && harness.sidebar?.activeMainOwnerID === view.id), "the Claude New row on an existing workspace");

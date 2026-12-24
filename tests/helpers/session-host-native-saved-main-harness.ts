@@ -73,7 +73,7 @@ import {
 } from "./session-host-native-windows-contracts";
 import {
   NEW_FORM_PATH_FOOTER,
-  NEW_FORM_SELECTOR_FOOTER,
+  NEW_FORM_HOST_FOOTER,
   newFormFooterCloses,
   newFormPathEditorAt as newFormPathEditor,
 } from "./session-host-native-new-form-witness";
@@ -1335,8 +1335,9 @@ const WORKSPACE_CONTROL_ROW = /^[> ] Workspace(?: |$)/u;
  *                    ────────────   Editor top rule (blank gutter left of it)
  *   > Path           <draft>        the Editor's own labelled body row
  *                    ────────────   Editor bottom rule, same width
+ *                    [ Create session ]
  *                                   blank rows (or a `!` notice)
- *    Tab complete · Shift+Tab previous · Enter create · Esc cancel
+ *    Tab complete · Shift+Tab previous · Enter next · Esc cancel
  *
  * The drawn order is Header, Host, Provider, Workspace, Path. The form draws at
  * most one Provider and one Workspace selector, so the whole form pane is
@@ -1361,7 +1362,7 @@ export function isCompleteLocalNewFormFrame(text: string): boolean {
   const controls = surveyLocalNewFormControls(pane);
   if (controls === undefined) return false;
   return localNewFormEditorCandidates(pane, controls).some(({ bottomRow, hostFocused }) =>
-    newFormFooterCloses(pane, bottomRow + 1, hostFocused ? NEW_FORM_SELECTOR_FOOTER : NEW_FORM_PATH_FOOTER));
+    newFormFooterCloses(pane, bottomRow + 1, hostFocused ? NEW_FORM_HOST_FOOTER : NEW_FORM_PATH_FOOTER));
 }
 
 interface SurveyedPaneRow {
@@ -1470,14 +1471,15 @@ const NATIVE_COMPLETION_SELECTED_MARKER = "→ ";
  *   > Path           <draft>        the exact typed draft as the Editor body
  *                    ────────────   Editor bottom rule, same width
  *                    → <folder>/    the single selected suggestion at the value column
+ *                    [ Create session ]
  *                                   blank rows
- *    Tab complete · Shift+Tab previous · Enter create · Esc cancel
+ *    Tab complete · Shift+Tab previous · Enter next · Esc cancel
  *
  * This is deliberately separate from the New-open witness, which keeps rejecting
  * an open completion menu. It is bound to one exact expectation: the draft body,
  * one selected suggestion row whose value is exactly the expected folder
  * basename plus slash at the Editor's value column directly below the bottom
- * rule, and nothing but blank rows before the Path footer. The fixture workspace
+ * rule, then Create session, and nothing but blank rows before the Path footer. The fixture workspace
  * has exactly one matching folder, so a second, partial, stale, or unrelated
  * suggestion row, a scroll or no-match row, a suggestion drawn anywhere else
  * (including the left roster), or a missing footer never qualifies.

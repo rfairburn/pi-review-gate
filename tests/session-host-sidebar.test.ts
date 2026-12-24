@@ -2284,6 +2284,7 @@ test("New session has only an explicit workspace field and creates without a man
   assert.equal(texts[first.cursor!.row]?.slice(14).trim(), "",
     "the labelled native body contains no workspace draft yet");
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER); // workspace submits directly
   assert.deepEqual(harness.focusedActions(), [
     { type: "create", requestId: 1, workspace: "/workspace" },
@@ -2295,6 +2296,7 @@ test("New session has only an explicit workspace field and creates without a man
 test("create is single-shot, completion activates the new row, ids increase", () => {
   const harness = formWith();
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   harness.send(ENTER); // duplicate Enter is ignored while starting
   assert.deepEqual(harness.focusedActions(), [
@@ -2314,6 +2316,7 @@ test("create is single-shot, completion activates the new row, ids increase", ()
   harness.send(DOWN); // -> New session
   harness.send(ENTER);
   harness.send("/next");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const creates = harness.focusedActions().filter((action) => action.type === "create");
   assert.deepEqual(creates.map((create) => create.type === "create" ? create.requestId : -1), [1, 2]);
@@ -2323,6 +2326,7 @@ test("a suggested workspace stays editable but is the only New form value", () =
   const harness = formWith({ options: { initialWorkspace: "/tmp/proj one" } });
   harness.send("\x1b[4~"); // End; the suggested path is an editable draft
   harness.send("/child");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions().at(-1), {
     type: "create", requestId: 1, workspace: "/tmp/proj one/child",
@@ -2331,11 +2335,13 @@ test("a suggested workspace stays editable but is the only New form value", () =
 
 test("workspace is required and an empty submission can be corrected", () => {
   const harness = formWith();
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.equal(harness.controller.focus, "form");
   assert.ok(assertPaneSafe(harness.controller.render(44, 10).lines, 44, 10).some((line) => line.includes("Workspace is required")));
   assert.ok(!harness.focusedActions().some((action) => action.type === "create"));
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions().at(-1), {
     type: "create", requestId: 1, workspace: "/workspace",
@@ -2378,6 +2384,7 @@ test("path limit: the 2049th character is an explicit error, never truncated", (
   harness.controller.handleInput("p"); // the 2049th
   const texts = assertPaneSafe(harness.controller.render(48, 24).lines, 48, 24);
   assert.ok(texts.some((line) => line.includes("Field value exceeds its limit")));
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER); // submit
   const create = createOf(harness.focusedActions().at(-1));
   assert.equal(create.workspace, "p".repeat(2048));
@@ -2391,6 +2398,7 @@ test("Unicode workspace editing removes whole graphemes and never splits them", 
   const harness = formWith();
   harness.controller.handleInput("héllo👨‍👩‍👧"); // ZWJ family grapheme at the end
   harness.controller.handleInput("\x7f"); // backspace: whole grapheme
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.equal(createOf(harness.focusedActions().at(-1)).workspace, "héllo");
 });
@@ -2398,6 +2406,7 @@ test("Unicode workspace editing removes whole graphemes and never splits them", 
 test("bounded single-line paste; multi-line workspace paste is cleaned to one line", () => {
   const harness = formWith();
   harness.controller.handleInput("\x1b[200~/tmp/a\nb\r\nc\x1b[201~");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.equal(createOf(harness.focusedActions().at(-1)).workspace, "/tmp/abc");
 });
@@ -2502,6 +2511,7 @@ test("Ctrl+U kills the field line via the real keybinding", () => {
   for (const ch of "kept") {
     harness.controller.handleInput(ch);
   }
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.equal(createOf(harness.focusedActions().at(-1)).workspace, "kept");
 });
@@ -2624,6 +2634,7 @@ test("home/end navigate the native path field and scroll horizontally to the cur
 test("form Escape while starting cancels only the UI, keeps the roster visible, and never kills the launch", () => {
   const harness = formWith();
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER); // submit -> create request 1
   const texts = assertPaneSafe(harness.controller.render(40, 8).lines, 40, 8);
   assert.ok(texts.some((line) => line.includes("Starting (request 1)")));
@@ -2674,6 +2685,7 @@ test("reserved toggle hides a form during editing and while creation is pending"
 
     const pending = formWith({ options });
     pending.send("/workspace");
+    pending.send(ENTER); // move to Create session
     pending.send(ENTER); // request 1 starts
     assert.equal(createOf(pending.focusedActions().at(-1)).requestId, 1);
     pending.send(packet); // abandon UI ownership; do not stop the backend launch
@@ -2696,6 +2708,7 @@ test("reserved toggle hides a form during editing and while creation is pending"
 test("failCreate preserves the workspace draft and shows the sanitized error", () => {
   const harness = formWith();
   harness.controller.handleInput("/w");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER); // submit -> request 1
   harness.controller.failCreate(1, "\x1b[31mNo such workspace\x07boom");
   const texts = assertPaneSafe(harness.controller.render(44, 8).lines, 44, 8);
@@ -2713,6 +2726,7 @@ test("backend selection supersedes pending create callbacks", () => {
     for (const callback of ["complete", "fail"]) {
       const harness = formWith();
       harness.send("/w");
+      harness.send(ENTER); // move to Create session
       harness.send(ENTER);
       const request = createOf(harness.focusedActions().at(-1));
       harness.controller.select(selectedId);
@@ -2743,6 +2757,7 @@ test("backend selection supersedes pending create callbacks", () => {
 test("stale create callbacks never contaminate the current form or selection", () => {
   const harness = formWith();
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER); // submit -> request 1
   harness.controller.failCreate(1, "nope");
   // A stale failCreate for the already-failed request changes nothing.
@@ -3361,7 +3376,7 @@ test("footer hints wrap across reserved rows and never ellipsize", () => {
   const form = formWith({ cols: 24 });
   const texts = assertPaneSafe(form.controller.render(24, 10).lines, 24, 10);
   const footer = texts.join(" ");
-  assert.ok(footer.includes("Enter create"), JSON.stringify(texts));
+  assert.ok(footer.includes("Enter next"), JSON.stringify(texts));
   assert.ok(footer.includes("Esc cancel"), JSON.stringify(texts));
   assert.ok(footer.includes("Tab complete"), JSON.stringify(texts));
 });
@@ -4067,6 +4082,7 @@ test("the New form opens on Local and its ordinary path submission is unchanged"
   assert.equal(texts[4]?.startsWith("> Path        "), true,
     "the workspace editor keeps its own labelled body row");
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [
     { type: "create", requestId: 1, workspace: "/workspace" },
@@ -4091,7 +4107,7 @@ test("Shift+Tab reaches the Host line and Tab returns to the workspace", () => {
   harness.send(DOWN);
   const afterTexts = harness.texts();
   assert.equal(afterTexts[1]?.startsWith("> Host        [ Lab Alpha "), true, JSON.stringify(afterTexts));
-  assert.equal(afterTexts[3]?.slice(14).trim(), "", "the actual Host change cleared the workspace value");
+  assert.equal(afterTexts[3]?.slice(14).trim(), "/draft", "a Host change keeps the entered path");
   assert.deepEqual(harness.focusedActions(), [], "cycling a host emits no backend action by itself");
 
   harness.send(TAB);
@@ -4099,7 +4115,7 @@ test("Shift+Tab reaches the Host line and Tab returns to the workspace", () => {
     "Tab returns the focus to the workspace editor");
 });
 
-test("every actual Host change clears the workspace and the same destination keeps it", () => {
+test("a Host change keeps the entered path, whichever hosts it passes through", () => {
   const harness = hostLineForm([
     newFormPeerHost({ id: "lab-a", label: "Lab Alpha" }),
     newFormPeerHost({ id: "lab-b", label: "Lab Beta" }),
@@ -4118,9 +4134,9 @@ test("every actual Host change clears the workspace and the same destination kee
   assert.equal(body(), "/local-draft");
   step(); // Local -> Lab Alpha: an actual change
   assert.equal(hostLine().includes("[ Lab Alpha "), true, JSON.stringify(harness.texts()));
-  assert.equal(body(), "");
+  assert.equal(body(), "/local-draft");
   harness.send("/remote-draft");
-  assert.equal(body(), "/remote-draft");
+  assert.equal(body(), "/local-draft/remote-draft");
 
   // Re-listing the SAME destination (an ordinary roster update) is not a change:
   // the draft, its caret, and the form stay exactly as the operator left them.
@@ -4131,17 +4147,21 @@ test("every actual Host change clears the workspace and the same destination kee
   ]));
   const after = harness.render();
   assert.deepEqual(after.cursor, before.cursor, "the caret is unchanged");
-  assert.equal(body(), "/remote-draft", "ordinary snapshot output never clears the field");
+  assert.equal(body(), "/local-draft/remote-draft", "ordinary snapshot output never clears the field");
   assert.deepEqual(harness.focusedActions(), [], "no action is emitted by a snapshot update");
 
-  step(); // Lab Alpha -> Lab Beta: another actual change
-  assert.equal(hostLine().includes("[ Lab Beta "), true, JSON.stringify(harness.texts()));
-  assert.equal(body(), "");
-  step(); // Lab Beta -> Local: back to the default
+  for (const label of ["Lab Beta", "Local", "Lab Alpha"]) {
+    step();
+    assert.equal(hostLine().includes(`[ ${label} `), true, JSON.stringify(harness.texts()));
+    assert.equal(body(), "/local-draft/remote-draft", `${label} shows the same path`);
+  }
+
+  // Reopening starts on Local again, still with the path that was entered.
+  harness.send("\x1b");
+  harness.render(); // the restored roster is drawn before Enter
+  harness.send(ENTER);
   assert.equal(hostLine().includes("[ Local "), true, JSON.stringify(harness.texts()));
-  assert.equal(body(), "");
-  step(); // Local -> Lab Alpha again: no per-host history is restored
-  assert.equal(body(), "", "a returning host starts empty; the previous value is never restored");
+  assert.equal(body(), "/local-draft/remote-draft");
 });
 
 test("a remote Host uses a plain owner-path entry, never the local path completer", () => {
@@ -4236,6 +4256,7 @@ test("a missing owner run or a disconnected destination refuses truthfully", () 
   ], { cols: 100, rows: 14 });
   cycleHost(missingRun);
   missingRun.send("/srv/owner/project");
+  missingRun.send(ENTER); // move to Create session
   missingRun.send(ENTER);
   assert.deepEqual(createsOnPeer(missingRun), [], "an unobserved owner run is never guessed");
   assert.equal(missingRun.texts().join(" ").includes(
@@ -4252,6 +4273,7 @@ test("a missing owner run or a disconnected destination refuses truthfully", () 
   ]));
   disconnected.send(TAB);
   disconnected.send("/srv/owner/project");
+  disconnected.send(ENTER); // move to Create session
   disconnected.send(ENTER);
   assert.deepEqual(createsOnPeer(disconnected), [], "a disconnected destination never falls back to Local");
   const disconnectedTexts = disconnected.texts();
@@ -4278,6 +4300,7 @@ test("a remote submission needs the exact drawn and written form", () => {
   assert.equal(presentation!.workspace, "/srv/owner/project");
 
   // Not written yet: nothing is sent.
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(createsOnPeer(harness), []);
   assert.equal(harness.texts().join(" ").includes(
@@ -4323,6 +4346,7 @@ test("the exact started reply selects the returned run and row, and a late one n
     const drawn = harness.controller.captureCreateFormPresentation();
     assert.ok(drawn !== undefined);
     harness.controller.settleCreateFormRender(drawn!.renderToken);
+    harness.send(ENTER); // move to Create session
     harness.send(ENTER);
     const emitted = createsOnPeer(harness).at(-1);
     assert.ok(emitted !== undefined, "the written remote form submits");
@@ -4363,9 +4387,12 @@ test("the Host line answers only its own drawn geometry and its own option list"
   ], { cols: 48, rows: 14 });
   const shown = harness.controller.captureMousePresentation();
   assert.equal(shown.activateFormHostAt(HOST_VALUE_COLUMN, 1, 48, 14), true,
-    "a press on the drawn Host value cycles the one selection");
-  assert.equal(harness.texts()[1]?.includes("[ Lab Alpha "), true,
-    "the drawn Host line now names the next destination");
+    "a press on the drawn Host value opens the Host list");
+  assert.equal(harness.texts()[0]?.startsWith(" Choose host "), true, JSON.stringify(harness.texts()));
+  assert.equal(shown.activateFormHostAt(HOST_VALUE_COLUMN, 1, 48, 14), false,
+    "the covered Host line is not a target while the list is open");
+  harness.send("\x1b");
+  assert.equal(harness.texts()[1]?.startsWith("> Host        [ Local "), true, "dismissing changes nothing");
   assert.equal(shown.activateFormHostAt(HOST_VALUE_COLUMN, 2, 48, 14), false,
     "a press on the row this render drew as the workspace body never touches the Host line");
   assert.equal(shown.activateFormHostAt(HOST_VALUE_COLUMN, 1, 40, 14), false,
@@ -4407,6 +4434,7 @@ test("an identical redraw keeps the earned receipt and a real change needs a new
   const redrawn = harness.controller.captureCreateFormPresentation();
   assert.equal(redrawn?.renderToken, earned!.renderToken,
     "an identical complete redraw is the same drawn candidate");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.equal(createsOnPeer(harness).length, 1,
     "the earned receipt survives an unrelated repaint and submits once");
@@ -4430,6 +4458,7 @@ test("an identical redraw keeps the earned receipt and a real change needs a new
   assert.notEqual(after?.renderToken, before!.renderToken,
     "a changed owner run mints its own candidate");
   assert.equal(after?.hostRunId, "run-b", "the new candidate names the run it was drawn with");
+  changed.send(ENTER); // move to Create session
   changed.send(ENTER);
   assert.deepEqual(createsOnPeer(changed), [],
     "a changed owner run needs its own written frame before anything is sent");
@@ -4460,6 +4489,7 @@ test("a destination run or connection transition retires the drawn receipt for g
   const revived = runChanged.controller.captureCreateFormPresentation();
   assert.notEqual(revived?.renderToken, written!.renderToken,
     "run A -> B -> A mints a fresh unwritten candidate");
+  runChanged.send(ENTER); // move to Create session
   runChanged.send(ENTER);
   assert.deepEqual(createsOnPeer(runChanged), [],
     "the retired receipt is never submitted again after the run returns");
@@ -4481,6 +4511,7 @@ test("a destination run or connection transition retires the drawn receipt for g
     newFormPeerHost({ id: "lab-a", label: "Lab Alpha", hostRunId: "run-a" }),
   ]));
   reconnected.texts();
+  reconnected.send(ENTER); // move to Create session
   reconnected.send(ENTER);
   assert.deepEqual(createsOnPeer(reconnected), [],
     "a reconnect never reuses the receipt written before the drop");
@@ -4495,6 +4526,7 @@ test("a destination run or connection transition retires the drawn receipt for g
   queued.texts();
   const queuedCandidate = queued.controller.captureCreateFormPresentation();
   assert.equal(queued.controller.settleCreateFormRender(queuedCandidate!.renderToken), true);
+  queued.send(ENTER); // move to Create session
   queued.send(ENTER);
   const submitted = createsOnPeer(queued);
   assert.equal(submitted.length, 1, "the written form submitted exactly once");

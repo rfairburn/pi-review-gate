@@ -2262,6 +2262,30 @@ test("an async provider's snapshot commits only after its probe, with the probed
   }
 });
 
+test("a native catalog ends in the same update that ends its observation", async () => {
+  for (const end of ["resync", "close", "stop"] as const) {
+    const h = harness({ inventory: fixedSource([]), viewerCapabilities: AVAILABILITY_OFFER, owner: nativeOwner().owner });
+    try {
+      await h.viewer.hello;
+      const offered = (await h.viewer.subscribe()).nativeCliTargets;
+      assert.ok(offered !== null && offered.length > 0);
+      const seen: RosterBridgeViewer["projection"][] = [];
+      h.viewer.onProjection((projection) => seen.push(projection));
+      if (end === "resync") await h.viewer.resync();
+      else if (end === "close") {
+        await h.viewerSide.close();
+        await waitFor(() => h.viewer.projection.state !== "current", "the lost channel");
+      } else await h.viewer.stop();
+      assert.ok(seen.some((projection) => projection.state === "stale"), end);
+      for (const projection of seen) {
+        assert.deepEqual(projection.nativeCliTargets, projection.state === "current" ? offered : null, end);
+      }
+    } finally {
+      await h.stop();
+    }
+  }
+});
+
 test("a probe that settles after its subscription was retired never commits the old scope", async () => {
   const probes = deferredProbes();
   const h = harness({

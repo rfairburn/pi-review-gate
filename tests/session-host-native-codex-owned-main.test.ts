@@ -174,6 +174,7 @@ test("a hosting host wires the owned Codex backend factory alongside its launche
     harness.terminal.emitInput("\r");
     harness.terminal.emitInput("\x15");
     harness.terminal.emitInput("/plain/pi/workspace");
+    harness.terminal.emitInput("\r"); // move to Create session
     harness.terminal.emitInput("\r");
     await nextTurn();
     assert.deepEqual(manager.createOptions.at(-1), { workspace: "/plain/pi/workspace" });

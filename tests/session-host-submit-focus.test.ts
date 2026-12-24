@@ -151,6 +151,7 @@ function submitNew(harness: Harness, workspace = "/w"): number {
   harness.send(ENTER); // default selection "New session"
   assert.equal(harness.controller.focus, "form");
   harness.send(workspace);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER); // submit
   const create = harness.sinceActions().find((action) => action.type === "create");
   assert.ok(create?.type === "create", `expected a create request, got ${JSON.stringify(harness.sinceActions())}`);
@@ -325,7 +326,8 @@ test("a remapped submit key (ctrl+s) fences its own repeat/release without claim
   harness.send(ENTER); // open the New form
   assert.equal(harness.controller.focus, "form");
   harness.send("/w"); // a nonempty workspace is required to submit
-  harness.send(KITTY_CTRL_S); // the configured submit key is a deliberate press
+  harness.send(KITTY_CTRL_S); // the configured submit key moves to Create session
+  harness.send(KITTY_CTRL_S); // and is a deliberate press there
   const create = harness.sinceActions().find((action) => action.type === "create");
   assert.ok(create?.type === "create", `expected a create request, got ${JSON.stringify(harness.sinceActions())}`);
   harness.controller.completeCreate(create.requestId, "created");

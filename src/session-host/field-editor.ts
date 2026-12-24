@@ -415,6 +415,11 @@ export class SessionHostTextField {
     return this.editor.isShowingAutocomplete();
   }
 
+  /** Drop a completion list or one still in flight, for a host moving focus elsewhere. */
+  cancelCompletion(): void {
+    if (!this.disposed && !this.settled) this.cancelNativeAutocomplete();
+  }
+
   /** Replace the complete field value through the public native Editor API. Over-limit input is rejected, never truncated. */
   setText(text: string): boolean {
     if (this.disposed || this.settled || typeof text !== "string") return false;

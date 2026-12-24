@@ -65,6 +65,7 @@ import {
   type RosterEntry,
   type SessionRecord,
 } from "./helpers/session-host-native-saved-main-harness";
+import { newFormCreateReady } from "./helpers/session-host-native-new-form-witness";
 
 import { NATIVE_PANE_START, SIDEBAR_COLUMNS, rosterTitleFor, sidebarPaneLines } from "./helpers/session-host-native-roster-witness";
 import { createOwnedDirectory } from "./helpers/session-host-native-windows-harness";
@@ -313,6 +314,11 @@ async function submitWorkspaceOnlyNew(
   "the first genuine keystroke accepts the exact owned folder while New remains open", beforeCompletionEnter.frameRevision);
   assert.equal(getWorkspaceFieldValue(driver.currentText()), accepted,
     "the bordered field body confirms the accepted canonical workspace, including its native trailing slash");
+
+  const beforeCreateFocus = driver.snapshot();
+  driver.pty.write(KEYS.enter);
+  await driver.waitFrame((text) => newFormCreateReady(text, accepted),
+    "Enter moves from the accepted folder to Create session without creating", beforeCreateFocus.frameRevision);
 
   const beforeSubmit = driver.snapshot();
   driver.pty.write(KEYS.enter);

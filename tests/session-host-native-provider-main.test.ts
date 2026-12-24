@@ -98,6 +98,7 @@ async function submitNativeNew(harness: ReturnType<typeof createHarness>, worksp
     await nextTurn();
   }
   harness.terminal.emitInput(workspace);
+  harness.terminal.emitInput(ENTER); // move to Create session
   harness.terminal.emitInput(ENTER);
 }
 
@@ -115,6 +116,7 @@ test("a host with no native hosting injects no launcher and draws no Provider li
 
   harness.terminal.emitInput("\x15");
   harness.terminal.emitInput("/plain/pi/workspace");
+  harness.terminal.emitInput(ENTER); // move to Create session
   harness.terminal.emitInput(ENTER);
   await nextTurn();
   assert.deepEqual(manager.createOptions.at(-1), { workspace: "/plain/pi/workspace" },
@@ -202,6 +204,7 @@ test("a default target selection carries its exact id and a later New still defa
 
   harness.terminal.emitInput("\x15");
   harness.terminal.emitInput("/plain/second");
+  harness.terminal.emitInput(ENTER); // move to Create session
   harness.terminal.emitInput(ENTER);
   await nextTurn();
   assert.deepEqual(manager.createOptions.at(-1), { workspace: "/plain/second" },

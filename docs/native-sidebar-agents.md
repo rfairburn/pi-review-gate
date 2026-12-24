@@ -63,22 +63,24 @@ boundaries; [Development](development.md) owns verification commands.
   only what a connected owner's freshly probed catalog reports when it names that
   owner. An offered choice is an observation, not a grant; the destination
   revalidates it at submission. The terminal form opens on **Path**. Lines are drawn
-  in the order **Host**, **Provider**, the **Workspace** selector, then the workspace
-  fields, and the keyboard ring follows that drawn order: `Shift+Tab` from **Path**
-  reaches **Workspace** and **Provider** when drawn, then **Host**. By default,
-  `Tab` advances or completes a local path and `Enter` submits. If you bind
-  submit to `Tab`, it submits from fields and advances from selectors.
+  in the order **Host**, **Provider**, the **Workspace** selector, the workspace
+  fields, then **Create session**, and the keyboard ring follows that drawn order:
+  `Shift+Tab` from **Path** reaches **Workspace** and **Provider** when drawn, then
+  **Host**. By default, `Tab` advances or completes a local path and `Enter` in a
+  field moves on; `Enter` on **Create session**, or a click on it, creates the session.
   `Up`/`Down` cycle the focused selector (see [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions)).
   Click the **Provider** label to focus it or click its value to cycle.
-  The line appears when the host offers native targets and the pane has room
+  The line appears when the host offers native targets, or while the selection
+  is anything but a confirmed **Pi**, and the pane has room
   above the path editor. Hidden choices cannot be changed by keyboard or mouse.
 - Choosing a native provider for a connected destination needs that owner to advertise
   native kinds, to hold the native owner-create provider, and to describe its catalog as
   freshly probed under `roster-native-availability-v1`. If it does, the form offers
   only its own catalog and one request starts the row there; if it does not — including
   a legacy owner whose configuration-only catalog has unknown availability — no native
-  choice is offered for that destination, and the choice is never carried across
-  destinations or quietly turned into Pi. The product description is
+  choice is offered for that destination. Whenever what the chosen host offers changes,
+  the selection stays if it is still offered, otherwise becomes **Pi** if that host can
+  start Pi, and otherwise has to be chosen; the form says so. The product description is
   [Remote native create and provider names](session-host-alpha.md#remote-native-create-and-provider-names).
 - The native **Path** field accepts exactly the spellings the Pi workspace path
   already accepts, because both go through the host's one existing resolver: a bare
@@ -1634,7 +1636,7 @@ What to expect, and what this does and does not prove:
 - To create a native row: press `Shift+Tab` until **Provider** is focused
   (**Path** → **Workspace**, when drawn → **Provider**), use `Up`/`Down` to reach
   the provider you want, press `Esc` to return to **Path**, enter an existing
-  directory, and submit. The Provider line offers
+  directory, press `Enter` to reach **Create session**, and press `Enter` again. The Provider line offers
   only Pi plus the Claude Code and Codex CLI kinds this host's launch probe finds
   startable, so a provider CLI that is not installed is not offered. With a connected
   **Host** line it offers only that owner's freshly probed native kinds, or no native

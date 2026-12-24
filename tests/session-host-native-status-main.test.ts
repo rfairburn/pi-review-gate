@@ -67,6 +67,7 @@ async function submitPiCreate(harness: Harness, workspace: string): Promise<void
   harness.terminal.emitInput(ENTER); // the selected New session row
   harness.terminal.emitInput("\x15"); // replace any retained draft
   harness.terminal.emitInput(workspace);
+  harness.terminal.emitInput(ENTER); // move to Create session
   harness.terminal.emitInput(ENTER);
   await nextTurn();
 }

@@ -108,6 +108,7 @@ test("New form Workspace: a press after /srv/ then X yields /srv/Xexample", () =
   assert.equal(pressText(harness, WORKSPACE, 5), true, "the written field accepted the caret press");
   harness.send("X");
   assert.equal(rowValue(harness, WORKSPACE), "/srv/Xexample");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const create = harness.actions.find((action) => action.type === "create");
   assert.ok(create !== undefined && "workspace" in create && create.workspace === "/srv/Xexample",
@@ -156,6 +157,7 @@ test("a paste in flight, a pending create, or a closed form refuses; a focused H
 
   const lines = texts(harness);
   const row = rowStarting(lines, WORKSPACE);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER); // local create is now pending
   assert.ok(harness.actions.some((action) => action.type === "create"));
   void texts(harness);
@@ -361,6 +363,7 @@ test("New form: a Workspace text press while Host, Provider, or the Workspace se
   harness.send("\t"); // Host -> Provider
   harness.send("\t"); // Provider -> Workspace
   harness.send("\t"); // Workspace -> Path
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const create = harness.actions.slice(baseline).find((action) => action.type === "create");
   assert.ok(create !== undefined && "workspace" in create && create.workspace === "</srv/Xexample>",

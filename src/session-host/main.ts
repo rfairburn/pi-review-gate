@@ -6230,6 +6230,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           scheduleRedraw();
           return;
         }
+        // The New form's open Host list steps the same way, under the same fences.
+        if (direction !== undefined && presentation !== undefined && reviewSlot !== undefined
+          && pointerMapsWrittenGeneration === pointerGeometryGeneration
+          && reviewPointerMapsAreCurrent(presentation)
+          && presentation.sidebar.scrollFormHostPickerAt?.(
+            mouse.x - reviewSlot.column, mouse.y - reviewSlot.row, reviewSlot.cols, reviewSlot.rows, direction,
+          )) {
+          scheduleRedraw();
+          return;
+        }
         if (formPane === undefined && presentation !== undefined && direction !== undefined
           && presentation.sidebar.scrollRosterAt(
             mouse.x - pane.column,

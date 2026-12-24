@@ -3000,7 +3000,7 @@ test("#790 a managed Claude row keeps idle across /resume, and a refused hook en
     const id = await createClaude(harness);
     sourceFor(harness, id).connection = Object.freeze({ connection: "authenticated" });
     const handlers = harness.hookHandlers.get(id)!;
-    const send = (hook_event_name: "SessionStart" | "SessionEnd" | "UserPromptSubmit", session_id: string, extra: object): void => {
+    const send = (hook_event_name: "SessionStart" | "SessionEnd" | "UserPromptSubmit" | "Stop", session_id: string, extra: object): void => {
       const transcript_path = join(harness.root, `${session_id}.jsonl`);
       writeFileSync(transcript_path, "", { flag: "a" });
       handlers.onEvent(hook({ hook_event_name, session_id, transcript_path, cwd: harness.workspace, ...extra }));
@@ -3021,6 +3021,18 @@ test("#790 a managed Claude row keeps idle across /resume, and a refused hook en
     send("SessionEnd", UUID_C, { reason: "resume" });
     assert.deepEqual(status(), [false, false]);
     send("UserPromptSubmit", UUID_D, { prompt_id: "p-d" });
+    assert.deepEqual(status(), [null, null]);
+
+    // The manager refuses a /branch start here, and that ends the claim as well.
+    send("SessionStart", UUID_B, { source: "resume" });
+    send("UserPromptSubmit", UUID_B, { prompt_id: "p-b" });
+    send("Stop", UUID_B, { prompt_id: "p-b" });
+    appendFileSync(join(harness.root, `${UUID_B}.jsonl`), `${JSON.stringify({ type: "system", subtype: "stop_hook_summary",
+      sessionId: UUID_B, isSidechain: false, preventedContinuation: false, hookErrors: [], failedHookErrorIndexes: [], uuid: "end-b" })}\n`);
+    await until(() => status()[0] === false, "the turn settles");
+    send("SessionEnd", UUID_B, { reason: "resume" });
+    assert.deepEqual(status(), [false, false]);
+    send("SessionStart", UUID_D, { source: "fork" });
     assert.deepEqual(status(), [null, null]);
   }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
 });

@@ -878,6 +878,43 @@ test("#790 restoration: an in-pane /resume from a restored idle row stays idle, 
   h.controller.dispose();
 });
 
+test("#790 relay order decides which /resume boundary is current", async () => {
+  const workspace = await makeWorkspace();
+  const at = (h: Harness, session_id: string) => ({ session_id, cwd: workspace, transcript_path: path.join(h.dir, `${session_id}.jsonl`) });
+  const third = "33333333-3333-4333-8333-333333333333";
+
+  // A start left over from a conversation already departed arrives last: not idle.
+  const h = await createHarness({ workspace });
+  h.controller.observeOwnedStartup();
+  h.hook("SessionStart", { ...at(h, SESSION), source: "startup", relayStartedAtMs: 1 });
+  h.hook("SessionEnd", { ...at(h, SESSION), reason: "resume", relayStartedAtMs: 2 });
+  h.hook("SessionStart", { ...at(h, third), source: "resume", relayStartedAtMs: 5 });
+  assert.equal(h.latest().busy, false);
+  h.hook("SessionStart", { ...at(h, OTHER_SESSION), source: "resume", relayStartedAtMs: 3 });
+  assert.equal(h.latest().busy, null);
+  h.controller.dispose();
+
+  // An earlier visit's end arrives after this visit compacted: the turn stays running.
+  const back = await createHarness({ workspace });
+  back.hook("SessionStart", { ...at(back, SESSION), source: "resume", relayStartedAtMs: 5 });
+  back.hook("SessionStart", { ...at(back, SESSION), source: "compact", relayStartedAtMs: 6 });
+  back.hook("UserPromptSubmit", { ...at(back, SESSION), prompt_id: "prompt-1", relayStartedAtMs: 7 });
+  back.hook("SessionEnd", { ...at(back, SESSION), reason: "resume", prompt_id: "resume-command", relayStartedAtMs: 2 });
+  assert.equal(back.latest().busy, true);
+  back.controller.dispose();
+});
+
+test("#790 a subagent's question after a lost /resume start withdraws idle and input none", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  h.hook("SessionStart", { source: "startup" });
+  h.hook("SessionEnd", { reason: "resume" });
+  assert.deepEqual([h.latest().busy, h.latest().pendingInput], [false, false]);
+  h.hook("PreToolUse", { agent_id: "agent-1", tool_name: "AskUserQuestion", tool_use_id: "q1" });
+  assert.deepEqual([h.latest().busy, h.latest().pendingInput], [null, null]);
+  h.controller.dispose();
+});
+
 test("foreign: with a promptless Stop, a summary tagged for an older prompt neither anchors the window nor blocks this turn's own summary", async () => {
   const received: NativeClaudeWatchHandlers[] = [];
   const h = await createHarness({ watchFile: manualWatch(received) });

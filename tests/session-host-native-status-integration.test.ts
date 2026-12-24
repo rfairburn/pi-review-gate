@@ -1053,6 +1053,12 @@ for (const warm of [false, true]) {
       await hook(launched, "SessionStart", { source: "resume", prompt_id: "resume-command-2" });
       assertIdle(harness.view(id));
       await turn(launched, "back");
+
+      // Rows after /clear keep the launch session too, so its turns settle the same way.
+      const cleared = { session: "77777777-7777-4777-8777-777777777777", path: transcriptFile(harness, "cleared.jsonl") };
+      await hook(launched, "SessionEnd", { reason: "clear", prompt_id: "clear-command" });
+      await hook(cleared, "SessionStart", { source: "clear", prompt_id: "clear-command" });
+      await turn(cleared, "after-clear");
     } finally {
       await harness.dispose();
     }
@@ -1101,8 +1107,9 @@ async function claudeCompactionTurn(harness: Harness, idle: boolean, keyFirstPro
 // After an in-pane /resume the provider's rows keep the launch session in `session_id` (#790).
 for (const [idle, launchSession] of [[false, {}], [true, {}], [true, { session_id: OTHER_COMPACT_SESSION }]] as const) {
   const summaryRow = compactRow({ ...compactSummary, ...launchSession });
+  const boundaryRow = compactRow({ ...JSON.parse(compactBoundary) as object, ...launchSession });
   test(`#770 auto-compaction preserves the observed ${idle ? "transcript-confirmed idle" : "running Read"} foreground${
-    "session_id" in launchSession ? " of an in-pane resumed conversation" : ""}`, async () => {
+    "session_id" in launchSession ? " with an in-pane resumed conversation's row fields" : ""}`, async () => {
     const harness = await makeHarness();
     try {
       const turn = await claudeCompactionTurn(harness, idle);
@@ -1122,7 +1129,7 @@ for (const [idle, launchSession] of [[false, {}], [true, {}], [true, { session_i
       const result = idle ? "" : compactRow({ type: "user", message: {
         role: "user", content: [{ type: "tool_result", tool_use_id: "read-1", content: SECRET_TOOL_INPUT }],
       } });
-      appendFileSync(turn.transcript, `${result}${compactBoundary}${compactRow({
+      appendFileSync(turn.transcript, `${result}${boundaryRow}${compactRow({
         type: "attachment", attachment: { type: "compact_file_reference" },
       })}`);
       if (idle) {

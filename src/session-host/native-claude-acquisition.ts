@@ -63,9 +63,10 @@
  *    unreadable or covered-only-partly transcript, and a start sitting on recorded
  *    work all publish nothing. An in-pane `/resume` is different: a row already known
  *    idle with nothing pending stays so across that boundary, because no turn is
- *    running in this process whichever conversation it now holds (#790). A brand-new provider process states its own empty
- *    background set: those zeros are observed, never reconstructed, and every
- *    later membership fact replaces or withdraws them on its own evidence.
+ *    running in this process whichever conversation it now holds (#790). A brand-new
+ *    provider process states its own empty background set: those zeros are observed,
+ *    never reconstructed, and every later membership fact replaces or withdraws them
+ *    on its own evidence.
  * 1c. A question request the hook lane never closed. `PreToolUse` for
  *    `AskUserQuestion` opens a request, `Post*` closes it, but a DECLINED or
  *    cancelled question can bypass the Post hook entirely and strand the row as
@@ -962,6 +963,8 @@ export class NativeClaudeAcquisitionController {
   #boundIdentity: string | null = null;
   /** Existing relay start stamp of this binding's proved root resume, if orderable. */
   #resumeRelayStartedAtMs: number | undefined;
+  /** Newest relay start among this run's root starts. It outlives every scope reset. */
+  #newestRootStartAt: number | undefined;
   /** True after an authenticated lane loss until the bound conversation is named again. */
   #identitySuspended = false;
   /**
@@ -1516,13 +1519,18 @@ export class NativeClaudeAcquisitionController {
     // the session, prompt, or scope it positively observed is not evidence for
     // anything, so it may not publish counts, rebind the transcript, retire an
     // armed terminal read, or arm a new one.
+    const relayStart = validRelayStart(event.relayStartedAtMs);
     let reduction = this.#reducer.reduce(event, ownsChildSource,
       compaction !== undefined ? "proved-auto" : compactSuperseded ? "superseded"
-        : compactSession !== null ? "same-binding" : "none");
+        : compactSession !== null ? "same-binding" : "none",
+      relayStart !== undefined && this.#newestRootStartAt !== undefined && relayStart < this.#newestRootStartAt);
     if (reduction.outcome === "ignored" && STALE_REDUCTION_REASONS.has(reduction.reason)) {
       // Refused work still ends an idle claim held for a `/resume` start.
       if (reduction.reason === "scope-closed") this.#emit();
       return;
+    }
+    if (isRoot && hookEventName === "SessionStart" && relayStart !== undefined) {
+      this.#newestRootStartAt = Math.max(this.#newestRootStartAt ?? 0, relayStart);
     }
 
     // A definitive failed close the reducer ACCEPTED for one owned, keyed child
@@ -1838,13 +1846,12 @@ export class NativeClaudeAcquisitionController {
 
   /**
    * The owner refused this authenticated hook before it could be observed here. It
-   * is evidence for nothing, except that a refused root start or root work means the
-   * start an idle `/resume` is waiting for is not coming (#790).
+   * is evidence for nothing, except that it can end an idle claim still waiting for
+   * its `/resume` start (#790).
    */
   noteRefusedHook(event: NativeHookEvent): void {
-    if (this.#disposed || !isRecord(event) || event.backend !== this.#backend || event.agent_id !== undefined) return;
-    if (event.hook_event_name !== "SessionStart" && !ADOPTABLE_EVENTS.has(event.hook_event_name)) return;
-    if (this.#reducer.releaseResumeIdle()) this.#emit();
+    if (this.#disposed || !isRecord(event) || event.backend !== this.#backend) return;
+    if (this.#reducer.releaseResumeIdle({ ...event })) this.#emit();
   }
 
   /**

@@ -1,7 +1,7 @@
 - Keep a Claude Code session's status right after `/resume` is typed in it.
 
   An idle session now stays `idle` with input `none` when you switch
-  conversations. It used to show `unknown` until a later turn ended. A session
+  conversations. It used to show `unknown` until the next prompt. A session
   that was running, waiting, or `unknown` is still never shown as idle because
   of the switch.
 

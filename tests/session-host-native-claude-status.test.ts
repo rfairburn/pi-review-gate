@@ -1405,6 +1405,23 @@ test("#790 a /resume never idles a row that was running, waiting, or unknown", (
   }
 });
 
+test("#790 a boundary hook older than the newest root start neither carries idle nor ends the live turn", () => {
+  const late = (reducer: NativeClaudeStatusReducer, event: ReturnType<typeof hook>) => reducer.reduce(event, true, "none", true);
+  const idle = new NativeClaudeStatusReducer();
+  idle.observeOwnedStartup();
+  idle.reduce(hook("SessionStart", { source: "startup" }));
+  inPaneResume(idle);
+  // The start of a conversation the process already left, delivered last.
+  assert.equal(snapshotOf(late(idle, hook("SessionStart", { session_id: "session-between", source: "resume" }))).busy, null);
+
+  const running = new NativeClaudeStatusReducer();
+  running.reduce(hook("SessionStart", { source: "resume" }));
+  running.reduce(hook("UserPromptSubmit", { prompt_id: "p1" }));
+  // The end of an earlier visit to this same conversation.
+  expectOutcome(late(running, hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" })), "ignored", "stale-prompt");
+  assert.equal(running.snapshot().busy, true);
+});
+
 test("#790 the idle claim held for a /resume start ends with any other boundary or root work", () => {
   const held = (): NativeClaudeStatusReducer => {
     const reducer = new NativeClaudeStatusReducer();
@@ -1418,10 +1435,13 @@ test("#790 the idle claim held for a /resume start ends with any other boundary 
     hook("UserPromptSubmit", { session_id: OTHER_SESSION, prompt_id: "p2" }),
     hook("PreToolUse", { tool_name: "Bash", tool_use_id: "t1" }),
     hook("UserPromptSubmit", { session_id: undefined }),
+    questionOpen("q1", { agent_id: "agent-1" }),
+    questionOpen("q1", { agent_id: "agent-1", session_id: OTHER_SESSION }),
+    hook("PreToolUse", { agent_id: "agent-1", tool_name: undefined, tool_use_id: "t1" }),
   ]) {
     const reducer = held();
     reducer.reduce(event);
-    assert.equal(reducer.snapshot().busy, null, "the start may have been lost");
+    expectUnknown(reducer.snapshot());
     const late = snapshotOf(reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source: "resume" })));
     assert.equal(late.busy, null, "and a later start cannot restore the claim");
   }

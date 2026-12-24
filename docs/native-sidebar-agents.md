@@ -439,9 +439,10 @@ host owns, asked to resume exactly one conversation:
   **Retry** could safely try that row, the host retries it in the background about
   every 5 seconds inside the same 45-second startup window. It holds up no other
   row and never takes focus or opens the row. The automatic attempts end once the
-  session proves its saved conversation, when you retry, stop, or remove the row,
-  when you typed into the restored session before it exited, and at Quit. If it
-  cannot recover, manual **Retry** remains.
+  session proves its saved conversation, when your own **Retry** starts one, when
+  you stop or remove the row, when you typed into the restored session before it
+  exited, and at Quit. A conversation that two rows remember is never retried
+  automatically. If it cannot recover, manual **Retry** remains.
   Each startup read is judged against what the host observed immediately before
   that read's own spawn, so ordinary churn no longer refuses a saved row: Claude's
   one-time config normalization during the first POSIX inventory is answered by an

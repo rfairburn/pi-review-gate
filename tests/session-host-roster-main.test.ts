@@ -4446,9 +4446,12 @@ test("#922 two remembered slots of one Codex conversation start it once", async 
     entries: (ws) => [codexEntry(ws), { ...codexEntry(ws), slotId: "codex-b" }],
   });
   try {
-    await host.step(5_000);
-    assert.equal(host.manager.createCallCount, 1);
+    host.manager.proveNativeConversation("row-1", CODEX_UUID);
+    host.manager.exitRow("row-1");
+    for (let i = 0; i < 9; i += 1) await host.step(5_000);
+    assert.equal(host.manager.createCallCount, 1, "closing one never lets the other reopen it by itself");
     assert.deepEqual(host.slots().map((entry) => entry.slotId), ["codex-slot", "codex-b"], "both slots are kept");
+    assert.deepEqual(recoveryFacts(host).map((fact) => (fact as unknown[])[2]), ["resume", "retry"]);
   } finally {
     await host.close();
   }
@@ -4512,5 +4515,28 @@ test("#922 every Claude restore reason fits the line a paired viewer is sent", a
       await host.close();
       t.mock.reset();
     }
+  }
+});
+
+test("#922 a session that already exited is a failure even while its process is still settling", async (t) => {
+  const host = await recoveryHost(t, "settling-exit", {
+    entries: (ws) => [codexEntry(ws)],
+    prepare: (manager) => { manager.nextNativeLaunchRefused = true; },
+  });
+  const { manager } = host;
+  try {
+    const pending = host.recover("row-1");
+    await host.settle();
+    manager.views[0] = { ...manager.views[0]!, lifecycle: "exited", hasLiveProcess: true };
+    manager.onChange?.("row-2");
+    await host.step(5_000);
+    assert.deepEqual(await pending, { kind: "failed" });
+    manager.exitRow("row-2");
+    await host.settle();
+    const row = host.service.readInventorySnapshot()?.rows[0];
+    assert.deepEqual([row?.recovery, row?.recoveryReason],
+      ["retry", "Codex did not reopen the saved conversation; the slot was kept"]);
+  } finally {
+    await host.close();
   }
 });

@@ -4238,6 +4238,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         nativeSession: null,
         rosterSlotId: record.slotId,
         recovery: "retry" as const,
+        recoveryReason: record.unavailableReason,
       })];
     });
   }
@@ -7426,7 +7427,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       };
       if (await awaitRowReadiness(id, undefined, readiness) !== "ready" || readiness() !== "ready") {
         // Still running, for example at a sign-in or trust prompt: neither outcome is known.
-        if (owner.list().find((entry) => entry.id === id)?.hasLiveProcess === true) {
+        const waiting = owner.list().find((entry) => entry.id === id);
+        if (waiting?.hasLiveProcess === true && (waiting.lifecycle === "alive" || waiting.lifecycle === "starting")) {
           return fail("unknown", `${provider} has not confirmed the saved conversation yet; check its card`, false);
         }
         return fail("failed", `${provider} did not reopen the saved conversation; the slot was kept`);
@@ -7480,6 +7482,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       const slot = roster.getLocal(slotId);
       if (owner === undefined || shutdownRequested || slot === undefined
         || savedIdentity(slot) !== identity || performance.now() >= deadline) return;
+      // Another slot remembers the same conversation, and may be where a user just closed it.
+      if (roster.localRecords().some((other) => other !== slot && other.backend === slot.backend
+        && savedIdentity(other) === identity)) return;
       let itemId: string | undefined;
       try {
         const view = slot.rowId === undefined ? undefined : owner.list().find((entry) => entry.id === slot.rowId);

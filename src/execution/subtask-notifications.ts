@@ -37,6 +37,7 @@ import {
   type BackgroundTaskState,
 } from "./task-state";
 import { executorDisplayLabel } from "./subtask-widget";
+import { movedModelStatus } from "./model-selection";
 import { isWorkerReviewEvidenceWarning } from "./review-evidence-warning";
 
 // ── Wake policy types ────────────────────────────────────────────────────────
@@ -374,6 +375,8 @@ export function formatExecutionEvent(
     "",
     `Task: ${task.taskId} · ${title} · ${task.state}`,
   ];
+  const movedModel = movedModelStatus(task);
+  if (movedModel) lines.push(`Model: ${movedModel}`);
   // Method/fallback warnings are durable outcome content, not optional
   // notices or passive activity. Preserve every retained actual-use warning
   // for both UI and model delivery, even in quiet mode.
@@ -493,6 +496,8 @@ export function formatWatchEvent(inspections: SubtaskWatchInspectionSnapshot[], 
       const lastAt = lastActivity?.at ?? task.updatedAt;
       const live = task.liveControl;
       lines.push(`- ${task.taskId} · ${task.definition.title} · ${task.state} · ${executorDisplayLabel(task, config, inspection.kind)}`);
+      const movedModel = movedModelStatus(task);
+      if (movedModel) lines.push(`  model: ${movedModel}`);
       lines.push(`  elapsed ${formatElapsed(task.timing.totalMs)}; last recorded activity ${formatElapsedSince(lastAt, now)}; controls: inspect yes, steer yes (live ${live?.steer === true ? "yes" : "no"}), interrupt ${isInterruptibleTaskState(task.state) ? "yes" : "no"}`);
       lines.push(lastActivity
         ? `  recent: ${lastActivity.phase} · ${clipActivity(lastActivity.message, 240)}`

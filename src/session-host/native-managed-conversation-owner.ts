@@ -11,8 +11,8 @@
  *   canonical shared handler (admission, duplicate fence, effect guards);
  * - {@linkcode readPersistedReviewGateSnapshot} and
  *   {@linkcode resolveNativeWorkerToolCeiling}: one fresh saved-settings
- *   snapshot and the parent tool ceiling computed from it, per Start and per
- *   Add. MCP, extension, and codemode names need a running Pi, so the ceiling
+ *   snapshot and the parent tool ceiling computed from it, per Start, Add, and
+ *   Models. MCP, extension, and codemode names need a running Pi, so the ceiling
  *   carries a launch tool rule for them that the Pi worker resolves (#1208).
  *
  * One owner serves one run, never a registry. The host constructs it with the
@@ -29,7 +29,7 @@
  *
  * Settings. The manager starts from ONE strict saved settings read taken when
  * it is constructed; a disabled or unavailable read fails construction, so
- * nothing restores or is exposed. Each admitted Start or Add then reads the
+ * nothing restores or is exposed. Each admitted Start, Add, or Models then reads the
  * saved settings again and computes its parent tool ceiling from that same
  * read. A disabled, unavailable, or refused read refuses the call before the
  * handler and leaves the current settings in place. A successful read becomes
@@ -50,7 +50,7 @@
  * the path is never written to settings or durable records.
  *
  * Exposure. Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge,
- * and MarkClean, plus Watch only as described below. Add tops off only a group this owner's
+ * MarkClean, and Models, plus Watch only as described below. Add tops off only a group this owner's
  * manager holds (the canonical handler resolves it there), fenced by the lane
  * like Start. Continue and Steer likewise resolve only tasks this owner's
  * manager holds: Continue is fenced by the lane at each admission recheck and
@@ -110,7 +110,7 @@ import { readPersistedReviewGateSnapshot, type PersistedReviewGateSource } from 
 
 /** The shared actions this owner binds and offers on its lane (the host lane's pre-proof catalog lists the same set). */
 const OWNER_ACTIONS: readonly SharedManagedToolAction[] = Object.freeze([
-  "start", "add", "inspect", "continue", "steer", "interrupt", "force_merge", "mark_clean",
+  "start", "add", "inspect", "continue", "steer", "interrupt", "force_merge", "mark_clean", "models",
 ]);
 /**
  * The same set plus the one-shot Watch, for an owner with a run-bound delivery
@@ -252,7 +252,7 @@ export function createNativeManagedConversationOwner(options: NativeManagedConve
     },
   });
 
-  /** One fresh saved settings read and the ceiling from that same read, or undefined (refuses the Start or Add). */
+  /** One fresh saved settings read and the ceiling from that same read, or undefined (refuses the Start, Add, or Models). */
   const readStartSettings = (): ManagedStartSettings | undefined => {
     const snapshot = readPersistedReviewGateSnapshot(settings);
     if (snapshot.status !== "available") return undefined;

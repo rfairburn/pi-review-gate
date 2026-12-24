@@ -48,6 +48,7 @@ import {
   BROWSER_PERMISSION_FIELDS,
   DEFAULT_CONFIG,
   DEFAULT_DEFERRED_PI_TOOLS,
+  subtaskModelSelectionEnabled,
   DEFAULT_EXECUTION_RETRY_POLICY,
   DEFAULT_MAX_WORKERS,
   DEFAULT_SUBTASK_NOTIFICATION_MODE,
@@ -121,8 +122,11 @@ import { isToolProtectionDiscoveryLoaderExempt, type ToolProtectionConfig } from
  * Version 3 adds the operator-override fields (`toolProtection.allowOverrides`,
  * `toolProtection.overrideTimeoutMs`) to the closed `toolProtection` schema of
  * both payloads, again as required fields (issue #1129).
+ *
+ * Version 4 adds the required `execution.subtaskModelSelection` field to both
+ * payloads (issue #673).
  */
-export const REMOTE_REVIEW_SETTINGS_DATA_VERSION = 3;
+export const REMOTE_REVIEW_SETTINGS_DATA_VERSION = 4;
 
 /** A rejected/undecodable remote settings payload (never a UI or save result). */
 export class RemoteReviewSettingsDataError extends Error {
@@ -224,6 +228,7 @@ export interface RemoteReviewSettingsSaveIntent {
   retryPolicy: ExecutionRetryPolicy;
   subtaskNotifications: SubtaskNotificationMode;
   deferredPiTools: boolean;
+  subtaskModelSelection: boolean;
   subtasksViewExpanded: boolean;
   showSubtaskTaskIds: boolean;
   scheduledTasks: ScheduledTaskCatalog;
@@ -307,6 +312,7 @@ export function projectRemoteReviewSettingsOpening(config: ReviewGateConfig): Re
       retryPolicy: cloneRetryPolicy(execution?.retryPolicy ?? DEFAULT_EXECUTION_RETRY_POLICY),
       subtaskNotifications: execution?.subtaskNotifications ?? DEFAULT_SUBTASK_NOTIFICATION_MODE,
       deferredPiTools: execution?.deferredPiTools ?? DEFAULT_DEFERRED_PI_TOOLS,
+      subtaskModelSelection: subtaskModelSelectionEnabled(config),
     },
     scheduledTasks: projectScheduledTasks(config.scheduledTasks ?? {}),
     ui: {
@@ -492,6 +498,7 @@ export function encodeRemoteReviewSettingsSaveIntent(staged: StagedPersistedSave
     retryPolicy: cloneRetryPolicy(selection.retryPolicy),
     subtaskNotifications: selection.subtaskNotifications,
     deferredPiTools: required(selection.deferredPiTools, "staged deferred Pi tools"),
+    subtaskModelSelection: required(selection.subtaskModelSelection, "staged subtask model selection"),
     subtasksViewExpanded: selection.subtasksViewExpanded,
     showSubtaskTaskIds: required(selection.showSubtaskTaskIds, "staged subtask id display"),
     scheduledTasks: projectScheduledTasks(required(selection.scheduledTasks, "staged scheduled tasks")),
@@ -643,6 +650,7 @@ export function decodeRemoteReviewSettingsSaveIntent(
       retryPolicy: readRetryPolicy(requiredValue(intent.retryPolicy, "retryPolicy")),
       subtaskNotifications: requiredValue(intent.subtaskNotifications, "subtaskNotifications"),
       deferredPiTools: requiredValue(intent.deferredPiTools, "deferredPiTools"),
+      subtaskModelSelection: requiredValue(intent.subtaskModelSelection, "subtaskModelSelection"),
     },
   }).execution!);
 
@@ -775,6 +783,7 @@ export function decodeRemoteReviewSettingsSaveIntent(
     retryPolicy: cloneRetryPolicy(execution.retryPolicy!),
     subtaskNotifications: execution.subtaskNotifications!,
     deferredPiTools: execution.deferredPiTools,
+    subtaskModelSelection: execution.subtaskModelSelection!,
     subtasksViewExpanded: ui.subtasksViewExpanded!,
     showSubtaskTaskIds: ui.showSubtaskTaskIds!,
     scheduledTasks: cloneScheduledTaskCatalog(scheduledTasks),
@@ -1150,6 +1159,7 @@ const INTENT_FIELDS = [
   "retryPolicy",
   "subtaskNotifications",
   "deferredPiTools",
+  "subtaskModelSelection",
   "subtasksViewExpanded",
   "showSubtaskTaskIds",
   "scheduledTasks",

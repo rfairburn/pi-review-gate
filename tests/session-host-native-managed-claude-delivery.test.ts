@@ -792,7 +792,7 @@ test("end to end: an admitted Claude task's canonical completion reaches only it
   // Start request: the sink belongs to the run, never to either request.
   const acquiring = new AbortController();
   const listed = await endpoint.listTools({ signal: acquiring.signal });
-  assert.deepEqual(listed.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+  assert.deepEqual(listed.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   acquiring.abort();
   const starting = new AbortController();
   const started = await endpoint.callTool({ name: "SubtasksStart", arguments: { tasks: [queuedTask("claude completion")] }, signal: starting.signal });
@@ -1509,7 +1509,7 @@ test("Claude Watch: only the exact current run with its current inbox sender lis
   await refused("another conversation's sender");
   const current = senderFor(inbox, SESSION_A);
   senders.set("row-a", current.sender);
-  assert.deepEqual(await names(), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+  assert.deepEqual(await names(), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   const ok = await watch("1h");
   assert.equal(ok?.isError, false, text(ok));
   const dueAt = armedWatches(manager).get(executionId)!.subscription.dueAt;

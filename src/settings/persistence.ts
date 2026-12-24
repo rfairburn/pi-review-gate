@@ -87,6 +87,8 @@ export interface ReviewSettingsSelection {
   retryPolicy: ExecutionRetryPolicy;
   subtaskNotifications: SubtaskNotificationMode;
   deferredPiTools?: boolean;
+  /** #673: a caller that never stages it leaves an existing stored value untouched. */
+  subtaskModelSelection?: boolean;
   subtasksViewExpanded: boolean;
   /**
    * #229: show the redundant owning-task ID prefix on subtask activity lines.
@@ -244,6 +246,7 @@ function applyStagedSelectionFields(parsed: Record<string, unknown>, selection: 
   execution.subtaskNotifications = selection.subtaskNotifications;
   execution.deferredPiTools = selection.deferredPiTools
     ?? (typeof execution.deferredPiTools === "boolean" ? execution.deferredPiTools : true);
+  if (selection.subtaskModelSelection !== undefined) execution.subtaskModelSelection = selection.subtaskModelSelection;
   delete execution.parallelEnabled;
   parsed.execution = execution;
   const review = isRecord(parsed.review) ? { ...parsed.review } : {};

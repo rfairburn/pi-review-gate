@@ -477,7 +477,7 @@ test("SubtasksStart forwards the workspace target through the real tool entrypoi
     registerTool(tool: Record<string, any>) { tools.push(tool); },
     registerCommand() {},
     setToolActive() {},
-    getActiveTools: () => ["read", "bash", "SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"],
+    getActiveTools: () => ["read", "bash", "SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"],
   };
   const manager = new ExecutionToolManager({
     pi,

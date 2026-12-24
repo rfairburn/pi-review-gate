@@ -621,6 +621,36 @@ test("subtask notification mode is staged and saved with quiet as the default", 
   assert.equal(config.execution?.subtaskNotifications, "noisy");
 });
 
+test("#673 subtask model selection defaults off and is staged, saved, and applied for the session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-review-settings-subtask-models-"));
+  const configPath = join(dir, "review-gate.json");
+  await writeFile(configPath, JSON.stringify({ enabled: true, review: { activeReviewers: [] }, execution: {} }), "utf8");
+  const load = async () => normalizeConfig(JSON.parse(await readFile(configPath, "utf8")));
+  const toggle = async (config: Awaited<ReturnType<typeof load>>, from: "On" | "Off", finish: string | undefined) => {
+    const registered = commandHarness();
+    registerReviewSettings({ pi: registered.pi, config, configPath });
+    await registered.handler("", contextWithSelections([
+      rootSubtasksRow("Quiet", "Collapsed", "hidden", from),
+      subtasksSubmenuRow("Subtask model selection", from),
+      "Back",
+      finish,
+    ]));
+  };
+
+  const config = await load();
+  assert.equal(config.execution?.subtaskModelSelection, undefined, "no stored key means off");
+  await toggle(config, "Off", "Save changes");
+  assert.equal(JSON.parse(await readFile(configPath, "utf8")).execution.subtaskModelSelection, true);
+  assert.equal(config.execution?.subtaskModelSelection, true, "the live config carries the saved choice");
+
+  const session = await load();
+  const before = await readFile(configPath, "utf8");
+  await toggle(session, "On", undefined);
+  assert.equal(session.execution?.subtaskModelSelection, false, "Escape applies the staged choice to the session");
+  assert.equal(await readFile(configPath, "utf8"), before, "Escape never writes the settings file");
+  assert.throws(() => normalizeConfig({ execution: { subtaskModelSelection: "yes" } }), /execution\.subtaskModelSelection must be a boolean/);
+});
+
 test("the three subtask controls group under one root Subtasks row with Save, session Escape, and Cancel unchanged", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-settings-subtasks-group-"));
   const configPath = join(dir, "review-gate.json");
@@ -665,8 +695,8 @@ test("the three subtask controls group under one root Subtasks row with Save, se
   const submenu = menus.find((menu) => menu.title === "Subtasks")!;
   assert.deepEqual(
     submenu.options.map((row) => row.split(/\s{2,}/)[0]),
-    ["Subtask notifications", "Subtasks view", "Subtask task IDs", "Back"],
-    "the submenu exposes the same three controls",
+    ["Subtask notifications", "Subtasks view", "Subtask task IDs", "Subtask model selection", "Back"],
+    "the submenu exposes the same three controls, then model selection",
   );
   assertAlignedValueColumn(submenu.options.slice(0, SUBTASKS_SUBMENU_LABELS.length), SUBTASKS_SUBMENU_LABELS);
   assert.equal(await readFile(configPath, "utf8"), original, "Back then Cancel writes nothing");
@@ -2217,19 +2247,20 @@ function retentionSubmenuRow(label: typeof RETENTION_SUBMENU_LABELS[number], val
   return alignedTestRow(label, value, RETENTION_SUBMENU_LABELS);
 }
 
-const SUBTASKS_SUBMENU_LABELS = ["Subtask notifications", "Subtasks view", "Subtask task IDs"] as const;
+const SUBTASKS_SUBMENU_LABELS = ["Subtask notifications", "Subtasks view", "Subtask task IDs", "Subtask model selection"] as const;
 
 function subtasksSubmenuRow(label: typeof SUBTASKS_SUBMENU_LABELS[number], value: string): string {
   return alignedTestRow(label, value, SUBTASKS_SUBMENU_LABELS);
 }
 
-/** The grouped root **Subtasks** row for the three staged values (issue #659). */
+/** The grouped root **Subtasks** row for its staged values (issue #659). */
 function rootSubtasksRow(
   notifications: "Quiet" | "Noisy",
   view: "Expanded" | "Collapsed",
   taskIds: "shown" | "hidden",
+  modelSelection: "On" | "Off" = "Off",
 ): string {
-  return rootSettingsRow("Subtasks", `${notifications} · ${view} · IDs ${taskIds}`);
+  return rootSettingsRow("Subtasks", `${notifications} · ${view} · IDs ${taskIds} · model selection ${modelSelection}`);
 }
 
 function alignedTestRow(label: string, value: string, labels: readonly string[]): string {

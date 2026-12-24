@@ -24,7 +24,7 @@
  * its exposure, pool, policy, and owner-scope checks and immediately before
  * entering the handler. Withholding a result afterwards is NOT cancellation,
  * so an action is offered on the lane only when the lane is re-proved before
- * each effect: Watch and Steer commit synchronously after admission, and
+ * each effect: Watch, Steer, and Models finish synchronously after admission, and
  * Start, Add, Inspect, Continue, Interrupt, ForceMerge, and MarkClean carry
  * the lane's own `isCurrent`/`signal` into the controller as the canonical
  * effect guard, which re-checks it before each effect that follows an await
@@ -49,7 +49,7 @@
  * - Start admits the raw snapshot's `toolCallFingerprint` as its identity, and
  *   only when no identical Start is active (the manager's `startLiveness`) or
  *   still in flight through this delegate for the same manager;
- * - an admitted Start or Add carries exactly one fresh settings read
+ * - an admitted Start, Add, or Models carries exactly one fresh settings read
  *   (review-gate configuration plus parent tool ceiling) taken at that
  *   admission from the scope's trusted `readStartSettings`; when the owner
  *   cannot supply one, the call is refused before the handler and the
@@ -113,6 +113,9 @@ export type NativeManagedToolManager = Pick<ExecutionToolManager, "sharedManaged
  * reattachment bundle stays refused by the canonical boundary before the
  * controller, and an admitted continuation is saved and pumped as on Pi.
  *
+ * Models (#673) reads the owner's settings and counts synchronously after
+ * admission, with no await, and starts nothing of its own.
+ *
  * Interrupt, ForceMerge, and MarkClean likewise act only on the owner's own
  * manager: Interrupt and ForceMerge resolve tasks that manager holds (neither
  * takes a bundle), and MarkClean (no arguments) validates and clears only
@@ -122,7 +125,7 @@ export type NativeManagedToolManager = Pick<ExecutionToolManager, "sharedManaged
  * nothing new behind (ForceMerge: its recorded command fails durably).
  */
 export const NATIVE_LANE_FENCED_ACTIONS: readonly SharedManagedToolAction[] = Object.freeze([
-  "start", "add", "inspect", "watch", "continue", "steer", "interrupt", "force_merge", "mark_clean",
+  "start", "add", "inspect", "watch", "continue", "steer", "interrupt", "force_merge", "mark_clean", "models",
 ]);
 
 /** The exact lane identity a scope was resolved for, echoed back by the resolver. */
@@ -167,9 +170,9 @@ export interface NativeManagedToolScope {
    */
   readonly actions: readonly SharedManagedToolAction[];
   /**
-   * Read only for Start and Add: the trusted owner's synchronous settings read
+   * Read only for Start, Add, and Models: the trusted owner's synchronous settings read
    * for this exact lane identity (see {@linkcode NativeManagedStartSettingsReader}).
-   * Without a callable reader neither Start nor Add is offered on the lane
+   * Without a callable reader none of the three is offered on the lane
    * (never listed, and a call is answered as not exposed); the scope's other
    * actions are unaffected and never invoke it.
    */
@@ -177,12 +180,12 @@ export interface NativeManagedToolScope {
 }
 
 /**
- * Trusted, synchronous settings read for one owner identity, used by Start and
- * Add admission only. The delegate calls it exactly once per Start that its
- * admission actually admits (after the duplicate check) and once per Add that
- * its admission reaches, never for discovery, a refused admission, or any other
+ * Trusted, synchronous settings read for one owner identity, used by Start,
+ * Add, and Models admission only. The delegate calls it exactly once per Start
+ * that its admission actually admits (after the duplicate check) and once per
+ * Add or Models that its admission reaches, never for discovery, a refused admission, or any other
  * action, and forwards the answer as that call's canonical
- * `ManagedToolAdmittedCall.startSettings` or `addSettings`. Each call must take one fresh,
+ * `ManagedToolAdmittedCall.startSettings`, `addSettings`, or `modelsSettings`. Each call must take one fresh,
  * consistent snapshot: the review-gate configuration and the authoritative
  * parent tool ceiling from the same read. Returning `undefined` means the owner
  * cannot supply settings for this call, which refuses it; so do a throw, a
@@ -242,7 +245,7 @@ const REQUIRED_CONFIG_FIELDS = Object.freeze([
   "retainBundles",
 ] as const satisfies readonly (keyof ReviewGateConfig)[]);
 
-/** Why an otherwise admissible Start or Add was withheld for lack of trusted settings. */
+/** Why an otherwise admissible Start, Add, or Models was withheld for lack of trusted settings. */
 type StartSettingsRefusal = "unavailable" | "invalid";
 
 const STALE_CONTEXT = "session-host: the native managed-tool call has no current proved lane context";
@@ -251,6 +254,8 @@ const UNAVAILABLE_SCOPE = "session-host: the native managed-tool owner scope cou
 const UNBOUND_SCOPE = "session-host: the native managed-tool owner session is not live";
 const INVALID_RESULT = "session-host: the managed tool returned a result the native lane cannot forward";
 const CALL_ID_PREFIX = "native-mcp-call-";
+/** Actions whose every admitted call carries one fresh owner settings read. */
+const SETTINGS_ACTIONS: readonly SharedManagedToolAction[] = Object.freeze(["start", "add", "models"]);
 /** `sharedManagedTool`'s refusal when every check passed but the owner admitted nothing. */
 const MISSING_ADMISSION_DIAGNOSTIC = "no owner admission for this call and tool";
 
@@ -269,7 +274,7 @@ export function createNativeManagedToolDelegate(options: NativeManagedToolDelega
   // group that `startLiveness` can see.
   const startsInFlight = new WeakMap<NativeManagedToolManager, Set<string>>();
 
-  // `includeSettings` is false only for a call that is neither Start nor Add:
+  // `includeSettings` is false only for a call that is not Start, Add, or Models:
   // such a call never looks up the settings reader (see `validateScope`).
   const resolve = (context: NativeMcpLaneContext, includeSettings = true): ResolvedScope | undefined => {
     let raw: unknown;
@@ -306,7 +311,7 @@ export function createNativeManagedToolDelegate(options: NativeManagedToolDelega
     async callTool(context: NativeMcpLaneContext, call: NativeMcpLaneToolCall): Promise<NativeMcpCallToolResult | undefined> {
       assertCurrent(context);
       const name: unknown = isRecord(call) ? call.name : undefined;
-      const scope = resolve(context, name === EXECUTION_TOOL_NAMES.start || name === EXECUTION_TOOL_NAMES.add);
+      const scope = resolve(context, SETTINGS_ACTIONS.some((candidate) => name === EXECUTION_TOOL_NAMES[candidate]));
       const action = scope !== undefined && typeof name === "string" ? scope.actionsByName.get(name) : undefined;
       if (scope === undefined || action === undefined) return undefined;
       const toolName = EXECUTION_TOOL_NAMES[action];
@@ -351,7 +356,7 @@ export function createNativeManagedToolDelegate(options: NativeManagedToolDelega
             return undefined;
           };
           let settings: ManagedStartSettings | undefined;
-          if (action === "start" || action === "add") {
+          if (SETTINGS_ACTIONS.includes(action)) {
             const read = readAdmissionSettings(scope);
             if (typeof read === "string") {
               settingsRefusal = read;
@@ -365,6 +370,7 @@ export function createNativeManagedToolDelegate(options: NativeManagedToolDelega
             params: structuredClone(admitted.params),
             ...(action === "start" ? { startCallFingerprint: fingerprint, startSettings: settings } : {}),
             ...(action === "add" ? { addSettings: settings } : {}),
+            ...(action === "models" ? { modelsSettings: settings } : {}),
             ...(effectGuard ? { effectGuard } : {}),
           };
         },
@@ -412,8 +418,9 @@ function assertCurrent(context: NativeMcpLaneContext): void {
  * to lane-fenced actions. Each field is read once; the action list is copied
  * in one indexed pass so a hole or an accessor cannot validate one value and
  * expose another. The settings reader is looked up only when
- * `includeSettings` (discovery and Start or Add calls); otherwise neither
- * Start nor Add is offered for this call and the reader property is never read.
+ * `includeSettings` (discovery and calls of {@linkcode SETTINGS_ACTIONS});
+ * otherwise none of those is offered for this call and the reader property is
+ * never read.
  */
 function validateScope(raw: unknown, context: NativeMcpLaneContext, includeSettings: boolean): ResolvedScope {
   if (!isRecord(raw)) throw new Error(INVALID_SCOPE);
@@ -447,9 +454,8 @@ function validateScope(raw: unknown, context: NativeMcpLaneContext, includeSetti
     startLiveness = (manager as NativeManagedToolManager).startLiveness;
     if (typeof startLiveness !== "function") throw new Error(INVALID_SCOPE);
   }
-  if (seen.has("start") || seen.has("add")) {
-    // Start and Add only: without a callable settings reader neither is
-    // offered on this lane; the scope's other actions are unaffected. A
+  if (SETTINGS_ACTIONS.some((action) => seen.has(action))) {
+    // Without a callable settings reader none of these is offered on this lane; the scope's other actions are unaffected. A
     // throwing lookup is an unavailable reader, not an invalid scope.
     if (includeSettings) {
       try {
@@ -461,8 +467,7 @@ function validateScope(raw: unknown, context: NativeMcpLaneContext, includeSetti
     if (typeof readStartSettings !== "function") {
       readStartSettings = undefined;
       startLiveness = undefined;
-      seen.delete("start");
-      seen.delete("add");
+      for (const action of SETTINGS_ACTIONS) seen.delete(action);
     }
   }
   const actionsByName = new Map<string, SharedManagedToolAction>();
@@ -478,7 +483,7 @@ function validateScope(raw: unknown, context: NativeMcpLaneContext, includeSetti
 }
 
 /**
- * One fresh settings read for one admitted Start or Add. The answer is owner data:
+ * One fresh settings read for one admitted Start, Add, or Models. The answer is owner data:
  * each field is read once and copied into a new frozen record of plain data,
  * so a later edit to the owner's object or an accessor cannot swap what is
  * validated for what is admitted. The configuration must already carry every
@@ -594,9 +599,9 @@ function duplicateResult(toolName: string, duplicate: StartDuplicate): NativeMcp
   return { content: [{ type: "text", text: `${toolName} failed closed: ${diagnostic}; nothing was started or read.` }], isError: true };
 }
 
-/** A Start or Add withheld because the owner supplied no usable settings, in the canonical refusal's shape. */
+/** A Start, Add, or Models withheld because the owner supplied no usable settings, in the canonical refusal's shape. */
 function settingsRefusalResult(action: SharedManagedToolAction, toolName: string, refusal: StartSettingsRefusal): NativeMcpCallToolResult {
-  const label = action === "add" ? "Add" : "Start";
+  const label = action === "add" ? "Add" : action === "models" ? "Models" : "Start";
   const diagnostic = refusal === "invalid"
     ? `the owner ${label} settings snapshot is invalid`
     : `the owner ${label} settings for this request could not be read`;

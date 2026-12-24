@@ -195,7 +195,7 @@ test("one exact-run owner restores once, admits Start through the shared handler
   assert.deepEqual(controllerOf(manager).scopedModels, ["provider/model-a"]);
 
   const lane = env.lane(first.run);
-  assert.deepEqual((await owner.delegate.listTools(lane.context)).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+  assert.deepEqual((await owner.delegate.listTools(lane.context)).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   assert.equal(await owner.delegate.callTool(lane.context, { name: "SubtasksWatch", arguments: {} }), undefined, "Watch is not offered yet");
 
   const started = await owner.delegate.callTool(lane.context, { name: "SubtasksStart", arguments: startArgs("owner start") });
@@ -291,7 +291,7 @@ test("each Start reads one fresh saved snapshot and its ceiling, and makes those
   const { run } = env.run();
   const { owner, manager } = await readyOwner(env, run);
   assert.equal(env.sdkLoads.length, 0, "construction and restore compute no ceiling");
-  assert.deepEqual((await owner.delegate.listTools(env.lane(run).context)).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+  assert.deepEqual((await owner.delegate.listTools(env.lane(run).context)).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   assert.equal(env.sdkLoads.length, 0, "discovery reads no Start settings");
 
   const first = await owner.delegate.callTool(env.lane(run).context, { name: "SubtasksStart", arguments: startArgs("first") });
@@ -550,6 +550,37 @@ test("each Add reads one fresh saved snapshot and its ceiling and makes those se
   assert.equal(group.tasks.length, count);
 });
 
+test("#673 turning model selection on reaches an open conversation's first SubtasksModels call; unreadable settings refuse it", async (t) => {
+  const env = makeEnv(t);
+  const saved = savedSettings();
+  env.writeSettings(saved);
+  const { run } = env.run();
+  const { owner, manager } = await readyOwner(env, run);
+  const call = (name: string, args: Record<string, unknown> = {}) => owner.delegate.callTool(env.lane(run).context, { name, arguments: args });
+  const names = async () => (await owner.delegate.listTools(env.lane(run).context)).map((tool) => tool.name);
+  const listedOff = await names();
+
+  env.writeSettings({ ...saved, execution: { ...saved.execution, subtaskModelSelection: true } });
+  const listed = await call("SubtasksModels");
+  assert.equal(listed?.isError, false, text(listed));
+  assert.match(text(listed), /execute and inplace: unstarted \(0 of 1 running\)/, "read before any Start or Add");
+  assert.deepEqual(await names(), listedOff, "the tool list does not follow the setting");
+
+  const started = await call("SubtasksStart", { tasks: [{ ...queuedTask("chosen"), model: "unstarted" }] });
+  assert.equal(started?.isError, false, text(started));
+  const refused = await call("SubtasksStart", { tasks: [{ ...queuedTask("second"), model: "unstarted" }] });
+  assert.match(text(refused), /The model is at capacity: this call names unstarted/);
+
+  env.writeSettings("{ not json");
+  const unreadable = await call("SubtasksModels");
+  assert.equal(unreadable?.isError, true);
+  assert.match(text(unreadable), /the owner Models settings for this request could not be read/);
+
+  env.writeSettings(saved);
+  assert.match(text(await call("SubtasksModels")), /model selection is off/);
+  assert.equal(controllerOf(manager).groups.size, 1);
+});
+
 test("Watch is bound only with the host sink and its sender predicate, and arms only while the run and its sender are current", async (t) => {
   const env = makeEnv(t);
   env.writeSettings(savedSettings());
@@ -583,7 +614,7 @@ test("Watch is bound only with the host sink and its sender predicate, and arms 
   const manager = (result as { manager: ExecutionToolManager }).manager;
   const lane = env.lane(first.run);
   const names = async () => (await owner.delegate.listTools(lane.context)).map((tool) => tool.name);
-  const baseline = ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"];
+  const baseline = ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"];
   assert.deepEqual(await names(), baseline, "no live sender: no Watch");
   const started = await owner.delegate.callTool(lane.context, { name: "SubtasksStart", arguments: startArgs("owner watch") });
   assert.equal(started?.isError, false, text(started));
@@ -600,7 +631,7 @@ test("Watch is bound only with the host sink and its sender predicate, and arms 
   }
 
   sender = true;
-  assert.deepEqual(await names(), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"], "canonical action order");
+  assert.deepEqual(await names(), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"], "canonical action order");
   const armed = await watch();
   assert.equal(armed?.isError, false, text(armed));
   assert.match(text(armed), new RegExp(`^SubtasksWatch armed for ${executionId}; if work is still active after 1h, one checkpoint notification will trigger a turn\\. An earlier`));

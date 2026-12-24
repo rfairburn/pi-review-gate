@@ -478,6 +478,10 @@ export const DEFAULT_DEFERRED_PI_TOOLS = true;
 export function deferredPiToolsEnabled(config: Pick<ReviewGateConfig, "execution">): boolean {
   return config.execution?.deferredPiTools ?? DEFAULT_DEFERRED_PI_TOOLS;
 }
+/** Whether a Subtasks call may choose a task's model (#673). Off unless the user turns it on. */
+export function subtaskModelSelectionEnabled(config: Pick<ReviewGateConfig, "execution">): boolean {
+  return config.execution?.subtaskModelSelection === true;
+}
 export const DEFAULT_EXECUTION_RETRY_POLICY: ExecutionRetryPolicy = {
   maxRetries: 2,
   baseDelayMs: 1_000,
@@ -496,6 +500,8 @@ export interface ExecutionConfig {
   subtaskNotifications?: SubtaskNotificationMode;
   /** Defer Pi-native schemas until tool_search activation. Defaults on. */
   deferredPiTools?: boolean;
+  /** Let SubtasksStart and SubtasksAdd choose a task's model (#673). Defaults off. */
+  subtaskModelSelection?: boolean;
 }
 
 /**
@@ -1908,6 +1914,9 @@ function normalizeExecution(value: unknown): ExecutionConfig {
   if (value.deferredPiTools !== undefined && typeof value.deferredPiTools !== "boolean") {
     throw new Error("execution.deferredPiTools must be a boolean");
   }
+  if (value.subtaskModelSelection !== undefined && typeof value.subtaskModelSelection !== "boolean") {
+    throw new Error("execution.subtaskModelSelection must be a boolean");
+  }
   return {
     workerResources,
     routes,
@@ -1915,6 +1924,7 @@ function normalizeExecution(value: unknown): ExecutionConfig {
     retryPolicy,
     subtaskNotifications,
     deferredPiTools: value.deferredPiTools ?? DEFAULT_DEFERRED_PI_TOOLS,
+    ...(value.subtaskModelSelection !== undefined ? { subtaskModelSelection: value.subtaskModelSelection } : {}),
   };
 }
 

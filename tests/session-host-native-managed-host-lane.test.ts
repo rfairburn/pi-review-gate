@@ -682,7 +682,7 @@ test("the armed lane uses the broker, the persisted name, and the canonical earl
   assert.equal(lane.serverName, persisted.status === "loaded" ? persisted.serverName : undefined);
   assert.ok(existsSync(nativeMcpServerNamePath(root.agentDir)));
   assert.deepEqual(lane.preProofTools, canonicalCatalog());
-  assert.deepEqual(lane.preProofTools?.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+  assert.deepEqual(lane.preProofTools?.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   assert.equal(lane.deliveryTools, undefined, "without a delivery accessor no Watch metadata is advertised");
   // Restarting the host keeps the same name.
   const again = createNativeManagedHostLane(laneInput(root));
@@ -705,8 +705,8 @@ test("the armed lane uses the broker, the persisted name, and the canonical earl
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(listedEarly, undefined, "nothing is listed while the restore is pending");
   releasePrepare!();
-  assert.deepEqual((await listing).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
-  assert.deepEqual((await concurrent).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+  assert.deepEqual((await listing).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
+  assert.deepEqual((await concurrent).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   assert.deepEqual((await listing).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })), canonicalCatalog(),
     "the proved catalog is the same canonical metadata the host announced early");
   assert.equal(owners.created.length, 1, "one hold per proved run");
@@ -809,7 +809,7 @@ test("a successor with a new runtime row restores the same roster slot only afte
   const second = makeRun();
   const resumed = laneContext({ ...identity, rowId: "row-after-restart" }, second.run).context;
   const relisted = await delegate.listTools(resumed);
-  assert.deepEqual(relisted.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+  assert.deepEqual(relisted.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   assert.equal(owners.created.length, 2);
   const secondManager = owners.managers[1]!;
   assert.notEqual(secondManager, firstManager);
@@ -976,7 +976,7 @@ test("Pi worker settings arm the lane; owners get the admitted executable and th
   const identity = { rowId: "row-a", backend: "claude" as const, workspace: root.workspace, conversationId: CONVERSATION };
   const run = makeRun();
   assert.deepEqual((await armed.host.lane.delegate.listTools(laneContext(identity, run.run).context)).map((tool) => tool.name),
-    ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+    ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   assert.equal(owners.created.length, 1);
   assert.deepEqual(owners.created[0]!.scopedModels, ["provider/model-a", "provider/model-b"], "the host scope is bound once at arming");
   assert.deepEqual(owners.created[0]!.pi, { executable: PI_FILE, version: PI_VERSION, launchArgs: ["--offline"] });
@@ -1101,7 +1101,7 @@ test("session tools: canonical early metadata, the original proved context, and 
   const { lane } = armed.host;
 
   // Early discovery: the managed entries, then the canonical session metadata for the host facts.
-  assert.deepEqual(lane.preProofTools?.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SessionHosts", "SessionSpawn"]);
+  assert.deepEqual(lane.preProofTools?.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels", "SessionHosts", "SessionSpawn"]);
   assert.deepEqual(lane.preProofTools?.slice(0, MANAGED_COUNT), canonicalCatalog());
   assertEarlySessionEntries(lane.preProofTools!.slice(MANAGED_COUNT), spy.capability);
   assert.deepEqual(lane.preProofTools, nativeManagedHostLanePreProofTools(SESSION_FACTS));
@@ -1151,7 +1151,7 @@ test("session tools: canonical early metadata, the original proved context, and 
   assert.equal(listingSettled, false, "the bound listing waits for the managed preparation to settle");
   releasePrepare!();
   const listed = await pendingListing;
-  assert.deepEqual(listed.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SessionHosts", "SessionSpawn"]);
+  assert.deepEqual(listed.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels", "SessionHosts", "SessionSpawn"]);
   assert.deepEqual(listed.slice(0, MANAGED_COUNT).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })), canonicalCatalog());
   assert.deepEqual(listed.slice(MANAGED_COUNT), canonicalSessionDescriptors(spy.capability),
     "the proved session entries are the complete canonical descriptors");
@@ -1167,7 +1167,7 @@ test("session tools: canonical early metadata, the original proved context, and 
   // Without the host's answer neither tool exists and nothing is invoked.
   answer = () => undefined;
   const refused = laneContext(identity, run.run).context;
-  assert.deepEqual((await lane.delegate.listTools(refused)).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+  assert.deepEqual((await lane.delegate.listTools(refused)).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   assert.equal(await lane.delegate.callTool(refused, { name: "SessionSpawn", arguments: { ...SPAWN_REQUEST } }), undefined);
   // A scope resolved for another context is refused before any effect.
   answer = (context) => scopeFor({ ...context, rowId: "row-other" }, spy.capability);
@@ -1202,7 +1202,7 @@ test("session tools: absent or invalid wiring keeps the lane exactly Start/Inspe
   assert.deepEqual(asLaunchWording(noInspection, 20), [...canonicalCatalog(), { name: spawn.name, description: spawn.description, inputSchema: spawn.parameters }]);
   assert.doesNotMatch(JSON.stringify(noInspection), /snapshot at child launch|At child launch/);
   assert.deepEqual(nativeManagedHostLanePreProofTools({ titleColumns: 0, inspection: true, createWorkspace: true }).map((tool) => tool.name),
-    ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SessionHosts"]);
+    ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels", "SessionHosts"]);
 });
 
 test("session tools: a failed managed restore still settles the listing with the session entries", async (t) => {
@@ -1436,7 +1436,7 @@ test("end to end: the real manager's proved lane routes SessionSpawn/SessionHost
   // Before the conversation is proved: canonical early metadata only, and no call is admitted.
   const early = await endpoint.listTools(request());
   assert.deepEqual(early, armed.host.lane.preProofTools);
-  assert.deepEqual(early.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SessionHosts", "SessionSpawn"]);
+  assert.deepEqual(early.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels", "SessionHosts", "SessionSpawn"]);
   // After the resize the early SessionSpawn still truthfully names the startup snapshot (40), not this launch.
   assertEarlySessionEntries(early.slice(MANAGED_COUNT), spyCapability(40).capability);
   await assert.rejects(endpoint.callTool({ name: "SessionSpawn", arguments: { ...SPAWN_REQUEST }, signal: request().signal }));
@@ -1684,7 +1684,7 @@ test("Main hands the real manager the native lane from host facts and drains its
   });
   assert.equal(options.routedSpawnOwnHostParentProof, true);
   assert.deepEqual(lane.preProofTools, nativeManagedHostLanePreProofTools(sessionTools.startup));
-  assert.deepEqual(lane.preProofTools?.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SessionHosts", "SessionSpawn", "SessionPeers", "SessionSend"]);
+  assert.deepEqual(lane.preProofTools?.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels", "SessionHosts", "SessionSpawn", "SessionPeers", "SessionSend"]);
   assert.deepEqual(lane.preProofTools?.slice(0, MANAGED_COUNT), canonicalCatalog());
   assert.equal(input.broker, run.hostBroker);
   assert.equal(input.ownedAgentDir, root.agentDir);
@@ -1750,7 +1750,7 @@ test("Main hands the real manager the native lane from host facts and drains its
   realManager.nativeSessionToolScope = (context) => { scopeCalls.push(context); return realScope(context); };
   const handBuilt = laneContext(identity, proved.run).context;
   const listed = await lane.delegate.listTools(handBuilt);
-  assert.deepEqual(listed.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+  assert.deepEqual(listed.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
   assert.deepEqual(scopeCalls, [handBuilt]);
   assert.equal(scopeCalls[0], handBuilt);
   assert.equal(await lane.delegate.callTool(handBuilt, { name: "SessionSpawn", arguments: { ...SPAWN_REQUEST } }), undefined);

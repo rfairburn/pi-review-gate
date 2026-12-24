@@ -23,7 +23,7 @@ import { initGitRepo } from "./helpers/background-controller-fixtures";
 
 const executionToolNames = [
   "SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue",
-  "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean",
+  "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels",
 ];
 
 // Issue #309: the interactive /subtask-steer mode labels.
@@ -183,6 +183,7 @@ test("operation-specific execution tools expose exact durable schemas", () => {
     SubtasksInterrupt: ["executionId", "taskId", "interruptMode", "instructionId"],
     SubtasksForceMerge: ["executionId", "taskId", "mergeAnyhow", "instructionId"],
     SubtasksMarkClean: [],
+    SubtasksModels: [],
   };
   for (const tool of tools) {
     assert.equal(tool.parameters.additionalProperties, false, tool.name);

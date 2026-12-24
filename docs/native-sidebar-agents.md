@@ -1410,9 +1410,11 @@ them current for the whole conversation, as saving `/review-settings` does in Pi
 Worker priority, concurrency limits, and review settings then apply to the new tasks,
 to tasks still queued in any group, and to later steps of running tasks, such as
 failover and review. A running worker is not moved. If the settings cannot be read,
-the call is refused and the previous settings stay in effect. A saved change has no
-effect on existing work until the next `SubtasksStart` or `SubtasksAdd`. An `execute` task uses a Git worktree; it can
-land unreviewed when subtask review is off. It does not switch to `inplace`.
+the call is refused and the previous settings stay in effect. `SubtasksModels` reads
+the saved settings in the same way, so it lists what the next call can choose (see
+[Choosing a task's model](delegated-execution.md#choosing-a-tasks-model)). A saved
+change has no effect on existing work until the next of these three calls. An
+`execute` task uses a Git worktree; it can land unreviewed when subtask review is off. It does not switch to `inplace`.
 `SubtasksInspect` can read an owned result even when no completion message
 arrived. Recovery tools operate on work owned by that conversation;
 reusing a sidebar row does not transfer old handles. On a supported, proved

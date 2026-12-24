@@ -49,6 +49,8 @@ Describe what must be true without over-prescribing incidental implementation de
 
 Default to one concrete, coherent outcome per subtask. Minimize simultaneous unresolved decisions without assuming advance knowledge of which model will serve the worker: a smaller-model success should follow from good task construction, not from model selection or routing changes. Resolve architectural uncertainty before dispatching implementation slices that depend on it; do not bundle broad investigation, a large implementation, documentation, and broad validation into one assignment, and keep each change with the focused tests and documentation necessary to establish its coherent outcome. Keep genuinely dependent source-writing slices sequential, and parallelize independent slices only when their shared contracts are settled.
 
+Omit a task's `model` by default: the configured priority order picks the worker and tasks queue when capacity is full. When the user asks for a specific model, or a task clearly needs one, call `SubtasksModels` and use a name it lists. A task that names a model starts immediately or its whole call is refused with nothing started or queued; then pick another listed model, retry later, or drop `model` to queue. The user may have model selection turned off, in which case omit `model`.
+
 ## Author self-contained AskUserQuestion items
 
 When `AskUserQuestion` is available and authorized, write questions that can be

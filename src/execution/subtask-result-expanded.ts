@@ -80,6 +80,7 @@
  *   silently.
  */
 import { isActiveTaskState, type BackgroundTaskState } from "./task-state";
+import { requestedModelStatus } from "./model-selection";
 import { readToolProtectionRefusal } from "../tool-protection/display";
 import { visibleTerminalText } from "../tool-result-text";
 import {
@@ -137,6 +138,7 @@ const ACTION_TOOL_NAMES: Record<string, string> = {
   interrupt: "SubtasksInterrupt",
   force_merge: "SubtasksForceMerge",
   mark_clean: "SubtasksMarkClean",
+  models: "SubtasksModels",
 };
 
 /**
@@ -341,6 +343,9 @@ export const renderSubtaskResultExpanded: SubtaskExpandedResultRenderer = (value
   } else if (typeof details.cleared === "boolean" && Array.isArray(details.paths)) {
     // SubtasksMarkClean returns { cleared, paths } with no action tag.
     renderMarkClean(lines, details);
+  } else if (action === "models") {
+    lines.heading("SubtasksModels");
+    for (const line of summary.split("\n")) lines.add(line);
   } else if (action === "inspect") {
     renderInspect(lines, details, args);
   } else if (action === "start" || action === "add") {
@@ -581,6 +586,8 @@ function renderSubmittedTask(lines: LineBuilder, task: Record<string, any>, live
   // snapshot stands on its own.
   const state = stringOr(live?.state ?? task.state, "unknown");
   lines.add(`State: ${state}`);
+  const chosenModel = requestedModelStatus({ ...task, state });
+  if (chosenModel) lines.add(`Model: ${chosenModel}`);
   renderSubmittedDefinition(lines, definition);
 
   // Durable outcome and lifecycle provenance.
@@ -799,6 +806,8 @@ function renderTask(lines: LineBuilder, task: Record<string, any>): void {
   // activity modes show what the model actually asked this task to do.
   renderSubmittedDefinition(lines, isRecord(task.definition) ? task.definition : undefined);
   lines.add(`  executor: ${executorLine(task)}`, "muted");
+  const chosenModel = requestedModelStatus(task);
+  if (chosenModel) lines.add(`  model: ${chosenModel}`, "muted");
   const control = task.liveControl;
   if (isRecord(control)) {
     lines.add(
@@ -1472,10 +1481,11 @@ const REFUSED_CALL_FIELDS: Record<string, readonly string[]> = {
   SubtasksInterrupt: ["executionId", "taskId", "interruptMode", "instructionId"],
   SubtasksForceMerge: ["executionId", "taskId", "mergeAnyhow", "instructionId"],
   SubtasksMarkClean: [],
+  SubtasksModels: [],
 };
 
 /** One task definition, as `taskSchema()` registers it. */
-const REFUSED_CALL_TASK_FIELDS: readonly string[] = ["title", "instructions", "acceptanceCriteria", "relevantContext"];
+const REFUSED_CALL_TASK_FIELDS: readonly string[] = ["title", "instructions", "acceptanceCriteria", "relevantContext", "model"];
 
 /** An evidence navigation selector, as the `inspect` schema registers it. The
  *  expanded view of a submitted selector is the same verbatim projection every

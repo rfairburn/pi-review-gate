@@ -350,9 +350,10 @@ export const ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY = "roster-clone-workspace-
  * simply has no Review-settings lane instead of advertising one that fails to
  * decode (issue #736). Generation 3 likewise carries the version-3 payloads,
  * whose closed `toolProtection` schema adds the operator-override fields
- * (issue #1129).
+ * (issue #1129), and generation 4 the version-4 payloads, whose closed
+ * `execution` schema adds `subtaskModelSelection` (issue #673).
  */
-export const ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY = "roster-review-settings-v3";
+export const ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY = "roster-review-settings-v4";
 /**
  * The creation lanes {@link ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY} may ride
  * beside. Acknowledged, the capability applies to EVERY one of these that is also

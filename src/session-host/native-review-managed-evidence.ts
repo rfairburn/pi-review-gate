@@ -179,7 +179,7 @@ const workspaceCreation: Selector = (value, lost) => {
   return undefined;
 };
 
-const task = object({ title: text, instructions: text, acceptanceCriteria: list(text), relevantContext: text });
+const task = object({ title: text, instructions: text, acceptanceCriteria: list(text), relevantContext: text, model: text });
 const ids = { executionId: text, taskId: text };
 const instruction = { instructions: text, instructionId: text };
 
@@ -204,6 +204,7 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
   SubtasksInterrupt: { ...ids, interruptMode: text, instructionId: text },
   SubtasksForceMerge: { ...ids, mergeAnyhow: boolean, instructionId: text },
   SubtasksMarkClean: {},
+  SubtasksModels: {},
   SessionSpawn: { workspace: text, title: text, prompt: text, host: text, kind: text, createWorkspace: workspaceCreation },
   SessionHosts: {},
   SessionPeers: {},

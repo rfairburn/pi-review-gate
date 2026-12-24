@@ -12,6 +12,7 @@ import {
   externalAgentCatalog,
   externalAgentSupportsReview,
   resolvedWorkerCatalog,
+  subtaskModelSelectionEnabled,
   type ActiveReviewerSelection,
   type ExternalAgentConfig,
   type OperatingMode,
@@ -539,6 +540,7 @@ async function runSettingsMenu(
       // owning-task prefix on subtask activity lines; task identity stays in
       // every record.
       showSubtaskTaskIds: input.config.ui?.showSubtaskTaskIds === true,
+      subtaskModelSelection: subtaskModelSelectionEnabled(input.config),
     },
     tools: {
       // Issue #434: the exact-name deny lists staged as one canonical draft.
@@ -670,6 +672,7 @@ async function runSettingsMenu(
     maxWorkers: draft.maxWorkers,
     retryPolicy: draft.retry.policy,
     subtaskNotifications: draft.subtasks.subtaskNotifications,
+    subtaskModelSelection: draft.subtasks.subtaskModelSelection,
     deferredPiTools: draft.tools.deferredPiTools,
     youShouldKnow: draft.tools.youShouldKnow,
     tools: { topLevelDeny: [...draft.tools.topLevelDeny], executorDeny: [...draft.tools.executorDeny] },
@@ -1050,7 +1053,7 @@ async function runSettingsMenu(
       { key: "retention", label: "Retention", value: retentionSummary(retention.retainBundles, retention.deleteSpawnedPiSessions) },
       { key: "workers", label: "Global concurrency", value: String(draft.maxWorkers) },
       { key: "retry", label: "Retry policy", value: `${retry.policy.maxRetries} retries · ${formatDuration(retry.policy.baseDelayMs)} base` },
-      // Issue #659: the three subtask notification/display controls are
+      // Issue #659: the subtask controls are
       // grouped under one row, placed at the first replaced row so every
       // other section keeps its relative order.
       { key: "subtasks", label: "Subtasks", value: subtasksRootSummary(subtasks) },

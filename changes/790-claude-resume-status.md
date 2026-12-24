@@ -7,6 +7,10 @@
 
   The first turn after the switch now returns to `idle` when it finishes. With
   Claude Code 2.1.358 it stayed `running` forever, and so did turns after
-  `/clear` or `/branch`. Claude marks those transcript records with both the
-  current conversation and the one the process started with, and the host was
-  rejecting the record that ends the turn because the second one differed.
+  `/clear`. Claude marks those transcript records with both the current
+  conversation and the one the process started with, and the host was rejecting
+  the record that ends the turn because the second one differed.
+
+  Turns after `/branch` had the same problem and now finish too, except in a
+  session with the managed tool connection. That session still shows `unknown`
+  after `/branch`.

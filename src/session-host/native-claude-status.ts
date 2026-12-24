@@ -631,8 +631,9 @@ export class NativeClaudeStatusReducer {
    * accepted root request, in the prompt it stands in, is what the provider is
    * waiting on. A caller that has to decide what newer ROOT work can contradict
    * needs this distinct from `idleForegroundPublished()` — a paused turn and an
-   * idle conversation are different claims, and a new root row proves only that
-   * the pause is over.
+   * idle conversation are different claims. A new root PROMPT row proves only that
+   * the pause is over; a root model row does not even prove that, because the
+   * message that asked is itself recorded after the question's hook.
    */
   questionBlocksForeground(): boolean {
     const blocking = this.#blockingQuestion;

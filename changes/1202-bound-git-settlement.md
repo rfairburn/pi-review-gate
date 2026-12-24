@@ -9,5 +9,5 @@
   - If Git stops promptly, timeouts and cancellations behave as before.
   - If new instructions interrupted a worker's review, the worker still applies
     them and shows a warning about the unconfirmed process.
-  - If you interrupt a worker while its Git process is stuck, the interrupt is
+  - If an interrupt runs into a stuck Git process while stopping a worker, it is
     reported as failed instead of acknowledged, and nothing is merged.

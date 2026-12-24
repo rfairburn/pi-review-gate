@@ -88,9 +88,9 @@ test("settleReadOnlyChild keeps the original interruption once the child exits, 
   assert.equal(await seen.outcome(), undefined);
   child.exit();
   assert.equal((await seen.outcome())?.error, interruption);
-  child.kill("SIGKILL");
   t.mock.timers.tick(BOUND);
-  assert.equal((await seen.outcome())?.error, interruption, "a later kill is no longer tracked");
+  assert.equal((await seen.outcome())?.error, interruption);
+  assert.equal(child.kill, ScriptedChild.prototype.kill, "a settled child's kill is no longer tracked");
 });
 
 test("settleReadOnlyChild bounds execFile's own kill, which stays pending until the child closes", async (t) => {

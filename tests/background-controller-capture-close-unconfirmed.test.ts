@@ -58,7 +58,7 @@ function captureCloseUnconfirmedRunner(started: string[], failure: Error = new W
   };
 }
 
-function interruptConfig(script = "throw new Error('must not run')", reviewed = false) {
+function interruptConfig(script = "throw new Error('must not run')", reviewed = false, reviewCaptureTimeoutMs = 60_000) {
   return normalizeConfig({
     enabled: true,
     review: { activeReviewers: [], ...(reviewed ? { subtaskReviewers: [{ source: "external", id: "reviewer" }] } : {}) },
@@ -70,7 +70,7 @@ function interruptConfig(script = "throw new Error('must not run')", reviewed = 
         execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", script] },
       },
     },
-    reviewCaptureTimeoutMs: 60_000,
+    reviewCaptureTimeoutMs,
     execution: {
       maxWorkers: 1,
       workerResources: { default: { selection: { source: "external", id: "never" }, maxConcurrent: 1 } },
@@ -188,22 +188,24 @@ test("#1202 an interrupt is not acknowledged when a review capture's Git child n
   }
 });
 
+const APPEND_DRAFT = "process.stdin.resume();process.stdin.on('end',()=>{require('node:fs').appendFileSync('draft.txt','work\\n');console.log(JSON.stringify({type:'assistant',text:'done'}))})";
+
 /** A real controller and worker whose review evidence hangs in one Git command. */
-async function stuckWorker(t: TestContext, word: string, stuck: boolean) {
+async function stuckWorker(t: TestContext, word: string, stuck: boolean, script = APPEND_DRAFT, captureTimeoutMs?: number) {
   const base = await mkdtemp(join(tmpdir(), "pi-review-stuck-git-")), root = join(base, "source");
   await mkdir(root);
   await initExecutorFixtureRepo(root);
   const controller = new BackgroundExecutionController({
     pi: {}, state: createState(), cwd: () => root,
-    config: interruptConfig("process.stdin.resume();process.stdin.on('end',()=>{require('node:fs').appendFileSync('draft.txt','work\\n');console.log(JSON.stringify({type:'assistant',text:'done'}))})", true),
+    config: interruptConfig(script, true, captureTimeoutMs),
   });
   t.after(async () => {
     await controller.shutdown().catch(() => undefined);
     await controller.detach().catch(() => undefined);
     await rm(base, { recursive: true, force: true });
   });
-  const { pids, bounds } = await hangGit(t, base, word, stuck);
-  return { root, controller, pids, bounds, hung: (count: number) => waitForAsync(async () => (await pids()).length === count) };
+  const hang = () => hangGit(t, base, word, stuck);
+  return { root, controller, hang, hung: (pids: () => Promise<number[]>, count: number) => waitForAsync(async () => (await pids()).length === count) };
 }
 const posixOnly = { skip: process.platform === "win32", timeout: 60_000 };
 const work = [{ title: "stuck", instructions: "append to draft.txt", acceptanceCriteria: ["draft.txt grows"] }];
@@ -214,10 +216,11 @@ for (const { kind, stage, word } of [
   { kind: "execute", stage: "review patch", word: "--full-index" },
 ] as const) {
   test(`#1202 interrupting a real ${kind} worker stuck in its ${stage} is reported as unconfirmed`, posixOnly, async (t) => {
-    const { root, controller, hung, bounds } = await stuckWorker(t, word, true);
+    const { root, controller, hang, hung } = await stuckWorker(t, word, true);
+    const { pids, bounds } = await hang();
     const group = await controller.start(work, kind);
     const taskId = group.tasks[0]!.taskId;
-    await hung(1);
+    await hung(pids, 1);
     const { tasks } = await controller.interrupt({
       executionId: group.executionId, taskId, instructionId: "stop", actor: "model",
       // In-place work has no checkpoint, so it accepts no merge.
@@ -229,7 +232,7 @@ for (const { kind, stage, word } of [
     if (stage !== "review patch") return;
     // A continuation reports its own stuck review the same way.
     await controller.continueTask({ executionId: group.executionId, taskId, instructions: "again", instructionId: "again", actor: "model" });
-    await hung(2);
+    await hung(pids, 2);
     const again = await controller.interrupt({
       executionId: group.executionId, taskId, mode: "interrupt_with_merge", instructionId: "stop-again", actor: "model",
     });
@@ -239,10 +242,11 @@ for (const { kind, stage, word } of [
 }
 
 test("#1202 interrupting a real in-place worker whose Git child exits is still acknowledged", posixOnly, async (t) => {
-  const { controller, hung } = await stuckWorker(t, "-co", false);
+  const { controller, hang, hung } = await stuckWorker(t, "-co", false);
+  const { pids } = await hang();
   const group = await controller.start(work, "inplace");
   const taskId = group.tasks[0]!.taskId;
-  await hung(1);
+  await hung(pids, 1);
   const { tasks } = await controller.interrupt({
     executionId: group.executionId, taskId, mode: "interrupt_as_failure", instructionId: "stop", actor: "model",
   });
@@ -250,3 +254,28 @@ test("#1202 interrupting a real in-place worker whose Git child exits is still a
   assert.equal(tasks[0]!.state, "interrupted");
   assert.equal(tasks[0]!.error, undefined);
 });
+
+for (const stuck of [true, false]) {
+  test(`#1202 an in-place turn interrupted before a ${stuck ? "stuck" : "healthy"} final scan is ${stuck ? "unconfirmed" : "acknowledged"}`, posixOnly, async (t) => {
+    const { root, controller, hang } = await stuckWorker(t, "-co", stuck,
+      "require('node:fs').writeFileSync('draft.txt','work\\n');process.stdin.resume();setInterval(()=>{},1000)", 1_000);
+    const group = await controller.start(work, "inplace");
+    const taskId = group.tasks[0]!.taskId;
+    // The turn is writing, so only the scan after it stops can still hang. That
+    // scan outlives the interrupt; its own capture deadline kills Git.
+    await waitForAsync(() => readFile(join(root, "draft.txt")).then(() => true, () => false));
+    const scan = stuck ? await hang() : undefined;
+    const { tasks } = await controller.interrupt({
+      executionId: group.executionId, taskId, mode: "interrupt_as_failure", instructionId: "stop", actor: "model",
+    });
+    if (scan) {
+      assert.equal((await scan.pids()).length, 1);
+      assert.deepEqual(scan.bounds, [60_000]);
+      assertInterruptUnconfirmed(tasks[0]!, "stop");
+    } else {
+      assert.equal(tasks[0]!.commands.find((command) => command.instructionId === "stop")!.status, "acknowledged");
+      assert.equal(tasks[0]!.error, undefined);
+    }
+    assert.equal(tasks[0]!.state, "interrupted");
+  });
+}

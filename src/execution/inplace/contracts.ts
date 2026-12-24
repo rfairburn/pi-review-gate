@@ -139,6 +139,9 @@ export interface InPlaceLifecycleResult {
    * changes.
    */
   attributionError?: string;
+  /** The stop-time inspection's killed Git child never confirmed that it
+   * stopped, so an interruption must not be acknowledged as settled (#1202). */
+  cleanupUnconfirmed?: true;
   reviewCycles: InPlaceReviewCycle[];
   /**
    * Set when an automatic review was not armed for the final executor turns

@@ -689,8 +689,9 @@ process it is still running and waits up to 60 seconds for that process to
 stop. If it does not, for example because it is stuck on a failing disk or
 network mount, the review reports `cleanup_unconfirmed`. This is not a snapshot
 failure: fallback does not run, the attempt is not retried automatically and
-nothing is marked as reviewed. Interrupting a worker in that state reports
-the interrupt as failed rather than acknowledged, and nothing is merged.
+nothing is marked as reviewed. If an interrupt runs into this while
+stopping a worker, the interrupt is reported as failed rather than acknowledged,
+and nothing is merged.
 
 The optional parent checkpoint update after a worker lands uses one budget
 across both the review window and its active exchange. A timeout leaves both

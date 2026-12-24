@@ -271,6 +271,8 @@ export async function finishInPlaceTask(
     lastExecutorTurn: result.lastExecutorTurn,
   };
   task.bundle = undefined;
+  const runtime = deps.live.runtime(task.taskId);
+  if (result.cleanupUnconfirmed && runtime) runtime.captureCloseUnconfirmed = result.attributionError;
   const undelivered = deps.steering.failUndelivered(task, "The in-place task ended before queued steering reached a verified transport.");
   // #220/PR226: model-facing completion prose is concise positive fact —
   // the recorded delta and the observed external paths as separate named

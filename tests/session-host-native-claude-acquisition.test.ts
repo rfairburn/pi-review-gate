@@ -34,11 +34,11 @@
  * erasing a healthy hook-derived foreground or question census; one-file-only
  * access; and that no raw transcript content ever leaves the controller. Two rows
  * the provider appends only after the fact they describe are already observed are
- * pinned too: the persisted invocation of a question request this run's own
+ * pinned too: the persisted message that asked a question this run's own
  * `PreToolUse` accepted is the same observed work — the pause, the pending census,
- * the live counts, and the activity label all hold, while every other root row (an
- * unseen identity, a mixed row, prose, a child question's identity, or a real
- * prompt) still ends the pause — and a task-origin delivery of a member this run's
+ * the live counts, and the activity label all hold through every root model row,
+ * while a real root prompt, or model output after a confirmed blocked `Stop`, still
+ * ends the pause — and a task-origin delivery of a member this run's
  * ledger already settled asserts no new membership change — however its opaque body
  * is marked up — while an unknown,
  * still-active, reactivated, malformed, ambiguous, or non-task-origin delivery
@@ -3709,7 +3709,7 @@ test("a child or foreign row naming a member cannot settle or withdraw this run'
   h.controller.dispose();
 });
 
-test("a root model row while a question is open ends the pause without erasing the census", async () => {
+test("a root model row while a question is open leaves the pause and the turn behind it standing", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
   await beginTurn(h, "prompt-1");
@@ -3721,19 +3721,18 @@ test("a root model row while a question is open ends the pause without erasing t
   assert.equal(h.latest().busy, false);
   assert.equal(h.latest().pendingInput, true);
 
-  // A newer root model row proves the provider moved on. It does NOT prove the
-  // request closed: the pause ends, the foreground becomes unverifiable, and the
-  // request keeps its identity.
+  // The model is not called again before the question has its result, so this row
+  // can only be the asking message landing late (#1268).
   await h.append(rootAssistantToolUseRow());
   await settle();
   const kept = h.latest();
-  assert.equal(kept.pendingInput, true, "a newer root row does not prove the request closed");
-  assert.equal(kept.busy, null, "the pause is over, and nothing states what replaced it");
-  assert.deepEqual(kept.activity, []);
+  assert.equal(kept.pendingInput, true, "the request is still open");
+  assert.equal(kept.busy, false, "and the row is still stopped on it");
 
-  // Its own persisted result still closes it definitively.
+  // Its own persisted result closes it, and the turn behind it comes back.
   await h.append(questionToolResultRow("q-1"));
   await waitFor(() => h.latest().pendingInput === false, "its own result still closes it");
+  assert.equal(h.latest().busy, true, "the observed turn resumes");
   h.controller.dispose();
 });
 
@@ -3776,14 +3775,14 @@ test("rows written before a question hook settle the member without ending the p
   assert.equal(h.latest().pendingInput, false, "its own result closes it");
   assert.equal(h.latest().busy, true, "the observed turn resumes");
 
-  // A row written AFTER a question hook is different: it is newer root work, and
-  // it ends that pause while the request itself stays counted.
+  // A PROMPT row written AFTER a question hook is different: it is newer root work,
+  // and it ends that pause while the request itself stays counted.
   h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-2", prompt_id: "prompt-1" });
   assert.equal(h.latest().busy, false);
-  await h.append(rootAssistantTextRow());
+  await h.append(rootUserRow());
   readNow(received);
   await settle();
-  assert.equal(h.latest().busy, null, "newer root work beyond the hook does end the pause");
+  assert.equal(h.latest().busy, null, "a newer root prompt beyond the hook does end the pause");
   assert.equal(h.latest().pendingInput, true, "and the open request survives it");
   h.controller.dispose();
 });
@@ -3795,10 +3794,10 @@ test("rows written before a question hook settle the member without ending the p
  * been observed on this run's own lanes, each of which used to withdraw facts the
  * row contradicts nothing about:
  *
- * - the persisted INVOCATION of a question request this run's own `PreToolUse`
- *   already accepted. It lands past the floor that hook established, but it is
- *   the same tool call: the stopped-on-input foreground, the pending census, the
- *   live counts, and the activity label all stand, and the request still closes
+ * - the persisted message that asked a question this run's own `PreToolUse`
+ *   already accepted. Its rows land past the floor that hook established, but they
+ *   describe the same work: the stopped-on-input foreground, the pending census,
+ *   the live counts, and the activity label all stand, and the request still closes
  *   on its own edge and the turn still ends on its own witness.
  * - the DELIVERY of a background completion whose structured record this run's
  *   ledger already applied. It states no new membership fact, so it neither moves
@@ -3955,52 +3954,142 @@ test("a question's own persisted invocation row holds the pause, the census, and
   h.controller.dispose();
 });
 
-test("every other root row still ends the pause, and the open request still survives it", async () => {
+test("#1268 every row of the message that asked holds the pause, and the answer returns the row to running", async () => {
   const own = { type: "tool_use", id: QUESTION_1, name: "AskUserQuestion", input: {} };
-  const unseen = { type: "tool_use", id: "toolu-root-new-9", name: "Bash", input: { command: SECRET_OUTPUT_FILE } };
-  const cases: Array<[string, string]> = [
-    ["a tool_use row for an identity this run never opened", rootAssistantContentRow([unseen])],
-    ["a row mixing the open request with an unseen tool", rootAssistantContentRow([own, unseen])],
-    ["a tool_use row with model prose beside it", rootAssistantContentRow([own, { type: "text", text: `root answer ${"a".repeat(64)}` }])],
-    ["a thinking row", rootAssistantContentRow([{ type: "thinking", thinking: `root reasoning ${"r".repeat(64)}` }])],
-    ["an assistant row whose content is plain text", rootAssistantContentRow(`root answer ${"a".repeat(64)}`)],
-    ["a tool_use block with no readable identity", rootAssistantContentRow([{ type: "tool_use", name: "Bash", input: {} }])],
-    ["a persisted new root prompt row", rootUserRow()],
+  const sibling = { type: "tool_use", id: "toolu-root-new-9", name: "Bash", input: { command: SECRET_OUTPUT_FILE } };
+  const prose = { type: "text", text: `root answer ${"a".repeat(64)}` };
+  const thinking = { type: "thinking", thinking: `root reasoning ${"r".repeat(64)}` };
+  const cases: Array<[string, string[]]> = [
+    ["thinking, text, then the call, as Claude Code 2.1.358 writes them",
+      [thinking, prose, own].map((block) => rootAssistantContentRow([block]))],
+    ["a sibling tool call before the question", [rootAssistantContentRow([sibling]), rootAssistantContentRow([own])]],
+    ["a sibling tool call after the question", [rootAssistantContentRow([own]), rootAssistantContentRow([sibling])]],
+    ["one row carrying the whole message", [rootAssistantContentRow([thinking, prose, own, sibling])]],
+    ["plain string content", [rootAssistantContentRow(`root answer ${"a".repeat(64)}`)]],
   ];
-  for (const [label, row] of cases) {
-    const received: NativeClaudeWatchHandlers[] = [];
-    const h = await pausedWithMembership(received);
-    await h.append(row);
-    readNow(received);
-    await settle();
-    const after = h.latest();
-    assert.equal(after.busy, null, `newer root work must still end the pause: ${label}`);
-    assert.deepEqual(after.activity, [], `a withdrawal claims no label: ${label}`);
-    assert.equal(after.pendingInput, true, `the open request survives newer work: ${label}`);
-    assert.deepEqual(countsOf(after), { tasks: 1, shells: 2 }, `foreground work contradicts no count: ${label}`);
-    assert.deepEqual(h.gaps, [], `observed work is knowledge, not a gap: ${label}`);
+  for (const [label, rows] of cases) {
+    // Each row in its own read, and all of them in one.
+    for (const windows of [rows, [rows.join("")]]) {
+      // The close comes from the hook, or from the persisted result alone.
+      for (const close of ["hook", "result"]) {
+        const name = `${label}, ${windows.length} read(s), closed by ${close}`;
+        const received: NativeClaudeWatchHandlers[] = [];
+        const h = await pausedWithMembership(received);
+        const mark = h.snapshots.length;
+        for (const window of windows) {
+          await h.append(window);
+          readNow(received);
+          await settle(20);
+        }
+        assert.deepEqual(h.snapshots.slice(mark), [], `the asking message publishes nothing: ${name}`);
 
-    // The request it did not erase still closes on its own persisted result.
-    await h.append(questionToolResultRow(QUESTION_1));
-    readNow(received);
-    await waitFor(() => h.latest().pendingInput === false, `its own result still closes it: ${label}`);
-    h.controller.dispose();
+        if (close === "hook") {
+          h.hook("PostToolUse", { tool_name: "AskUserQuestion", tool_use_id: QUESTION_1, prompt_id: "prompt-1" });
+        }
+        await h.append(questionToolResultRow(QUESTION_1));
+        readNow(received);
+        await waitFor(() => h.latest().pendingInput === false, `the answer closes it: ${name}`);
+        // The answered turn goes on: more model output, then its own end.
+        await h.append(rootAssistantContentRow([thinking]) + rootAssistantContentRow([prose]));
+        readNow(received);
+        await settle(20);
+        h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 2 } });
+        await h.append(summaryRow());
+        readNow(received);
+        await waitFor(() => h.latest().activity.includes("Ready"), `the turn still settles: ${name}`);
+
+        // Every published frame from the answer on, not only the last one.
+        assert.deepEqual(
+          h.snapshots.slice(mark).map(({ busy, pendingInput }) => [busy, pendingInput]),
+          [[true, false], [false, false]],
+          `running, then idle, with nothing between: ${name}`,
+        );
+        assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 2 });
+        assert.deepEqual(h.gaps, []);
+        h.controller.dispose();
+      }
+    }
   }
 });
 
-test("a child question's identity in a root row is newer root work, never its own invocation", async () => {
+test("#1268 a follow-up question's own message holds its pause too", async () => {
   const received: NativeClaudeWatchHandlers[] = [];
   const h = await pausedWithMembership(received);
-  // A SUBAGENT's question request: pending on its own edges, never part of this
-  // run's ROOT question census.
+  const mark = h.snapshots.length;
+  const text = rootAssistantTextRow();
+  await h.append(text + rootQuestionInvocationRow(QUESTION_1));
+  readNow(received);
+  await settle(20);
+  h.hook("PostToolUse", { tool_name: "AskUserQuestion", tool_use_id: QUESTION_1, prompt_id: "prompt-1" });
+  await h.append(questionToolResultRow(QUESTION_1));
+  h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "toolu-ask-q2", prompt_id: "prompt-1" });
+  await h.append(text + rootQuestionInvocationRow("toolu-ask-q2"));
+  readNow(received);
+  await settle(20);
+  h.hook("PostToolUse", { tool_name: "AskUserQuestion", tool_use_id: "toolu-ask-q2", prompt_id: "prompt-1" });
+  assert.deepEqual(
+    h.snapshots.slice(mark).map(({ busy, pendingInput }) => [busy, pendingInput]),
+    [[true, false], [false, true], [true, false]],
+    "running after the first answer, waiting again, running after the second",
+  );
+  h.controller.dispose();
+});
+
+test("#1268 a root row naming a child's question leaves the root pause and both requests standing", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await pausedWithMembership(received);
   h.hook("PreToolUse", {
     tool_name: "AskUserQuestion", tool_use_id: "q-child", agent_id: "agent-1", prompt_id: "prompt-1",
   });
   await h.append(rootAssistantContentRow([{ type: "tool_use", id: "q-child", name: "AskUserQuestion", input: {} }]));
   readNow(received);
+  await settle(20);
+  assert.equal(h.latest().busy, false, "the root is still stopped on its own question");
+  h.hook("PostToolUse", { tool_name: "AskUserQuestion", tool_use_id: QUESTION_1, prompt_id: "prompt-1" });
+  assert.equal(h.latest().busy, true, "its own answer returns the root to running");
+  assert.equal(h.latest().pendingInput, true, "and the child's request is still open");
+  h.controller.dispose();
+});
+
+test("#1268 a question asked after a blocked Stop is held by its own message, not ended as continuation output", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  await beginTurn(h, "prompt-1");
+  h.hook("Stop", { prompt_id: "prompt-1" });
+  await h.append(blockedSummaryRow());
+  readNow(received);
   await settle();
-  assert.equal(h.latest().busy, null, "a root row naming a child's request is not this run's open question");
-  assert.equal(h.latest().pendingInput, true, "this run's own open request still counts as pending");
+  const mark = h.snapshots.length;
+  h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: QUESTION_1, prompt_id: "prompt-1" });
+  await h.append(rootAssistantTextRow() + rootQuestionInvocationRow(QUESTION_1));
+  readNow(received);
+  await settle();
+  h.hook("PostToolUse", { tool_name: "AskUserQuestion", tool_use_id: QUESTION_1, prompt_id: "prompt-1" });
+  assert.deepEqual(
+    h.snapshots.slice(mark).map(({ busy, pendingInput }) => [busy, pendingInput]),
+    [[false, true], [true, false]],
+    "waiting until the answer, then running",
+  );
+  h.controller.dispose();
+});
+
+test("a new root prompt row still ends the pause, and the open request survives it", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await pausedWithMembership(received);
+  await h.append(rootUserRow());
+  readNow(received);
+  await settle();
+  const after = h.latest();
+  assert.equal(after.busy, null, "a turn no hook reported leaves the foreground unverifiable");
+  assert.deepEqual(after.activity, [], "a withdrawal claims no label");
+  assert.equal(after.pendingInput, true, "the open request survives newer work");
+  assert.deepEqual(countsOf(after), { tasks: 1, shells: 2 }, "foreground work contradicts no count");
+  assert.deepEqual(h.gaps, [], "observed work is knowledge, not a gap");
+
+  // The request it did not erase still closes on its own persisted result.
+  await h.append(questionToolResultRow(QUESTION_1));
+  readNow(received);
+  await waitFor(() => h.latest().pendingInput === false, "its own result still closes it");
   h.controller.dispose();
 });
 
@@ -4379,10 +4468,10 @@ test("the file's own creation wakes the read, and a completion written before it
   assert.equal(h.latest().busy, false, "and the row stays stopped on that standing request");
 
   // The first successful read gave this file a real size, so the foreground floor
-  // that a missing file forced is finite again: a newer root row no hook ever
+  // that a missing file forced is finite again: a newer root prompt no hook ever
   // reported still ends the published waiting state.
-  await h.append(rootAssistantTextRow());
-  await waitFor(() => h.latest().busy === null, "a root model row beyond the first read ends the pause");
+  await h.append(rootUserRow());
+  await waitFor(() => h.latest().busy === null, "a root prompt beyond the first read ends the pause");
   assert.equal(h.latest().pendingInput, true, "without erasing the open request");
   assert.equal(h.latest().activeShells, 0, "or touching the settled census");
   h.controller.dispose();
@@ -4434,8 +4523,8 @@ for (const [label, firstBytes] of [
       assert.equal(h.latest().busy, false, "and the turn's own rows never ended the pause");
 
       // The first window that consumed records gave the fence a real position, so a
-      // root row appended after it — work no hook reported — still ends the pause.
-      await h.append(rootAssistantTextRow());
+      // root prompt appended after it — work no hook reported — still ends the pause.
+      await h.append(rootUserRow());
       readNow(received);
       await committed(opens.of(h.transcript));
       assert.equal(h.latest().busy, null, "genuine newer root work ends the pause");

@@ -107,8 +107,9 @@
  *   never saw. The claim is qualified to that ONE request and the prompt it stands
  *   in: it is never armed while another root tool request is still open (that is
  *   work demonstrably in flight), it ends with its own request, and a request from
- *   an earlier prompt that stays open cannot keep the row looking paused. Newer
- *   root work or a turn-end boundary ends it at once, and a subagent's question
+ *   an earlier prompt that stays open cannot keep the row looking paused. A newer
+ *   root prompt or tool, model output after a confirmed blocked `Stop`, or a turn-end
+ *   boundary ends it at once, and a subagent's question
  *   never blocks the root foreground. A stopped-on-input foreground is not an IDLE
  *   claim: `idleForegroundPublished()` is the only answer to "can newer root work
  *   contradict this?", and newer root work withdraws the foreground while keeping
@@ -631,8 +632,9 @@ export class NativeClaudeStatusReducer {
    * accepted root request, in the prompt it stands in, is what the provider is
    * waiting on. A caller that has to decide what newer ROOT work can contradict
    * needs this distinct from `idleForegroundPublished()` — a paused turn and an
-   * idle conversation are different claims, and a new root row proves only that
-   * the pause is over.
+   * idle conversation are different claims. A new root PROMPT row proves only that
+   * the pause is over; a root model row does not even prove that, because the
+   * message that asked is itself recorded after the question's hook.
    */
   questionBlocksForeground(): boolean {
     const blocking = this.#blockingQuestion;

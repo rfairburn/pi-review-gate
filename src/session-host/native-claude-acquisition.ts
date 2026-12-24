@@ -157,10 +157,9 @@
  *    continue, so a start or end the transcript records (see {@link
  *    readMembershipChange}) still moves the
  *    counts; a positively observed NEW ROOT model row in that file withdraws the
- *    published foreground and activity to unknown — except the persisted
- *    INVOCATION of a question request this run's own hook lane already accepted,
- *    which is the same observed work landing late and contradicts nothing — and a
- *    later replacement or
+ *    published foreground and activity to unknown — except while a root question
+ *    is open, when such a row is the asking message landing late and contradicts
+ *    nothing unless it follows a confirmed blocked `Stop` — and a later replacement or
  *    truncation of the bound file withdraws the transcript-derived state. Rootness comes
  *    from closed structural metadata only — the persisted turn-record `type` plus
  *    an actual `message` object, refused for `isSidechain`, an agent id, or a row
@@ -4664,7 +4663,7 @@ export class NativeClaudeAcquisitionController {
           // a position, so it suppressed the foreground floor rather than risk
           // discarding a positive hook observation. That suppression is only ever
           // meant to cover the window this read just consumed: from here the file
-          // has a real size, so the floor becomes finite and a newer root row this
+          // has a real size, so the floor becomes finite and a newer root prompt this
           // run's hook lane never saw can end a published waiting state again.
           //
           // Only a window that actually consumed a whole record ends it. The
@@ -4677,35 +4676,39 @@ export class NativeClaudeAcquisitionController {
             this.#foregroundFloor = windowFileSize;
           }
           if (armedFor !== null && !witnessDecided) this.#applyWitness(armedFor, sessionId, scan.candidates);
-          // A root prompt or model row while the row is published as
-          // stopped-on-input shows the provider moved on without this run's hook
-          // lane: the pause is over, so the foreground becomes unverifiable rather
-          // than staying a claim the file contradicts. It proves nothing about the
-          // request itself — the open request keeps its identity, still counts as
-          // pending input, and its own close edge still lands.
+          // A root PROMPT row while the row is published as stopped-on-input shows a
+          // turn this run's hook lane never reported: the pause is over, so the
+          // foreground becomes unverifiable rather than staying a claim the file
+          // contradicts. It proves nothing about the request itself — the open request
+          // keeps its identity, still counts as pending input, and its own close edge
+          // still lands.
           //
-          // One case is not newer work: root model output after a Stop pass the
-          // reducer confirmed as a blocking continuation is that same turn going
-          // on. It still ends the pause, but it must not release the prompt
-          // binding — otherwise an older prompt's delayed `Stop` could be admitted,
-          // publish `Ready`, and retire this prompt's still-open request. A
-          // persisted root prompt row is newer work and ends the disposition.
+          // A root MODEL row shows no such thing. The provider writes one row per
+          // content block and flushes them up to seconds after the question's own hook,
+          // so the `thinking`, `text`, and sibling `tool_use` rows of the very message
+          // that asked land past that hook's floor. The model is not called again until
+          // the question has its result, and the provider writes that result's row first,
+          // so a later message normally finds the request already closed above. Reading
+          // the asking message as newer work withdrew the turn behind the pause, unseen
+          // until the answer ended it (#1268). If both the `Post*` hook and the result row
+          // are lost, the request stays pending until the turn's confirmed end; a new
+          // prompt ends only the wait.
+          //
+          // The exception is root model output after a Stop pass the reducer confirmed
+          // as a blocking continuation: that turn is going on, so it ends the pause. It
+          // must not release the prompt binding — otherwise an older prompt's delayed
+          // `Stop` could be admitted, publish `Ready`, and retire this prompt's
+          // still-open request. During a read that started armed, the same positional
+          // fence as the terminal witness applies: a model row BEFORE the summary may
+          // be the closing pass's own trailing flush. A question hook retires that
+          // disposition, so it never covers a question asked after it.
           if (scan.newRootPromptWork) this.#terminalVerdict = null;
-          // The same positional fence as the terminal witness: during a read
-          // that started armed, a root model row BEFORE the summary may be the
-          // closing pass's own trailing flush, so it neither ends the pause nor
-          // releases the prompt — only output ordered after a summary the reducer
-          // confirmed as a continuation does. A persisted root prompt already
-          // spent the arm through the contradiction path above. Unarmed reads
-          // keep their existing handling.
-          const questionPauseMovedOn = armedFor === null
-            ? scan.foregroundWork
-            : this.#terminalVerdict === "continues" && scan.foregroundWorkAfterCandidate;
-          if (questionPauseMovedOn && this.#reducer.questionBlocksForeground()) {
-            if (this.#terminalVerdict === "continues") {
-              this.#reducer.noteRootModelContinuation();
-            } else {
+          if (this.#reducer.questionBlocksForeground()) {
+            if (scan.newRootPromptWork) {
               this.#reducer.noteRootWorkBeyondClaims();
+            } else if (this.#terminalVerdict === "continues"
+              && (armedFor === null ? scan.foregroundWork : scan.foregroundWorkAfterCandidate)) {
+              this.#reducer.noteRootModelContinuation();
             }
           }
         }
@@ -4735,9 +4738,8 @@ export class NativeClaudeAcquisitionController {
    * `attachment.status`, `origin.kind`/`origin.producer`, `toolUseResult.status`
    * and `toolUseResult.agentId`, the root-model markers (`isSidechain`, agent id,
    * session, and the presence of a `message` object), the block `type` of a
-   * persisted `tool_result`, the `type` and `id` of a persisted ROOT `assistant`
-   * row's `tool_use` blocks (identities only, never a name, an input, or prose),
-   * the provider-injection markers (`isMeta`,
+   * persisted `tool_result` and the request identity it names, the
+   * provider-injection markers (`isMeta`,
    * `commandMode`, `origin.kind`), the local-command markers (`rowSource`,
    * `promptId`, `turnOrigin`), the `queue-operation` row's `operation` and
    * `sessionId` plus only the `task-id`/`status` tags inside its completion
@@ -4879,17 +4881,6 @@ export class NativeClaudeAcquisitionController {
       // so it outranks nothing: it must never cost a published Ready its
       // foreground, its question census, or a still-open child request.
       //
-      // One root `assistant` row is NOT newer work either: the persisted
-      // INVOCATION of a question request this run already accepted on its own hook
-      // lane. The provider appends that row seconds after the `PreToolUse` it
-      // mirrors, so it lands past the hook's floor while describing work this
-      // observer reported as already running — the same tool call, not a newer
-      // one. It is recognized positively, from the block shape and identities
-      // alone, and only for the requests THIS read holds open as ROOT questions:
-      // a row mixing in an unseen id, carrying a non-`tool_use` block, or holding
-      // plain prose is a model that produced something new and still counts as
-      // newer root work, exactly as before.
-      //
       // Nor is anything the interrupted turn flushes after its `Interrupt` hook:
       // a new turn always writes its own prompt row before any model row. Model
       // output after a local command is not that flush, so it is unexplained work.
@@ -4907,7 +4898,6 @@ export class NativeClaudeAcquisitionController {
       const foreground = (rootRow === "prompt" || rootRow === "model")
         && (interruptedTurn === null || newerPrompt !== null)
         && !compactSummary
-        && !(rootRow === "model" && isOwnOpenQuestionInvocation(parsed, openQuestionIds))
         && recordStart >= this.#foregroundFloor;
       if (rootRow !== "none") {
         if (foreground) foregroundWork = true;
@@ -5918,42 +5908,6 @@ function promptContentMatches(message: unknown, prompt: string): boolean {
   if (!Array.isArray(content) || content.length !== 1) return false;
   const block: unknown = content[0];
   return isRecord(block) && block.type === "text" && block.text === prompt;
-}
-
-/**
- * Whether one persisted ROOT `assistant` row is the provider's own record of the
- * INVOCATION of a question request this run already accepted on its hook lane —
- * the same tool call the `PreToolUse` described, appended after that hook's floor
- * rather than a newer turn. Positive identification only, from closed structure:
- * an actual `message` whose `content` is a non-empty array in which EVERY block is
- * a `tool_use` block carrying one valid identity that THIS read holds open as a
- * ROOT question. So at least one open identity must be named, and nothing else may
- * be in the row.
- *
- * Deliberately narrow. The row's `name` and `input` are never read, so no tool
- * name is invented and no argument is inspected; an identity this reducer never
- * opened, a `text` or `thinking` block beside the tool call, a missing or
- * unreadable block id, or plain prose content is a model that said something new
- * and stays newer root work. The open identities are ROOT-scoped by construction
- * ({@link NativeClaudeStatusReducer.openQuestionRequestIds}), so a match is a
- * question request of this run's own root conversation without any name string
- * being consulted, and a subagent's request or another conversation's row never
- * reaches this judgement at all.
- */
-function isOwnOpenQuestionInvocation(
-  parsed: Record<string, unknown>,
-  openQuestionIds: ReadonlySet<string>,
-): boolean {
-  if (openQuestionIds.size === 0) return false;
-  if (!isRecord(parsed.message)) return false;
-  const content = parsed.message.content;
-  if (!Array.isArray(content) || content.length === 0) return false;
-  for (const block of content) {
-    if (!isRecord(block) || block.type !== "tool_use") return false;
-    const requestId = readToken(block.id);
-    if (requestId === null || !openQuestionIds.has(requestId)) return false;
-  }
-  return true;
 }
 
 /**

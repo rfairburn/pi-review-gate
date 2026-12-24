@@ -11,14 +11,13 @@ import {
  * #421/#94: historical shell parity with native PowerShell host support.
  *
  * Pi 1.3 registers its builtin `powershell` on every platform but can only
- * run it on Windows with `pwsh.exe` or `powershell.exe` available. Wherever
- * the host genuinely supports it, the builtin is treated exactly like `bash`
- * (both baseline, both in a new worker's initial subset); where it does not,
+ * run it on Windows. There the builtin is treated exactly like `bash`
+ * (both baseline, both in a new worker's initial subset); elsewhere
  * the builtin is withheld from top-level authority. Only Pi's own builtin —
  * identified by the public `getAllTools()` `sourceInfo` provenance — is
  * gated: extension/SDK tools that share the name are never filtered by name.
  *
- * Host support is injected here (simulated boundaries); the real probe runs
+ * Host support is injected here (simulated boundaries); the real check runs
  * natively in the platform-conditional cases at the bottom, which the
  * Windows shell CI job executes on native Windows. This file deliberately
  * starts no process, worktree, or subtask so it stays safe to run there; the
@@ -108,35 +107,26 @@ test("provenance identifies only Pi's own powershell builtin", () => {
   assert.equal(isNativePowerShellBuiltinEntry(null), false);
 });
 
-test("the host probe follows Pi's chain: Windows only, one PowerShell discovery (#405)", () => {
-  // The probe delegates to the whole Pi discovery chain (where pwsh.exe, the
-  // PowerShell 7 install location, where powershell.exe, the System32 Windows
-  // PowerShell location) instead of running two PATH lookups of its own.
-  let calls = 0;
-  const finder = (found: string | null) => () => {
-    calls += 1;
-    return found;
-  };
+test("host support is a platform check only: Windows offers the builtin and nothing is looked up (#811)", () => {
   for (const platform of ["darwin", "linux", "freebsd"] as NodeJS.Platform[]) {
-    assert.equal(
-      probeNativePowerShellHostSupport(platform, finder("C:\\Program Files\\PowerShell\\7\\pwsh.exe")),
-      false,
-    );
+    assert.equal(probeNativePowerShellHostSupport(platform), false, platform);
   }
-  assert.equal(calls, 0, "non-Windows hosts never run a discovery");
-  assert.equal(probeNativePowerShellHostSupport("win32", finder("C:\\Program Files\\PowerShell\\7\\pwsh.exe")), true);
-  assert.equal(calls, 1, "exactly one Pi-order discovery, never one lookup per executable");
-  calls = 0;
-  assert.equal(
-    probeNativePowerShellHostSupport("win32", finder("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")),
-    true,
-    "an install-location fallback is as supported as a PATH hit",
-  );
-  assert.equal(calls, 1, "the fallback is resolved inside the shared chain");
-  calls = 0;
-  assert.equal(probeNativePowerShellHostSupport("win32", finder(null)), false, "no resolvable PowerShell is unsupported");
-  assert.equal(calls, 1);
-  assert.equal(probeNativePowerShellHostSupport("win32", () => { throw new Error("where failed"); }), false);
+  // Pi itself reports a missing PowerShell when the call runs, so an empty
+  // PATH and absent install locations change nothing here.
+  const childProcess = require("node:child_process") as { spawnSync: unknown };
+  const names = ["PATH", "ProgramFiles", "SystemRoot"];
+  const saved = names.map((name) => process.env[name]);
+  const originalSpawnSync = childProcess.spawnSync;
+  let lookups = 0;
+  childProcess.spawnSync = () => { lookups += 1; return { status: 1, stdout: "" }; };
+  try {
+    for (const name of names) delete process.env[name];
+    assert.equal(probeNativePowerShellHostSupport("win32"), true);
+  } finally {
+    childProcess.spawnSync = originalSpawnSync;
+    names.forEach((name, index) => { if (saved[index] !== undefined) process.env[name] = saved[index]; });
+  }
+  assert.equal(lookups, 0, "no synchronous executable lookup");
 });
 
 test("supported native host: bash-only, powershell-only, and both keep historical baseline parity", () => {
@@ -199,50 +189,12 @@ test("extension, SDK, and undisclosed-provenance tools named powershell are neve
   }
 });
 
-test("the host probe runs at most once per refresh: session start and real mode transitions, never per reconcile", async () => {
-  let mode: OperatingMode = "execute";
-  let supported = true;
-  const fixture = topLevel([...BASE.map(nativeTool), nativeTool("bash"), nativeTool("powershell")], () => supported, () => mode);
-  assert.equal(fixture.probe.calls, 1);
-  for (let index = 0; index < 5; index += 1) {
-    fixture.manager.reapply();
-    fixture.manager.authorizedToolNames();
-    fixture.manager.isToolDiscoveryEligible("powershell");
-    fixture.manager.startupGuidance();
-    fixture.manager.toolCallAllowed("powershell");
-  }
-  await fixture.fixture.search("WebSearch");
-  assert.equal(fixture.probe.calls, 1, "reconciliations reuse the cached answer");
-
-  // Availability changes are adopted only at a refresh seam.
-  supported = false;
-  fixture.manager.reapply();
-  assert.ok(fixture.fixture.active().includes("powershell"), "no refresh seam yet");
-  mode = "plan-research";
-  fixture.manager.refreshNativeHostSupport();
-  fixture.manager.reapply();
-  assert.equal(fixture.probe.calls, 2);
-  mode = "execute";
-  fixture.manager.refreshNativeHostSupport();
-  fixture.manager.reapply();
-  assert.equal(fixture.probe.calls, 3);
-  assert.equal(fixture.fixture.active().includes("powershell"), false, "the refreshed answer withholds the builtin");
-  assert.equal(fixture.manager.authorizedToolNames()?.includes("powershell"), false);
-
-  // A new session start re-probes.
-  supported = true;
-  fixture.manager.sessionStart({});
-  assert.equal(fixture.probe.calls, 4);
-  assert.ok(fixture.fixture.active().includes("powershell"));
-});
-
 test("Plan/research round trip removes both shells and restores both on a supported host", async () => {
   let mode: OperatingMode = "orchestrate";
   const fixture = topLevel([...BASE.map(nativeTool), nativeTool("bash"), nativeTool("powershell")], true, () => mode);
   assert.ok(fixture.fixture.active().includes("bash") && fixture.fixture.active().includes("powershell"));
 
   mode = "plan-research";
-  fixture.manager.refreshNativeHostSupport();
   fixture.manager.reapply();
   for (const name of ["bash", "powershell"]) {
     assert.equal(fixture.fixture.active().includes(name), false, `${name} is removed in plan/research`);
@@ -251,7 +203,6 @@ test("Plan/research round trip removes both shells and restores both on a suppor
   }
 
   mode = "execute";
-  fixture.manager.refreshNativeHostSupport();
   fixture.manager.reapply();
   assert.ok(fixture.fixture.active().includes("bash"));
   assert.ok(fixture.fixture.active().includes("powershell"), "leaving research rebuilds both shells from the live registry");
@@ -297,8 +248,6 @@ test("the real host probe reports Pi's native PowerShell boundary for this platf
 });
 
 test("native Windows PowerShell host support keeps both-shell parity with the default probe", { skip: process.platform !== "win32" }, () => {
-  // Windows ships Windows PowerShell (powershell.exe) on PATH; GitHub's
-  // windows runners also carry pwsh.exe. The default probe must find one.
   assert.equal(probeNativePowerShellHostSupport(), true);
   const fixture = host([...BASE.map(nativeTool), nativeTool("bash"), nativeTool("powershell")]);
   const manager = new DeferredToolManager(fixture.pi, () => "execute");

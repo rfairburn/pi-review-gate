@@ -15,6 +15,7 @@ import {
   isWindowsAppsPackagePath,
   selectWindowsPowerShellForJobs,
   selectWindowsPowerShellForJobsAsync,
+  createWindowsJobShellSelector,
   type WindowsWhereProbe,
 } from "../src/background-shell/shell";
 import {
@@ -1003,6 +1004,36 @@ describe("Windows background-job shell selection (#800, injected fixtures)", () 
       env: STANDARD_ENV,
     });
     expect(timeouts, "one retry per timed-out lookup").toEqual([5000, 15000, 5000, 15000]);
+  });
+
+  it("remembers the selected shell while it exists and never keeps a failed or timed-out lookup (#811)", async () => {
+    const zip = "D:\\tools\\pwsh-7.7.0-win-x64\\pwsh.exe";
+    const existing = new Set([zip, SYSTEM32_PS51]);
+    let where: (executable: string) => WindowsWhereProbe = () => ({ status: 1, stdout: "" });
+    const lookups: string[] = [];
+    const select = createWindowsJobShellSelector({
+      runWhereAsync: async (executable) => { lookups.push(executable); return where(executable); },
+      pathExists: (path) => existing.has(path),
+      env: {},
+    });
+    let message = "";
+    try { await select(); } catch (error) { message = (error as Error).message; }
+    expect(message, "nothing found").toContain("No PowerShell executable found");
+
+    // A slow pwsh lookup falls back to 5.1 for this job only.
+    where = (executable) => executable === "pwsh.exe"
+      ? { error: Object.assign(new Error("t"), { code: "ETIMEDOUT" }), status: null, stdout: "" }
+      : { status: 0, stdout: SYSTEM32_PS51 };
+    expect((await select()).executable).toBe(SYSTEM32_PS51);
+    where = (executable) => executable === "pwsh.exe" ? { status: 0, stdout: zip } : { status: 0, stdout: SYSTEM32_PS51 };
+    lookups.length = 0;
+    expect(await select()).toEqual({ executable: zip, route: "ordinary" });
+    expect(await select()).toEqual({ executable: zip, route: "ordinary" });
+    expect(lookups, "one lookup serves later starts").toEqual(["pwsh.exe"]);
+
+    existing.delete(zip);
+    expect((await select()).executable, "a removed shell is looked up again").toBe(SYSTEM32_PS51);
+    expect(lookups).toEqual(["pwsh.exe", "pwsh.exe", "powershell.exe"]);
   });
 
   it("pins the default Store PowerShell window's where order: the unpackaged ZIP between two aliases wins", () => {

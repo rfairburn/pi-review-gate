@@ -1609,10 +1609,6 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
    * counts-only.
    */
   const applyOperatingModeTransition = async (previous: OperatingMode, noticeTarget: unknown): Promise<void> => {
-    // #421/#94: a real mode transition is a documented refresh seam for the
-    // native powershell host-support answer (session start is the other); it
-    // is re-probed lazily by the reapply below only if Pi registers the builtin.
-    if (previous !== config.operatingMode) deferredTools.refreshNativeHostSupport();
     deferredTools.reapply();
     const next = config.operatingMode;
     if (previous === next) return;

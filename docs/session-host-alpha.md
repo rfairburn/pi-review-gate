@@ -671,10 +671,11 @@ offering a kind: the selection stays while the host offers it; otherwise it beco
 created until you select a provider or another host. The form says when it changed the
 selection, and **Create session** always starts the provider the line shows. While the
 host has not said what it offers, because its check is still running or it is
-disconnected, a native selection stays, reads `(checking)`, and cannot be created. Each
-owner run is checked once. A check that fails while the host stays connected, for
-example because the host is busy, offers no native kind and is not repeated; one cut
-short by a lost connection is made again when the host is back. A kind that is offered again later is not selected for you.
+disconnected, the selection stays, reads `(checking)`, and cannot be created. Each owner
+run is checked once: a check that fails, for example because the host is busy or its
+connection was lost meanwhile, offers no native kind and is not repeated until you select
+that host again or its owner restarts. A kind that is offered again later is not selected
+for you.
 
 The **Workspace** selector is drawn while the selected host supports directory
 creation or cloning, or while a non-default choice is selected. It cycles, in this

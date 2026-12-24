@@ -5104,8 +5104,10 @@ export class SidebarController {
    * availability changes, so the drawn and the submitted choice are one value.
    */
   private newFormProvider: NewFormProviderOption | undefined = NEW_FORM_PI_PROVIDER;
-  /** What the operator has to know about that selection; drawn whenever no other error is. */
+  /** How this form last changed that selection itself; drawn beside any other error. */
   private newFormProviderNotice: string | undefined;
+  /** The last refusal to create with that selection, so settling it can clear it. */
+  private newFormProviderRefusal: string | undefined;
   /** True once this form changed the selection itself: from then on only a written form creates. */
   private newFormProviderReselected = false;
   /**
@@ -5122,10 +5124,9 @@ export class SidebarController {
   private newFormNativeRefreshSequence = 0;
   /**
    * The one native check of the open form's chosen Host. It belongs to the exact
-   * owner run it was asked for (null for Local, or while none was observed), so a
-   * replaced run is checked once like a newly chosen Host. A check that failed
-   * while that run stayed connected is its answer, and is not asked again; one its
-   * connection cut short answered nothing, so it names no run.
+   * owner run last observed when it was asked (null for Local, or without one), so a
+   * replaced run is checked once like a newly chosen Host, and a failed check is
+   * that run's answer: nothing here asks again for the same run.
    */
   private newFormNativeCheck: {
     readonly refreshId: number;
@@ -11976,7 +11977,7 @@ export class SidebarController {
     if (!this.freshNativeTargets || this.formKind !== "new") return;
     if (this.newFormHost.kind === "local") this.nativeCliTargets = Object.freeze([]);
     const refreshId = ++this.newFormNativeRefreshSequence;
-    this.newFormNativeCheck = { refreshId, hostRunId: this.newFormCurrentRunId(), state: "pending" };
+    this.newFormNativeCheck = { refreshId, hostRunId: this.newFormPeerHost()?.roster.hostRunId ?? null, state: "pending" };
     const chosen = this.newFormHost;
     this.emit({
       type: "new-form-native-refresh",
@@ -12003,9 +12004,7 @@ export class SidebarController {
       && result.hostRunId === (check.hostRunId ?? result.hostRunId)) {
       this.newFormNativeCheck = { ...check, hostRunId: result.hostRunId, state: "answered" };
     } else {
-      const host = this.newFormPeerHost();
-      const stayed = host?.state === "connected" && host.roster.hostRunId === check.hostRunId;
-      this.newFormNativeCheck = { ...check, hostRunId: stayed ? check.hostRunId : null, state: "failed" };
+      this.newFormNativeCheck = { ...check, state: "failed" };
     }
     this.reconcileNewFormProvider();
     this.onInvalidate?.();
@@ -12128,31 +12127,25 @@ export class SidebarController {
    * been checked is checked here once, exactly like a newly chosen Host.
    */
   private reconcileNewFormProvider(): void {
-    const run = this.newFormCurrentRunId();
+    const host = this.newFormPeerHost();
     const check = this.newFormNativeCheck;
-    if (run !== null && check !== undefined && check.state !== "pending" && check.hostRunId !== run) {
-      this.requestNewFormNativeRefresh();
-    }
-    const selected = this.newFormProvider;
+    if (host?.state === "connected" && host.roster.state === "current" && check !== undefined
+      && check.state !== "pending" && check.hostRunId !== host.roster.hostRunId) this.requestNewFormNativeRefresh();
     const offered = this.offeredNewFormProvider();
-    if (offered !== undefined) {
-      this.newFormProvider = offered;
-      // The only notice a kept native selection can have is that it was being checked.
-      if (offered.backend !== "pi") this.newFormProviderNotice = undefined;
-      return;
-    }
-    if (selected !== undefined && !this.newFormProviderKnown(selected)) return;
-    const next = this.newFormPiOffered() ? NEW_FORM_PI_PROVIDER : undefined;
-    if (next === selected) return;
+    if (offered === undefined && this.newFormProvider !== undefined && !this.newFormProvidersKnown()) return;
+    const next = offered ?? (this.newFormPiOffered() ? NEW_FORM_PI_PROVIDER : undefined);
+    const previous = this.newFormProvider;
+    if (next === undefined && previous === undefined) return;
+    if (this.formError === this.newFormProviderRefusal) this.formError = undefined;
     this.newFormProvider = next;
+    if (offered !== undefined) return;
     // Keys already on their way were meant for the old selection: leave the
     // button, and create only from a form written after this change.
     this.newFormProviderReselected = true;
     this.invalidateFormPanePresentations();
     if (this.formCreateFocused) this.focusNewForm("workspace");
-    this.newFormProviderNotice = selected === undefined ? undefined
-      : `${next === undefined ? "Choose a provider" : `Provider is now ${next.label}`}: ${
-        selected.label} is not available on ${this.currentNewFormHostLabel()}`;
+    this.newFormProviderNotice = (next === undefined ? "Choose a provider" : `Provider changed to ${next.label}`)
+      + (previous === undefined ? "" : `: ${previous.label} was not available on ${this.currentNewFormHostLabel()}`);
   }
 
   /** Cycle the one Host selection; never a submit, connect, or retarget. */
@@ -12386,9 +12379,9 @@ export class SidebarController {
    * own configured ids offered for someone else's machine.
    */
   private newFormProviderAvailable(): boolean {
-    // Any selection but Pi is always drawn, so the form never implies another one.
+    // No line means Pi, and that it can be created: anything else is always drawn.
     return this.formKind === "new"
-      && (this.newFormProvider?.backend !== "pi" || this.newFormNativeTargets().length > 0);
+      && (this.offeredNewFormProvider() === undefined || this.newFormNativeTargets().length > 0);
   }
 
   /**
@@ -12434,19 +12427,19 @@ export class SidebarController {
       : (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === chosen.hostId);
   }
 
-  /** The exact owner run the chosen Host is currently observed on; null for Local or without one. */
-  private newFormCurrentRunId(): string | null {
-    const host = this.newFormPeerHost();
-    return host?.state === "connected" && host.roster.state === "current" ? host.roster.hostRunId ?? null : null;
-  }
-
-  /** Whether the chosen Host has said if it offers this provider; only native ones need its check. */
-  private newFormProviderKnown(provider: NewFormProviderOption): boolean {
+  /**
+   * Whether the chosen Host has said what it offers: it is connected, and its last
+   * observed run was checked. A failed check says so even when it left the roster
+   * stale; otherwise a roster between two observations says nothing yet.
+   */
+  private newFormProvidersKnown(): boolean {
     const check = this.newFormNativeCheck;
-    if (provider.backend !== "pi" && check?.state === "pending") return false;
-    if (this.newFormHost.kind === "local" || this.newFormCurrentRunId() !== null) return true;
-    // A failed check leaves the roster stale; from a connected Host that is still its answer.
-    return check?.state === "failed" && check.hostRunId !== null && this.newFormPeerHost()?.state === "connected";
+    if (check?.state === "pending") return false;
+    if (this.newFormHost.kind === "local") return true;
+    const host = this.newFormPeerHost();
+    if (host?.state !== "connected") return false;
+    if (check !== undefined && check.hostRunId !== (host.roster.hostRunId ?? null)) return false;
+    return host.roster.state === "current" || check?.state === "failed";
   }
 
   /**
@@ -12522,9 +12515,9 @@ export class SidebarController {
 
   /** The bounded display label of the current provider choice. */
   private currentNewFormProviderLabel(): string {
-    const selected = this.newFormProvider;
-    if (selected === undefined) return NEW_FORM_NO_PROVIDER_LABEL;
-    return selected.backend === "pi" || this.newFormProviderKnown(selected) ? selected.label : `${selected.label} (checking)`;
+    if (this.newFormProvider === undefined) return NEW_FORM_NO_PROVIDER_LABEL;
+    // Reconciling keeps a selection that is not offered only until the Host has said.
+    return this.offeredNewFormProvider() === undefined ? `${this.newFormProvider.label} (checking)` : this.newFormProvider.label;
   }
 
   /**
@@ -15807,23 +15800,23 @@ export class SidebarController {
     if (this.pendingCreate || this.formKind !== "new") return;
     const provider = this.newFormProvider;
     const refuseProvider = (notice: string): void => {
-      this.formError = undefined;
-      this.newFormProviderNotice = notice;
+      this.formError = notice;
       // Every refusal re-arms the settled editors, clone fields included
       // (#857 review), so an Enter from any row can retry.
       this.workspaceDraft = submission.value;
       this.createFormField(submission.value);
       this.onInvalidate?.();
     };
-    if (provider === undefined || (provider.backend === "pi" && !(this.newFormCloneWorkspace && this.newFormHostIsRemote()
-      && this.newFormCloneWorkspaceSupported() ? this.newFormPeerPiCloneLaneSupported() : this.newFormPiOffered()))) {
-      // The owner did not negotiate the blank Pi create: nothing is sent, and the
-      // request is never turned into a native or local create.
-      return refuseProvider(`${this.currentNewFormHostLabel()} cannot start a Pi session; choose Local or another provider`);
+    // The owner did not negotiate the blank Pi create: nothing is sent, and the
+    // request is never turned into a native or local create.
+    const noPi = `${this.currentNewFormHostLabel()} cannot start a Pi session; choose Local or another provider`;
+    if (provider === undefined || this.offeredNewFormProvider() === undefined) {
+      this.newFormProviderRefusal = provider === undefined ? noPi
+        : `Still checking whether ${this.currentNewFormHostLabel()} offers ${provider.label}; nothing was sent`;
+      return refuseProvider(this.newFormProviderRefusal);
     }
-    if (provider.backend !== "pi" && this.offeredNewFormProvider() === undefined) {
-      return refuseProvider(`Still checking whether ${this.currentNewFormHostLabel()} offers ${provider.label}; nothing was sent`);
-    }
+    if (provider.backend === "pi" && this.newFormCloneWorkspace && this.newFormHostIsRemote()
+      && this.newFormCloneWorkspaceSupported() && !this.newFormPeerPiCloneLaneSupported()) return refuseProvider(noPi);
     if (this.newFormCreateWorkspace && !this.newFormCreateWorkspaceSupported()) {
       this.formError = createWorkspaceUnsupportedNotice(this.currentNewFormHostLabel());
       this.workspaceDraft = submission.value;
@@ -19294,7 +19287,8 @@ export class SidebarController {
     const codexOutcome = editing && this.editTarget?.kind === "owned-codex" ? this.editTarget.outcome : undefined;
     const error = codexOutcome === "refused" ? OWNED_CODEX_RENAME_REFUSED_NOTICE
       : codexOutcome === "unconfirmed" ? "Name may have changed; Codex rename unconfirmed. Check before retrying"
-        : this.formError ?? (newForm ? this.newFormProviderNotice : undefined);
+        : newForm && this.newFormProviderNotice !== undefined
+          ? [this.formError, this.newFormProviderNotice].filter((text) => text !== undefined).join("; ") : this.formError;
     const statusText = this.pendingCreate !== undefined
       ? ` Starting (request ${this.pendingCreate.requestId}) `
       : this.pendingRename !== undefined ? " Saving native name... "
@@ -19305,7 +19299,8 @@ export class SidebarController {
     // Only a clone wraps every error, and its extra rows are charged to
     // the layout BEFORE any control is drawn; ordinary forms wrap only the
     // notice about the provider selection, where they have room.
-    const providerNotice = this.formError === undefined;
+    const providerNotice = newForm && (this.newFormProviderNotice !== undefined
+      || (error !== undefined && error === this.newFormProviderRefusal));
     const wrappedError = newForm && (this.newFormCloneWorkspace || providerNotice)
       && this.pendingCreate === undefined && error !== undefined
       ? wrapHintLines([`! ${error}`], cols) : undefined;

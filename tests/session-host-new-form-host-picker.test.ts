@@ -458,7 +458,7 @@ test("changing Host keeps the path, Workspace choice, Git drafts, and a session 
   form.open().send("beta", ENTER);
   assert.deepEqual(drafts().slice(1), before.slice(1));
   assert.ok(form.texts().join(" ").replace(/\s+/gu, " ").includes(
-    "Provider is now Pi: Claude Code (default) is not available on Lab Beta"), form.texts().join("\n"));
+    "Provider changed to Pi: Claude Code (default) was not available on Lab Beta"), form.texts().join("\n"));
   form.open().send("alpha", ENTER);
   assert.match(form.line("Provider"), /\[ Pi /u, "the selection is Pi now, and Pi is offered");
   assert.deepEqual(form.sent(), []);
@@ -507,7 +507,7 @@ test("a session kind kept for another host cannot be sent until that host's own 
       // Focus went back to Path, so an Enter already on its way starts no Pi session.
       assert.deepEqual(created(), []);
       assert.match(form.texts().join(" ").replace(/\s+/gu, " "),
-        /Provider is now Pi: Claude Code \(default\) is not available on Lab Alpha/u);
+        /Provider changed to Pi: Claude Code \(default\) was not available on Lab Alpha/u);
       assert.equal(form.path(), "/srv/work");
       form.settle();
       form.send(ENTER);
@@ -554,8 +554,8 @@ test("a check that failed offers nothing: Pi is selected if it can be, otherwise
     const before = requests();
     answer({ kind: "unavailable" });
     const text = form.texts().join(" ").replace(/\s+/gu, " ");
-    assert.ok(text.includes(`${createSupported ? "Provider is now Pi" : "Choose a provider"}: `
-      + "Claude Code (default) is not available on Lab Alpha"), text);
+    assert.ok(text.includes(`${createSupported ? "Provider changed to Pi" : "Choose a provider"}: `
+      + "Claude Code (default) was not available on Lab Alpha"), text);
     if (!createSupported) assert.match(form.line("Provider"), /\[ choose /u);
     form.send(ESC, ENTER);
     form.settle();
@@ -611,19 +611,23 @@ test("a selection outlives a dropped connection, a restarted owner, and a host t
 });
 
 test("after any sequence of availability changes the drawn provider follows the one rule and is what Create sends", () => {
-  type Offer = { readonly pi: boolean; readonly claude: boolean; readonly up: boolean; readonly stale?: true; readonly run: string };
-  const both: Offer = { pi: true, claude: true, up: true, run: "run-a" };
-  const events: readonly (Offer | "answer" | "fail")[] = [
-    both, { ...both, claude: false }, { ...both, pi: false }, { ...both, pi: false, claude: false },
-    { ...both, run: "run-b" }, { pi: false, claude: false, up: false, run: "run-a" },
-    // A connected host between two roster observations: it still starts Pi and lists nothing.
-    { pi: true, claude: false, up: true, stale: true, run: "run-a" }, "answer", "fail",
+  type Offer = {
+    readonly pi: boolean; readonly claude: boolean; readonly up: boolean;
+    readonly roster: "current" | "stale" | "never"; readonly run: string | null;
+  };
+  const both: Offer = { pi: true, claude: true, up: true, roster: "current", run: "run-a" };
+  const events: readonly (Offer | "answer" | "fail" | "leave and return")[] = [
+    both, { ...both, claude: false }, { ...both, pi: false }, { ...both, pi: false, claude: false }, { ...both, run: "run-b" },
+    { pi: false, claude: false, up: false, roster: "stale", run: "run-a" },
+    { ...both, claude: false, roster: "stale" }, // a connected host between two observations
+    { pi: false, claude: false, up: true, roster: "never", run: null }, // a new connection's handshake
+    "answer", "fail", "leave and return",
   ];
   const described = (offer: Offer): PeerUiHost => host("lab-a", "Lab Alpha", {
     state: offer.up ? "connected" : "disconnected",
     createSupported: offer.pi,
     nativeCli: { supported: true, availability: "probed", targets: offer.claude ? PROBED.nativeCli!.targets : [] },
-    roster: { ...host("lab-a", "Lab Alpha").roster, state: offer.up && !offer.stale ? "current" : "stale", hostRunId: offer.run },
+    roster: { ...host("lab-a", "Lab Alpha").roster, state: offer.roster, hostRunId: offer.run },
   });
   const sequences = events.flatMap((a) => events.flatMap((b) => events.map((c) => [a, b, c])));
   for (const start of ["Claude", "Pi"] as const) {
@@ -635,52 +639,59 @@ test("after any sequence of availability changes the drawn provider follows the 
       // An independent model of the rule: what is offered, what is known, and what stays selected.
       let offer = both;
       let check: { run: string | null; state: "pending" | "answered" | "failed" } = { run: "run-a", state: "pending" };
-      let selected: "Claude" | "Pi" | "choose" = start;
+      let selected = start as "Claude" | "Pi" | "choose";
       let asked = 0;
       const base = requests();
-      const current = (): boolean => offer.up && !offer.stale;
-      const claudeKnown = (): boolean => check.state !== "pending"
-        && (current() || (offer.up && check.state === "failed" && check.run !== null));
+      const current = (): boolean => offer.up && offer.roster === "current";
+      const known = (): boolean => offer.up && check.state !== "pending" && check.run === offer.run
+        && (current() || check.state === "failed");
       const claudeOffered = (): boolean => current() && offer.claude && check.state === "answered" && check.run === offer.run;
+      const offered = (): boolean => selected === "Claude" ? claudeOffered() : selected === "Pi" && offer.pi;
       const apply = (): void => {
         if (current() && check.state !== "pending" && check.run !== offer.run) {
           check = { run: offer.run, state: "pending" };
           asked += 1;
         }
-        if (selected === "Claude" ? claudeOffered() || !claudeKnown() : selected === "Pi" && (offer.pi || !offer.up)) return;
-        selected = offer.pi ? "Pi" : "choose";
+        if (!offered() && (selected === "choose" || known())) selected = offer.pi ? "Pi" : "choose";
       };
       for (const event of sequence) {
         if (typeof event === "object") {
           offer = event;
           form.setHosts([described(offer)]);
+        } else if (event === "leave and return") {
+          if (!offer.up) continue; // a host that is gone cannot be chosen again
+          form.focusHost().send(LEFT, RIGHT);
+          if (selected === "choose") selected = "Pi"; // Local always starts Pi
+          check = { run: offer.run, state: "pending" };
+          asked += 2; // Local, then the host
         } else {
           const request = form.actions.filter((action) => action.type === "new-form-native-refresh").at(-1);
           assert.ok(request?.type === "new-form-native-refresh");
           const pending = check.state === "pending";
+          const run = check.run ?? "run-a";
           assert.equal(form.controller.settleNewFormNativeRefresh(request.refreshId,
-            event === "answer" ? { kind: "remote", hostRunId: check.run! } : { kind: "unavailable" }), pending, name);
-          // A check its connection cut short says nothing about any run.
-          if (pending) check = event === "answer" ? { ...check, state: "answered" }
-            : { run: offer.up && offer.run === check.run ? check.run : null, state: "failed" };
+            event === "answer" ? { kind: "remote", hostRunId: run } : { kind: "unavailable" }), pending, name);
+          if (pending) check = event === "answer" ? { run, state: "answered" } : { ...check, state: "failed" };
         }
         apply();
       }
       assert.equal(requests() - base, asked, `${name}: one check per owner run`);
       const line = form.texts().find((text) => /^[> ] Provider /u.test(text)) ?? "";
-      const checking = selected === "Claude" && !claudeKnown();
-      if (selected === "Pi" && !claudeOffered()) assert.equal(line, "", name);
+      if (selected === "Pi" && offered() && !claudeOffered()) assert.equal(line, "", name);
       else {
-        assert.ok(line.includes(`[ ${selected === "Claude" ? "Claude Code (default)" : selected}${checking ? " (checking)" : ""} `),
-          `${name}: ${line}`);
+        const label = selected === "Claude" ? "Claude Code (default)" : selected;
+        assert.ok(line.includes(`[ ${label}${selected === "choose" || offered() ? "" : " (checking)"} `), `${name}: ${line}`);
+      }
+      // "(checking)" always ends: a check is running, or the host has yet to connect or be observed.
+      if (selected !== "choose" && !offered()) {
+        assert.ok(check.state === "pending" || !offer.up || check.run !== offer.run || check.state === "answered", name);
       }
       form.send(ESC);
       if (!form.line("Path").startsWith(">")) form.send(ESC);
       form.settle();
       form.send(ENTER, ENTER);
-      const sent = selected === "Claude" ? claudeOffered() : selected === "Pi" && offer.up && offer.pi;
-      assert.deepEqual(created().map((action) => action.type),
-        sent ? [selected === "Claude" ? "create-native-on-peer" : "create-on-peer"] : [], name);
+      assert.deepEqual(created().map((action) => action.type).filter(() => offer.run !== null),
+        offered() ? [selected === "Claude" ? "create-native-on-peer" : "create-on-peer"] : [], name);
     }
   }
 });
@@ -725,17 +736,42 @@ test("a receipt from before the reset never creates Pi, even where no Provider l
   assert.deepEqual(created(), []);
 });
 
-test("a check cut short by a lost connection is made again once the same run is back", () => {
+test("a check that failed once answers for its owner run, however the connection went", () => {
   const { form, answer, requests } = probedForm([host("lab-a", "Lab Alpha", PROBED)]);
+  const down = host("lab-a", "Lab Alpha", { state: "disconnected", createSupported: false });
   form.focusHost().send(RIGHT);
   const before = requests();
-  form.setHosts([host("lab-a", "Lab Alpha", { state: "disconnected", createSupported: false })]);
+  form.setHosts([down]);
   answer({ kind: "unavailable" });
-  assert.match(form.line("Provider"), /Claude Code \(default\) \(checking\)/u);
+  assert.match(form.line("Provider"), /Claude Code \(default\) \(checking\)/u, "nothing is known of a host that is gone");
+  for (let round = 0; round < 3; round += 1) {
+    form.setHosts([host("lab-a", "Lab Alpha", PROBED)]);
+    assert.match(form.texts().join(" ").replace(/\s+/gu, " "), /! Provider changed to Pi: Claude Code \(default\) was not available/u);
+    form.setHosts([down]);
+    assert.match(form.line("Provider "), /\[ Pi \(checking\) /u);
+  }
+  assert.equal(requests(), before, "a connection that keeps dropping is not checked over and over");
+  // Choosing the host again asks again, even when the failed check left its roster stale.
+  form.setHosts([host("lab-a", "Lab Alpha", { ...PROBED, roster: { ...down.roster, state: "stale" } })]);
+  form.send(LEFT, RIGHT);
+  assert.equal(requests(), before + 2);
+  answer({ kind: "unavailable" });
+  assert.doesNotMatch(form.texts().join("\n"), /\(checking\)/u);
+});
+
+test("a refusal goes away with its reason, and the provider change it follows does not", () => {
+  const { form, answer } = probedForm([host("lab-a", "Lab Alpha", PROBED)]);
+  const text = (): string => form.texts().join(" ").replace(/\s+/gu, " ");
+  form.focusHost().send(RIGHT);
+  answer({ kind: "unavailable" });
+  form.send(ESC);
+  form.setHosts([host("lab-a", "Lab Alpha", { ...PROBED, state: "disconnected", createSupported: false })]);
+  form.settle();
+  form.send(ENTER, ENTER);
+  assert.match(text(), /! Still checking whether Lab Alpha offers Pi; nothing was sent; Provider changed to Pi/u);
   form.setHosts([host("lab-a", "Lab Alpha", PROBED)]);
-  assert.equal(requests(), before + 1);
-  answer({ kind: "remote", hostRunId: "run-a" });
-  assert.match(form.line("Provider"), /\[ Claude Code \(default\) +\]/u);
+  assert.match(text(), /! Provider changed to Pi: Claude Code \(default\) was not available on Lab Alpha/u);
+  assert.doesNotMatch(text(), /Still checking/u);
 });
 
 test("a check asked while the roster is between observations is answered by the run it finds", () => {
@@ -765,7 +801,7 @@ test("another error never swallows the news that the provider changed", () => {
   assert.match(text(), /! Lab Alpha cannot create a missing workspace directory/u);
   form.send(TAB, DOWN);
   assert.equal(form.line("Workspace"), "", "the default needs no line on this host");
-  assert.match(text(), /! Provider is now Pi: Claude Code \(default\) is not available on Lab Alpha/u);
+  assert.match(text(), /! Provider changed to Pi: Claude Code \(default\) was not available on Lab Alpha/u);
 });
 
 test("a provider changed by key creates only from a form written with it", () => {
@@ -796,8 +832,8 @@ test("the reset notice stays readable in a narrow pane and never costs a short o
     form.focusHost().send(RIGHT);
     answer({ kind: "remote", hostRunId: "run-a" });
     const text = form.texts().join(" ").replace(/\s+/gu, " ");
-    assert.match(text, /! Provider is now/u, `${cols}x${rows}: ${text}`);
+    assert.match(text, /! Provider changed/u, `${cols}x${rows}: ${text}`);
     assert.ok(text.includes(CREATE_LABEL), `${cols}x${rows}: ${text}`);
-    if (rows === 14) assert.match(text, /Claude Code \(default\) is not available on Lab Alpha/u);
+    if (rows === 14) assert.match(text, /Claude Code \(default\) was not available on Lab Alpha/u);
   }
 });

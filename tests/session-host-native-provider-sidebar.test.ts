@@ -503,7 +503,7 @@ test("an explicit native choice is never reinterpreted for another destination",
   focusSelector(harness, "Host"); // one more step back along the drawn ring
   harness.send(DOWN); // -> Lab Alpha
   const drawn = paneTexts(harness);
-  assert.ok(showsNotice(drawn, "Provider is now Pi: Claude Code (default) is not available on Lab Alpha"),
+  assert.ok(showsNotice(drawn, "Provider changed to Pi: Claude Code (default) was not available on Lab Alpha"),
     JSON.stringify(drawn));
   assert.equal(selectorRowIndex(drawn, "Provider"), -1,
     `the stale native choice is not drawn as if it still applied: ${JSON.stringify(drawn)}`);
@@ -624,7 +624,7 @@ test("a target withdrawn and then restored does not come back by itself", () => 
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha", catalog)]));
   harness.baseline = harness.actions.length;
   assert.ok(drawsSelector(paneTexts(harness), "Provider", "Pi"), JSON.stringify(paneTexts(harness)));
-  assert.ok(showsNotice(paneTexts(harness), "Provider is now Pi: Claude (owner) is not available"));
+  assert.ok(showsNotice(paneTexts(harness), "Provider changed to Pi: Claude (owner) was not available"));
   settleNewForm(harness);
   harness.send(ENTER); // move to Create session
   harness.send(ENTER);

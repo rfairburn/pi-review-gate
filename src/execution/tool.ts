@@ -4,6 +4,7 @@ import { editNativeTextField } from "../native-text-field";
 import type { NativeEditorCustomFactory, NativeEditorFactory } from "../native-editor-bridge";
 import type { ReviewGateState } from "../state";
 import { scopedModelChoices } from "../settings/models";
+import { replaceConfig } from "../settings/persistence";
 import { configDigest, sessionPersistenceIdentity, type ExecutionAssociationsSnapshot } from "../session-state";
 import {
   BackgroundExecutionController,
@@ -311,16 +312,12 @@ interface ManagedHandlerBinding {
    */
   effectGuard?: ControllerEffectGuard;
   /**
-   * #682: Start-only settings snapshot from the owner admission, validated
-   * and copied once by sharedManagedTool. Pi and scheduled starts never set it.
+   * #682: Start-only settings read from the owner admission, validated and
+   * copied once by sharedManagedTool. Pi and scheduled starts never set it:
+   * their live configuration is already current.
    */
   startSettings?: AdmittedStartSettings;
-  /**
-   * #682: Add-only settings snapshot from the owner admission, validated and
-   * copied once by sharedManagedTool. It sets only the added tasks' own
-   * admission policy (tool catalog and captured evidence policy); the target
-   * group's settings are never touched. Pi Add and /subtask-add never set it.
-   */
+  /** The same for Add. Pi Add and /subtask-add never set it. */
   addSettings?: AdmittedStartSettings;
 }
 
@@ -390,41 +387,27 @@ export interface ManagedToolAdmittedCall {
    */
   readonly effectGuard?: ControllerEffectGuard;
   /**
-   * #682: optional trusted settings snapshot for this one Start, supplied by
-   * the owner admission from its own host records (never from request
-   * params). Accepted only for Start; on any other action, or when malformed,
-   * the call is refused before the handler. See {@linkcode ManagedStartSettings}.
+   * #682: optional trusted settings read for this one Start, supplied by the
+   * owner admission from its own host records (never from request params).
+   * Accepted only for Start; on any other action, or when malformed, the call
+   * is refused before the handler. See {@linkcode ManagedStartSettings}.
    */
   readonly startSettings?: ManagedStartSettings;
-  /**
-   * #682: optional trusted settings snapshot for this one Add, supplied by the
-   * owner admission from its own host records (never from request params),
-   * in the same shape and from the same kind of single fresh read as
-   * `startSettings`. Accepted only for Add; on any other action, or when
-   * malformed, the call is refused before the handler. It determines only the
-   * NEW tasks' admission policy: whether new work of the group's kind is still
-   * routed at all (no worker route for that kind refuses the Add before any
-   * task is attached), their tool catalog (parent ceiling, executor deny list,
-   * deferred initial set), and their captured evidence policy. The
-   * target group's own settings (route selection, worker/reviewer launch
-   * configuration, continuation digest: its Start snapshot or the live
-   * configuration) are unchanged, and earlier tasks keep what they were
-   * admitted with. In memory only, like `startSettings`. Omitted, Add reads
-   * live settings exactly as before.
-   */
+  /** The same for this one Add. Accepted only for Add. */
   readonly addSettings?: ManagedStartSettings;
 }
 
 /**
- * #682: one Start's settings, taken by the owner from a single settings
- * read: the review-gate configuration and the authoritative parent tool
- * ceiling from that same snapshot. The boundary copies both once at
- * admission; the copy then determines the new tasks' tool catalogs (ceiling,
- * executor deny list, deferred initial set) and is handed to the controller
- * for that Start's evidence policy, route admission, and the admitted
- * group's later dispatch and execution. It lives in memory only: it is never
- * persisted, logged, or returned, so later settings changes affect only
- * later Starts. Omitted, every read stays live exactly as before.
+ * #682: the settings for one Start or Add, taken by the owner from a single
+ * settings read: the review-gate configuration and the authoritative parent
+ * tool ceiling computed from it. The boundary copies both once at admission.
+ *
+ * The configuration becomes the manager's live configuration (#1266), as a
+ * settings save does in Pi, so it governs this call, all queued work, and the
+ * later steps of running work. The ceiling applies only to this call's new
+ * tasks, which keep the tool catalog and evidence policy they were admitted
+ * with. Neither is persisted, logged, or returned. Omitted, the call uses the
+ * live configuration and the live parent tools.
  */
 export interface ManagedStartSettings {
   readonly config: ReviewGateConfig;
@@ -787,6 +770,19 @@ export class ExecutionToolManager {
         setToolActive(this.input.pi, name, resolvable && this.launchAllowedExecutionTools?.has(name) === true);
       }
     }
+  }
+
+  /**
+   * #1266: make one owner's fresh settings read current, exactly as a Pi
+   * settings save does: replace the live configuration in place and let the
+   * shared pool and queue read it. Every group then follows one configuration,
+   * so Start, Add, queued work, and later steps of running work agree on every
+   * harness. Host exposure stays as resolved by sync(): an unusable route
+   * refuses the call that needs it, and the next call can still read a fix.
+   */
+  private applyLiveSettings(config: ReviewGateConfig): void {
+    replaceConfig(this.input.config, config);
+    this.controller.refreshPool();
   }
 
   private commandOriginGuard(ctx: unknown): () => boolean {
@@ -1584,6 +1580,7 @@ export class ExecutionToolManager {
             );
           }
           const settings = binding.startSettings;
+          if (settings) this.applyLiveSettings(settings.config);
           const inspection = await this.controller.start(
             this.withParentTools(normalized.tasks!, kind, settings),
             kind,
@@ -1591,22 +1588,19 @@ export class ExecutionToolManager {
             {
               startCallFingerprint,
               ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
-              ...(settings ? { settingsSnapshot: settings.config } : {}),
             },
           );
           return backgroundResult("start", inspection, false, this.input.config, undefined, this.notificationDeliveryUnavailable());
         }
         case "add": {
           const kind = this.controller.inspect(normalized.executionId).kind;
-          // #682: an admitted native Add snapshot sets only the new tasks'
-          // catalogs and evidence policy; the group keeps its own settings.
           const settings = binding.addSettings;
+          if (settings) this.applyLiveSettings(settings.config);
           const inspection = await this.controller.add(
             normalized.executionId,
             this.withParentTools(normalized.tasks!, kind, settings),
             {
               ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
-              ...(settings ? { taskSettingsSnapshot: settings.config } : {}),
             },
           );
           return backgroundResult("add", inspection, false, this.input.config, undefined, this.notificationDeliveryUnavailable());
@@ -1825,9 +1819,9 @@ export class ExecutionToolManager {
     kind: BackgroundTaskKind,
     settings?: AdmittedStartSettings,
   ): BackgroundTaskDefinition[] {
-    // #682: an admitted native Start or Add snapshot supplies both the parent
-    // ceiling and the configuration read below; every other caller reads them live.
-    const config = settings?.config ?? this.input.config;
+    // #682: an owner without a Pi registry supplies the parent ceiling with
+    // the call; every other caller reads it live.
+    const config = this.input.config;
     const allowedTools = settings ? [...settings.authorizedTools] : this.input.authorizedTools?.() ?? activeToolSnapshot(this.input.pi);
     if (!allowedTools) {
       throw new Error(`${kind === "research" ? "Research" : kind === "inplace" ? "In-place" : "Execution"} requires an authoritative parent active-tool snapshot; the current Pi host did not provide one.`);
@@ -2998,9 +2992,9 @@ function copyStartSettings(raw: unknown): AdmittedStartSettings | undefined {
     if (!copiedTools.every((value) => typeof value === "string")) return undefined;
     const authorizedTools = Object.freeze([...new Set((copiedTools as string[]).map((value) => value.trim()).filter(Boolean))]);
     const copiedConfig = structuredClone(config) as unknown as ReviewGateConfig;
-    // The dispatch pump digests a snapshot group's config after reserving a
-    // lease; refuse here, before any group exists, a snapshot it cannot
-    // digest (for example one with a cycle, which structuredClone accepts).
+    // The dispatch pump digests the live config after reserving a lease;
+    // refuse here, before it becomes live, a configuration it cannot digest
+    // (for example one with a cycle, which structuredClone accepts).
     configDigest(copiedConfig);
     return Object.freeze({
       config: copiedConfig,

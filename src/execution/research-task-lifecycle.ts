@@ -62,7 +62,7 @@ export interface ResearchLifecycleDeps {
   activity: LifecycleActivity;
   dispatch: LifecycleDispatch;
   indicator: LifecycleIndicator;
-  config: Pick<LifecycleConfig, "groupBase" | "scopedModels" | "admittedPiCommand">;
+  config: Pick<LifecycleConfig, "base" | "scopedModels" | "admittedPiCommand">;
   executor: Pick<LifecycleExecutor, "acquireAfterRoute" | "routeOf">;
   /** Research runners use no failUndeliveredContinuation (no queued continuation is re-queued here). */
   steering: Pick<LifecycleSteering, "prestart" | "continuation" | "claimDeferred" | "failUndelivered" | "acknowledgeInterrupt" | "flushQueued">;
@@ -88,7 +88,7 @@ export async function runResearchFresh(
   const releaseCapture = await sourceMutationCoordinator.acquire(discovery.captureRoot, abort.signal);
   let capture;
   try {
-    const config = deps.config.groupBase(group);
+    const config = deps.config.base();
     capture = await captureWaveBase({
       cwd: group.cwd,
       maxSnapshotBytes: config.maxSnapshotBytes,
@@ -181,7 +181,7 @@ async function runResearchWorker(
     capture,
     worktree,
     artifactDir,
-    config: deps.config.groupBase(group),
+    config: deps.config.base(),
     sourceRoot: capture.discovery.captureRoot,
     sourceRootAliases: [group.cwd],
     scopedModels: deps.config.scopedModels(),

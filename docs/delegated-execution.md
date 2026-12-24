@@ -508,7 +508,9 @@ The two priorities are independent ordered subsets: either route can exclude a
 resource, and per-route reasoning lets the same local model use different effort
 without creating a second capacity bucket. A missing or empty route means no
 models for that role — the catalog never supplies a default order, so a resource
-that is not listed in a role's route is not used by that role.
+that is not listed in a role's route is not used by that role. `SubtasksStart` and
+`SubtasksAdd` refuse new tasks for a role that has no models. `SubtasksAdd` always
+uses the current route, not the one in effect when the group started.
 
 `execution.workerResources` is an object keyed by stable resource ID; each value
 holds the selection and the shared `maxConcurrent` capacity. `externalAgents` is

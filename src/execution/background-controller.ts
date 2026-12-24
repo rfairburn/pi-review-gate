@@ -98,7 +98,7 @@ import {
   type ForceMergeLandingSource,
   type LandedReviewStatus,
 } from "./force-merge-salvage";
-import { deriveGroupConfig, resolveGroupRoute, withLiveWorkerCapacity } from "./scheduled-group-config";
+import { deriveGroupConfig, resolveGroupRoute } from "./scheduled-group-config";
 import { ParentCheckpointLedger, type ParentReviewHost, type ParentCheckpointSaveResult } from "./parent-checkpoint-ledger";
 import { WakeDelivery, type ManagedNativeEventSink } from "./wake-delivery";
 import { SubtaskIndicator } from "./subtask-indicator";
@@ -810,19 +810,6 @@ export interface ScheduledStartOptions {
    * existing start semantics exactly.
    */
   effectGuard?: ControllerEffectGuard;
-  /**
-   * #682: optional trusted Start-only settings snapshot, supplied by a host
-   * admission (never request params) that already snapshotted it once. When
-   * present it replaces the live configuration for this Start's evidence
-   * policy and route admission, and the controller keeps it in memory for the
-   * attached group only, so that group's route selection, worker/reviewer
-   * launch configuration, and continuation digest read it instead of the live
-   * settings. The caller hands over an owned, immutable copy; the controller
-   * never clones, mutates, persists, logs, or returns it. Omitted (every Pi
-   * and scheduled start) keeps the live configuration exactly as before.
-   * Global concurrency (`maxWorkers`) and the executor pool stay live.
-   */
-  settingsSnapshot?: ReviewGateConfig;
 }
 
 /**
@@ -1095,12 +1082,6 @@ export class BackgroundExecutionController {
   private readonly restoreOmittedSiblingGates = new Map<string, BackgroundConflictGate>();
   private pumping = false;
   private pumpRequested = false;
-  /**
-   * #682: in-memory Start settings snapshots, keyed by the exact attached
-   * group object. Process-local only: never persisted or projected, and a
-   * restored group (a new object) has no entry and reads live settings.
-   */
-  private readonly groupSettings = new WeakMap<BackgroundExecutionGroup, ReviewGateConfig>();
   private scopedModels: string[] = [];
   /** #682: the validated, nonpersisted host-admitted Pi executable, or undefined. */
   private readonly admittedPiCommand: string | undefined;
@@ -1203,14 +1184,12 @@ export class BackgroundExecutionController {
       indicator: { update: () => this.updateIndicator() },
       config: {
         base: () => this.input.config,
-        groupBase: (group) => this.groupBaseConfig(group),
         forGroup: (group) => this.groupConfig(group),
         scopedModels: () => this.scopedModels,
         admittedPiCommand: () => this.admittedPiCommand,
       },
       executor: {
         routeOf: (group) => this.routeForGroup(group),
-        pinnedFailoverRoute: (group) => this.groupSettings.has(group) ? () => this.routeForGroup(group) : undefined,
         pool: () => this.pool,
         acquireAfterRoute: (current, routeOf, signal) => this.pool.acquireAfterRoute(current, routeOf, signal),
       },
@@ -1239,7 +1218,7 @@ export class BackgroundExecutionController {
       dispatch: this.caps.dispatch,
       indicator: this.caps.indicator,
       config: {
-        groupBase: this.caps.config.groupBase,
+        base: this.caps.config.base,
         scopedModels: this.caps.config.scopedModels,
         admittedPiCommand: this.caps.config.admittedPiCommand,
       },
@@ -1286,12 +1265,12 @@ export class BackgroundExecutionController {
       dispatch: this.caps.dispatch,
       indicator: this.caps.indicator,
       config: {
-        groupBase: this.caps.config.groupBase,
+        base: this.caps.config.base,
         forGroup: this.caps.config.forGroup,
         scopedModels: this.caps.config.scopedModels,
         admittedPiCommand: this.caps.config.admittedPiCommand,
       },
-      executor: { pool: this.caps.executor.pool, pinnedFailoverRoute: this.caps.executor.pinnedFailoverRoute },
+      executor: { pool: this.caps.executor.pool },
       steering: {
         prestart: this.caps.steering.prestart,
         continuation: this.caps.steering.continuation,
@@ -3149,10 +3128,7 @@ export class BackgroundExecutionController {
     workspace: string | undefined,
     options: ScheduledStartOptions | undefined,
   ): Promise<BackgroundInspection> {
-    // #682: one settings source for this whole admission: the trusted Start
-    // snapshot when supplied, otherwise the live configuration as before.
-    const settingsSnapshot = options?.settingsSnapshot;
-    const evidencePolicy = captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(settingsSnapshot ?? this.input.config), kind);
+    const evidencePolicy = captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(this.input.config), kind);
     const detachEpoch = this.detachEpoch;
     if (this.shuttingDown || this.detaching > 0) throw new Error("Application shutdown or controller detach is in progress.");
     // #682: an optional per-call guard is checked before each effect that
@@ -3162,9 +3138,8 @@ export class BackgroundExecutionController {
     // #25: resolve the execution target exactly once, before any durable
     // group state exists; a rejected workspace never leaves a group behind.
     const cwd = await this.resolveExecutionTarget(workspace);
-    // Route admission reads the configuration current after that await, as
-    // before; a snapshot Start reads its own snapshot instead.
-    const config = settingsSnapshot ?? this.input.config;
+    // Route admission reads the configuration current after that await.
+    const config = this.input.config;
     if (options?.workerResourceId !== undefined) {
       // Issue #26: an explicit scheduled worker pin fails closed at creation
       // when it does not resolve against the CURRENT catalog — a group that
@@ -3256,9 +3231,6 @@ export class BackgroundExecutionController {
     // group is admitted work: a later revocation neither rolls it back nor
     // cancels its tasks.
     if (!effectGuardCurrent(effectGuard)) return abandonStart(EFFECT_GUARD_START_REVOKED);
-    // #682: bind the snapshot together with attachment, before any await, so
-    // no pump can observe this group with live settings first.
-    if (settingsSnapshot !== undefined) this.groupSettings.set(group, settingsSnapshot);
     this.groups.set(executionId, group);
     // Issue #222: register the launch-notice gate before the group becomes
     // schedulable, so even a task that settles while this start call is still
@@ -3415,39 +3387,20 @@ export class BackgroundExecutionController {
        * before.
        */
       effectGuard?: ControllerEffectGuard;
-      /**
-       * #682: optional trusted Add-only settings snapshot from a host
-       * admission (never request params). It is this Add's admission policy:
-       * new work of the group's kind is admitted only when the snapshot still
-       * configures a worker route for that kind (the same rule Start applies),
-       * and it replaces the live configuration for the NEW tasks' captured
-       * evidence policy. It never dispatches anything: the group's own
-       * settings (its Start snapshot, or the live configuration) and every
-       * earlier task are untouched, so route selection, worker/reviewer launch
-       * configuration, and the continuation digest still come from the group.
-       * Never cloned, mutated, persisted, logged, or returned here.
-       */
-      taskSettingsSnapshot?: ReviewGateConfig;
     },
   ): Promise<BackgroundInspection> {
     const effectGuard = options?.effectGuard;
     requireEffectGuard(effectGuard, EFFECT_GUARD_ADD_REVOKED);
     const group = this.resolveGroup(executionId);
-    const taskSettings = options?.taskSettingsSnapshot;
-    // #682: admission, not dispatch. Fresh settings that no longer route this
-    // kind of work revoke new admissions; an admitted top-off still
-    // dispatches on the group's own route below.
-    if (taskSettings !== undefined && resolvedWorkerRoute(taskSettings, workerRouteKeyForKind(group.kind)).length === 0) {
+    // The rule Start applies: work no route can serve is refused, not queued.
+    if (this.routeForGroup(group).length === 0) {
       throw new Error(
         group.kind === "inplace"
           ? "No execution worker route is configured for in-place tasks in the current settings; no tasks were added. Add at least one eligible resource to the execution priority in /review-settings."
           : `No ${group.kind} worker route is configured in the current settings; no tasks were added. Add at least one eligible resource in /review-settings.`,
       );
     }
-    const evidencePolicy = captureWorkerReviewEvidencePolicy(
-      effectiveReviewEvidenceSettings(taskSettings ?? this.input.config),
-      group.kind,
-    );
+    const evidencePolicy = captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(this.input.config), group.kind);
     // #25: SubtasksAdd inherits the group's selected target; only the parent
     // session identity is checked here.
     if (resolve(this.sessionCwdOf(group)) !== resolve(this.input.cwd())) throw new Error("Execution group belongs to a different workspace.");
@@ -6025,26 +5978,7 @@ export class BackgroundExecutionController {
    * subtask behavior is byte-for-byte unchanged.
    */
   private routeForGroup(group: BackgroundExecutionGroup): ExecutorPoolEntry[] {
-    return resolveGroupRoute(group, this.groupBaseConfig(group));
-  }
-
-  /**
-   * #682: the base configuration for one attached group: its in-memory Start
-   * settings snapshot when a trusted native Start supplied one, otherwise the
-   * live configuration itself (every Pi, scheduled, and restored group).
-   *
-   * Shared-pool policy stays live for snapshot groups too: route order,
-   * worker selection, and every other value come from the snapshot, but each
-   * worker resource still present in the live catalog charges the live
-   * per-resource cap, so every pool acquisition derived from this config
-   * (initial dispatch, continuation, research/in-place failover through
-   * `routeOf`, and the wave runner's failover through `forGroup`) honors the
-   * current limit. A resource since removed keeps its admitted cap and stays
-   * dispatchable.
-   */
-  private groupBaseConfig(group: BackgroundExecutionGroup): ReviewGateConfig {
-    const snapshot = this.groupSettings.get(group);
-    return snapshot === undefined ? this.input.config : withLiveWorkerCapacity(snapshot, this.input.config);
+    return resolveGroupRoute(group, this.input.config);
   }
 
   /**
@@ -6092,7 +6026,7 @@ export class BackgroundExecutionController {
    * ordinary subtasks keep their own settings.
    */
   private groupConfig(group: BackgroundExecutionGroup): ReviewGateConfig {
-    return deriveGroupConfig(group, this.groupBaseConfig(group));
+    return deriveGroupConfig(group, this.input.config);
   }
 
   /**
@@ -6146,16 +6080,13 @@ export class BackgroundExecutionController {
           const requiredEntry = pendingContinuation
             ? await continuationEntryId(queued.task).catch(() => undefined)
             : undefined;
-          // #682: that lookup awaited; a snapshot group re-reads its route so
-          // the lease charges the per-resource cap current at acquisition.
-          if (pendingContinuation && this.groupSettings.has(queued.group)) route = this.routeForGroup(queued.group);
+          // That lookup awaited: lease against the route and limits current now.
+          if (pendingContinuation) route = this.routeForGroup(queued.group);
           const lease = requiredEntry && route.some((entry) => entry.entryId === requiredEntry)
             ? this.pool.tryAcquireRouteEntry(requiredEntry, route)
             : this.pool.tryAcquireRoute(route);
           if (!lease) continue;
-          // #682: a snapshot group compares against its own unchanged snapshot,
-          // so a live capacity-only change never reads as a settings change.
-          const currentConfigDigest = configDigest(this.groupSettings.get(queued.group) ?? this.input.config);
+          const currentConfigDigest = configDigest(this.input.config);
           const settingsChanged = Boolean(
             queued.task.pendingContinuation
             && queued.task.lastRuntimeConfigDigest

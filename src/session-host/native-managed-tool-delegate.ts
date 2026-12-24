@@ -49,18 +49,15 @@
  * - Start admits the raw snapshot's `toolCallFingerprint` as its identity, and
  *   only when no identical Start is active (the manager's `startLiveness`) or
  *   still in flight through this delegate for the same manager;
- * - an admitted Start carries exactly one fresh settings snapshot (review-gate
- *   configuration plus parent tool ceiling) read at that admission from the
- *   scope's trusted `readStartSettings`; when the owner cannot supply one, the
- *   Start is refused before the handler and never falls back to live reads;
- * - an admitted Add carries its own fresh snapshot from that same reader, under
- *   the same rules, as `addSettings`. It sets only the new tasks' admission
- *   policy (whether the group's kind is still routed, tool catalog, and
- *   captured evidence policy). The target group is
- *   resolved by the canonical handler inside the owner's own manager, so only
- *   work that manager holds can be topped off, and the group keeps its own
- *   settings (its Start snapshot, or the manager's base configuration) for
- *   route selection, worker/reviewer launch configuration, and continuation.
+ * - an admitted Start or Add carries exactly one fresh settings read
+ *   (review-gate configuration plus parent tool ceiling) taken at that
+ *   admission from the scope's trusted `readStartSettings`; when the owner
+ *   cannot supply one, the call is refused before the handler and the
+ *   manager's current settings stay as they were. The canonical handler makes
+ *   the configuration live for the whole manager, as a settings save does in
+ *   Pi, and applies the ceiling to that call's new tasks. An Add's target group
+ *   is resolved inside the owner's own manager, so only work that manager
+ *   holds can be topped off.
  *   Add has no duplicate fence, exactly as in Pi: a repeated call is a new
  *   top-off.
  *

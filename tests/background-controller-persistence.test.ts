@@ -30,6 +30,24 @@ import {
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 
+/** A routed configuration whose queue is paused, so an added task stays queued. */
+function pausedConfig() {
+  const config = normalizeConfig({
+    enabled: true,
+    review: { activeReviewers: [] },
+    externalAgents: {
+      unstarted: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", ""] } },
+    },
+    execution: {
+      workerResources: { default: { selection: { source: "external", id: "unstarted" }, maxConcurrent: 1 } },
+      routes: { execute: [{ resourceId: "default" }], research: [] },
+    },
+  });
+  // Set after normalization: 0 (a paused queue) is a test-only value.
+  config.execution!.maxWorkers = 0;
+  return config;
+}
+
 test("settled tasks move to bounded archives and restore through stable task handles", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-archive-"));
   let controller: BackgroundExecutionController | undefined;
@@ -123,7 +141,7 @@ test("restore rejects cross-cwd groups before their archive metadata reaches con
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-cwd-restore-"));
   const fixtureRoots: string[] = [];
   try {
-    const config = normalizeConfig({ enabled: true, review: { activeReviewers: [] } });
+    const config = pausedConfig();
     const collidingTaskId = "task-collide-cwd-restore";
     const collidingUpdatedAt = "2024-01-01T00:00:00.000Z";
     const collidingCreatedAt = "2023-12-31T23:59:00.000Z";
@@ -887,7 +905,7 @@ test("legacy v2 manifests with many settled stubs restore lazily and rewrite to 
 
     restored = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
     });
@@ -943,7 +961,7 @@ test("archived history inspection and recovery fail closed on tampered or missin
     await writePersistedExecutionGroupTasks(fixtureRoot, workspaceRoot, "exec-legacy-tamper", records);
     restored = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
     });
@@ -1004,7 +1022,7 @@ test("routine saves write only the manifest and changed archives, reusing settle
     try {
       restored = new BackgroundExecutionController({
         pi: {},
-        config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+        config: pausedConfig(),
         state: createState(),
         cwd: () => workspaceRoot,
       });
@@ -1163,7 +1181,7 @@ test("archive reuse and membership stay scoped per execution across same-cwd col
     ]);
     controller = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
     });
@@ -1255,7 +1273,7 @@ test("the membership index keeps legacy evicted handles recoverable across resta
     await writePersistedExecutionGroupTasks(fixtureRoot, workspaceRoot, "exec-legacy-index", records);
     const first = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
     });
@@ -1266,7 +1284,7 @@ test("the membership index keeps legacy evicted handles recoverable across resta
     // stubs, but the durable membership index authenticates their handles.
     restored = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
     });
@@ -1303,7 +1321,7 @@ test("the membership index keeps legacy evicted handles recoverable across resta
     const notifications: string[] = [];
     const hardened = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
       notify: (message: string) => {
@@ -1348,7 +1366,7 @@ test("re-admitted legacy tasks rebind to a fresh archive and keep their stable h
     await writePersistedExecutionGroupTasks(fixtureRoot, workspaceRoot, "exec-legacy-readmit", records);
     restored = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
     });
@@ -1395,7 +1413,7 @@ test("re-admitted legacy tasks rebind to a fresh archive and keep their stable h
     await restored.detach();
     const second = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
     });
@@ -1565,7 +1583,7 @@ test("shutdown wave-root retirement validates archives and never deletes on tamp
 
     restored = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
     });
@@ -1692,7 +1710,7 @@ test("#780 shutdown retires a settled group whose recorded wave location is gone
 
     const controller = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
       notify: (message) => {
@@ -1749,7 +1767,7 @@ test("#780 shutdown still refuses a settled task's existing foreign wave root an
 
     const controller = new BackgroundExecutionController({
       pi: {},
-      config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      config: pausedConfig(),
       state: createState(),
       cwd: () => workspaceRoot,
     });
@@ -1784,7 +1802,7 @@ test("#780 shutdown preserves an authenticated evicted task and group when its w
   await writeFile(sentinel, "foreign bytes");
   await writePersistedExecutionGroupTasks(groupRoot, workspaceRoot, executionId, records);
   const controller = new BackgroundExecutionController({
-    pi: {}, config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+    pi: {}, config: pausedConfig(),
     state: createState(), cwd: () => workspaceRoot,
   });
   try {
@@ -1830,7 +1848,7 @@ test("#780 shutdown refuses a wave path whose parent segment hides a symlink tra
     await writeSavedSettledResearchGroup(groupRoot, workspace, "exec-780-ambiguous",
       settledResearchTask("task-780-ambiguous", recorded));
     controller = new BackgroundExecutionController({
-      pi: {}, config: normalizeConfig({ enabled: true, review: { activeReviewers: [] } }),
+      pi: {}, config: pausedConfig(),
       state: createState(), cwd: () => workspace,
     });
     await controller.restore({ waveRoots: [recorded], bundles: [], groupRoots: [groupRoot] });

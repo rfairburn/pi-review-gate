@@ -241,9 +241,9 @@ import { sessionHostStateDir } from "./roster-store";
 import { SESSION_SPAWN_TOOL_NAME, sessionSpawnToolMetadata } from "./spawn-tool";
 import { SESSION_PEER_TOOL_NAMES, sessionPeersToolMetadata, sessionSendToolMetadata } from "./session-peer-tools";
 
-/** The shared actions the native owner serves on its lane (Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, and MarkClean only). */
+/** The shared actions the native owner serves on its lane (Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, MarkClean, and Models only). */
 export const NATIVE_MANAGED_HOST_LANE_ACTIONS: readonly SharedManagedToolAction[] = Object.freeze([
-  "start", "add", "inspect", "continue", "steer", "interrupt", "force_merge", "mark_clean",
+  "start", "add", "inspect", "continue", "steer", "interrupt", "force_merge", "mark_clean", "models",
 ]);
 
 /**

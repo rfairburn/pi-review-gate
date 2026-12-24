@@ -890,8 +890,8 @@ them on your backup instead.
 ## Delegated execution fields
 
 The `execution` block (`workerResources`, `routes`, `maxWorkers`,
-`subtaskNotifications`, `deferredPiTools`, `retryPolicy`) and the
-reviewer/execution route matrix are documented with the behavior they control in
+`subtaskNotifications`, `deferredPiTools`, `subtaskModelSelection`,
+`retryPolicy`) and the reviewer/execution route matrix are documented with the behavior they control in
 [Delegated execution](delegated-execution.md#worker-resources-routes-and-concurrency),
 including the keyed-catalog shape; the legacy array import is removed (see
 [Removed legacy array catalogs](#removed-legacy-array-catalogs)). A complete
@@ -899,7 +899,9 @@ end-to-end example is `examples/delegated-execution.json`.
 
 Defaults: `execution.maxWorkers` is `4` (allowed range 1–128) and
 `execution.subtaskNotifications` defaults to `quiet`.
-`execution.deferredPiTools` defaults to `true`. A newly captured executor also
+`execution.deferredPiTools` defaults to `true`.
+`execution.subtaskModelSelection` defaults to `false`; see
+[Choosing a task's model](delegated-execution.md#choosing-a-tasks-model). A newly captured executor also
 applies the exact-name `tools.executorDeny` list at admission (see
 [Tool denial fields](#tool-denial-fields)). The default retry policy is
 `maxRetries: 2`, `baseDelayMs: 1000`, `maxDelayMs: 15000`, `jitter: true`,

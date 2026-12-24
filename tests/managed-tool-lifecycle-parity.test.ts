@@ -140,7 +140,7 @@ function maskTwin(value: unknown, fixture: ManagedToolFixture): string {
 }
 
 test("the shared inventory is the canonical action list, and binding grants no new exposure", async () => {
-  assert.deepEqual(LIFECYCLE, ["add", "continue", "steer", "interrupt", "force_merge", "mark_clean"]);
+  assert.deepEqual(LIFECYCLE, ["add", "continue", "steer", "interrupt", "force_merge", "mark_clean", "models"]);
   assert.deepEqual(UNBOUND, []);
   assert.equal(SHARED_MANAGED_TOOL_ACTIONS, EXECUTION_TOOL_ACTIONS, "the canonical inventory itself, not a second list");
   const fixture = await managedToolFixture();
@@ -226,6 +226,7 @@ test("authorization and admission refusals fail closed before the handler and ch
       interrupt: { executionId, taskId, interruptMode: "interrupt_with_merge" },
       force_merge: { executionId, taskId },
       mark_clean: {},
+      models: {},
     };
     const throwing: ManagedToolAdmission = { resolveCall: () => { throw new Error("admission store unavailable"); } };
     for (const action of LIFECYCLE) {

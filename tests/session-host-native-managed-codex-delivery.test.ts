@@ -109,9 +109,9 @@ const text = (result: { readonly content: readonly Record<string, unknown>[] } |
   String(result?.content.map((item) => item.text).join("\n"));
 const settle = (ms = 150) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const request = () => ({ signal: new AbortController().signal });
-const BASELINE_TOOLS = Object.freeze(["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+const BASELINE_TOOLS = Object.freeze(["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
 /** The proved listing with Watch, in the canonical action order (Watch follows Inspect). */
-const WITH_WATCH = Object.freeze(["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+const WITH_WATCH = Object.freeze(["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
 
 /* ------------------------------------------------------------------------- *
  * Owned scratch                                                              *

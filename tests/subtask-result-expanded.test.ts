@@ -34,7 +34,7 @@ const THEME = { bold: (text: string) => text, fg: (_color: string, text: string)
 
 const EXECUTION_TOOL_NAMES = [
   "SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue",
-  "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean",
+  "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels",
 ];
 
 type ExecuteTool = (id: string, params: unknown, signal?: AbortSignal, update?: unknown, ctx?: unknown) => Promise<Record<string, any>>;
@@ -536,8 +536,10 @@ test("all nine Subtasks* operations produce envelopes that render through the ex
 
     const markClean = await execute("SubtasksMarkClean")("mark-clean-expanded", {}, undefined, undefined, {});
     renderedFamilies.add("SubtasksMarkClean");
+    const models = await execute("SubtasksModels")("models-expanded", {}, undefined, undefined, {});
+    renderedFamilies.add("SubtasksModels");
 
-    for (const familyEnvelope of [started, added, inspected, watch, steered, interrupted, continued, forceMerged, markClean]) {
+    for (const familyEnvelope of [started, added, inspected, watch, steered, interrupted, continued, forceMerged, markClean, models]) {
       expandedLines(familyEnvelope, { expanded: true }, 240);
     }
 
@@ -587,6 +589,7 @@ test("all nine Subtasks* operations produce envelopes that render through the ex
     // Mark-clean acknowledgement: actual operation data, no guessed workspace.
     const markCleanText = joined(markClean, {}, 240);
     assert.match(markCleanText, /SubtasksMarkClean/);
+    assert.match(joined(models, {}, 240), /SubtasksModels[\s\S]*model selection is off/);
     assert.match(markCleanText, /Conflict gate: (none active|cleared)/);
     assert.match(markCleanText, /Validated paths: /);
     assert.match(markCleanText, /Workspace identity: not named by this acknowledgement/);

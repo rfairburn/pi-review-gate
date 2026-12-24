@@ -69,6 +69,7 @@ import { SESSION_SPAWN_TOOL_NAME } from "../session-host/spawn-tool";
 import { SESSION_HOSTS_TOOL_NAME } from "../session-host/hosts-tool";
 import { SESSION_PEER_TOOL_NAMES } from "../session-host/session-peer-tools";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, type ExecutionToolAction } from "./tool-names";
+import { formatSubtaskModelInventory, requestedModelStatus, SubtaskModelRefusal } from "./model-selection";
 
 /** Per-call batch bound, independent of worker concurrency and group admission. */
 const MAX_TASKS_PER_SUBMISSION = 128;
@@ -122,6 +123,7 @@ const SHARED_PROMPT_GUIDELINES = [
   "Use kind research for substantial independent read-only discovery that can proceed in the background. Use concurrent foreground read/web/shell calls for quick, shallow, or tightly coupled investigation, and continue useful foreground work while research runs.",
   "Research groups return reports and never land workspace changes. Execute groups review and land accepted changes into their target. Inplace groups leave every write where the worker performed it, with the worker's own review outcome reported in place.",
   "Use SubtasksAdd to top off a running execution without waiting for slower tasks.",
+  "Omit a task's model unless that task needs a specific one: tasks then follow the configured priority order and queue when full. To choose, call SubtasksModels first for the accepted names. A task that names a model starts on it now, or the whole call is refused and nothing starts or queues. The user may have model selection turned off; SubtasksModels says so.",
   "Each task captures main independently when dispatched and lands independently when accepted.",
   "Use SubtasksInspect for durable state and recent activity; artifact paths permit deeper rg-based investigation.",
   "SubtasksWatch returns immediately, replaces any prior watch for that execution, cancels when an earlier completion/failure/conflict/recovery event arrives, and fires at most once — so call it again to arm the next checkpoint. Checking in on a cadence is ordinary supervision: rearming a watch for each planned check-in, inspecting at intervals, and steering when what you see warrants it are all fine, and a check-in alone is never a violation to correct. What costs interaction and other useful work is a blocking foreground sleep or waiting loop, not a watch or a periodic check.",
@@ -159,6 +161,8 @@ function toolDescription(action: Action): string {
       return "Mechanically attempt to land a stopped task's verified checkpoint, or salvage an identified snapshot of its worker work when no ordinary checkpoint exists; manual workspace inspection is always required afterward.";
     case "mark_clean":
       return "Validate that main-workspace conflict markers are resolved and wake queued independent landings.";
+    case "models":
+      return "List the models a SubtasksStart or SubtasksAdd task may name in model, in priority order for each kind, with each one's configured maximum and running count and the session worker limit. Read-only; it reserves nothing. Model selection may be turned off in the user's settings, and this tool then says so.";
   }
 }
 
@@ -173,6 +177,7 @@ function toolPromptSnippet(action: Action): string {
     case "interrupt": return "Stop work with SubtasksInterrupt and choose the requested landing semantics explicitly.";
     case "force_merge": return "Use SubtasksForceMerge on a stopped task (verified checkpoint, or salvage when none exists), then inspect main manually.";
     case "mark_clean": return "After resolving materialized conflicts in main, call SubtasksMarkClean.";
+    case "models": return "Before choosing a subtask's model, list the current choices with SubtasksModels.";
   }
 }
 
@@ -246,6 +251,8 @@ interface NormalizedInput {
   executionId?: string;
   taskId?: string;
   tasks?: BackgroundTaskDefinition[];
+  /** Start and Add (#673): each task's chosen model, by index; present only when a task names one. */
+  models?: (string | undefined)[];
   kind?: BackgroundTaskKind;
   /** Start only (#25): optional explicit execution target; blank normalizes to undefined. */
   workspace?: string;
@@ -319,6 +326,8 @@ interface ManagedHandlerBinding {
   startSettings?: AdmittedStartSettings;
   /** The same for Add. Pi Add and /subtask-add never set it. */
   addSettings?: AdmittedStartSettings;
+  /** The same for Models (#673), so it reports the settings the next Start or Add reads. */
+  modelsSettings?: AdmittedStartSettings;
 }
 
 /** #682: the boundary's own validated copy of one admitted Start settings snapshot. */
@@ -395,10 +404,12 @@ export interface ManagedToolAdmittedCall {
   readonly startSettings?: ManagedStartSettings;
   /** The same for this one Add. Accepted only for Add. */
   readonly addSettings?: ManagedStartSettings;
+  /** The same for this one Models read (#673). Accepted only for Models, which starts no task of its own. */
+  readonly modelsSettings?: ManagedStartSettings;
 }
 
 /**
- * #682: the settings for one Start or Add, taken by the owner from a single
+ * #682: the settings for one Start, Add, or Models, taken by the owner from a single
  * settings read: the review-gate configuration and the authoritative parent
  * tool ceiling computed from it. The boundary copies both once at admission.
  *
@@ -1342,6 +1353,12 @@ export class ExecutionToolManager {
         } catch {
           return refuse("the owner Add settings snapshot is invalid or cannot be honored by this action");
         }
+        let rawModelsSettings: unknown;
+        try {
+          rawModelsSettings = admitted.modelsSettings;
+        } catch {
+          return refuse("the owner Models settings snapshot is invalid or cannot be honored by this action");
+        }
         let effectGuard: ControllerEffectGuard | undefined;
         if (rawGuard !== undefined) {
           let isCurrent: unknown;
@@ -1378,6 +1395,13 @@ export class ExecutionToolManager {
             return refuse("the owner Add settings snapshot is invalid or cannot be honored by this action");
           }
         }
+        let modelsSettings: AdmittedStartSettings | undefined;
+        if (rawModelsSettings !== undefined) {
+          modelsSettings = action === "models" ? copyStartSettings(rawModelsSettings) : undefined;
+          if (modelsSettings === undefined) {
+            return refuse("the owner Models settings snapshot is invalid or cannot be honored by this action");
+          }
+        }
         const handled = await this.executeAction(action, name, params, {
           toolCallId,
           admittedFingerprint: () => startCallFingerprint,
@@ -1385,6 +1409,7 @@ export class ExecutionToolManager {
           ...(effectGuard ? { effectGuard } : {}),
           ...(startSettings ? { startSettings } : {}),
           ...(addSettings ? { addSettings } : {}),
+          ...(modelsSettings ? { modelsSettings } : {}),
         });
         // The handler's result may have been shaped from the next owner's
         // controller state; withhold it entirely once this scope has closed.
@@ -1587,6 +1612,7 @@ export class ExecutionToolManager {
             normalized.workspace,
             {
               startCallFingerprint,
+              ...(normalized.models ? { models: normalized.models } : {}),
               ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
             },
           );
@@ -1600,6 +1626,7 @@ export class ExecutionToolManager {
             normalized.executionId,
             this.withParentTools(normalized.tasks!, kind, settings),
             {
+              ...(normalized.models ? { models: normalized.models } : {}),
               ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
             },
           );
@@ -1696,9 +1723,25 @@ export class ExecutionToolManager {
             false,
           );
         }
+        case "models": {
+          const settings = binding.modelsSettings;
+          if (settings) this.applyLiveSettings(settings.config);
+          const inventory = this.controller.modelInventory();
+          // Off, the choices are not offered, so they are not reported either.
+          return result(
+            formatSubtaskModelInventory(inventory),
+            inventory.enabled ? { action: "models", ...inventory } : { action: "models", enabled: false },
+            false,
+          );
+        }
       }
     } catch (error) {
       const diagnostic = messageOf(error);
+      // #673: the refusal already names the current choices, and no execution
+      // was touched, so no durable state or recovery applies.
+      if (error instanceof SubtaskModelRefusal) {
+        return result(`${toolName} refused: ${diagnostic}`, { action: normalized.action, diagnostic, modelRefused: true }, true);
+      }
       // Issue #61: evidence selector/navigation failures (a mistyped entryId, an
       // unknown callId, a malformed or expired cursor, an out-of-range index) are
       // read-only and task-scoped. They must not leak unrelated executions'
@@ -1969,6 +2012,11 @@ function taskSchema(): Record<string, unknown> {
       instructions: { type: "string", minLength: 1 },
       acceptanceCriteria: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
       relevantContext: { type: "string" },
+      model: {
+        type: "string",
+        minLength: 1,
+        description: "Optional. Start this task on exactly this model, named as SubtasksModels lists it. If it cannot start now, the whole call is refused and nothing starts or queues. Omit it to follow the configured priority order and queue when full. Refused while the user has model selection turned off.",
+      },
     },
   };
   return task;
@@ -2076,6 +2124,7 @@ function toolSchema(action: Action): Record<string, unknown> {
       properties.instructionId = instructionId;
       break;
     case "mark_clean":
+    case "models":
       break;
   }
   return {
@@ -2133,7 +2182,12 @@ function normalizeInput(action: Action, value: unknown): NormalizedInput {
     if (workspace !== "") normalized.workspace = workspace;
   }
   if (value.bundle !== undefined) normalized.bundle = normalizeBundle(value.bundle);
-  if (value.tasks !== undefined) normalized.tasks = normalizeTasks(value.tasks);
+  if (value.tasks !== undefined) {
+    normalized.tasks = normalizeTasks(value.tasks);
+    const models = (value.tasks as Array<Record<string, unknown>>)
+      .map((task, index) => optionalString(task.model, `tasks[${index}].model`));
+    if (models.some((model) => model !== undefined)) normalized.models = models;
+  }
   if (value.interruptMode !== undefined) {
     if (value.interruptMode !== "interrupt_as_failure" && value.interruptMode !== "interrupt_with_merge") throw new Error("invalid interruptMode");
     normalized.interruptMode = value.interruptMode;
@@ -2197,7 +2251,8 @@ function allowedKeys(action: Action): Set<string> {
     case "steer": return new Set(["executionId", "taskId", "instructions", "instructionId", "interrupt"]);
     case "interrupt": return new Set(["executionId", "taskId", "interruptMode", "instructionId"]);
     case "force_merge": return new Set(["executionId", "taskId", "mergeAnyhow", "instructionId"]);
-    case "mark_clean": return new Set();
+    case "mark_clean":
+    case "models": return new Set();
   }
 }
 
@@ -2234,7 +2289,7 @@ function normalizeTasks(value: unknown): BackgroundTaskDefinition[] {
   return value.map((candidate, index) => {
     if (!isRecord(candidate)) throw new Error(`tasks[${index}] must be an object`);
     for (const key of Object.keys(candidate)) {
-      if (!["title", "instructions", "acceptanceCriteria", "relevantContext"].includes(key)) {
+      if (!["title", "instructions", "acceptanceCriteria", "relevantContext", "model"].includes(key)) {
         throw new Error(`unsupported tasks[${index}] key ${key}`);
       }
     }
@@ -2327,6 +2382,8 @@ function formatInspectionForModel(summary: string, inspection: BackgroundInspect
     if (includeTiming) {
       lines.push(`  timing (ms): total ${task.timing.totalMs}; queued ${task.timing.queueMs}; capture ${task.timing.captureMs}; execution ${task.timing.executionMs}; review ${task.timing.reviewMs}; landing ${task.timing.landingMs}`);
     }
+    const chosenModel = requestedModelStatus(task);
+    if (chosenModel) lines.push(`  model: ${chosenModel}`);
     if (task.summary) lines.push(`  current authoritative outcome: ${clipPlain(task.summary, 700)}`);
     if (task.reportPath) lines.push(`  research report: ${task.reportPath}`);
     const command = task.commands.at(-1);

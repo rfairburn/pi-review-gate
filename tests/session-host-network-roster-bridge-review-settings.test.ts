@@ -504,14 +504,14 @@ test("Review settings negotiate only with both owner callbacks and never widen a
 });
 
 test("a pre-change Review-settings generation never negotiates the lane for the new payload", async () => {
-  // The lane identifier carries the payload generation. Generation 2's closed
-  // opening and save intent have no tool-protection override fields (#1129), so
+  // The lane identifier carries the payload generation. Generation 3's closed
+  // opening and save intent have no subtask model selection field (#673), so
   // a peer that advertises only that identifier is unknown here: the lane is
-  // never acknowledged, no policy frame is written, and no v2 payload can reach
+  // never acknowledged, no policy frame is written, and no v3 payload can reach
   // a decoder that would read it as missing fields (#736).
-  assert.notEqual(ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY, "roster-review-settings-v2");
+  assert.notEqual(ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY, "roster-review-settings-v3");
   const provider: OwnerReviewSettingsHandler = async () => ({ kind: "accepted" });
-  const mixed = harness({ provider, policy: () => true, offerCapabilities: ["roster-review-settings-v2"] });
+  const mixed = harness({ provider, policy: () => true, offerCapabilities: ["roster-review-settings-v3"] });
   try {
     await mixed.viewer.hello;
     assert.deepEqual(

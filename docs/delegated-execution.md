@@ -73,8 +73,8 @@ already ran (see
 
 With at least one worker resource selected, the extension exposes one exact-schema tool
 per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch`,
-`SubtasksContinue`, `SubtasksSteer`, `SubtasksInterrupt`, `SubtasksForceMerge`, and
-`SubtasksMarkClean`. No singular or snake_case compatibility tool is registered.
+`SubtasksContinue`, `SubtasksSteer`, `SubtasksInterrupt`, `SubtasksForceMerge`,
+`SubtasksMarkClean`, and `SubtasksModels`. No singular or snake_case compatibility tool is registered.
 
 - `SubtasksStart` accepts an optional immutable group-level `kind`: `execute`
   (the default), `research`, or `inplace` (#220, described below).
@@ -616,6 +616,53 @@ Worker routes and reviewers are independent:
 | none | non-empty | delegated execution returns `completed_unreviewed` |
 | selected | empty | automatic parent review only |
 | none | empty | settings remain available; both behaviors are off |
+
+### Choosing a task's model
+
+By default each task follows its role's priority order, as described above. The
+user can also let a call choose a model for individual tasks by turning on
+**Subtask model selection** in `/review-settings` → **Subtasks**
+(`execution.subtaskModelSelection`, **Off** by default). It works the same way
+in native Pi, Claude Code, and Codex.
+
+`SubtasksModels` and the optional `model` field of a `SubtasksStart` or
+`SubtasksAdd` task are always present, whatever the setting. Each call checks
+the setting, so a change applies to the next call, including in a conversation
+that is already open. While it is off, `SubtasksModels` says so and a call that
+names a model is refused; calls without `model` are unaffected.
+
+`SubtasksModels` takes no arguments. For each role it lists the names `model`
+accepts, in priority order, with each one's `maxConcurrent` and running count,
+plus the session's `maxWorkers`. In-place tasks use the execution list. A name is
+the Pi model (`provider/model`) or the external worker's ID, and must match
+exactly. Only models in the role's current priority list can be chosen. The
+counts are a snapshot and reserve nothing.
+
+Choosing a model and queueing are mutually exclusive:
+
+- A task with `model` starts on that model now. If it cannot, the whole call is
+  refused, and no task in it is started or queued.
+- The call is refused when a name is not in the role's list, when the model is at
+  its `maxConcurrent`, or when `maxWorkers` leaves no room. The refusal says which
+  and lists the current choices. Another model is never substituted.
+- A task without `model` follows the priority order and queues when full. One
+  call can mix both kinds of task.
+
+`model` decides where a task starts, not where it must stay. A task remains on
+its worker unless one of these moves it, exactly as for any other task:
+
+- **The worker fails.** After its retries, the task can fail over to a
+  lower-priority model in the role's list, never to a higher one.
+- **The worker is removed from the priority list.** When the task is next
+  continued, it uses the highest-priority model with room.
+
+A continued task whose worker is busy waits for that worker; start-now-or-refuse
+applies only to new tasks. Results keep the model the task asked for and, if it
+moved, name both, for example `requested vendor/opus, now running on
+vendor/qwen`.
+
+This behavior after a task starts is a first version. It may change if it proves
+to be a problem in practice.
 
 ## Task construction and parallelism
 

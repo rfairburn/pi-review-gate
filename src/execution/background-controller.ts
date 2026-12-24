@@ -10,6 +10,7 @@ import {
   resolvedWorkerResource,
   resolvedWorkerResources,
   resolvedWorkerRoute,
+  subtaskModelSelectionEnabled,
   workerResourceSupportsResearch,
 } from "../config";
 import { expandHomePath } from "../apply-patch/paths";
@@ -49,6 +50,15 @@ import {
   type PriorArchiveRecord,
 } from "./background-group-store";
 import { ExecutorPoolScheduler, type ExecutorPoolLease } from "./executor-pool";
+import {
+  SUBTASK_MODEL_SELECTION_OFF,
+  SubtaskModelRefusal,
+  subtaskModelChoices,
+  subtaskModelRefusal,
+  workerModelName,
+  type SubtaskModelInventory,
+} from "./model-selection";
+import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, verifyInPlaceContinuation, verifyRecoveryCheckpoint } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
@@ -810,7 +820,16 @@ export interface ScheduledStartOptions {
    * existing start semantics exactly.
    */
   effectGuard?: ControllerEffectGuard;
+  /**
+   * #673: the model each task must start on now, by task index; undefined
+   * entries follow the priority order. If any cannot start, the call is
+   * refused with nothing attached.
+   */
+  models?: readonly (string | undefined)[];
 }
+
+/** #673: one call's held worker leases by task index; a hole is a task without a chosen model. */
+type WorkerReservations = ExecutorPoolLease[];
 
 /**
  * #682: an optional trusted, per-call lifecycle guard that a host admission
@@ -1032,6 +1051,14 @@ export class BackgroundExecutionController {
   private recentActivity: RecentBackgroundActivity[] = [];
   private pool: ExecutorPoolScheduler;
   private active = 0;
+  /**
+   * #673: worker leases held for a task that has not launched yet, by a call
+   * that chose a model or by dispatch. Each also counts against the session
+   * worker limit, so neither can take the other's slot across an await.
+   */
+  private readonly workerReservations = new Set<ExecutorPoolLease>();
+  /** The attached tasks that chose a model, with their leases; dispatch leaves them alone. */
+  private readonly reservedLaunches = new Map<string, ExecutorPoolLease>();
   private shuttingDown = false;
   /** Depth of in-flight detach() calls; > 0 fences group attachment. */
   private detaching = 0;
@@ -3113,9 +3140,11 @@ export class BackgroundExecutionController {
     this.startAdmissions += 1;
     this.censusRevision += 1;
     this.signalHostAdmissionOpened();
+    const reserved: WorkerReservations = [];
     try {
-      return await this.startAdmitted(tasks, kind, workspace, options);
+      return await this.startAdmitted(tasks, kind, workspace, options, reserved);
     } finally {
+      this.releaseReservations(reserved);
       this.startAdmissions -= 1;
       this.censusRevision += 1;
       this.signalActivityReadiness();
@@ -3127,6 +3156,7 @@ export class BackgroundExecutionController {
     kind: BackgroundTaskKind,
     workspace: string | undefined,
     options: ScheduledStartOptions | undefined,
+    reserved: WorkerReservations,
   ): Promise<BackgroundInspection> {
     const evidencePolicy = captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(this.input.config), kind);
     const detachEpoch = this.detachEpoch;
@@ -3172,6 +3202,8 @@ export class BackgroundExecutionController {
         `At most ${MAX_UNSETTLED_TASKS_PER_EXECUTION} unsettled tasks are admitted per execution; ${tasks.length} were requested. Split the work across sequential top-offs after tasks settle.`,
       );
     }
+    // #673: before any filesystem resource exists, so a refusal leaves nothing.
+    if (options?.models) this.reserveChosenWorkers(kind, resolvedWorkerRoute(config, kind), options.models, reserved);
     // #220 pass-1: the in-place workspace may contain the system temp tree;
     // place the group's artifact root OUTSIDE the selected directory (or fail
     // closed at start when no writable outside location exists). The kind is
@@ -3232,12 +3264,18 @@ export class BackgroundExecutionController {
     // cancels its tasks.
     if (!effectGuardCurrent(effectGuard)) return abandonStart(EFFECT_GUARD_START_REVOKED);
     this.groups.set(executionId, group);
+    this.assignReservations(group.tasks, reserved);
     // Issue #222: register the launch-notice gate before the group becomes
     // schedulable, so even a task that settles while this start call is still
     // finishing cannot deliver a result wake before the notice.
     if (options?.launchNoticeGate !== undefined) this.wakes.setLaunchNoticeGate(executionId, options.launchNoticeGate);
-    await this.save(group);
-    await this.publishAssociations();
+    try {
+      await this.save(group);
+      await this.publishAssociations();
+    } finally {
+      // Attached work is admitted: like queued work, it outlives a failed save.
+      this.launchReserved(group);
+    }
     void this.pump();
     return this.inspect(executionId);
   }
@@ -3387,6 +3425,8 @@ export class BackgroundExecutionController {
        * before.
        */
       effectGuard?: ControllerEffectGuard;
+      /** #673: the chosen model of each task, by index; see {@linkcode ScheduledStartOptions.models}. */
+      models?: readonly (string | undefined)[];
     },
   ): Promise<BackgroundInspection> {
     const effectGuard = options?.effectGuard;
@@ -3414,19 +3454,142 @@ export class BackgroundExecutionController {
     // and immediately before attachment, with nothing in between. Once
     // attached the tasks are admitted work: a later revocation neither rolls
     // them back nor cancels them, and they dispatch and wake as any Add does.
-    requireEffectGuard(effectGuard, EFFECT_GUARD_ADD_REVOKED);
+    // #673: everything from the reservation to the attachment is synchronous
+    // and only the guard can fail between them.
+    const reserved: WorkerReservations = [];
+    try {
+      if (options?.models) this.reserveChosenWorkers(group.kind, this.routeForGroup(group), options.models, reserved);
+      requireEffectGuard(effectGuard, EFFECT_GUARD_ADD_REVOKED);
+    } catch (error) {
+      this.releaseReservations(reserved);
+      throw error;
+    }
     group.tasks.push(...created);
+    this.assignReservations(created, reserved);
     group.totalTaskCount = (group.totalTaskCount ?? group.tasks.length - created.length) + created.length;
     group.updatedAt = new Date().toISOString();
     // Issue #222: a non-model-initiated add registers its launch-notice gate
     // before the added tasks can be dispatched, so their result wakes stay
     // causally ordered behind the notice as with any other admission.
     if (options?.launchNoticeGate !== undefined) this.wakes.setLaunchNoticeGate(group.executionId, options.launchNoticeGate);
-    await this.save(group);
+    try {
+      await this.save(group);
+    } finally {
+      this.launchReserved(group);
+    }
     void this.pump();
     // The inspection carries the whole execution inventory; the exact newly
     // assigned ids let the original Add card identify its own tasks.
     return { ...this.inspect(group.executionId), addedTaskIds: created.map((task) => task.taskId) };
+  }
+
+  /** #673: the models a task may name right now. Reads only; reserves nothing. */
+  modelInventory(): SubtaskModelInventory {
+    const config = this.input.config;
+    const running = (entryId: string) => this.pool.activeCount(entryId);
+    return {
+      enabled: subtaskModelSelectionEnabled(config),
+      configuredWorkerLimit: this.workerLimit(),
+      activeWorkers: this.occupiedWorkers(),
+      roles: (["execute", "research"] as const).map((kind) => ({
+        kind,
+        models: subtaskModelChoices(resolvedWorkerRoute(config, kind), running),
+      })),
+    };
+  }
+
+  /**
+   * #673: take a worker lease and a session slot for every task that names a
+   * model, or refuse the whole call. Synchronous, so the answer cannot change
+   * between the check and the reservation. The caller owns `reserved` and
+   * releases whatever did not launch.
+   */
+  private reserveChosenWorkers(
+    kind: BackgroundTaskKind,
+    route: readonly ExecutorPoolEntry[],
+    models: readonly (string | undefined)[],
+    reserved: WorkerReservations,
+  ): void {
+    const chosen = models.filter((model) => model !== undefined);
+    if (chosen.length === 0) return;
+    if (!subtaskModelSelectionEnabled(this.input.config)) {
+      throw new SubtaskModelRefusal(`${SUBTASK_MODEL_SELECTION_OFF} Nothing was started or queued.`);
+    }
+    const choices = subtaskModelChoices(route, (entryId) => this.pool.activeCount(entryId));
+    const workers = { active: this.occupiedWorkers(), limit: this.workerLimit() };
+    for (const model of chosen) {
+      if (!choices.some((choice) => choice.model === model)) {
+        throw subtaskModelRefusal({ type: "unknown", model }, kind, choices, workers);
+      }
+    }
+    if (workers.active + chosen.length > workers.limit) {
+      throw subtaskModelRefusal({ type: "session-full", requested: chosen.length }, kind, choices, workers);
+    }
+    for (const [index, model] of models.entries()) {
+      if (model === undefined) continue;
+      const entry = route.find((candidate) => workerModelName(candidate.selection) === model)!;
+      const lease = this.pool.tryAcquireRouteEntry(entry.entryId, route);
+      if (!lease) {
+        const requested = chosen.filter((candidate) => candidate === model).length;
+        throw subtaskModelRefusal({ type: "model-full", model, requested }, kind, choices, workers);
+      }
+      this.workerReservations.add(lease);
+      reserved[index] = lease;
+    }
+  }
+
+  /** Bind each reserved lease to its task in the same turn the task is attached. */
+  private assignReservations(tasks: readonly BackgroundTaskRecord[], reserved: WorkerReservations): void {
+    reserved.forEach((lease, index) => {
+      const task = tasks[index]!;
+      task.requestedModel = workerModelName(lease.entry.selection);
+      task.executorEntryId = lease.entry.entryId;
+      this.reservedLaunches.set(task.taskId, lease);
+    });
+  }
+
+  /** Launch this group's reserved tasks, except any stopped or detached while it was saved. */
+  private launchReserved(group: BackgroundExecutionGroup): void {
+    let released = false;
+    for (const task of group.tasks) {
+      const lease = this.reservedLaunches.get(task.taskId);
+      if (lease === undefined) continue;
+      this.reservedLaunches.delete(task.taskId);
+      if (!this.workerReservations.delete(lease)) continue;
+      if (this.shuttingDown || this.groups.get(group.executionId) !== group || task.state !== "queued") {
+        lease.release();
+        released = true;
+        continue;
+      }
+      task.lastRuntimeConfigDigest = configDigest(this.input.config);
+      this.launch(group, task, lease);
+    }
+    if (released) void this.pump();
+  }
+
+  /** Give back leases that never reached a launch. A launched lease is no longer reserved. */
+  private releaseReservations(reserved: WorkerReservations): void {
+    let released = false;
+    reserved.forEach((lease) => {
+      if (!this.workerReservations.delete(lease)) return;
+      lease.release();
+      released = true;
+    });
+    if (released) void this.pump();
+  }
+
+  private workerLimit(): number {
+    return this.input.config.execution?.maxWorkers ?? 4;
+  }
+
+  /** Session worker slots in use: running workers plus held leases. */
+  private occupiedWorkers(): number {
+    return this.active + this.workerReservations.size;
+  }
+
+  /** Whether a queued task already has its worker. */
+  private hasAssignedWorker(task: BackgroundTaskRecord): boolean {
+    return this.runtimes.has(task.taskId) || this.reservedLaunches.has(task.taskId);
   }
 
   inspect(executionId?: string, taskId?: string, offset?: number, lines?: number): BackgroundInspection {
@@ -3604,7 +3767,7 @@ export class BackgroundExecutionController {
         ...cloneTask(task),
         timing: taskTiming(task),
         dispatchState: task.state === "queued"
-          ? this.runtimes.has(task.taskId) ? "assigned_starting" : "waiting_for_capacity"
+          ? this.hasAssignedWorker(task) ? "assigned_starting" : "waiting_for_capacity"
           : undefined,
         activity: task.activity.slice(offset === undefined ? Math.max(0, task.activity.length - count) : from, offset === undefined ? undefined : from + count),
         artifactDir: this.durableArtifactDirOf(group, task),
@@ -3670,7 +3833,7 @@ export class BackgroundExecutionController {
         taskId: task.taskId,
         state: task.state,
         dispatchState: task.state === "queued"
-          ? this.runtimes.has(task.taskId) ? "assigned_starting" : "waiting_for_capacity"
+          ? this.hasAssignedWorker(task) ? "assigned_starting" : "waiting_for_capacity"
           : undefined,
         initialDispatch: task.initialDispatch,
         dispatch: task.dispatch,
@@ -5944,6 +6107,9 @@ export class BackgroundExecutionController {
         this.wakes.clearReviewWakes();
         this.recentActivity = [];
         this.active = 0;
+        for (const lease of this.workerReservations) lease.release();
+        this.workerReservations.clear();
+        this.reservedLaunches.clear();
         this.shuttingDown = false;
         this.pumpRequested = false;
         // #25 multi-target: release every outstanding root's block; the
@@ -6065,8 +6231,8 @@ export class BackgroundExecutionController {
     }
     this.pumping = true;
     try {
-      const maxWorkers = this.input.config.execution?.maxWorkers ?? 4;
-      while (this.active < maxWorkers) {
+      const maxWorkers = this.workerLimit();
+      while (this.occupiedWorkers() < maxWorkers) {
         let launched = false;
         for (const queued of this.queuedTasks()) {
           let route = this.routeForGroup(queued.group);
@@ -6083,13 +6249,16 @@ export class BackgroundExecutionController {
           const pendingContinuation = queued.task.pendingContinuation;
           const requiredEntry = pendingContinuation
             ? await continuationEntryId(queued.task).catch(() => undefined)
-            : undefined;
+            // #673: a chosen model whose launch an application exit cut short.
+            : queued.task.requestedModel !== undefined ? queued.task.executorEntryId : undefined;
           // That lookup awaited: lease against the route and limits current now.
           if (pendingContinuation) route = this.routeForGroup(queued.group);
+          if (this.occupiedWorkers() >= this.workerLimit()) break;
           const lease = requiredEntry && route.some((entry) => entry.entryId === requiredEntry)
             ? this.pool.tryAcquireRouteEntry(requiredEntry, route)
             : this.pool.tryAcquireRoute(route);
           if (!lease) continue;
+          this.workerReservations.add(lease);
           const currentConfigDigest = configDigest(this.input.config);
           const settingsChanged = Boolean(
             queued.task.pendingContinuation
@@ -6098,17 +6267,26 @@ export class BackgroundExecutionController {
           );
           const executorChanged = Boolean(requiredEntry && lease.entry.entryId !== requiredEntry);
           if (settingsChanged || executorChanged) {
-            const warning = executorChanged
+            const warning = executorChanged && !pendingContinuation
+              ? `Current /review-settings no longer offer ${queued.task.requestedModel}, the model chosen for ${queued.task.taskId}; starting it with ${workerModelName(lease.entry.selection)} instead.`
+              : executorChanged
               ? `Current /review-settings no longer selects prior executor ${requiredEntry}; restarting ${queued.task.taskId} with ${lease.entry.entryId} from its durable checkpoint may change behavior.`
               : `Current /review-settings differ from the settings used by the prior ${queued.task.taskId} run; the restart will use the current values and may behave differently.`;
             queued.task.summary = warning;
             this.addActivity(queued.task, "configuration", warning);
-            await this.save(queued.group);
-            await this.input.notify?.(`review gate: ${warning}`);
+            try {
+              await this.save(queued.group);
+              await this.input.notify?.(`review gate: ${warning}`);
+            } catch (error) {
+              this.workerReservations.delete(lease);
+              lease.release();
+              throw error;
+            }
           }
           // Queue inspection and continuation routing can await. An interrupt
           // may have terminalized this task or replaced its pending work while
           // the scheduler was suspended; never launch the stale selection.
+          this.workerReservations.delete(lease);
           if (
             queued.task.state !== "queued"
             || this.runtimes.has(queued.task.taskId)
@@ -6139,6 +6317,10 @@ export class BackgroundExecutionController {
     const executionActiveBeforeLaunch = group.tasks.filter((candidate) => this.runtimes.has(candidate.taskId)).length;
     group.peakConcurrency = Math.max(group.peakConcurrency ?? 0, executionActiveBeforeLaunch + 1);
     task.executorEntryId = lease.entry.entryId;
+    // #673: a chosen model is reported beside the current worker from launch on.
+    if (task.requestedModel !== undefined) {
+      applyExecutorIdentity(task, { executorSelection: { ...lease.entry.selection } });
+    }
     // #467: a capture rejection describes one prior launch attempt only.
     task.captureRejection = undefined;
     // #237: per-kind lifecycle runners (research/in-place/wave) receive only
@@ -6675,16 +6857,16 @@ export class BackgroundExecutionController {
 
   private queuedTasks(): Array<{ group: BackgroundExecutionGroup; task: BackgroundTaskRecord }> {
     return [...this.activeTasks.values()].filter(({ task }) =>
-      task.state === "queued" && !this.runtimes.has(task.taskId));
+      task.state === "queued" && !this.hasAssignedWorker(task));
   }
 
   private schedulingSnapshot(group: BackgroundExecutionGroup, releasingTask?: BackgroundTaskRecord): BackgroundSchedulingSnapshot {
-    const configuredWorkerLimit = this.input.config.execution?.maxWorkers ?? 4;
+    const configuredWorkerLimit = this.workerLimit();
     const releasingEntryId = releasingTask && this.runtimes.has(releasingTask.taskId)
       ? releasingTask.executorEntryId
       : undefined;
     const releasingActiveWorker = releasingEntryId ? 1 : 0;
-    const activeWorkers = Math.max(0, this.active - releasingActiveWorker);
+    const activeWorkers = Math.max(0, this.occupiedWorkers() - releasingActiveWorker);
     const pool = this.pool.capacitySnapshot(releasingEntryId);
     const availableWorkerSlots = Math.max(0, configuredWorkerLimit - activeWorkers);
     return {
@@ -6695,8 +6877,8 @@ export class BackgroundExecutionController {
       availableWorkerSlots,
       availablePoolSlots: pool.availableSlots,
       estimatedImmediatelyAvailableSlots: Math.min(availableWorkerSlots, pool.availableSlots),
-      dispatchPending: group.tasks.filter((task) => task.state === "queued" && !this.runtimes.has(task.taskId)).length,
-      dispatchAssigned: group.tasks.filter((task) => task.state === "queued" && this.runtimes.has(task.taskId)).length,
+      dispatchPending: group.tasks.filter((task) => task.state === "queued" && !this.hasAssignedWorker(task)).length,
+      dispatchAssigned: group.tasks.filter((task) => task.state === "queued" && this.hasAssignedWorker(task)).length,
       globallyDispatchPending: this.queuedTasks().length,
     };
   }

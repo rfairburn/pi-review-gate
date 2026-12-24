@@ -199,6 +199,12 @@ export interface BackgroundTaskRecord {
   restoreRecoveryUnverified?: true;
   executorEntryId?: string;
   /**
+   * #673: the model this task was started on by choice (a Pi model or external
+   * worker ID); absent when it followed the priority order. Never changes: it
+   * is reported beside the current worker when the task later moves.
+   */
+  requestedModel?: string;
+  /**
    * Authoritative selection of the executor actually serving this task.
    * Tracks failovers and settings changes so display labels never infer the
    * active model from stale entry ids alone.

@@ -37,6 +37,7 @@
  * other error keeps this branch.
  */
 import { isActiveTaskState, type BackgroundTaskState } from "./task-state";
+import { requestedModelStatus } from "./model-selection";
 import { readToolProtectionRefusal } from "../tool-protection/display";
 import { visibleTerminalText } from "../tool-result-text";
 import { wrapAtWordBoundaries } from "../tool-result-wrap";
@@ -91,6 +92,7 @@ const ACTION_TOOL_NAMES: Record<string, string> = {
   interrupt: "SubtasksInterrupt",
   force_merge: "SubtasksForceMerge",
   mark_clean: "SubtasksMarkClean",
+  models: "SubtasksModels",
 };
 
 /** Compact collapsed card: at most a handful of concise rows. */
@@ -172,6 +174,14 @@ export const renderSubtaskResultCollapsed: SubtaskCollapsedResultRenderer = (val
     return cardComponent([{ text: summaryText(record), color: isError ? "error" : undefined }], theme);
   }
 
+  if (action === "models") {
+    const [first = "", ...rest] = summary.split("\n");
+    return cardComponent([...headerLines(toolName, details.enabled === true ? "current choices" : "off"), ...bodyLines(
+      details.enabled === true ? rest.filter((line) => line.startsWith("- ") || line.startsWith("Session workers")) : [first],
+      undefined, 1,
+    )], theme);
+  }
+
   const lines = renderByAction(action, details, args);
   if (lines) return cardComponent(withDurabilityWarning(lines, details), theme);
 
@@ -244,6 +254,7 @@ function startAddCard(details: Record<string, any>, args: Record<string, any> | 
   for (const task of shown) {
     const live = dispatchViewEntry(dispatchView, task.taskId);
     lines.push(...bodyLines([taskLine(task, live)], undefined, 1));
+    lines.push(...chosenModelLines(task, live));
     // #93 dispatch provenance, driven by actual dispatch events: only data
     // captured at the transport boundary is shown; a task without a record
     // says "not yet sent" and nothing is fabricated. A settled task absent
@@ -365,11 +376,11 @@ function inspectCard(details: Record<string, any>, args: Record<string, any> | u
     ? tasks.find((task) => task.taskId === args.taskId)
     : undefined;
   if (selected) {
-    lines.push(...bodyLines([taskLine(selected)], undefined, 1));
+    lines.push(...bodyLines([taskLine(selected)], undefined, 1), ...chosenModelLines(selected));
   } else {
     const shown = tasks.slice(0, MAX_INLINE_TASKS);
     for (const task of shown) {
-      lines.push(...bodyLines([taskLine(task)], undefined, 1));
+      lines.push(...bodyLines([taskLine(task)], undefined, 1), ...chosenModelLines(task));
     }
     if (tasks.length > shown.length) {
       lines.push(...bodyLines([`… ${tasks.length - shown.length} additional inline task(s) omitted from this compact rendering.`], "dim", 1));
@@ -391,6 +402,12 @@ function taskLine(task: Record<string, any>, live?: Record<string, any>): string
   const title = stringOr(definition?.title, "(untitled)");
   return `${stringOr(task.taskId, "(unrecorded handle)")} · ${taskStateWord(live, task)} · ${clipLine(title, 96)}`
     + (typeof task.summary === "string" && task.summary.trim() ? ` · ${clipLine(task.summary, 96)}` : "");
+}
+
+/** #673: the model a task was started on by choice, and its current one if it moved. */
+function chosenModelLines(task: Record<string, any>, live?: Record<string, any>): CardLine[] {
+  const status = requestedModelStatus({ ...task, state: live?.state ?? task.state });
+  return status === undefined ? [] : bodyLines([`model: ${status}`], "dim", 2);
 }
 
 /** #56: bounded, redacted display of one free-text evidence selector. Opaque

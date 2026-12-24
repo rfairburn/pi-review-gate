@@ -7,7 +7,7 @@ const CODEMODE_TOOL_NAME = "codemode";
 const OWNED_NATIVE_TOOL_NAMES = new Set([
   "ShellStart", "ShellList", "ShellLog", "ShellSend", "ShellStop",
   "SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue",
-  "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean",
+  "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels",
 ]);
 
 /** One correlated nested tool call (pi id `<parent tool call id>/<n>`). */

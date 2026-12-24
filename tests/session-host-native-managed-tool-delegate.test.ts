@@ -310,18 +310,18 @@ test("the default delegate exposes nothing and reaches no manager", async () => 
   assert.throws(() => createNativeManagedToolDelegate({ resolveScope: "nope" as never }), /scope resolver function/);
 });
 
-test("guarded Start, Add, Inspect, Continue, Interrupt, ForceMerge, and MarkClean and lane-fenced Watch and Steer are offered; an action outside the scope stays unavailable", async () => {
-  assert.deepEqual(NATIVE_LANE_FENCED_ACTIONS, ["start", "add", "inspect", "watch", "continue", "steer", "interrupt", "force_merge", "mark_clean"]);
+test("guarded Start, Add, Inspect, Continue, Interrupt, ForceMerge, and MarkClean and lane-fenced Watch, Steer, and Models are offered; an action outside the scope stays unavailable", async () => {
+  assert.deepEqual(NATIVE_LANE_FENCED_ACTIONS, ["start", "add", "inspect", "watch", "continue", "steer", "interrupt", "force_merge", "mark_clean", "models"]);
   assert.ok(Object.isFrozen(NATIVE_LANE_FENCED_ACTIONS));
-  // Every fenced action is either lane-guarded in the controller or commits synchronously (Watch, Steer).
-  assert.deepEqual(NATIVE_LANE_FENCED_ACTIONS.filter((action) => !EFFECT_GUARDED_ACTIONS.includes(action)), ["watch", "steer"]);
+  // Every fenced action is either lane-guarded in the controller or finishes synchronously (Watch, Steer, Models).
+  assert.deepEqual(NATIVE_LANE_FENCED_ACTIONS.filter((action) => !EFFECT_GUARDED_ACTIONS.includes(action)), ["watch", "steer", "models"]);
   assert.deepEqual(ALL_ACTIONS.filter((candidate) => !NATIVE_LANE_FENCED_ACTIONS.includes(candidate)), []);
   const host = await hostManager(ALL_ACTIONS);
   try {
     const lane = laneContext();
     const delegate = createNativeManagedToolDelegate({ resolveScope: exactResolver(lane, host, ALL_ACTIONS).resolver });
     // The owner exposes and admits everything; the lane lists the fenced actions in canonical order.
-    assert.deepEqual((await delegate.listTools(lane.context)).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean"]);
+    assert.deepEqual((await delegate.listTools(lane.context)).map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels"]);
 
     // A scope that does not carry the recovery actions never offers them, even though the manager exposes them.
     const narrow = createNativeManagedToolDelegate({ resolveScope: exactResolver(lane, host, ["start", "inspect"]).resolver });

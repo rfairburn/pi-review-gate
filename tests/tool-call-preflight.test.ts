@@ -513,7 +513,7 @@ test("structured returned errors from every non-start owned tool become Pi error
   const names = [
     "ShellList", "ShellLog", "ShellSend", "ShellStop",
     "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue",
-    "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean",
+    "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels",
   ];
   for (const name of names) {
     const runtime = nativePiHarness();

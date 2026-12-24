@@ -257,7 +257,7 @@ function assertLiveStateVisible(rt: EntrypointRuntime): void {
     "the Escape-applied operating mode survives the view toggle",
   );
   assert.ok(
-    rt.selectOptions.some((options) => options.includes(rootSettingsRow("Subtasks", "Quiet · Expanded · IDs hidden"))),
+    rt.selectOptions.some((options) => options.includes(rootSettingsRow("Subtasks", "Quiet · Expanded · IDs hidden · model selection Off"))),
     "the live config shows the expanded view choice in the grouped Subtasks row",
   );
 }

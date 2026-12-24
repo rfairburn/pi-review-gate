@@ -745,6 +745,7 @@ const EXECUTION_FIELDS = [
   "retryPolicy",
   "subtaskNotifications",
   "deferredPiTools",
+  "subtaskModelSelection",
 ] as const;
 const ROUTES_FIELDS = ["execute", "research"] as const;
 const RETRY_POLICY_FIELDS = ["maxRetries", "baseDelayMs", "maxDelayMs", "jitter", "maxSameIncidentRepeats"] as const;

@@ -72,7 +72,7 @@ async function waitForAsyncTrue(predicate: () => Promise<boolean>, timeoutMs = 1
 const execFileAsync = promisify(execFile);
 const executionToolNamesLocal = [
   "SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue",
-  "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean",
+  "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SubtasksModels",
 ];
 
 const boundedConfig: ReviewGateConfig = normalizeConfig({

@@ -141,6 +141,7 @@ function fixture(): ReviewGateConfig {
       retryPolicy: { maxRetries: 4, baseDelayMs: 500, maxDelayMs: 8_000, jitter: false, maxSameIncidentRepeats: 3 },
       subtaskNotifications: "noisy",
       deferredPiTools: false,
+      subtaskModelSelection: true,
     },
     review: {
       primaryReviewers: [{ source: "external", id: "native" }, { source: "pi", model: "openai/gpt-5", thinkingLevel: "medium" }],
@@ -262,6 +263,7 @@ function selectionFor(
     retryPolicy: { ...(execution?.retryPolicy ?? DEFAULT_EXECUTION_RETRY_POLICY) },
     subtaskNotifications: execution?.subtaskNotifications ?? DEFAULT_SUBTASK_NOTIFICATION_MODE,
     deferredPiTools: execution?.deferredPiTools ?? DEFAULT_DEFERRED_PI_TOOLS,
+    subtaskModelSelection: execution?.subtaskModelSelection ?? false,
     subtasksViewExpanded: staged.ui?.subtasksViewExpanded === true,
     showSubtaskTaskIds: staged.ui?.showSubtaskTaskIds === true,
     scheduledTasks: cloneScheduledTaskCatalog(staged.scheduledTasks ?? {}),
@@ -426,6 +428,7 @@ test("projection carries every menu-owned value and no private worker field, raw
   });
   assert.equal(config.execution!.subtaskNotifications, "noisy");
   assert.equal(config.execution!.deferredPiTools, false);
+  assert.equal(config.execution!.subtaskModelSelection, true);
   // Resource-level Pi thinking is menu-normalized away; route reasoning stays.
   assert.equal(Object.hasOwn(config.execution!.workerResources!.pi.selection, "thinkingLevel"), false);
   assert.deepEqual(config.execution!.workerResources!["native-r"], opening.execution!.workerResources!["native-r"]);
@@ -1012,6 +1015,8 @@ test("decode rejects malformed categories and keeps forged already-run ids out o
   const cases: Array<[string, (wire: any) => void]> = [
     ["operating mode", (wire) => { wire.operatingMode = "launch"; }],
     ["shortcut", (wire) => { wire.modeCycleShortcut = ""; }],
+    ["subtask model selection", (wire) => { wire.subtaskModelSelection = "yes"; }],
+    ["missing subtask model selection", (wire) => { delete wire.subtaskModelSelection; }],
     ["timeout", (wire) => { wire.reviewerTimeoutMs = -1; }],
     ["max workers", (wire) => { wire.maxWorkers = 0; }],
     ["retry jitter", (wire) => { wire.retryPolicy.jitter = "yes"; }],

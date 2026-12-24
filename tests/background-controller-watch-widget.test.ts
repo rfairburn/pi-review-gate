@@ -9,6 +9,7 @@ import {
 } from "../src/execution/background-controller";
 import type { BackgroundInspection } from "../src/execution/background-controller";
 import { normalizeConfig } from "../src/config";
+import { requestedModelStatus } from "../src/execution/model-selection";
 import { createState } from "../src/state";
 import { isActiveTaskState } from "../src/execution/task-state";
 import {
@@ -460,6 +461,7 @@ execution: {
           }
         },
         routes: { execute: [{ resourceId: "res-a" }, { resourceId: "res-b" }], research: [] },
+        subtaskModelSelection: true,
         retryPolicy: { maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0, jitter: false, maxSameIncidentRepeats: 1 },
       },
 retainBundles: "always",
@@ -485,7 +487,7 @@ review: { activeReviewers: [
 
     const started = await controller.start([
       { title: "failover-task", instructions: "make the change", acceptanceCriteria: ["done"] },
-    ]);
+    ], "execute", undefined, { models: ["exec-a"] });
 
     // One-shot watch checkpoints: arm the first, then re-arm after each
     // delivery so the sequence spans the whole run, including the
@@ -581,6 +583,11 @@ review: { activeReviewers: [
       checkpoints.slice(firstSuccessorCheckpoint).every((content) => !/failover-task · (running|correcting|reviewing) · model-a/.test(content)),
       `a watch checkpoint after failover still showed the original executor: ${JSON.stringify(checkpoints)}`,
     );
+
+    // #673: the task was started on exec-a by choice, so results name both.
+    assert.ok(successorCheckpoints.every((content) => content.includes("model: requested exec-a, now running on exec-b")), successorCheckpoints[0]);
+    assert.equal(requestedModelStatus(controller.inspect(started.executionId).tasks[0]!), "requested exec-a, last ran on exec-b");
+    await waitFor(() => contents.some((content) => content.includes("Model: requested exec-a, last ran on exec-b")));
   } finally {
     // Release any still-held successor so failure cleanup cannot hang behind
     // it; shutdown's abort (and process-tree termination) is the backstop.

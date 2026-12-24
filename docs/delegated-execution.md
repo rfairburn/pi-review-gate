@@ -652,9 +652,10 @@ Choosing a model and queueing are mutually exclusive:
 its worker unless one of these moves it, exactly as for any other task:
 
 - **The worker fails.** After its retries, the task can fail over to a
-  lower-priority model in the role's list, never to a higher one.
-- **The worker is removed from the priority list.** When the task is next
-  continued, it uses the highest-priority model with room.
+  lower-priority model in the role's list.
+- **The worker is removed from the priority list.** A running task stays on it.
+  If it then fails over, or is next continued, it uses the highest-priority
+  model with room.
 
 A continued task whose worker is busy waits for that worker; start-now-or-refuse
 applies only to new tasks. Results keep the model the task asked for and, if it

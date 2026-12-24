@@ -37,7 +37,8 @@
  * pinned too: the persisted message that asked a question this run's own
  * `PreToolUse` accepted is the same observed work — the pause, the pending census,
  * the live counts, and the activity label all hold through every root model row,
- * while a real root prompt still ends the pause — and a task-origin delivery of a member this run's
+ * while a real root prompt, or model output after a confirmed blocked `Stop`, still
+ * ends the pause — and a task-origin delivery of a member this run's
  * ledger already settled asserts no new membership change — however its opaque body
  * is marked up — while an unknown,
  * still-active, reactivated, malformed, ambiguous, or non-task-origin delivery

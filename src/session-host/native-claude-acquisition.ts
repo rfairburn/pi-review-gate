@@ -4691,7 +4691,8 @@ export class NativeClaudeAcquisitionController {
           // so a later message normally finds the request already closed above. Reading
           // the asking message as newer work withdrew the turn behind the pause, unseen
           // until the answer ended it (#1268). If both the `Post*` hook and the result row
-          // are lost, the request stays pending until a new prompt or the turn's end.
+          // are lost, the request stays pending until the turn's confirmed end; a new
+          // prompt ends only the wait.
           //
           // The exception is root model output after a Stop pass the reducer confirmed
           // as a blocking continuation: that turn is going on, so it ends the pause. It

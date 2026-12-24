@@ -88,6 +88,7 @@ import { persistObservedToolEvidence, restoreObservedToolEvidence } from "./obse
 import { normalizeWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import type { SubtaskProgressUpdate } from "./types";
 import { createWorkspaceSnapshot, type WorkspaceSnapshot } from "../capture";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import {
   createReviewTransmissionMessage,
@@ -166,6 +167,9 @@ export interface WaveWorkerLifecycleResult {
   model?: string;
   usage?: TokenUsage;
   error?: string;
+  /** A killed Git child never confirmed that it stopped, so this task's
+   * interruption must not be acknowledged as settled (#1202). */
+  cleanupUnconfirmed?: true;
   /** All review cycles that occurred. */
   reviewCycles: ReviewCycle[];
   /** The pinned worker ref (only for accepted or completed_unreviewed). */
@@ -484,6 +488,8 @@ async function runCandidateReview(
     } catch (error) {
       // Only a typed acquisition-stage refusal can reach the shared fallback
       // hook. Never catch verification, construction, or the reviewer here.
+      // A Git child that may still be running is not hidden by a cancellation.
+      if (isCleanupUnconfirmed(error)) throw error;
       signal?.throwIfAborted();
       if (!(error instanceof ReviewEvidenceCaptureFailure)) throw error;
       // #803: fallback Off never invokes the shared review path or any
@@ -596,8 +602,11 @@ export async function runCandidateReviewWithRecovery(
       : output?.result?.error ?? output?.error ?? output?.result?.summary ?? "Review failed.";
     repeated = priorMessage === lastMessage ? repeated + 1 : 1;
     priorMessage = lastMessage;
-    await recordReviewIncident(artifactDir, lastMessage, retries + 1, retries < policy.maxRetries && repeated <= policy.maxSameIncidentRepeats);
-    if (retries >= policy.maxRetries || repeated > policy.maxSameIncidentRepeats) {
+    // Never start more Git work beside a child that may still be running.
+    const retryable = !isCleanupUnconfirmed(thrown)
+      && retries < policy.maxRetries && repeated <= policy.maxSameIncidentRepeats;
+    await recordReviewIncident(artifactDir, lastMessage, retries + 1, retryable);
+    if (!retryable) {
       if (didThrow) throw thrown;
       return output!;
     }
@@ -1595,7 +1604,13 @@ export async function runWaveWorkerLifecycle(
       const cancelled = signal?.aborted === true && Object.is(error, reviewSignal.reason);
       if (evidenceStop || cancelled || (reviewSteering.length > 0 && !signal?.aborted)) {
         // Cancellation and steering settle below, after the control closes;
-        // an evidence stop never consumes either.
+        // an evidence stop never consumes either. Steering continues past an
+        // unconfirmed Git cleanup, so that is disclosed here.
+        if (isCleanupUnconfirmed(error)) {
+          reportProgress(input, {
+            phase: "reviewing", message: `WARNING: ${(error as Error).message}`, artifactDir: resolvedArtifactDir, reviewCycle,
+          });
+        }
         reviewOutput = {
           changed: true,
           changes: [],
@@ -1610,6 +1625,7 @@ export async function runWaveWorkerLifecycle(
           adapter: currentResult.adapter,
           model: currentResult.model,
           error: error instanceof Error ? error.message : "review_error",
+          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
           reviewCycles,
           artifactDir: resolvedArtifactDir,
         };

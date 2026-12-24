@@ -11,6 +11,7 @@ import {
 } from "../../capture";
 import type { ReviewGateConfig } from "../../config";
 import type { EvidenceState } from "../../evidence";
+import { isCleanupUnconfirmed } from "../../checkpoint/errors";
 import { ReviewCaptureTimeoutError } from "../../review-capture-deadline";
 import { acquireReviewWorkspaceSnapshot, isReviewableToolObservation, ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline, type ReviewEvidenceMethod } from "../../review-evidence";
 import { InPlaceSnapshotComparisonFailure, isOperationalComparisonFailure } from "./evidence-failure";
@@ -98,8 +99,9 @@ async function inPlaceGit(root: string, args: string[], signal: AbortSignal): Pr
     );
     return stdout.toString().trim();
   } catch (error) {
-    // An interrupted probe is not evidence that no repository or HEAD exists.
-    if (signal.aborted) throw error;
+    // An interrupted or unsettled probe is not evidence that no repository or
+    // HEAD exists.
+    if (signal.aborted || isCleanupUnconfirmed(error)) throw error;
     return undefined;
   }
 }

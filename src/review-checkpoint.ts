@@ -35,7 +35,7 @@ import type { ReviewEvidenceUnavailableStage } from "./checkpoint/errors";
 import { piAgentDir, type ConfigPathResolution } from "./config-path";
 import { UNTRACKED_READ_CHUNK_BYTES } from "./checkpoint/capture";
 import { isStrictBase64 } from "./checkpoint/record";
-import { isAbortClassified, isCaptureDeadlineExpired, preserveAdvanceFailure, throwIfAborted, type CheckpointAdvanceResult } from "./checkpoint/errors";
+import { KILLED_CHILD_SETTLE_MS, isAbortClassified, isCaptureDeadlineExpired, preserveAdvanceFailure, throwIfAborted, type CheckpointAdvanceResult } from "./checkpoint/errors";
 import { ReviewCaptureTimeoutError, withReviewCaptureDeadline } from "./review-capture-deadline";
 import { ReviewEvidenceCaptureFailure } from "./review-evidence";
 
@@ -142,9 +142,6 @@ function checkAbort(options: Pick<GitCheckpointOptions, "signal">): void {
   try { throwIfAborted(options.signal); }
   catch { throw new GitCheckpointError("checkpoint aborted", "aborted"); }
 }
-/** How long a killed child may take to report close before its settlement is
- * reported as unconfirmed instead of as an ordinary abort. */
-const KILLED_CHILD_CLOSE_MS = 60_000;
 /** Await one owned child. An abort kills it and is reported only once `closed`
  * settles, so a stopped capture never leaves its child running behind it. */
 async function settleChild<T>(child: ChildProcess, closed: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
@@ -158,7 +155,7 @@ async function settleChild<T>(child: ChildProcess, closed: Promise<T>, signal: A
   const onAbort = (): void => {
     killed = true;
     child.kill("SIGKILL");
-    bound = setTimeout(() => giveUp(closeUnobserved()), KILLED_CHILD_CLOSE_MS);
+    bound = setTimeout(() => giveUp(closeUnobserved()), KILLED_CHILD_SETTLE_MS);
   };
   signal.addEventListener("abort", onAbort, { once: true });
   if (signal.aborted) onAbort();

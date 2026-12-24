@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { isCleanupUnconfirmed } from "../../checkpoint/errors";
 import { redactSensitiveText } from "../../redaction";
 import { TOOLS_ONLY_LABEL } from "../../review-evidence";
 import { buildReviewReportFromOutputs } from "../../review-report";
@@ -145,6 +146,7 @@ export async function settleInPlace(input: InPlaceLifecycleInput, result: InPlac
       result.changedSinceLaunch = latest.changes.map(({ status, path }) => ({ status, path }));
     } catch (error) {
       result.attributionError = error instanceof Error ? error.message : String(error);
+      if (isCleanupUnconfirmed(error)) result.cleanupUnconfirmed = true;
     }
   } else {
     delete result.attributionError;

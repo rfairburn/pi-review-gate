@@ -10,6 +10,7 @@ import {
   type ReviewGateConfig,
 } from "../config";
 import type { WaveCaptureHooks, WaveCaptureResult } from "./wave-repository";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { captureWaveBase, discoverWaveSource, isWaveChildCloseUnconfirmedError, WaveCaptureError } from "./wave-repository";
 import {
   createWorkerWorktree,
@@ -104,6 +105,9 @@ export interface WaveTaskResult {
   summary: string;
   /** Error detail (if any). */
   error?: string;
+  /** A killed Git child never confirmed that it stopped, so this task's
+   * interruption must not be acknowledged as settled (#1202). */
+  cleanupUnconfirmed?: true;
   /** Pinned worker ref (accepted or completed_unreviewed). */
   acceptedRef?: string;
   /** Accepted commit SHA. */
@@ -1111,6 +1115,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
         summary: err instanceof Error ? err.message : "Worker failed.",
         adapter: "none",
         error: err instanceof Error ? err.message : "Worker failed.",
+        ...(isCleanupUnconfirmed(err) ? { cleanupUnconfirmed: true as const } : {}),
         reviewCycles: [],
         artifactDir: join(waveRoot, "artifacts", item.taskId),
       };
@@ -1194,6 +1199,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
         acceptedCommitSha: r.acceptedCommitSha,
         unreviewed: r.unreviewed,
         reviewReport: r.reviewReport,
+        cleanupUnconfirmed: r.cleanupUnconfirmed,
         operationRecord: r.operationRecord,
         bundle: r.bundle,
         incidents: r.incidents,

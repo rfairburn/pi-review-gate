@@ -75,6 +75,10 @@
         }
       ]
     },
+    "tests/background-controller-capture-close-unconfirmed.test.ts": {
+      "triage": "c",
+      "reason": "The real-worker cases hang Git through a POSIX wrapper and skip on win32. The injected-failure cases are platform-neutral and run in the Linux full suite."
+    },
     "tests/background-controller-interruption-merge.test.ts": {
       "triage": "c",
       "reason": "Cases needing proof of owned process-group shutdown skip on win32."
@@ -780,6 +784,10 @@
         "nested untracked capture refuses a parent redirected outside after listing",
         "nested untracked capture detects persistent parent swap even when leaf identity is unchanged"
       ]
+    },
+    "tests/git-child-settlement.test.ts": {
+      "triage": "c",
+      "reason": "The hung-Git acquisitions use POSIX wrappers and skip on win32. The scripted helper cases are platform-neutral and run in the Linux full suite."
     },
     "tests/git-read.test.ts": {
       "triage": "a",

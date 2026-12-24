@@ -1507,14 +1507,19 @@ function installChildSpy() {
   }
   // capture.ts promisifies execFile at module load and awaits the { stdout,
   // stderr } shape Node's own promisified execFile resolves, with the streams
-  // attached to the rejection. Preserve that contract exactly so the spy only
-  // observes; it changes no option, signal, buffer cap, or result.
-  spy[util.promisify.custom] = (file, args, options) => new Promise((resolve, reject) => {
-    spy(file, args, options, (error, stdout, stderr) => {
-      if (error) reject(Object.assign(error, { stdout, stderr }));
-      else resolve({ stdout, stderr });
+  // attached to the rejection and the child on the promise. Preserve that
+  // contract exactly so the spy only observes; it changes no option, signal,
+  // buffer cap, or result.
+  spy[util.promisify.custom] = (file, args, options) => {
+    let child;
+    const running = new Promise((resolve, reject) => {
+      child = spy(file, args, options, (error, stdout, stderr) => {
+        if (error) reject(Object.assign(error, { stdout, stderr }));
+        else resolve({ stdout, stderr });
+      });
     });
-  });
+    return Object.assign(running, { child });
+  };
   childProcess.execFile = spy;
 }
 

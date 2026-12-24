@@ -5,6 +5,7 @@ import { open, readlink, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { handleStatExact, lstatExact, type ExactFileStat, type FileId } from "./exact-file-stat";
+import { KILLED_CHILD_SETTLE_MS, isCleanupUnconfirmed, killedChildUnconfirmed } from "./checkpoint/errors";
 import { checkReviewCaptureSignal } from "./review-capture-deadline";
 
 const execFileAsync = promisify(execFile);
@@ -14,19 +15,37 @@ const execFileAsync = promisify(execFile);
  * signalled its child, so the rejection alone does not prove the process is
  * gone: reap it first, or an interrupted capture would leave work running
  * against the workspace. Only for commands that write nothing.
+ *
+ * The wait after a kill is bounded. A child that never confirms its exit rejects
+ * with `cleanup_unconfirmed` instead of the interruption that killed it.
  */
 export async function settleReadOnlyChild<T>(running: PromiseWithChild<T>): Promise<T> {
+  const { child } = running;
+  let bound: NodeJS.Timeout | undefined;
+  let giveUp!: (error: Error) => void;
+  const unconfirmed = new Promise<never>((_, reject) => { giveUp = reject; });
+  // Every kill starts the bound, whoever sends it. `execFile` also kills for its
+  // own timeout and output limit, then stays pending until the child closes, so
+  // neither a rejection nor any other event reports that kill.
+  const kill = child.kill;
+  child.kill = (signal) => {
+    bound ??= setTimeout(() => giveUp(killedChildUnconfirmed(
+      child.exitCode === null && child.signalCode === null ? "exit" : "close")), KILLED_CHILD_SETTLE_MS);
+    return kill.call(child, signal);
+  };
   try {
-    return await running;
+    return await Promise.race([running, unconfirmed]);
   } catch (error) {
-    const { child } = running;
-    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>((resolveExit) => {
-        child.once("exit", () => resolveExit());
-        child.kill("SIGKILL");
-      });
+    if (!isCleanupUnconfirmed(error)
+      && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise<void>((resolveExit) => { child.once("exit", () => resolveExit()); });
+      child.kill("SIGKILL");
+      await Promise.race([exited, unconfirmed]);
     }
     throw error;
+  } finally {
+    clearTimeout(bound);
+    child.kill = kill;
   }
 }
 
@@ -211,6 +230,7 @@ export async function createWorkspaceSnapshot(cwd: string, options: SnapshotOpti
           const gitlink = await createGitlinkSnapshot(root, relativePath, absolutePath, fileStat, options.signal);
           if (gitlink) files.set(relativePath, gitlink);
         } catch (error) {
+          if (isCleanupUnconfirmed(error)) throw error;
           throwIfAborted(options.signal);
           // The directory was verified present by lstat, but its gitlink
           // metadata could not be inspected; record an unreadable presence
@@ -368,7 +388,9 @@ export async function createWorkspaceSnapshot(cwd: string, options: SnapshotOpti
       });
     } catch (error) {
       // Per-entry safety net: an unexpected failure for one candidate must
-      // never reject the whole snapshot. Abort semantics are preserved above.
+      // never reject the whole snapshot. Abort semantics are preserved above,
+      // and a Git child that may still be running is not a per-entry fault.
+      if (isCleanupUnconfirmed(error)) throw error;
       throwIfAborted(options.signal);
       omissionsTruncated = recordSnapshotOmission(omissions, omissionsTruncated, "file", relativePath, error);
       if (fsFaultReason(error) !== "missing") {
@@ -658,7 +680,8 @@ async function discoverGitFiles(cwd: string, signal?: AbortSignal): Promise<GitD
       }),
     };
   } catch (error) {
-    if (signal?.aborted) throw error;
+    // A Git child that may still be running is never "not a repository".
+    if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
     // Without a trusted warning namespace, fall back to the omission-aware
     // filesystem walk rather than recording un-rebased repository-relative
     // paths that could suppress unrelated sibling deletions.
@@ -1350,7 +1373,7 @@ async function createGitlinkSnapshot(
       gitObjectId = candidate;
     }
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
   }
 
   return {

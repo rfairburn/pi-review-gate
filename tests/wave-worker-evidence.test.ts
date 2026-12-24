@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { ChildProcess, execFile, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1015,6 +1015,70 @@ test("#1200 cancellation during a hanging review patch settles cancelled, never 
     } finally { process.env.PATH = oldPath; mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
   }
 });
+
+/** Accept kills of the hung diff without effect, and shorten only the settlement bound. */
+function stickDiff(): number[] {
+  const kill = ChildProcess.prototype.kill, timeout = globalThis.setTimeout, bounds: number[] = [];
+  mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess, signal?: NodeJS.Signals) {
+    return this.spawnargs.includes("--name-only") ? true : kill.call(this, signal);
+  });
+  mock.method(globalThis, "setTimeout", ((run: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 30_000 || !run.toString().includes("killedChildUnconfirmed")) return timeout(run, ms, ...args);
+    bounds.push(ms ?? 0);
+    return timeout(run, 30, ...args);
+  }) as typeof setTimeout);
+  return bounds;
+}
+
+for (const interruption of ["timeout", "cancellation", "steering"] as const) {
+  test(`#1202 a review patch ${interruption} with a stuck Git child reports cleanup_unconfirmed without fallback or retry`, { skip: process.platform === "win32" }, async () => {
+    const f = await fixture(); const oldPath = process.env.PATH;
+    let stuck: () => Promise<number[]> = async () => [];
+    try {
+      const { marker, hung } = await diffHang(f.root);
+      stuck = () => hung().catch(() => []);
+      const bounds = stickDiff();
+      const adapter = installAdapter(async (request, turn) => {
+        // A steered worker gets a fresh review whose own diff is healthy.
+        if (turn > 1) await rm(marker, { force: true });
+        if (turn <= 2) await observedWrite(request, `STUCK-SCRIPT-${turn}\n`);
+      });
+      const abort = new AbortController(), cfg = config(f.root);
+      cfg.reviewCaptureTimeoutMs = interruption === "timeout" ? 1_000 : 60_000;
+      cfg.execution!.retryPolicy = { maxRetries: 2, maxSameIncidentRepeats: 2, baseDelayMs: 0, maxDelayMs: 0, jitter: false };
+      const messages: string[] = [], fallbacks: string[] = [];
+      let steer: ((instruction: string, id: string) => Promise<unknown>) | undefined;
+      const running = runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg, signal: abort.signal,
+        onLiveControl: (control) => { steer = control?.adapter === "review-gate" ? control.steer : undefined; },
+        onUpdate: (update) => { messages.push(update.message); if (update.reviewEvidenceWarning) fallbacks.push(update.reviewEvidenceWarning.message); } });
+      if (interruption !== "timeout") {
+        const deadline = Date.now() + 20_000;
+        while (!(await hung().then(() => true, () => false))) { assert.ok(Date.now() < deadline); await new Promise((done) => setTimeout(done, 20)); }
+        if (interruption === "cancellation") abort.abort(new Error("user cancelled"));
+        else await steer!("Also keep the header.", "steer-1");
+      }
+      const result = await running;
+      assert.equal((await hung()).length, 1, "no further Git diff is started beside the stuck one");
+      assert.deepEqual(bounds, [60_000]);
+      assert.deepEqual(fallbacks, []);
+      if (interruption === "steering") {
+        // The user's newer instruction still wins, with the uncertainty disclosed.
+        assert.ok(messages.some((message) => message.startsWith("WARNING: cleanup_unconfirmed: ")), messages.join("\n"));
+        assert.match(adapter.feedback[1]!, /Also keep the header\./);
+        assert.match((await proof(f.root))[0]!.patch, /STUCK-SCRIPT-2/, "only a fresh, exact review can pass");
+      } else {
+        assert.equal(result.status, "review_error");
+        assert.match(result.error!, /^cleanup_unconfirmed: /);
+        assert.deepEqual(result.reviewCycles, []); assert.equal(result.acceptedRef, undefined);
+        await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"));
+      }
+    } finally {
+      process.env.PATH = oldPath; mock.restoreAll();
+      for (const pid of await stuck()) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+      await rm(f.root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("#1200 an already-expired review budget leaves wave base, worktree creation, execution and landing untouched", async () => {
   const root = await mkdtemp(join(tmpdir(), "wave-evidence-budget-"));

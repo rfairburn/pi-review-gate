@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { WaveCaptureResult } from "./wave-repository";
 import { settleReadOnlyChild } from "../capture";
+import { KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
 import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
@@ -831,7 +832,7 @@ export type CommitTreeSpawn = (
 export type GitDiffSpawn = (
   command: string,
   args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number; stdio: ["ignore", "pipe", "pipe"] },
+  options: { cwd: string; env: NodeJS.ProcessEnv; stdio: ["ignore", "pipe", "pipe"] },
 ) => ChildProcessByStdio<null, Readable, Readable>;
 
 /**
@@ -1066,6 +1067,8 @@ function utf8SafePrefix(buf: Buffer, maxBytes: number): Buffer {
   return buf.subarray(0, end);
 }
 
+const GIT_DIFF_TIMEOUT_MS = 30_000;
+
 /**
  * Stream `git` stdout and retain at most `maxBytes` bytes of the output
  * (UTF-8-safe) while counting the total byte length. This avoids materializing
@@ -1075,8 +1078,10 @@ function utf8SafePrefix(buf: Buffer, maxBytes: number): Buffer {
  * deterministically exercise stdout capture ordering, mirroring the
  * createCommitWithParent spawn seam.
  *
- * An aborted `signal` kills the read-only child and still settles on "close",
- * so the caller never resumes while the diff is running.
+ * An aborted `signal` or the command's own time limit kills the read-only child
+ * and still settles on "close", so the caller never resumes while the diff is
+ * running. If "close" does not follow the kill in time, this rejects with
+ * `cleanup_unconfirmed` instead.
  */
 export async function collectGitDiffBounded(
   args: string[],
@@ -1090,7 +1095,6 @@ export async function collectGitDiffBounded(
     const child = spawnGit("git", args, {
       cwd,
       env: { ...process.env, ...GIT_ENV },
-      timeout: 30_000,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -1099,14 +1103,24 @@ export async function collectGitDiffBounded(
     let totalBytes = 0;
     let done = false;
     let settled = false;
-    const kill = () => { child.kill("SIGKILL"); };
-    signal?.addEventListener("abort", kill, { once: true });
-    const fail = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", kill);
-      reject(error);
+    let bound: NodeJS.Timeout | undefined;
+    const kill = () => {
+      bound ??= setTimeout(() => fail(killedChildUnconfirmed("close")), KILLED_CHILD_SETTLE_MS);
+      child.kill("SIGKILL");
     };
+    // Not spawn's own `timeout`: its kill is unobservable, so it has no bound.
+    const limit = setTimeout(kill, GIT_DIFF_TIMEOUT_MS);
+    /** Returns false once another event has already settled this diff. */
+    const settle = (): boolean => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(limit);
+      clearTimeout(bound);
+      signal?.removeEventListener("abort", kill);
+      return true;
+    };
+    const fail = (error: Error) => { if (settle()) reject(error); };
+    signal?.addEventListener("abort", kill, { once: true });
 
     child.stdout.on("data", (chunk: Buffer) => {
       totalBytes += chunk.length;
@@ -1124,15 +1138,18 @@ export async function collectGitDiffBounded(
     });
 
     child.stderr.on("data", () => {}); // discard stderr
-    child.on("error", fail);
+    child.on("error", (error) => {
+      // An error event from a started child (a failed kill) proves no exit.
+      const unproven = bound !== undefined && child.pid !== undefined
+        && child.exitCode === null && child.signalCode === null;
+      fail(unproven ? killedChildUnconfirmed("close") : error);
+    });
     // Settle on "close", not "exit": "exit" can fire before the stdio streams
     // are fully drained, which under load loses the tail of a large diff and
     // silently truncates the review patch. "close" fires only after the
     // process has exited and every stdio stream has ended.
     child.on("close", (code, exitSignal) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", kill);
+      if (!settle()) return;
       if (exitSignal && signal?.aborted) {
         reject(signal.reason);
       } else if (code !== 0 || exitSignal) {

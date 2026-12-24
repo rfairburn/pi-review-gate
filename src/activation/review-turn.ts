@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { automaticPrimaryReviewEnabled, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { rememberFinalAssistantSummary } from "../evidence";
 import { closePrimaryOperationBoundary, primaryEvidencePolicy, evidenceMethodNotice, isReviewableToolObservation, latchPrimarySnapshotFallback, toolReviewBaseline } from "../review-evidence";
 import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, initialReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor } from "../review-checkpoint-failure";
@@ -1546,8 +1547,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         kind: "failure", recorded, retryAt: "a later turn",
         snapshotFailureFallback: primaryEvidencePolicy(deps.config).snapshotFailureFallback,
         // #1220: a user-input interruption is not a cancellation; keep the
-        // genuine failure visible.
-        error: reviewControl?.signal.aborted && reviewControl.getReason() !== "user_input"
+        // genuine failure visible. #1202: so does a Git child that may still
+        // be running.
+        error: reviewControl?.signal.aborted && reviewControl.getReason() !== "user_input" && !isCleanupUnconfirmed(error)
           ? new Error("failure during cancellation") : error,
       });
       await sendNoticeUnlessItThrows(noticeTarget, notice);

@@ -5,6 +5,7 @@
 // hosts and a local fake reviewer process (no provider), covering the actual
 // `input` hook including queued sources. Both use only fake hosts.
 import assert from "node:assert/strict";
+import { killedChildUnconfirmed } from "../src/checkpoint/errors";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -259,6 +260,17 @@ test("#1220 a genuine failure racing an interruption stays visible and still rel
   assert.match(f.notices.join("\n"), /automatic review failed.*injected reviewer failure/);
   assert.doesNotMatch(f.notices.join("\n"), /failure during cancellation/);
   assertDeliveredOnce(f, [B]);
+  assert.equal(f.window.reviewHistory.length, 0);
+});
+
+test("#1202 a cancelled review still names a Git child that may be running", async (t) => {
+  const f = fixture(t);
+  f.duringReview(() => {
+    f.cancellation.current()!.requestCancel("manual");
+    throw killedChildUnconfirmed("exit");
+  });
+  await f.turn();
+  assert.match(f.notices.join("\n"), /automatic review failed \(cleanup_unconfirmed: .*this turn was not reviewed/);
   assert.equal(f.window.reviewHistory.length, 0);
 });
 

@@ -7,6 +7,7 @@ import { computeRetryDelay } from "./retry-delay";
 import {
   acquireOperationOwner,
   createIncident,
+  markUnconfirmedCleanup,
   recordOperationChildExit,
   recordOperationChildProcess,
   recordUnverifiedChildShutdown,
@@ -239,6 +240,7 @@ export async function runExecutorWithRecovery(input: {
       checkpoint = created.checkpoint;
       input.operation.checkpoint = checkpoint;
     } catch (error) {
+      markUnconfirmedCleanup(incident, error);
       incident.retryable = false;
       incident.terminalCode = "recovery_state_corrupt_or_unverifiable";
       const checkpointError = error instanceof Error ? error.message : String(error);
@@ -367,6 +369,7 @@ async function settleCancellation(
       retryable: false,
       terminalCode: "recovery_state_corrupt_or_unverifiable",
     });
+    markUnconfirmedCleanup(incident, error);
     incidents.push(incident);
     input.operation.incidents.push(incident);
     await writeOperationRecord(input.operation);

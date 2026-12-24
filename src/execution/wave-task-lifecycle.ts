@@ -144,6 +144,7 @@ export async function runWaveTaskFresh(
       task.result = result;
       task.bundle = result.taskResults[0]?.bundle;
       task.summary = result.taskResults[0]?.summary;
+      recordUnconfirmedCleanup(task, deps);
       await deps.persistence.save(group);
       await deps.persistence.publishAssociations();
       // The wave owns subsequent planning/clean landing; this is its last
@@ -347,6 +348,7 @@ export async function runWaveTaskContinuation(
             summary: lifecycle.summary, error: lifecycle.error,
             acceptedRef: lifecycle.acceptedRef, acceptedCommitSha: lifecycle.acceptedCommitSha,
             unreviewed: lifecycle.unreviewed, reviewReport: lifecycle.reviewReport,
+            cleanupUnconfirmed: lifecycle.cleanupUnconfirmed,
             reviewCycles: lifecycle.reviewCycles.map(({ cycle, baseCommit, candidateCommit, candidateTreeSha, candidateRef, verdict }) =>
               ({ cycle, baseCommit, candidateCommit, candidateTreeSha, candidateRef, verdict })),
             bundle: lifecycle.bundle, checkpoint: lifecycle.checkpoint,
@@ -354,6 +356,7 @@ export async function runWaveTaskContinuation(
             incidents: lifecycle.incidents, attempts: lifecycle.attempts,
           }],
         };
+        recordUnconfirmedCleanup(task, deps);
         if (task.state !== "landed") task.summary = lifecycle.summary;
         await applySettledExecutorIdentity(task);
         await deps.persistence.save(group);
@@ -456,6 +459,14 @@ export async function runWaveTaskContinuation(
     }
     deps.indicator.update();
   }
+}
+
+/** A worker reports an unconfirmed Git child in its result instead of throwing.
+ * Record it where a thrown one goes, so an interrupt sees either. */
+function recordUnconfirmedCleanup(task: BackgroundTaskRecord, deps: WaveLifecycleDeps): void {
+  const worker = task.result?.taskResults[0];
+  const runtime = deps.live.runtime(task.taskId);
+  if (worker?.cleanupUnconfirmed && runtime) runtime.captureCloseUnconfirmed = worker.error ?? worker.summary;
 }
 
 function preserveWorkerEvidenceWarnings(task: BackgroundTaskRecord): void {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { atomicWrite } from "./durable-write";
 import type { ExecutorSession } from "./types";
 import type { ExecutorSelection } from "../config";
@@ -53,6 +54,10 @@ export interface ExecutionIncident {
   occurredAt: string;
   resolvedAt?: string;
   resolution?: string;
+  /** #1202: the failure of a Git child that was killed during this step and
+   * never confirmed that it stopped. An interrupt of the same run must not be
+   * acknowledged over it. */
+  cleanupUnconfirmed?: string;
 }
 
 export interface ExecutionAttemptRecord {
@@ -427,6 +432,12 @@ export function createIncident(input: Omit<ExecutionIncident, "incidentId" | "oc
     incidentId: randomUUID(),
     occurredAt: new Date().toISOString(),
   };
+}
+
+/** Mark an incident whose cause left a killed Git child unconfirmed. */
+export function markUnconfirmedCleanup(incident: ExecutionIncident, error: unknown): ExecutionIncident {
+  if (isCleanupUnconfirmed(error)) incident.cleanupUnconfirmed = error.message;
+  return incident;
 }
 
 const operationWriteTails = new Map<string, Promise<void>>();

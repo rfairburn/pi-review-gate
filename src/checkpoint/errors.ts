@@ -155,6 +155,25 @@ export function throwIfAborted(signal: AbortSignal | undefined): void {
   catch { throw abortError(signal); }
 }
 
+/** How long a killed Git child may take to confirm that it stopped before its
+ * cleanup is reported as unconfirmed instead of as the original interruption. */
+export const KILLED_CHILD_SETTLE_MS = 60_000;
+
+/** The outcome of a killed Git child whose expected event never arrived. The
+ * message names the reason because worker results carry only the message. */
+export function killedChildUnconfirmed(event: "exit" | "close"): GitCheckpointError {
+  return new GitCheckpointError(
+    `cleanup_unconfirmed: git was killed but its ${event} event was not observed; the owned process may still be live`,
+    "cleanup_unconfirmed",
+  );
+}
+
+/** Never eligible for fallback or retry, and never hidden behind the timeout or
+ * cancellation that killed the child. */
+export function isCleanupUnconfirmed(error: unknown): error is GitCheckpointError {
+  return error instanceof GitCheckpointError && error.reason === "cleanup_unconfirmed";
+}
+
 /** Our own abort error, or the AbortError a signalled file operation rejects with. */
 export function isAbortClassified(error: unknown): boolean {
   return error instanceof GitCheckpointError ? error.reason === "aborted"

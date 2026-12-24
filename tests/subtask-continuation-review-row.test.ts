@@ -85,7 +85,7 @@ function liveSeam(kind: BackgroundTaskKind, title: string) {
   };
   const waveDeps: WaveLifecycleDeps = {
     ...shared,
-    config: { groupBase: () => config, forGroup: () => config, scopedModels: () => [] },
+    config: { base: () => config, forGroup: () => config, scopedModels: () => [] },
     executor: {} as unknown as WaveLifecycleDeps["executor"],
     steering: {} as unknown as WaveLifecycleDeps["steering"],
     live: { runtime: () => undefined },
@@ -97,7 +97,7 @@ function liveSeam(kind: BackgroundTaskKind, title: string) {
   };
   const inPlaceDeps = {
     ...shared,
-    config: { groupBase: () => config, forGroup: () => config, scopedModels: () => [] },
+    config: { base: () => config, forGroup: () => config, scopedModels: () => [] },
     executor: {} as unknown as InPlaceLifecycleDeps["executor"],
     steering: {} as unknown as InPlaceLifecycleDeps["steering"],
     live: { runtime: () => undefined },

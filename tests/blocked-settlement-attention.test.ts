@@ -139,7 +139,7 @@ function lifecycleDeps(
   };
   const waveDeps: WaveLifecycleDeps = {
     ...shared,
-    config: { groupBase: () => config, forGroup: () => config, scopedModels: () => [] },
+    config: { base: () => config, forGroup: () => config, scopedModels: () => [] },
     executor: {} as unknown as WaveLifecycleDeps["executor"],
     steering: {} as unknown as WaveLifecycleDeps["steering"],
     live: { runtime: () => undefined },

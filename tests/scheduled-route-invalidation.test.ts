@@ -95,6 +95,7 @@ test("settings removal of a queued scheduled task's pinned resource notifies the
       groups: Map<string, unknown>;
       inspect(executionId: string, taskId?: string): any;
       start(tasks: unknown[], kind: "execute", workspace: string): Promise<{ executionId: string }>;
+      add(executionId: string, tasks: unknown[]): Promise<unknown>;
     } }).controller;
     const launched = async () => (await readFile(launches, "utf8").catch(() => "")).split("\n").filter(Boolean);
 
@@ -134,6 +135,13 @@ test("settings removal of a queued scheduled task's pinned resource notifies the
     assert.deepEqual(model.slice(modelBefore), [], "no model message, wake, steer, follow-up, or turn");
     assert.equal((await launched()).includes("scheduled"), false, "no executor started for the unrunnable occurrence");
     assert.equal(controller.groups.size, 2, "no automatic re-route, replacement, or retry");
+
+    // #1266: an Add to that group is refused by its missing pin, not by the (configured) global route.
+    await assert.rejects(
+      controller.add(scheduled.executionId, [{ title: "late", instructions: "SCHEDULED_SENTINEL", acceptanceCriteria: ["never runs"] }]),
+      /pinned to worker resource pinned, which the current settings no longer offer for execute tasks; no tasks were added/,
+    );
+    assert.equal(controller.inspect(scheduled.executionId).tasks.length, 1, "nothing was attached");
 
     // Positive control: an ordinary pre-start failure (#467 capture rejection)
     // in an unrelated group is still delivered to the model, not the user notice path.

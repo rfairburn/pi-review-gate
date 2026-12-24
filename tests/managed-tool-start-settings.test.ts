@@ -1,6 +1,6 @@
 /**
- * #682: one trusted native Start settings snapshot carried through the
- * canonical queue and dispatch.
+ * #682, #1266: trusted native Start and Add settings carried through the
+ * canonical queue and dispatch, compared with a Pi settings save.
  *
  * Verified in process against the real manager, shared binding, controller,
  * pump, executor-pool leases, and launch accounting. Only the per-kind
@@ -9,35 +9,29 @@
  * what the controller resolves for it at launch: route, group configuration,
  * and the continuation digest it stamped.
  *
- * - A shared admission may supply `startSettings` (configuration plus parent
- *   tool ceiling) for Start only. It is copied once: later edits to the
- *   owner's object change nothing.
- * - That Start's tool catalog (ceiling, executor deny list, deferred initial
- *   set) and evidence policy come from the snapshot, and its group's route,
- *   worker/reviewer configuration, and digest stay on the snapshot while it
- *   waits in a paused queue across live settings changes.
- * - A later Start with newer settings uses the newer settings; a plain Pi
- *   Start keeps reading live settings; global `maxWorkers` stays live.
- * - Nothing from the snapshot reaches durable group state, associations, or
+ * - A shared admission may supply `startSettings` or `addSettings`
+ *   (configuration plus parent tool ceiling) for that action only. They are
+ *   copied once: later edits to the owner's object change nothing.
+ * - The configuration becomes the manager's live one, so the new tasks, queued
+ *   work, and running work read it exactly as after a Pi settings save.
+ * - Each task keeps the tool catalog and evidence policy it was admitted with.
+ * - Nothing from the settings reaches durable group state, associations, or
  *   results.
- * - A malformed snapshot, or one on any action but Start, refuses before
- *   the handler.
- * - A native Add snapshot (`addSettings`) sets only the added task's catalog
- *   and evidence policy; the added task still launches on its group's admitted
- *   settings, and a plain Pi Add into the same group keeps reading live ones.
+ * - Malformed settings, or settings on any other action, refuse before the
+ *   handler and leave the live configuration unchanged.
  */
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { effectiveReviewEvidenceSettings, normalizeConfig, type ExecutorPoolEntry, type ReviewGateConfig } from "../src/config";
+import { effectiveReviewEvidenceSettings, normalizeConfig, resolvedExecutorPool, type ExecutorPoolEntry, type ReviewGateConfig } from "../src/config";
 import type {
   BackgroundExecutionController,
   BackgroundExecutionGroup,
   BackgroundTaskRecord,
 } from "../src/execution/background-controller";
-import type { ExecutorPoolAssignment, ExecutorPoolLease, ExecutorPoolScheduler } from "../src/execution/executor-pool";
+import type { ExecutorPoolLease, ExecutorPoolScheduler } from "../src/execution/executor-pool";
 import { runWaveTaskContinuation, runWaveTaskFresh, type WaveLifecycleDeps } from "../src/execution/wave-task-lifecycle";
 import { captureWorkerReviewEvidencePolicy } from "../src/execution/review-evidence-policy";
 import { transitionTaskState } from "../src/execution/task-state";
@@ -48,6 +42,7 @@ import {
   type ManagedToolAdmittedCall,
 } from "../src/execution/tool";
 import { configDigest } from "../src/session-state";
+import { replaceConfig } from "../src/settings/persistence";
 import { createState, type ReviewGateState } from "../src/state";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { waitFor } from "./helpers/background-controller-fixtures";
@@ -268,146 +263,176 @@ function taskByTitle(controller: BackgroundExecutionController, executionId: str
 const R1: SettingsShape = { resource: "r1", maxCorrectionCycles: 2, subtaskEnabled: false, executorDeny: ["bash"], worktreeToolOnly: true, maxWorkers: 8 };
 const R2: SettingsShape = { resource: "r2", maxCorrectionCycles: 5, subtaskEnabled: true, executorDeny: ["grep"], worktreeToolOnly: false, maxWorkers: 8 };
 const LIVE: SettingsShape = { resource: "live", maxCorrectionCycles: 3, subtaskEnabled: true, executorDeny: [], worktreeToolOnly: false, maxWorkers: 0 };
-const CHANGED: SettingsShape = { resource: "changed", maxCorrectionCycles: 7, subtaskEnabled: false, executorDeny: ["read"], worktreeToolOnly: false, maxWorkers: 1 };
 
-test("native Start settings stay frozen per admitted group through a paused queue while Pi stays live", async () => {
-  const live = settings(LIVE);
-  const h = await harness(live);
-  try {
-    const r1 = snapshotWithSentinel(R1);
-    const r1Expected = structuredClone(r1);
-    const r1Tools = ["read", "bash", "edit"];
-    const r2 = snapshotWithSentinel(R2);
-    const r2Tools = ["read", "grep", "write"];
-    const r1Settings = { config: r1, authorizedTools: r1Tools };
+type Caller = "pi" | "native";
+const CALLERS: readonly Caller[] = ["pi", "native"];
 
-    // Paused queue: live maxWorkers = 0, so every admitted task waits.
-    const first = await h.sharedStart("call-ab", { tasks: [queuedTask("A"), queuedTask("B")] }, r1Settings);
-    assert.equal(first.isError, false, first.content[0].text);
-    const second = await h.sharedStart("call-c", { tasks: [queuedTask("C")] }, { config: r2, authorizedTools: r2Tools });
-    assert.equal(second.isError, false, second.content[0].text);
-    const plain = await h.piStart("pi-call-p", { tasks: [queuedTask("P")] });
-    assert.equal(plain.isError, false, plain.content[0].text);
-    assert.equal(h.launches.length, 0, "the queue is paused");
-    const groupAB = first.details.executionId as string;
-    const groupC = second.details.executionId as string;
-    const groupP = plain.details.executionId as string;
+/** Start or Add with `next` as the current settings: a Pi save before the call, or the native call's own read. */
+async function callWith(h: Harness, caller: Caller, action: "start" | "add", id: string, params: unknown, next: ReviewGateConfig) {
+  if (caller === "native") {
+    const read = { config: next, authorizedTools: ["read", "bash", "grep"] };
+    return action === "start" ? await h.sharedStart(id, params, read) : await h.sharedAdd(id, params, read);
+  }
+  // What a /review-settings save does in a Pi session.
+  replaceConfig(h.live, structuredClone(next));
+  h.controller.refreshPool();
+  return action === "start" ? await h.piStart(id, params) : await h.piAdd(id, params);
+}
 
-    // Snapshot once: later edits to the owner's objects change nothing.
-    r1.maxCorrectionCycles = 99;
-    r1.execution!.routes!.execute = [{ resourceId: "tampered" }];
-    r1Tools.push("tampered-tool");
+const settleTurns = () => new Promise((resolve) => setTimeout(resolve, 50));
 
-    // Admission-time reads came from each Start's own snapshot.
-    const catalogOf = (executionId: string, title: string) => taskByTitle(h.controller, executionId, title).definition.executorToolCatalog;
-    assert.deepEqual(catalogOf(groupAB, "A")?.allowedToolCatalog, ["read", "edit"], "R1 ceiling minus R1 executor deny");
-    assert.deepEqual(catalogOf(groupAB, "B")?.allowedToolCatalog, ["read", "edit"]);
-    assert.deepEqual(catalogOf(groupC, "C")?.allowedToolCatalog, ["read", "write"], "R2 ceiling minus R2 executor deny");
-    assert.deepEqual(catalogOf(groupP, "P")?.allowedToolCatalog, ["read", "bash", "grep", ...SUBTASK_TOOL_NAMES], "Pi reads the live ceiling");
-    const policy = (shape: SettingsShape) => captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(settings(shape)), "execute");
-    assert.deepEqual(taskByTitle(h.controller, groupAB, "B").definition.reviewEvidencePolicy, policy(R1));
-    assert.deepEqual(taskByTitle(h.controller, groupC, "C").definition.reviewEvidencePolicy, policy(R2));
-    assert.deepEqual(taskByTitle(h.controller, groupP, "P").definition.reviewEvidencePolicy, policy(LIVE));
+test("#1266 a settings change reaches an Add, the queue, and running work the same way from Pi and native callers", async () => {
+  const before = settings({ ...R1, maxWorkers: 1 });
+  const after = settings({ ...R2, maxWorkers: 3 });
+  const observed: unknown[] = [];
+  for (const caller of CALLERS) {
+    const h = await harness(settings(LIVE));
+    try {
+      const started = await callWith(h, caller, "start", `${caller}-start`, { tasks: [queuedTask("running"), queuedTask("queued")] }, before);
+      assert.equal(started.isError, false, started.content[0].text);
+      const executionId = started.details.executionId as string;
+      await waitFor(() => h.launches.length === 1);
+      await settleTurns();
+      assert.equal(h.launches.length, 1, `${caller}: maxWorkers = 1 holds the second task`);
 
-    // Live settings change while everything is queued; maxWorkers = 1 also
-    // releases the paused queue one slot at a time (global policy stays live).
-    const changed = settings(CHANGED);
-    for (const key of Object.keys(live) as Array<keyof ReviewGateConfig>) delete live[key];
-    Object.assign(live, changed);
-    h.controller.refreshPool();
+      const added = await callWith(h, caller, "add", `${caller}-add`, { executionId, tasks: [queuedTask("added")] }, after);
+      assert.equal(added.isError, false, added.content[0].text);
+      await waitFor(() => h.launches.length === 3);
+      const launches = h.launches.map((launch) => ({ title: launch.title, route: launch.route, worker: launch.leaseEntry, digest: launch.digest }));
+      assert.deepEqual(launches, [
+        { title: "running", route: ["r1"], worker: "r1", digest: configDigest(before) },
+        { title: "queued", route: ["r2"], worker: "r2", digest: configDigest(after) },
+        { title: "added", route: ["r2"], worker: "r2", digest: configDigest(after) },
+      ], `${caller}: the raised maxWorkers and the new route apply to queued and added work`);
+      for (const launch of h.launches) {
+        assert.equal(launch.config, h.live, `${caller}: ${launch.title} reads the live configuration`);
+        assert.equal(launch.config.review?.subtaskEnabled, true, `${caller}: ${launch.title} reviews under the new settings`);
+      }
+      const policy = (config: ReviewGateConfig) => captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(config), "execute");
+      const evidenceOf = (title: string) => taskByTitle(h.controller, executionId, title).definition.reviewEvidencePolicy;
+      assert.deepEqual([evidenceOf("running"), evidenceOf("queued"), evidenceOf("added")], [policy(before), policy(before), policy(after)],
+        `${caller}: each task keeps the evidence policy it was admitted with`);
+      observed.push({ launches, live: structuredClone(h.live) });
+    } finally {
+      await h.dispose();
+    }
+  }
+  assert.deepEqual(observed[1], observed[0], "native callers match Pi");
+});
 
-    await waitFor(() => h.launches.length === 1);
-    assert.equal(h.launches[0]!.title, "A");
-    assert.deepEqual(h.launches[0]!.route, ["r1"]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.equal(h.launches.length, 1, "live maxWorkers = 1 still bounds snapshot groups");
+test("#1266 a changed per-resource limit applies from the same Add, including to a waiting failover, for Pi and native callers", async () => {
+  for (const caller of CALLERS) {
+    const shape = { ...R1, resource: "primary", maxConcurrent: 1 };
+    const h = await harness(settings(LIVE));
+    try {
+      const started = await callWith(h, caller, "start", `${caller}-start`, { tasks: [queuedTask("first")] }, withFallback(settings(shape), 2));
+      assert.equal(started.isError, false, started.content[0].text);
+      const executionId = started.details.executionId as string;
+      await waitFor(() => h.launches.length === 1);
+      const { pool } = h.controller as unknown as { pool: ExecutorPoolScheduler };
+      const fallback = () => resolvedExecutorPool(h.live).filter((entry) => entry.entryId === "fallback");
+      const held = [pool.tryAcquireRoute(fallback()), pool.tryAcquireRoute(fallback())];
+      assert.ok(held[0] && held[1], "the fallback is full at its limit of 2");
 
-    // Release A: B launches on R1 although live settings and newer Starts differ.
-    h.settle(h.launches[0]!.taskId);
-    await waitFor(() => h.launches.length === 2);
-    const b = h.launches[1]!;
-    assert.equal(b.title, "B");
-    assert.deepEqual(b.route, ["r1"]);
-    assert.equal(b.leaseEntry, "r1");
-    assert.deepEqual(b.routeCaps, [4], "a resource absent from the live catalog keeps its admitted cap and stays dispatchable");
-    assert.equal(b.config.maxCorrectionCycles, 2);
-    assert.equal(b.config.review?.subtaskEnabled, false);
-    assert.deepEqual(b.config.tools?.executorDeny, ["bash"]);
-    assert.deepEqual(b.config, r1Expected, "worker/reviewer launch config is exactly the admitted R1 snapshot");
-    assert.equal(b.digest, configDigest(r1Expected));
+      // The running task fails over exactly as the wave runner does, reading
+      // the configuration it was launched with, and waits for a slot.
+      const launch = h.launches[0]!;
+      const granted: ExecutorPoolLease[] = [];
+      const waiting = pool.acquireAfterRoute({ entry: resolvedExecutorPool(launch.config)[0]!, priority: 0 }, () => resolvedExecutorPool(launch.config))
+        .then((lease) => { if (lease) granted.push(lease); });
 
-    h.settle(b.taskId);
-    await waitFor(() => h.launches.length === 3);
-    const c = h.launches[2]!;
-    assert.equal(c.title, "C");
-    assert.deepEqual(c.route, ["r2"]);
-    assert.equal(c.config.maxCorrectionCycles, 5);
-    assert.equal(c.config.review?.subtaskEnabled, true);
-    assert.equal(c.digest, configDigest(r2));
+      // The primary stays at its limit, so the added task waits too.
+      const added = await callWith(h, caller, "add", `${caller}-lower`, { executionId, tasks: [queuedTask("second")] }, withFallback(settings(shape), 1));
+      assert.equal(added.isError, false, added.content[0].text);
+      held[0]!.release();
+      await settleTurns();
+      assert.equal(granted.length, 0, `${caller}: one of two slots is free, but the limit is now 1`);
+      held[1]!.release();
+      await waiting;
+      assert.deepEqual(granted.map((lease) => [lease.entry.entryId, lease.entry.maxConcurrent]), [["fallback", 1]]);
+      assert.equal(h.launches.length, 1);
 
-    h.settle(c.taskId);
-    await waitFor(() => h.launches.length === 4);
-    const p = h.launches[3]!;
-    assert.equal(p.title, "P");
-    assert.deepEqual(p.route, ["changed"], "plain Pi reads live settings at dispatch");
-    assert.equal(p.config, live, "plain Pi launches with the live configuration object itself");
-    assert.equal(p.digest, configDigest(live));
-    h.settle(p.taskId);
-    await waitFor(() => h.controller.inspect(groupP).tasks.every((task) => task.state === "landed"));
-
-    // No snapshot content (sentinel or snapshot-only values) leaves memory.
-    const durable = await Promise.all((h.manager.associations().groupRoots ?? []).map(readTree));
-    for (const text of durable) assert.equal(text.includes(SENTINEL), false, "durable group state");
-    const surfaces = JSON.stringify([
-      first, second, plain,
-      h.manager.associations(),
-      h.controller.inspect(groupAB), h.controller.inspect(groupC),
-      h.notifications,
-    ]);
-    assert.equal(surfaces.includes(SENTINEL), false, "results, associations, inspection, notifications");
-    assert.equal(surfaces.includes("API_TOKEN"), false);
-  } finally {
-    await h.dispose();
+      const raised = await callWith(h, caller, "add", `${caller}-raise`, { executionId, tasks: [queuedTask("third")] }, withFallback(settings({ ...shape, maxConcurrent: 2 }), 1));
+      assert.equal(raised.isError, false, raised.content[0].text);
+      await waitFor(() => h.launches.length === 2);
+      await settleTurns();
+      assert.deepEqual(h.launches.map((entry) => [entry.title, entry.leaseEntry]), [["first", "primary"], ["second", "primary"]],
+        `${caller}: the raised limit admits exactly one more`);
+      granted[0]!.release();
+    } finally {
+      await h.dispose();
+    }
   }
 });
 
-test("snapshot groups keep their settings but charge the live per-resource pool cap", async () => {
-  // Same resource id in the snapshot and live settings; the queue is paused.
-  const live = settings({ ...LIVE, resource: "shared", maxConcurrent: 2 });
-  const h = await harness(live);
+test("#1266 Add refuses work the current settings cannot route, and the next Add picks up the fix, for Pi and native callers", async () => {
+  for (const caller of CALLERS) {
+    const h = await harness(settings(LIVE));
+    try {
+      const paused = settings({ ...R1, maxWorkers: 0 });
+      const started = await callWith(h, caller, "start", `${caller}-start`, { tasks: [queuedTask("A")] }, paused);
+      assert.equal(started.isError, false, started.content[0].text);
+      const executionId = started.details.executionId as string;
+      const unrouted = structuredClone(paused);
+      unrouted.execution!.routes!.execute = [];
+      const refused = await callWith(h, caller, "add", `${caller}-unrouted`, { executionId, tasks: [queuedTask("B")] }, unrouted);
+      assert.equal(refused.isError, true, caller);
+      assert.match(refused.content[0].text, /No execute worker route is configured in the current settings; no tasks were added/);
+      assert.equal(h.controller.inspect(executionId).tasks.length, 1, `${caller}: nothing was attached`);
+      const fixed = await callWith(h, caller, "add", `${caller}-fixed`, { executionId, tasks: [queuedTask("C")] }, settings({ ...R2, maxWorkers: 2 }));
+      assert.equal(fixed.isError, false, fixed.content[0].text);
+      await waitFor(() => h.launches.length === 2);
+      assert.deepEqual(h.launches.map((entry) => [entry.title, entry.leaseEntry]), [["A", "r2"], ["C", "r2"]]);
+    } finally {
+      await h.dispose();
+    }
+  }
+});
+
+test("native Start and Add settings are copied once; each task keeps its admitted catalog and evidence policy, and nothing is persisted", async () => {
+  const h = await harness(settings(LIVE));
   try {
-    const r1 = settings({ ...R1, resource: "shared", maxConcurrent: 2 });
-    const r1Expected = structuredClone(r1);
-    const started = await h.sharedStart("call-capped", { tasks: [queuedTask("first"), queuedTask("second")] }, { config: r1, authorizedTools: ["read"] });
+    const r1 = snapshotWithSentinel({ ...R1, maxWorkers: 0 });
+    const r1Tools = ["read", "bash", "edit"];
+    const started = await h.sharedStart("start-a", { tasks: [queuedTask("A")] }, { config: r1, authorizedTools: r1Tools });
     assert.equal(started.isError, false, started.content[0].text);
+    const executionId = started.details.executionId as string;
+    const r2 = snapshotWithSentinel({ ...R2, maxWorkers: 0 });
+    const r2Expected = structuredClone(r2);
+    const added = await h.sharedAdd("add-n", { executionId, tasks: [queuedTask("N")] }, { config: r2, authorizedTools: ["read", "grep", "write"] });
+    assert.equal(added.isError, false, added.content[0].text);
+    assert.deepEqual(added.details.addedTaskIds, [taskByTitle(h.controller, executionId, "N").taskId], "the new task id is reported");
+    const piAdded = await h.piAdd("pi-add-p", { executionId, tasks: [queuedTask("P")] });
+    assert.equal(piAdded.isError, false, piAdded.content[0].text);
     assert.equal(h.launches.length, 0, "the queue is paused");
 
-    // Live: the shared resource drops to one slot; the global budget allows both.
-    live.execution!.workerResources!.shared!.maxConcurrent = 1;
-    live.execution!.maxWorkers = 4;
+    // Later edits to the owner's objects change nothing.
+    r1Tools.push("tampered-tool");
+    r2.maxCorrectionCycles = 99;
+    r2.execution!.routes!.execute = [{ resourceId: "tampered" }];
+    assert.deepEqual(h.live, r2Expected);
+
+    const catalogOf = (title: string) => taskByTitle(h.controller, executionId, title).definition.executorToolCatalog?.allowedToolCatalog;
+    assert.deepEqual(catalogOf("A"), ["read", "edit"], "Start: R1 ceiling minus R1 executor deny");
+    assert.deepEqual(catalogOf("N"), ["read", "write"], "native Add: R2 ceiling minus R2 executor deny");
+    assert.deepEqual(catalogOf("P"), ["read", "bash", ...SUBTASK_TOOL_NAMES], "Pi Add: Pi's own tools minus the live executor deny");
+    const policy = (shape: SettingsShape) => captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(settings(shape)), "execute");
+    const evidenceOf = (title: string) => taskByTitle(h.controller, executionId, title).definition.reviewEvidencePolicy;
+    assert.deepEqual([evidenceOf("A"), evidenceOf("N"), evidenceOf("P")], [policy(R1), policy(R2), policy(R2)]);
+
+    h.live.execution!.maxWorkers = 3;
     h.controller.refreshPool();
+    await waitFor(() => h.launches.length === 3);
+    assert.deepEqual(h.launches.map((launch) => [launch.title, launch.leaseEntry]), [["A", "r2"], ["N", "r2"], ["P", "r2"]]);
+    for (const launch of h.launches) h.settle(launch.taskId);
+    await waitFor(() => h.controller.inspect(executionId).tasks.every((task) => task.state === "landed"));
 
-    await waitFor(() => h.launches.length === 1);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.equal(h.launches.length, 1, "the second task waits for the live per-resource cap, not the admitted cap of 2");
-    const first = h.launches[0]!;
-    assert.equal(first.title, "first");
-    assert.deepEqual(first.route, ["shared"]);
-    assert.deepEqual(first.routeCaps, [1], "failover routes charge the live cap too");
-    assert.equal(first.config.execution?.workerResources?.shared?.maxConcurrent, 1, "the wave failover config charges the live cap");
-    assert.equal(first.config.maxCorrectionCycles, 2, "everything else stays on the R1 snapshot");
-    assert.deepEqual(first.config.tools?.executorDeny, ["bash"]);
-    assert.equal(first.digest, configDigest(r1Expected), "the digest is the unchanged snapshot's");
-
-    h.settle(first.taskId);
-    await waitFor(() => h.launches.length === 2);
-    const second = h.launches[1]!;
-    assert.equal(second.title, "second");
-    assert.equal(second.leaseEntry, "shared");
-    assert.equal(second.config.maxCorrectionCycles, 2);
-    assert.equal(second.digest, configDigest(r1Expected));
-    assert.deepEqual(r1, r1Expected, "the owner's snapshot object is never mutated");
-    h.settle(second.taskId);
+    // No settings content (sentinel or its key) leaves memory.
+    const durable = await Promise.all((h.manager.associations().groupRoots ?? []).map(readTree));
+    for (const text of durable) assert.equal(text.includes(SENTINEL), false, "durable group state");
+    const surfaces = JSON.stringify([started, added, piAdded, h.manager.associations(), h.controller.inspect(executionId), h.notifications]);
+    assert.equal(surfaces.includes(SENTINEL), false, "results, associations, inspection, notifications");
+    assert.equal(surfaces.includes("API_TOKEN"), false);
   } finally {
     await h.dispose();
   }
@@ -424,66 +449,12 @@ function withFallback(config: ReviewGateConfig, fallbackCap: number): ReviewGate
 
 interface ControllerInternals {
   groups: Map<string, BackgroundExecutionGroup>;
-  pool: ExecutorPoolScheduler;
   waveDeps: WaveLifecycleDeps;
-  caps: { executor: { pinnedFailoverRoute(group: BackgroundExecutionGroup): (() => ExecutorPoolEntry[]) | undefined } };
 }
 
 const internals = (controller: BackgroundExecutionController) => controller as unknown as ControllerInternals;
-const settleTurns = () => new Promise((resolve) => setTimeout(resolve, 30));
 
-test("a waiting snapshot-group failover charges the per-resource cap current at each attempt", async () => {
-  const live = withFallback(settings({ ...LIVE, resource: "primary", maxConcurrent: 1 }), 2);
-  const h = await harness(live);
-  try {
-    const r1 = withFallback(settings({ ...R1, resource: "primary", maxConcurrent: 1 }), 2);
-    const native = await h.sharedStart("call-failover", { tasks: [queuedTask("native")] }, { config: r1, authorizedTools: ["read"] });
-    assert.equal(native.isError, false, native.content[0].text);
-    const plain = await h.piStart("pi-failover", { tasks: [queuedTask("plain")] });
-    assert.equal(plain.isError, false, plain.content[0].text);
-    const controller = internals(h.controller);
-    const nativeGroup = controller.groups.get(native.details.executionId)!;
-    const plainGroup = controller.groups.get(plain.details.executionId)!;
-
-    // The exact callback the wave runner and operation continuation receive.
-    assert.equal(controller.waveDeps.executor.pinnedFailoverRoute, controller.caps.executor.pinnedFailoverRoute);
-    assert.equal(controller.caps.executor.pinnedFailoverRoute(plainGroup), undefined, "Pi/scheduled groups keep their launch-config failover route");
-    const failoverRoute = controller.caps.executor.pinnedFailoverRoute(nativeGroup);
-    assert.ok(failoverRoute);
-    assert.deepEqual(failoverRoute().map((entry) => entry.entryId), ["primary", "fallback"]);
-
-    // Two leases occupy the fallback at its admitted (and current) cap of 2.
-    const pool = controller.pool;
-    const fallbackOnly = () => failoverRoute().filter((entry) => entry.entryId === "fallback");
-    const held = [pool.tryAcquireRoute(fallbackOnly()), pool.tryAcquireRoute(fallbackOnly())];
-    assert.ok(held[0] && held[1]);
-
-    // A failover off the primary waits; meanwhile the live fallback cap drops to 1.
-    const primary: ExecutorPoolAssignment = { entry: failoverRoute()[0]!, priority: 0 };
-    let granted: ExecutorPoolLease | undefined;
-    let settled = false;
-    const waiting = pool.acquireAfterRoute(primary, failoverRoute).then((lease) => { granted = lease; settled = true; });
-    live.execution!.workerResources!.fallback!.maxConcurrent = 1;
-    h.controller.refreshPool();
-    await settleTurns();
-    assert.equal(settled, false);
-
-    held[0]!.release();
-    await settleTurns();
-    assert.equal(settled, false, "releasing one of two leases must not unblock a resource whose live cap is now 1");
-
-    held[1]!.release();
-    await waiting;
-    assert.equal(granted?.entry.entryId, "fallback");
-    assert.equal(granted?.entry.maxConcurrent, 1);
-    assert.equal(granted?.entry.selection.source, "external");
-    granted?.release();
-  } finally {
-    await h.dispose();
-  }
-});
-
-test("pre-task parent snapshots of fresh and continued waves use the group's admitted capture budgets", async () => {
+test("pre-task parent snapshots of fresh and continued waves use the current capture budgets", async () => {
   const live = settings(LIVE);
   live.maxFileBytes = 9_001;
   live.maxSnapshotBytes = 90_001;
@@ -492,7 +463,7 @@ test("pre-task parent snapshots of fresh and continued waves use the group's adm
   const original = captureModule.createWorkspaceSnapshot;
   const calls: Array<{ cwd: string; maxFileBytes: number; maxSnapshotBytes: number }> = [];
   try {
-    const r1 = settings(R1);
+    const r1 = settings({ ...R1, maxWorkers: 0 });
     r1.maxFileBytes = 111;
     r1.maxSnapshotBytes = 2_222;
     const native = await h.sharedStart("call-capture", { tasks: [queuedTask("native")] }, { config: r1, authorizedTools: ["read"] });
@@ -503,9 +474,12 @@ test("pre-task parent snapshots of fresh and continued waves use the group's adm
     const nativeGroup = controller.groups.get(native.details.executionId)!;
     const plainGroup = controller.groups.get(plain.details.executionId)!;
 
-    // Settings change after admission, while both groups wait in the paused queue.
-    live.maxFileBytes = 7_777;
-    live.maxSnapshotBytes = 77_777;
+    // An Add reads changed settings while both groups wait in the paused queue.
+    const changed = settings({ ...R2, maxWorkers: 0 });
+    changed.maxFileBytes = 7_777;
+    changed.maxSnapshotBytes = 77_777;
+    const added = await h.sharedAdd("add-capture", { executionId: native.details.executionId, tasks: [queuedTask("added")] }, { config: changed, authorizedTools: ["read"] });
+    assert.equal(added.isError, false, added.content[0].text);
 
     captureModule.createWorkspaceSnapshot = (async (cwd: string, options: { maxFileBytes: number; maxSnapshotBytes: number }) => {
       calls.push({ cwd, maxFileBytes: options.maxFileBytes, maxSnapshotBytes: options.maxSnapshotBytes });
@@ -527,9 +501,9 @@ test("pre-task parent snapshots of fresh and continued waves use the group's adm
       assert.equal(task.state, "queued", "nothing past the snapshot ran");
     }
     assert.deepEqual(calls.map(({ maxFileBytes, maxSnapshotBytes }) => [maxFileBytes, maxSnapshotBytes]), [
-      [111, 2_222], [111, 2_222],
       [7_777, 77_777], [7_777, 77_777],
-    ], "native: admitted budgets for fresh and continued waves; Pi: live budgets");
+      [7_777, 77_777], [7_777, 77_777],
+    ], "both groups read the live budgets for fresh and continued waves");
   } finally {
     captureModule.createWorkspaceSnapshot = original;
     await h.dispose();
@@ -541,6 +515,7 @@ test("Start settings are refused when malformed or supplied for any action but S
   const h = await harness(live);
   try {
     const params = { tasks: [queuedTask("refused")] };
+    const liveBefore = structuredClone(live);
     const circular: { self?: unknown } = {};
     circular.self = circular;
     const malformed: unknown[] = [
@@ -577,6 +552,7 @@ test("Start settings are refused when malformed or supplied for any action but S
     assert.match(thrown.content[0].text, /Start settings snapshot is invalid/);
     assert.equal(JSON.stringify(thrown).includes(SENTINEL), false, "the accessor's error never leaks");
     assert.equal(h.manager.associations().groupRoots?.length ?? 0, 0, "no group was created");
+    assert.deepEqual(live, liveBefore, "refused settings never become live");
 
     const started = await h.sharedStart("valid", params, { config: settings(R1), authorizedTools: ["read"] });
     assert.equal(started.isError, false, started.content[0].text);
@@ -613,60 +589,6 @@ test("#1208 the shared role filters and executor deny list narrow a launch tool 
     const research = await catalogFor("research");
     assert.deepEqual(research.allowedToolCatalog, ["read", "GitRead"]);
     assert.equal(research.launchToolRule, undefined);
-  } finally {
-    await h.dispose();
-  }
-});
-
-test("a native Add snapshot sets only the added task's catalog and evidence policy; the task launches on its group's settings", async () => {
-  const live = settings(LIVE);
-  const h = await harness(live);
-  try {
-    const r1 = settings(R1);
-    const r1Expected = structuredClone(r1);
-    const started = await h.sharedStart("start-a", { tasks: [queuedTask("A")] }, { config: r1, authorizedTools: ["read", "bash", "edit"] });
-    assert.equal(started.isError, false, started.content[0].text);
-    const executionId = started.details.executionId as string;
-
-    // A native top-off with newer settings, then a plain Pi top-off, into the same group.
-    const r2 = snapshotWithSentinel(R2);
-    const added = await h.sharedAdd("add-n", { executionId, tasks: [queuedTask("N")] }, { config: r2, authorizedTools: ["read", "grep", "write"] });
-    assert.equal(added.isError, false, added.content[0].text);
-    assert.deepEqual(added.details.addedTaskIds, [taskByTitle(h.controller, executionId, "N").taskId], "the new task id is reported");
-    const piAdded = await h.piAdd("pi-add-p", { executionId, tasks: [queuedTask("P")] });
-    assert.equal(piAdded.isError, false, piAdded.content[0].text);
-    // Later edits to the owner's objects change nothing.
-    r2.maxCorrectionCycles = 99;
-
-    const catalogOf = (title: string) => taskByTitle(h.controller, executionId, title).definition.executorToolCatalog?.allowedToolCatalog;
-    assert.deepEqual(catalogOf("A"), ["read", "edit"], "Start: R1 ceiling minus R1 executor deny");
-    assert.deepEqual(catalogOf("N"), ["read", "write"], "native Add: R2 ceiling minus R2 executor deny");
-    assert.deepEqual(catalogOf("P"), ["read", "bash", "grep", ...SUBTASK_TOOL_NAMES], "Pi Add reads the live ceiling");
-    const policy = (shape: SettingsShape) => captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(settings(shape)), "execute");
-    assert.deepEqual(taskByTitle(h.controller, executionId, "A").definition.reviewEvidencePolicy, policy(R1));
-    assert.deepEqual(taskByTitle(h.controller, executionId, "N").definition.reviewEvidencePolicy, policy(R2));
-    assert.deepEqual(taskByTitle(h.controller, executionId, "P").definition.reviewEvidencePolicy, policy(LIVE));
-
-    // Release the paused queue one slot at a time: every task of the group,
-    // including both top-offs, launches on the group's admitted R1 settings.
-    const changed = settings(CHANGED);
-    for (const key of Object.keys(live) as Array<keyof ReviewGateConfig>) delete live[key];
-    Object.assign(live, changed);
-    h.controller.refreshPool();
-    for (const [index, title] of ["A", "N", "P"].entries()) {
-      await waitFor(() => h.launches.length === index + 1);
-      const launch = h.launches[index]!;
-      assert.equal(launch.title, title);
-      assert.deepEqual(launch.route, ["r1"], `${title}: the group's route`);
-      assert.deepEqual(launch.config, r1Expected, `${title}: the group's worker/reviewer launch config`);
-      assert.equal(launch.digest, configDigest(r1Expected), `${title}: the group's digest`);
-      h.settle(launch.taskId);
-    }
-    await waitFor(() => h.controller.inspect(executionId).tasks.every((task) => task.state === "landed"));
-
-    const durable = await Promise.all((h.manager.associations().groupRoots ?? []).map(readTree));
-    for (const text of durable) assert.equal(text.includes(SENTINEL), false, "the Add snapshot never reaches durable state");
-    assert.equal(JSON.stringify([added, h.controller.inspect(executionId), h.notifications]).includes(SENTINEL), false);
   } finally {
     await h.dispose();
   }

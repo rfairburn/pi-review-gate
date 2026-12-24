@@ -45,7 +45,6 @@ const text = (result: { readonly content: readonly Record<string, unknown>[] } |
 
 type ControllerInternals = {
   groups: Map<string, { tasks: Array<{ taskId: string; definition: { executorToolCatalog?: ExecutorToolCatalog } }> }>;
-  groupSettings: WeakMap<object, { maxCorrectionCycles: number }>;
   scopedModels: string[];
 };
 const controllerOf = (manager: ExecutionToolManager) => (manager as unknown as { controller: ControllerInternals }).controller;
@@ -286,7 +285,7 @@ test("one exact-run owner restores once, admits Start through the shared handler
   assert.deepEqual(await restored.owner.delegate.listTools(env.lane(impostor.run).context), []);
 });
 
-test("each Start reads one fresh saved snapshot and its ceiling; earlier groups and the base keep theirs", async (t) => {
+test("each Start reads one fresh saved snapshot and its ceiling, and makes those settings live", async (t) => {
   const env = makeEnv(t);
   env.writeSettings(savedSettings({ maxCorrectionCycles: 3, web: { enabled: false } }));
   const { run } = env.run();
@@ -297,6 +296,7 @@ test("each Start reads one fresh saved snapshot and its ceiling; earlier groups 
 
   const first = await owner.delegate.callTool(env.lane(run).context, { name: "SubtasksStart", arguments: startArgs("first") });
   assert.equal(first?.isError, false, text(first));
+  assert.equal(baseConfigOf(manager).maxCorrectionCycles, 3);
   env.writeSettings(savedSettings({ maxCorrectionCycles: 7, web: { enabled: true } }));
   const second = await owner.delegate.callTool(env.lane(run).context, { name: "SubtasksStart", arguments: startArgs("second") });
   assert.equal(second?.isError, false, text(second));
@@ -309,15 +309,13 @@ test("each Start reads one fresh saved snapshot and its ceiling; earlier groups 
   };
   const firstGroup = groupOf("first");
   const secondGroup = groupOf("second");
-  assert.equal(controller.groupSettings.get(firstGroup)?.maxCorrectionCycles, 3, "the earlier group keeps its snapshot");
-  assert.equal(controller.groupSettings.get(secondGroup)?.maxCorrectionCycles, 7, "the later Start pinned the fresh snapshot");
   const firstCeiling = firstGroup.tasks[0]!.definition.executorToolCatalog!.allowedToolCatalog;
   const secondCeiling = secondGroup.tasks[0]!.definition.executorToolCatalog!.allowedToolCatalog;
   assert.ok(firstCeiling.includes("read") && firstCeiling.includes("bash"));
   assert.ok(!firstCeiling.includes("WebFetch"), "web off in the first snapshot withholds web tools");
   assert.ok(secondCeiling.includes("WebFetch"), "web on in the fresh snapshot makes them eligible");
   assert.ok(!secondCeiling.includes("SubtasksStart"), "no host-only control is handed down");
-  assert.equal(baseConfigOf(manager).maxCorrectionCycles, 3, "the base snapshot is never rewritten");
+  assert.equal(baseConfigOf(manager).maxCorrectionCycles, 7, "the fresh settings are live for the whole manager");
 });
 
 test("#1208 Claude and Codex owners admit the same launch tool rule, narrowed by the executor deny list, for Start and Add", async (t) => {
@@ -456,7 +454,7 @@ test("settings with Pi workers are admitted: the manager carries the host-admitt
   }
 });
 
-test("each Add reads one fresh saved snapshot and its ceiling for its new tasks only; refused, stale, or foreign Adds add nothing", async (t) => {
+test("each Add reads one fresh saved snapshot and its ceiling and makes those settings live; refused, stale, or foreign Adds add nothing", async (t) => {
   const env = makeEnv(t);
   env.writeSettings(savedSettings({ maxCorrectionCycles: 3, web: { enabled: false } }));
   const { run, revoke } = env.run();
@@ -491,8 +489,7 @@ test("each Add reads one fresh saved snapshot and its ceiling for its new tasks 
   assert.ok(!catalogOf(freshId).includes("bash"), "the captured catalog follows the fresh executor deny list");
   assert.ok(!catalogOf(freshId).includes("SubtasksStart"), "no host-only control is handed down");
   assert.deepEqual(group.tasks[0]!.definition.executorToolCatalog!.allowedToolCatalog, originalCatalog, "the earlier task is unchanged");
-  assert.equal(controller.groupSettings.get(group)?.maxCorrectionCycles, 3, "the group keeps its Start snapshot");
-  assert.equal(baseConfigOf(manager).maxCorrectionCycles, 3, "the owner's base is never rewritten");
+  assert.equal(baseConfigOf(manager).maxCorrectionCycles, 7, "the fresh settings are live for the whole manager");
   // The new task is part of the owner's durable association (same group root).
   const persisted = await readNativeManagedAssociations(env.stateRoot, slotOwner(env));
   assert.deepEqual(persisted.status === "loaded" && persisted.associations.groupRoots, manager.associations().groupRoots);
@@ -506,7 +503,7 @@ test("each Add reads one fresh saved snapshot and its ceiling for its new tasks 
   assert.ok(catalogOf(freshId).includes("WebFetch"), "the earlier top-off keeps the catalog it was admitted with");
 
   // Pi-routed settings no longer refuse an Add: the task is admitted with that
-  // snapshot's ceiling, and the group keeps its own pinned route for dispatch.
+  // snapshot's ceiling, and the changed route is live for the group.
   env.writeSettings(savedSettings({
     execution: {
       workerResources: { local: { selection: { source: "pi", model: "provider/model-a" }, maxConcurrent: 1 } },
@@ -518,23 +515,24 @@ test("each Add reads one fresh saved snapshot and its ceiling for its new tasks 
   newTaskId(piRouted, [group.tasks[0]!.taskId, freshId, revokedId]);
   const count = group.tasks.length;
 
-  // Unreadable or disabled-ceiling settings refuse the Add before any task.
+  // Unreadable or disabled-ceiling settings refuse the Add before any task,
+  // and leave the live settings as they were.
+  const beforeUnreadable = structuredClone(baseConfigOf(manager));
   env.writeSettings("{ not json");
   const unreadable = await owner.delegate.callTool(env.lane(run).context, { name: "SubtasksAdd", arguments: addArgs("unreadable") });
   assert.equal(unreadable?.isError, true);
   assert.match(text(unreadable), /Add settings for this request could not be read/);
-  // A saved route revocation for the group's kind refuses new work; the group's pinned route is untouched.
+  assert.deepEqual(baseConfigOf(manager), beforeUnreadable);
+  // A saved route revocation for the group's kind refuses new work.
   env.writeSettings(savedSettings({
     execution: {
       workerResources: { default: { selection: { source: "external", id: "unstarted" }, maxConcurrent: 1 } },
       routes: { execute: [], research: [] },
     },
   }));
-  const pinnedSettings = controller.groupSettings.get(group);
   const unrouted = await owner.delegate.callTool(env.lane(run).context, { name: "SubtasksAdd", arguments: addArgs("unrouted") });
   assert.equal(unrouted?.isError, true, text(unrouted));
   assert.match(text(unrouted), /No execute worker route is configured in the current settings; no tasks were added/);
-  assert.equal(controller.groupSettings.get(group), pinnedSettings);
   env.writeSettings(savedSettings());
   env.sdkFails.value = true;
   const noCeiling = await owner.delegate.callTool(env.lane(run).context, { name: "SubtasksAdd", arguments: addArgs("no ceiling") });

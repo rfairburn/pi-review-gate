@@ -73,8 +73,8 @@ export interface WaveLifecycleDeps {
   activity: LifecycleActivity;
   dispatch: LifecycleDispatch;
   indicator: LifecycleIndicator;
-  config: Pick<LifecycleConfig, "groupBase" | "forGroup" | "scopedModels" | "admittedPiCommand">;
-  executor: Pick<LifecycleExecutor, "pool" | "pinnedFailoverRoute">;
+  config: Pick<LifecycleConfig, "base" | "forGroup" | "scopedModels" | "admittedPiCommand">;
+  executor: Pick<LifecycleExecutor, "pool">;
   steering: Pick<LifecycleSteering, "prestart" | "continuation" | "claimDeferred" | "failUndelivered" | "acknowledgeInterrupt" | "flushQueued">;
   live: Pick<LifecycleLiveControl, "runtime">;
   gates: LifecycleGates;
@@ -110,9 +110,8 @@ export async function runWaveTaskFresh(
   // guards stay strict.
   const preTaskSnapshot = parentBaseline?.kind === "checkpoint" ? await deps.ledger.admitFreshTaskParentProvenance(group.cwd, abort.signal)
     : snapshotBaseline ? await createWorkspaceSnapshot(group.cwd, {
-    // #682: the group's admitted capture budgets (live for unpinned groups).
-    maxFileBytes: deps.config.groupBase(group).maxFileBytes,
-    maxSnapshotBytes: deps.config.groupBase(group).maxSnapshotBytes,
+    maxFileBytes: deps.config.base().maxFileBytes,
+    maxSnapshotBytes: deps.config.base().maxSnapshotBytes,
     reuseUnchangedFrom: snapshotBaseline,
   }) : undefined;
   let landingGuard = preTaskSnapshot;
@@ -135,7 +134,6 @@ export async function runWaveTaskFresh(
     independentLanding: true,
     signal: abort.signal,
     executorPool: deps.executor.pool(),
-    failoverRoute: deps.executor.pinnedFailoverRoute(group),
     initialExecutorLeases: [lease],
     onWaveCreated: async (waveRoot) => {
       task.waveRoot = waveRoot;
@@ -292,9 +290,8 @@ export async function runWaveTaskContinuation(
   const snapshotBaseline = parentBaseline?.kind === "snapshot" ? parentBaseline.snapshot : undefined;
   const preTaskSnapshot = parentBaseline?.kind === "checkpoint" ? await deps.ledger.preTaskParentChanges(group.cwd, abort.signal)
     : snapshotBaseline ? await createWorkspaceSnapshot(group.cwd, {
-    // #682: the group's admitted capture budgets (live for unpinned groups).
-    maxFileBytes: deps.config.groupBase(group).maxFileBytes,
-    maxSnapshotBytes: deps.config.groupBase(group).maxSnapshotBytes,
+    maxFileBytes: deps.config.base().maxFileBytes,
+    maxSnapshotBytes: deps.config.base().maxSnapshotBytes,
     reuseUnchangedFrom: snapshotBaseline,
   }) : undefined;
   let landingGuard = preTaskSnapshot;
@@ -331,7 +328,6 @@ export async function runWaveTaskContinuation(
       signal: abort.signal,
       executorAssignment: lease,
       executorPool: deps.executor.pool(),
-      failoverRoute: deps.executor.pinnedFailoverRoute(group),
       onLiveControl: (control) => {
         const runtime = deps.live.runtime(task.taskId);
         if (!runtime) return;

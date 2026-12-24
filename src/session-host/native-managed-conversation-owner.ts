@@ -27,32 +27,26 @@
  * current; the delegate re-proves the call's own context around it. Anything
  * else lists no tools and answers every call as not exposed.
  *
- * Settings. The manager's base configuration (live worker capacity and pool
- * resolvability for every group, and the settings for paths that carry no
- * Start snapshot) is ONE strict saved snapshot read when the manager is
- * constructed; a disabled or unavailable read fails construction, so nothing
- * restores or is exposed. Each admitted Start then reads one fresh snapshot
- * and computes its ceiling from that same snapshot; a disabled, unavailable,
- * or refused read refuses that Start before the handler. A Start snapshot
- * pins only the group it admits; earlier groups keep theirs, and the base is
- * never rewritten. Each admitted Add reads its own fresh snapshot and ceiling
- * the same way (same reader, same refusals) and applies it only to the tasks it
- * adds: a fresh snapshot with no worker route for the group's kind refuses the
- * Add, and otherwise it sets their tool catalog and captured evidence policy
- * (worker runtime permissions stay governed by each external adapter). The
- * target group keeps its own settings (its Start snapshot while this manager
- * holds it, otherwise the base) for route selection, worker/reviewer launch
- * configuration, and continuation, and earlier tasks keep what they were
- * admitted with. No live Pi registry is synthesized: the manager's own
- * `authorizedTools` answers undefined, so any path without a Start or Add
- * snapshot that needs a parent ceiling fails closed.
+ * Settings. The manager starts from ONE strict saved settings read taken when
+ * it is constructed; a disabled or unavailable read fails construction, so
+ * nothing restores or is exposed. Each admitted Start or Add then reads the
+ * saved settings again and computes its parent tool ceiling from that same
+ * read. A disabled, unavailable, or refused read refuses the call before the
+ * handler and leaves the current settings in place. A successful read becomes
+ * the manager's live configuration, as a settings save does in Pi (#1266):
+ * worker routes, limits, and review settings then apply to the new tasks, to
+ * every queued task, and to later steps of running work. A task keeps the tool
+ * catalog and evidence policy it was admitted with (worker runtime permissions
+ * stay governed by each external adapter). No live Pi registry is synthesized:
+ * the manager's own `authorizedTools` answers undefined, so any other path
+ * that needs a parent ceiling fails closed.
  *
  * Pi-sourced workers and reviewers. The manager carries the host's admitted
  * Pi executable (the same verified file the ceiling is computed for) as its
  * trusted, nonpersisted `admittedPiCommand`, so a configured Pi worker and a
  * Pi model reviewer launch through that file, never an ambient `pi`, and an
  * unusable file refuses the launch instead of falling back. Every Start and
- * Add still reads one fresh saved snapshot and its version-pinned ceiling;
+ * Add still reads fresh saved settings and their version-pinned ceiling;
  * the path is never written to settings or durable records.
  *
  * Exposure. Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge,
@@ -62,12 +56,12 @@
  * manager holds: Continue is fenced by the lane at each admission recheck and
  * before any recovery update (an explicit reattachment bundle stays refused
  * by the canonical boundary), and Steer records its command synchronously
- * after admission. Neither reads a settings snapshot: Continue dispatches on
- * the group's own settings, and admitted work is saved and pumped (Steer:
+ * after admission. Neither reads saved settings: Continue dispatches on the
+ * manager's live configuration, and admitted work is saved and pumped (Steer:
  * delivered) as on Pi even if the lane falls afterwards. Interrupt and
  * ForceMerge resolve only tasks this owner's manager holds and MarkClean
  * (no arguments) clears only its controller's own validated gates; all three
- * are fenced by the lane before each new effect, read no settings snapshot,
+ * are fenced by the lane before each new effect, read no saved settings,
  * and an admitted interrupt or a merge that entered the workspace settles as
  * on Pi.
  * Canonical outcome and Watch events go to the host's optional, run-bound
@@ -258,7 +252,7 @@ export function createNativeManagedConversationOwner(options: NativeManagedConve
     },
   });
 
-  /** One fresh saved snapshot and the ceiling from that same snapshot, or undefined (refuses the Start or Add). */
+  /** One fresh saved settings read and the ceiling from that same read, or undefined (refuses the Start or Add). */
   const readStartSettings = (): ManagedStartSettings | undefined => {
     const snapshot = readPersistedReviewGateSnapshot(settings);
     if (snapshot.status !== "available") return undefined;
@@ -281,7 +275,7 @@ export function createNativeManagedConversationOwner(options: NativeManagedConve
     }
   };
 
-  // The base pool is resolved once, after the restore is ready; a failure is sticky.
+  // Exposure is resolved once, after the restore is ready; a failure is sticky.
   let sync: "pending" | "synced" | "failed" = "pending";
   const resolveScope = (context: NativeMcpLaneContext): NativeManagedToolScope | undefined => {
     if (sync !== "synced"
@@ -328,7 +322,7 @@ export function createNativeManagedConversationOwner(options: NativeManagedConve
       if (restore.readyManager() !== result.manager) return stale;
       if (sync === "pending") {
         try {
-          // Resolves the fixed base pool, which gates canonical exposure.
+          // Resolves the initial pool, which gates canonical exposure.
           result.manager.sync();
           sync = "synced";
         } catch {

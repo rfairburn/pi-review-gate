@@ -10,8 +10,8 @@
  * (`ExecutionToolManager.activityCensus()`) of their own manager around a
  * cancelled Start and Add; every other case keeps that census off. The lane
  * contexts in the other cases are hand-built fixtures whose
- * `isCurrent`/`signal` the test drives. Queued tasks never dispatch
- * (`maxWorkers = 0`); executions are started through the lane or directly
+ * `isCurrent`/`signal` the test drives. Queued tasks never dispatch (the
+ * fixture holds the only worker slot); executions are started through the lane or directly
  * through the shared boundary. Native Start settings come from a synthetic
  * in-memory reader standing in for the host's persisted snapshot; no settings
  * file or owner construction is exercised. No MCP stdio transport, provider binary, persistence,
@@ -67,6 +67,7 @@ import {
   type HostActivityCensusRead,
 } from "../src/execution/background-controller";
 import { readGroup } from "../src/execution/background-group-store";
+import type { ExecutorPoolScheduler } from "../src/execution/executor-pool";
 import { createState } from "../src/state";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { EMPTY_ASSOCIATIONS, FixtureAdmission, SUBTASK_TOOL_NAMES, managedToolFixture, queuedTask } from "./managed-tool-fixtures";
@@ -182,6 +183,10 @@ async function hostManager(
   };
   await manager.restoreAssociations(EMPTY_ASSOCIATIONS);
   manager.sync();
+  // Admitted settings become live and replace the test-only `maxWorkers = 0`,
+  // so the fixture also holds the one worker slot for as long as it lives.
+  const { pool } = (manager as unknown as { controller: { pool: ExecutorPoolScheduler } }).controller;
+  assert.ok(pool.tryAcquire(), "the fixture holds the only worker slot");
   const ownedRoots = new Set<string>();
   const collectRoots = () => {
     for (const root of manager.associations().groupRoots ?? []) ownedRoots.add(root);
@@ -245,8 +250,8 @@ function ownerOf(context: NativeMcpLaneContext) {
 /**
  * A fresh in-memory Start settings snapshot from the host fixture's
  * configuration. The fixture's test-only `maxWorkers = 0` is not a valid saved
- * setting, so the snapshot omits it; global concurrency stays live, and the
- * live configuration keeps queued tasks from dispatching.
+ * setting, so the snapshot omits it; the slot the fixture holds keeps queued
+ * tasks from dispatching.
  */
 function snapshotOf(host: HostManager, authorizedTools: readonly string[] = ["read", "bash"]): ManagedStartSettings {
   const config = structuredClone(host.config);
@@ -272,7 +277,6 @@ function exactResolver(
 
 type ControllerInternals = {
   groups: Map<string, { tasks: Array<{ taskId: string; definition: { executorToolCatalog?: { allowedToolCatalog: string[] } } }> }>;
-  groupSettings: WeakMap<object, unknown>;
   readonly startAdmissions: number;
   readonly saveTails: ReadonlyMap<string, Promise<void>>;
 };
@@ -538,12 +542,14 @@ test("every admitted native Start reads one fresh settings snapshot and the cano
     const first = await delegate.callTool(lane.context, { name: "SubtasksStart", arguments: startArgs("first snapshot") });
     assert.equal(first?.isError, false, JSON.stringify(first?.content));
     assert.equal(served.length, 1, "one read for one admitted Start");
+    assert.equal(host.config.maxCorrectionCycles, 3, "the admitted settings are the manager's live configuration");
     // The host edits its returned object after admission: the admitted Start is unaffected.
     snapshots[0]!.config.maxCorrectionCycles = 99;
     (snapshots[0]!.authorizedTools as string[]).push("write");
     const second = await delegate.callTool(lane.context, { name: "SubtasksStart", arguments: startArgs("second snapshot") });
     assert.equal(second?.isError, false, JSON.stringify(second?.content));
     assert.equal(served.length, 2);
+    assert.equal(host.config.maxCorrectionCycles, 7, "the later Start's settings are live for every group");
 
     const controller = controllerOf(host);
     const expectations = [
@@ -562,7 +568,6 @@ test("every admitted native Start reads one fresh settings snapshot and the cano
       assert.equal(binding.admittedFingerprint?.(), fingerprint);
       const executionId = (host.manager.startLiveness(fingerprint) as { identity: string }).identity;
       const group = controller.groups.get(executionId)!;
-      assert.equal((controller.groupSettings.get(group) as { maxCorrectionCycles: number }).maxCorrectionCycles, expected.cycles, "the group runs on its admitted snapshot");
       assert.deepEqual(group.tasks[0]!.definition.executorToolCatalog?.allowedToolCatalog, expected.ceiling, "the task ceiling is the snapshot's");
     }
 
@@ -1286,7 +1291,7 @@ function policySnapshot(host: HostManager, authorizedTools: readonly string[], w
 const evidencePolicyOf = (settings: ManagedStartSettings) => captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(settings.config), "execute");
 const addedIdsOf = (host: HostManager) => (host.handlerCalls.at(-1)!.result?.details as { addedTaskIds?: string[] } | undefined)?.addedTaskIds;
 
-test("native Add tops off an owned group with one fresh settings read per call; earlier tasks and the group's settings are unchanged", async () => {
+test("native Add tops off an owned group with one fresh settings read per call; earlier tasks keep their admission and the settings become live", async () => {
   const host = await hostManager(ADD_ACTIONS);
   try {
     const lane = laneContext();
@@ -1309,10 +1314,7 @@ test("native Add tops off an owned group with one fresh settings read per call; 
     const started = await delegate.callTool(lane.context, { name: "SubtasksStart", arguments: startArgs("original") });
     assert.equal(started?.isError, false, JSON.stringify(started?.content));
     const executionId = executionOf(host, "original");
-    const controller = controllerOf(host);
-    const group = controller.groups.get(executionId)!;
-    const pinned = controller.groupSettings.get(group) as { maxCorrectionCycles: number };
-    assert.equal(pinned.maxCorrectionCycles, 3);
+    assert.equal(host.config.maxCorrectionCycles, 3);
     const original = structuredClone(groupTasks(host, executionId)[0]!);
 
     const added = await delegate.callTool(lane.context, { name: "SubtasksAdd", arguments: addArgs(executionId, "top-off") });
@@ -1341,8 +1343,7 @@ test("native Add tops off an owned group with one fresh settings read per call; 
     assert.deepEqual(topOff.definition.reviewEvidencePolicy, evidencePolicyOf(firstAdd), "the Add snapshot's evidence choice");
     assert.notDeepEqual(evidencePolicyOf(firstAdd), evidencePolicyOf(startSnapshot));
     assert.deepEqual(tasks[0], original, "the earlier task keeps its admitted catalog and policy");
-    assert.equal(controller.groupSettings.get(group), pinned, "the group keeps its own Start snapshot");
-    assert.equal(pinned.maxCorrectionCycles, 3, "the Add snapshot never reconfigures the group");
+    assert.equal(host.config.maxCorrectionCycles, 7, "the Add's settings are live for the group, without the host's later edit");
 
     // The same request again is a new top-off with its own fresh read, never a replay.
     const again = await delegate.callTool(lane.context, { name: "SubtasksAdd", arguments: addArgs(executionId, "top-off") });
@@ -1563,7 +1564,7 @@ test("the canonical boundary honors Add settings and the Add guard only for Add,
   }
 });
 
-test("fresh settings that no longer route the group's kind refuse native Add before any task; the group keeps its own route", async () => {
+test("fresh settings that no longer route the group's kind refuse native Add before any task; the next Add picks up the fix", async () => {
   const host = await hostManager(ADD_ACTIONS);
   try {
     const lane = laneContext();
@@ -1576,9 +1577,6 @@ test("fresh settings that no longer route the group's kind refuse native Add bef
     });
     assert.equal((await delegate.callTool(lane.context, { name: "SubtasksStart", arguments: startArgs("routed") }))?.isError, false);
     const executionId = executionOf(host, "routed");
-    const controller = controllerOf(host);
-    const group = controller.groups.get(executionId)!;
-    const pinned = controller.groupSettings.get(group);
     const before = structuredClone(groupTasks(host, executionId));
 
     const refused = await delegate.callTool(lane.context, { name: "SubtasksAdd", arguments: addArgs(executionId, "unrouted") });
@@ -1587,13 +1585,12 @@ test("fresh settings that no longer route the group's kind refuse native Add bef
     assert.equal(reads, 2, "the refusal came from this Add's own fresh read");
     assert.equal(host.handlerCalls.at(-1)!.action, "add", "refused by the canonical controller admission");
     assert.deepEqual(groupTasks(host, executionId), before, "no task was attached and earlier tasks are unchanged");
-    assert.equal(controller.groupSettings.get(group), pinned, "the group keeps its pinned settings");
 
-    // Routed again: the next Add is admitted and dispatches on the group's own route.
+    // Routed again: the tool stayed exposed, and the next Add is admitted.
+    assert.ok((await delegate.listTools(lane.context)).some((tool) => tool.name === "SubtasksAdd"));
     const restored = await delegate.callTool(lane.context, { name: "SubtasksAdd", arguments: addArgs(executionId, "routed again") });
     assert.equal(restored?.isError, false, JSON.stringify(restored?.content));
     assert.equal(groupTasks(host, executionId).length, 2);
-    assert.equal(controller.groupSettings.get(group), pinned);
   } finally {
     await host.dispose();
   }

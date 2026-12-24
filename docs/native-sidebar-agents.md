@@ -791,6 +791,17 @@ Genuine holes in the ledger withdraw exactly as described below.
   root. Trailing assistant and tool-result rows before a terminal summary belong
   to the finishing turn; newer work after that terminal boundary can withdraw
   its Ready claim.
+- **`/resume` typed in a running row** ends one conversation and starts another in the
+  same Claude process. If the agent was `idle` with input `none`, both stay that way
+  across the switch, before any new prompt. If it was running, waiting, or `unknown`,
+  the switch does not make it idle, and the agent stays `unknown` until the next
+  prompt or turn end proves otherwise. The resumed history is never read as current
+  activity. If Claude's start notice for the resumed conversation is lost, the next
+  root activity the host sees ends the idle claim.
+- A transcript row belongs to the conversation its `sessionId` names. Claude also
+  writes `session_id`, which keeps naming the session the process was launched with
+  after `/resume`, `/clear`, or `/branch`. The host uses it only on a row that has no
+  `sessionId`.
 - An **interrupted turn** sends `Interrupt` instead of `Stop`. The event must name
   this run's root session and the interrupted prompt. The observer checks the
   bound transcript for newer work. With none, the card shows `Claude idle`; when a
@@ -1770,6 +1781,9 @@ support.
   persisted tool items), and the `-c` / `hooks.SessionStart` configuration layer.
   Those are code readings against pinned versions, not observed provider behavior,
   and they carry the same moves-independently caveat as the clipboard findings above.
+  One part was observed running: isolated Claude Code **2.1.358** sessions on Linux
+  showed the `/resume` hook order and the `sessionId`/`session_id` difference on
+  transcript rows. macOS and Windows builds were not observed.
 - **Naming compatibility observations, separate from the source review above.**
   An isolated Claude Code **2.1.333** probe on Linux observed the native startup
   name before any input. Claude can normalize or truncate what `--name` receives;

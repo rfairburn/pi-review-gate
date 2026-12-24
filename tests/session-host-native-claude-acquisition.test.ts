@@ -812,7 +812,7 @@ test("foreign: a summary naming another session or another prompt is inert, and 
     { sessionId: OTHER_SESSION },
     { promptId: "prompt-0" },
     { session_id: OTHER_SESSION },
-    { sessionId: SESSION, session_id: OTHER_SESSION },
+    { sessionId: OTHER_SESSION, session_id: SESSION },
     { prompt_id: "prompt-0" },
     { promptId: "prompt-1", prompt_id: "prompt-0" },
   ];
@@ -834,6 +834,48 @@ test("foreign: a summary naming another session or another prompt is inert, and 
     await waitFor(() => h.latest().activity.includes("Ready"), "this run's own summary confirms Ready");
     h.controller.dispose();
   }
+});
+
+test("#790 a summary's sessionId decides its conversation; session_id only names the session the process was launched with", async () => {
+  for (const session_id of [OTHER_SESSION, 7]) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    const h = await createHarness({ watchFile: manualWatch(received) });
+    await beginTurn(h, "prompt-1");
+    h.hook("Stop", { prompt_id: "prompt-1" });
+    await h.append(cleanSummaryRow({ sessionId: SESSION, session_id }));
+    readNow(received);
+    await waitFor(() => h.latest().activity.includes("Ready"), `session_id ${session_id} does not disown this run's summary`);
+    h.controller.dispose();
+  }
+});
+
+test("#790 restoration: an in-pane /resume from a restored idle row stays idle, keeps its counts, and its first turn settles", async () => {
+  const workspace = await makeWorkspace();
+  const identity = identityRecorder();
+  const h = await restoredHarness(workspace, identity);
+  h.controller.observeOwnedStartup();
+  h.hook("SessionStart", { source: "resume", cwd: workspace });
+  assert.ok(isOwnedBaseline(h.latest()));
+  const before = h.snapshots.length;
+
+  // The conversation resumed next already ended a turn; none of it is current work.
+  const next = path.join(h.dir, "next.jsonl");
+  await fs.writeFile(next, priorHistory() + cleanSummaryRow({ sessionId: OTHER_SESSION }), "utf8");
+  const other = { session_id: OTHER_SESSION, transcript_path: next, cwd: workspace };
+  h.hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" });
+  h.hook("SessionStart", { ...other, source: "resume", prompt_id: "resume-command" });
+  await settle(50);
+  assert.deepEqual(h.snapshots.slice(before).filter((snapshot) => !isOwnedBaseline(snapshot)), [], "never unknown");
+  assert.deepEqual(identity.calls, [SESSION, null, OTHER_SESSION]);
+
+  h.hook("UserPromptSubmit", { ...other, prompt_id: "prompt-1" });
+  assert.equal(h.latest().busy, true);
+  h.hook("Stop", { ...other, prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  assert.equal(h.latest().busy, true, "Stop alone is not the end");
+  await fs.appendFile(next, cleanSummaryRow({ sessionId: OTHER_SESSION, session_id: SESSION }), "utf8");
+  await waitFor(() => isOwnedBaseline(h.latest()), "the first turn after the switch settles");
+  assert.deepEqual(h.gaps, []);
+  h.controller.dispose();
 });
 
 test("foreign: with a promptless Stop, a summary tagged for an older prompt neither anchors the window nor blocks this turn's own summary", async () => {

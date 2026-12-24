@@ -61,7 +61,9 @@
  *    ONE bounded read of the run's own transcript proves the file holds no
  *    conversation row — `resume`, `compact`, `fork`, an unreadable source, an
  *    unreadable or covered-only-partly transcript, and a start sitting on recorded
- *    work all publish nothing. A brand-new provider process states its own empty
+ *    work all publish nothing. An in-pane `/resume` is different: a row already known
+ *    idle with nothing pending stays so across that boundary, because no turn is
+ *    running in this process whichever conversation it now holds (#790). A brand-new provider process states its own empty
  *    background set: those zeros are observed, never reconstructed, and every
  *    later membership fact replaces or withdraws them on its own evidence.
  * 1c. A question request the hook lane never closed. `PreToolUse` for
@@ -1517,7 +1519,11 @@ export class NativeClaudeAcquisitionController {
     let reduction = this.#reducer.reduce(event, ownsChildSource,
       compaction !== undefined ? "proved-auto" : compactSuperseded ? "superseded"
         : compactSession !== null ? "same-binding" : "none");
-    if (reduction.outcome === "ignored" && STALE_REDUCTION_REASONS.has(reduction.reason)) return;
+    if (reduction.outcome === "ignored" && STALE_REDUCTION_REASONS.has(reduction.reason)) {
+      // Refused work still ends an idle claim held for a `/resume` start.
+      if (reduction.reason === "scope-closed") this.#emit();
+      return;
+    }
 
     // A definitive failed close the reducer ACCEPTED for one owned, keyed child
     // request settles that request exactly as its own `PostToolUse` does: the
@@ -1828,6 +1834,17 @@ export class NativeClaudeAcquisitionController {
     if (this.#shouldRead()) void this.#readTail();
 
     this.#emit();
+  }
+
+  /**
+   * The owner refused this authenticated hook before it could be observed here. It
+   * is evidence for nothing, except that a refused root start or root work means the
+   * start an idle `/resume` is waiting for is not coming (#790).
+   */
+  noteRefusedHook(event: NativeHookEvent): void {
+    if (this.#disposed || !isRecord(event) || event.backend !== this.#backend || event.agent_id !== undefined) return;
+    if (event.hook_event_name !== "SessionStart" && !ADOPTABLE_EVENTS.has(event.hook_event_name)) return;
+    if (this.#reducer.releaseResumeIdle()) this.#emit();
   }
 
   /**
@@ -5253,12 +5270,13 @@ function sameIdentityNames(left: ReadonlySet<string>, right: ReadonlySet<string>
  * (`null`, malformed).
  *
  * Correlation is judged here from the row's OWN fields before anything else,
- * in BOTH scope spellings the root-row fence honours (`sessionId`/`session_id`,
- * `agentId`/`agent_id`, `isSidechain`/`is_sidechain`, `promptId`/`prompt_id`):
+ * in BOTH scope spellings the root-row fence honours (`agentId`/`agent_id`,
+ * `isSidechain`/`is_sidechain`, `promptId`/`prompt_id`). The two session spellings
+ * are different facts, not two spellings of one: see {@link readSummarySession}.
  * - positive non-root markers — `isSidechain: true`, an agent id, a `hookLabel`
  *   or `hookEventName` naming another event — keep the row as the reducer would
  *   refuse it (it never becomes a candidate or a positional boundary);
- * - a row that names another native session (`sessionId`), or a prompt
+ * - a row that names another conversation, or a prompt
  *   (`promptId`) that conflicts with the armed boundary's own hook-carried
  *   prompt — or, when that hook carried none, with the prompt the reducer has
  *   bound — is a known foreign or conflicting summary and returns null: it is
@@ -5288,7 +5306,7 @@ function readTerminalCandidate(
   // Both scope spellings the root-row fence already honours are read: a
   // matching value in one spelling never masks a conflicting one in the other.
   const agentIds: readonly SummaryToken[] = [readSummaryToken(parsed, "agentId"), readSummaryToken(parsed, "agent_id")];
-  const sessions: readonly SummaryToken[] = [readSummaryToken(parsed, "sessionId"), readSummaryToken(parsed, "session_id")];
+  const session = readSummarySession(parsed);
   const prompts: readonly SummaryToken[] = [readSummaryToken(parsed, "promptId"), readSummaryToken(parsed, "prompt_id")];
   const readablePrompts = prompts.filter((value): value is string => typeof value === "string");
   const promptsDisagree = new Set(readablePrompts).size > 1;
@@ -5307,13 +5325,12 @@ function readTerminalCandidate(
   if (!isRootSummaryCandidate(nonRoot)) return { summary: nonRoot, promptId: null, verdict: "inconclusive" };
   // A row naming another conversation, or another prompt than the armed one, is
   // positively not this boundary's summary.
-  if (boundSessionId !== null
-    && sessions.some((value) => typeof value === "string" && value !== boundSessionId)) return null;
+  if (boundSessionId !== null && typeof session === "string" && session !== boundSessionId) return null;
   if (readablePrompts.some((value) => promptConflicts(value))) return null;
   // Two readable prompts that disagree with each other, though neither is a
   // known conflict, still leave the row's own correlation unreadable.
   const malformedCorrelation = promptsDisagree
-    || [hookEventName, hookLabel, ...agentIds, ...sessions, ...prompts, ...sidechains]
+    || [hookEventName, hookLabel, ...agentIds, session, ...prompts, ...sidechains]
       .some((value) => value === MALFORMED);
   if (malformedCorrelation) {
     return {
@@ -5360,6 +5377,18 @@ type SummaryToken = string | typeof MALFORMED | undefined;
 function readSummaryToken(parsed: Record<string, unknown>, key: string): SummaryToken {
   if (!(key in parsed) || parsed[key] === undefined) return undefined;
   return readToken(parsed[key]) ?? MALFORMED;
+}
+
+/**
+ * The conversation a summary row belongs to. `sessionId` names it. `session_id` names
+ * the session the provider PROCESS was launched with, and stays that after an in-pane
+ * `/resume`, `/clear`, or `/branch` moves the process to another conversation (observed
+ * on 2.1.358). So it speaks for the row only when `sessionId` is absent, the same order
+ * every other row fence here uses.
+ */
+function readSummarySession(parsed: Record<string, unknown>): SummaryToken {
+  const conversation = readSummaryToken(parsed, "sessionId");
+  return conversation === undefined ? readSummaryToken(parsed, "session_id") : conversation;
 }
 
 /** A present summary boolean field; absent is undefined, anything else malformed. */
@@ -5626,10 +5655,12 @@ function isRootSummaryCandidate(record: NativeClaudeTerminalRecord): boolean {
   return record.hookEventName === null || record.hookEventName === "Stop";
 }
 
-/** Compaction proof needs an explicit same-session root row, not a permissive fallback. */
+/**
+ * Compaction proof needs an explicit same-conversation root row, not a permissive
+ * fallback. `session_id` is not part of it: see {@link readSummarySession}.
+ */
 function isExactCompactionRoot(row: Record<string, unknown>, sessionId: string | null): boolean {
   return sessionId !== null && row.sessionId === sessionId
-    && (row.session_id === undefined || row.session_id === sessionId)
     && (row.isSidechain === undefined || row.isSidechain === false)
     && (row.is_sidechain === undefined || row.is_sidechain === false)
     && row.agentId === undefined && row.agent_id === undefined;

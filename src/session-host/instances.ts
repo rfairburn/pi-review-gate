@@ -1899,6 +1899,11 @@ export interface NativeStatusObserver {
 	acceptHook(event: NativeHookEvent, reconfirmRootStartIdentity?: boolean): void;
 	/** One closed failure report from this run's own authenticated relay. */
 	acceptFailure(failure: NativeHookFailure): void;
+	/**
+	 * Optional: an authenticated hook the manager refused before this observer could
+	 * see it. It can only withdraw a claim that was waiting for another hook.
+	 */
+	noteRefusedHook?(event: NativeHookEvent): void;
 	/** Display-only Claude metadata using this observer's independently proved root. */
 	acceptClaudeStatusLine?(observation: ClaudeStatusLineObservation): void;
 	/** Current Claude statusLine model for this exact proved provider visit. */
@@ -7174,6 +7179,11 @@ export class InstanceManager {
 			&& event.session_id !== record.claudeAttachRouting.conversationId) return;
 		if (lane !== undefined && continuity !== undefined
 			&& !this.#screenClaudeMcpHook(record, run, lane, continuity, event)) {
+			try {
+				observer.noteRefusedHook?.(event);
+			} catch {
+				this.#retireNativeStatusObserver(record, run);
+			}
 			return;
 		}
 		if (lane !== undefined && continuity === undefined && this.#nativeMcpStaleRevisitEnd(record, run, lane, event)) {

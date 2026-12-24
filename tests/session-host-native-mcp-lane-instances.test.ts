@@ -2995,6 +2995,36 @@ test("the real Claude observer: a same-session transcript rebind retires the old
   });
 });
 
+test("#790 a managed Claude row keeps idle across /resume, and a refused hook ends an idle claim whose start never came", async () => {
+  await withHarness("resume-idle-continuity", async (harness) => {
+    const id = await createClaude(harness);
+    sourceFor(harness, id).connection = Object.freeze({ connection: "authenticated" });
+    const handlers = harness.hookHandlers.get(id)!;
+    const send = (hook_event_name: "SessionStart" | "SessionEnd" | "UserPromptSubmit", session_id: string, extra: object): void => {
+      const transcript_path = join(harness.root, `${session_id}.jsonl`);
+      writeFileSync(transcript_path, "", { flag: "a" });
+      handlers.onEvent(hook({ hook_event_name, session_id, transcript_path, cwd: harness.workspace, ...extra }));
+    };
+    const status = () => {
+      const view = harness.manager.list().find((candidate) => candidate.id === id);
+      return [view?.busy, view?.pendingInput];
+    };
+    send("SessionStart", UUID_B, { source: "startup" });
+    assert.deepEqual(status(), [false, false]);
+    send("SessionEnd", UUID_B, { reason: "resume" });
+    assert.deepEqual(status(), [false, false]);
+    send("SessionStart", UUID_C, { source: "resume" });
+    assert.deepEqual(status(), [false, false]);
+
+    // This start is lost, so the manager refuses the new conversation's prompt before
+    // the observer sees it. The row cannot go on claiming idle over that turn.
+    send("SessionEnd", UUID_C, { reason: "resume" });
+    assert.deepEqual(status(), [false, false]);
+    send("UserPromptSubmit", UUID_D, { prompt_id: "p-d" });
+    assert.deepEqual(status(), [null, null]);
+  }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+});
+
 test("#839 the real Claude observer: hooks of an earlier activation, first seen after a quick /resume back, never reach the delegate", async () => {
   await withHarness("resume-back-real-observer", async (harness) => {
     const id = await createClaude(harness);

@@ -3394,6 +3394,10 @@ export class BackgroundExecutionController {
     const group = this.resolveGroup(executionId);
     // The rule Start applies: work no route can serve is refused, not queued.
     if (this.routeForGroup(group).length === 0) {
+      // A scheduled pin is this group's only route; adding another resource would not help.
+      if (group.scheduledWorkerResourceId !== undefined) {
+        throw new Error(`This scheduled execution is pinned to worker resource ${group.scheduledWorkerResourceId}, which the current settings no longer offer for ${group.kind} tasks; no tasks were added. Restore that resource in /review-settings or start a new execution.`);
+      }
       throw new Error(
         group.kind === "inplace"
           ? "No execution worker route is configured for in-place tasks in the current settings; no tasks were added. Add at least one eligible resource to the execution priority in /review-settings."

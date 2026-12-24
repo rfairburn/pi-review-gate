@@ -665,7 +665,9 @@ revalidates it at submission, and a kind that became unavailable in between is
 refused. Changing the **Host** line keeps a native choice only when the new
 destination offers that same session kind; otherwise the line goes back to **Pi**
 and the form says so. While the new destination's kinds are still being checked the
-line reads `(checking)` and creating is refused.
+line reads `(checking)` and creating is refused. If the check fails, for example because
+that host is busy, the line reads `(not checked)` and keeps your choice: **Create
+session** checks again, and cycling the line chooses **Pi**.
 The **Workspace** selector is drawn while the selected host supports directory
 creation or cloning, or while a non-default choice is selected. It cycles, in this
 order and only through offered choices, **Use existing directory** (the default),
@@ -2297,8 +2299,8 @@ focused, and a native remote create never becomes a Pi create.
 
 Changing the **Host** line keeps a native choice only as the same built-in kind,
 Claude Code or Codex CLI, and only after the new destination's current catalog shows
-that it offers it. Until then the line reads `(checking)` and nothing can be sent; if
-the destination does not offer the kind, the line goes back to **Pi** and the form says
+that it offers it. Until then the line reads `(checking)`, or `(not checked)` after a
+failed check, and nothing can be sent; if the destination does not offer the kind, the line goes back to **Pi** and the form says
 so. A configured id is never matched to another machine's id of the same name.
 Reconnecting, a replacement owner run, or a target the owner withdrew still makes the
 choice inapplicable: it is dropped and stated, and the submission is refused rather than

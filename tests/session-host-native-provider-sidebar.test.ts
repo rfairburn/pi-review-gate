@@ -503,7 +503,7 @@ test("an explicit native choice is never reinterpreted for another destination",
   focusSelector(harness, "Host"); // one more step back along the drawn ring
   harness.send(DOWN); // -> Lab Alpha
   const drawn = paneTexts(harness);
-  assert.ok(showsNotice(drawn, "is not available on"),
+  assert.ok(showsNotice(drawn, "Provider is Pi again: Lab Alpha does not offer"),
     JSON.stringify(drawn));
   assert.equal(selectorRowIndex(drawn, "Provider"), -1,
     `the stale native choice is not drawn as if it still applied: ${JSON.stringify(drawn)}`);

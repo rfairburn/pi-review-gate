@@ -321,8 +321,16 @@ test("a highlighted host that leaves the list is never swapped for a neighbour a
   assert.equal(form.listOpen(), true);
   form.send(DOWN);
   assert.equal(form.highlighted(), "Local (current)", "a deliberate key starts again from the top");
-  form.send(ESC);
-  assert.equal(form.host(), "Local");
+
+  // A host that arrives while nothing matched is offered, not chosen, and nothing was lost.
+  form.send("zeta");
+  assert.equal(form.row(" No matching hosts"), 2);
+  form.setHosts([...FEW, host("zeta", "Zeta")]);
+  assert.equal(form.texts().join(" ").includes("no longer available"), false);
+  form.send(ENTER);
+  assert.equal(form.listOpen(), true);
+  form.send(DOWN, ENTER);
+  assert.equal(form.host(), "Zeta");
 });
 
 test("a chosen host that disconnects stays selected, is marked, and refuses to create", () => {
@@ -450,7 +458,7 @@ test("changing Host keeps the path, Workspace choice, Git drafts, and a session 
   form.open().send("beta", ENTER);
   assert.deepEqual(drafts().slice(1), before.slice(1));
   assert.ok(form.texts().join(" ").replace(/\s+/gu, " ").includes(
-    "is not available on Lab Beta; the provider is Pi again"), form.texts().join("\n"));
+    "Provider is Pi again: Lab Beta does not offer Claude Code"), form.texts().join("\n"));
   form.open().send("alpha", ENTER);
   assert.match(form.line("Provider"), /\[ Pi /u, "a reset choice is not silently restored");
   assert.deepEqual(form.sent(), []);
@@ -499,11 +507,122 @@ test("a session kind kept for another host cannot be sent until that host's own 
       // Focus went back to Path, so an Enter already on its way starts no Pi session.
       assert.deepEqual(created(), []);
       assert.match(form.texts().join(" ").replace(/\s+/gu, " "),
-        /Claude Code \(default\) is not available on Lab Alpha; the provider is Pi again/u);
+        /Provider is Pi again: Lab Alpha does not offer Claude Code \(default\)/u);
       assert.equal(form.path(), "/srv/work");
       form.settle();
       form.send(ENTER);
       assert.equal(created()[0]?.type, "create-on-peer", "a deliberate press after the notice creates Pi");
     }
+  }
+});
+
+/** A fresh-probing form on Local with Claude chosen, and the means to answer its requests. */
+function probedForm(hosts: readonly PeerUiHost[], cols = COLS, rows = ROWS): {
+  form: Form;
+  answer(result: Parameters<SidebarController["settleNewFormNativeRefresh"]>[1]): void;
+  requests(): number;
+  created(): SidebarAction[];
+} {
+  const form = new Form([], { freshNativeTargets: true, nativeCliTargets: TARGETS }, cols, rows);
+  const requests = (): Extract<SidebarAction, { type: "new-form-native-refresh" }>[] => form.actions.flatMap((action) =>
+    action.type === "new-form-native-refresh" ? [action] : []);
+  const answer = (result: Parameters<SidebarController["settleNewFormNativeRefresh"]>[1]): void => {
+    assert.equal(form.controller.settleNewFormNativeRefresh(requests().at(-1)!.refreshId, result), true);
+  };
+  form.send(ESC); // reopen, so this form's own Local request is recorded
+  void form.controller.render(40, 20);
+  form.send(ENTER);
+  form.texts();
+  answer({ kind: "local", targets: TARGETS });
+  form.setHosts(hosts);
+  form.send("/srv/work");
+  form.focusHost().send(TAB, DOWN);
+  form.texts();
+  return {
+    form, answer, requests: () => requests().length,
+    created: () => form.sent().filter((action) => action.type.startsWith("create")),
+  };
+}
+const PROBED: Partial<PeerUiHost> = {
+  nativeCli: { supported: true, targets: [{ id: "claude", backend: "claude", label: "Claude Code (default)" }], availability: "probed" },
+};
+
+test("a check that failed keeps the session kind, says so, and checks again on Create or gives way to Pi", () => {
+  for (const next of ["retry", "key", "press"] as const) {
+    const { form, answer, requests, created } = probedForm([host("lab-a", "Lab Alpha", PROBED)]);
+    form.focusHost().send(RIGHT);
+    answer({ kind: "unavailable" }); // the owner was busy, not without Claude
+    assert.match(form.line("Provider"), /Claude Code \(default\) \(not checked\)/u);
+    assert.match(form.texts().join(" ").replace(/\s+/gu, " "), /Could not check whether Lab Alpha offers Claude Code/u);
+    if (next === "retry") {
+      const before = requests();
+      form.send(ESC, ENTER);
+      form.settle();
+      form.send(ENTER);
+      assert.equal(requests(), before + 1, "Create checks again");
+      assert.match(form.line("Provider"), /\(checking\)/u);
+      form.send(ENTER);
+      assert.equal(requests(), before + 1, "one check at a time");
+      answer({ kind: "remote", hostRunId: "run-a" });
+      assert.equal(form.texts().some((line) => line.includes("!")), false, "the answer clears the notice");
+      assert.deepEqual(created(), [], "a check never sends by itself");
+      form.settle();
+      form.send(ENTER);
+      assert.equal(created()[0]?.type, "create-native-on-peer");
+      continue;
+    }
+    if (next === "key") form.send(TAB, DOWN);
+    else assert.equal(form.press(VALUE_COLUMN, form.row("  Provider ")), true);
+    assert.equal(form.line("Provider"), "", "Pi is the only kind this host is known to offer");
+    if (!form.line("Path").startsWith(">")) form.send(ESC);
+    form.settle();
+    form.send(ENTER);
+    assert.deepEqual(created(), []);
+    form.send(ENTER);
+    assert.equal(created()[0]?.type, "create-on-peer", "Pi was the operator's own choice");
+  }
+  // Without a current observation of the host nothing says it lacks Claude either.
+  const { form, answer } = probedForm([host("lab-a", "Lab Alpha", PROBED)]);
+  form.focusHost().send(RIGHT);
+  form.setHosts([host("lab-a", "Lab Alpha", { ...PROBED, state: "disconnected" })]);
+  answer({ kind: "unavailable" });
+  assert.match(form.line("Provider"), /\(not checked\)/u);
+});
+
+test("a screen that still names the old session kind never creates Pi", () => {
+  for (const target of ["remote", "local"] as const) {
+    const { form, answer, created } = probedForm([host("lab-a", "Lab Alpha", target === "local" ? PROBED : {})]);
+    form.focusHost().send(RIGHT);
+    if (target === "local") {
+      answer({ kind: "remote", hostRunId: "run-a" });
+      form.send(LEFT);
+    }
+    form.send(ESC);
+    assert.match(form.line("Provider"), /\(checking\)/u);
+    form.texts();
+    if (target === "remote") form.settle();
+    answer(target === "local" ? { kind: "local", targets: [] } : { kind: "remote", hostRunId: "run-a" });
+    form.send(ENTER, ENTER);
+    assert.deepEqual(created(), [], `${target}: the new screen was not drawn yet`);
+    form.texts();
+    if (target === "remote") {
+      form.send(ENTER, ENTER);
+      assert.deepEqual(created(), [], "drawn is not yet written");
+      form.settle();
+      form.send(ENTER);
+    } else form.send(ENTER, ENTER);
+    assert.equal(created()[0]?.type, target === "local" ? "create" : "create-on-peer");
+  }
+});
+
+test("the reset notice stays readable in a narrow pane and never costs a short one its form", () => {
+  for (const [cols, rows] of [[40, 14], [40, 10], [24, 14], [24, 9]] as const) {
+    const { form, answer } = probedForm([host("lab-a", "Lab Alpha")], cols, rows);
+    form.focusHost().send(RIGHT);
+    answer({ kind: "remote", hostRunId: "run-a" });
+    const text = form.texts().join(" ").replace(/\s+/gu, " ");
+    assert.match(text, /! Provider is Pi/u, `${cols}x${rows}: ${text}`);
+    assert.ok(text.includes(CREATE_LABEL), `${cols}x${rows}: ${text}`);
+    if (rows === 14) assert.match(text, /Lab Alpha does not offer Claude Code \(default\)/u);
   }
 });

@@ -2157,7 +2157,7 @@ interface FormHostPicker {
   /**
    * Option key of the highlighted host. It is never moved to a neighbour when
    * that host leaves the list, so Enter cannot choose a host the operator did
-   * not highlight.
+   * not highlight. Empty when the query matched nothing.
    */
   highlighted: string;
   listTop: number;
@@ -5123,7 +5123,9 @@ export class SidebarController {
    * reported what it offers. It is adopted or reset once that observation
    * settles, and nothing can be created with it before then.
    */
-  private newFormProviderUnverified: { readonly label: string } | undefined;
+  private newFormProviderUnverified: { readonly label: string; readonly failed?: true } | undefined;
+  /** The last notice about that choice, so its answer can clear it and it is drawn whole. */
+  private newFormProviderNotice: string | undefined;
   /**
    * Monotonic counter that advances whenever the native provider scope named by
    * the form's Host choice changes in ANY way — connection state, roster currency,
@@ -12033,7 +12035,7 @@ export class SidebarController {
       && typeof result.hostRunId === "string" && result.hostRunId.length > 0) {
       this.newFormNativeFresh = { hostKey: pending.hostKey, hostRunId: result.hostRunId };
     }
-    this.settleUnverifiedProvider();
+    this.settleUnverifiedProvider(result?.kind !== "unavailable");
     this.onInvalidate?.();
     return true;
   }
@@ -12155,22 +12157,51 @@ export class SidebarController {
    * Settle a native choice kept across a Host change against what the new Host
    * offers. Only the built-in session kinds mean the same thing on every host, so
    * a configured id is never matched to another machine's same-named one. A
-   * choice the new Host lacks goes back to Pi, and the form says so.
+   * choice the new Host lacks goes back to Pi, and the form says so. A check that
+   * failed proves nothing: the choice stays, unsendable, until a retry answers or
+   * the operator chooses Pi.
    */
-  private settleUnverifiedProvider(): void {
+  private settleUnverifiedProvider(answered = true): void {
     const unverified = this.newFormProviderUnverified;
     if (unverified === undefined) return;
-    this.newFormProviderUnverified = undefined;
     const { backend, targetId } = this.newFormProvider;
-    if (isNativeCliNewSessionTarget(backend, targetId)
-      && this.newFormNativeTargets().some((target) => target.backend === backend && target.id === targetId)) {
+    const lists = (targets: readonly SidebarNativeCliTarget[]): boolean => isNativeCliNewSessionTarget(backend, targetId)
+      && targets.some((target) => target.backend === backend && target.id === targetId);
+    if (lists(this.newFormNativeTargets())) {
+      this.newFormProviderUnverified = undefined;
       this.newFormProviderScope = this.currentNewFormProviderScope();
+      if (this.formError === this.newFormProviderNotice) this.formError = undefined;
       return;
     }
+    // Only a current observation without this kind proves the Host lacks it.
+    const chosen = this.newFormHost;
+    const host = chosen.kind === "local" ? undefined
+      : (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === chosen.hostId);
+    const native = host?.nativeCli;
+    const lacks = chosen.kind === "local" ? answered
+      : host?.state === "connected" && host.roster.state === "current"
+        && !(native?.supported === true && (!this.freshNativeTargets || native.availability === "probed")
+          && lists(projectNativeCliNewSessionTargets(native.targets)));
+    if (!lacks) {
+      this.newFormProviderUnverified = { label: unverified.label, failed: true };
+      if (this.formError === undefined || this.formError === this.newFormProviderNotice) {
+        this.setNewFormProviderNotice(`Could not check whether ${this.currentNewFormHostLabel()} offers ${
+          unverified.label}; create to check again, or choose Pi`);
+      }
+      return;
+    }
+    this.newFormProviderUnverified = undefined;
     this.newFormProvider = { backend: "pi" };
-    // An Enter already on its way to the button must not start Pi instead.
+    // Keys already on their way must not start Pi from a screen that still names
+    // the old choice: leave the button, and keep it inert until it is drawn again.
     if (this.formCreateFocused) this.focusNewForm("workspace");
-    this.formError = `${unverified.label} is not available on ${this.currentNewFormHostLabel()}; the provider is Pi again`;
+    this.formCreateSuppressed = true;
+    this.setNewFormProviderNotice(`Provider is Pi again: ${this.currentNewFormHostLabel()} does not offer ${unverified.label}`);
+  }
+
+  private setNewFormProviderNotice(notice: string): void {
+    this.newFormProviderNotice = notice;
+    this.formError = notice;
   }
 
   private currentNewFormProviderScope(): NonNullable<SidebarController["newFormProviderScope"]> {
@@ -12370,7 +12401,7 @@ export class SidebarController {
     const options = this.formHostPickerOptions(picker);
     const index = options.findIndex((option) => newFormHostOptionKey(option) === picker.highlighted);
     const notices = [
-      ...(options.length > 0 && index < 0 ? ["The highlighted host is no longer available"] : []),
+      ...(options.length > 0 && index < 0 && picker.highlighted !== "" ? ["The highlighted host is no longer available"] : []),
       ...(picker.notice === undefined ? [] : [sanitizeBounded(picker.notice, ERROR_TEXT_MAX_CODEPOINTS)]),
     ];
     const hint = (action: SidebarSavedPickerAction, fallback: string): string =>
@@ -12432,7 +12463,9 @@ export class SidebarController {
    * own configured ids offered for someone else's machine.
    */
   private newFormProviderAvailable(): boolean {
-    return this.formKind === "new" && this.newFormNativeTargets().length > 0;
+    // A choice still being checked keeps its line, so it can be changed to Pi.
+    return this.formKind === "new"
+      && (this.newFormProviderUnverified !== undefined || this.newFormNativeTargets().length > 0);
   }
 
   /**
@@ -15861,10 +15894,15 @@ export class SidebarController {
     const providerBackend = this.newFormProvider.backend;
     const providerTargetId = this.newFormProvider.targetId;
     if (this.newFormProviderUnverified !== undefined) {
-      this.formError = `Still checking whether ${this.currentNewFormHostLabel()} offers ${
-        this.newFormProviderUnverified.label}; nothing was sent`;
+      const { label } = this.newFormProviderUnverified;
+      this.setNewFormProviderNotice(`Still checking whether ${this.currentNewFormHostLabel()} offers ${label}; nothing was sent`);
       this.workspaceDraft = submission.value;
       this.createFormField(submission.value);
+      if (this.newFormNativeRefreshPending === undefined) {
+        this.newFormProviderUnverified = { label };
+        this.requestNewFormNativeRefresh();
+      }
+      this.onInvalidate?.();
       return;
     }
     if (providerBackend !== "pi" && !this.newFormProviderChoiceCurrent()) {
@@ -19385,20 +19423,23 @@ export class SidebarController {
     // A clone's failure feedback carries the fixed advice to check the
     // destination before retrying — losing it to a one-row truncation could
     // hide the warning about a checkout that may remain on disk (#857 review).
-    // Only a clone wraps its error, and its extra rows are charged to
-    // the layout BEFORE any control is drawn; ordinary forms are unchanged.
-    const wrappedCloneError = newForm && this.newFormCloneWorkspace
+    // Only a clone wraps every error, and its extra rows are charged to
+    // the layout BEFORE any control is drawn; ordinary forms wrap only the
+    // notice about a provider kept across a Host change, where they have room.
+    const providerNotice = error !== undefined && error === this.newFormProviderNotice;
+    const wrappedError = newForm && (this.newFormCloneWorkspace || providerNotice)
       && this.pendingCreate === undefined && error !== undefined
       ? wrapHintLines([`! ${error}`], cols) : undefined;
-    const statusRows = wrappedCloneError ?? (statusText === undefined ? [] : [statusText]);
+    const wrapFits = wrappedError !== undefined && (this.newFormCloneWorkspace
+      || rows - footerLines.length - noticeLines.length - wrappedError.length >= 6);
+    const statusRows = wrapFits ? wrappedError : statusText === undefined ? [] : [statusText];
     const clone = newForm && this.newFormCloneWorkspace;
     // Reserve a visible path, status and footer before offering optional controls.
     // Share adjacent rules between text fields. On short panes drop whitespace
     // first, then omit the two extra rules before dropping an input.
     const available = rows - footerLines.length - noticeLines.length - statusRows.length;
     const room = available - 6; // title, Host, three rows for the path editor, and Create session
-    const providerOffered = newForm && this.newFormProviderAvailable();
-    const provider = newForm && (providerOffered || this.newFormProviderUnverified !== undefined) && room >= 1;
+    const provider = newForm && this.newFormProviderAvailable() && room >= 1;
     const mode = newForm && this.workspaceModeShown() && room > Number(provider);
     const spare = room - Number(provider) - Number(mode);
     this.formProviderRowSuppressed = newForm && !provider;
@@ -19445,10 +19486,10 @@ export class SidebarController {
         this.formHostFocused, this.newFormHostOptionsKey()) };
       if (provider) {
         const drawn = drawChoice(NEW_FORM_PROVIDER_LABEL, this.newFormProviderUnverified === undefined
-          ? this.currentNewFormProviderLabel() : `${this.newFormProviderUnverified.label} (checking)`,
+          ? this.currentNewFormProviderLabel() : `${this.newFormProviderUnverified.label} (${
+            this.newFormProviderUnverified.failed ? "not checked" : "checking"})`,
         this.formProviderFocused, this.newFormProviderOptionsKey());
-        // A choice still being checked is shown but is not yet a control.
-        if (providerOffered) this.formProviderDisplay = drawn;
+        this.formProviderDisplay = drawn;
       }
       if (mode) {
         const unsupported = clone ? !this.newFormCloneWorkspaceSupported()
@@ -19538,7 +19579,7 @@ export class SidebarController {
     if (newForm && (this.newFormHostIsRemote() || this.newFormCreateWorkspace || this.cloneWasSelected)) {
       this.commitCloneDrafts();
       this.captureCreateFormCandidate(
-        this.formField.getValue(), cols, rows, provider && providerOffered,
+        this.formField.getValue(), cols, rows, provider,
         mode ? this.newFormCreateWorkspace : undefined, this.newFormCreateWorkspaceSupported(),
         mode && clone ? {
           url: this.cloneInputs.cloneUrl.draft, branch: this.cloneInputs.cloneBranch.draft,

@@ -858,6 +858,7 @@ export function fillForm(terminal: FakeTerminal, workspace = "/explicit/workspac
 export function completeForm(terminal: FakeTerminal, workspace = "/explicit/workspace"): void {
   terminal.emitInput("\x15"); // replace any retained workspace draft
   terminal.emitInput(workspace);
+  terminal.emitInput(ENTER); // move to Create session
   terminal.emitInput(ENTER); // submit
 }
 

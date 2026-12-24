@@ -457,6 +457,7 @@ test("a native provider choice on a remote destination reaches the native create
     await openNativeNewOnPeer(harness, "/srv/app");
     // The drawn New form must be reported written before it may submit.
     await settleNewForm(harness);
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.equal(peer.nativeCreates.length, 1, "the native lane received exactly one request");
@@ -491,6 +492,7 @@ test("the native create request preserves Create directory (#493)", async (t) =>
     assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes("Create directory"), true,
       "the written native New form draws the Create directory choice");
     await settleNewForm(harness);
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.piCreates, [], "the Pi create lane was never used");
@@ -522,6 +524,7 @@ test("an unchanged remote New submission keeps the exact Pi create shape", async
     harness.terminal.emitInput("/srv/app");
     await nextTurn();
     await settleNewForm(harness);
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.piCreates, [{
@@ -556,6 +559,7 @@ test("a destination that offers no native target draws no provider choice and cr
     harness.terminal.emitInput("/srv/app");
     await nextTurn();
     await settleNewForm(harness);
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.nativeCreates, []);
@@ -608,6 +612,7 @@ test("a native create whose provider scope moved while its write was held is ref
     await nextTurn();
     await openNativeNewOnPeer(harness, "/srv/app");
     await settleNewForm(harness);
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.equal(peer.nativeRequests.length, 1,
@@ -709,6 +714,7 @@ test("a remote owner that did not negotiate the blank create is never offered or
     harness.terminal.emitInput("/srv/app");
     await nextTurn();
     await settleNewForm(harness);
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.piCreates, [], "no Pi create is sent to an owner that cannot create one");

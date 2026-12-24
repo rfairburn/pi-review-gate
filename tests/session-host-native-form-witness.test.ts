@@ -78,8 +78,9 @@ const HOST_FOCUSED_ROW = selector("Host", "Local", true);
 const PROVIDER_ROW = selector("Provider", "Pi");
 /** The default Workspace selector (the successor of the #493 default-off checkbox). */
 const DEFAULT_CHECKBOX_ROW = selector("Workspace", "Use existing directory");
-const NEW_FORM_FOOTER_ROW = " Tab complete · Shift+Tab previous · Enter create · Esc cancel";
-const SELECTOR_FOOTER_ROW = " ←/→ change · Tab next · Shift+Tab previous · Esc back";
+const NEW_FORM_FOOTER_ROW = " Tab complete · Shift+Tab previous · Enter next · Esc cancel";
+const CREATE_ROW = `${EDITOR_GUTTER}[ Create session ]`;
+const SELECTOR_FOOTER_ROW = " Enter list · ←/→ change · Tab next · Shift+Tab previous · Esc back";
 
 function hostFrameRows(left: readonly string[], right: readonly string[], undrawnFrom: number): string[] {
   const rows = [" Session host "];
@@ -115,7 +116,7 @@ function rawHostFrame(rows: readonly string[]): string {
 /**
  * The completed Local New form exactly as the native host draws it:
  * 0 header, 1 spacer, 2 Host, 3 Workspace, 4 spacer, 5 top rule, 6 Path,
- * 7 bottom rule, 8 footer.
+ * 7 bottom rule, 8 Create session, 9 footer.
  */
 function localNewFormRows(draft = ""): string[] {
   return [
@@ -127,6 +128,7 @@ function localNewFormRows(draft = ""): string[] {
     RULE_ROW,
     `${WORKSPACE_LABEL}${draft}`,
     RULE_ROW,
+    CREATE_ROW,
     NEW_FORM_FOOTER_ROW,
   ];
 }
@@ -135,7 +137,7 @@ function localNewFormRows(draft = ""): string[] {
  * The completed Local New form with the optional Provider selector the native
  * host draws between Host and Workspace when it offers providers: 0 header,
  * 1 spacer, 2 Host, 3 Provider, 4 Workspace, 5 spacer, 6 top rule, 7 Path,
- * 8 bottom rule, 9 footer.
+ * 8 bottom rule, 9 Create session, 10 footer.
  */
 function localNewFormWithProviderRows(draft = ""): string[] {
   const rows = localNewFormRows(draft);
@@ -309,7 +311,7 @@ test("shared New-open witness accepts the default-off checkbox below Workspace a
   // Without spacer rows (a short pane) the same order is drawn tightly.
   assert.equal(isCompleteLocalNewFormFrame(formHostFrame([rows[0]!, rows[2]!, rows[3]!, ...rows.slice(5)])), true,
     "the tight layout with no spacer rows is the genuine New form");
-  assert.equal(isCompleteLocalNewFormFrame(formHostFrame([...rows.slice(0, 8), "", " ! field notice ", "", rows[8]!])), true,
+  assert.equal(isCompleteLocalNewFormFrame(formHostFrame([...rows.slice(0, 9), "", " ! field notice ", "", rows[9]!])), true,
     "a notice row between the Editor and the footer is a drawn row of the form");
 });
 
@@ -324,10 +326,12 @@ test("shared New-open witness rejects unpainted, altered, duplicated, and mispla
   const withSelector = (row: string): string[] => rows.map((line, index) => index === 3 ? row : line);
 
   // The partial paint with the Editor complete but the footer row not yet drawn.
-  rejects(rows, "a form whose bottom rule is drawn but whose footer row is not yet painted is not open", 8);
-  rejects(providerRows, "the Provider layout with its footer row not yet painted is not open", 9);
-  rejects([...rows.slice(0, 8), ""], "a blank row where the footer belongs is a partial paint");
-  rejects([...rows.slice(0, 8), " stale transcript row", rows[8]!],
+  rejects(rows, "a form whose bottom rule is drawn but whose footer row is not yet painted is not open", 9);
+  rejects(providerRows, "the Provider layout with its footer row not yet painted is not open", 10);
+  rejects([...rows.slice(0, 8), "", rows[9]!], "a missing Create session button is a partial paint");
+  rejects([...rows.slice(0, 8), rows[8]!.replace("  [", "> ["), rows[9]!], "a focused button is not Path focus");
+  rejects([...rows.slice(0, 9), ""], "a blank row where the footer belongs is a partial paint");
+  rejects([...rows.slice(0, 9), " stale transcript row", rows[9]!],
     "a stale row between the Editor and the footer is never ignored");
 
   rejects(withSelector(selector("Workspace", "Create directory")),
@@ -443,9 +447,9 @@ test("shared New-open witness rejects left-pane captions, transcript text, and s
     "Main-transcript captions mentioning the form are never evidence");
 
   const rows = localNewFormRows();
-  assert.equal(workspaceOnlyNewFrame(formHostFrame([...rows.slice(0, 8), "  Label: ", rows[8]!])), false,
+  assert.equal(workspaceOnlyNewFrame(formHostFrame([...rows.slice(0, 9), "  Label: ", rows[9]!])), false,
     "a synthetic Label field disqualifies the frame even with the completed Local structure");
-  assert.equal(workspaceOnlyNewFrame(formHostFrame([...rows.slice(0, 8), "  Profile: default", rows[8]!])), false,
+  assert.equal(workspaceOnlyNewFrame(formHostFrame([...rows.slice(0, 9), "  Profile: default", rows[9]!])), false,
     "a synthetic Profile field disqualifies the frame even with the completed Local structure");
 });
 
@@ -477,19 +481,20 @@ function capturedCompletionFrame(): string {
     "                                   │" + WORKSPACE_LABEL + COMPLETION_DRAFT,
     "                                   │" + RULE_ROW,
     "                                   │" + EDITOR_GUTTER + "→ " + COMPLETION_SUGGESTION,
+    "                                   │" + CREATE_ROW,
   ];
   while (rows.length < 49) rows.push(`${" ".repeat(ROSTER_COLUMNS)}│`);
   rows.push("q quit                             │" + NEW_FORM_FOOTER_ROW);
   return rows.map((row) => row.padEnd(120)).join("\n");
 }
 
-/** The Local New form with the given Editor completion rows between its bottom rule and footer. */
+/** The Local New form with the given Editor completion rows between its bottom rule and Create session. */
 function localNewFormCompletionRows(
   completion: readonly string[] = [`${EDITOR_GUTTER}→ ${COMPLETION_SUGGESTION}`],
   draft = COMPLETION_DRAFT,
 ): string[] {
   const rows = localNewFormRows(draft);
-  return [...rows.slice(0, 8), ...completion, "", rows[8]!];
+  return [...rows.slice(0, 8), ...completion, rows[8]!, "", rows[9]!];
 }
 
 function completionAccepted(right: readonly string[], expected = EXPECTED_COMPLETION): boolean {
@@ -590,7 +595,7 @@ test("completion witness rejects absent, unselected, misplaced, duplicated, and 
   assert.equal(completionAccepted(staleBelow), false, "a stale second completion list elsewhere in the pane");
   const repeatedBelow = [...rows.slice(0, 9), ` ${COMPLETION_SUGGESTION}`, ...rows.slice(9)];
   assert.equal(completionAccepted(repeatedBelow), false, "the suggestion repeated elsewhere in the pane");
-  const swapped = [...rows.slice(0, 8), rows[10]!, rows[8]!];
+  const swapped = [...rows.slice(0, 8), rows[11]!, rows[8]!];
   assert.equal(completionAccepted(swapped), false, "the footer drawn above the completion list");
 });
 
@@ -603,8 +608,8 @@ test("completion witness requires the complete default checkbox in the slot afte
   const withFooter = (row: string | undefined): string[] =>
     row === undefined ? rows.slice(0, -1) : [...rows.slice(0, -1), row];
   assert.equal(completionAccepted(withFooter(undefined)), false, "no footer row at all");
-  for (const row of ["", SELECTOR_FOOTER_ROW, " Tab complete · Shift+Tab previous · Enter create",
-    " Tab next · Shift+Tab previous · Enter create · Esc cancel", " enter create | esc cancel"]) {
+  for (const row of ["", SELECTOR_FOOTER_ROW, " Tab complete · Shift+Tab previous · Enter next",
+    " Tab next · Shift+Tab previous · Enter next · Esc cancel", " enter create | esc cancel"]) {
     assert.equal(completionAccepted(withFooter(row)), false, `the footer slot drawn as ${JSON.stringify(row)}`);
   }
   assert.equal(completionAccepted([...rows.slice(0, -1), NEW_FORM_FOOTER_ROW, "", NEW_FORM_FOOTER_ROW]), false,

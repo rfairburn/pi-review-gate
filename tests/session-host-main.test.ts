@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import type { Writable } from "node:stream";
 import test from "node:test";
-import { isKittyProtocolActive, setKittyProtocolActive } from "pi-session-host-tui";
+import { isKittyProtocolActive, setKittyProtocolActive, visibleWidth } from "pi-session-host-tui";
 
 import type { ComposedHostFrame } from "../src/session-host/compositor";
 import { InstanceManager, type CreateInstanceOptions, type InstancePty, type InstanceSpawnDescriptor, type InstanceStatusRegistration, type InstanceStatusUpdate, type StopInstanceResult } from "../src/session-host/instances";
@@ -1973,6 +1973,7 @@ test("pending create uses the configured interrupt and ignores its late result a
 
     harness.terminal.emitInput(ENTER);
     harness.terminal.emitInput("/pending/workspace");
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await createEntered;
     assert.equal(harness.sidebar?.focus, "form");
@@ -2098,7 +2099,7 @@ test("absent native keybindings are silent with real defaults while unavailable/
       "a genuinely absent optional keybindings file renders no warning");
     // The #857 New-form footer names exactly the keys the form owns; the real
     // default app.clear binding is verified by behavior just below.
-    for (const hint of ["Enter create", "Esc cancel", "Tab complete", "Shift+Tab previous"]) {
+    for (const hint of ["Enter next", "Esc cancel", "Tab complete", "Shift+Tab previous"]) {
       assert.ok(absentForm.includes(hint),
         `absent keybindings silently use Pi's real default ${hint} hint\n${absentForm}`);
     }
@@ -9755,6 +9756,7 @@ test("a written remote New form asks the owner to create exactly one child in it
   const { harness, peer } = await remoteCreateMainHarness(t);
   const manager = harnessManager(harness);
   try {
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
 
@@ -9783,11 +9785,63 @@ test("a written remote New form asks the owner to create exactly one child in it
   }
 });
 
+test("mouse and wheel choose a Host in its list and Create session creates there, only from written frames", async (t) => {
+  const { harness, peer } = await remoteCreateMainHarness(t);
+  const manager = harnessManager(harness);
+  const lines = (): string[] => plain(harness.writer.frames.at(-1)?.frame).split("\n");
+  const cell = (text: string): { column: number; row: number } => {
+    const row = lines().findIndex((line) => line.includes(text));
+    assert.ok(row >= 0, `${text} is not drawn:\n${lines().join("\n")}`);
+    return { row, column: visibleWidth(lines()[row]!.slice(0, lines()[row]!.indexOf(text))) + 2 };
+  };
+  const press = async ({ column, row }: { column: number; row: number }, button = 0): Promise<void> => {
+    emitMouse(harness.terminal, column, row, button);
+    if (button === 0) emitMouse(harness.terminal, column, row, 0, "m");
+    await nextTurn();
+  };
+  try {
+    peer.publish({ hosts: ["Alpha", "Beta", "Gamma"].map((name) => remotePeerHost({
+      id: `lab-${name[0]!.toLowerCase()}`, label: `Lab ${name}`, hostRunId: "run-a", rows: [],
+    })) as unknown as PeerUiSnapshot["hosts"] });
+    await nextTurn();
+    await press(cell("[ Lab Alpha"));
+    assert.ok(cell("> Lab Alpha (current)").row > 0, "the list opens on the chosen host");
+
+    // The wheel moves the highlight and never reaches the roster or a child.
+    await press(cell("Lab Beta"), 65);
+    assert.ok(cell("> Lab Beta").row > 0);
+
+    // A frame composed but not yet written gives a press nothing to act on.
+    const gamma = cell("Lab Gamma");
+    harness.writer.holdWrites = true;
+    harness.terminal.emitInput("beta");
+    await nextTurn();
+    await press(gamma);
+    harness.writer.drainHeldWrites();
+    await nextTurn();
+    assert.ok(cell("> Lab Beta").row > 0, "the press on the older list chose nothing");
+
+    await press(cell("> Lab Beta"));
+    assert.ok(cell("> Host           [ Lab Beta").row > 0, "the press chose the host and returned to Host");
+    assert.ok(cell("/srv/owner/project").row > 0, "the path is kept");
+    assert.deepEqual(peer.createTargets, [], "choosing a host creates nothing");
+
+    await press(cell("[ Create session ]"));
+    assert.deepEqual(peer.createTargets, [{ hostId: "lab-b", hostRunId: "run-a", workspace: "/srv/owner/project" }]);
+    assert.deepEqual(peer.commands, [], "no connect, pair, or grant command is used");
+    assert.deepEqual(manager.createOptions, [], "no local child is started");
+    assert.equal(manager.writes.length, 0, "no pointer byte reached a child");
+  } finally {
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});
+
 test("the remote New form reports the owner's missing-workspace refusal without selecting a row", async (t) => {
   const { harness, peer } = await remoteCreateMainHarness(t, { workspace: "/missing-on-viewer/owner-checks-this" });
   const manager = harnessManager(harness);
   try {
     peer.createResult = { kind: "owner-result", facts: { kind: "workspace-missing" } };
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.equal(peer.createTargets.length, 1, "the viewer forwards the request instead of checking its own filesystem");
@@ -9805,6 +9859,7 @@ test("an owner fact other than started is reported truthfully and selects nothin
   const manager = harnessManager(harness);
   try {
     peer.createResult = { kind: "owner-result", facts: { kind: "unconfirmed" } };
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.equal(peer.createTargets.length, 1);
@@ -9838,6 +9893,7 @@ test("a coordinator without the optional Create controller refuses truthfully, w
     peer.publish({ hosts: [connectedCreateHost()] as unknown as PeerUiSnapshot["hosts"] });
     await nextTurn();
     await fillRemoteNewForm(harness, "/srv/owner/project");
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes(
@@ -9860,6 +9916,7 @@ test("a held writer exposes no remote create for a form it has not written", asy
     harness.writer.holdWrites = true;
     harness.terminal.emitInput("/child");
     await nextTurn();
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createTargets, [], "a form frame that was never written sends nothing");
@@ -9886,6 +9943,7 @@ test("a late remote create never steals a newer form, and the owner's work is ne
   try {
     let release: (() => void) | undefined;
     peer.createGate = new Promise<void>((resolve) => { release = resolve; });
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.equal(peer.createTargets.length, 1, "the owner request is in flight");
@@ -9917,6 +9975,7 @@ test("a disconnected destination is refused before any remote create is sent", a
   try {
     peer.publish({ hosts: [connectedCreateHost("run-a", "disconnected")] as unknown as PeerUiSnapshot["hosts"] });
     await nextTurn();
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createTargets, [],
@@ -9936,6 +9995,7 @@ test("the narrow overlay form submits the same remote create through its own wri
   const { harness, peer } = await remoteCreateMainHarness(t, { size: { cols: 50, rows: 24 } });
   const manager = harnessManager(harness);
   try {
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createTargets, [{
@@ -9956,6 +10016,7 @@ test("a reflow retires an in-flight remote create's last-instant proof", async (
   try {
     let release: (() => void) | undefined;
     peer.createGate = new Promise<void>((resolve) => { release = resolve; });
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createProofs, [true], "the proof held when the request was handed over");
@@ -9991,6 +10052,7 @@ test("an owner-started row this side has not observed yet is pending, never unav
   const manager = harnessManager(harness);
   const unavailableNotice = "The selected remote session's display is unavailable; its session keeps running on its host";
   try {
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.equal(peer.createTargets.length, 1);
@@ -10044,6 +10106,7 @@ test("a run transition retires an in-flight remote create, and its late reply se
   try {
     let release: (() => void) | undefined;
     peer.createGate = new Promise<void>((resolve) => { release = resolve; });
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createProofs, [true], "the proof held when the request was handed over");
@@ -10080,6 +10143,7 @@ test("a disconnect and reconnect retires an in-flight remote create the same way
   try {
     let release: (() => void) | undefined;
     peer.createGate = new Promise<void>((resolve) => { release = resolve; });
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createProofs, [true]);
@@ -10115,7 +10179,7 @@ async function enterRepository(harness: Harness, url: string, branch?: string): 
   assert.match(plain(harness.writer.frames.at(-1)?.frame), /Clone Git repository/);
 }
 
-test("Tab bound to submit creates once from a written remote Path or Repository", async t => {
+test("Tab bound to submit moves on from a written remote Path or Repository, and Enter creates once", async t => {
   for (const clone of [false, true]) {
     const peer = new FakePeerCoordinatorWithCreate();
     Object.assign(peer.ownerCreate, { supportsCloneWorkspace: () => true });
@@ -10130,12 +10194,16 @@ test("Tab bound to submit creates once from a written remote Path or Repository"
       await fillRemoteNewForm(harness, workspace);
       if (clone) await enterRepository(harness, url);
       const frame = plain(harness.writer.frames.at(-1)?.frame);
-      assert.match(frame, /Tab create/);
-      assert.doesNotMatch(frame, /Tab next/);
+      assert.equal(frame.split("Tab next").length, 2, "Tab is named once");
       harness.terminal.emitInput("\x1b[9;1:2u"); // Holding Tab after leaving a selector must not submit.
       await nextTurn();
       assert.deepEqual(peer.createTargets, []);
-      harness.terminal.emitInput("\t");
+      for (let step = 0; step < (clone ? 3 : 1); step += 1) {
+        harness.terminal.emitInput("\t"); // Repository, Branch/tag, Destination, then Create session
+        await nextTurn();
+      }
+      assert.deepEqual(peer.createTargets, [], "Tab never creates");
+      harness.terminal.emitInput(ENTER);
       await nextTurn();
       assert.deepEqual(peer.createTargets, [{
         hostId: "lab-a", hostRunId: "run-a", workspace,
@@ -10159,6 +10227,8 @@ test("New Session submits only a written local clone, including its branch", asy
     harness.terminal.emitInput(workspace);
     await nextTurn();
     await enterRepository(harness, url, "v1");
+    harness.terminal.emitInput(ENTER); // Branch/tag to Destination
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(manager.createOptions, [{ workspace, createWorkspace: { clone: { url, branch: "v1" } } }]);
@@ -10181,6 +10251,9 @@ test("New Session sends the exact remote clone once, or nothing if support was l
       await nextTurn();
       await fillRemoteNewForm(harness, workspace);
       await enterRepository(harness, url);
+      harness.terminal.emitInput(ENTER); // Repository to Branch/tag
+      harness.terminal.emitInput(ENTER); // Branch/tag to Destination
+      harness.terminal.emitInput(ENTER); // move to Create session
       harness.terminal.emitInput(ENTER);
       await nextTurn();
       assert.deepEqual(peer.createTargets, supported
@@ -10226,6 +10299,7 @@ test("local Create directory needs a written frame before asking the manager to 
     await selectCreateDirectory(harness);
     harness.terminal.emitInput("/srv/new-workspace");
     await nextTurn();
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(manager.createOptions, [{ workspace: "/srv/new-workspace", createWorkspace: true }],
@@ -10250,6 +10324,7 @@ test("an unwritten local Create directory selection creates nothing", async () =
       harness.terminal.emitInput(key);
       await nextTurn();
     }
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(manager.createOptions, [], "no create — and never an ordinary create instead");
@@ -10276,6 +10351,7 @@ test("a local directory creation queued for negotiation is re-proved before it m
     await selectCreateDirectory(harness);
     harness.terminal.emitInput("/srv/queued");
     await nextTurn();
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(manager.createOptions, [], "the create waits during initial negotiation");
@@ -10294,6 +10370,7 @@ test("a local directory creation queued for negotiation is re-proved before it m
     await selectCreateDirectory(harness);
     harness.terminal.emitInput("/srv/abandoned");
     await nextTurn();
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     harness.terminal.emitInput(ESC); // abandon the form while its create is still queued
@@ -10317,6 +10394,7 @@ test("a queued local directory creation never outlives a resize of its written f
       await selectCreateDirectory(harness);
       harness.terminal.emitInput("/srv/queued");
       await nextTurn();
+      harness.terminal.emitInput(ENTER); // move to Create session
       harness.terminal.emitInput(ENTER);
       await nextTurn();
       assert.deepEqual(manager.createOptions, [], "the create waits during initial negotiation");
@@ -10349,6 +10427,7 @@ test("remote Create directory forwards createWorkspace through the one Create co
   const manager = harnessManager(harness);
   try {
     await selectCreateDirectory(harness);
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createTargets, [{
@@ -10369,6 +10448,7 @@ test("remote Use existing directory to a supporting owner keeps the exact existi
   try {
     assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes("Use existing directory"), true,
       "a supporting owner draws the default Use existing directory choice");
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createTargets, [{ hostId: "lab-a", hostRunId: "run-a", workspace: "/srv/owner/project" }]);
@@ -10382,6 +10462,7 @@ test("a remote directory creation whose controller lost creation support sends n
   try {
     await selectCreateDirectory(harness);
     peer.createWorkspaceSupported = false; // the live channel no longer negotiated it
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createTargets, [], "never sent, and never sent without the intent");
@@ -10423,6 +10504,7 @@ test("a creation-support change retires an in-flight remote directory creation e
     await selectCreateDirectory(harness);
     let release: (() => void) | undefined;
     peer.createGate = new Promise<void>((resolve) => { release = resolve; });
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createProofs, [true]);
@@ -10453,6 +10535,7 @@ test("a row observed before the started reply is never described as awaiting its
   try {
     let release: (() => void) | undefined;
     peer.createGate = new Promise<void>((resolve) => { release = resolve; });
+    harness.terminal.emitInput(ENTER); // move to Create session
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.equal(peer.createTargets.length, 1);

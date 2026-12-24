@@ -177,8 +177,11 @@ function creatingHost(id = "lab-a", label = "Lab Alpha", overrides: Partial<Peer
   return peerHost(id, label, { createWorkspaceSupported: true, ...overrides });
 }
 
-/** From Path, one Shift+Tab reaches the Workspace selector drawn directly above it. */
+const CREATE_FOCUSED = `${">".padEnd(17)}[ Create session ]`;
+
+/** From Path or Create session, Shift+Tab reaches the Workspace selector drawn directly above Path. */
 function focusWorkspace(harness: Harness, cols = COLS, rows = ROWS): void {
+  if (paneTexts(harness, cols, rows).some((line) => /^> +\[ Create session \]/.test(line))) harness.send(SHIFT_TAB);
   harness.send(SHIFT_TAB);
   const texts = paneTexts(harness, cols, rows);
   assert.ok(texts[workspaceRow(texts)]?.startsWith("> Workspace"),
@@ -243,6 +246,7 @@ test("every New form opens on Use existing directory, drawn directly above the P
 test("Use existing directory keeps the exact Local create action", () => {
   const harness = newForm();
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{ type: "create", requestId: 1, workspace: "/workspace" }],
     "no createWorkspace, formGeneration, or renderToken travels for Use existing directory");
@@ -252,7 +256,7 @@ test("Use existing directory keeps the exact Local create action", () => {
 // Keyboard: the ring follows the drawn order; the editor's own keys are intact.
 // ---------------------------------------------------------------------------
 
-test("Shift+Tab walks Workspace then Host, Space and arrows cycle Workspace, and nothing reaches the hidden editor", () => {
+test("Shift+Tab walks Workspace, Host, then Create session; Space and arrows cycle Workspace, and nothing reaches the hidden editor", () => {
   const harness = newForm();
   harness.send("/draft");
   focusWorkspace(harness);
@@ -275,9 +279,12 @@ test("Shift+Tab walks Workspace then Host, Space and arrows cycle Workspace, and
   harness.send("\x1b[A"); // Up steps back
   assert.equal(paneTexts(harness)[row], workspaceChoice(DIRECTORY, true));
 
-  // Shift+Tab steps up to Host and then wraps to Path; Tab from Host walks down.
+  // Shift+Tab steps up to Host and then wraps through Create session to Path; Tab
+  // from Host walks down.
   harness.send(SHIFT_TAB);
   assert.ok(paneTexts(harness).includes(choiceRow("Host", "Local", true)));
+  harness.send(SHIFT_TAB);
+  assert.ok(paneTexts(harness).includes(CREATE_FOCUSED));
   harness.send(SHIFT_TAB);
   texts = paneTexts(harness);
   assert.equal(texts.some((line) => line.startsWith("> ") && !line.startsWith("> Path")), false, JSON.stringify(texts));
@@ -294,7 +301,7 @@ test("Shift+Tab walks Workspace then Host, Space and arrows cycle Workspace, and
   assert.deepEqual(harness.focusedActions(), [], "focus moves and cycles never submit anything");
 });
 
-test("with a Provider line Shift+Tab from Path walks Workspace, Provider, Host, then wraps to Path", () => {
+test("with a Provider line Shift+Tab from Path walks Workspace, Provider, Host, then wraps through Create session", () => {
   const harness = newForm({ nativeCliTargets: TARGETS });
   harness.send(SHIFT_TAB);
   assert.ok(paneTexts(harness).includes(workspaceChoice(EXISTING, true)));
@@ -302,6 +309,8 @@ test("with a Provider line Shift+Tab from Path walks Workspace, Provider, Host, 
   assert.ok(paneTexts(harness).includes(choiceRow("Provider", "Pi", true)));
   harness.send(SHIFT_TAB);
   assert.ok(paneTexts(harness).includes(choiceRow("Host", "Local", true)));
+  harness.send(SHIFT_TAB);
+  assert.ok(paneTexts(harness).includes(CREATE_FOCUSED));
   harness.send(SHIFT_TAB);
   assert.equal(paneTexts(harness).some((line) => line.startsWith("> ") && !line.startsWith("> Path")), false,
     "the ring returned to Path");
@@ -326,6 +335,7 @@ test("Local Create directory requires a written frame showing that choice", () =
   // Not yet written: the drawn creating frame has no receipt, so nothing is sent
   // and the request is never quietly sent as an ordinary create.
   void paneTexts(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   let texts = paneTexts(harness);
   assert.deepEqual(harness.focusedActions(), [], "an unwritten creating frame sends nothing");
@@ -426,6 +436,7 @@ test("only a supporting host offers the Workspace selector on a fresh form", () 
   assert.ok(texts.includes(choiceRow("Host", "Lab Alpha")), JSON.stringify(texts));
   assert.equal(workspaceRow(texts), -1, "an owner that never reported support (legacy) offers no selector");
   harness.send(SHIFT_TAB); // Host
+  harness.send(SHIFT_TAB); // Create session
   harness.send(SHIFT_TAB); // no selector to stop on: straight back to Path
   assert.equal(paneTexts(harness).some((line) => line.startsWith("> ") && !line.startsWith("> Path")), false,
     "the ring never stops on an absent selector");
@@ -456,6 +467,7 @@ test("changing Host keeps Create directory visible and clearable but blocks unsu
   // Submission refuses, and is never sent without the intent.
   harness.send("/srv/owner/new");
   settleNewForm(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   texts = paneTexts(harness);
   assert.deepEqual(harness.focusedActions(), [], "an unsupported Create directory sends nothing");
@@ -474,6 +486,7 @@ test("changing Host keeps Create directory visible and clearable but blocks unsu
   assert.ok(paneTexts(harness).some((line) => line.includes("/srv/owner/newx")),
     "the released focus belongs to Path again");
   settleNewForm(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const actions = harness.focusedActions();
   assert.equal(actions.length, 1);
@@ -499,6 +512,7 @@ test("only Create directory sends createWorkspace for remote Pi and native launc
     harness.send("/srv/owner/new");
     // Use existing directory first: the exact existing shapes.
     settleNewForm(harness);
+    harness.send(ENTER); // move to Create session
     harness.send(ENTER);
     let actions = harness.focusedActions();
     assert.equal(actions.length, 1, JSON.stringify(actions));
@@ -512,6 +526,7 @@ test("only Create directory sends createWorkspace for remote Pi and native launc
     settleNewForm(harness);
     const drawn = harness.controller.captureCreateFormPresentation();
     assert.equal(drawn?.createWorkspace, true);
+    harness.send(ENTER); // move to Create session
     harness.send(ENTER);
     actions = harness.focusedActions();
     assert.equal(actions.length, 1, JSON.stringify(actions));
@@ -540,6 +555,7 @@ test("a remote directory creation requires a written frame showing Create direct
   harness.send("/srv/owner/new");
   settleNewForm(harness); // the Use existing frame is written
   chooseCreateDirectory(harness); // re-renders: a new unwritten token for the creating frame
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), []);
   assert.ok(showsNotice(paneTexts(harness), CREATE_ON_PEER_UNWRITTEN_NOTICE));
@@ -567,6 +583,7 @@ test("a support change retires the written receipt even when it returns before a
   harness.controller.setPeerUiSnapshot(peerSnapshot([creatingHost()]));
   assert.equal(harness.controller.isCreateFormRenderCurrent(written.renderToken), false,
     "the frame written under the earlier observation is retired");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [], "nothing is sent from the retired receipt");
   assert.ok(showsNotice(paneTexts(harness), CREATE_ON_PEER_UNWRITTEN_NOTICE));
@@ -586,6 +603,7 @@ test("a support change fails an in-flight creating request as uncertain; an ordi
   chooseRemoteHost(harness, 1);
   harness.send("/srv/owner/plain");
   settleNewForm(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const ordinary = harness.focusedActions()[0] as Extract<SidebarAction, { type: "create-on-peer" }>;
   assert.equal(ordinary.type, "create-on-peer");
@@ -598,6 +616,7 @@ test("a support change fails an in-flight creating request as uncertain; an ordi
 
   chooseCreateDirectory(harness);
   settleNewForm(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const creating = harness.focusedActions()[0] as Extract<SidebarAction, { type: "create-on-peer" }>;
   assert.equal(creating.createWorkspace, true);
@@ -656,7 +675,7 @@ function budgetNewForm(): { harness: Harness; field: () => BudgetField } {
 
 // The smallest New form: header, Host, a three-row Path field, one status row,
 // and the one-row footer. One more row spares exactly the Workspace selector.
-const TIGHT_ROWS = 7;
+const TIGHT_ROWS = 8;
 
 test("the Workspace selector keeps the field width and yields to the status and footer", () => {
   const { harness, field } = budgetNewForm();
@@ -666,10 +685,11 @@ test("the Workspace selector keeps the field width and yields to the status and 
   assert.equal(before[row], workspaceChoice(EXISTING));
   assert.equal(field().budgets.at(-1)?.split("x")[0], `${87 - 17}`, "the field sits beside the label column");
   assert.equal(before.length, 47);
-  assert.ok(before.at(-1)!.includes("Enter create"));
+  assert.ok(before.at(-1)!.includes("Enter next"));
 
   // A real status plus a field that fills its whole budget still leaves the
   // selector, the status, and the footer drawn: the field only yields height.
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   harness.controller.failCreate(1, "workspace could not be opened");
   field().full = true; // the reopened field now fills its budget
@@ -683,7 +703,8 @@ test("the Workspace selector keeps the field width and yields to the status and 
   const tight = paneTexts(harness, 87, TIGHT_ROWS);
   assert.equal(workspaceRow(tight), -1, `a selector was drawn into a full pane: ${JSON.stringify(tight)}`);
   assert.ok(tight.some((line) => line.includes("! workspace could not be opened")));
-  assert.ok(tight.some((line) => line.startsWith("> Path           /workspace")), JSON.stringify(tight));
+  assert.ok(tight.some((line) => line.startsWith("  Path           /workspace")), JSON.stringify(tight));
+  assert.ok(tight.includes(CREATE_FOCUSED), "the button is never dropped for an optional selector");
   assert.equal(tight.length, TIGHT_ROWS);
   assert.ok(tight.at(-1)!.includes("Enter create"));
   const presentation = harness.controller.captureMousePresentation();
@@ -697,6 +718,7 @@ test("the Workspace selector keeps the field width and yields to the status and 
 test("hiding Workspace releases focus and prevents an unseen Create directory submission", () => {
   const { harness, field } = budgetNewForm();
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   harness.controller.failCreate(1, "workspace could not be opened"); // a status row now exists
   let texts = paneTexts(harness, 87, TIGHT_ROWS + 1);
@@ -716,7 +738,8 @@ test("hiding Workspace releases focus and prevents an unseen Create directory su
   assert.equal(field().getValue(), "/workspace ", "Space belongs to the Path editor");
   harness.send(SHIFT_TAB); // Path -> Host
   void paneTexts(harness, 87, TIGHT_ROWS);
-  harness.send(SHIFT_TAB); // Host: no drawn selector to stop on, so back to Path
+  harness.send(SHIFT_TAB); // Create session
+  harness.send(SHIFT_TAB); // no drawn selector to stop on, so back to Path
   texts = paneTexts(harness, 87, TIGHT_ROWS);
   assert.equal(texts.some((line) => line.startsWith("> ") && !line.startsWith("> Path")), false,
     `an undrawn selector took the focus ring: ${JSON.stringify(texts)}`);
@@ -728,6 +751,7 @@ test("hiding Workspace releases focus and prevents an unseen Create directory su
   assert.equal(Object.hasOwn(drawn!, "createWorkspace"), false, "the receipt records no drawn selector");
   assert.equal(harness.controller.settleCreateFormRender(drawn!.renderToken), true);
   harness.baseline = harness.actions.length;
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [], "an undrawn Create directory never submits, and never as ordinary");
   texts = paneTexts(harness, 87, TIGHT_ROWS);

@@ -76,10 +76,9 @@ import {
   captureStartIdentities,
   observeFreshStart,
   observeWorkspaceSubmitWitness,
-  requiresSecondWorkspaceEnter,
+  submitWorkspaceWithEnter,
   completeNewFormDrawn,
   nativeEditorBodyShowsCompletion,
-  type WorkspaceSubmitWitness,
 } from "./session-host-native-new-form-witness";
 import {
   NEW_FORM_PATH_LABEL,
@@ -2811,42 +2810,28 @@ export class MainPtyDriver {
     await this.clearWorkspaceField("the native `ctrl+c clear` action removes any retained Workspace draft");
     await this.writeAndWait(canonicalWorkspace, (text) => nativeEditorBodyShowsCompletion(text, canonicalWorkspace),
       "the explicit workspace is entered in the real native field");
-    // The one intended Enter is pressed, and the branch that may follow is
-    // chosen ONLY by a positive witness captured on the frame that matched it:
-    // the host's pending-create row, a fresh observer `session_start` for this
-    // exact workspace fenced against every identity already recorded, or the
-    // exact completed owned folder inside a complete New form. A repaint that
-    // merely lost the `> Path` row is never evidence of a submission, and
-    // no later transient frame is re-read to decide the branch.
-    const beforeFirstEnter = this.frameRevision;
+    // Every Enter after the first is chosen ONLY by a positive witness captured
+    // on the frame that matched it: the host's pending-create row, a fresh
+    // observer `session_start` for this exact workspace fenced against every
+    // identity already recorded, or the exact owned folder inside a complete New
+    // form. A repaint that merely lost the `> Path` row is never evidence of a
+    // submission, and no later transient frame is re-read to decide the branch.
     const preexistingStarts = captureStartIdentities(this.records());
-    this.pty.write(KEYS.enter);
-    let firstEnter: WorkspaceSubmitWitness<SessionRecord> | undefined;
-    await this.waitFrame((text) => {
-      const witness = observeWorkspaceSubmitWitness(text, {
+    await submitWorkspaceWithEnter({
+      observe: (text) => observeWorkspaceSubmitWitness(text, {
         completedPath: `${canonicalWorkspace}/`,
         freshStart: () => observeFreshStart(this.records(), {
           workspace: canonicalWorkspace,
           startType: "session_start",
           fence: preexistingStarts,
         }),
-      });
-      if (witness === undefined) return false;
-      firstEnter = witness; // the matched frame and record ARE the branch's evidence
-      return true;
-    },
-    "native Enter positively shows the completed owned folder in a complete New form, "
-      + "the host's pending-create row, or this workspace's fresh session_start",
-    beforeFirstEnter);
-    assert.ok(firstEnter !== undefined,
-      "the bounded frame wait resolves only once a positive New-form witness was captured");
-    if (requiresSecondWorkspaceEnter(firstEnter)) {
-      assert.ok(nativeEditorBodyShowsCompletion(firstEnter.frame, `${canonicalWorkspace}/`),
-        "first native Enter accepted the exact owned folder completion across the whole Editor body, not another path or an error");
-      // Exactly one further Enter, and only while the complete form still owns
-      // the field: a pending create or a fresh start never receives one.
-      await this.writeKeys(KEYS.enter, "a separate native Enter submits the accepted Workspace path");
-    }
+      }),
+      press: async (accept, description) => {
+        const beforeEnter = this.frameRevision;
+        this.pty.write(KEYS.enter);
+        await this.waitFrame(accept, description, beforeEnter);
+      },
+    });
     this.pendingWorkspace = canonicalWorkspace;
     this.submittedWorkspaces.add(canonicalWorkspace);
 

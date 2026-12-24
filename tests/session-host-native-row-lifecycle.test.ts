@@ -83,6 +83,7 @@ import {
   type RosterEntry,
   type SessionRecord,
 } from "./helpers/session-host-native-saved-main-harness";
+import { newFormCreateReady } from "./helpers/session-host-native-new-form-witness";
 import {
   assertPositivelyCreatedDirectory,
   captureSetupInventory,
@@ -382,6 +383,11 @@ async function submitWorkspaceOnlyNew(
   await driver.waitFrame((text) => workspaceOnlyNewFrame(text)
     && getWorkspaceFieldValue(text) === accepted,
   "the first genuine keystroke accepts the exact owned folder while New remains open", beforeCompletionEnter.frameRevision);
+
+  const beforeCreateFocus = driver.snapshot();
+  driver.pty.write(KEYS.enter);
+  await driver.waitFrame((text) => newFormCreateReady(text, accepted),
+    "Enter moves from the accepted folder to Create session without creating", beforeCreateFocus.frameRevision);
 
   const beforeSubmit = driver.snapshot();
   driver.pty.write(KEYS.enter);

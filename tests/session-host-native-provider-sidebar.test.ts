@@ -223,6 +223,7 @@ test("a host with no native target draws no Provider line and submits the unchan
     "without an offered target the New form keeps its exact pre-native layout");
 
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{ type: "create", requestId: 1, workspace: "/workspace" }],
     "an ordinary submission is byte-for-byte the existing local create action");
@@ -235,6 +236,7 @@ test("the Provider line offers Pi first and an ordinary submission still carries
     "the default choice is Pi, not the first offered native target");
 
   harness.send("/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{ type: "create", requestId: 1, workspace: "/workspace" }],
     "a default Pi submission keeps the exact existing action shape");
@@ -294,6 +296,7 @@ test("Shift+Tab walks Provider then Host, cycles the drawn choice, and Tab follo
   assert.equal(drawsSelector(texts, "Provider", "Codex CLI (default)", true), false);
   assert.equal(harness.focusedActions().length, 0, "cycling a provider emits no backend action by itself");
 
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{
     type: "create",
@@ -312,6 +315,7 @@ test("an explicit configured target travels unchanged as backend plus target id"
   harness.send(DOWN); // codex
   harness.send(DOWN); // external:review-box
   focusPath(harness); // Tab follows the drawn order back into the Path field
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{
     type: "create",
@@ -342,6 +346,7 @@ test("every New opening resets the provider to Pi", () => {
   assert.ok(texts.some((line) => /^> Path\s/u.test(line)),
     "the reopened form opens with the Path field focused");
   harness.baseline = harness.actions.length;
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{ type: "create", requestId: 1, workspace: "/keep" }],
     "the retained workspace draft still submits as plain Pi");
@@ -470,6 +475,7 @@ test("a native-less remote owner offers no native choice and keeps Pi-only behav
   harness.baseline = harness.actions.length;
   harness.send("/srv/app");
   settleNewForm(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   // This owner never advertised native targets, so the form drew no Provider line
   // for it at all: no native choice exists to make, and the submission stays the
@@ -522,6 +528,7 @@ test("a target the owner withdrew is refused instead of silently becoming Pi", (
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha", [])]));
   harness.baseline = harness.actions.length;
   settleNewForm(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const drawn = paneTexts(harness);
   assert.deepEqual(harness.focusedActions(), [],
@@ -562,6 +569,7 @@ test("an older owner's advertised named worker profile is never a remote NEW cho
   pi.baseline = pi.actions.length;
   pi.send("/srv/app");
   settleNewForm(pi);
+  pi.send(ENTER); // move to Create session
   pi.send(ENTER);
   const drawn = paneTexts(pi);
   assert.equal(selectorRowIndex(drawn, "Provider") < 0, true, JSON.stringify(drawn));
@@ -603,6 +611,7 @@ test("reconnecting the same owner run never revives a native provider choice", (
   const drawn = harness.controller.captureCreateFormPresentation();
   assert.ok(drawn !== undefined, "the drawn New form must be capturable");
   assert.equal(harness.controller.settleCreateFormRender(drawn!.renderToken), true);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const after = paneTexts(harness);
   assert.deepEqual(harness.focusedActions(), [],
@@ -627,6 +636,7 @@ test("a target withdrawn and then restored never revives a native provider choic
   const drawn = harness.controller.captureCreateFormPresentation();
   assert.ok(drawn !== undefined, "the drawn New form must be capturable");
   assert.equal(harness.controller.settleCreateFormRender(drawn!.renderToken), true);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const after = paneTexts(harness);
   assert.deepEqual(harness.focusedActions(), [],
@@ -649,6 +659,7 @@ test("a provider scope that moves after submission retires the in-flight native 
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha", catalog)]));
   chooseNativeOnOwner(harness);
   settleNewForm(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const actions = harness.focusedActions();
   assert.deepEqual(actions.map((action) => action.type), ["create-native-on-peer"],
@@ -684,6 +695,7 @@ test("a Provider line this pane suppressed never authorizes a native create", ()
   // footer may be displaced, so the provider control is what disappears from a
   // pane that still holds the native selection underneath.
   settleNewForm(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const first = harness.focusedActions();
   assert.deepEqual(first.map((action) => action.type), ["create-native-on-peer"],
@@ -719,6 +731,7 @@ test("a suppressed Provider line still submits the ordinary Pi remote create", (
   focusPath(harness); // Tab past the still-Pi Provider line into the Path field
   harness.send("/srv/app");
   settleNewForm(harness);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   const first = harness.focusedActions();
   assert.deepEqual(first.map((action) => action.type), ["create-on-peer"], JSON.stringify(first));
@@ -1047,6 +1060,7 @@ test("an owner that cannot create Pi still lets the operator select and submit i
     harness.send("/srv/app");
     settleNewForm(harness);
     harness.baseline = harness.actions.length;
+    harness.send(ENTER); // move to Create session
     harness.send(ENTER);
     const actions = harness.focusedActions();
     assert.deepEqual(actions.map((action) => action.type), ["create-native-on-peer"], `${gesture}: ${JSON.stringify(actions)}`);

@@ -1150,6 +1150,7 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     popupInput("\r");
     await signal.waitFor(() => text(popupPane).includes("Workspace"), 20_000, at("popup", "real host New form", popupPane));
     popupInput(`\x1b[200~${join(root, "work")}\x1b[201~`);
+    popupInput("\r"); // move to Create session
     popupInput("\r");
     await signal.waitForRecheck(() => (text(popupPane).includes("prg-native-question") || text(popupPane).includes("driven"))
       && readyForCopy(popupChild!), 30_000, at("popup", "real native Main with exact native-child startup/isolation", popupPane));

@@ -31,7 +31,7 @@ import {
 import {
   captureStartIdentities,
   observeWorkspaceSubmitWitness,
-  requiresSecondWorkspaceEnter,
+  requiresAnotherWorkspaceEnter,
   type StartIdentityFence,
 } from "./helpers/session-host-native-new-form-witness";
 
@@ -46,7 +46,9 @@ const OUTER_COLUMNS = 120;
 const ROSTER_COLUMNS = SIDEBAR_COLUMNS;
 const FORM_PANE_COLUMNS = OUTER_COLUMNS - NATIVE_PANE_START;
 /** The New form's Path footer and Local Host selector exactly as drawn (#857). */
-const NEW_FORM_FOOTER = " Tab complete · Shift+Tab previous · Enter create · Esc cancel";
+const NEW_FORM_FOOTER = " Tab complete · Shift+Tab previous · Enter next · Esc cancel";
+/** The Create session button drawn directly below the Path field (#1059). */
+const CREATE_ROW = "                 [ Create session ]";
 const LOCAL_HOST_ROW = "  Host           [ Local                      ]";
 const LEFT_ROSTER = ["  Saved conversations", "> New session", "  Quit host"];
 
@@ -74,7 +76,7 @@ function editorBox(fieldValue: string): string[] {
 /** A complete New form whose Path field draws `fieldValue`; `undefined` drops that field. */
 function newFormFrame(fieldValue: string | undefined, options: { readonly pending?: boolean } = {}): string {
   const pane = [" New session ", LOCAL_HOST_ROW, "  Workspace      [ Use existing directory     ]"];
-  if (fieldValue !== undefined) pane.push(...editorBox(fieldValue));
+  if (fieldValue !== undefined) pane.push(...editorBox(fieldValue), CREATE_ROW);
   if (options.pending === true) pane.push(" Starting (request 1) ");
   pane.push(NEW_FORM_FOOTER);
   return hostFrame(pane);
@@ -162,7 +164,7 @@ test("the launcher witness keeps the shared New-form branch positive in both dir
     freshStart: freshStartFor([], [ptySpawn()]),
   });
   assert.equal(started?.kind, "fresh-start");
-  assert.equal(requiresSecondWorkspaceEnter(started), false,
+  assert.equal(requiresAnotherWorkspaceEnter(started), false,
     "a start the launcher already reported never receives a further Enter");
 
   // The host's own pending-create row outranks a still-drawn completed form.
@@ -171,7 +173,7 @@ test("the launcher witness keeps the shared New-form branch positive in both dir
     freshStart: freshStartFor([], []),
   });
   assert.equal(pending?.kind, "pending-create");
-  assert.equal(requiresSecondWorkspaceEnter(pending), false);
+  assert.equal(requiresAnotherWorkspaceEnter(pending), false);
 
   // Only the exact completed owned folder in a completely drawn form — with the
   // public native Editor's own top and bottom rules drawn around it — authorises
@@ -180,7 +182,7 @@ test("the launcher witness keeps the shared New-form branch positive in both dir
     completedPath: COMPLETED,
     freshStart: freshStartFor([], []),
   });
-  assert.equal(requiresSecondWorkspaceEnter(completion), true);
+  assert.equal(requiresAnotherWorkspaceEnter(completion), true);
   assert.ok(completion !== undefined && completion.kind === "owned-folder-completion");
   assert.equal(completion.frame.includes(WORKSPACE_LABEL), true,
     "the witness carries the frame that proved the completion, never a later transient one");

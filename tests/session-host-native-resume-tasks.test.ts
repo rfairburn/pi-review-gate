@@ -90,6 +90,7 @@ import {
   workspaceOnlyNewFrame,
   type ProcessIncarnation,
 } from "./helpers/session-host-native-saved-main-harness";
+import { newFormCreateReady } from "./helpers/session-host-native-new-form-witness";
 import { SIDEBAR_COLUMNS, frameHeader, rosterCards, rosterTitleFor, rosterTitleMatches, sidebarPaneLines } from "./helpers/session-host-native-roster-witness";
 
 const RESUME_TASK_WORKER = join(process.cwd(), "tests", "fixtures", "session-host-native-resume-task-worker.cjs");
@@ -481,6 +482,11 @@ async function submitWorkspaceOnlyNew(
   await driver.waitFrame((text) => workspaceOnlyNewFrame(text)
     && getWorkspaceFieldValue(text) === accepted,
   "the first genuine keystroke accepts the exact native workspace completion", beforeCompletion.frameRevision);
+
+  const beforeCreateFocus = driver.snapshot();
+  driver.pty.write(KEYS.enter);
+  await driver.waitFrame((text) => newFormCreateReady(text, accepted),
+    "Enter moves from the accepted folder to Create session without creating", beforeCreateFocus.frameRevision);
 
   const beforeSubmit = driver.snapshot();
   driver.pty.write(KEYS.enter);

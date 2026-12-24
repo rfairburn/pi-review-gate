@@ -67,7 +67,7 @@ const MODES = {
 type Mode = keyof typeof MODES;
 const UNSUPPORTED_CLONE = `[ ${MODES.clone} (unsupported here)`;
 const PI_LANE_REFUSAL = "cannot start a Pi session";
-const LOCAL_PATH_FOOTER = " Tab complete · Shift+Tab previous · Enter create · Esc cancel";
+const LOCAL_PATH_FOOTER = " Tab complete · Shift+Tab previous · Enter next · Esc cancel";
 
 const REPO_URL = "https://example.com/team/repo.git";
 const TWO_ROW_URL = `https://example.com/${"a".repeat(80)}/tail.git`; // wraps to two rows at 87 columns
@@ -171,8 +171,10 @@ const workspaceRow = (texts: readonly string[]): number => rowOf(texts, /^[> ] (
 function focused(harness: Harness, cols = COLS, rows = ROWS): string {
   const marked = paneTexts(harness, cols, rows).filter((line) => line.startsWith("> "));
   assert.equal(marked.length, 1, `exactly one control is focused: ${JSON.stringify(marked)}`);
-  return marked[0]!.slice(2).split(/\s+/u)[0]!;
+  return marked[0]!.includes("[ Create session ]") ? "Create" : marked[0]!.slice(2).split(/\s+/u)[0]!;
 }
+
+const CREATE_BUTTON = `${" ".repeat(LEFT)}[ Create session ]`;
 
 /** Press `key` once per expected label, requiring the focus to land on each in turn. */
 function walk(harness: Harness, key: string, labels: readonly string[]): void {
@@ -247,17 +249,27 @@ function showsNotice(texts: readonly string[], fragment: string): boolean {
   return texts.join(" ").replace(/\s+/gu, " ").includes(fragment.slice(0, 30));
 }
 
-/** Press Enter and require exactly one create action. */
-function submitOne(harness: Harness): CreateAction {
+/**
+ * Enter through the remaining fields to Create session, then press it. Focus is
+ * read without rendering, so this never writes a frame the test did not.
+ */
+function pressCreate(harness: Harness): void {
+  const form = harness.controller as unknown as { readonly formCreateFocused: boolean };
+  for (let step = 0; step < 3 && !form.formCreateFocused; step += 1) harness.send(ENTER);
   harness.send(ENTER);
+}
+
+/** Press Create session and require exactly one create action. */
+function submitOne(harness: Harness): CreateAction {
+  pressCreate(harness);
   const actions = harness.focusedActions();
   assert.equal(actions.length, 1, `expected exactly one create: ${JSON.stringify(actions)}`);
   return actions[0] as CreateAction;
 }
 
-/** Press Enter and require that nothing is sent; optionally require the fixed refusal notice. */
+/** Press Create session and require that nothing is sent; optionally require the fixed refusal notice. */
 function assertRefused(harness: Harness, message: string, notice?: string, cols = COLS, rows = ROWS): void {
-  harness.send(ENTER);
+  pressCreate(harness);
   assert.deepEqual(harness.focusedActions(), [], message);
   if (notice === undefined) return;
   const texts = paneTexts(harness, cols, rows);
@@ -379,6 +391,7 @@ test("without the managed startup fact no clone row is drawn and the ordinary fo
   assert.equal(texts[modeRow(texts)], selector("Workspace", MODES.existing));
   assert.equal(urlRow(texts), -1);
   assert.equal(branchRow(texts), -1);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{ type: "create", requestId: 1, workspace: "/workspace" }],
     "an ordinary submission keeps the exact existing create action");
@@ -391,8 +404,8 @@ test("the approved layout at 87x20 and 84x23 draws selectors, shared rules, and 
     " New session", "",
     selector("Host", "Local"),
     selector("Workspace", MODES.existing),
-    "", rule(), fieldRow("Path", "", true), rule(),
-    ...blank(11),
+    "", rule(), fieldRow("Path", "", true), rule(), CREATE_BUTTON,
+    ...blank(10),
     LOCAL_PATH_FOOTER,
   ], "the initial focus is Path, below Host and Workspace");
   harness.send("/srv/repo");
@@ -407,8 +420,8 @@ test("the approved layout at 87x20 and 84x23 draws selectors, shared rules, and 
     "", rule(84),
     fieldRow("Repository", REPO_URL, true), rule(84),
     fieldRow("Branch/tag", "(default)"), rule(84),
-    fieldRow("Destination", "/srv/repo"), rule(84),
-    ...blank(10),
+    fieldRow("Destination", "/srv/repo"), rule(84), CREATE_BUTTON,
+    ...blank(9),
   ], "Clone draws Repository, Branch/tag and Destination with one shared rule between each");
   harness.send(TAB);
   assert.equal(paneTexts(harness)[8], fieldRow("Branch/tag", "(default)", true), "the focused empty branch shows the placeholder");
@@ -431,7 +444,7 @@ test("Shift+Tab follows the drawn order and wraps; selectors keep the focus; Tab
   assert.equal(focused(harness), "Path");
   harness.send(TAB);
   assert.equal(focused(harness), "Path", "a local Path keeps native Tab completion");
-  walk(harness, SHIFT_TAB, ["Workspace", "Provider", "Host", "Path"]);
+  walk(harness, SHIFT_TAB, ["Workspace", "Provider", "Host", "Create", "Path"]);
   harness.send(SHIFT_TAB);
   for (const [key, mode] of [[DOWN, "directory"], [DOWN, "clone"], [UP, "directory"], [SPACE, "clone"]] as const) {
     harness.send(key);
@@ -441,7 +454,7 @@ test("Shift+Tab follows the drawn order and wraps; selectors keep the focus; Tab
   walk(harness, TAB, ["Repository", "Branch/tag", "Destination"]);
   harness.send(TAB);
   assert.equal(focused(harness), "Destination", "a local Destination keeps native Tab completion too");
-  walk(harness, SHIFT_TAB, ["Branch/tag", "Repository", "Workspace", "Provider", "Host", "Destination"]);
+  walk(harness, SHIFT_TAB, ["Branch/tag", "Repository", "Workspace", "Provider", "Host", "Create", "Destination"]);
   walk(harness, SHIFT_TAB, ["Branch/tag", "Repository", "Workspace"]);
   walk(harness, ESC, ["Destination"]); // Esc from a selector returns to the path field
   walk(harness, SHIFT_TAB, ["Branch/tag", "Repository", "Workspace", "Provider"]);
@@ -649,7 +662,7 @@ for (const { name, url, rows, paste } of FULLY_DRAWN) {
     assert.equal(shownUrl(texts), url, `the whole URL must sit on the written pane: ${JSON.stringify(texts)}`);
     assert.ok(branchRow(texts) > urlRow(texts), `the branch row keeps its place below the full URL: ${JSON.stringify(texts)}`);
     assert.ok(workspaceRow(texts) > branchRow(texts), "the destination row stays visible below the clone rows");
-    assert.ok(texts.some((line) => line.includes("create")), "the submit hints stay visible");
+    assert.ok(texts.some((line) => line.includes("Enter next")), "the submit hints stay visible");
     assert.deepEqual(settleNewForm(harness, COLS, rows).createWorkspace, { clone: { url } },
       "the fully drawn URL certifies exactly");
     assert.deepEqual(submitOne(harness).createWorkspace, { clone: { url } }, "the complete drawn value travels");
@@ -730,7 +743,7 @@ function budgetClone(branch?: string): { harness: Harness } {
 }
 
 // Short panes: a status row plus this height leaves the selector and URL but no branch row.
-const SHORT_ROWS = 9;
+const SHORT_ROWS = 10;
 
 test("a clone choice whose field rows this pane cannot fit is never submitted", () => {
   const { harness } = budgetClone();
@@ -763,13 +776,13 @@ test("a pending status row that hides the branch row still settles the owner rep
 
 test("a zero-row budget hides the URL row, keeps the footer, and releases its focus", () => {
   const harness = localClone();
-  const texts = paneTexts(harness, COLS, 7); // the selector fits; no clone field row is left
+  const texts = paneTexts(harness, COLS, 8); // the selector fits; no clone field row is left
   assert.ok(modeRow(texts) > 0, JSON.stringify(texts));
-  assert.ok(texts.some((line) => line.includes("create")), "the submit footer survives");
+  assert.ok(texts.some((line) => line.includes("Enter next")), "the submit footer survives");
   assert.equal(urlRow(texts), -1, "no URL row is drawn on a zero-row budget");
   // The hidden field released the keyboard in the same render: typing edits the destination.
   harness.send("X");
-  const after = paneTexts(harness, COLS, 7);
+  const after = paneTexts(harness, COLS, 8);
   assert.equal(after[workspaceRow(after)], fieldRow("Destination", "/srv/repoX", true), JSON.stringify(after));
 });
 
@@ -1203,6 +1216,7 @@ test("an early provider refusal from the Workspace row leaves that row ready for
   void paneTexts(harness);
   assertRefused(harness, "the refusal sends nothing", PI_LANE_REFUSAL);
   // The SAME Destination row must still accept edits...
+  harness.send(SHIFT_TAB);
   harness.send("Z");
   const texts = paneTexts(harness);
   assert.equal(texts[workspaceRow(texts)], fieldRow("Destination", "/srv/owner/newZ", true),

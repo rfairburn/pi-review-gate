@@ -70,12 +70,10 @@ import { isCompleteMainFocusedRoster } from "./session-host-native-row-lifecycle
 import {
   captureStartIdentities,
   completeNewFormDrawn,
-  newFormPendingCreateDrawn,
   observeFreshStart,
   observeWorkspaceSubmitWitness,
-  requiresSecondWorkspaceEnter,
+  submitWorkspaceWithEnter,
   type StartIdentityFence,
-  type WorkspaceSubmitWitness,
 } from "./session-host-native-new-form-witness";
 import {
   NEW_FORM_PATH_LABEL,
@@ -1161,44 +1159,27 @@ export class PosixLauncherPtyDriver {
         }
       });
     const acceptedPath = `${canonicalWorkspace}/`;
-    // Whether this one Enter already took the New submission or only accepted
-    // the field's exact owned-folder completion is decided ONLY by a positive
-    // witness captured on the frame that matched it: the host's own
+    // Whether an Enter took the New submission, reached Create session, or only
+    // accepted the field's exact owned-folder completion is decided ONLY by a
+    // positive witness captured on the frame that matched it: the host's own
     // pending-create row, a start this launcher run reported for this exact
     // workspace fenced against every native-observer and public-PTY-spawn
-    // identity recorded before the keystroke, or the exact completed owned
-    // folder inside a completely drawn New form. A repaint that merely lost the
-    // `> Path` row proves nothing, and no later transient frame is
-    // re-read to choose the branch, so the one intended second Enter is never
-    // skipped and never sent into a child that has taken input ownership.
-    const beforeFirstEnter = this.frameRevision;
+    // identity recorded before the keystroke, or the exact owned folder inside a
+    // completely drawn New form. A repaint that merely lost the `> Path` row
+    // proves nothing, and no later transient frame is re-read to choose the
+    // branch, so a needed Enter is never skipped and none is ever sent into a
+    // child that has taken input ownership.
     const preexistingStarts = captureStartIdentities([...this.records(), ...this.ptyRecords()]);
     const freshStart = () => observePosixLauncherFreshStart(this.records(), this.ptyRecords(),
       { workspace: canonicalWorkspace, fence: preexistingStarts });
-    this.write(KEYS.enter, "accept workspace completion or submit");
-    let firstEnter: WorkspaceSubmitWitness<PosixLauncherStartRecord> | undefined;
-    await this.waitFrame((frame) => {
-      const witness = observeWorkspaceSubmitWitness(frame, { completedPath: acceptedPath, freshStart });
-      if (witness === undefined) return false;
-      firstEnter = witness; // the matched frame and record ARE the branch's evidence
-      return true;
-    },
-    "first native Enter positively shows the completed owned folder in a complete New form, "
-      + "the host's pending-create row, or this workspace's fresh launcher start",
-    beforeFirstEnter);
-    assert.ok(firstEnter !== undefined,
-      "the bounded frame wait resolves only once a positive New-form witness was captured");
-    if (requiresSecondWorkspaceEnter(firstEnter)) {
-      // Exactly one further Enter, and only while the complete form still owns
-      // the field: a pending create or a fresh start never receives one.
-      assert.ok(borderedEditorContentMatches(firstEnter.frame, NEW_FORM_PATH_LABEL, acceptedPath),
-        "the accepted completion fills the complete visible public Editor content body with that exact path");
-      const beforeSecondEnter = this.frameRevision;
-      this.write(KEYS.enter, "submit the accepted exact workspace");
-      await this.waitFrame((frame) => newFormPendingCreateDrawn(frame) || freshStart() !== undefined,
-        "a separate native Enter positively draws the host's pending-create row or reports this workspace's fresh launcher start",
-        beforeSecondEnter);
-    }
+    await submitWorkspaceWithEnter({
+      observe: (frame) => observeWorkspaceSubmitWitness(frame, { completedPath: acceptedPath, freshStart }),
+      press: async (accept, description) => {
+        const beforeEnter = this.frameRevision;
+        this.write(KEYS.enter, "accept the workspace, reach Create session, or create");
+        await this.waitFrame(accept, description, beforeEnter);
+      },
+    });
 
     // Retain the kernel incarnation from the original public PTY spawn receipt,
     // before accepting native binding/readiness evidence from session_start.

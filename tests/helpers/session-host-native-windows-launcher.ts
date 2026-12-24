@@ -58,7 +58,7 @@ import {
   windowsQuitConfirmationFrameMatches,
   newFormPathRowDrawn,
 } from "./session-host-native-windows-contracts";
-import { completeNewFormDrawn } from "./session-host-native-new-form-witness";
+import { completeNewFormDrawn, newFormCreateReady } from "./session-host-native-new-form-witness";
 import {
   ChangeSignal,
   NATIVE_OBSERVER_FIXTURE,
@@ -1224,7 +1224,7 @@ export class LauncherPtyDriver {
       try {
         requireFolderCompletedObservation(classifyFirstWorkspaceEnter(frame, expectedCompletions));
         // Only a complete, settled form (no completion menu open) authorises
-        // the later second Enter.
+        // the later Enters.
         return completeNewFormDrawn(frame);
       } catch {
         return false;
@@ -1237,13 +1237,17 @@ export class LauncherPtyDriver {
     assert.equal(this.records().some((record) => record.type === "session_start"
       && samePath(record.cwd ?? "", canonicalWorkspace)), false,
     `${label} completion acceptance is not mistaken for a New submission`);
-    const beforeSubmit = this.frameRevision;
+    const beforeCreateFocus = this.frameRevision;
     assert.ok(this.currentText().includes(NEW_FORM_PATH_PREFIX), `${label} form remains open after folder completion`);
     assert.ok(borderedEditorContentMatches(this.currentText(), NEW_FORM_PATH_LABEL, acceptedPath),
-      `${label} second Enter is authorized only while the accepted exact path remains in the visible Editor body`);
+      `${label} the next Enter is authorized only while the accepted exact path remains in the visible Editor body`);
+    this.write(WINDOWS_KEYS.enter, "move to Create session");
+    await this.waitFrame((frame) => newFormCreateReady(frame, acceptedPath),
+      "Enter moves from the accepted directory to Create session", beforeCreateFocus);
+    const beforeSubmit = this.frameRevision;
     this.write(WINDOWS_KEYS.enter, "submit accepted workspace");
     await this.waitFrame((frame) => frame.includes("Starting (request ") || !newFormPathRowDrawn(frame),
-      "distinct second Enter submits the accepted directory", beforeSubmit);
+      "a distinct Enter on Create session submits the accepted directory", beforeSubmit);
     const afterFirstEnter = this.currentText();
     assert.ok(afterFirstEnter.includes("Starting (request ") || !newFormPathRowDrawn(afterFirstEnter),
       `${label} New request reached its submitted/closed state before lifecycle ownership is claimed`);

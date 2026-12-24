@@ -185,8 +185,7 @@ import {
   newFormWorkspaceValue,
   observeFreshStart,
   observeWorkspaceSubmitWitness,
-  requiresSecondWorkspaceEnter,
-  type WorkspaceSubmitWitness,
+  submitWorkspaceWithEnter,
 } from "./helpers/session-host-native-new-form-witness";
 import { NEW_FORM_LABEL_COLUMNS, NEW_FORM_PATH_LABEL } from "./helpers/session-host-native-windows-contracts";
 import {
@@ -1213,21 +1212,17 @@ async function submitWorkspace(
   await driver.writeAndWait(workspace, (text) => nativeEditorBodyShowsCompletion(text, workspace),
     "the explicit workspace is entered in the real native field");
 
-  // Exactly the harness's two-step submit and nothing more: the first Enter
-  // submits or accepts the exact owned-folder completion, and only a complete
-  // New form whose field then holds the exact completed owned folder gets one
-  // further Enter. Every witness is positive and captured on the frame that
-  // matched it, and the fresh-start witness is this fixture's own journal,
-  // fenced against the identities already in it before this Enter. The journal
-  // record must be a POSITIVE interactive-TUI start with this target's expected
-  // argv: the owned Codex backend's earlier non-TTY `app-server` hello, and any
-  // other new PID, is structurally not a fresh-start witness.
-  const afterFirstEnter = driver.frameRevision;
+  // Exactly the harness's submit and nothing more: each further Enter needs a
+  // complete New form that holds the exact owned folder. Every witness is
+  // positive and captured on the frame that matched it, and the fresh-start
+  // witness is this fixture's own journal, fenced against the identities already
+  // in it before the first Enter. The journal record must be a POSITIVE
+  // interactive-TUI start with this target's expected argv: the owned Codex
+  // backend's earlier non-TTY `app-server` hello, and any other new PID, is
+  // structurally not a fresh-start witness.
   const preexistingStarts = captureStartIdentities(readJournal(journalFile));
-  driver.pty.write(KEYS.enter);
-  let firstEnter: WorkspaceSubmitWitness<FixtureRecord> | undefined;
-  await driver.waitFrame((text) => {
-    const witness = observeWorkspaceSubmitWitness(text, {
+  await submitWorkspaceWithEnter({
+    observe: (text) => observeWorkspaceSubmitWitness(text, {
       completedPath: `${workspace}/`,
       freshStart: () => observeFreshStart(interactiveTuiStarts(readJournal(journalFile), {
         workspace,
@@ -1237,21 +1232,13 @@ async function submitWorkspace(
         startType: "hello",
         fence: preexistingStarts,
       }),
-    });
-    if (witness === undefined) return false;
-    firstEnter = witness; // the matched frame and record ARE the branch's evidence
-    return true;
-  },
-  "native Enter positively shows the completed owned folder in a complete New form, "
-    + "the host's pending-create row, or this fixture's own fresh start report",
-  afterFirstEnter);
-  assert.ok(firstEnter !== undefined,
-    "the bounded frame wait resolves only once a positive New-form witness was captured");
-  if (requiresSecondWorkspaceEnter(firstEnter)) {
-    assert.ok(nativeEditorBodyShowsCompletion(firstEnter.frame, `${workspace}/`),
-      "first native Enter accepted the exact owned folder completion across the whole Editor body, not another path or an error");
-    await driver.writeKeys(KEYS.enter, "a separate native Enter submits the accepted Workspace path");
-  }
+    }),
+    press: async (accept, description) => {
+      const beforeEnter = driver.frameRevision;
+      driver.pty.write(KEYS.enter);
+      await driver.waitFrame(accept, description, beforeEnter);
+    },
+  });
 }
 
 /**

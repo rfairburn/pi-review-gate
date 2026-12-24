@@ -245,6 +245,7 @@ test("New cancel while creation is pending keeps the roster visible and the crea
   harness.send(ENTER); // New form
   assert.equal(harness.controller.focus, "form");
   harness.send("/pending/workspace");
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER); // submit -> create request 1, pendingCreate set
   const creates = harness.sinceActions().filter((action) => action.type === "create");
   assert.equal(creates.length, 1, "the submit emitted the create request");
@@ -342,8 +343,11 @@ test("a completion-dismissal Escape held through a completed create never hides 
   harness.send(ESC); // fresh press: the native field dismisses its list only
   assert.equal(harness.controller.focus, "form");
   assert.equal(field.cancelCalls, 0);
+  harness.send(ENTER); // move to Create session
   harness.send(ENTER); // submit -> create request 1
-  assert.equal(field.submitCalls, 1, "the form submitted the typed workspace");
+  assert.deepEqual(harness.actions.filter((action) => action.type === "create"),
+    [{ type: "create", requestId: 1, workspace: "/w" }], "the form submitted the typed workspace");
+  assert.equal(field.submitCalls, 0, "the form takes the submit key; the field never submits itself");
   harness.controller.completeCreate(1, "created-row"); // ownership transfers before the key is released
   assert.equal(harness.controller.focus, "main", "the completed New activates the created child");
   assert.equal(harness.controller.visible, true);

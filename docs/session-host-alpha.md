@@ -671,11 +671,11 @@ offering a kind: the selection stays while the host offers it; otherwise it beco
 created until you select a provider or another host. The form says when it changed the
 selection, and **Create session** always starts the provider the line shows. While the
 host has not said what it offers, because its check is still running, it is
-disconnected, or it has not listed its sessions since it connected, the selection stays, reads `(checking)`, and cannot be created. Each owner
-run is checked once: a check that fails, for example because the host is busy or its
-connection was lost meanwhile, offers no native kind and is not repeated until you choose
-another host and come back, reopen the form, or its owner restarts. A kind that is offered again later is not selected
-for you.
+disconnected, or its session list is not current, the selection stays, reads
+`(checking)`, and cannot be created. Each owner run is checked once: a check that fails,
+for example because the host is busy or its connection was lost meanwhile, offers no
+native kind and is not repeated until you choose another host and come back, reopen the
+form, or its owner restarts. A kind that is offered again later is not selected for you.
 
 The **Workspace** selector is drawn while the selected host supports directory
 creation or cloning, or while a non-default choice is selected. It cycles, in this
@@ -716,7 +716,8 @@ and **Path** when leaving it. Clicking inside a field's own text places the inse
 caret there (see
 [Clicking editable text places the caret](#clicking-editable-text-places-the-caret)).
 The **Provider** line appears when the host offers native targets, or while the
-selection is anything but a confirmed **Pi**, and there is room above the path editor. Keyboard and mouse navigation skip hidden controls.
+selection is anything but a confirmed **Pi**, and there is room above the path editor.
+Keyboard and mouse navigation skip hidden controls.
 Short panes drop spacing and extra rules first. If a repository or branch
 cannot be displayed in full, enlarge the pane before submitting. The Host line names
 **Local** every time the form opens: a Local submission asks for an explicit

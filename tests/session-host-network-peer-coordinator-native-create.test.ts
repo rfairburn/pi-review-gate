@@ -912,7 +912,7 @@ test("a refresh refuses while a create is in flight, and creates refuse while a 
 	assert.equal(reads, 2);
 	const refreshing = refresh(p.requester)(p.hostId);
 	await pollUntil(() => holdProbe !== null, "the refresh's publication probe is outstanding");
-	assert.deepEqual(await refresh(p.requester)(p.hostId), { kind: "not-sent", reason: "busy" }, "one refresh at a time");
+	const shared = refresh(p.requester)(p.hostId);
 	const target = { hostId: p.hostId, hostRunId: p.hostRunId, workspace: "/srv/b" };
 	assert.deepEqual(await controller.createSession(target, STILL_CURRENT), { kind: "not-sent", reason: "busy" });
 	assert.deepEqual(await controller.createNativeSession!({ ...target, backend: "claude", targetId: "claude" }, STILL_CURRENT),
@@ -921,6 +921,8 @@ test("a refresh refuses while a create is in flight, and creates refuse while a 
 		{ kind: "not-sent", reason: "busy" });
 	(holdProbe as unknown as (targets: readonly RemoteNativeCliTarget[]) => void)([CLAUDE_TARGET]);
 	assert.deepEqual(await refreshing, { kind: "refreshed", hostRunId: p.hostRunId });
+	assert.deepEqual(await shared, { kind: "refreshed", hostRunId: p.hostRunId });
+	assert.equal(reads, 3, "a second request shares the one refresh in flight");
 	assert.equal(p.nativeCalls.length, 1, "nothing was queued or replayed behind the refresh");
 	assert.deepEqual(p.piCalls, []);
 });

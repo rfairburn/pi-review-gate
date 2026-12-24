@@ -611,17 +611,19 @@ test("a selection outlives a dropped connection, a restarted owner, and a host t
 });
 
 test("after any sequence of availability changes the drawn provider follows the one rule and is what Create sends", () => {
-  type Offer = { readonly pi: boolean; readonly claude: boolean; readonly up: boolean; readonly run: string };
+  type Offer = { readonly pi: boolean; readonly claude: boolean; readonly up: boolean; readonly stale?: true; readonly run: string };
   const both: Offer = { pi: true, claude: true, up: true, run: "run-a" };
   const events: readonly (Offer | "answer" | "fail")[] = [
     both, { ...both, claude: false }, { ...both, pi: false }, { ...both, pi: false, claude: false },
-    { ...both, run: "run-b" }, { pi: false, claude: false, up: false, run: "run-a" }, "answer", "fail",
+    { ...both, run: "run-b" }, { pi: false, claude: false, up: false, run: "run-a" },
+    // A connected host between two roster observations: it still starts Pi and lists nothing.
+    { pi: true, claude: false, up: true, stale: true, run: "run-a" }, "answer", "fail",
   ];
   const described = (offer: Offer): PeerUiHost => host("lab-a", "Lab Alpha", {
     state: offer.up ? "connected" : "disconnected",
     createSupported: offer.pi,
     nativeCli: { supported: true, availability: "probed", targets: offer.claude ? PROBED.nativeCli!.targets : [] },
-    roster: { ...host("lab-a", "Lab Alpha").roster, state: offer.up ? "current" : "stale", hostRunId: offer.run },
+    roster: { ...host("lab-a", "Lab Alpha").roster, state: offer.up && !offer.stale ? "current" : "stale", hostRunId: offer.run },
   });
   const sequences = events.flatMap((a) => events.flatMap((b) => events.map((c) => [a, b, c])));
   for (const start of ["Claude", "Pi"] as const) {
@@ -636,10 +638,12 @@ test("after any sequence of availability changes the drawn provider follows the 
       let selected: "Claude" | "Pi" | "choose" = start;
       let asked = 0;
       const base = requests();
-      const claudeKnown = (): boolean => offer.up && check.state !== "pending";
-      const claudeOffered = (): boolean => offer.up && offer.claude && check.state === "answered" && check.run === offer.run;
+      const current = (): boolean => offer.up && !offer.stale;
+      const claudeKnown = (): boolean => check.state !== "pending"
+        && (current() || (offer.up && check.state === "failed" && check.run !== null));
+      const claudeOffered = (): boolean => current() && offer.claude && check.state === "answered" && check.run === offer.run;
       const apply = (): void => {
-        if (offer.up && check.state !== "pending" && check.run !== offer.run) {
+        if (current() && check.state !== "pending" && check.run !== offer.run) {
           check = { run: offer.run, state: "pending" };
           asked += 1;
         }
@@ -656,7 +660,9 @@ test("after any sequence of availability changes the drawn provider follows the 
           const pending = check.state === "pending";
           assert.equal(form.controller.settleNewFormNativeRefresh(request.refreshId,
             event === "answer" ? { kind: "remote", hostRunId: check.run! } : { kind: "unavailable" }), pending, name);
-          if (pending) check = { ...check, state: event === "answer" ? "answered" : "failed" };
+          // A check its connection cut short says nothing about any run.
+          if (pending) check = event === "answer" ? { ...check, state: "answered" }
+            : { run: offer.up && offer.run === check.run ? check.run : null, state: "failed" };
         }
         apply();
       }
@@ -717,6 +723,49 @@ test("a receipt from before the reset never creates Pi, even where no Provider l
   form.controller.render(form.cols, form.rows);
   form.send(ENTER, ENTER);
   assert.deepEqual(created(), []);
+});
+
+test("a check cut short by a lost connection is made again once the same run is back", () => {
+  const { form, answer, requests } = probedForm([host("lab-a", "Lab Alpha", PROBED)]);
+  form.focusHost().send(RIGHT);
+  const before = requests();
+  form.setHosts([host("lab-a", "Lab Alpha", { state: "disconnected", createSupported: false })]);
+  answer({ kind: "unavailable" });
+  assert.match(form.line("Provider"), /Claude Code \(default\) \(checking\)/u);
+  form.setHosts([host("lab-a", "Lab Alpha", PROBED)]);
+  assert.equal(requests(), before + 1);
+  answer({ kind: "remote", hostRunId: "run-a" });
+  assert.match(form.line("Provider"), /\[ Claude Code \(default\) +\]/u);
+});
+
+test("a check asked while the roster is between observations is answered by the run it finds", () => {
+  const { form, answer, requests, created } = probedForm([host("lab-a", "Lab Alpha", PROBED)]);
+  form.focusHost().send(RIGHT);
+  // The first check's own resync leaves the roster stale; the operator leaves and comes back meanwhile.
+  form.setHosts([host("lab-a", "Lab Alpha", { roster: { ...host("lab-a", "Lab Alpha").roster, state: "stale" } })]);
+  form.send(LEFT, RIGHT);
+  const before = requests();
+  form.setHosts([host("lab-a", "Lab Alpha", PROBED)]);
+  answer({ kind: "remote", hostRunId: "run-a" });
+  assert.equal(requests(), before, "no further check is needed");
+  assert.match(form.line("Provider"), /\[ Claude Code \(default\) +\]/u);
+  form.send(ESC);
+  form.settle();
+  form.send(ENTER, ENTER);
+  assert.equal(created()[0]?.type, "create-native-on-peer");
+});
+
+test("another error never swallows the news that the provider changed", () => {
+  const form = new Form([host("lab-a", "Lab Alpha", { createWorkspaceSupported: false })], { nativeCliTargets: TARGETS });
+  form.send("/srv/work");
+  form.focusHost().send(TAB, DOWN, TAB, DOWN); // Claude, Create directory
+  assert.match(form.line("Workspace"), /Create directory/u);
+  form.focusHost().send(RIGHT);
+  const text = (): string => form.texts().join(" ").replace(/\s+/gu, " ");
+  assert.match(text(), /! Lab Alpha cannot create a missing workspace directory/u);
+  form.send(TAB, DOWN);
+  assert.equal(form.line("Workspace"), "", "the default needs no line on this host");
+  assert.match(text(), /! Provider is now Pi: Claude Code \(default\) is not available on Lab Alpha/u);
 });
 
 test("a provider changed by key creates only from a form written with it", () => {

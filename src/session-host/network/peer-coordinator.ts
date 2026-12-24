@@ -971,9 +971,9 @@ interface DestinationRuntime {
 	 * Marker for the ONE native catalog refresh (an explicit resync of the current
 	 * viewer) in flight on this destination, or null. It holds no catalog: the
 	 * roster observation stays the only requester-side truth. While it is set no
-	 * create of any lane is submitted here, and no second refresh starts.
+	 * create of any lane is submitted here, and a second request shares its result.
 	 */
-	nativeRefresh: object | null;
+	nativeRefresh: Promise<PeerNativeTargetsRefreshResult> | null;
 }
 
 interface PendingConsent {
@@ -4505,7 +4505,7 @@ class OwnedPeerCoordinator implements
 	 * Admission requires a connected destination whose remembered pin equals the key
 	 * the live metadata channel proved and whose borrowed client still proves this
 	 * side's identity, an owner that negotiated BOTH the native lane and native
-	 * availability on that channel, no other refresh in flight, and no owner request
+	 * availability on that channel, and no owner request
 	 * outstanding on the viewer (a create of either lane or a prompted spawn above
 	 * all: the owner answers it only on the subscription it was made under). While a
 	 * refresh runs, every create on this destination is refused `busy`.
@@ -4546,16 +4546,29 @@ class OwnedPeerCoordinator implements
 		// probed, and a viewer that cannot state its outstanding work is not resynced.
 		if (!eligible) return { kind: "not-sent", reason: "capability-unsupported" };
 		if (typeof outstanding !== "boolean") return { kind: "not-sent", reason: "not-ready" };
-		if (runtime.nativeRefresh !== null || outstanding) return { kind: "not-sent", reason: "busy" };
-		const token = {};
-		runtime.nativeRefresh = token;
+		// One resync at a time: a request made meanwhile asks for exactly its result.
+		if (runtime.nativeRefresh !== null) return runtime.nativeRefresh;
+		if (outstanding) return { kind: "not-sent", reason: "busy" };
+		const refresh = Promise.resolve()
+			.then(() => this.#resyncNativeTargets(runtime, viewer, metadata, client, destinationEpoch));
+		runtime.nativeRefresh = refresh;
+		return refresh;
+	}
+
+	async #resyncNativeTargets(
+		runtime: DestinationRuntime,
+		viewer: NonNullable<DestinationRuntime["viewer"]>,
+		metadata: NonNullable<DestinationRuntime["channel"]>,
+		client: NonNullable<DestinationRuntime["client"]>,
+		destinationEpoch: number,
+	): Promise<PeerNativeTargetsRefreshResult> {
 		let projection: RosterBridgeProjection | null = null;
 		try {
 			projection = await viewer.resync();
 		} catch {
 			projection = null;
 		} finally {
-			if (runtime.nativeRefresh === token) runtime.nativeRefresh = null;
+			runtime.nativeRefresh = null;
 		}
 		if (!this.#protectedRequestFenceHolds(runtime, viewer, metadata, client, destinationEpoch)) {
 			// The destination was replaced, lost, re-pinned, or closed meanwhile: its

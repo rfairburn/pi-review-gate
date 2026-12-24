@@ -2032,17 +2032,6 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#setSavedPolicy(undefined);
   }
 
-  /**
-   * The live subscription ended: its advertised native catalog is no longer a set
-   * of choices this side may offer. Rows may stay as last-observed display facts;
-   * a target list is not one of them, because selecting it would address a run
-   * this side no longer observes.
-   */
-  #endNativeObservation(): void {
-    if (this.#projection.nativeCliTargets === null) return;
-    this.#setProjection({ state: this.#projection.state, reason: this.#projection.reason, nativeCliTargets: null });
-  }
-
   #setSavedPolicy(policy: OwnerSavedPolicy | undefined): void {
     const previous = this.#savedPolicy;
     if (previous === policy) return;
@@ -2768,21 +2757,17 @@ class ViewerBinding implements RosterBridgeViewer {
    */
   #beginRetirement(
     kind: "graceful" | "local-failure" | "owner-confirmed",
-    failure?: RosterBridgeViewerError,
-    reason?: RosterBridgeStalenessReason,
+    failure: RosterBridgeViewerError | undefined,
+    reason: RosterBridgeStalenessReason,
   ): Promise<void> {
     // Whatever path ends the subscription, its run is no longer observed here.
     this.#endSavedObservation();
     this.#endReviewSettingsObservation();
-    // Nor is its advertised native catalog: a target list belongs to one live
-    // complete observation, and a reconnect, resync, or run replacement must earn
-    // a fresh one from the owner rather than reusing the previous run's choices.
-    this.#endNativeObservation();
     if (this.#retirement !== null) return this.#retirement;
     if (this.#state !== "subscribed" || this.#subscriptionId === null) {
       this.#transfer = null;
       this.#clearTransferTimers();
-      if (reason !== undefined && this.#state !== "detached") this.#markNotCurrent(reason);
+      if (this.#state !== "detached") this.#markNotCurrent(reason);
       return Promise.resolve();
     }
     const subscriptionId = this.#subscriptionId;
@@ -2794,7 +2779,7 @@ class ViewerBinding implements RosterBridgeViewer {
     // The snapshot of a subscription being retired stops being authoritative the
     // moment the retirement starts, not when its acknowledgement arrives: the
     // window in between must never be presented as current.
-    if (reason !== undefined) this.#markNotCurrent(reason);
+    this.#markNotCurrent(reason);
     const pending = this.#firstSnapshot;
     this.#firstSnapshot = null;
     pending?.reject(failure ?? new RosterBridgeViewerError("stopped"));
@@ -3217,8 +3202,6 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#setSavedPolicy(undefined);
     this.#settleAllReviewSettings();
     this.#setReviewSettingsPolicy(undefined);
-    // A lost channel ends the native catalog too: its run is no longer observable.
-    this.#endNativeObservation();
     this.#transfer = null;
     this.#subscriptionId = null;
     this.#subscriptionRun = null;
@@ -3261,11 +3244,11 @@ class ViewerBinding implements RosterBridgeViewer {
       hostRunId: update.hostRunId ?? previous.hostRunId,
       revision: update.revision ?? previous.revision,
       subscriptionId: update.subscriptionId === undefined ? previous.subscriptionId : update.subscriptionId,
-      // `null` is a real value here (no catalog is observed), so only an omitted
-      // field keeps the previous one.
-      nativeCliTargets: update.nativeCliTargets === undefined
-        ? previous.nativeCliTargets
-        : update.nativeCliTargets,
+      // A native catalog belongs to one live complete observation. It ends in the
+      // same update that ends that observation, so a current projection without one
+      // always means the owner advertised none. Last-observed rows may stay.
+      nativeCliTargets: update.state !== "current" ? null
+        : update.nativeCliTargets === undefined ? previous.nativeCliTargets : update.nativeCliTargets,
       reason: update.reason,
     });
     this.#projection = next;

@@ -70,8 +70,8 @@ boundaries; [Development](development.md) owns verification commands.
   field moves on; `Enter` on **Create session**, or a click on it, creates the session.
   `Up`/`Down` cycle the focused selector (see [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions)).
   Click the **Provider** label to focus it or click its value to cycle.
-  The line appears when the host offers native targets, or while anything but **Pi**
-  is selected, and the pane has room
+  The line appears when the host offers native targets, or while the selection
+  is anything but a confirmed **Pi**, and the pane has room
   above the path editor. Hidden choices cannot be changed by keyboard or mouse.
 - Choosing a native provider for a connected destination needs that owner to advertise
   native kinds, to hold the native owner-create provider, and to describe its catalog as

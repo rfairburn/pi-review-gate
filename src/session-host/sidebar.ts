@@ -12130,7 +12130,7 @@ export class SidebarController {
     const host = this.newFormPeerHost();
     const check = this.newFormNativeCheck;
     if (host?.state === "connected" && host.roster.state === "current" && check !== undefined
-      && check.state !== "pending" && check.hostRunId !== host.roster.hostRunId) this.requestNewFormNativeRefresh();
+      && check.state !== "pending" && check.hostRunId !== (host.roster.hostRunId ?? null)) this.requestNewFormNativeRefresh();
     const offered = this.offeredNewFormProvider();
     if (offered === undefined && this.newFormProvider !== undefined && !this.newFormProvidersKnown()) return;
     const next = offered ?? (this.newFormPiOffered() ? NEW_FORM_PI_PROVIDER : undefined);

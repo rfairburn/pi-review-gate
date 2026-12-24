@@ -768,8 +768,9 @@ Genuine holes in the ledger withdraw exactly as described below.
   cannot be attributed to a child is not cleared by any one child's end.
   Claude records the message that asked a root question after the request's hook,
   one row per block. While that question is open, those rows leave the status
-  alone, so a close returns the row to running. A new root prompt in the
-  transcript that no hook reported still makes the foreground `unknown`.
+  alone, so a close returns the row to running. Model output after a confirmed
+  blocked `Stop` still ends the wait, because that turn is going on. A new root
+  prompt in the transcript that no hook reported makes the foreground `unknown`.
 - Tool activity is **type-only**: the current or last tool TYPE label, or
   `Working` / `Ready`. Arguments, results, and question content never enter state.
 - A turn is **at rest** only from the positively bound, persisted **root**

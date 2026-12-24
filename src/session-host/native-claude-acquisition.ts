@@ -158,8 +158,8 @@
  *    readMembershipChange}) still moves the
  *    counts; a positively observed NEW ROOT model row in that file withdraws the
  *    published foreground and activity to unknown — except while a root question
- *    is open, when such a row can only be the asking message landing late and
- *    contradicts nothing — and a later replacement or
+ *    is open, when such a row is the asking message landing late and contradicts
+ *    nothing unless it follows a confirmed blocked `Stop` — and a later replacement or
  *    truncation of the bound file withdraws the transcript-derived state. Rootness comes
  *    from closed structural metadata only — the persisted turn-record `type` plus
  *    an actual `message` object, refused for `isSidechain`, an agent id, or a row
@@ -4663,7 +4663,7 @@ export class NativeClaudeAcquisitionController {
           // a position, so it suppressed the foreground floor rather than risk
           // discarding a positive hook observation. That suppression is only ever
           // meant to cover the window this read just consumed: from here the file
-          // has a real size, so the floor becomes finite and a newer root row this
+          // has a real size, so the floor becomes finite and a newer root prompt this
           // run's hook lane never saw can end a published waiting state again.
           //
           // Only a window that actually consumed a whole record ends it. The
@@ -4686,10 +4686,12 @@ export class NativeClaudeAcquisitionController {
           // A root MODEL row shows no such thing. The provider writes one row per
           // content block and flushes them up to seconds after the question's own hook,
           // so the `thinking`, `text`, and sibling `tool_use` rows of the very message
-          // that asked land past that hook's floor. And no later message can exist yet:
-          // the model is not called again until the question has its result, whose row
-          // comes first and closes the request above. Reading those rows as newer work
-          // withdrew the turn behind the pause, unseen until the answer ended it (#1268).
+          // that asked land past that hook's floor. The model is not called again until
+          // the question has its result, and the provider writes that result's row first,
+          // so a later message normally finds the request already closed above. Reading
+          // the asking message as newer work withdrew the turn behind the pause, unseen
+          // until the answer ended it (#1268). If both the `Post*` hook and the result row
+          // are lost, the request stays pending until a new prompt or the turn's end.
           //
           // The exception is root model output after a Stop pass the reducer confirmed
           // as a blocking continuation: that turn is going on, so it ends the pause. It

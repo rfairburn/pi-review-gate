@@ -51,6 +51,8 @@ export interface RuntimeTaskHandle {
    * BEFORE any executor operation record exists, so the operation-record
    * fallback in `settleInterrupt` cannot see it. The launch rejection records
    * the diagnostic here and the interrupt consults it before that fallback.
+   * #1202: a review capture's Git child that never confirmed its exit is
+   * recorded here too, from a launch rejection or a settled worker result.
    */
   captureCloseUnconfirmed?: string;
 }

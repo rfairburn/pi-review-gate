@@ -75,6 +75,10 @@
         }
       ]
     },
+    "tests/background-controller-capture-close-unconfirmed.test.ts": {
+      "triage": "c",
+      "reason": "The real-worker cases hang Git through a POSIX wrapper and skip on win32. The injected-failure cases are platform-neutral and run in the Linux full suite."
+    },
     "tests/background-controller-interruption-merge.test.ts": {
       "triage": "c",
       "reason": "Cases needing proof of owned process-group shutdown skip on win32."

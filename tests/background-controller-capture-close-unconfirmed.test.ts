@@ -18,10 +18,10 @@
  * tests/wave-enumeration-cleanup.test.ts.
  */
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
   BackgroundExecutionController,
   type BackgroundExecutionGroup,
@@ -31,7 +31,9 @@ import { normalizeConfig } from "../src/config";
 import { createState } from "../src/state";
 import { transitionTaskState } from "../src/execution/task-state";
 import { WaveChildCloseUnconfirmedError } from "../src/execution/wave-repository";
-import { initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { killedChildUnconfirmed } from "../src/checkpoint/errors";
+import { initExecutorFixtureRepo, initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
+import { hangGit } from "./helpers/stuck-git";
 
 const CLOSE_DIAGNOSTIC
   = "git init --quiet was aborted but its close event was not observed within the 10000ms operation deadline; "
@@ -42,31 +44,33 @@ const CLOSE_DIAGNOSTIC
  * unconfirmed-close failure when the interrupt aborts it. It never dispatches an
  * executor, so no operation record — the fallback's only evidence — ever exists.
  */
-function captureCloseUnconfirmedRunner(started: string[]) {
+function captureCloseUnconfirmedRunner(started: string[], failure: Error = new WaveChildCloseUnconfirmedError(CLOSE_DIAGNOSTIC)) {
   return (_group: BackgroundExecutionGroup, task: BackgroundTaskRecord, abort: AbortController): Promise<void> => {
     started.push(task.taskId);
     transitionTaskState(task, "capturing");
     return new Promise<void>((_resolve, reject) => {
       abort.signal.addEventListener(
         "abort",
-        () => reject(new WaveChildCloseUnconfirmedError(CLOSE_DIAGNOSTIC)),
+        () => reject(failure),
         { once: true },
       );
     });
   };
 }
 
-function interruptConfig() {
+function interruptConfig(script = "throw new Error('must not run')", reviewed = false) {
   return normalizeConfig({
     enabled: true,
-    review: { activeReviewers: [] },
+    review: { activeReviewers: [], ...(reviewed ? { subtaskReviewers: [{ source: "external", id: "reviewer" }] } : {}) },
     externalAgents: {
+      reviewer: { adapter: "generic-cli", command: process.execPath, review: { args: ["-e", "throw new Error('must not review')"] } },
       never: {
         adapter: "run-as-binary",
         command: process.execPath,
-        execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", "throw new Error('must not run')"] },
+        execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", script] },
       },
     },
+    reviewCaptureTimeoutMs: 60_000,
     execution: {
       maxWorkers: 1,
       workerResources: { default: { selection: { source: "external", id: "never" }, maxConcurrent: 1 } },
@@ -146,4 +150,103 @@ test("#815 interrupt_with_merge fails and never merges when capture reports an u
     await controller.detach().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
   }
+});
+
+/** The existing failed-interrupt path: nothing is acknowledged, hidden or merged. */
+function assertInterruptUnconfirmed(task: BackgroundTaskRecord, instructionId: string): void {
+  const command = task.commands.find((candidate) => candidate.instructionId === instructionId)!;
+  assert.equal(command.status, "failed", JSON.stringify(command));
+  assert.equal(command.acknowledgedAt, undefined);
+  assert.match(command.error ?? "", /Writer quiescence was not verified: cleanup_unconfirmed: /);
+  assert.equal(task.error, command.error);
+  assert.equal(task.summary, command.error);
+  assert.doesNotMatch(task.activity.map((event) => event.message).join("\n"), /writer is quiesced|Writer quiesced/);
+  assert.equal(task.commands.some((candidate) => candidate.action === "force_merge"), false);
+}
+
+test("#1202 an interrupt is not acknowledged when a review capture's Git child never confirms its exit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-capture-close-interrupt-"));
+  const started: string[] = [];
+  const controller = new BackgroundExecutionController({
+    pi: {}, config: interruptConfig(), state: createState(), cwd: () => root,
+    lifecycleRunner: captureCloseUnconfirmedRunner(started, killedChildUnconfirmed("exit")),
+  });
+  try {
+    await initGitRepo(root);
+    const group = await controller.start([{ title: "stuck", instructions: "work", acceptanceCriteria: ["done"] }]);
+    const taskId = group.tasks[0]!.taskId;
+    await waitFor(() => started.includes(taskId));
+    const { tasks } = await controller.interrupt({
+      executionId: group.executionId, taskId, mode: "interrupt_with_merge", instructionId: "stop", actor: "model",
+    });
+    assertInterruptUnconfirmed(tasks[0]!, "stop");
+    assert.equal(tasks[0]!.state, "failed");
+  } finally {
+    await controller.shutdown().catch(() => undefined);
+    await controller.detach().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/** A real controller and worker whose review evidence hangs in one Git command. */
+async function stuckWorker(t: TestContext, word: string, stuck: boolean) {
+  const base = await mkdtemp(join(tmpdir(), "pi-review-stuck-git-")), root = join(base, "source");
+  await mkdir(root);
+  await initExecutorFixtureRepo(root);
+  const controller = new BackgroundExecutionController({
+    pi: {}, state: createState(), cwd: () => root,
+    config: interruptConfig("process.stdin.resume();process.stdin.on('end',()=>{require('node:fs').appendFileSync('draft.txt','work\\n');console.log(JSON.stringify({type:'assistant',text:'done'}))})", true),
+  });
+  t.after(async () => {
+    await controller.shutdown().catch(() => undefined);
+    await controller.detach().catch(() => undefined);
+    await rm(base, { recursive: true, force: true });
+  });
+  const { pids, bounds } = await hangGit(t, base, word, stuck);
+  return { root, controller, pids, bounds, hung: (count: number) => waitForAsync(async () => (await pids()).length === count) };
+}
+const posixOnly = { skip: process.platform === "win32", timeout: 60_000 };
+const work = [{ title: "stuck", instructions: "append to draft.txt", acceptanceCriteria: ["draft.txt grows"] }];
+
+for (const { kind, stage, word } of [
+  { kind: "inplace", stage: "launch baseline", word: "-co" },
+  { kind: "execute", stage: "base snapshot", word: "-co" },
+  { kind: "execute", stage: "review patch", word: "--full-index" },
+] as const) {
+  test(`#1202 interrupting a real ${kind} worker stuck in its ${stage} is reported as unconfirmed`, posixOnly, async (t) => {
+    const { root, controller, hung, bounds } = await stuckWorker(t, word, true);
+    const group = await controller.start(work, kind);
+    const taskId = group.tasks[0]!.taskId;
+    await hung(1);
+    const { tasks } = await controller.interrupt({
+      executionId: group.executionId, taskId, instructionId: "stop", actor: "model",
+      // In-place work has no checkpoint, so it accepts no merge.
+      mode: kind === "inplace" ? "interrupt_as_failure" : "interrupt_with_merge",
+    });
+    assertInterruptUnconfirmed(tasks[0]!, "stop");
+    assert.deepEqual(bounds, [60_000]);
+    await assert.rejects(readFile(join(root, "draft.txt")), "nothing landed");
+    if (stage !== "review patch") return;
+    // A continuation reports its own stuck review the same way.
+    await controller.continueTask({ executionId: group.executionId, taskId, instructions: "again", instructionId: "again", actor: "model" });
+    await hung(2);
+    const again = await controller.interrupt({
+      executionId: group.executionId, taskId, mode: "interrupt_with_merge", instructionId: "stop-again", actor: "model",
+    });
+    assertInterruptUnconfirmed(again.tasks[0]!, "stop-again");
+    await assert.rejects(readFile(join(root, "draft.txt")), "nothing landed");
+  });
+}
+
+test("#1202 interrupting a real in-place worker whose Git child exits is still acknowledged", posixOnly, async (t) => {
+  const { controller, hung } = await stuckWorker(t, "-co", false);
+  const group = await controller.start(work, "inplace");
+  const taskId = group.tasks[0]!.taskId;
+  await hung(1);
+  const { tasks } = await controller.interrupt({
+    executionId: group.executionId, taskId, mode: "interrupt_as_failure", instructionId: "stop", actor: "model",
+  });
+  assert.equal(tasks[0]!.commands.find((command) => command.instructionId === "stop")!.status, "acknowledged");
+  assert.equal(tasks[0]!.state, "interrupted");
+  assert.equal(tasks[0]!.error, undefined);
 });

@@ -167,6 +167,9 @@ export interface WaveWorkerLifecycleResult {
   model?: string;
   usage?: TokenUsage;
   error?: string;
+  /** A killed Git child never confirmed that it stopped, so this task's
+   * interruption must not be acknowledged as settled (#1202). */
+  cleanupUnconfirmed?: true;
   /** All review cycles that occurred. */
   reviewCycles: ReviewCycle[];
   /** The pinned worker ref (only for accepted or completed_unreviewed). */
@@ -1622,6 +1625,7 @@ export async function runWaveWorkerLifecycle(
           adapter: currentResult.adapter,
           model: currentResult.model,
           error: error instanceof Error ? error.message : "review_error",
+          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
           reviewCycles,
           artifactDir: resolvedArtifactDir,
         };

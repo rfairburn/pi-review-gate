@@ -133,6 +133,7 @@ import {
 } from "./subtask-notifications";
 import { notifyDispatchCards } from "./dispatch-cards";
 import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { isWaveChildCloseUnconfirmedError, readWaveCaptureRecord, waveCaptureEntryRejectionOf } from "./wave-repository";
 import { MAX_CLEANUP_REFUSALS } from "./native-session-refs";
 import { executeWaveLanding, planWaveLanding } from "./wave-landing";
@@ -4822,6 +4823,8 @@ export class BackgroundExecutionController {
    * a verified exit. A missing record means no executor operation started.
    */
   private async unverifiedWriterAfterInterrupt(group: BackgroundExecutionGroup, task: BackgroundTaskRecord): Promise<string | undefined> {
+    const captureCloseUnconfirmed = this.runtimes.get(task.taskId)?.captureCloseUnconfirmed;
+    if (captureCloseUnconfirmed) return captureCloseUnconfirmed;
     const artifactDir = this.durableArtifactDirOf(group, task);
     if (!artifactDir) return undefined;
     let record: OperationRecord;
@@ -6262,7 +6265,8 @@ export class BackgroundExecutionController {
     // live Git writer. `settleInterrupt` consults this on the exact runtime it is
     // awaiting, ahead of the executor operation-record fallback, which cannot
     // exist yet when capture itself failed.
-    const closeUnconfirmed = isWaveChildCloseUnconfirmedError(error);
+    // #1202: the same holds for a review capture's killed Git child.
+    const closeUnconfirmed = isWaveChildCloseUnconfirmedError(error) || isCleanupUnconfirmed(error);
     if (closeUnconfirmed) {
       const runtime = this.runtimes.get(task.taskId);
       if (runtime) runtime.captureCloseUnconfirmed = messageOf(error);

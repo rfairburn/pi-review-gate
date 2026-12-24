@@ -24,27 +24,28 @@ export async function settleReadOnlyChild<T>(running: PromiseWithChild<T>): Prom
   let bound: NodeJS.Timeout | undefined;
   let giveUp!: (error: Error) => void;
   const unconfirmed = new Promise<never>((_, reject) => { giveUp = reject; });
-  const startBound = (): void => {
-    bound ??= setTimeout(() => giveUp(killedChildUnconfirmed("exit")), KILLED_CHILD_SETTLE_MS);
+  // Every kill starts the bound, whoever sends it. `execFile` also kills for its
+  // own timeout and output limit, then stays pending until the child closes, so
+  // neither a rejection nor any other event reports that kill.
+  const kill = child.kill;
+  child.kill = (signal) => {
+    bound ??= setTimeout(() => giveUp(killedChildUnconfirmed(
+      child.exitCode === null && child.signalCode === null ? "exit" : "close")), KILLED_CHILD_SETTLE_MS);
+    return kill.call(child, signal);
   };
-  // `execFile` also kills for its own timeout and output limit. It then drops
-  // the pipes and stays pending until the child closes, so no rejection says so.
-  const onPipeClosed = (): void => { if (child.killed) startBound(); };
-  child.stdout?.once("close", onPipeClosed);
   try {
     return await Promise.race([running, unconfirmed]);
   } catch (error) {
     if (!isCleanupUnconfirmed(error)
       && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
       const exited = new Promise<void>((resolveExit) => { child.once("exit", () => resolveExit()); });
-      startBound();
       child.kill("SIGKILL");
       await Promise.race([exited, unconfirmed]);
     }
     throw error;
   } finally {
     clearTimeout(bound);
-    child.stdout?.removeListener("close", onPipeClosed);
+    child.kill = kill;
   }
 }
 

@@ -7,11 +7,11 @@
  * child stuck in uninterruptible I/O looks like from here.
  */
 import assert from "node:assert/strict";
-import { ChildProcess, execFileSync, type ChildProcessByStdio, type PromiseWithChild } from "node:child_process";
+import { execFileSync, type ChildProcess, type ChildProcessByStdio, type PromiseWithChild } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import type { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { settleReadOnlyChild } from "../src/capture";
@@ -20,6 +20,7 @@ import { normalizeConfig } from "../src/config";
 import { createInPlaceBaseline } from "../src/execution/inplace/basis";
 import { buildCandidateReviewPatch, collectGitDiffBounded } from "../src/execution/wave-commits";
 import { ReviewEvidenceCaptureFailure, acquireReviewWorkspaceSnapshot } from "../src/review-evidence";
+import { hangGit } from "./helpers/stuck-git";
 
 const BOUND = 60_000;
 
@@ -87,10 +88,9 @@ test("settleReadOnlyChild keeps the original interruption once the child exits, 
   assert.equal(await seen.outcome(), undefined);
   child.exit();
   assert.equal((await seen.outcome())?.error, interruption);
-  child.stdout.emit("close");
+  child.kill("SIGKILL");
   t.mock.timers.tick(BOUND);
-  assert.equal((await seen.outcome())?.error, interruption);
-  assert.equal(child.stdout.listenerCount("close"), 0);
+  assert.equal((await seen.outcome())?.error, interruption, "a later kill is no longer tracked");
 });
 
 test("settleReadOnlyChild bounds execFile's own kill, which stays pending until the child closes", async (t) => {
@@ -99,9 +99,13 @@ test("settleReadOnlyChild bounds execFile's own kill, which stays pending until 
   const seen = observe(settleReadOnlyChild(runningChild(child).running));
   t.mock.timers.tick(BOUND * 2);
   assert.equal(await seen.outcome(), undefined, "a running child that was not killed is not bounded here");
-  // execFile's timeout and output limit kill the child and drop its pipes.
-  child.kill("SIGTERM");
+  // The child may close its pipes and then hang while exiting, so the kill sent
+  // by execFile's timeout or output limit is the only thing left to observe.
   child.stdout.emit("close");
+  t.mock.timers.tick(BOUND * 2);
+  assert.equal(await seen.outcome(), undefined);
+  child.kill("SIGTERM");
+  assert.deepEqual(child.kills, ["SIGTERM"], "the original kill is still sent");
   await assertUnconfirmedExactlyAtBound(t, seen);
 });
 
@@ -189,46 +193,6 @@ async function repository(t: TestContext): Promise<Repository> {
   return { base, root, parent, candidate: git(root, "rev-parse", "HEAD") };
 }
 
-/**
- * Hang every `git` whose argv contains `word`. With `stuck`, killing it is
- * accepted but has no effect, and only the settlement bound is shortened; its
- * real length is asserted here and exercised by the scripted tests above. With
- * `flood`, the child first exceeds every output limit, so `execFile` kills it.
- */
-async function hangGit(t: TestContext, base: string, word: string, stuck: boolean, flood = false): Promise<{ pids: () => Promise<number[]>; bounds: number[] }> {
-  const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-  const bin = await mkdtemp(join(base, "bin-")), log = join(bin, "pids");
-  await writeFile(join(bin, "git"), [
-    "#!/bin/sh",
-    `for arg in "$@"; do if [ "$arg" = '${word}' ]; then echo $$ >> '${log}'; ${flood ? "head -c 9000000 /dev/zero; " : ""}exec sleep 25; fi; done`,
-    `exec '${real}' "$@"`,
-  ].join("\n"));
-  await chmod(join(bin, "git"), 0o755);
-  const path = process.env.PATH;
-  process.env.PATH = `${bin}${delimiter}${path ?? ""}`;
-  const pids = async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean).map(Number);
-  t.after(async () => {
-    process.env.PATH = path;
-    for (const pid of await pids()) { try { process.kill(pid, "SIGKILL"); } catch { /* already reaped */ } }
-  });
-  const bounds: number[] = [];
-  if (stuck) {
-    const kill = ChildProcess.prototype.kill;
-    t.mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess, signal?: NodeJS.Signals) {
-      if (!this.spawnargs.includes(word)) return kill.call(this, signal);
-      Object.assign(this, { killed: true });
-      return true;
-    });
-    const timeout = globalThis.setTimeout;
-    t.mock.method(globalThis, "setTimeout", ((run: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-      if (ms === 30_000 || !run.toString().includes("killedChildUnconfirmed")) return timeout(run, ms, ...args);
-      bounds.push(ms ?? 0);
-      return timeout(run, 30, ...args);
-    }) as typeof setTimeout);
-  }
-  return { pids, bounds };
-}
-
 const acquisitions: Array<{ name: string; word: string; acquire: (repo: Repository, signal?: AbortSignal) => Promise<unknown> }> = [
   { name: "workspace snapshot, prefix probe", word: "--show-prefix", acquire: ({ root }, signal) => acquireReviewWorkspaceSnapshot(root, config, signal) },
   { name: "workspace snapshot, file listing", word: "-co", acquire: ({ root }, signal) => acquireReviewWorkspaceSnapshot(root, config, signal) },
@@ -259,7 +223,7 @@ for (const { name, word, acquire } of acquisitions) {
       const repo = await repository(t);
       const { pids, bounds } = await hangGit(t, repo.base, word, true);
       const error = await interrupted(repo, pids, new Error("user cancelled"));
-      assert.equal((await pids()).length, 1, "the chosen Git child was reached, and no other work followed it");
+      assert.equal((await pids()).length, 1, "the chosen Git command ran once and was not repeated");
       assertUnconfirmed(error);
       assert.deepEqual(bounds, [BOUND]);
     });

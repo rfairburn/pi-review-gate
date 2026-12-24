@@ -52,6 +52,12 @@ class RosterBounds(
      * [createResultTimeoutMs]. Exceeding it is an unknown outcome, never a retry.
      */
     val cloneCreateResultTimeoutMs: Long = 360_000,
+    /**
+     * How long a requester waits for one `recover_result` (#922): the owner reopens
+     * the exact conversation before it answers. Exceeding it is an unknown outcome,
+     * never a retry.
+     */
+    val recoverResultTimeoutMs: Long = 90_000,
 ) {
     init {
         val values = longArrayOf(
@@ -59,7 +65,7 @@ class RosterBounds(
             maxCapabilities, maxCapabilityIdBytes, maxIdentifierBytes,
             helloTimeoutMs, handshakeTimeoutMs, snapshotStartTimeoutMs, transferIdleTimeoutMs,
             stopAckTimeoutMs, closeResultTimeoutMs, createResultTimeoutMs, renameResultTimeoutMs,
-            cloneCreateResultTimeoutMs,
+            cloneCreateResultTimeoutMs, recoverResultTimeoutMs,
         )
         // The source accepts a positive safe integer here, not any positive Long: an
         // unsafe ceiling would let the derived Saved frame count overflow.

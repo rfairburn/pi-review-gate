@@ -121,6 +121,9 @@ class ClientApplicationController private constructor(
     private val events = Channel<RegistryEvent>(Channel.UNLIMITED)
     private val operations = OperationCorrelation<OperationContext>()
     private val busyForms = mutableSetOf<UiActionProof>()
+    // Resume/Retry (#922): in-flight rows and the last outcome only. Rows, navigation,
+    // and selection change solely from the owner's next complete snapshot.
+    private val recoveries = SessionRecoveryTracker()
     private val addressEdit = AcceptedAddressEdit()
     fun cancelAddressEdit() { addressEdit.cancel() }
     private data class InputScope(val host: HostId, val selection: Long)
@@ -351,7 +354,7 @@ class ClientApplicationController private constructor(
             val roster = host.roster
             if (roster == null) host else host.copy(roster = roster.copy(rows = roster.rows.map { row ->
                 val generation = registryState.hosts.first { it.hostId == row.hostId }.generation
-                row.copy(selectProof = if (row.stale || route !is ClientRoute.Sessions || dialogs.hasModal || coverage != UiCoverage.NONE) null else proof(
+                row.copy(selectProof = if (row.stale || !row.terminalOpenable || route !is ClientRoute.Sessions || dialogs.hasModal || coverage != UiCoverage.NONE) null else proof(
                     listOf("row", generation, SessionCardOpenKey.of(row)), UiProofScreen.SESSION_CLOSE,
                     row.hostId, row.hostRunId, row.rowId,
                 ))
@@ -478,7 +481,7 @@ class ClientApplicationController private constructor(
                     host?.host?.label?.value ?: terminalHostLabel, host?.connection ?: HostConnectionState.DISCONNECTED,
                     host?.roster?.freshness, coverage, runtimeState.terminalInputAdmissionOpen && window?.inputReady() == true,
                     keyboard, extraKeys, modifiers, chooser,
-                    if (chooser) hosts.flatMap { it.rows }.filter { !it.stale }.associate { row ->
+                    if (chooser) hosts.flatMap { it.rows }.filter { !it.stale && it.terminalOpenable }.associate { row ->
                         SessionRowKey.of(row) to proof(listOf("chooser", SessionActionTarget.of(row),
                             registryState.hosts.first { it.hostId == row.hostId }.generation), UiProofScreen.SESSION_CLOSE,
                             row.hostId, row.hostRunId, row.rowId)
@@ -507,7 +510,7 @@ class ClientApplicationController private constructor(
                 })
             },
             if (failure == null) ClientStorageState.Healthy else ClientStorageState.Refused(failure),
-            window?.permissionObservation(), coverage, secondary,
+            window?.permissionObservation(), coverage, secondary, recoveries.state,
         )
         retireUnusedProofs(nextUi)
         state.value = nextUi
@@ -733,6 +736,55 @@ class ClientApplicationController private constructor(
             projection.rows.none { it.id == target.rowId }) return null
         return row
     }
+
+    /**
+     * Recover-only admission: [RecoverRowFence] over the drawn view, then the same
+     * check against the runtime's own facts, which may be one refresh ahead of it.
+     */
+    private fun recoverableRow(target: SessionActionTarget): RecoverRowAdmission.Admitted? {
+        val admitted = RecoverRowFence.current(state.value.hostState(target.hostId), target)
+            as? RecoverRowAdmission.Admitted ?: return null
+        val runtimeHost = runtime.hostState(target.hostId) ?: return null
+        val projection = runtimeHost.roster.projection
+        if (runtimeHost.lane != HostLanePhase.ATTACHED ||
+            runtimeHost.connectionGeneration != generation(target.hostId) ||
+            projection.state != RosterProjectionState.CURRENT ||
+            projection.hostRunId != target.hostRunId ||
+            projection.rows.none { it.id == target.rowId && it.recovery != null }) return null
+        return admitted
+    }
+
+    /**
+     * Send exactly one recover request for one drawn row (#922), or say that a stale tap
+     * sent nothing. A repeated tap while the row's request is unsettled is ignored.
+     */
+    private fun recover(target: SessionActionTarget) {
+        if (route !is ClientRoute.Sessions || dialogs.hasModal) return
+        val key = SessionRowKey(target.hostId, target.hostRunId, target.rowId)
+        if (key in recoveries.state.pending) return
+        val admitted = recoverableRow(target)
+        val gen = generation(target.hostId)
+        if (admitted == null || gen == null) {
+            recoveries.stale(target.drawnTitle)
+            return
+        }
+        recoveries.begin(key, admitted.recovery)
+        // The proof is the connection the tap was drawn on, not the button's committed
+        // frame: disabling the button redraws it before the write. The endpoint itself
+        // re-checks the run, row, and offer at the last instant before the write.
+        val connected = RosterUiProof {
+            val snapshot = hosts.snapshot.value
+            snapshot.ownsOrigin(target.hostId) && snapshot.hosts.any {
+                it.hostId == target.hostId && it.generation == gen && it.phase == HostConnectionPhase.CONNECTED
+            }
+        }
+        operation(OperationContext(target.hostId, gen, null, recover = target)) {
+            runtime.recoverSession(target.hostId, RosterRecoverCommand(target.hostRunId, target.rowId,
+                RosterSendProof.RowAction(gen, target.hostRunId, target.rowId, ui = connected)))
+        }
+    }
+    private fun endRecovery(target: SessionActionTarget, outcome: SessionRecoveryOutcome) =
+        recoveries.settle(SessionRowKey(target.hostId, target.hostRunId, target.rowId), target.drawnTitle, outcome)
 
     /**
      * Rename-only row admission: the stable owner triple plus the frozen native
@@ -1171,6 +1223,8 @@ class ClientApplicationController private constructor(
                         if (secondStage) frozen else null))
                 }
             }
+            is ClientIntent.RecoverSession -> recover(intent.target)
+            ClientIntent.DismissRecoveryNotice -> recoveries.dismissNotice()
             is ClientIntent.RequestSessionRename -> {
                 if (renameRow(intent.target) == null) return
                 dialogs = dialogs.copy(renameSession = RenameSessionDialog(intent.target, intent.target.currentName,
@@ -1341,11 +1395,12 @@ class ClientApplicationController private constructor(
         if (dialogs.hasModal || (!fromChooser && route !is ClientRoute.Sessions)) return
         val row = (if (fromChooser) currentRow(target) else currentSessionCardRow(target)) ?: return
         val expected = if (fromChooser) (route as? ClientRoute.Terminal)?.terminal?.chooserProofs?.get(SessionRowKey.of(row)) else row.selectProof
-        if (expected !== proof) return
+        if (expected !== proof || !row.terminalOpenable) return
         val frozen = FrozenAction.capture(proof) ?: return
         val gen = generation(target.hostId) ?: return
         val wanted = navigation.accept(RuntimeTarget(target.hostId, target.hostRunId, target.rowId), gen, frozen) ?: return
         // Admission happens BEFORE the source row/chooser leaves composition.
+        if (route is ClientRoute.Sessions) recoveries.dismissNotice()
         displayedContent = null
         establishedWanted.set(null)
         measuredWindow.set(false)
@@ -1363,6 +1418,8 @@ class ClientApplicationController private constructor(
     }
 
     private fun leave(next: ClientRoute) {
+        // The outcome was readable on the list being left; one that arrives elsewhere waits there.
+        if (route is ClientRoute.Sessions) recoveries.dismissNotice()
         displayedContent = null
         terminalRouteActive.set(false)
         measuredWindow.set(false)
@@ -1561,12 +1618,14 @@ class ClientApplicationController private constructor(
         val pickerEpoch: Long? = null, val savedResult: SavedResultTarget? = null,
         val deletion: AcceptedSavedDeletion? = null, val savedReadLifetime: AcceptedSavedDeletion? = null,
         val savedIntake: SavedReadFeedback.View? = null, val created: AcceptedCreateActivation? = null,
-        val rename: RenameSubmission? = null, val nativeRename: NativeRenameSubmission? = null)
+        val rename: RenameSubmission? = null, val nativeRename: NativeRenameSubmission? = null,
+        val recover: SessionActionTarget? = null)
 
     private fun operation(context: OperationContext, command: suspend () -> RosterOperationAdmission) {
         if (context.proof in busyForms || busyForms.size >= 64) {
             context.created?.let { cancelSubmittedCreate(it) }
             context.savedReadLifetime?.cancel()
+            context.recover?.let { endRecovery(it, SessionRecoveryOutcome.NOT_SENT) }
             report("Operation not submitted: busy")
             return
         }
@@ -1598,12 +1657,14 @@ class ClientApplicationController private constructor(
                     is RosterOperationAdmission.Refused -> {
                         captured.deletion?.cancel(); captured.savedReadLifetime?.cancel()
                         captured.created?.let { cancelSubmittedCreate(it) }
+                        captured.recover?.let { endRecovery(it, SessionRecoveryOutcome.of(admission.reason)) }
                         busyForms.remove(context.proof)
                         report("Operation not submitted: ${admission.reason.name}")
                     }
                     is RosterOperationAdmission.NotReached -> {
                         captured.deletion?.cancel(); captured.savedReadLifetime?.cancel()
                         captured.created?.let { cancelSubmittedCreate(it) }
+                        captured.recover?.let { endRecovery(it, SessionRecoveryOutcome.NOT_SENT) }
                         busyForms.remove(context.proof)
                         report("Operation not submitted: ${admission.reason.name}")
                     }
@@ -1629,6 +1690,8 @@ class ClientApplicationController private constructor(
     }
     private fun finishSettled(context: OperationContext, event: RosterClientEvent.OperationSettled, projectRead: Boolean) {
         busyForms.remove(context.proof)
+        // Before the route check below: a lost channel must still end the row's progress.
+        context.recover?.let { endRecovery(it, SessionRecoveryOutcome.of(event.result)) }
         val generationChanged = generation(context.host) != context.generation
         // A sent clone may have left files in the destination (#857). The in-form notice can
         // only stay on a form still bound to the submitted owner's CURRENT roster on
@@ -1911,6 +1974,13 @@ class ClientApplicationController private constructor(
             is RosterRequestResult.NotSent -> "not submitted: ${result.reason.name}"
             is RosterRequestResult.OwnerResult -> when (val outcome = result.outcome) {
                 is RosterOwnerOutcome.Close -> outcome.facts.wireName
+                is RosterOwnerOutcome.Recover -> when (outcome.facts) {
+                    is OwnerRecoverFacts.Reopened -> "owner reports reopened"
+                    OwnerRecoverFacts.Failed -> "failed"
+                    OwnerRecoverFacts.Refused -> "refused"
+                    OwnerRecoverFacts.Busy -> "busy"
+                    OwnerRecoverFacts.Unknown -> "outcome unknown"
+                }
                 is RosterOwnerOutcome.Rename -> outcome.facts.wireName
                 is RosterOwnerOutcome.NativeRename -> outcome.facts.wireName
                 is RosterOwnerOutcome.Create -> when (outcome.facts) {

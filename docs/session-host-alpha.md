@@ -1029,8 +1029,11 @@ remembered entry that cannot be freshly admitted — never saved, missing,
 ambiguous, replaced, unsafe, refused, workspace-changed, or never observed to
 have a conversation at all — is not restarted and is never replaced by a fresh
 session: it stays visible at its remembered roster position as a bounded error
-row with a truthful reason until it is deliberately removed. Such a row is never
-activatable: Enter on it refuses without moving input focus or changing the
+row with a truthful reason until it is deliberately removed. When its exact saved
+conversation is known, the card offers **Retry**, and the host also retries it in
+the background for a short time after startup (see
+[Restart restoration of native rows](native-sidebar-agents.md#restart-restoration-of-native-rows)).
+Otherwise Enter on it refuses without moving input focus or changing the
 active Main owner, so typing is never handed to a sibling session. The
 remembered identity is the last observed current authenticated native
 conversation, not the conversation the row originally launched with: a native
@@ -1279,9 +1282,10 @@ A native row is deliberately a plain provider child rather than a Pi child:
   that backend's normal native setup (see
   [Restart restoration of native rows](native-sidebar-agents.md#restart-restoration-of-native-rows)).
   A row that cannot be restored returns as `<Provider> (unavailable)`, never as a
-  Pi row or bound to an arbitrary provider conversation. Pi rename, Saved-picker
-  open, and exited-row resume do not apply to native rows. In a live native row,
-  resume happens through the provider's in-pane control.
+  Pi row or bound to an arbitrary provider conversation. A stopped or unavailable
+  native row with a known conversation offers the same **Resume** or **Retry** as a
+  Pi row. Pi rename and Saved-picker open do not apply to native rows. In a live
+  native row, resume happens through the provider's in-pane control.
 
 Provider-by-provider capability evidence and a safe owned staging tryout are on
 [Native Claude Code and Codex sessions](native-sidebar-agents.md).
@@ -2280,6 +2284,28 @@ persistence are unchanged. Remote New neither uses nor requires the separate
 prompted `roster-session-spawn-v1` exchange that `SessionSpawn` uses for a paired
 `host` (see [Starting and owning sessions](#starting-and-owning-sessions)); that
 exchange never implies blank or native New support.
+
+### Resume and Retry on a paired host's card
+
+A paired card offers **Resume** when its owner reports a stopped session it can
+reopen, and **Retry** when its owner could not restore the exact saved
+conversation. That includes a remembered session that has no process yet, which
+is listed as an unavailable card. Enter or a click sends the owner one request
+naming only its current run and that row. No conversation id, path, or keystroke
+is sent, and the viewer never decides eligibility.
+
+The owner checks the viewer's grant again, applies the same exact conversation,
+workspace, and ownership checks as its own card, and reopens the session in the
+same slot. Its own focus and selection do not change. A refused or failed request
+keeps the row and its saved conversation, and the owner's card states the reason.
+One request per row runs at a time. The viewer waits up to 90 seconds; after that,
+or after a lost connection, the outcome is reported as unknown, nothing is sent
+again, and the card shows the owner's next observation.
+
+Both hosts need `roster-recover-v1`. A viewer whose first message already names 16
+capabilities, the most an earlier owner accepts, offers this one through the
+protocol minor version instead, and uses it only when the owner acknowledges it.
+With an earlier owner or viewer the cards look and behave as before.
 
 ### Remote native create and provider names
 

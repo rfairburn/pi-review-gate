@@ -77,6 +77,9 @@ import {
   type PeerCloseResult,
   type PeerCoordinatorWithClose,
 } from "./network/peer-close";
+import type {
+  OwnerRecoverFacts, OwnerRecoverRequest, PeerRecoverController, PeerRecoverResult,
+} from "./network/peer-recover";
 import {
   findRemoteNativeCliTarget,
   isOwnerCreateFacts,
@@ -149,10 +152,12 @@ import {
   isDuplicateOwnedLaunchFailure,
   savedDeletionOwnedSessions,
   validateOwnedSavedSessionDeletion,
+  type OwningHostInventoryRow,
   type OwningHostInventorySnapshot,
   type OwningHostManager,
   type OwningHostService,
   type OwningHostServiceDependencies,
+  type RosterRowRecovery,
   type StartedNewSessionOutcome,
 } from "./owning-host-service";
 import {
@@ -202,6 +207,7 @@ import {
   listSavedSessions,
   searchSavedSessions,
   type ListSavedSessionsOptions,
+  createSavedCatalogFreshnessScope,
   type SavedCatalogFreshnessScope,
   type SavedSessionCatalog,
   type SavedSessionDeletionRefusalReason,
@@ -1239,11 +1245,11 @@ interface RosterRecord {
    */
   claudeTitle?: string;
   /**
-   * Memory only, never persisted: this run's startup restoration created this
-   * slot's current native row from its remembered conversation, so a settled
-   * exit before that conversation was proved is presented as unavailable.
+   * Memory only, never persisted: this run created this slot's current row to
+   * reopen its remembered conversation, so a settled exit before that
+   * conversation was proved is presented as unavailable.
    */
-  nativeRestoreAttempted?: boolean;
+  restoreAttempted?: boolean;
   /**
    * Memory only, never persisted (#953): this run's automatic restoration is
    * waiting for Claude to close the exact conversation its fresh, trusted
@@ -1255,6 +1261,19 @@ interface RosterRecord {
   restoreWaiting?: true;
   /** Bounded truthful reason this remembered conversation is not restorable. */
   unavailableReason?: string;
+  /**
+   * Memory only (#922): why the last Resume or Retry of this slot did not
+   * complete, kept while its stopped row is still the current one.
+   */
+  recoveryProblem?: string;
+}
+
+/** One Resume or Retry in flight for one row. */
+interface RowResumeAttempt {
+  readonly controller: AbortController;
+  /** A startup recheck, which any deliberate request may take over before it starts a child. */
+  readonly automatic: boolean;
+  spawned: boolean;
 }
 
 class MainFailure extends Error {
@@ -2254,7 +2273,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   // Exited-row restart (deliberate Enter): one attempt per old row id, a
   // per-request mapping for cancellation, and every task promise retained for
   // shutdown awaiting. The task map is the duplicate fence; the set is not.
-  const rowResumeTasks = new Map<string, { readonly controller: AbortController; spawned: boolean }>();
+  const rowResumeTasks = new Map<string, RowResumeAttempt>();
   const rowResumeTaskSet = new Set<Promise<void>>();
   const rowResumeRequests = new Map<number, { readonly oldId: string; readonly controller: AbortController }>();
   // Exited-row restart native readiness is event-driven only: the manager's
@@ -2263,9 +2282,16 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   // for exactly one replacement child id and removed on settlement.
   const rowReadinessWaiters = new Map<string, Set<(forced: RowResumeReadiness | undefined) => void>>();
   const deferredRowResumes = new Map<number, { readonly requestId: number; readonly id: string; readonly retryNative?: true }>();
-  // Automatic Retry timers by slot; their negative request ids never name a sidebar request.
-  const claudeAutoRetries = new Map<string, NodeJS.Timeout>();
-  let nextClaudeAutoRetryRequestId = -1;
+  // Automatic Retry timers by slot. A recovery no sidebar asked for (automatic or
+  // from a paired viewer) uses a negative request id, which never names a sidebar request.
+  const autoRetries = new Map<string, NodeJS.Timeout>();
+  let nextBackgroundRecoveryId = -1;
+  // Slot recovery reads the saved list in its own freshness scope, so it never
+  // makes an open Saved picker stale, and concurrent recoveries share one read.
+  const recoveryCatalogScope = createSavedCatalogFreshnessScope();
+  let recoveryCatalogRead: Promise<SavedSessionCatalog | undefined> | undefined;
+  const recoveryCatalogAbort = new AbortController();
+  let publishedRecovery = "[]";
   const deferredCreates = new Map<number, Extract<SidebarAction, { type: "create" }>>();
   /**
    * The frozen written-frame geometry of each checked Local create (#493) whose
@@ -2364,6 +2390,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // using the manager row id.
     rosterSlotIdFor: (rowId) => durableSlotForRow(rowId),
     rosterLabelFor: (view) => rosterRowLabel(view),
+    // #922: which stopped or unrestored row its own slot can reopen, and the
+    // remembered sessions no manager row stands for.
+    rosterRecoveryFor: (view) => {
+      const slotId = rowSlots.get(view.id);
+      const record = slotId === undefined ? undefined : roster.getLocal(slotId);
+      return record === undefined ? undefined : rowRecovery(record, view);
+    },
+    rosterUnavailableRows: (listedSlots) => unavailableInventoryRows(listedSlots),
   });
   let finishRun!: (status: number) => void;
   const runFinished = new Promise<number>((resolve) => { finishRun = resolve; });
@@ -2925,6 +2959,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // added, and `closeViewer` remains a display-surface retirement, never a
         // session close.
         closeOwnedSession,
+        // The exact-slot recovery provider (#922) follows the same rule.
+        recoverOwnedSession,
         // The owner-side rowless Create provider is handed over at construction
         // only, exactly like Close. It is the same seam the local New action uses
         // (`hostService.startNewSession`), so it needs no second manager, no selected
@@ -3930,7 +3966,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       lifecycle: "error",
       hasLiveProcess: false,
       unavailable: true,
-      ...(canRetryClaudeRestore(record) ? { retryNativeRestore: true } : {}),
+      ...(savedIdentity(record) !== undefined ? { retryNativeRestore: true } : {}),
       ...(record.backend === undefined ? {} : { backend: record.backend }),
       busy: null,
       pendingInput: null,
@@ -3940,8 +3976,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   }
 
   /**
-   * The presentation of one restored native row whose resume settled before its
-   * own run proved the remembered conversation (issue #277). It keeps the ACTUAL
+   * The presentation of one restored row whose resume settled before its own run
+   * proved the remembered conversation (issue #277). It keeps the ACTUAL
    * manager row id, so the existing Delete, activation, and settlement guards
    * still act on the real row and its owned resources; only the drawn state is
    * the bounded unavailable placeholder, with a fixed reason rather than any raw
@@ -3952,20 +3988,18 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     const backend = isNativeCliBackend(view.backend) ? view.backend : undefined;
     return {
       id: view.id,
-      label: backend === undefined ? view.label : sessionBackendDisplayLabel(backend),
+      label: backend === undefined ? record.name ?? view.label : sessionBackendDisplayLabel(backend),
       workspace: view.workspace.length > 0 ? view.workspace : record.workspace ?? "",
       agentDir: view.agentDir,
       lifecycle: "error",
       hasLiveProcess: false,
       unavailable: true,
-      ...(canRetryClaudeRestore(record) ? { retryNativeRestore: true } : {}),
+      ...(savedIdentity(record) !== undefined ? { retryNativeRestore: true } : {}),
       ...(backend === undefined ? {} : { backend }),
       busy: null,
       pendingInput: null,
       inputSurface: false,
-      activity: [record.unavailableReason ?? claudeRestoreReason(view.claudeRestoreProblem) ?? (backend === undefined
-        ? "This conversation could not be restored; it was not replaced"
-        : `This ${sessionBackendDisplayLabel(backend)} conversation could not be restored; it was not replaced`)],
+      activity: [unprovedRestoreReason(record, view)],
       nativeSession: null,
     };
   }
@@ -4127,24 +4161,82 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   }
 
   /**
-   * Whether one native row created by this run's startup restoration settled
-   * before its own run proved the remembered conversation (issue #277). Read at
+   * Whether one row created by this run to reopen its slot's conversation settled
+   * before its own run proved that conversation (issues #277 and #922). Read at
    * presentation time, never cached: a refused or failed resume whose process is
    * gone is unavailable, while a row still starting, alive, or waiting on the
    * provider's own authentication or trust prompt is never judged here, and a row
    * that proved its conversation and then exited is an ordinary exited row.
    */
-  function restoredNativeRowUnproved(record: RosterRecord, view: NativeInstanceView): boolean {
-    if (record.nativeRestoreAttempted !== true || !isNativeCliBackend(view.backend)) return false;
+  function restoredRowUnproved(record: RosterRecord, view: NativeInstanceView): boolean {
+    if (record.restoreAttempted !== true) return false;
     if (view.hasLiveProcess !== false || (view.lifecycle !== "exited" && view.lifecycle !== "error")) return false;
-    const owner = manager;
-    if (owner === undefined || typeof owner.hasProvedNativeConversation !== "function") return false;
-    return owner.hasProvedNativeConversation(view.id) !== true;
+    return rowProvedConversation(view) === false;
   }
 
-  function canRetryClaudeRestore(record: RosterRecord): boolean {
-    return record.backend === "claude" && isNativeConversationId(record.nativeConversationId)
-      && isNativeCliTargetId(record.nativeTargetId) && typeof record.workspace === "string";
+  /**
+   * Whether this row's own run proved the conversation it holds: the provider
+   * identity for Claude and Codex, Pi's own authenticated session report for Pi.
+   * Undefined when this manager cannot say.
+   */
+  function rowProvedConversation(view: NativeInstanceView): boolean | undefined {
+    if (!isNativeCliBackend(view.backend)) return (view.nativeSession ?? view.lastNativeSession ?? undefined) !== undefined;
+    return manager?.hasProvedNativeConversation?.(view.id);
+  }
+
+  /**
+   * The one saved conversation this slot can reopen, for every backend, or
+   * undefined when it remembers none exactly. A Pi conversation that was never
+   * saved has nothing to reopen; the catalog still decides everything else.
+   */
+  function savedIdentity(record: RosterRecord): string | undefined {
+    if (typeof record.workspace !== "string") return undefined;
+    if (isNativeCliBackend(record.backend)) {
+      return isNativeConversationId(record.nativeConversationId) && isNativeCliTargetId(record.nativeTargetId)
+        ? record.nativeConversationId : undefined;
+    }
+    return isValidNativeSessionId(record.sessionId) && record.persistence !== "unsaved" ? record.sessionId : undefined;
+  }
+
+  /** The exact-slot action a settled row offers and why its last attempt did not complete (#922). */
+  function rowRecovery(record: RosterRecord, view: NativeInstanceView): RosterRowRecovery | undefined {
+    const unproved = restoredRowUnproved(record, view);
+    if (!unproved && (view.lifecycle !== "exited" || view.hasLiveProcess !== false)) return undefined;
+    if (savedIdentity(record) === undefined) return undefined;
+    const reason = unproved ? unprovedRestoreReason(record, view) : record.recoveryProblem;
+    return { action: unproved ? "retry" : "resume", ...(reason === undefined ? {} : { reason }) };
+  }
+
+  function unprovedRestoreReason(record: RosterRecord, view: NativeInstanceView): string {
+    return record.unavailableReason ?? claudeRestoreReason(view.claudeRestoreProblem) ?? record.recoveryProblem
+      ?? (isNativeCliBackend(view.backend)
+        ? `This ${sessionBackendDisplayLabel(view.backend)} conversation could not be restored; it was not replaced`
+        : "This conversation could not be restored; it was not replaced");
+  }
+
+  /** Remembered sessions with no manager row that a viewer may ask this host to retry (#922). */
+  function unavailableInventoryRows(listedSlots: ReadonlySet<string>): OwningHostInventoryRow[] {
+    return roster.localRecords().flatMap((record) => {
+      if (listedSlots.has(record.slotId) || record.unavailableReason === undefined
+        || record.workspace === undefined || savedIdentity(record) === undefined) return [];
+      const item = toRosterErrorItem(record);
+      return [Object.freeze({
+        id: item.id,
+        label: item.label,
+        workspace: record.workspace,
+        agentDir: "",
+        lifecycle: "error" as const,
+        hasLiveProcess: false,
+        ...(record.backend === undefined ? {} : { backend: record.backend }),
+        busy: null,
+        pendingInput: null,
+        inputSurface: false,
+        activity: [...item.activity],
+        nativeSession: null,
+        rosterSlotId: record.slotId,
+        recovery: "retry" as const,
+      })];
+    });
   }
 
   function claudeRestoreReason(problem: NativeInstanceView["claudeRestoreProblem"]): string | undefined {
@@ -4172,7 +4264,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       if (view !== undefined) {
         if (emitted.has(view.id)) continue;
         emitted.add(view.id);
-        items.push(restoredNativeRowUnproved(record, view)
+        items.push(restoredRowUnproved(record, view)
           ? toUnprovedRestoreItem(record, view)
           : { ...toSidebarItem(view),
               label: rosterRowLabel(view),
@@ -4183,7 +4275,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
                 && view.lifecycle === "starting" && view.hasLiveProcess !== true
                 ? { restoreWaiting: true as const } : {}),
               ...(view.lifecycle === "exited" && view.hasLiveProcess === false
-              && canRetryClaudeRestore(record) ? { retryNativeRestore: true as const } : {}) });
+              && savedIdentity(record) !== undefined ? {
+                  retryNativeRestore: true as const,
+                  ...(record.recoveryProblem === undefined ? {} : { activity: [record.recoveryProblem] }),
+                } : {}) });
         continue;
       }
       if (record.rowId !== undefined || record.unavailableReason === undefined) continue;
@@ -4572,10 +4667,95 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       scheduleRedraw();
       return;
     }
+    cancelAutoRetry(slotId);
     roster.deleteLocal(slotId);
     if (rememberedActiveSlot === slotId) rememberedActiveSlot = undefined;
     syncRosterAndSchedule();
     reconcileLayout(true);
+  }
+
+  /**
+   * How one slot's remembered conversation may be reopened now, or why it may not.
+   * Startup restoration, automatic rechecks, and every deliberate Resume or Retry
+   * decide here, for every backend.
+   */
+  function decideSlotRestore(
+    entry: Pick<RosterRecord, "sessionId" | "workspace" | "persistence" | "backend" | "nativeTargetId"
+      | "nativeConversationId" | "claudeAttachLaunchId">,
+    catalog: SavedSessionCatalog | undefined,
+  ): { readonly createOptions: CreateInstanceOptions | undefined; readonly reason: string } {
+    let createOptions: CreateInstanceOptions | undefined;
+    let reason = "This conversation is unavailable";
+    const entrySessionId = entry.sessionId;
+    // A remembered native row (#277) is restarted only from its OWN remembered
+    // exact conversation UUID and its recorded workspace, with the launch target
+    // its remembered target id maps to (#493): its backend's default target —
+    // a remembered legacy `external:<id>` worker target deliberately restores
+    // as base Claude or base Codex, with no lookup of that old entry — re-proved
+    // against this host's CURRENT offered catalog. There is no provider file
+    // search, no newest-session adoption, and no Pi lookup; anything missing or
+    // refused stays a bounded unavailable placeholder and is never served as a
+    // Pi session or a fresh conversation.
+    if (isNativeCliBackend(entry.backend)) {
+      const provider = sessionBackendDisplayLabel(entry.backend);
+      const conversationId = entry.nativeConversationId;
+      const targetId = entry.nativeTargetId;
+      const restoreTargetId = nativeCliRestoreTargetId(entry.backend, targetId);
+      const workspace = canonicalExistingDirectory(entry.workspace);
+      if (conversationId === undefined || !isNativeConversationId(conversationId)) {
+        reason = `This remembered ${provider} session has no known conversation; it was not restarted`;
+      } else if (targetId === undefined || !isNativeCliTargetId(targetId)) {
+        reason = `This remembered ${provider} session has no known launch target; it was not restarted`;
+      } else if (nativeCliLaunch === undefined) {
+        reason = `This host cannot start ${provider} sessions; this conversation was not restarted`;
+      } else if (restoreTargetId === undefined
+        || findRemoteNativeCliTarget(definedNativeCliTargets(), entry.backend, restoreTargetId) === null) {
+        reason = `This conversation's ${provider} launch target is no longer configured; it was not restarted`;
+      } else if (workspace === undefined) {
+        reason = "This conversation's recorded workspace is unavailable; it was not restarted";
+      } else {
+        createOptions = {
+          workspace,
+          backend: entry.backend,
+          // Always explicit. The default target is the deliberate #493 mapping
+          // of the remembered id, never a fallback for a missing identity.
+          nativeCliTarget: restoreTargetId,
+          nativeResumeConversationId: conversationId,
+          ...(entry.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: entry.claudeAttachLaunchId }),
+        };
+      }
+      return { createOptions, reason };
+    }
+    // The remembered workspace is part of the contract: a conversation whose
+    // current header resolves elsewhere is never silently launched there.
+    const rememberedWorkspace = canonicalExistingDirectory(entry.workspace);
+    const matching = entrySessionId === undefined
+      ? []
+      : (catalog?.rows.filter((row) => row.id === entrySessionId) ?? []);
+    const row = matching[0];
+    if (entrySessionId === undefined) {
+      reason = "This remembered session never reported a conversation; it was not restarted";
+    } else if (catalog === undefined) {
+      reason = "The saved conversation list is unavailable; this conversation was not restarted";
+    } else if (matching.length > 1) {
+      reason = "More than one saved conversation matches this session; it was not restarted";
+    } else if (row === undefined) {
+      reason = catalog.issueCount !== 0
+        ? "The saved conversation list is incomplete; this conversation was not restarted"
+        : entry.persistence === "unsaved"
+          ? "This conversation was never saved to disk; it was not restarted"
+          : "This conversation is no longer saved to disk; it was not restarted";
+    } else {
+      const admitted = hostService.admitSavedConversation(catalog, row);
+      if (admitted.status === "refused") {
+        reason = `This conversation could not be revalidated: ${savedRefusalNotice(admitted.reason)}`;
+      } else if (rememberedWorkspace === undefined || rememberedWorkspace !== admitted.admission.workspace) {
+        reason = "This conversation's recorded workspace changed; it was not restarted";
+      } else {
+        createOptions = { workspace: admitted.admission.workspace, savedSession: admitted.admission };
+      }
+    }
+    return { createOptions, reason };
   }
 
   /**
@@ -4642,80 +4822,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     // each branded admission BEFORE any row is created: a later listing, a
     // catalog revision bump, or a concurrent user action can never invalidate an
     // admission half-way through restoration.
-    const decisions = remembered.map((entry) => {
-      let createOptions: CreateInstanceOptions | undefined;
-      let reason = "This conversation is unavailable";
-      const entrySessionId = entry.sessionId;
-      // A remembered native row (#277) is restarted only from its OWN remembered
-      // exact conversation UUID and its recorded workspace, with the launch target
-      // its remembered target id maps to (#493): its backend's default target —
-      // a remembered legacy `external:<id>` worker target deliberately restores
-      // as base Claude or base Codex, with no lookup of that old entry — re-proved
-      // against this host's CURRENT offered catalog. There is no provider file
-      // search, no newest-session adoption, and no Pi lookup; anything missing or
-      // refused stays a bounded unavailable placeholder and is never served as a
-      // Pi session or a fresh conversation.
-      if (isNativeCliBackend(entry.backend)) {
-        const provider = sessionBackendDisplayLabel(entry.backend);
-        const conversationId = entry.nativeConversationId;
-        const targetId = entry.nativeTargetId;
-        const restoreTargetId = nativeCliRestoreTargetId(entry.backend, targetId);
-        const workspace = canonicalExistingDirectory(entry.workspace);
-        if (conversationId === undefined || !isNativeConversationId(conversationId)) {
-          reason = `This remembered ${provider} session has no known conversation; it was not restarted`;
-        } else if (targetId === undefined || !isNativeCliTargetId(targetId)) {
-          reason = `This remembered ${provider} session has no known launch target; it was not restarted`;
-        } else if (nativeCliLaunch === undefined) {
-          reason = `This host cannot start ${provider} sessions; this conversation was not restarted`;
-        } else if (restoreTargetId === undefined
-          || findRemoteNativeCliTarget(definedNativeCliTargets(), entry.backend, restoreTargetId) === null) {
-          reason = `This conversation's ${provider} launch target is no longer configured; it was not restarted`;
-        } else if (workspace === undefined) {
-          reason = "This conversation's recorded workspace is unavailable; it was not restarted";
-        } else {
-          createOptions = {
-            workspace,
-            backend: entry.backend,
-            // Always explicit. The default target is the deliberate #493 mapping
-            // of the remembered id, never a fallback for a missing identity.
-            nativeCliTarget: restoreTargetId,
-            nativeResumeConversationId: conversationId,
-            ...(entry.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: entry.claudeAttachLaunchId }),
-          };
-        }
-        return { entry, createOptions, reason };
-      }
-      // The remembered workspace is part of the contract: a conversation whose
-      // current header resolves elsewhere is never silently launched there.
-      const rememberedWorkspace = canonicalExistingDirectory(entry.workspace);
-      const matching = entrySessionId === undefined
-        ? []
-        : (catalog?.rows.filter((row) => row.id === entrySessionId) ?? []);
-      const row = matching[0];
-      if (entrySessionId === undefined) {
-        reason = "This remembered session never reported a conversation; it was not restarted";
-      } else if (catalog === undefined) {
-        reason = "The saved conversation list is unavailable; this conversation was not restarted";
-      } else if (matching.length > 1) {
-        reason = "More than one saved conversation matches this session; it was not restarted";
-      } else if (row === undefined) {
-        reason = catalog.issueCount !== 0
-          ? "The saved conversation list is incomplete; this conversation was not restarted"
-          : entry.persistence === "unsaved"
-            ? "This conversation was never saved to disk; it was not restarted"
-            : "This conversation is no longer saved to disk; it was not restarted";
-      } else {
-        const admitted = hostService.admitSavedConversation(catalog, row);
-        if (admitted.status === "refused") {
-          reason = `This conversation could not be revalidated: ${savedRefusalNotice(admitted.reason)}`;
-        } else if (rememberedWorkspace === undefined || rememberedWorkspace !== admitted.admission.workspace) {
-          reason = "This conversation's recorded workspace changed; it was not restarted";
-        } else {
-          createOptions = { workspace: admitted.admission.workspace, savedSession: admitted.admission };
-        }
-      }
-      return { entry, createOptions, reason };
-    });
+    const decisions = remembered.map((entry) => ({ entry, ...decideSlotRestore(entry, catalog) }));
     let initialActiveRowId: string | undefined;
     for (const decision of decisions) {
       if (shutdownRequested || manager !== activeManager) return;
@@ -4725,11 +4832,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       if (decision.createOptions === undefined) {
         record.rowId = undefined;
         record.unavailableReason = decision.reason;
+        scheduleAutoRetry(slotId);
         continue;
       }
-      // Memory only: this slot's next row is a native resume whose settlement
-      // before proof must be presented as unavailable, not as a plain exit.
-      if (decision.createOptions.nativeResumeConversationId !== undefined) record.nativeRestoreAttempted = true;
+      // Memory only: this slot's next row reopens a saved conversation, so its
+      // settlement before proof is presented as unavailable, not as a plain exit.
+      record.restoreAttempted = true;
       const createOptions = decision.createOptions;
       // #953: ONLY this automatic restoration of one exact remembered Claude
       // conversation opts into the bounded startup-restore wait, and it carries
@@ -4778,10 +4886,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       } finally {
         adoptingSlot = undefined;
       }
-      // A refused or unproved exact Claude restore is retried later, never holding up this loop.
-      if (createOptions.backend === "claude" && createOptions.nativeResumeConversationId !== undefined) {
-        scheduleClaudeAutoRetry(slotId, createOptions.nativeResumeConversationId);
-      }
+      // A refused or unproved restore is retried later, never holding up this loop.
+      scheduleAutoRetry(slotId);
       // The launch is observed from this instant, whether or not this loop is
       // still standing here for it: a waiting row's eventual outcome updates
       // only its own row.
@@ -4865,7 +4971,26 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     } finally {
       rosterSyncInProgress = false;
     }
+    publishRecoveryChanges();
     return outcome;
+  }
+
+  /**
+   * A slot's recovery facts are this host's own, so a change in them alone reaches
+   * inventory watchers only when this host says so.
+   */
+  function publishRecoveryChanges(): void {
+    const byRow = new Map(views.map((view) => [view.id, view]));
+    const facts = JSON.stringify(roster.localRecords().flatMap((record) => {
+      const view = record.rowId === undefined ? undefined : byRow.get(record.rowId);
+      const fact = view !== undefined ? rowRecovery(record, view)
+        : record.unavailableReason !== undefined && savedIdentity(record) !== undefined
+          ? { action: "retry", reason: record.unavailableReason } : undefined;
+      return fact === undefined ? [] : [[record.slotId, view?.id, fact.action, fact.reason]];
+    }));
+    if (facts === publishedRecovery) return;
+    publishedRecovery = facts;
+    hostService.notifyRosterAuthorityChange();
   }
 
   /**
@@ -7102,32 +7227,34 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
    * replaced only when a new independently owned child actually became ready;
    * cancellation never kills a child that already started.
    */
-  function launchRowResume(requestId: number, id: string, retryNative = false, autoDeadline?: number): void {
-    if (!manager || !sidebar || shutdownRequested) return;
+  function launchRowResume(requestId: number, id: string, retryNative = false, autoDeadline?: number,
+    stillAuthorized?: () => boolean): Promise<OwnerRecoverFacts> {
+    if (!manager || !sidebar || shutdownRequested) return Promise.resolve({ kind: "refused" });
     const existing = rowResumeTasks.get(id);
     if (existing !== undefined) {
       if (existing.spawned) {
         // An already-started replacement child is never canceled or duplicated.
         sidebar.failRowResume(requestId, ROW_RESUME_DUPLICATE);
         scheduleRedraw();
-        return;
+        return Promise.resolve({ kind: "busy" });
       }
       // Pre-spawn duplicate: cancel the earlier read-only attempt; this newer
       // deliberate request takes over the same old row.
       try { existing.controller.abort(); } catch { /* abort is best-effort */ }
     }
     const controller = new AbortController();
-    const record: { readonly controller: AbortController; spawned: boolean } = { controller, spawned: false };
+    const record: RowResumeAttempt = { controller, automatic: autoDeadline !== undefined, spawned: false };
     // Register the duplicate fence and the cancellation mapping BEFORE the
     // task body can call any dependency, so even a synchronously throwing
     // adapter cannot start a second attempt.
     rowResumeTasks.set(id, record);
     rowResumeRequests.set(requestId, { oldId: id, controller });
+    let outcome: OwnerRecoverFacts = { kind: "unknown" };
     let task!: Promise<void>;
     task = (async () => {
       await Promise.resolve();
       try {
-        if (retryNative) await retryClaudeRestore(record, requestId, id, autoDeadline);
+        if (retryNative) outcome = await recoverSlot(record, requestId, id, autoDeadline, stillAuthorized);
         else await runRowResume(record, requestId, id);
       } finally {
         if (rowResumeTasks.get(id) === record) rowResumeTasks.delete(id);
@@ -7136,46 +7263,98 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       }
     })();
     rowResumeTaskSet.add(task);
+    return task.then(() => outcome);
   }
 
-  async function retryClaudeRestore(
-    attempt: { readonly controller: AbortController; spawned: boolean }, requestId: number, itemId: string,
-    autoDeadline?: number,
-  ): Promise<void> {
+  /** One fresh saved-conversation listing for slot recovery, shared by concurrent attempts. */
+  function readRecoveryCatalog(): Promise<SavedSessionCatalog | undefined> {
+    recoveryCatalogRead ??= (async () => {
+      const agentDir = sessionSetup?.nativeAgentDir;
+      if (typeof agentDir !== "string" || agentDir === "" || !pi?.file || !pi.version) return undefined;
+      try {
+        return await dependencies.listSavedCatalog({
+          agentDir,
+          piExecutable: pi.file,
+          expectedPiVersion: pi.version,
+          signal: recoveryCatalogAbort.signal,
+          freshnessScope: recoveryCatalogScope,
+        });
+      } catch {
+        return undefined;
+      }
+    })().finally(() => { recoveryCatalogRead = undefined; });
+    return recoveryCatalogRead;
+  }
+
+  /**
+   * Whether another live row of this host already holds this exact Codex
+   * conversation. Pi's saved admission and Claude's own inventory already answer
+   * that for theirs.
+   */
+  function codexConversationOpen(owner: OwningHostManager, conversationId: string): boolean {
+    return owner.list().some((view) => view.backend === "codex" && view.hasLiveProcess !== false
+      && owner.readNativeConversationIdentity?.(view.id)?.conversationId === conversationId);
+  }
+
+  /**
+   * Reopen one slot's exact saved conversation in that same slot: the one core
+   * behind Resume, Retry, automatic rechecks, and a paired viewer's request, for
+   * every backend (#912, #953, #922). Everything that can refuse is checked while
+   * the old row still stands. After that the slot, its saved identity, and a
+   * reason are kept whatever happens, so Retry can be offered again.
+   */
+  async function recoverSlot(
+    attempt: RowResumeAttempt, requestId: number, itemId: string,
+    autoDeadline?: number, stillAuthorized?: () => boolean,
+  ): Promise<OwnerRecoverFacts> {
     const owner = manager;
     const ui = sidebar;
     const slotId = slotIdFromRosterErrorItemId(itemId) ?? rowSlots.get(itemId);
     const slot = slotId === undefined ? undefined : roster.getLocal(slotId);
-    if (owner === undefined || ui === undefined || shutdownRequested || attempt.controller.signal.aborted) return;
-    const fail = (reason: string): void => {
+    if (owner === undefined || ui === undefined || shutdownRequested || attempt.controller.signal.aborted) return { kind: "refused" };
+    const fail = (kind: "refused" | "failed", reason: string): OwnerRecoverFacts => {
       ui.clearRowReplacement(itemId);
-      if (shutdownRequested || attempt.controller.signal.aborted) return;
-      ui.failRowResume(requestId, reason);
-      syncRosterAndSchedule();
-    };
-    if (slot === undefined || !canRetryClaudeRestore(slot)) {
-      fail("This Claude slot no longer has an exact conversation to retry");
-      return;
-    }
-    const conversationId = slot.nativeConversationId;
-    const target = nativeCliRestoreTargetId("claude", slot.nativeTargetId);
-    const workspace = canonicalExistingDirectory(slot.workspace);
-    if (workspace === undefined || target === undefined || conversationId === undefined || nativeCliLaunch === undefined
-      || findRemoteNativeCliTarget(definedNativeCliTargets(), "claude", target) === null) {
-      fail("The saved Claude workspace or launch target is unavailable; the slot was kept");
-      return;
-    }
-    const oldId = slot.rowId;
-    if (oldId !== undefined) {
-      const view = owner.list().find((entry) => entry.id === oldId);
-      if (oldId !== itemId || view === undefined || (view.lifecycle !== "exited" || view.hasLiveProcess !== false)
-        && !restoredNativeRowUnproved(slot, view)) {
-        fail("This Claude row has already changed; nothing was restarted");
-        return;
+      if (shutdownRequested) return { kind: "unknown" };
+      if (slot !== undefined && roster.getLocal(slot.slotId) === slot) {
+        slot.recoveryProblem = reason;
+        if (slot.rowId === undefined) slot.unavailableReason = reason;
       }
+      if (!attempt.controller.signal.aborted) ui.failRowResume(requestId, reason);
+      syncRosterAndSchedule();
+      return { kind };
+    };
+    const identity = slot === undefined ? undefined : savedIdentity(slot);
+    if (slot === undefined || identity === undefined) {
+      ui.failRowResume(requestId, "This session no longer has an exact conversation to reopen");
+      scheduleRedraw();
+      return { kind: "refused" };
     }
+    const backend = isNativeCliBackend(slot.backend) ? slot.backend : undefined;
+    const provider = sessionBackendDisplayLabel(backend ?? "pi");
+    const oldId = slot.rowId;
+    // The exact row this attempt was asked about, still settled, in the same slot.
+    const unchanged = (): boolean => {
+      if (roster.getLocal(slot.slotId) !== slot || slot.rowId !== oldId || savedIdentity(slot) !== identity) return false;
+      if (oldId === undefined) return slotIdFromRosterErrorItemId(itemId) === slot.slotId;
+      const view = owner.list().find((entry) => entry.id === oldId);
+      return oldId === itemId && view !== undefined && !rowStopTasks.has(oldId)
+        && (view.lifecycle === "exited" && view.hasLiveProcess === false || restoredRowUnproved(slot, view));
+    };
+    if (!unchanged()) return fail("refused", `This ${provider} row has already changed; nothing was restarted`);
+    const catalog = backend === undefined ? await readRecoveryCatalog() : undefined;
+    if (shutdownRequested || manager !== owner || attempt.controller.signal.aborted) return { kind: "refused" };
+    if (!unchanged()) return fail("refused", `This ${provider} row has already changed; nothing was restarted`);
+    const { createOptions, reason } = decideSlotRestore(slot, catalog);
+    if (createOptions === undefined) return fail("refused", reason);
+    if (backend === "codex" && codexConversationOpen(owner, identity)) {
+      return fail("refused", "This Codex conversation is already open in this host");
+    }
+    // A viewer's identity and grant are proved again before anything changes.
+    if (stillAuthorized !== undefined && !stillAuthorized()) return { kind: "refused" };
     // An automatic attempt rechecks its slot's deadline after these admission reads.
-    if (autoDeadline !== undefined && performance.now() >= autoDeadline) return;
+    if (autoDeadline !== undefined && performance.now() >= autoDeadline) return { kind: "refused" };
+    // Set before the row leaves, so the slot is never without a presentation.
+    slot.unavailableReason = `The exact ${provider} conversation could not be reopened; Retry keeps this slot`;
     ui.noteRowReplacement(itemId);
     if (oldId !== undefined) {
       const wasSyncing = rosterSyncInProgress;
@@ -7184,8 +7363,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         // synchronous onChange. The next launch still adopts this same slot.
         rosterSyncInProgress = true;
         if (!owner.closeExited(oldId) && tryCloseError(owner, oldId, false) !== "closed") {
-          fail("The failed Claude attempt has not settled; the slot was kept");
-          return;
+          return fail("refused", `The previous ${provider} process has not settled; the slot was kept`);
         }
         removedExitedIds.add(oldId);
         rowSlots.delete(oldId);
@@ -7198,31 +7376,29 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           localViewerDirty = true;
         }
       } catch {
-        fail("The failed Claude attempt could not be removed; the slot was kept");
-        return;
+        return fail("failed", `The previous ${provider} row could not be removed; the slot was kept`);
       } finally {
         rosterSyncInProgress = wasSyncing;
       }
     }
-    slot.unavailableReason = "The exact Claude conversation could not be reopened; Retry keeps this slot";
-    slot.nativeRestoreAttempted = true;
-    // An automatic attempt (negative id) moves a highlight still on the replaced row, activating nothing.
+    slot.recoveryProblem = undefined;
+    slot.restoreAttempted = true;
+    // A background attempt (negative id) moves a highlight still on the replaced row, activating nothing.
     const keepHighlight = requestId < 0 && ui.selectedId === itemId;
     if (autoDeadline !== undefined && performance.now() >= autoDeadline) {
       syncRosterAndSchedule(); // expired during removal: publish the kept slot unavailable, launch nothing
       if (keepHighlight) ui.followRowReplacement(rosterErrorItemId(slot.slotId));
       ui.clearRowReplacement(itemId);
-      return;
+      return { kind: "failed" };
     }
     attempt.spawned = true;
     adoptingSlot = slot.slotId;
+    const notReopened = `${provider} could not reopen the saved conversation; the slot was kept`;
     let created: Promise<string>;
     try {
-      created = owner.create({ workspace, backend: "claude", nativeCliTarget: target, nativeResumeConversationId: conversationId,
-        ...(slot.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: slot.claudeAttachLaunchId }) });
+      created = owner.create(createOptions);
     } catch {
-      fail("Claude could not reopen the saved conversation; the slot was kept");
-      return;
+      return fail("failed", notReopened);
     } finally {
       adoptingSlot = undefined;
     }
@@ -7231,40 +7407,75 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       const id = await created;
       const readiness = (): RowResumeReadiness => {
         const view = owner.list().find((entry) => entry.id === id);
+        if (backend === undefined) return rowResumeReadiness(view, identity);
         if (view === undefined || view.lifecycle === "error" || view.lifecycle === "exited") return "failed";
         return view.lifecycle === "alive" && owner.hasProvedNativeConversation?.(id) === true
-          && owner.readNativeConversationIdentity?.(id)?.conversationId === conversationId ? "ready" : "pending";
+          && owner.readNativeConversationIdentity?.(id)?.conversationId === identity ? "ready" : "pending";
       };
       if (await awaitRowReadiness(id, undefined, readiness) !== "ready" || readiness() !== "ready") {
-        slot.unavailableReason = "Claude did not verify the exact saved conversation; the slot was kept";
-        fail("Claude did not reopen the saved conversation; the slot was kept");
-        return;
+        return fail("failed", `${provider} did not reopen the saved conversation; the slot was kept`);
       }
-      if (!shutdownRequested && !attempt.controller.signal.aborted) ui.completeRowResume(requestId, itemId, id);
+      if (shutdownRequested) return { kind: "unknown" };
+      if (!attempt.controller.signal.aborted) ui.completeRowResume(requestId, itemId, id);
       ui.clearRowReplacement(itemId);
       syncRosterAndSchedule(true);
       reconcileLayout(true);
-    } catch {
-      fail("Claude could not reopen the saved conversation; the slot was kept");
+      return { kind: "reopened", rowId: id };
+    } catch (error) {
+      return fail("failed", isDuplicateOwnedLaunchFailure(error)
+        ? "That saved conversation is already open in this host" : notReopened);
     }
   }
 
-  /** Recheck exact-slot Retry eligibility on the restore-wait cadence until the slot deadline. */
-  function scheduleClaudeAutoRetry(slotId: string, conversationId: string,
+  /**
+   * The one owner-side recovery provider (#922). A paired viewer names a row; this
+   * host re-decides everything and runs the same {@link recoverSlot} a local Resume
+   * or Retry does, without moving this host's selection or focus.
+   */
+  async function recoverOwnedSession(
+    request: OwnerRecoverRequest, stillAuthorized: () => boolean,
+  ): Promise<OwnerRecoverFacts> {
+    if (manager === undefined || shutdownRequested || !negotiationReady) return { kind: "refused" };
+    let hostRunId: string | undefined;
+    try { hostRunId = hostService.readInventorySnapshot()?.hostRunId; } catch { /* unobservable below */ }
+    if (hostRunId === undefined) return { kind: "unknown" };
+    if (hostRunId !== request.hostRunId) return { kind: "refused" };
+    const slotId = slotIdFromRosterErrorItemId(request.rowId) ?? rowSlots.get(request.rowId);
+    if (slotId === undefined || roster.getLocal(slotId) === undefined) return { kind: "refused" };
+    const running = rowResumeTasks.get(request.rowId);
+    if (rowStopTasks.has(request.rowId) || running !== undefined && (running.spawned || !running.automatic)) {
+      return { kind: "busy" };
+    }
+    // A deliberate request takes over this slot: no automatic one follows it.
+    cancelAutoRetry(slotId);
+    return launchRowResume(nextBackgroundRecoveryId--, request.rowId, true, undefined, stillAuthorized);
+  }
+
+  /**
+   * Recheck one startup slot on the restore-wait cadence until its deadline, while
+   * a deliberate Retry could safely attempt it (#953, #922). It ends as soon as the
+   * conversation is proved, and never restarts a session a user may have closed.
+   */
+  function scheduleAutoRetry(slotId: string, identity = savedIdentityOf(slotId),
     deadline = performance.now() + CLAUDE_RESTORE_WAIT_DEADLINE_MS, requestId?: number): void {
+    if (identity === undefined) return;
     const timer = setTimeout(() => {
-      if (claudeAutoRetries.get(slotId) !== timer) return;
-      claudeAutoRetries.delete(slotId);
+      if (autoRetries.get(slotId) !== timer) return;
+      autoRetries.delete(slotId);
       const owner = manager;
       const slot = roster.getLocal(slotId);
-      if (owner === undefined || shutdownRequested || slot === undefined || !canRetryClaudeRestore(slot)
-        || slot.nativeConversationId !== conversationId || performance.now() >= deadline) return;
+      if (owner === undefined || shutdownRequested || slot === undefined
+        || savedIdentity(slot) !== identity || performance.now() >= deadline) return;
       let itemId: string | undefined;
       try {
         const view = slot.rowId === undefined ? undefined : owner.list().find((entry) => entry.id === slot.rowId);
-        if (view !== undefined && (owner.hasProvedNativeConversation?.(view.id) === true
+        if (view !== undefined && (rowProvedConversation(view) === true
           || view.claudeRestoreProblem === "inventory-cleanup-unconfirmed")) return;
-        itemId = view !== undefined ? (restoredNativeRowUnproved(slot, view) ? view.id : undefined)
+        const settled = view !== undefined && restoredRowUnproved(slot, view);
+        // Ctrl+D or /quit during startup looks like any other early exit, so once
+        // someone typed into the row only a deliberate Retry reopens it.
+        if (settled && owner.receivedUserInput?.(view.id) === true) return;
+        itemId = view !== undefined ? (settled ? view.id : undefined)
           : slot.rowId === undefined && slot.unavailableReason !== undefined ? rosterErrorItemId(slotId) : undefined;
       } catch {
         return;
@@ -7272,23 +7483,28 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       if (itemId !== undefined && (requestId === undefined || !rowResumeRequests.has(requestId))
         && !rowResumeTasks.has(itemId) && !rowStopTasks.has(itemId)
         && ![...deferredRowResumes.values()].some((deferred) => deferred.id === itemId)) {
-        requestId = nextClaudeAutoRetryRequestId--;
-        launchRowResume(requestId, itemId, true, deadline);
+        requestId = nextBackgroundRecoveryId--;
+        void launchRowResume(requestId, itemId, true, deadline);
       }
-      scheduleClaudeAutoRetry(slotId, conversationId, deadline, requestId);
+      scheduleAutoRetry(slotId, identity, deadline, requestId);
     }, CLAUDE_RESTORE_WAIT_INTERVAL_MS);
     timer.unref?.(); // a recheck never keeps the process alive; Quit also clears it
-    claudeAutoRetries.set(slotId, timer);
+    autoRetries.set(slotId, timer);
   }
 
-  function cancelClaudeAutoRetry(slotId: string | undefined): void {
+  function savedIdentityOf(slotId: string): string | undefined {
+    const record = roster.getLocal(slotId);
+    return record === undefined ? undefined : savedIdentity(record);
+  }
+
+  function cancelAutoRetry(slotId: string | undefined): void {
     if (slotId === undefined) return;
-    clearTimeout(claudeAutoRetries.get(slotId));
-    claudeAutoRetries.delete(slotId);
+    clearTimeout(autoRetries.get(slotId));
+    autoRetries.delete(slotId);
   }
 
   async function runRowResume(
-    record: { readonly controller: AbortController; spawned: boolean },
+    record: RowResumeAttempt,
     requestId: number,
     oldId: string,
   ): Promise<void> {
@@ -7613,9 +7829,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         }
         const slotId = rowSlots.get(id);
         // A submitted Stop ends automatic restarts unless it only asks to confirm (or throws, below).
-        if (confirmed) cancelClaudeAutoRetry(slotId);
+        if (confirmed) cancelAutoRetry(slotId);
         const result = await stop.call(owner, id, { confirmed: confirmed === true });
-        if (!confirmed && result.status !== "confirmation-required") cancelClaudeAutoRetry(slotId);
+        if (!confirmed && result.status !== "confirmation-required") cancelAutoRetry(slotId);
         // Teardown began, or this is no longer the host's manager run: what
         // happened to the child is unknown, and nothing may be re-sent or
         // re-signalled on its behalf, so no exit or removal is claimed.
@@ -7652,7 +7868,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
             ? { kind: "unconfirmed" }
             : { kind: "unknown" };
       } catch {
-        cancelClaudeAutoRetry(rowSlots.get(id));
+        cancelAutoRetry(rowSlots.get(id));
         // The manager threw, so whether it signalled anything is unknown. The
         // local route keeps its existing bounded failure notice; no exit,
         // removal, or cleanup is ever claimed for either route.
@@ -7722,6 +7938,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     }
     if (inventory === undefined) return { kind: "unknown" };
     if (inventory.hostRunId !== request.hostRunId) return { kind: "refused" };
+    const unavailableSlot = slotIdFromRosterErrorItemId(request.rowId);
+    if (unavailableSlot !== undefined) {
+      // A listed session with no process (#922) has nothing to stop: Close forgets
+      // the slot exactly as local Delete does, unless it is being reopened.
+      const record = roster.getLocal(unavailableSlot);
+      if (record === undefined || record.rowId !== undefined) return { kind: "refused" };
+      if (rowResumeTasks.has(request.rowId)) return { kind: "busy" };
+      removeRosterEntry(unavailableSlot);
+      return { kind: "removed" };
+    }
     const row = inventory.rows.find((candidate) => candidate.id === request.rowId);
     if (row === undefined) return { kind: "refused" };
     // One close per row: an in-flight close already owns this row's stop ladder,
@@ -8953,6 +9179,49 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       confirmed: false,
       cachedIdle: drawn.idle,
     }, controller);
+  }
+
+  // --- Remote Resume and Retry (#922): one owner request, one settlement. ---
+
+  /**
+   * Ask a paired owner to reopen the exact row its card offered. Nothing is
+   * replayed, and only the owner's own roster changes what is listed here.
+   */
+  function requestRemoteRecovery(action: Extract<SidebarAction, { type: "recover-remote" }>): void {
+    const { requestId, hostId, hostRunId, rowId } = action;
+    void (async () => {
+      let result: PeerRecoverResult = { kind: "not-sent", reason: "capability-unsupported" };
+      try {
+        const controller = (peerCoordinator as { readonly ownerRecover?: PeerRecoverController } | undefined)?.ownerRecover;
+        if (controller !== undefined) result = await controller.recoverSession({ hostId, hostRunId, rowId });
+      } catch {
+        result = { kind: "unknown" };
+      }
+      if (shutdownRequested || sidebar === undefined) return;
+      const reopened = result.kind === "owner-result" && result.facts.kind === "reopened" ? result.facts.rowId : undefined;
+      sidebar.settleRemoteRecovery(requestId, reopened, remoteRecoveryNotice(result));
+      reconcileLayout(true);
+      scheduleRedraw();
+    })();
+    scheduleRedraw();
+  }
+
+  function remoteRecoveryNotice(result: PeerRecoverResult): string | undefined {
+    if (result.kind === "not-sent") {
+      if (result.reason === "capability-unsupported") return "That host cannot reopen sessions for another host";
+      return result.reason === "busy" ? "That conversation is already being reopened"
+        : "That host or row is no longer available; nothing was requested";
+    }
+    if (result.kind === "owner-result") {
+      switch (result.facts.kind) {
+        case "reopened": return undefined;
+        case "failed": return "Its host could not reopen the saved conversation; the row was kept";
+        case "refused": return "Its host did not start anything; the row was kept";
+        case "busy": return "That conversation is already being reopened";
+        case "unknown": break;
+      }
+    }
+    return "The result is unknown; check the row before trying again";
   }
 
   // --- Remote Edit: the written row and the one existing name editor. ---
@@ -10323,6 +10592,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         // rechecked and consumed synchronously, before any await.
         confirmRemoteClose(action);
         return;
+      case "recover-remote":
+        requestRemoteRecovery(action);
+        return;
       case "select-remote": {
         // An ordinary Enter/left press on one projected remote roster card. It
         // selects only the DISPLAYED source: never a local select, resume,
@@ -10498,14 +10770,14 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         return;
       }
       case "resume-row":
-        if (negotiationReady) launchRowResume(action.requestId, action.id);
+        if (negotiationReady) void launchRowResume(action.requestId, action.id);
         else deferredRowResumes.set(action.requestId, { requestId: action.requestId, id: action.id });
         scheduleRedraw();
         return;
       case "retry-native-row":
         // A deliberate Retry takes over this slot: no automatic one follows it.
-        cancelClaudeAutoRetry(slotIdFromRosterErrorItemId(action.id) ?? rowSlots.get(action.id));
-        if (negotiationReady) launchRowResume(action.requestId, action.id, true);
+        cancelAutoRetry(slotIdFromRosterErrorItemId(action.id) ?? rowSlots.get(action.id));
+        if (negotiationReady) void launchRowResume(action.requestId, action.id, true);
         else deferredRowResumes.set(action.requestId, { requestId: action.requestId, id: action.id, retryNative: true });
         scheduleRedraw();
         return;
@@ -10834,10 +11106,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     createWorkspaceFrameProofs.clear();
     deferredSavedOpens.clear();
     deferredRowResumes.clear();
-    for (const slotId of [...claudeAutoRetries.keys()]) cancelClaudeAutoRetry(slotId);
+    for (const slotId of [...autoRetries.keys()]) cancelAutoRetry(slotId);
     // Abort an in-flight startup roster restoration; nothing it has not already
     // started is spawned, and an already-started child stays owned.
     try { restoreAbort?.abort(); } catch { /* abort is best-effort */ }
+    recoveryCatalogAbort.abort();
     // Abort every outstanding restart listing; a started child is never killed.
     for (const record of rowResumeTasks.values()) {
       try { record.controller.abort(); } catch { /* abort is best-effort */ }
@@ -11812,7 +12085,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         }
         deferredSavedOpens.clear();
         for (const deferred of deferredRowResumes.values()) {
-          launchRowResume(deferred.requestId, deferred.id, deferred.retryNative === true);
+          void launchRowResume(deferred.requestId, deferred.id, deferred.retryNative === true);
         }
         deferredRowResumes.clear();
         syncOuterMouseModes();

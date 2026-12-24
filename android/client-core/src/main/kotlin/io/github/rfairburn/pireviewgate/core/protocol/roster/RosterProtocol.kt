@@ -187,6 +187,17 @@ object RosterProtocol {
                 "requestId" to q(encIdentifier(frame.requestId, bounds)),
                 "outcome" to obj("kind" to q(frame.outcome.wireName)),
             )
+            is RosterFrame.RecoverRequest -> obj(
+                "type" to q("recover_request"),
+                "requestId" to q(encIdentifier(frame.requestId, bounds)),
+                "hostRunId" to q(encIdentifier(frame.hostRunId, bounds)),
+                "rowId" to q(encIdentifier(frame.rowId, bounds)),
+            )
+            is RosterFrame.RecoverResult -> obj(
+                "type" to q("recover_result"),
+                "requestId" to q(encIdentifier(frame.requestId, bounds)),
+                "outcome" to encodeRecoverOutcome(frame.outcome, bounds),
+            )
             is RosterFrame.CreateRequest -> obj(
                 listOf(
                     "type" to q("create_request"),
@@ -439,6 +450,17 @@ object RosterProtocol {
         return rows.joinToString(",", "[", "]") { row -> RosterMetadataRow.encode(row) }
     }
 
+    private fun encodeRecoverOutcome(outcome: OwnerRecoverFacts, bounds: RosterBounds): String = when (outcome) {
+        is OwnerRecoverFacts.Reopened -> obj(
+            "kind" to q("reopened"),
+            "rowId" to q(encIdentifier(outcome.rowId, bounds)),
+        )
+        OwnerRecoverFacts.Failed -> obj("kind" to q("failed"))
+        OwnerRecoverFacts.Refused -> obj("kind" to q("refused"))
+        OwnerRecoverFacts.Busy -> obj("kind" to q("busy"))
+        OwnerRecoverFacts.Unknown -> obj("kind" to q("unknown"))
+    }
+
     private fun encodeCreateOutcome(outcome: OwnerCreateFacts, bounds: RosterBounds): String = when (outcome) {
         is OwnerCreateFacts.Started -> obj(
             "kind" to q("started"),
@@ -643,6 +665,12 @@ object RosterProtocol {
         )
         put("close_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
         put(
+            "recover_request",
+            listOf("type", "requestId", "hostRunId", "rowId"),
+            listOf("requestId", "hostRunId", "rowId"),
+        )
+        put("recover_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
+        put(
             "create_request",
             listOf("type", "requestId", "hostRunId", "workspace", "sequence", "createWorkspace"),
             listOf("requestId", "hostRunId", "workspace", "sequence"),
@@ -787,6 +815,15 @@ object RosterProtocol {
                 confirmed = readBoolean(record["confirmed"]),
             )
             "close_result" -> RosterFrame.CloseResult(id("requestId"), readCloseOutcome(record["outcome"]))
+            "recover_request" -> RosterFrame.RecoverRequest(
+                requestId = id("requestId"),
+                hostRunId = id("hostRunId"),
+                rowId = id("rowId"),
+            )
+            "recover_result" -> RosterFrame.RecoverResult(
+                id("requestId"),
+                readRecoverOutcome(record["outcome"], bounds),
+            )
             "create_request" -> RosterFrame.CreateRequest(
                 requestId = id("requestId"),
                 hostRunId = id("hostRunId"),
@@ -1051,6 +1088,23 @@ object RosterProtocol {
         if (record.keys != setOf("kind")) fail(RosterFailureCode.BAD_FRAME)
         return OwnerCloseFacts.fromWireName(stringOf(record["kind"]) ?: fail(RosterFailureCode.BAD_FRAME))
             ?: fail(RosterFailureCode.BAD_FRAME)
+    }
+
+    /** The closed fact set of one owner recovery: one kind, and for `reopened` its new row id. */
+    private fun readRecoverOutcome(element: JsonElement?, bounds: RosterBounds): OwnerRecoverFacts {
+        val record = element as? JsonObject ?: fail(RosterFailureCode.BAD_FRAME)
+        val kind = stringOf(record["kind"]) ?: fail(RosterFailureCode.BAD_FRAME)
+        return when (kind) {
+            "reopened" -> {
+                if (record.keys != setOf("kind", "rowId")) fail(RosterFailureCode.BAD_FRAME)
+                OwnerRecoverFacts.Reopened(rowId = readIdentifier(record["rowId"], bounds))
+            }
+            "failed" -> singleKindOutcome(record, kind) { OwnerRecoverFacts.Failed }
+            "refused" -> singleKindOutcome(record, kind) { OwnerRecoverFacts.Refused }
+            "busy" -> singleKindOutcome(record, kind) { OwnerRecoverFacts.Busy }
+            "unknown" -> singleKindOutcome(record, kind) { OwnerRecoverFacts.Unknown }
+            else -> fail(RosterFailureCode.BAD_FRAME)
+        }
     }
 
     /** The closed fact set of one owner create: one kind, and for `started` its ids. */

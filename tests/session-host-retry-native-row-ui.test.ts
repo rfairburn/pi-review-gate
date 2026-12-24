@@ -449,7 +449,7 @@ test("a narrow flagged card is still activatable at its drawn height", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Unflagged, Pi, and Codex rows are unchanged, even when they carry the flag
+// Every flagged backend recovers the same way; unflagged rows are unchanged
 // ---------------------------------------------------------------------------
 
 test("an unflagged unavailable Claude row offers nothing and emits nothing", () => {
@@ -462,45 +462,33 @@ test("an unflagged unavailable Claude row offers nothing and emits nothing", () 
     "the existing refusal notice is unchanged");
 });
 
-test("a flagged Codex row keeps its existing behavior on both states", () => {
-  const unavailable = rowHarness(flaggedRestore({ id: "codex", backend: "codex" }));
-  assert.ok(!cardLines(unavailable).some((line) => line.includes("Retry")),
-    "a Codex row is never a Retry target");
-  unavailable.send(ENTER);
-  assert.deepEqual(unavailable.focused(), []);
-  assert.ok(plain(unavailable).includes("This Codex conversation is unavailable; remove it to forget it"),
-    "the existing Codex refusal is unchanged");
+for (const backend of ["codex", undefined] as const) {
+  const provider = backend === undefined ? "Pi" : "Codex";
+  test(`#922 a flagged ${provider} row offers and emits the same recovery as Claude`, () => {
+    const unavailable = rowHarness(flaggedRestore({ id: "row", backend }));
+    assert.ok(cardLines(unavailable).some((line) => line.includes("Retry (enter to retry)")));
+    unavailable.send(ENTER);
+    assert.equal(retryRequest(unavailable).id, "row");
+    assert.equal(unavailable.controller.focus, "sidebar", "nothing takes input before the owner settles it");
 
-  const stopped = rowHarness(flaggedRestore({
-    id: "codex-exited",
-    backend: "codex",
-    lifecycle: "exited",
-    unavailable: undefined,
-    activity: [],
-  }));
-  assert.ok(!cardLines(stopped).some((line) => line.includes("Retry")));
-  stopped.send(ENTER);
-  assert.deepEqual(stopped.focused(), [], "a flagged Codex row never emits the dedicated action");
-  assert.ok(plain(stopped).includes("A Codex row cannot be resumed; open New to start one"),
-    "the existing exited-Codex refusal is unchanged");
-});
+    const stopped = rowHarness(flaggedRestore({
+      id: "row", backend, lifecycle: "exited", unavailable: undefined, activity: [],
+    }));
+    assert.ok(cardLines(stopped).some((line) => line.includes("Resume (enter to resume)")));
+    stopped.send(ENTER);
+    assert.equal(retryRequest(stopped).id, "row");
+    assert.deepEqual(stopped.focused().filter((action) => action.type === "resume-row"), []);
+  });
+}
 
-test("a flagged Pi row keeps the existing Pi exited-row resume path exactly", () => {
-  const harness = rowHarness(flaggedRestore({
-    id: "pi",
-    backend: undefined,
-    lifecycle: "exited",
-    unavailable: undefined,
-    activity: [],
+test("an unflagged exited Pi row keeps its existing resume request", () => {
+  const harness = rowHarness(claudeRestore({
+    id: "pi", backend: undefined, lifecycle: "exited", unavailable: undefined, activity: [],
     nativeSession: { sessionId: "session-pi", epoch: 1, name: "Pi row" },
   }));
-  assert.ok(!cardLines(harness).some((line) => line.includes("Retry")),
-    "a Pi row never draws the native Retry affordance");
+  assert.ok(!cardLines(harness).some((line) => line.includes("Resume (enter")));
   harness.send(ENTER);
-  assert.deepEqual(harness.focused().filter((action) => action.type === "resume-row").length, 1,
-    "the Pi exited-row resume request is unchanged");
-  assert.deepEqual(harness.focused().filter((action) => action.type === "retry-native-row"), [],
-    "the flag alone never turns a Pi row into a retry target");
+  assert.equal(harness.focused().filter((action) => action.type === "resume-row").length, 1);
 });
 
 test("a flagged but live Claude row is unchanged and still just selects", () => {

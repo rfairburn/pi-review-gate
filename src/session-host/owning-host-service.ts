@@ -28,6 +28,7 @@ import type {
   SessionViewerUpdateResult,
   ViewerOpenOptions,
 } from "./instances";
+import type { SavedRowRecovery } from "./network/peer-recover";
 import type { NativePersistenceReceipt } from "./native-persistence";
 import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
 import type {
@@ -120,6 +121,8 @@ export type OwningHostManager = Pick<InstanceManager,
   // same way: a manager without them simply remembers no provider conversation for
   // a native slot, so that slot can only ever come back as unavailable.
   | "readNativeConversationIdentity" | "hasProvedNativeConversation"
+  // Optional the same way (#922): without it no exit is ever attributed to a user.
+  | "receivedUserInput"
   // The owner-private verified Claude title read is optional the same way: without
   // it a Claude slot simply remembers no title fallback.
   | "readVerifiedClaudeTitle"
@@ -393,6 +396,20 @@ export interface OwningHostInventorySnapshot {
   readonly hostRunId: string;
   readonly revision: number;
   readonly rows: readonly OwningHostInventoryRow[];
+  /**
+   * Remembered sessions that currently have no manager row (#922), present only
+   * when there are some. They are separate from `rows` because they are not
+   * sessions: only a viewer that negotiated recovery is shown them.
+   */
+  readonly unavailableRows?: readonly OwningHostInventoryRow[];
+}
+
+/** What the host confirms a stopped or unrestored row can do in its own slot (#922). */
+export interface RosterRowRecovery {
+  /** Absent when nothing can safely be attempted; the row is then only explained. */
+  readonly action?: SavedRowRecovery;
+  /** Bounded reason the last restore or recovery did not complete, when there is one. */
+  readonly reason?: string;
 }
 
 /**
@@ -408,6 +425,10 @@ export type OwningHostInventoryRow = NativeInstanceView & {
   readonly rosterSlotId?: string;
   /** The manager's opaque Codex selection, copied with the row when present. */
   readonly nativeNameSelection?: string;
+  /** The exact-slot recovery the host confirms for this row now (#922). */
+  readonly recovery?: SavedRowRecovery;
+  /** Why the row's last restore or recovery did not complete (#922). */
+  readonly recoveryReason?: string;
 };
 
 /**
@@ -615,17 +636,23 @@ function copyInventoryRows(
   rows: readonly NativeInstanceView[],
   rosterSlotIdFor: ((rowId: string) => string | undefined) | undefined,
   rosterLabelFor: ((row: NativeInstanceView) => string) | undefined,
+  rosterRecoveryFor: ((row: NativeInstanceView) => RosterRowRecovery | undefined) | undefined,
 ): readonly OwningHostInventoryRow[] {
   return Object.freeze(rows.map((row) => {
     const rosterSlotId = readRosterSlotId(row.id, rosterSlotIdFor);
     let label = row.label;
     try { label = rosterLabelFor?.(row) ?? label; }
     catch { /* Unreadable presentation leaves the manager's own label intact. */ }
+    let recovery: RosterRowRecovery | undefined;
+    try { recovery = rosterRecoveryFor?.(row); }
+    catch { /* Unreadable eligibility offers nothing. */ }
     return Object.freeze({
       ...row,
       label,
       activity: Array.isArray(row.activity) ? Object.freeze([...row.activity]) : row.activity,
       ...(rosterSlotId === undefined ? {} : { rosterSlotId }),
+      ...(recovery?.action === undefined ? {} : { recovery: recovery.action }),
+      ...(recovery?.reason === undefined ? {} : { recoveryReason: recovery.reason }),
     });
   }));
 }
@@ -730,6 +757,10 @@ export interface OwningHostServiceDependencies {
   readonly rosterSlotIdFor?: (rowId: string) => string | undefined;
   /** Main's display label for the exact row just listed; no selection or mutation. */
   readonly rosterLabelFor?: (row: NativeInstanceView) => string;
+  /** Main's exact-slot recovery decision for the row just listed (#922). */
+  readonly rosterRecoveryFor?: (row: NativeInstanceView) => RosterRowRecovery | undefined;
+  /** Main's remembered sessions with no manager row, given the slots already listed (#922). */
+  readonly rosterUnavailableRows?: (listedSlots: ReadonlySet<string>) => readonly OwningHostInventoryRow[];
 }
 
 export interface OwningHostService {
@@ -1722,10 +1753,18 @@ class LocalOwningHostService implements OwningHostService {
     if (manager === undefined || this.dependencies.teardownRequested()) return undefined;
     let rows: readonly OwningHostInventoryRow[];
     try {
-      rows = copyInventoryRows(manager.list(), this.dependencies.rosterSlotIdFor, this.dependencies.rosterLabelFor);
+      rows = copyInventoryRows(manager.list(), this.dependencies.rosterSlotIdFor, this.dependencies.rosterLabelFor,
+        this.dependencies.rosterRecoveryFor);
     } catch {
       // An unreadable listing is an unavailable inventory, never an empty one.
       return undefined;
+    }
+    let unavailableRows: readonly OwningHostInventoryRow[] = [];
+    try {
+      const listed = new Set(rows.flatMap((row) => row.rosterSlotId === undefined ? [] : [row.rosterSlotId]));
+      unavailableRows = this.dependencies.rosterUnavailableRows?.(listed) ?? [];
+    } catch {
+      // Unreadable placeholders are simply not offered; the real rows stand.
     }
     // The revision is taken from the counter only after this listing returned, so
     // a capture can never publish or roll back a revision underneath a running
@@ -1734,7 +1773,8 @@ class LocalOwningHostService implements OwningHostService {
     const revision = this.#inventoryRevision + 1;
     if (!Number.isSafeInteger(revision)) return undefined;
     this.#inventoryRevision = revision;
-    return Object.freeze({ hostRunId: this.#hostRunId, revision, rows });
+    return Object.freeze({ hostRunId: this.#hostRunId, revision, rows,
+      ...(unavailableRows.length === 0 ? {} : { unavailableRows: Object.freeze([...unavailableRows]) }) });
   }
 
   /**

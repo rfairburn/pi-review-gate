@@ -14,11 +14,16 @@ import io.github.rfairburn.pireviewgate.core.client.roster.RosterSavedListComman
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterSavedResumeCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterClientHarness
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterClientEvent
+import io.github.rfairburn.pireviewgate.core.client.roster.RosterOwnerOutcome
+import io.github.rfairburn.pireviewgate.core.client.roster.RosterRecoverCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterSendProof
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterStalenessReason
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
+import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerRecoverFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerSavedWindowOutcome
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteRecovery
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterFrame
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWire
 import io.github.rfairburn.pireviewgate.core.transport.PeerAppLane
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -382,6 +387,41 @@ class RosterHostLaneTest {
         harness.assertSettled(RosterOperationKind.CLOSE) {
             it is RosterRequestResult.NotSent && it.reason == RosterNotSentReason.NOT_READY
         }
+        harness.closeRuntime()
+    }
+
+    @Test
+    fun recoverSendsOneFrameAndSettlesFromTheOwnerOrAsUnknownWhenTheChannelIsLost() = runBlocking {
+        val harness = RuntimeHarness(coroutineContext)
+        val host = HostId.parse(HOST_A)
+        fun command(row: String) = RosterRecoverCommand(RUN_ID, row, rowProof(1L, RUN_ID, row))
+        assertTrue(harness.runtime.recoverSession(host, command(ROW_1)) is RosterOperationAdmission.NotReached)
+
+        val (channel, _) = harness.attach(HOST_A)
+        harness.subscribed(HOST_A, channel, ALL_ROSTER_CAPABILITIES + RosterWire.RECOVER_CAPABILITY)
+        val rows = listOf(ROW_1, ROW_2).map { RosterClientHarness.row(it).copy(recovery = RemoteRecovery.RETRY) }
+        harness.publishSnapshot(channel, rows = rows)
+
+        assertTrue(harness.runtime.recoverSession(host, command(ROW_1)) is RosterOperationAdmission.Accepted)
+        harness.settle()
+        val request = harness.rosterFrames(channel).filterIsInstance<RosterFrame.RecoverRequest>().single()
+        assertEquals(RUN_ID to ROW_1, request.hostRunId to request.rowId)
+        channel.push(RosterFrame.RecoverResult(request.requestId, OwnerRecoverFacts.Reopened("row-new")))
+        harness.settle()
+        harness.assertSettled(RosterOperationKind.RECOVER) {
+            it == RosterRequestResult.OwnerResult(RosterOwnerOutcome.Recover(OwnerRecoverFacts.Reopened("row-new")))
+        }
+        assertEquals(listOf(ROW_1, ROW_2), harness.hostState(HOST_A)?.roster?.projection?.rows?.map { it.id })
+
+        assertTrue(harness.runtime.recoverSession(host, command(ROW_2)) is RosterOperationAdmission.Accepted)
+        harness.settle()
+        channel.endIncoming()
+        harness.awaitUntil("the lost channel settled the second recover") {
+            harness.settledOperations().count { it.kind == RosterOperationKind.RECOVER } == 2
+        }
+        assertEquals(RosterRequestResult.Unknown,
+            harness.settledOperations().last { it.kind == RosterOperationKind.RECOVER }.result)
+        assertEquals(2, channel.countFrame("recover_request"))
         harness.closeRuntime()
     }
 

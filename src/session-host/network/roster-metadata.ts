@@ -45,6 +45,7 @@ import type { InstanceLifecycle, NativeInstanceView } from "../instances";
 import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "../native-callback-delivery-state";
 import { readNativeStatusSupport, type NativeStatusSupportMap } from "../native-status";
 import { isSessionBackend, type SessionBackend } from "../session-backend";
+import { isSavedRowRecovery, type SavedRowRecovery } from "./peer-recover";
 import { isNativeNameSelection } from "./peer-rename";
 import {
   MAX_ACTIVITY_LINE_LENGTH,
@@ -171,6 +172,8 @@ export interface RemoteSessionMetadata {
    * callbacks work; a malformed value is a malformed row.
    */
   readonly callbackDelivery?: NativeCallbackDeliveryState;
+  /** The exact-slot action the owner confirms for this stopped or unrestored row (#922). */
+  readonly recovery?: SavedRowRecovery;
 }
 
 /** Owner-side projection options for one roster row. */
@@ -203,6 +206,8 @@ export interface RemoteSessionMetadataProjectionOptions {
    * or false keeps the legacy row shape exactly.
    */
   readonly callbackDelivery?: boolean;
+  /** Carry the row's confirmed recovery and its bounded reason (#922). */
+  readonly recovery?: boolean;
 }
 
 export type RemoteSessionMetadataErrorCode = "ROSTER_ROW_INVALID" | "ROSTER_ROW_TOO_LARGE";
@@ -599,6 +604,14 @@ function readError(value: unknown): string | undefined {
   return displaySafeErrorText(value);
 }
 
+/** Present only as one of the two fixed actions; any other present value is malformed. */
+function readRecovery(record: Record<string, unknown>): SavedRowRecovery | undefined {
+  const value = ownField(record, "recovery");
+  if (value === undefined && !Object.prototype.hasOwnProperty.call(record, "recovery")) return undefined;
+  if (!isSavedRowRecovery(value)) invalidRow();
+  return value;
+}
+
 const ALLOWED_ROW_KEYS: ReadonlySet<string> = new Set([
   "id",
   "rosterSlotId",
@@ -619,6 +632,7 @@ const ALLOWED_ROW_KEYS: ReadonlySet<string> = new Set([
   "activeShells",
   "statusSupport",
   "callbackDelivery",
+  "recovery",
   "exitCode",
   "error",
 ]);
@@ -651,6 +665,7 @@ function buildRow(
     readonly nativeNameSelection: boolean;
     readonly statusSupport: boolean;
     readonly callbackDelivery: boolean;
+    readonly recovery: boolean;
   },
 ): RemoteSessionMetadata {
   const record = row as Record<string, unknown>;
@@ -666,6 +681,10 @@ function buildRow(
     && (backend !== "codex" || !isNativeNameSelection(nativeNameSelection))) invalidRow();
   const statusSupport = carry.statusSupport ? readStatusSupport(ownField(record, "statusSupport")) : undefined;
   const callbackDelivery = carry.callbackDelivery ? readCallbackDelivery(ownField(record, "callbackDelivery")) : undefined;
+  const recovery = carry.recovery ? readRecovery(record) : undefined;
+  // Owner side only: the bounded reason a recovery did not complete is shown
+  // where the row already shows text. The strict decoder rejects the private key.
+  const recoveryReason = carry.recovery && !rejectUnknownNativeKeys ? ownField(record, "recoveryReason") : undefined;
   return {
     id: requiredText(ownField(record, "id"), MAX_REMOTE_ROW_ID_BYTES),
     ...(rosterSlotId === undefined ? {} : { rosterSlotId }),
@@ -678,7 +697,7 @@ function buildRow(
     busy: readObservation(ownField(record, "busy")),
     pendingInput: readObservation(ownField(record, "pendingInput")),
     inputSurface: readBoolean(ownField(record, "inputSurface")),
-    activity: readActivity(ownField(record, "activity")),
+    activity: readActivity(recoveryReason === undefined ? ownField(record, "activity") : [recoveryReason]),
     nativeSession: readNativeSession(ownField(record, "nativeSession"), rejectUnknownNativeKeys),
     backgroundTasks: readCount(ownField(record, "backgroundTasks")),
     backgroundShells: readCount(ownField(record, "backgroundShells")),
@@ -686,6 +705,7 @@ function buildRow(
     activeShells: readCount(ownField(record, "activeShells")),
     ...(statusSupport === undefined ? {} : { statusSupport }),
     ...(callbackDelivery === undefined ? {} : { callbackDelivery }),
+    ...(recovery === undefined ? {} : { recovery }),
     ...(exitCode === undefined ? {} : { exitCode }),
     ...(error === undefined ? {} : { error }),
   };
@@ -715,6 +735,7 @@ export function toRemoteSessionMetadata(
       nativeNameSelection: options?.nativeNameSelection === true && options?.backend === true,
       statusSupport: options?.statusSupport === true,
       callbackDelivery: options?.callbackDelivery === true,
+      recovery: options?.recovery === true,
     });
   } catch (error) {
     if (error instanceof RemoteSessionMetadataError) throw error;
@@ -744,6 +765,7 @@ export function parseRemoteSessionMetadata(value: unknown): RemoteSessionMetadat
     // unknown backend value is still a malformed row rather than a guess.
     return buildRow(record, true, {
       rosterSlotId: true, backend: true, nativeNameSelection: true, statusSupport: true, callbackDelivery: true,
+      recovery: true,
     });
   } catch {
     return null;

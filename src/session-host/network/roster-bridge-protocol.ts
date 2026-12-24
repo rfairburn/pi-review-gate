@@ -20,7 +20,8 @@
  * service name, a different major version, or a missing required capability is
  * refused outright. Optional capability identifiers are bounded, deduplicated,
  * and ignored unless both sides know them, and nothing is enabled by a minor
- * version alone.
+ * version alone; {@link ROSTER_BRIDGE_RECOVER_MINOR} is an explicit offer and
+ * acknowledgement of one capability, not a consequence of a version.
  *
  * Every transfer is a complete authoritative snapshot of the owner's roster,
  * never a delta: `snapshot_begin` announces one transfer, sequential
@@ -114,6 +115,7 @@
 
 import { isRecord } from "../../record-guard";
 import { isOwnerCloseFacts, type OwnerCloseFacts } from "./peer-close";
+import { isOwnerRecoverFacts, type OwnerRecoverFacts } from "./peer-recover";
 import { isProxy } from "node:util/types";
 import {
   copyOwnerCreateFacts,
@@ -170,6 +172,17 @@ export const ROSTER_BRIDGE_SERVICE = "pi-peer-roster-v1";
 export const ROSTER_BRIDGE_MAJOR = 1;
 /** Additive-change version. Grants no capability and enables no behavior. */
 export const ROSTER_BRIDGE_MINOR = 0;
+/**
+ * The one other spelling of ROSTER_BRIDGE_RECOVER_CAPABILITY (#922), for a hello
+ * that has no room to name it. The desktop hello already names 16 capabilities,
+ * the most an earlier owner accepts, and a seventeenth would make that owner
+ * refuse the whole channel. A hello with this minor offers recovery, and an ack
+ * with it acknowledges recovery; an earlier owner always answers minor 0. Neither
+ * side assumes anything from its own version.
+ */
+export const ROSTER_BRIDGE_RECOVER_MINOR = 1;
+/** The most capabilities an earlier owner accepts in a hello; this side never names more. */
+export const ROSTER_BRIDGE_LEGACY_HELLO_CAPABILITIES = 16;
 /** Every viewer must offer this; a hello without it is refused. */
 export const ROSTER_BRIDGE_REQUIRED_CAPABILITY = "roster-v1";
 /**
@@ -372,6 +385,14 @@ export const ROSTER_BRIDGE_CREATE_WORKSPACE_LANES: readonly string[] = Object.fr
  * nothing, and a viewer that never negotiated it keeps the exact legacy rows.
  */
 export const ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY = "roster-callback-health-v1";
+
+/**
+ * The optional saved-row recovery lane (#922): a row may state the exact-slot
+ * action its owner confirms (`recovery`), the owner also lists remembered
+ * sessions that have no process, and a viewer may ask for that one action
+ * (`recover_request` / `recover_result`). The owner re-decides every request.
+ */
+export const ROSTER_BRIDGE_RECOVER_CAPABILITY = "roster-recover-v1";
 /**
  * Optional capabilities this implementation knows. An identifier offered by a
  * peer is recorded only when it appears here and is otherwise ignored; an
@@ -393,6 +414,7 @@ export const ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES: readonly string[] = Obje
   ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+  ROSTER_BRIDGE_RECOVER_CAPABILITY,
 ]);
 
 /** One metadata subscription per channel; not configurable. */
@@ -438,6 +460,11 @@ export interface RosterBridgeBounds {
    */
   readonly closeResultTimeoutMs: number;
   /**
+   * How long a requester waits for one `recover_result` (#922). It exceeds the
+   * owner's own bounded wait for the reopened session to prove its conversation.
+   */
+  readonly recoverResultTimeoutMs: number;
+  /**
    * How long a requester waits for one `create_result` after the create frame was
    * handed to the transport. Exceeding it is `unknown`, never a retry, a cancel,
    * or a replay. It reuses the same patience class as Close (`closeResultTimeoutMs`)
@@ -478,6 +505,7 @@ export const DEFAULT_ROSTER_BRIDGE_BOUNDS: RosterBridgeBounds = Object.freeze({
   transferIdleTimeoutMs: 30_000,
   stopAckTimeoutMs: 2_000,
   closeResultTimeoutMs: 15_000,
+  recoverResultTimeoutMs: 90_000,
   createResultTimeoutMs: 15_000,
   renameResultTimeoutMs: 15_000,
   cloneResultTimeoutMs: 360_000,
@@ -682,6 +710,20 @@ export interface RosterBridgeCloseResultFrame {
   readonly type: "close_result";
   readonly requestId: string;
   readonly outcome: OwnerCloseFacts;
+}
+
+/** Ask the owner to reopen one row's own saved conversation in its own slot. */
+export interface RosterBridgeRecoverRequestFrame {
+  readonly type: "recover_request";
+  readonly requestId: string;
+  readonly hostRunId: string;
+  readonly rowId: string;
+}
+
+export interface RosterBridgeRecoverResultFrame {
+  readonly type: "recover_result";
+  readonly requestId: string;
+  readonly outcome: OwnerRecoverFacts;
 }
 
 /**
@@ -1085,6 +1127,8 @@ export type RosterBridgeFrame =
   | RosterBridgeUnsubscribedFrame
   | RosterBridgeCloseRequestFrame
   | RosterBridgeCloseResultFrame
+  | RosterBridgeRecoverRequestFrame
+  | RosterBridgeRecoverResultFrame
   | RosterBridgeCreateRequestFrame
   | RosterBridgeCreateResultFrame
   | RosterBridgeNativeCreateRequestFrame
@@ -1112,6 +1156,8 @@ const FRAME_KEYS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze(
   unsubscribed: new Set(["type", "subscriptionId"]),
   close_request: new Set(["type", "requestId", "hostRunId", "rowId", "confirmed"]),
   close_result: new Set(["type", "requestId", "outcome"]),
+  recover_request: new Set(["type", "requestId", "hostRunId", "rowId"]),
+  recover_result: new Set(["type", "requestId", "outcome"]),
   create_request: new Set(["type", "requestId", "hostRunId", "workspace", "sequence", "createWorkspace"]),
   create_result: new Set(["type", "requestId", "outcome"]),
   create_native_request: new Set([
@@ -1167,6 +1213,8 @@ const REQUIRED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = Object.free
   unsubscribed: new Set(["subscriptionId"]),
   close_request: new Set(["requestId", "hostRunId", "rowId", "confirmed"]),
   close_result: new Set(["requestId", "outcome"]),
+  recover_request: new Set(["requestId", "hostRunId", "rowId"]),
+  recover_result: new Set(["requestId", "outcome"]),
   create_request: new Set(["requestId", "hostRunId", "workspace", "sequence"]),
   create_result: new Set(["requestId", "outcome"]),
   create_native_request: new Set(["requestId", "hostRunId", "workspace", "backend", "targetId", "sequence"]),
@@ -1853,6 +1901,18 @@ function validateFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds): Ro
       if (!isOwnerCloseFacts(frame.outcome)) fail("invalid_frame");
       return frame;
     }
+    case "recover_request": {
+      readIdentifier(frame.requestId, bounds.maxIdentifierBytes);
+      readIdentifier(frame.hostRunId, bounds.maxIdentifierBytes);
+      readIdentifier(frame.rowId, bounds.maxIdentifierBytes);
+      return frame;
+    }
+    case "recover_result": {
+      readIdentifier(frame.requestId, bounds.maxIdentifierBytes);
+      if (!isOwnerRecoverFacts(frame.outcome)) fail("invalid_frame");
+      if (frame.outcome.kind === "reopened") readIdentifier(frame.outcome.rowId, bounds.maxIdentifierBytes);
+      return frame;
+    }
     case "create_request": {
       readIdentifier(frame.requestId, bounds.maxIdentifierBytes);
       readIdentifier(frame.hostRunId, bounds.maxIdentifierBytes);
@@ -2190,6 +2250,24 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
         outcome: Object.freeze({ kind: outcome.kind }),
       });
     }
+    case "recover_request":
+      return Object.freeze({
+        type,
+        requestId: readIdentifier(ownField(record, "requestId"), bounds.maxIdentifierBytes),
+        hostRunId: readIdentifier(ownField(record, "hostRunId"), bounds.maxIdentifierBytes),
+        rowId: readIdentifier(ownField(record, "rowId"), bounds.maxIdentifierBytes),
+      });
+    case "recover_result": {
+      const outcome = ownField(record, "outcome");
+      if (!isOwnerRecoverFacts(outcome)) fail("bad_frame");
+      return Object.freeze({
+        type,
+        requestId: readIdentifier(ownField(record, "requestId"), bounds.maxIdentifierBytes),
+        outcome: outcome.kind === "reopened"
+          ? Object.freeze({ kind: outcome.kind, rowId: readIdentifier(outcome.rowId, bounds.maxIdentifierBytes) })
+          : Object.freeze({ kind: outcome.kind }),
+      });
+    }
     case "create_request": {
       return Object.freeze({
         type,
@@ -2449,7 +2527,7 @@ export type RosterBridgeAckVerdict =
  */
 export function reviewRosterBridgeHelloAck(
   ack: RosterBridgeHelloAckFrame,
-  offered: { readonly capabilities: readonly string[] },
+  offered: { readonly capabilities: readonly string[]; readonly minor?: number },
 ): RosterBridgeAckVerdict {
   if (ack.service !== ROSTER_BRIDGE_SERVICE || ack.major !== ROSTER_BRIDGE_MAJOR) {
     return { ok: false, code: "unsupported_version" };
@@ -2457,7 +2535,7 @@ export function reviewRosterBridgeHelloAck(
   if (!ack.capabilities.includes(ROSTER_BRIDGE_REQUIRED_CAPABILITY)) {
     return { ok: false, code: "missing_capability" };
   }
-  if (ack.minor > ROSTER_BRIDGE_MINOR) return { ok: false, code: "protocol_violation" };
+  if (ack.minor > (offered.minor ?? ROSTER_BRIDGE_MINOR)) return { ok: false, code: "protocol_violation" };
   for (const capability of ack.capabilities) {
     if (!offered.capabilities.includes(capability)) return { ok: false, code: "protocol_violation" };
   }

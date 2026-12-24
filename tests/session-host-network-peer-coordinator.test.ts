@@ -2582,7 +2582,12 @@ function observedRun(side: StartedCoordinator): string {
  */
 async function closePair(
 	t: TestContext,
-	options: { readonly closeOwnedSession?: PeerCoordinatorOptions["closeOwnedSession"] } = {},
+	options: {
+		readonly closeOwnedSession?: PeerCoordinatorOptions["closeOwnedSession"];
+		readonly recoverOwnedSession?: PeerCoordinatorOptions["recoverOwnedSession"];
+		/** The production viewer opts into Saved, which fills the whole legacy hello. */
+		readonly savedViewer?: true;
+	} = {},
 ): Promise<{
 	host: StartedCoordinator;
 	requester: StartedCoordinator;
@@ -2595,6 +2600,7 @@ async function closePair(
 		inventory: createFakeInventory([rowView("row-1"), rowView("row-2")]),
 		testHooks: hooks(),
 		...(options.closeOwnedSession === undefined ? {} : { closeOwnedSession: options.closeOwnedSession }),
+		...(options.recoverOwnedSession === undefined ? {} : { recoverOwnedSession: options.recoverOwnedSession }),
 	});
 	await host.coordinator.perform({ type: "peer-listener", enabled: true, host: "127.0.0.1", port: "0" });
 	const port = host.coordinator.read().listener.port as number;
@@ -2602,6 +2608,7 @@ async function closePair(
 		agentDir: requesterFixture.agentDir,
 		inventory: createFakeInventory(),
 		testHooks: hooks(),
+		...(options.savedViewer === undefined ? {} : { savedViewer: options.savedViewer }),
 	});
 	const hostId = await addDestination(requester, "Owner host", port);
 	await connectWithApprovals(requester, host, hostId);
@@ -2639,6 +2646,35 @@ test("a close reaches the shared owner provider for the exact current run and ro
 	);
 	assert.equal(pair.requester.coordinator.content.readContent().target, null,
 		"no selection is ever created by a close");
+});
+
+for (const savedViewer of [undefined, true] as const) {
+	test(`#922 a recovery reaches the exact owner run and row over ${savedViewer ? "a full" : "a short"} hello`, async (t) => {
+		const calls: unknown[] = [];
+		const pair = await closePair(t, {
+			...(savedViewer === undefined ? {} : { savedViewer }),
+			recoverOwnedSession: async (request, stillAuthorized) => {
+				calls.push([request, stillAuthorized()]);
+				return { kind: "reopened", rowId: "row-9" };
+			},
+		});
+		const hostRunId = observedRun(pair.requester);
+		const recover = pair.requester.coordinator.ownerRecover;
+		const target = { hostId: pair.hostId, hostRunId, rowId: "row-2" };
+		assert.deepEqual(await recover.recoverSession(target), { kind: "owner-result", facts: { kind: "reopened", rowId: "row-9" } });
+		assert.deepEqual(calls, [[{ hostRunId, rowId: "row-2" }, true]]);
+		for (const wrong of [{ hostRunId: "older-run" }, { rowId: "row-7" }, { hostId: "nowhere" }]) {
+			assert.deepEqual(await recover.recoverSession({ ...target, ...wrong }), { kind: "not-sent", reason: "target-unavailable" });
+		}
+		assert.equal(calls.length, 1, "nothing is retargeted or replayed");
+	});
+}
+
+test("#922 an owner without a recovery provider is never asked", async (t) => {
+	const pair = await closePair(t, { savedViewer: true });
+	assert.deepEqual(await pair.requester.coordinator.ownerRecover.recoverSession({
+		hostId: pair.hostId, hostRunId: observedRun(pair.requester), rowId: "row-1",
+	}), { kind: "not-sent", reason: "capability-unsupported" });
 });
 
 test("an owner without a provider refuses with a fixed not-sent capability result", async (t) => {

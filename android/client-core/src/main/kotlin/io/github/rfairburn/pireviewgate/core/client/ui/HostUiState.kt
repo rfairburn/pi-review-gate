@@ -91,6 +91,8 @@ public data class HostCapabilities(
      * [HostUiState.canCloneWorkspace].
      */
     public val cloneWorkspace: CapabilityStatus = CapabilityStatus.UNKNOWN,
+    /** Whether the owner may offer Resume/Retry on a row (#922). Protocol support only. */
+    public val recover: CapabilityStatus = CapabilityStatus.UNKNOWN,
 ) {
     /** Support for one identifier, or [CapabilityStatus.UNKNOWN] before negotiation. */
     public fun statusOf(capability: String): CapabilityStatus = when (capability) {
@@ -104,6 +106,7 @@ public data class HostCapabilities(
         RosterWire.NATIVE_AVAILABILITY_CAPABILITY -> nativeAvailability
         RosterWire.CREATE_WORKSPACE_CAPABILITY -> createWorkspace
         RosterWire.CLONE_WORKSPACE_CAPABILITY -> cloneWorkspace
+        RosterWire.RECOVER_CAPABILITY -> recover
         else -> CapabilityStatus.UNKNOWN
     }
 
@@ -147,6 +150,7 @@ public data class HostCapabilities(
                 } else {
                     CapabilityStatus.UNSUPPORTED
                 },
+                recover = status(capabilities, RosterWire.RECOVER_CAPABILITY),
             )
 
         private fun status(capabilities: List<String>, capability: String): CapabilityStatus =

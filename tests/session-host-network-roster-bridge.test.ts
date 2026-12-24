@@ -15,6 +15,7 @@
  * loss never becomes empty or idle, and no private owner field can be expressed.
  */
 
+import type { OwnerRecoverFacts, OwnerRecoverHandler } from "../src/session-host/network/peer-recover";
 import assert from "node:assert/strict";
 import type { spawnSync } from "node:child_process";
 import test from "node:test";
@@ -23,6 +24,7 @@ import { deleteSavedSessionFile } from "../src/session-host/saved-deletion";
 import type { SessionHostNativeSession } from "../src/session-host/protocol";
 import type {
   OwningHostInventoryListener,
+  OwningHostInventoryRow,
   OwningHostInventorySnapshot,
   OwningHostInventoryWatch,
 } from "../src/session-host/owning-host-service";
@@ -82,6 +84,8 @@ import {
   type RosterBridgeSavedListRequestFrame,
   type RosterBridgeSavedResumeRequestFrame,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+  ROSTER_BRIDGE_RECOVER_CAPABILITY,
+  ROSTER_BRIDGE_RECOVER_MINOR,
 } from "../src/session-host/network/roster-bridge-protocol";
 import type { OwnerCloseFacts, OwnerCloseHandler, OwnerCloseRequest } from "../src/session-host/network/peer-close";
 import type { OwnerCreateFacts, OwnerCreateHandler, OwnerCreateRequest } from "../src/session-host/network/peer-create";
@@ -100,7 +104,7 @@ import type {
   OwnerSavedWindowFacts,
   OwnerSavedWindowRequest,
 } from "../src/session-host/network/peer-saved";
-import { toRemoteSessionMetadata, type RemoteSessionMetadata } from "../src/session-host/network/roster-metadata";
+import { parseRemoteSessionMetadata, toRemoteSessionMetadata, type RemoteSessionMetadata } from "../src/session-host/network/roster-metadata";
 
 const SECRET_AGENT_DIR = "/Users/owner/.pi/agent";
 const SECRET_CURRENT_FILE = "/Users/owner/src/private/secret-file.ts";
@@ -322,6 +326,7 @@ class FakeInventory implements RosterBridgeInventorySource {
   revision = 0;
   hostRunId = "11111111-1111-4111-8111-111111111111";
   rows: NativeInstanceView[] = [];
+  unavailableRows: OwningHostInventoryRow[] = [];
   readonly watches: FakeWatch[] = [];
   /** Runs before `watchInventory` returns, as a retained source change would. */
   installHook: ((notify: (snapshot: OwningHostInventorySnapshot | undefined) => void) => void) | undefined;
@@ -368,6 +373,7 @@ class FakeInventory implements RosterBridgeInventorySource {
       hostRunId: this.hostRunId,
       revision: this.revision,
       rows: Object.freeze([...this.rows]),
+      ...(this.unavailableRows.length === 0 ? {} : { unavailableRows: Object.freeze([...this.unavailableRows]) }),
     });
   }
 }
@@ -668,6 +674,7 @@ function harness(options: {
   close?: OwnerCloseHandler;
   create?: OwnerCreateHandler;
   rename?: OwnerRenameHandler;
+  recover?: OwnerRecoverHandler;
   capabilities?: readonly string[];
   /** Optional Saved provider; supplied together with `deletePolicy` (default Off). */
   saved?: FakeSavedProvider;
@@ -687,6 +694,7 @@ function harness(options: {
     ...(options.close === undefined ? {} : { closeOwnedSession: options.close }),
     ...(options.create === undefined ? {} : { createOwnedSession: options.create }),
     ...(options.rename === undefined ? {} : { renameOwnedSession: options.rename }),
+    ...(options.recover === undefined ? {} : { recoverOwnedSession: options.recover }),
     ...(options.saved === undefined ? {} : {
       savedCatalogView: options.saved.factory,
       remoteHistoryDeleteExposed: options.deletePolicy ?? (() => false),
@@ -2211,7 +2219,8 @@ test("Close is an optional capability with fixed framing and no version or metad
       ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
       ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
       ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
-      ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY]);
+      ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+      ROSTER_BRIDGE_RECOVER_CAPABILITY]);
   const decision = negotiateRosterBridgeHello(helloFrame([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ROSTER_BRIDGE_CLOSE_CAPABILITY]));
   assert.equal(decision.ok, true);
   assert.deepEqual(decision.ok ? decision.capabilities : null, [ROSTER_BRIDGE_CLOSE_CAPABILITY]);
@@ -4956,4 +4965,139 @@ test("rename admission rejects replay, preserves accepted work, and never retrie
     assert.equal(h.pair.viewerSide.types().filter((type) => type === "rename_request").length, 3,
       "only the deliberate original and two test-injected replays exist, never an automatic retry");
   } finally { allowed = true; finish(); await h.stop(); }
+});
+
+// ---------------------------------------------------------------- recover (#922)
+
+const RECOVER_FACTS: readonly OwnerRecoverFacts[] = [
+  { kind: "reopened", rowId: "row-9" }, { kind: "failed" }, { kind: "refused" }, { kind: "busy" }, { kind: "unknown" },
+];
+/** Every optional lane the desktop viewer offers besides Close, which it adds itself. */
+const FULL_OFFER = ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES;
+
+function placeholderRow(slot: string): OwningHostInventoryRow {
+  return {
+    ...ownerRow(`roster-error:${slot}`, { lifecycle: "error", hasLiveProcess: false, nativeSession: null, activity: ["not restored"] }),
+    rosterSlotId: slot,
+    recovery: "retry",
+  };
+}
+
+test("#922 recovery frames are closed and carry no private fact", () => {
+  const request = { type: "recover_request", requestId: "r1", hostRunId: RUN_A, rowId: "roster-error:slot-1" } as const;
+  assert.deepEqual(decodeRosterBridgeFrame(encodeRosterBridgeFrame(request)), request);
+  for (const outcome of RECOVER_FACTS) {
+    const frame = { type: "recover_result", requestId: "r1", outcome } as const;
+    assert.deepEqual(decodeRosterBridgeFrame(encodeRosterBridgeFrame(frame)), frame);
+  }
+  for (const bad of [
+    { ...request, confirmed: true }, { ...request, sessionId: "private" }, { ...request, rowId: "" },
+    { type: "recover_result", requestId: "r1", outcome: { kind: "reopened" } },
+    { type: "recover_result", requestId: "r1", outcome: { kind: "failed", reason: "raw provider text" } },
+    { type: "recover_result", requestId: "r1", outcome: { kind: "started" } },
+  ]) assert.ok(refusedFrame(bad), JSON.stringify(bad));
+});
+
+test("#922 a row states its recovery only as one of two words, and its reason only on a negotiated channel", () => {
+  const row = { ...ownerRow("row-1", { lifecycle: "exited", hasLiveProcess: false }), recovery: "resume" as const, recoveryReason: "why" };
+  const legacy = toRemoteSessionMetadata(row);
+  assert.equal("recovery" in legacy, false);
+  assert.deepEqual(legacy.activity, toRemoteSessionMetadata(ownerRow("row-1")).activity);
+  const wire = JSON.parse(JSON.stringify(toRemoteSessionMetadata(row, { recovery: true }))) as Record<string, unknown>;
+  assert.equal(wire.recovery, "resume");
+  assert.deepEqual(wire.activity, ["why"]);
+  assert.equal("recoveryReason" in wire, false);
+  assert.equal(parseRemoteSessionMetadata(wire)?.recovery, "resume");
+  for (const recovery of [null, "", "Resume", true]) assert.equal(parseRemoteSessionMetadata({ ...wire, recovery }), null);
+});
+
+test("#922 a full hello stays within what an earlier owner accepts and offers recovery by its minor", async () => {
+  const pair = channelPair();
+  const viewer = attachRosterBridgeViewer({ channel: pair.viewerSide, bounds: FAST_BOUNDS, capabilities: FULL_OFFER });
+  const scripted = new ScriptedPeer(pair.ownerSide); // an earlier owner: minor 0, no recovery
+  try {
+    await mustSettle(viewer.hello, "an earlier owner accepts the hello");
+    const hello = scripted.received.find((frame) => frame.type === "hello");
+    assert.ok(hello?.type === "hello");
+    assert.equal(hello.capabilities.length, 16);
+    assert.equal(hello.capabilities.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY), false);
+    assert.equal(hello.minor, ROSTER_BRIDGE_RECOVER_MINOR);
+    assert.equal(viewer.supportsRecover, false);
+    assert.deepEqual(await viewer.recoverSession?.({ hostRunId: RUN_A, rowId: "row-1" }),
+      { kind: "not-sent", reason: "capability-unsupported" });
+  } finally {
+    scripted.confirmUnsubscribes();
+    await viewer.stop();
+  }
+});
+
+for (const [name, capabilities] of [["named", [ROSTER_BRIDGE_RECOVER_CAPABILITY]], ["by minor", FULL_OFFER]] as const) {
+  test(`#922 recovery negotiated ${name} lists remembered sessions and answers one request per row`, async () => {
+    const calls: unknown[] = [];
+    let release!: (facts: OwnerRecoverFacts) => void;
+    const side = harness({
+      rows: ["row-1"], capabilities,
+      recover: (request) => { calls.push(request); return new Promise((resolve) => { release = resolve; }); },
+    });
+    side.inventory.unavailableRows = [placeholderRow("slot-9")];
+    try {
+      await mustSettle(side.viewer.hello, "the handshake");
+      assert.equal(side.viewer.supportsRecover, true);
+      const projection = await mustSettle(side.viewer.subscribe(), "the first snapshot");
+      assert.deepEqual(projection.rows?.map((row) => [row.id, row.recovery]), [["row-1", undefined], ["roster-error:slot-9", "retry"]]);
+      const request = { hostRunId: side.inventory.hostRunId, rowId: "roster-error:slot-9" };
+      const first = side.viewer.recoverSession!(request);
+      assert.equal(side.viewer.ownerRequestInFlight, true);
+      assert.deepEqual(await side.viewer.recoverSession!(request), { kind: "not-sent", reason: "busy" });
+      await until("the owner received it", () => calls.length === 1);
+      release({ kind: "reopened", rowId: "row-2" });
+      assert.deepEqual(await mustSettle(first, "the result"), { kind: "owner-result", facts: { kind: "reopened", rowId: "row-2" } });
+      assert.deepEqual(calls, [request]);
+    } finally {
+      await side.stop();
+    }
+  });
+}
+
+test("#922 a viewer that did not negotiate recovery sees real rows only and cannot ask", async () => {
+  let calls = 0;
+  const side = harness({ rows: ["row-1"], recover: async () => { calls += 1; return { kind: "failed" }; } });
+  side.inventory.unavailableRows = [placeholderRow("slot-9")];
+  try {
+    await mustSettle(side.viewer.hello, "the handshake");
+    const projection = await mustSettle(side.viewer.subscribe(), "the first snapshot");
+    assert.deepEqual(projection.rows?.map((row) => row.id), ["row-1"]);
+    assert.deepEqual(await side.viewer.recoverSession!({ hostRunId: side.inventory.hostRunId, rowId: "row-1" }),
+      { kind: "not-sent", reason: "capability-unsupported" });
+    assert.equal(calls, 0);
+  } finally {
+    await side.stop();
+  }
+});
+
+test("#922 a revoked grant reaches no provider, and one revoked mid-flight is re-proved and never answered", async () => {
+  let allowed = true;
+  let proof: (() => boolean) | undefined;
+  let finish!: (facts: OwnerRecoverFacts) => void;
+  const side = harness({
+    rows: ["row-1", "row-2"], capabilities: [ROSTER_BRIDGE_RECOVER_CAPABILITY], authorize: () => allowed,
+    bounds: { recoverResultTimeoutMs: 60 },
+    recover: (_request, stillAuthorized) => { proof = stillAuthorized; return new Promise((resolve) => { finish = resolve; }); },
+  });
+  try {
+    await mustSettle(side.viewer.hello, "the handshake");
+    const pending = side.viewer.recoverSession!({ hostRunId: side.inventory.hostRunId, rowId: "row-1" });
+    await until("the provider holds the request", () => proof !== undefined);
+    assert.equal(proof?.(), true);
+    allowed = false;
+    assert.equal(proof?.(), false, "the provider sees the revocation before it changes anything");
+    finish({ kind: "reopened", rowId: "row-3" });
+    assert.deepEqual(await mustSettle(pending, "the finite deadline"), { kind: "unknown" });
+    proof = undefined;
+    assert.deepEqual(await mustSettle(side.viewer.recoverSession!({ hostRunId: side.inventory.hostRunId, rowId: "row-2" }), "the deadline"),
+      { kind: "unknown" });
+    assert.equal(proof, undefined, "an unauthorized request never reaches the provider");
+  } finally {
+    await side.stop();
+  }
 });

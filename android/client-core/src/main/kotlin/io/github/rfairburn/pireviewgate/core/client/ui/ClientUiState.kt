@@ -115,6 +115,8 @@ public data class ClientUiState(
      * address management only; never session, Saved, create, or terminal owners.
      */
     public val secondaryAssociations: List<HostUiState> = emptyList(),
+    /** In-flight Resume/Retry requests and the last one's outcome (#922). Never a row fact. */
+    public val recovery: SessionRecoveryUiState = SessionRecoveryUiState.NONE,
 ) {
     /** One host's view state by stable id, or `null` when it is not in the view. */
     public fun hostState(id: HostId): HostUiState? = hostStates.firstOrNull { it.host.id == id }

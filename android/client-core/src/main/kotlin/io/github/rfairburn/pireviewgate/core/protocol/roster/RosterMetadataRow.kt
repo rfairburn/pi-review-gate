@@ -78,6 +78,7 @@ object RosterMetadataRow {
         "activeTasks",
         "activeShells",
         "callbackDelivery",
+        "recovery",
         "exitCode",
         "error",
     )
@@ -132,6 +133,7 @@ object RosterMetadataRow {
             activeTasks = count(record["activeTasks"]),
             activeShells = count(record["activeShells"]),
             callbackDelivery = callbackDelivery(record),
+            recovery = recovery(record),
             exitCode = exitCode(record["exitCode"]),
             error = errorText(record["error"]),
         )
@@ -243,6 +245,16 @@ object RosterMetadataRow {
         val state = RemoteCallbackDeliveryState.fromWireName(stringOf(delivery["state"]) ?: reject()) ?: reject()
         val undelivered = exactNonNegativeSafeInteger(delivery["undelivered"]) ?: reject()
         return RemoteCallbackDelivery(state = state, undelivered = undelivered)
+    }
+
+    /**
+     * The owner's offered recovery (#922). An ABSENT key offers none. A present value
+     * must be exactly `"resume"` or `"retry"`; an explicit `null`, another word, or
+     * another type is a malformed row, never honest absence.
+     */
+    private fun recovery(record: JsonObject): RemoteRecovery? {
+        if (!record.containsKey("recovery")) return null
+        return RemoteRecovery.fromWireName(stringOf(record["recovery"]) ?: reject()) ?: reject()
     }
 
     /**
@@ -392,6 +404,7 @@ object RosterMetadataRow {
                     "${RosterJson.stringOf("undelivered")}:${delivery.undelivered}}"
                 )
         }
+        row.recovery?.let { fields += "recovery" to RosterJson.stringOf(it.wireName) }
         row.exitCode?.let { code ->
             if (code.isNaN() || code.isInfinite()) fail(RosterFailureCode.INVALID_FRAME)
             fields += "exitCode" to RosterJson.numberString(code)

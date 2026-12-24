@@ -680,7 +680,7 @@ test("a known-saved binding whose exact row is missing refuses instead of starti
   assert.equal(manager.createOptions.length, 0, "no silent fresh fallback for a missing known-saved conversation");
   assert.deepEqual(manager.closeExitedCalls, []);
   assert.deepEqual(activeRowIds(manager), ["old:exited"]);
-  assert.ok(sidebarText(harness).includes("could not be restarted"));
+  assert.ok(sidebarText(harness).replace(/\s+/g, " ").includes("no longer saved to disk"), sidebarText(harness));
   assert.equal(await closeWithSignal(harness), 0);
 });
 

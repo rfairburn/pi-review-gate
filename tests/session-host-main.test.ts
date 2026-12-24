@@ -2355,6 +2355,7 @@ test("failed, live, and unconfirmed removals leave the row and owner in place wi
 
   manager.views[0] = { ...original, lifecycle: "exited", hasLiveProcess: true };
   manager.notify("unconfirmed-exit");
+  await nextTurn(); // the card without a Resume offer is drawn before Delete
   harness.terminal.emitInput(DELETE); // an exited badge is insufficient without confirmed process exit
   await nextTurn();
   assert.deepEqual(manager.closeExitedCalls, ["native-1", "native-1", "native-1", "native-1"]);

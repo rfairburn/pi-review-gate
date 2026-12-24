@@ -90,6 +90,7 @@ class ClientProjection {
                     nativeAvailability = capability(roster, roster?.supportsNativeAvailability),
                     createWorkspace = capability(roster, roster?.supportsCreateWorkspace),
                     cloneWorkspace = capability(roster, roster?.supportsCloneWorkspace),
+                    recover = capability(roster, roster?.supportsRecover),
                 ),
                 // A catalog is offered only with the CURRENT snapshot it committed
                 // with. Retained/STALE rows never carry a selectable provider.

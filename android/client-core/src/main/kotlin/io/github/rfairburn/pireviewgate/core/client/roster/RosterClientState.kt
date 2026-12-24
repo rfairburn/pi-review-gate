@@ -135,6 +135,7 @@ public data class RosterProjection(
 /** The kind of one submitted remote operation. */
 public enum class RosterOperationKind {
     CLOSE,
+    RECOVER,
     CREATE,
     RENAME,
     NATIVE_RENAME,
@@ -360,4 +361,11 @@ public data class RosterClientState(
      * and a row without the field is the normal row, never "callbacks work".
      */
     public val supportsCallbackHealth: Boolean get() = capabilities.contains(RosterWire.CALLBACK_HEALTH_CAPABILITY)
+
+    /**
+     * True only when this owner acknowledged the optional Resume/Retry exchange (#922),
+     * so rows on this channel may carry `recovery`. Protocol support only: a row
+     * without the field is offered no recovery.
+     */
+    public val supportsRecover: Boolean get() = capabilities.contains(RosterWire.RECOVER_CAPABILITY)
 }

@@ -430,15 +430,18 @@ host owns, asked to resume exactly one conversation:
   saved route the attachment would reuse is read again, so a binding that changed
   while the row waited is refused with nothing written. Only automatic startup
   restoration waits: a deliberate New, a manual **Retry**, a blocked or ambiguous
-  restore, Codex, and Pi are unchanged. Other rows and the whole sidebar keep
+  restore, Codex, and Pi do not use this Claude inventory wait. Other rows and the whole sidebar keep
   responding while a row waits, and that row's eventual answer changes only its
   own card, never your selection. Quitting the host cancels an outstanding wait
   immediately, and an answer that arrives afterwards starts nothing.
-- **Automatic Retry after startup failure.** A saved Claude row still tries
-  immediately on Linux, macOS, and Windows. If it cannot start, the host uses
-  the existing exact-slot Retry path automatically while the startup recovery
-  window remains, without holding up the rest of the sidebar. A live or already
-  proved session is not replayed. If it cannot recover, manual **Retry** remains.
+- **Automatic Retry after startup failure.** A saved Pi, Claude, or Codex row
+  tries immediately on Linux, macOS, and Windows. If it cannot start and a manual
+  **Retry** could safely try that row, the host retries it in the background about
+  every 5 seconds inside the same 45-second startup window. It holds up no other
+  row and never takes focus or opens the row. The automatic attempts end once the
+  session proves its saved conversation, when you retry, stop, or remove the row,
+  when you typed into the restored session before it exited, and at Quit. If it
+  cannot recover, manual **Retry** remains.
   Each startup read is judged against what the host observed immediately before
   that read's own spawn, so ordinary churn no longer refuses a saved row: Claude's
   one-time config normalization during the first POSIX inventory is answered by an
@@ -456,10 +459,14 @@ host owns, asked to resume exactly one conversation:
   fingerprint is still checked, the listing is pathname-based rather than an atomic
   binding through exec, and anything else that moves — image, chain, a profile's
   authority, another watched object, or the config during a read — discards it.
-- **Claude Resume and Retry.** **Resume** on a stopped Claude card and
-  **Retry** on an unavailable Claude card reopen only that card's saved
-  conversation in its original slot; another failure keeps the slot. A genuinely
-  stopped conversation uses the provider's exact `--resume <UUID>`.
+- **Resume and Retry.** **Resume** on a stopped Pi, Claude, or Codex card and
+  **Retry** on an unavailable one reopen only that card's saved conversation, in
+  its original slot and workspace. Another failure keeps the slot and its saved
+  conversation and shows the reason on the card. A card whose conversation cannot
+  be identified exactly offers neither. Leaving Pi with **Ctrl+D** stops that
+  session and keeps its card; it is never restarted automatically. A genuinely
+  stopped Claude conversation uses the provider's exact `--resume <UUID>`. The
+  same actions are available on a [paired host's card](session-host-alpha.md#resume-and-retry-on-a-paired-hosts-card).
 - **Claude Agents-view continuity and live attachment.** These paths are enabled
   on Linux and macOS and for the default direct Claude executable on native
   Windows when the managed lane is active. Press **plain Left in Claude Code**

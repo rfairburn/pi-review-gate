@@ -204,6 +204,15 @@ public sealed interface ClientIntent {
         public val proof: UiActionProof,
     ) : ClientIntent
 
+    /**
+     * Ask the owner to reopen one drawn row it offers recovery on (#922). There is no
+     * confirmation: it is not destructive. The controller re-checks the row first.
+     */
+    public data class RecoverSession(public val target: SessionActionTarget) : ClientIntent
+
+    /** Dismiss the last recovery outcome. Sends nothing. */
+    public data object DismissRecoveryNotice : ClientIntent
+
     /** Arm the create form. */
     public data object RequestSessionCreate : ClientIntent
 

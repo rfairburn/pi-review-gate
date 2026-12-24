@@ -6,6 +6,7 @@ import { compareToolPathSnapshots, redactSnapshotText, isWriteObservation, extra
 import { expandHomePath } from "./apply-patch/paths";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { redactSensitiveText } from "./redaction";
+import { isCleanupUnconfirmed } from "./checkpoint/errors";
 import { ReviewCaptureTimeoutError, withReviewCaptureDeadline } from "./review-capture-deadline";
 import type { EvidenceEvent } from "./evidence";
 import type { ReviewBaseline } from "./state";
@@ -330,7 +331,8 @@ export async function acquireReviewWorkspaceSnapshot(
       // keep their identity for the deadline boundary to classify. An enclosing
       // budget's expiry is not a cancellation: a racing failure stays eligible.
       const cancelled = signal?.aborted === true && !(signal.reason instanceof ReviewCaptureTimeoutError);
-      if (cancelled || isCaptureInterruption(error, captureSignal)) throw error;
+      // A killed child that never confirmed its exit is never fallback-eligible.
+      if (cancelled || isCleanupUnconfirmed(error) || isCaptureInterruption(error, captureSignal)) throw error;
       throw new ReviewEvidenceCaptureFailure(SNAPSHOT_ACQUISITION_FAILED, { cause: error });
     }
   }, (cause) => new ReviewEvidenceCaptureFailure(SNAPSHOT_ACQUISITION_FAILED, { cause }));

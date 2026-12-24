@@ -667,7 +667,7 @@ destination offers that same session kind; otherwise the line goes back to **Pi*
 and the form says so. While the new destination's kinds are still being checked the
 line reads `(checking)` and creating is refused. If the check fails, for example because
 that host is busy, the line reads `(not checked)` and keeps your choice: **Create
-session** checks again, and cycling the line chooses **Pi**.
+session** checks again, and cycling the line chooses **Pi** where that host can start it.
 The **Workspace** selector is drawn while the selected host supports directory
 creation or cloning, or while a non-default choice is selected. It cycles, in this
 order and only through offered choices, **Use existing directory** (the default),
@@ -706,8 +706,8 @@ presentation currently drawn; on **Workspace** that click focuses **Repository**
 and **Path** when leaving it. Clicking inside a field's own text places the insertion
 caret there (see
 [Clicking editable text places the caret](#clicking-editable-text-places-the-caret)).
-The **Provider** line appears when the host offers native targets and there
-is room above the path editor. Keyboard and mouse navigation skip hidden controls.
+The **Provider** line appears when the host offers native targets, or a kept choice
+is not confirmed yet, and there is room above the path editor. Keyboard and mouse navigation skip hidden controls.
 Short panes drop spacing and extra rules first. If a repository or branch
 cannot be displayed in full, enlarge the pane before submitting. The Host line names
 **Local** every time the form opens: a Local submission asks for an explicit

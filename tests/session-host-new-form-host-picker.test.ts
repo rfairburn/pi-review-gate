@@ -605,14 +605,43 @@ test("a screen that still names the old session kind never creates Pi", () => {
     form.send(ENTER, ENTER);
     assert.deepEqual(created(), [], `${target}: the new screen was not drawn yet`);
     form.texts();
-    if (target === "remote") {
-      form.send(ENTER, ENTER);
-      assert.deepEqual(created(), [], "drawn is not yet written");
-      form.settle();
-      form.send(ENTER);
-    } else form.send(ENTER, ENTER);
+    form.send(ENTER, ENTER);
+    assert.deepEqual(created(), [], `${target}: drawn is not yet written`);
+    form.settle();
+    form.send(ENTER);
     assert.equal(created()[0]?.type, target === "local" ? "create" : "create-on-peer");
   }
+});
+
+test("a receipt from before the reset never creates Pi, even where no Provider line fits", () => {
+  const { form, answer, created } = probedForm([host("lab-a", "Lab Alpha")]);
+  form.focusHost().send(RIGHT);
+  form.rows = 7;
+  assert.equal(form.line("Provider"), "");
+  form.send(ESC);
+  form.settle();
+  answer({ kind: "remote", hostRunId: "run-a" });
+  form.rows = 8; // the notice needs a row
+  form.texts();
+  form.rows = 7;
+  form.controller.render(form.cols, form.rows);
+  form.send(ENTER, ENTER);
+  assert.deepEqual(created(), []);
+});
+
+test("a failed check never hides the Provider line it refers to, and offers Pi only where it exists", () => {
+  for (const [cols, rows] of [[40, 11], [60, 10], [87, 9], [24, 13]] as const) {
+    const { form, answer } = probedForm([host("lab-a", "Lab Alpha", PROBED)], cols, rows);
+    form.focusHost().send(RIGHT);
+    answer({ kind: "unavailable" });
+    assert.notEqual(form.line("Provider"), "", `${cols}x${rows}: ${form.texts().join("\n")}`);
+  }
+  const { form, answer } = probedForm([host("lab-a", "Lab Alpha", { ...PROBED, createSupported: false })]);
+  form.focusHost().send(RIGHT);
+  answer({ kind: "unavailable" });
+  const text = form.texts().join(" ").replace(/\s+/gu, " ");
+  assert.match(text, /create to check again/u);
+  assert.doesNotMatch(text, /choose Pi/u);
 });
 
 test("the reset notice stays readable in a narrow pane and never costs a short one its form", () => {

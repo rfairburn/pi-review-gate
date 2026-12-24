@@ -5126,6 +5126,8 @@ export class SidebarController {
   private newFormProviderUnverified: { readonly label: string; readonly failed?: true } | undefined;
   /** The last notice about that choice, so its answer can clear it and it is drawn whole. */
   private newFormProviderNotice: string | undefined;
+  /** How often this form's kept choice went back to Pi. After that, only a written form creates. */
+  private newFormProviderResets = 0;
   /**
    * Monotonic counter that advances whenever the native provider scope named by
    * the form's Host choice changes in ANY way — connection state, roster currency,
@@ -11973,6 +11975,7 @@ export class SidebarController {
     // offered or selected. A native choice is never a remembered default.
     this.newFormProvider = { backend: "pi" };
     this.newFormProviderScope = undefined;
+    this.newFormProviderResets = 0;
     this.newFormProviderUnverified = undefined;
     this.formProviderFocused = false;
     this.formCreateFocused = false;
@@ -12186,16 +12189,18 @@ export class SidebarController {
       this.newFormProviderUnverified = { label: unverified.label, failed: true };
       if (this.formError === undefined || this.formError === this.newFormProviderNotice) {
         this.setNewFormProviderNotice(`Could not check whether ${this.currentNewFormHostLabel()} offers ${
-          unverified.label}; create to check again, or choose Pi`);
+          unverified.label}; create to check again${this.newFormPiOffered() ? ", or choose Pi" : ""}`);
       }
       return;
     }
     this.newFormProviderUnverified = undefined;
     this.newFormProvider = { backend: "pi" };
     // Keys already on their way must not start Pi from a screen that still names
-    // the old choice: leave the button, and keep it inert until it is drawn again.
+    // the old choice: leave the button, keep it inert until it is drawn again, and
+    // retire any receipt earned before the reset.
     if (this.formCreateFocused) this.focusNewForm("workspace");
     this.formCreateSuppressed = true;
+    this.newFormProviderResets += 1;
     this.setNewFormProviderNotice(`Provider is Pi again: ${this.currentNewFormHostLabel()} does not offer ${unverified.label}`);
   }
 
@@ -13142,7 +13147,7 @@ export class SidebarController {
     const providerKey = providerDrawn ? this.newFormProviderKey() : undefined;
     // Mode, capabilities, exact Git drafts and visible rows all affect authorization.
     const identity = JSON.stringify([
-      this.formGeneration, hostKind, hostId, hostRunId, workspace, providerKey, cols, rows,
+      this.formGeneration, hostKind, hostId, hostRunId, workspace, providerKey, this.newFormProviderResets, cols, rows,
       createWorkspaceDrawn ?? null, createWorkspaceSupported,
       cloneDrawn ?? null, cloneWorkspaceSupported,
     ]);
@@ -16003,10 +16008,10 @@ export class SidebarController {
     }
 
     // All remote requests and explicit creation choices require the exact
-    // written form. After clearing Clone, wait for the new selection too.
+    // written form. After clearing Clone or a provider reset, wait for that too.
     const creation = cloneIntent ?? (this.newFormCreateWorkspace ? true : undefined);
     let frame: { formGeneration: number; renderToken: number } | undefined;
-    if (owner || creation || this.cloneWasSelected) {
+    if (owner || creation || this.cloneWasSelected || this.newFormProviderResets > 0) {
       const drawn = this.createFormCandidate;
       if (!drawn) return refuse(CREATE_ON_PEER_UNWRITTEN_NOTICE);
       if (creation === true && drawn.createWorkspace === undefined) return refuse(CREATE_WORKSPACE_NOT_DRAWN_NOTICE);
@@ -19430,8 +19435,10 @@ export class SidebarController {
     const wrappedError = newForm && (this.newFormCloneWorkspace || providerNotice)
       && this.pendingCreate === undefined && error !== undefined
       ? wrapHintLines([`! ${error}`], cols) : undefined;
+    // The notice may name the Provider line, so it never pushes a selector out.
     const wrapFits = wrappedError !== undefined && (this.newFormCloneWorkspace
-      || rows - footerLines.length - noticeLines.length - wrappedError.length >= 6);
+      || rows - footerLines.length - noticeLines.length - wrappedError.length
+        >= 6 + Number(this.newFormProviderAvailable()) + Number(this.workspaceModeShown()));
     const statusRows = wrapFits ? wrappedError : statusText === undefined ? [] : [statusText];
     const clone = newForm && this.newFormCloneWorkspace;
     // Reserve a visible path, status and footer before offering optional controls.
@@ -19576,7 +19583,8 @@ export class SidebarController {
     lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
     for (const footerLine of footerLines) lines.push(wrapRow(footerLine, cols, this.paint("hint")));
 
-    if (newForm && (this.newFormHostIsRemote() || this.newFormCreateWorkspace || this.cloneWasSelected)) {
+    if (newForm && (this.newFormHostIsRemote() || this.newFormCreateWorkspace || this.cloneWasSelected
+      || this.newFormProviderResets > 0)) {
       this.commitCloneDrafts();
       this.captureCreateFormCandidate(
         this.formField.getValue(), cols, rows, provider,

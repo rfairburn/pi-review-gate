@@ -458,9 +458,9 @@ test("changing Host keeps the path, Workspace choice, Git drafts, and a session 
   form.open().send("beta", ENTER);
   assert.deepEqual(drafts().slice(1), before.slice(1));
   assert.ok(form.texts().join(" ").replace(/\s+/gu, " ").includes(
-    "Provider is Pi again: Lab Beta does not offer Claude Code"), form.texts().join("\n"));
+    "Provider is now Pi: Claude Code (default) is not available on Lab Beta"), form.texts().join("\n"));
   form.open().send("alpha", ENTER);
-  assert.match(form.line("Provider"), /\[ Pi /u, "a reset choice is not silently restored");
+  assert.match(form.line("Provider"), /\[ Pi /u, "the selection is Pi now, and Pi is offered");
   assert.deepEqual(form.sent(), []);
 });
 
@@ -507,7 +507,7 @@ test("a session kind kept for another host cannot be sent until that host's own 
       // Focus went back to Path, so an Enter already on its way starts no Pi session.
       assert.deepEqual(created(), []);
       assert.match(form.texts().join(" ").replace(/\s+/gu, " "),
-        /Provider is Pi again: Lab Alpha does not offer Claude Code \(default\)/u);
+        /Provider is now Pi: Claude Code \(default\) is not available on Lab Alpha/u);
       assert.equal(form.path(), "/srv/work");
       form.settle();
       form.send(ENTER);
@@ -547,46 +547,136 @@ const PROBED: Partial<PeerUiHost> = {
   nativeCli: { supported: true, targets: [{ id: "claude", backend: "claude", label: "Claude Code (default)" }], availability: "probed" },
 };
 
-test("a check that failed keeps the session kind, says so, and checks again on Create or gives way to Pi", () => {
-  for (const next of ["retry", "key", "press"] as const) {
-    const { form, answer, requests, created } = probedForm([host("lab-a", "Lab Alpha", PROBED)]);
+test("a check that failed offers nothing: Pi is selected if it can be, otherwise nothing, and it is not repeated", () => {
+  for (const createSupported of [true, false]) {
+    const { form, answer, requests, created } = probedForm([host("lab-a", "Lab Alpha", { ...PROBED, createSupported })]);
     form.focusHost().send(RIGHT);
-    answer({ kind: "unavailable" }); // the owner was busy, not without Claude
-    assert.match(form.line("Provider"), /Claude Code \(default\) \(not checked\)/u);
-    assert.match(form.texts().join(" ").replace(/\s+/gu, " "), /Could not check whether Lab Alpha offers Claude Code/u);
-    if (next === "retry") {
-      const before = requests();
-      form.send(ESC, ENTER);
-      form.settle();
-      form.send(ENTER);
-      assert.equal(requests(), before + 1, "Create checks again");
-      assert.match(form.line("Provider"), /\(checking\)/u);
-      form.send(ENTER);
-      assert.equal(requests(), before + 1, "one check at a time");
-      answer({ kind: "remote", hostRunId: "run-a" });
-      assert.equal(form.texts().some((line) => line.includes("!")), false, "the answer clears the notice");
-      assert.deepEqual(created(), [], "a check never sends by itself");
-      form.settle();
-      form.send(ENTER);
-      assert.equal(created()[0]?.type, "create-native-on-peer");
-      continue;
-    }
-    if (next === "key") form.send(TAB, DOWN);
-    else assert.equal(form.press(VALUE_COLUMN, form.row("  Provider ")), true);
-    assert.equal(form.line("Provider"), "", "Pi is the only kind this host is known to offer");
-    if (!form.line("Path").startsWith(">")) form.send(ESC);
+    const before = requests();
+    answer({ kind: "unavailable" });
+    const text = form.texts().join(" ").replace(/\s+/gu, " ");
+    assert.ok(text.includes(`${createSupported ? "Provider is now Pi" : "Choose a provider"}: `
+      + "Claude Code (default) is not available on Lab Alpha"), text);
+    if (!createSupported) assert.match(form.line("Provider"), /\[ choose /u);
+    form.send(ESC, ENTER);
     form.settle();
     form.send(ENTER);
-    assert.deepEqual(created(), []);
-    form.send(ENTER);
-    assert.equal(created()[0]?.type, "create-on-peer", "Pi was the operator's own choice");
+    assert.deepEqual(created().map((action) => action.type), createSupported ? ["create-on-peer"] : []);
+    assert.equal(requests(), before);
   }
-  // Without a current observation of the host nothing says it lacks Claude either.
-  const { form, answer } = probedForm([host("lab-a", "Lab Alpha", PROBED)]);
+});
+
+test("a selection outlives a dropped connection, a restarted owner, and a host that cannot say, but not a withdrawal", () => {
+  const alpha = (over: Partial<PeerUiHost> = {}): PeerUiHost => host("lab-a", "Lab Alpha", { ...PROBED, createSupported: true, ...over });
+  // This is how the coordinator describes a lost connection: no Pi create and no catalog.
+  const down = alpha({ state: "disconnected", createSupported: false, nativeCli: undefined });
+  for (const kind of ["claude", "pi"] as const) {
+    for (const run of ["run-a", "run-b"]) {
+      const { form, answer, requests, created } = probedForm([alpha()]);
+      if (kind === "pi") form.send(UP);
+      form.focusHost().send(RIGHT);
+      answer({ kind: "remote", hostRunId: "run-a" });
+      form.send(ESC);
+      const before = requests();
+      form.setHosts([down]);
+      if (kind === "claude") assert.match(form.line("Provider"), /Claude Code \(default\) \(checking\)/u);
+      form.settle();
+      form.send(ENTER, ENTER);
+      assert.deepEqual(created(), [], "nothing is sent to a host that is gone");
+      const roster = alpha().roster;
+      form.setHosts([alpha({ roster: { ...roster, hostRunId: run } })]);
+      assert.equal(requests() - before, run === "run-a" ? 0 : 1, "each owner run is checked once");
+      if (run === "run-b") answer({ kind: "remote", hostRunId: "run-b" });
+      form.setHosts([alpha({ roster: { ...roster, hostRunId: run } })]);
+      assert.equal(requests() - before, run === "run-a" ? 0 : 1);
+      assert.match(form.line("Provider"), kind === "pi" ? /\[ Pi / : /\[ Claude Code \(default\) +\]/u);
+      form.settle();
+      form.send(ENTER);
+      const [create] = created();
+      assert.ok(create?.type === (kind === "pi" ? "create-on-peer" : "create-native-on-peer"));
+      assert.equal(create.hostRunId, run);
+    }
+  }
+  const { form, answer, created } = probedForm([alpha()]);
   form.focusHost().send(RIGHT);
-  form.setHosts([host("lab-a", "Lab Alpha", { ...PROBED, state: "disconnected" })]);
-  answer({ kind: "unavailable" });
-  assert.match(form.line("Provider"), /\(not checked\)/u);
+  answer({ kind: "remote", hostRunId: "run-a" });
+  form.send(ESC);
+  form.settle();
+  form.setHosts([alpha({ nativeCli: { ...PROBED.nativeCli!, targets: [{ id: "codex", backend: "codex", label: "Codex CLI (default)" }] } })]);
+  form.send(ENTER, ENTER);
+  assert.deepEqual(created(), [], "the frame that named Claude creates nothing");
+  assert.match(form.line("Provider"), /\[ Pi /u);
+  form.settle();
+  form.send(ENTER);
+  assert.equal(created()[0]?.type, "create-on-peer", "one press creates what is drawn, without cycling first");
+});
+
+test("after any sequence of availability changes the drawn provider follows the one rule and is what Create sends", () => {
+  type Offer = { readonly pi: boolean; readonly claude: boolean; readonly up: boolean; readonly run: string };
+  const both: Offer = { pi: true, claude: true, up: true, run: "run-a" };
+  const events: readonly (Offer | "answer" | "fail")[] = [
+    both, { ...both, claude: false }, { ...both, pi: false }, { ...both, pi: false, claude: false },
+    { ...both, run: "run-b" }, { pi: false, claude: false, up: false, run: "run-a" }, "answer", "fail",
+  ];
+  const described = (offer: Offer): PeerUiHost => host("lab-a", "Lab Alpha", {
+    state: offer.up ? "connected" : "disconnected",
+    createSupported: offer.pi,
+    nativeCli: { supported: true, availability: "probed", targets: offer.claude ? PROBED.nativeCli!.targets : [] },
+    roster: { ...host("lab-a", "Lab Alpha").roster, state: offer.up ? "current" : "stale", hostRunId: offer.run },
+  });
+  const sequences = events.flatMap((a) => events.flatMap((b) => events.map((c) => [a, b, c])));
+  for (const start of ["Claude", "Pi"] as const) {
+    for (const sequence of sequences) {
+      const name = `${start}: ${JSON.stringify(sequence)}`;
+      const { form, requests, created } = probedForm([described(both)]);
+      if (start === "Pi") form.send(UP);
+      form.focusHost().send(RIGHT);
+      // An independent model of the rule: what is offered, what is known, and what stays selected.
+      let offer = both;
+      let check: { run: string | null; state: "pending" | "answered" | "failed" } = { run: "run-a", state: "pending" };
+      let selected: "Claude" | "Pi" | "choose" = start;
+      let asked = 0;
+      const base = requests();
+      const claudeKnown = (): boolean => offer.up && check.state !== "pending";
+      const claudeOffered = (): boolean => offer.up && offer.claude && check.state === "answered" && check.run === offer.run;
+      const apply = (): void => {
+        if (offer.up && check.state !== "pending" && check.run !== offer.run) {
+          check = { run: offer.run, state: "pending" };
+          asked += 1;
+        }
+        if (selected === "Claude" ? claudeOffered() || !claudeKnown() : selected === "Pi" && (offer.pi || !offer.up)) return;
+        selected = offer.pi ? "Pi" : "choose";
+      };
+      for (const event of sequence) {
+        if (typeof event === "object") {
+          offer = event;
+          form.setHosts([described(offer)]);
+        } else {
+          const request = form.actions.filter((action) => action.type === "new-form-native-refresh").at(-1);
+          assert.ok(request?.type === "new-form-native-refresh");
+          const pending = check.state === "pending";
+          assert.equal(form.controller.settleNewFormNativeRefresh(request.refreshId,
+            event === "answer" ? { kind: "remote", hostRunId: check.run! } : { kind: "unavailable" }), pending, name);
+          if (pending) check = { ...check, state: event === "answer" ? "answered" : "failed" };
+        }
+        apply();
+      }
+      assert.equal(requests() - base, asked, `${name}: one check per owner run`);
+      const line = form.texts().find((text) => /^[> ] Provider /u.test(text)) ?? "";
+      const checking = selected === "Claude" && !claudeKnown();
+      if (selected === "Pi" && !claudeOffered()) assert.equal(line, "", name);
+      else {
+        assert.ok(line.includes(`[ ${selected === "Claude" ? "Claude Code (default)" : selected}${checking ? " (checking)" : ""} `),
+          `${name}: ${line}`);
+      }
+      form.send(ESC);
+      if (!form.line("Path").startsWith(">")) form.send(ESC);
+      form.settle();
+      form.send(ENTER, ENTER);
+      const sent = selected === "Claude" ? claudeOffered() : selected === "Pi" && offer.up && offer.pi;
+      assert.deepEqual(created().map((action) => action.type),
+        sent ? [selected === "Claude" ? "create-native-on-peer" : "create-on-peer"] : [], name);
+    }
+  }
 });
 
 test("a screen that still names the old session kind never creates Pi", () => {
@@ -629,19 +719,26 @@ test("a receipt from before the reset never creates Pi, even where no Provider l
   assert.deepEqual(created(), []);
 });
 
-test("a failed check never hides the Provider line it refers to, and offers Pi only where it exists", () => {
+test("a provider changed by key creates only from a form written with it", () => {
+  const { form, answer, created } = probedForm([host("lab-a", "Lab Alpha", PROBED)]);
+  form.focusHost().send(RIGHT);
+  answer({ kind: "remote", hostRunId: "run-a" });
+  form.focusHost().send(TAB);
+  form.settle(); // the written form names Claude
+  form.send(UP, ESC, ENTER, ENTER);
+  assert.deepEqual(created(), []);
+  form.settle();
+  form.send(ENTER);
+  assert.equal(created()[0]?.type, "create-on-peer");
+});
+
+test("a notice asking for a provider never hides the Provider line", () => {
   for (const [cols, rows] of [[40, 11], [60, 10], [87, 9], [24, 13]] as const) {
-    const { form, answer } = probedForm([host("lab-a", "Lab Alpha", PROBED)], cols, rows);
+    const { form, answer } = probedForm([host("lab-a", "Lab Alpha", { ...PROBED, createSupported: false })], cols, rows);
     form.focusHost().send(RIGHT);
     answer({ kind: "unavailable" });
-    assert.notEqual(form.line("Provider"), "", `${cols}x${rows}: ${form.texts().join("\n")}`);
+    assert.match(form.line("Provider"), /choose/u, `${cols}x${rows}: ${form.texts().join("\n")}`);
   }
-  const { form, answer } = probedForm([host("lab-a", "Lab Alpha", { ...PROBED, createSupported: false })]);
-  form.focusHost().send(RIGHT);
-  answer({ kind: "unavailable" });
-  const text = form.texts().join(" ").replace(/\s+/gu, " ");
-  assert.match(text, /create to check again/u);
-  assert.doesNotMatch(text, /choose Pi/u);
 });
 
 test("the reset notice stays readable in a narrow pane and never costs a short one its form", () => {
@@ -650,8 +747,8 @@ test("the reset notice stays readable in a narrow pane and never costs a short o
     form.focusHost().send(RIGHT);
     answer({ kind: "remote", hostRunId: "run-a" });
     const text = form.texts().join(" ").replace(/\s+/gu, " ");
-    assert.match(text, /! Provider is Pi/u, `${cols}x${rows}: ${text}`);
+    assert.match(text, /! Provider is now/u, `${cols}x${rows}: ${text}`);
     assert.ok(text.includes(CREATE_LABEL), `${cols}x${rows}: ${text}`);
-    if (rows === 14) assert.match(text, /Lab Alpha does not offer Claude Code \(default\)/u);
+    if (rows === 14) assert.match(text, /Claude Code \(default\) is not available on Lab Alpha/u);
   }
 });

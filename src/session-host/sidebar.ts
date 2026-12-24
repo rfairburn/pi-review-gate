@@ -231,7 +231,6 @@ import {
 } from "./native-callback-delivery-state";
 import {
   isNativeCliBackend,
-  isNativeCliNewSessionTarget,
   isNativeCliTargetId,
   isNativeDisplayName,
   isSessionBackend,
@@ -282,7 +281,6 @@ import {
   type PeerUiTrustedPeer,
 } from "./peer-ui-protocol";
 import { isOwnerSavedWindowFacts, type OwnerSavedWindowFacts } from "./network/peer-saved";
-import { findRemoteNativeCliTarget } from "./network/peer-create";
 import { isNativeNameSelection, isOwnerCodexRenameRowStillCurrent } from "./network/peer-rename";
 import {
   sidebarScrollbarGeometry,
@@ -3106,8 +3104,6 @@ export const REMOTE_NATIVE_NAME_NOT_DRAWN_NOTICE =
   "Highlight a completely displayed native remote row to open Edit";
 export const NATIVE_REMOTE_PROVIDER_UNAVAILABLE_NOTICE =
   "That destination does not offer native sessions; choose Local or Pi";
-export const NATIVE_PROVIDER_SCOPE_CHANGED_NOTICE =
-  "Provider choice no longer applies to this host; choose the provider again";
 /**
  * A Provider line this host offers but this pane cannot fit was never drawn, so it
  * is not part of what the writer committed. A native submission therefore says so
@@ -3159,9 +3155,9 @@ const SAVED_HOST_PREFIX = "Host: ";
 /** The New form's one provider selection line (only when the host offers one). */
 const NEW_FORM_PROVIDER_LABEL = "Provider";
 /** The drawn label of the default provider choice. */
-const NEW_FORM_PI_PROVIDER_LABEL = "Pi";
-/** Drawn when the current choice (Pi) is not offered by the chosen Host. */
-const NEW_FORM_UNOFFERED_PROVIDER_LABEL = "choose";
+const NEW_FORM_PI_PROVIDER: NewFormProviderOption = Object.freeze({ backend: "pi", label: "Pi" });
+/** Drawn while the operator has to choose: nothing selected is offered by the chosen Host. */
+const NEW_FORM_NO_PROVIDER_LABEL = "choose";
 /** The New form's one control that creates; Enter in a text field only moves on. */
 const NEW_FORM_CREATE_LABEL = "Create session";
 const WORKSPACE_MODES = {
@@ -5102,42 +5098,16 @@ export class SidebarController {
     overflow: boolean;
   };
   /**
-   * The New form's one provider choice. It is Pi at EVERY form opening, exactly
-   * like the Host line is Local, and a native choice never survives a reopen.
+   * The New form's one provider selection, exactly as drawn. It is Pi at EVERY
+   * form opening, exactly like the Host line is Local, and `undefined` when the
+   * operator has to choose. `reconcileNewFormProvider` alone changes it when
+   * availability changes, so the drawn and the submitted choice are one value.
    */
-  private newFormProvider: { readonly backend: SessionBackend; readonly targetId?: string } = { backend: "pi" };
-  /**
-   * The Host scope a NON-Pi provider choice was made under: the Host line's
-   * choice key and the exact owner run it named at that moment. Undefined means
-   * Pi, which is always valid. It exists so a reconnect or an owner-run
-   * replacement can never silently reinterpret this host's own configured
-   * `external:` id as the owner's same-named configuration, and can never silently
-   * convert an explicit native choice into Pi/default. A deliberate Host change
-   * keeps the choice only when the new Host offers the same built-in session kind.
-   */
-  private newFormProviderScope:
-    | { readonly hostKey: string; readonly hostRunId: string | null; readonly epoch: number }
-    | undefined;
-  /**
-   * A native provider choice kept across a Host change whose new Host has not yet
-   * reported what it offers. It is adopted or reset once that observation
-   * settles, and nothing can be created with it before then.
-   */
-  private newFormProviderUnverified: { readonly label: string; readonly failed?: true } | undefined;
-  /** The last notice about that choice, so its answer can clear it and it is drawn whole. */
+  private newFormProvider: NewFormProviderOption | undefined = NEW_FORM_PI_PROVIDER;
+  /** The last notice about that selection: an answer can clear it, and it is drawn whole. */
   private newFormProviderNotice: string | undefined;
-  /** How often this form's kept choice went back to Pi. After that, only a written form creates. */
-  private newFormProviderResets = 0;
-  /**
-   * Monotonic counter that advances whenever the native provider scope named by
-   * the form's Host choice changes in ANY way — connection state, roster currency,
-   * the exact owner run, the destination fingerprint, or the advertised catalog. A
-   * native choice records the value it was made under, so a scope that moved and
-   * then came back (run A -> B -> A, disconnected -> reconnected on the same run,
-   * target withdrawn -> restored) can never revive that choice: only an explicit
-   * reselection can, and a lapsed choice is never quietly submitted as Pi.
-   */
-  private newFormProviderScopeEpoch = 0;
+  /** True once this form changed the selection itself: from then on only a written form creates. */
+  private newFormProviderReselected = false;
   /**
    * The native provider targets Main supplied for this host, already sanitized.
    * An empty list means this host offers no native session at all, so the New
@@ -5150,10 +5120,17 @@ export class SidebarController {
   private readonly freshNativeTargets: boolean;
   private readonly cloneWorkspaceSupported: boolean;
   private newFormNativeRefreshSequence = 0;
-  /** The one outstanding fresh-native request for the open New form's Host choice. */
-  private newFormNativeRefreshPending: { readonly refreshId: number; readonly hostKey: string } | undefined;
-  /** The settled fresh observation native choices may be offered from, bound to its Host choice. */
-  private newFormNativeFresh: { readonly hostKey: string; readonly hostRunId: string | null } | undefined;
+  /**
+   * The one native check of the open form's chosen Host. It belongs to the exact
+   * owner run it was asked for (null for Local, or while none was observed), so a
+   * replaced run is checked once like a newly chosen Host, and a failed check is
+   * an answer: nothing here asks again for the same run.
+   */
+  private newFormNativeCheck: {
+    readonly refreshId: number;
+    readonly hostRunId: string | null;
+    readonly state: "pending" | "answered" | "failed";
+  } | undefined;
   /** The Host line the last complete New-form render drew, or undefined. */
   private formHostDisplay: DisplayedFormHostRow | undefined;
   private formProviderDisplay: DisplayedFormProviderRow | undefined;
@@ -6897,19 +6874,11 @@ export class SidebarController {
       edit.retired = true;
       this.invalidateEditFormPresentation();
     }
-    // A native provider choice is latched to its scope, so every observed move of
-    // the chosen destination's scope advances the counter — including a move that
-    // lands back on an earlier value. Without this, a reconnect to the SAME owner
-    // run (or a withdrawn target that reappears) would leave a stale choice looking
-    // freshly valid, because the values it is compared against never changed.
     const nativeScopeChanged = chosenHostId !== undefined
       && nativeProviderScopeIdentityOf(previous, chosenHostId)
         !== nativeProviderScopeIdentityOf(next, chosenHostId);
-    if (nativeScopeChanged) {
-      this.newFormProviderScopeEpoch += 1;
-    }
-    // A native provider scope that moved also retires an IN-FLIGHT native create.
-    // The epoch alone only stops a later submission: `targetChanged` deliberately
+    // A native provider scope that moved retires an IN-FLIGHT native create.
+    // Reconciling only governs a later submission: `targetChanged` deliberately
     // excludes catalog and roster-currency moves, so without this a held or delayed
     // ordered write could still pass Main's last-instant proof (which asks whether
     // THIS request still owns the form) and the owner-side catalog check after the
@@ -6947,7 +6916,7 @@ export class SidebarController {
     // nothing about the owner's Pi lane, so a pending Pi clone keys its last-
     // instant proof on an affirmative createSupported and loses it on any move.
     const piCloneLaneChanged = chosenHostId !== undefined
-      && this.newFormCloneWorkspace && this.newFormProvider.backend === "pi"
+      && this.newFormCloneWorkspace && this.newFormProvider?.backend === "pi"
       && (before?.createSupported === true) !== (after?.createSupported === true);
     if (cloneWorkspaceSupportChanged || piCloneLaneChanged) {
       this.invalidateFormPanePresentations();
@@ -6957,7 +6926,7 @@ export class SidebarController {
         this.failCreateOnPeer(pending.requestId, CREATE_ON_PEER_UNCERTAIN_NOTICE);
       }
     }
-    if (targetChanged || (nativeScopeChanged && this.newFormProvider.backend !== "pi")) {
+    if (targetChanged || (nativeScopeChanged && this.newFormProvider?.backend !== "pi")) {
       // Comparing present values is not enough: a run or connection that returns
       // to its earlier value (A -> B -> A, or disconnected -> connected) must
       // never revive a receipt that was written before the transition. Retire the
@@ -6972,6 +6941,7 @@ export class SidebarController {
         this.failCreateOnPeer(pending.requestId, CREATE_ON_PEER_UNCERTAIN_NOTICE);
       }
     }
+    if (chosenHostId !== undefined) this.reconcileNewFormProvider();
     // A newer snapshot that reports a concrete OWNER delete exposure for the
     // selected Saved destination supersedes an earlier policy fact Main reported.
     const policyOverlay = this.remoteSavedPolicyOverlay;
@@ -11973,10 +11943,8 @@ export class SidebarController {
     this.formHostFocused = false;
     // And every New form opens on the Pi provider, whatever the previous form
     // offered or selected. A native choice is never a remembered default.
-    this.newFormProvider = { backend: "pi" };
-    this.newFormProviderScope = undefined;
-    this.newFormProviderResets = 0;
-    this.newFormProviderUnverified = undefined;
+    this.newFormProvider = NEW_FORM_PI_PROVIDER;
+    this.newFormProviderReselected = false;
     this.formProviderFocused = false;
     this.formCreateFocused = false;
     this.formCreateSuppressed = false;
@@ -12004,11 +11972,9 @@ export class SidebarController {
    */
   private requestNewFormNativeRefresh(): void {
     if (!this.freshNativeTargets || this.formKind !== "new") return;
-    this.newFormNativeFresh = undefined;
     if (this.newFormHost.kind === "local") this.nativeCliTargets = Object.freeze([]);
     const refreshId = ++this.newFormNativeRefreshSequence;
-    const hostKey = this.newFormHostKey();
-    this.newFormNativeRefreshPending = { refreshId, hostKey };
+    this.newFormNativeCheck = { refreshId, hostRunId: this.newFormCurrentRunId(), state: "pending" };
     const chosen = this.newFormHost;
     this.emit({
       type: "new-form-native-refresh",
@@ -12021,24 +11987,23 @@ export class SidebarController {
    * Main's answer to one `new-form-native-refresh`. Accepted only for the exact
    * outstanding request of the still-open New form whose Host choice is unchanged;
    * a late answer for a closed form, another Host, or a superseded request changes
-   * nothing. Accepting it never moves focus or submits, and never selects a
-   * provider the operator did not: it only settles a choice they made before
-   * changing Host.
+   * nothing. Accepting it never submits; it only reconciles the provider selection.
    */
   settleNewFormNativeRefresh(refreshId: number, result: SidebarNativeRefreshResult): boolean {
-    const pending = this.newFormNativeRefreshPending;
-    if (!this.freshNativeTargets || pending === undefined || pending.refreshId !== refreshId
-      || this.formKind !== "new" || pending.hostKey !== this.newFormHostKey()) return false;
-    this.newFormNativeRefreshPending = undefined;
+    const check = this.newFormNativeCheck;
+    if (!this.freshNativeTargets || check?.state !== "pending" || check.refreshId !== refreshId
+      || this.formKind !== "new") return false;
     const chosen = this.newFormHost;
     if (result?.kind === "local" && chosen.kind === "local") {
       this.nativeCliTargets = normalizeNativeCliTargets(result.targets);
-      this.newFormNativeFresh = { hostKey: pending.hostKey, hostRunId: null };
+      this.newFormNativeCheck = { ...check, state: "answered" };
     } else if (result?.kind === "remote" && chosen.kind === "remote"
-      && typeof result.hostRunId === "string" && result.hostRunId.length > 0) {
-      this.newFormNativeFresh = { hostKey: pending.hostKey, hostRunId: result.hostRunId };
+      && check.hostRunId !== null && result.hostRunId === check.hostRunId) {
+      this.newFormNativeCheck = { ...check, state: "answered" };
+    } else {
+      this.newFormNativeCheck = { ...check, state: "failed" };
     }
-    this.settleUnverifiedProvider(result?.kind !== "unavailable");
+    this.reconcileNewFormProvider();
     this.onInvalidate?.();
     return true;
   }
@@ -12132,18 +12097,12 @@ export class SidebarController {
   private selectNewFormHost(option: NewFormHostOption): void {
     if (this.formKind !== "new" || this.pendingCreate !== undefined) return;
     if (newFormHostOptionKey(option) === this.newFormHostKey()) return;
-    // A native choice is kept only if the new Host offers that same session kind.
-    // Its name is read before the change, while the old Host still describes it.
-    const unverified = this.newFormProvider.backend === "pi" ? undefined
-      : this.newFormProviderUnverified ?? { label: this.newFormProviderLabelFor(this.newFormProvider) };
     const workspace = this.formField?.getValue() ?? this.workspaceDraft;
     this.newFormHost = option.kind === "local"
       ? { kind: "local" }
       : { kind: "remote", hostId: option.hostId, label: option.label };
     this.workspaceDraft = workspace;
     this.formError = undefined;
-    this.newFormProviderScope = undefined;
-    this.newFormProviderUnverified = unverified;
     this.createFormField(workspace);
     // Keep the operator's selection visible and clearable across host changes.
     if (this.newFormCreateWorkspace && !this.newFormCreateWorkspaceSupported()) {
@@ -12152,89 +12111,51 @@ export class SidebarController {
     if (this.newFormCloneWorkspace && !this.newFormCloneWorkspaceSupported()) {
       this.formError = cloneWorkspaceUnsupportedNotice(this.currentNewFormHostLabel());
     }
-    if (this.freshNativeTargets) this.requestNewFormNativeRefresh();
-    else this.settleUnverifiedProvider();
+    this.requestNewFormNativeRefresh();
+    this.reconcileNewFormProvider();
   }
 
   /**
-   * Settle a native choice kept across a Host change against what the new Host
-   * offers. Only the built-in session kinds mean the same thing on every host, so
-   * a configured id is never matched to another machine's same-named one. A
-   * choice the new Host lacks goes back to Pi, and the form says so. A check that
-   * failed proves nothing: the choice stays, unsendable, until a retry answers or
-   * the operator chooses Pi.
+   * The one provider-selection rule, applied whenever availability may have
+   * changed: keep the selection while the chosen Host offers it, otherwise select
+   * Pi if it is offered, otherwise require a selection. While what the Host offers
+   * is not known the selection stays, and cannot be created. A run that has not
+   * been checked is checked here once, exactly like a newly chosen Host.
    */
-  private settleUnverifiedProvider(answered = true): void {
-    const unverified = this.newFormProviderUnverified;
-    if (unverified === undefined) return;
-    const { backend, targetId } = this.newFormProvider;
-    const lists = (targets: readonly SidebarNativeCliTarget[]): boolean => isNativeCliNewSessionTarget(backend, targetId)
-      && targets.some((target) => target.backend === backend && target.id === targetId);
-    if (lists(this.newFormNativeTargets())) {
-      this.newFormProviderUnverified = undefined;
-      this.newFormProviderScope = this.currentNewFormProviderScope();
-      if (this.formError === this.newFormProviderNotice) this.formError = undefined;
+  private reconcileNewFormProvider(): void {
+    const run = this.newFormCurrentRunId();
+    const check = this.newFormNativeCheck;
+    if (run !== null && check !== undefined && check.state !== "pending" && check.hostRunId !== run) {
+      this.requestNewFormNativeRefresh();
+    }
+    const selected = this.newFormProvider;
+    const offered = this.offeredNewFormProvider();
+    if (offered !== undefined) {
+      this.newFormProvider = offered;
+      // The only notice a kept native selection can have is that it was being checked.
+      if (offered.backend !== "pi" && this.formError === this.newFormProviderNotice) this.formError = undefined;
       return;
     }
-    // Only a current observation without this kind proves the Host lacks it.
-    const chosen = this.newFormHost;
-    const host = chosen.kind === "local" ? undefined
-      : (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === chosen.hostId);
-    const native = host?.nativeCli;
-    const lacks = chosen.kind === "local" ? answered
-      : host?.state === "connected" && host.roster.state === "current"
-        && !(native?.supported === true && (!this.freshNativeTargets || native.availability === "probed")
-          && lists(projectNativeCliNewSessionTargets(native.targets)));
-    if (!lacks) {
-      this.newFormProviderUnverified = { label: unverified.label, failed: true };
-      if (this.formError === undefined || this.formError === this.newFormProviderNotice) {
-        this.setNewFormProviderNotice(`Could not check whether ${this.currentNewFormHostLabel()} offers ${
-          unverified.label}; create to check again${this.newFormPiOffered() ? ", or choose Pi" : ""}`);
-      }
-      return;
-    }
-    this.newFormProviderUnverified = undefined;
-    this.newFormProvider = { backend: "pi" };
-    // Keys already on their way must not start Pi from a screen that still names
-    // the old choice: leave the button, keep it inert until it is drawn again, and
-    // retire any receipt earned before the reset.
+    if (selected !== undefined && !this.newFormProviderKnown(selected)) return;
+    const next = this.newFormPiOffered() ? NEW_FORM_PI_PROVIDER : undefined;
+    if (next === selected) return;
+    this.newFormProvider = next;
+    // Keys already on their way were meant for the old selection: leave the
+    // button, and create only from a form written after this change.
+    this.newFormProviderReselected = true;
+    this.invalidateFormPanePresentations();
     if (this.formCreateFocused) this.focusNewForm("workspace");
-    this.formCreateSuppressed = true;
-    this.newFormProviderResets += 1;
-    this.setNewFormProviderNotice(`Provider is Pi again: ${this.currentNewFormHostLabel()} does not offer ${unverified.label}`);
+    if (this.formError !== undefined && this.formError !== this.newFormProviderNotice) return;
+    this.formError = undefined;
+    if (selected !== undefined) {
+      this.setNewFormProviderNotice(`${next === undefined ? "Choose a provider" : `Provider is now ${next.label}`}: ${
+        selected.label} is not available on ${this.currentNewFormHostLabel()}`);
+    }
   }
 
   private setNewFormProviderNotice(notice: string): void {
     this.newFormProviderNotice = notice;
     this.formError = notice;
-  }
-
-  private currentNewFormProviderScope(): NonNullable<SidebarController["newFormProviderScope"]> {
-    return {
-      hostKey: this.newFormHostKey(),
-      hostRunId: this.newFormHostRunId(),
-      epoch: this.newFormProviderScopeEpoch,
-    };
-  }
-
-  /** The bounded label one provider choice was drawn with, for an honest notice. */
-  private newFormProviderLabelFor(
-    provider: { readonly backend: SessionBackend; readonly targetId?: string },
-  ): string {
-    const key = newFormProviderOptionKey(provider);
-    const option = this.nativeCliTargets.find((target) => newFormProviderOptionKey({
-      backend: target.backend, targetId: target.id,
-    }) === key);
-    if (option !== undefined) return option.label;
-    const chosen = this.newFormHost;
-    const remote = chosen.kind === "remote"
-      ? (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === chosen.hostId)
-      : undefined;
-    const advertised = remote?.nativeCli?.targets?.find((target) => newFormProviderOptionKey({
-      backend: target.backend, targetId: target.id,
-    }) === key);
-    if (advertised !== undefined) return advertised.label;
-    return sessionBackendDisplayLabel(provider.backend);
   }
 
   /** Cycle the one Host selection; never a submit, connect, or retarget. */
@@ -12468,9 +12389,9 @@ export class SidebarController {
    * own configured ids offered for someone else's machine.
    */
   private newFormProviderAvailable(): boolean {
-    // A choice still being checked keeps its line, so it can be changed to Pi.
+    // Any selection but Pi is always drawn, so the form never implies another one.
     return this.formKind === "new"
-      && (this.newFormProviderUnverified !== undefined || this.newFormNativeTargets().length > 0);
+      && (this.newFormProvider?.backend !== "pi" || this.newFormNativeTargets().length > 0);
   }
 
   /**
@@ -12490,7 +12411,7 @@ export class SidebarController {
     if (chosen.kind === "local") {
       if (!this.freshNativeTargets) return this.nativeCliTargets;
       // Fresh mode: only the probe settled for THIS open Local form.
-      return this.newFormNativeFresh?.hostKey === this.newFormHostKey() ? this.nativeCliTargets : [];
+      return this.newFormNativeCheck?.state === "answered" ? this.nativeCliTargets : [];
     }
     const host = (this.peerUiSnapshot?.hosts ?? [])
       .find((candidate) => candidate.id === chosen.hostId);
@@ -12503,11 +12424,24 @@ export class SidebarController {
       // unverified native choice, and a probed owner's choices are offered only
       // after THIS form's refresh completed for the exact run still observed.
       if (native.availability !== "probed") return [];
-      const fresh = this.newFormNativeFresh;
-      if (fresh === undefined || fresh.hostKey !== this.newFormHostKey()
-        || fresh.hostRunId === null || fresh.hostRunId !== host.roster.hostRunId) return [];
+      const check = this.newFormNativeCheck;
+      if (check?.state !== "answered" || check.hostRunId !== host.roster.hostRunId) return [];
     }
     return projectNativeCliNewSessionTargets(native.targets);
+  }
+
+  /** The exact owner run the chosen Host is currently observed on; null for Local or without one. */
+  private newFormCurrentRunId(): string | null {
+    const chosen = this.newFormHost;
+    if (chosen.kind === "local") return null;
+    const host = (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === chosen.hostId);
+    return host?.state === "connected" && host.roster.state === "current" ? host.roster.hostRunId ?? null : null;
+  }
+
+  /** Whether the chosen Host has said if it offers this provider; only native ones need its check. */
+  private newFormProviderKnown(provider: NewFormProviderOption): boolean {
+    if (provider.backend !== "pi" && this.newFormNativeCheck?.state === "pending") return false;
+    return this.newFormHost.kind === "local" || this.newFormCurrentRunId() !== null;
   }
 
   /**
@@ -12534,32 +12468,6 @@ export class SidebarController {
       .some((host) => host.id === chosen.hostId && host.createSupported === true);
   }
 
-  /** The exact owner run the CURRENT Host choice names, or null. */
-  private newFormHostRunId(): string | null {
-    const option = this.currentNewFormHostOption();
-    return option !== undefined && option.kind === "remote" ? option.hostRunId : null;
-  }
-
-  /**
-   * True only while the current provider choice still belongs to the CURRENT host
-   * scope: it is Pi (always valid), or it was chosen while THIS exact destination
-   * and owner run were selected AND that destination still advertises it. A Local
-   * `external:` id never satisfies a remote owner's same-named configuration, and
-   * a reconnect or run replacement never leaves a stale owner choice selectable.
-   */
-  private newFormProviderChoiceCurrent(): boolean {
-    if (this.newFormProvider.backend === "pi") return this.newFormPiOffered();
-    if (this.newFormProviderScope === undefined) return false;
-    // Latched, not re-compared: the scope this choice was made under has to be the
-    // scope that has been continuously in effect ever since. Equal present values
-    // are not proof of continuity — see newFormProviderScopeEpoch.
-    if (this.newFormProviderScope.epoch !== this.newFormProviderScopeEpoch) return false;
-    if (this.newFormProviderScope.hostKey !== this.newFormHostKey()) return false;
-    if (this.newFormProviderScope.hostRunId !== this.newFormHostRunId()) return false;
-    const key = this.newFormProviderKey();
-    return this.newFormProviderOptions().some((option) => newFormProviderOptionKey(option) === key);
-  }
-
   /**
    * True only while this form actually DRAWS a Provider line, so the focus ring
    * can only ever stop on a control the operator can see. The drawn state is the
@@ -12578,7 +12486,7 @@ export class SidebarController {
    */
   private newFormProviderOptions(): NewFormProviderOption[] {
     const options: NewFormProviderOption[] = this.newFormPiOffered()
-      ? [{ backend: "pi", label: NEW_FORM_PI_PROVIDER_LABEL }]
+      ? [NEW_FORM_PI_PROVIDER]
       : [];
     for (const target of this.newFormNativeTargets()) {
       options.push({ backend: target.backend, targetId: target.id, label: target.label });
@@ -12586,9 +12494,15 @@ export class SidebarController {
     return options;
   }
 
+  /** The chosen Host's own entry for the current selection, or undefined while it offers none. */
+  private offeredNewFormProvider(): NewFormProviderOption | undefined {
+    const key = this.newFormProviderKey();
+    return this.newFormProviderOptions().find((option) => newFormProviderOptionKey(option) === key);
+  }
+
   /** Stable identity of the Provider line's current choice. */
   private newFormProviderKey(): string {
-    return newFormProviderOptionKey(this.newFormProvider);
+    return this.newFormProvider === undefined ? "none" : newFormProviderOptionKey(this.newFormProvider);
   }
 
   /** The drawn identity of the whole provider option list plus its choice. */
@@ -12603,14 +12517,9 @@ export class SidebarController {
 
   /** The bounded display label of the current provider choice. */
   private currentNewFormProviderLabel(): string {
-    const key = this.newFormProviderKey();
-    const option = this.newFormProviderOptions().find((candidate) => newFormProviderOptionKey(candidate) === key);
-    if (option !== undefined) return option.label;
-    // A choice this Host does not offer is never drawn as though it were one (an
-    // owner that cannot create Pi): the operator is asked to choose explicitly.
-    return this.newFormProvider.backend === "pi" && !this.newFormPiOffered()
-      ? NEW_FORM_UNOFFERED_PROVIDER_LABEL
-      : NEW_FORM_PI_PROVIDER_LABEL;
+    const selected = this.newFormProvider;
+    if (selected === undefined) return NEW_FORM_NO_PROVIDER_LABEL;
+    return selected.backend === "pi" || this.newFormProviderKnown(selected) ? selected.label : `${selected.label} (checking)`;
   }
 
   /**
@@ -12622,13 +12531,7 @@ export class SidebarController {
   private selectNewFormProvider(option: NewFormProviderOption): void {
     if (!this.newFormProviderAvailable() || this.pendingCreate !== undefined) return;
     if (newFormProviderOptionKey(option) === this.newFormProviderKey()) return;
-    this.newFormProvider = option.targetId === undefined
-      ? { backend: option.backend }
-      : { backend: option.backend, targetId: option.targetId };
-    // A native choice is bound to the destination it was made under. Pi is the
-    // always-valid default and carries no scope.
-    this.newFormProviderScope = option.targetId === undefined ? undefined : this.currentNewFormProviderScope();
-    this.newFormProviderUnverified = undefined;
+    this.newFormProvider = option;
     this.formError = undefined;
   }
 
@@ -13147,7 +13050,7 @@ export class SidebarController {
     const providerKey = providerDrawn ? this.newFormProviderKey() : undefined;
     // Mode, capabilities, exact Git drafts and visible rows all affect authorization.
     const identity = JSON.stringify([
-      this.formGeneration, hostKind, hostId, hostRunId, workspace, providerKey, this.newFormProviderResets, cols, rows,
+      this.formGeneration, hostKind, hostId, hostRunId, workspace, providerKey, cols, rows,
       createWorkspaceDrawn ?? null, createWorkspaceSupported,
       cloneDrawn ?? null, cloneWorkspaceSupported,
     ]);
@@ -15896,56 +15799,23 @@ export class SidebarController {
 
   private submitCreate(submission: SessionHostFieldSubmission): void {
     if (this.pendingCreate || this.formKind !== "new") return;
-    const providerBackend = this.newFormProvider.backend;
-    const providerTargetId = this.newFormProvider.targetId;
-    if (this.newFormProviderUnverified !== undefined) {
-      const { label } = this.newFormProviderUnverified;
-      this.setNewFormProviderNotice(`Still checking whether ${this.currentNewFormHostLabel()} offers ${label}; nothing was sent`);
-      this.workspaceDraft = submission.value;
-      this.createFormField(submission.value);
-      if (this.newFormNativeRefreshPending === undefined) {
-        this.newFormProviderUnverified = { label };
-        this.requestNewFormNativeRefresh();
-      }
-      this.onInvalidate?.();
-      return;
-    }
-    if (providerBackend !== "pi" && !this.newFormProviderChoiceCurrent()) {
-      // An explicit native choice belongs to the destination and owner run it was
-      // made under. A reconnect, an owner-run replacement, or a Host change that
-      // happened without an actual selection never lets it ride along: the form
-      // states the conflict and emits nothing, rather than quietly relaunching it
-      // somewhere else or quietly turning it into Pi.
-      this.formError = NATIVE_PROVIDER_SCOPE_CHANGED_NOTICE;
+    const provider = this.newFormProvider;
+    const refuseProvider = (notice: string): void => {
+      this.setNewFormProviderNotice(notice);
       // Every refusal re-arms the settled editors, clone fields included
       // (#857 review), so an Enter from any row can retry.
       this.workspaceDraft = submission.value;
       this.createFormField(submission.value);
       this.onInvalidate?.();
-      return;
-    }
-    if (providerBackend === "pi" && !(this.newFormCloneWorkspace && this.newFormHostIsRemote()
-      && this.newFormCloneWorkspaceSupported()
-      ? this.newFormPeerPiCloneLaneSupported() : this.newFormPiOffered())) {
+    };
+    if (provider === undefined || (provider.backend === "pi" && !(this.newFormCloneWorkspace && this.newFormHostIsRemote()
+      && this.newFormCloneWorkspaceSupported() ? this.newFormPeerPiCloneLaneSupported() : this.newFormPiOffered()))) {
       // The owner did not negotiate the blank Pi create: nothing is sent, and the
       // request is never turned into a native or local create.
-      this.formError = `${this.currentNewFormHostLabel()} cannot start a Pi session; choose Local or another provider`;
-      this.workspaceDraft = submission.value;
-      this.createFormField(submission.value);
-      this.onInvalidate?.();
-      return;
+      return refuseProvider(`${this.currentNewFormHostLabel()} cannot start a Pi session; choose Local or another provider`);
     }
-    if (providerBackend !== "pi" && this.newFormHostIsRemote()
-      && this.newFormNativeTargets().length === 0) {
-      // Native provider sessions are only a capability of a host that really offers
-      // them. The operator's explicit provider choice is never silently converted
-      // into a Pi request for a remote destination (nor a remote request into a
-      // local one): the form states the conflict and emits nothing.
-      this.formError = `${sessionBackendDisplayLabel(providerBackend)} is local only; choose Local or Pi`;
-      this.workspaceDraft = submission.value;
-      this.createFormField(submission.value);
-      this.onInvalidate?.();
-      return;
+    if (provider.backend !== "pi" && this.offeredNewFormProvider() === undefined) {
+      return refuseProvider(`Still checking whether ${this.currentNewFormHostLabel()} offers ${provider.label}; nothing was sent`);
     }
     if (this.newFormCreateWorkspace && !this.newFormCreateWorkspaceSupported()) {
       this.formError = createWorkspaceUnsupportedNotice(this.currentNewFormHostLabel());
@@ -15991,8 +15861,8 @@ export class SidebarController {
 
     // Remote paths are passed verbatim. Only the selected owner resolves them.
     const remote = this.newFormHostIsRemote();
-    const native = remote && providerBackend !== "pi"
-      ? { backend: providerBackend, targetId: providerTargetId ?? "" } : undefined;
+    const native = remote && provider.backend !== "pi"
+      ? { backend: provider.backend, targetId: provider.targetId ?? "" } : undefined;
     let owner: { hostId: string; hostRunId: string } | undefined;
     if (remote) {
       const target = this.currentNewFormHostOption();
@@ -16000,18 +15870,14 @@ export class SidebarController {
         return refuse(CREATE_ON_PEER_TARGET_CHANGED_NOTICE);
       }
       if (!target.hostRunId) return refuse(CREATE_ON_PEER_NO_RUN_NOTICE);
-      if (native && (!isNativeCliTargetId(native.targetId)
-        || findRemoteNativeCliTarget(this.newFormNativeTargets(), native.backend, native.targetId) === null)) {
-        return refuse(NATIVE_PROVIDER_SCOPE_CHANGED_NOTICE);
-      }
       owner = { hostId: target.hostId, hostRunId: target.hostRunId };
     }
 
     // All remote requests and explicit creation choices require the exact
-    // written form. After clearing Clone or a provider reset, wait for that too.
+    // written form. After clearing Clone or an automatic provider change, wait for that too.
     const creation = cloneIntent ?? (this.newFormCreateWorkspace ? true : undefined);
     let frame: { formGeneration: number; renderToken: number } | undefined;
-    if (owner || creation || this.cloneWasSelected || this.newFormProviderResets > 0) {
+    if (owner || creation || this.cloneWasSelected || this.newFormProviderReselected) {
       const drawn = this.createFormCandidate;
       if (!drawn) return refuse(CREATE_ON_PEER_UNWRITTEN_NOTICE);
       if (creation === true && drawn.createWorkspace === undefined) return refuse(CREATE_WORKSPACE_NOT_DRAWN_NOTICE);
@@ -16020,14 +15886,14 @@ export class SidebarController {
       }
       if (native && drawn.providerKey === undefined) return refuse(NATIVE_PROVIDER_NOT_DRAWN_NOTICE);
       const providerMatches = drawn.providerKey === undefined
-        ? providerBackend === "pi" : drawn.providerKey === this.newFormProviderKey();
+        ? provider.backend === "pi" : drawn.providerKey === this.newFormProviderKey();
       const intentMatches = cloneIntent
         ? drawn.clone && this.drawnCloneMatches(drawn.clone, cloneIntent)
         : !drawn.clone && (drawn.createWorkspace === true) === (creation === true);
       if (!drawn.written || drawn.formGeneration !== this.formGeneration || drawn.workspace !== workspace
         || drawn.hostKind !== (owner ? "remote" : "local")
         || (owner && (drawn.hostId !== owner.hostId || drawn.hostRunId !== owner.hostRunId))
-        || ((!owner || native || cloneIntent) && !providerMatches) || !intentMatches) {
+        || !providerMatches || !intentMatches) {
         return refuse(CREATE_ON_PEER_UNWRITTEN_NOTICE);
       }
       frame = { formGeneration: drawn.formGeneration, renderToken: drawn.token };
@@ -16047,8 +15913,8 @@ export class SidebarController {
     } else {
       this.emit({
         type: "create", requestId, workspace,
-        ...(providerBackend === "pi" ? {} : { backend: providerBackend, ...(providerTargetId === undefined
-          ? {} : { nativeCliTarget: providerTargetId }) }),
+        ...(provider.backend === "pi" ? {} : { backend: provider.backend, ...(provider.targetId === undefined
+          ? {} : { nativeCliTarget: provider.targetId }) }),
         ...(creation ? { ...intent, ...frame } : {}),
       });
     }
@@ -19430,7 +19296,7 @@ export class SidebarController {
     // hide the warning about a checkout that may remain on disk (#857 review).
     // Only a clone wraps every error, and its extra rows are charged to
     // the layout BEFORE any control is drawn; ordinary forms wrap only the
-    // notice about a provider kept across a Host change, where they have room.
+    // notice about the provider selection, where they have room.
     const providerNotice = error !== undefined && error === this.newFormProviderNotice;
     const wrappedError = newForm && (this.newFormCloneWorkspace || providerNotice)
       && this.pendingCreate === undefined && error !== undefined
@@ -19492,11 +19358,8 @@ export class SidebarController {
       this.formHostDisplay = { pane: "new", ...drawChoice("Host", this.currentNewFormHostLabel(),
         this.formHostFocused, this.newFormHostOptionsKey()) };
       if (provider) {
-        const drawn = drawChoice(NEW_FORM_PROVIDER_LABEL, this.newFormProviderUnverified === undefined
-          ? this.currentNewFormProviderLabel() : `${this.newFormProviderUnverified.label} (${
-            this.newFormProviderUnverified.failed ? "not checked" : "checking"})`,
-        this.formProviderFocused, this.newFormProviderOptionsKey());
-        this.formProviderDisplay = drawn;
+        this.formProviderDisplay = drawChoice(NEW_FORM_PROVIDER_LABEL, this.currentNewFormProviderLabel(),
+          this.formProviderFocused, this.newFormProviderOptionsKey());
       }
       if (mode) {
         const unsupported = clone ? !this.newFormCloneWorkspaceSupported()
@@ -19584,7 +19447,7 @@ export class SidebarController {
     for (const footerLine of footerLines) lines.push(wrapRow(footerLine, cols, this.paint("hint")));
 
     if (newForm && (this.newFormHostIsRemote() || this.newFormCreateWorkspace || this.cloneWasSelected
-      || this.newFormProviderResets > 0)) {
+      || this.newFormProviderReselected)) {
       this.commitCloneDrafts();
       this.captureCreateFormCandidate(
         this.formField.getValue(), cols, rows, provider,

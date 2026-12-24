@@ -662,12 +662,19 @@ owner's freshly probed catalog reports (see
 [Remote native create and provider names](#remote-native-create-and-provider-names)).
 An offered choice is an observation, not a grant: the destination still
 revalidates it at submission, and a kind that became unavailable in between is
-refused. Changing the **Host** line keeps a native choice only when the new
-destination offers that same session kind; otherwise the line goes back to **Pi**
-and the form says so. While the new destination's kinds are still being checked the
-line reads `(checking)` and creating is refused. If the check fails, for example because
-that host is busy, the line reads `(not checked)` and keeps your choice: **Create
-session** checks again, and cycling the line chooses **Pi** where that host can start it.
+refused.
+
+One rule sets the provider whenever what the chosen host offers changes, whether you
+changed **Host**, a check finished, the host reconnected or restarted, or it stopped
+offering a kind: the selection stays while the host offers it; otherwise it becomes
+**Pi** if the host can start Pi; otherwise the line reads `choose` and nothing can be
+created until you select a provider or another host. The form says when it changed the
+selection, and **Create session** always starts the provider the line shows. While the
+host has not said what it offers, because its check is still running or it is
+disconnected, a native selection stays, reads `(checking)`, and cannot be created. Each
+owner run is checked once; a check that fails, for example because the host is busy,
+offers no native kind. A kind that is offered again later is not selected for you.
+
 The **Workspace** selector is drawn while the selected host supports directory
 creation or cloning, or while a non-default choice is selected. It cycles, in this
 order and only through offered choices, **Use existing directory** (the default),
@@ -706,8 +713,8 @@ presentation currently drawn; on **Workspace** that click focuses **Repository**
 and **Path** when leaving it. Clicking inside a field's own text places the insertion
 caret there (see
 [Clicking editable text places the caret](#clicking-editable-text-places-the-caret)).
-The **Provider** line appears when the host offers native targets, or a kept choice
-is not confirmed yet, and there is room above the path editor. Keyboard and mouse navigation skip hidden controls.
+The **Provider** line appears when the host offers native targets, or while anything
+but **Pi** is selected, and there is room above the path editor. Keyboard and mouse navigation skip hidden controls.
 Short panes drop spacing and extra rules first. If a repository or branch
 cannot be displayed in full, enlarge the pane before submitting. The Host line names
 **Local** every time the form opens: a Local submission asks for an explicit
@@ -1243,7 +1250,7 @@ A native row is deliberately a plain provider child rather than a Pi child:
   host's own choices, and never a blend — and submitting sends one native
   owner-create request instead of a Pi one (see
   [Remote native create and provider names](#remote-native-create-and-provider-names)).
-  An owner that offers no native kind draws no Provider line at all and keeps its
+  An owner that offers only Pi draws no Provider line at all and keeps its
   ordinary Pi-only behavior. The Saved picker and the standalone launchers keep
   creating Pi sessions unchanged, and a native row contributes nothing to the
   saved-conversation censuses. An authorized remote viewer **can**
@@ -2297,15 +2304,17 @@ backend, that one advertised target id, the workspace, and the optional
 native launch path as its own local New. No target is ever selected, activated, or
 focused, and a native remote create never becomes a Pi create.
 
-Changing the **Host** line keeps a native choice only as the same built-in kind,
-Claude Code or Codex CLI, and only after the new destination's current catalog shows
-that it offers it. Until then the line reads `(checking)`, or `(not checked)` after a
-failed check, and nothing can be sent; if the destination does not offer the kind, the line goes back to **Pi** and the form says
-so. A configured id is never matched to another machine's id of the same name.
-Reconnecting, a replacement owner run, or a target the owner withdrew still makes the
-choice inapplicable: it is dropped and stated, and the submission is refused rather than
-quietly turned into Pi.
-An owner that advertises no target draws no Provider line and keeps its ordinary
+Changing the **Host** line, a reconnect, a replacement owner run, and a target the owner
+withdrew all follow the one provider rule in
+[Starting and owning sessions](#starting-and-owning-sessions). A native selection stays
+only as the same built-in kind, Claude Code or Codex CLI, and is sent only after the
+destination's current catalog, checked for its current run, shows that it offers it. A
+configured id is never matched to another machine's id of the same name. When the form
+changes the selection itself it says so, and only a form written after that change can
+create, for **Local** too, so a screen still naming the old provider never starts Pi.
+A native request already sent when that owner's connection, run, or catalog moves is
+still reported as uncertain, never resent.
+An owner that offers only Pi draws no Provider line and keeps its ordinary
 Pi-only path, and a remote destination whose channel never negotiated the native
 lane reports one fixed unsupported notice and sends nothing.
 

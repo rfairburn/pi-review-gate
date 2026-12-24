@@ -710,7 +710,9 @@ test("a remote owner that did not negotiate the blank create is never offered or
     await focusSelector(harness, "Host");
     harness.terminal.emitInput(DOWN); // -> owner-c
     await nextTurn();
-    harness.terminal.emitInput(TAB); // -> Path (neither Provider nor Workspace is drawn)
+    assert.match(plain(harness.writer.frames.at(-1)?.frame), /Provider +\[ choose /);
+    harness.terminal.emitInput(TAB); // -> Provider, which has nothing selected
+    harness.terminal.emitInput(TAB); // -> Path
     harness.terminal.emitInput("/srv/app");
     await nextTurn();
     await settleNewForm(harness);

@@ -70,17 +70,17 @@ boundaries; [Development](development.md) owns verification commands.
   field moves on; `Enter` on **Create session**, or a click on it, creates the session.
   `Up`/`Down` cycle the focused selector (see [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions)).
   Click the **Provider** label to focus it or click its value to cycle.
-  The line appears when the host offers native targets, or while a choice kept
-  across a **Host** change is not confirmed yet, and the pane has room
+  The line appears when the host offers native targets, or while anything but **Pi**
+  is selected, and the pane has room
   above the path editor. Hidden choices cannot be changed by keyboard or mouse.
 - Choosing a native provider for a connected destination needs that owner to advertise
   native kinds, to hold the native owner-create provider, and to describe its catalog as
   freshly probed under `roster-native-availability-v1`. If it does, the form offers
   only its own catalog and one request starts the row there; if it does not — including
   a legacy owner whose configuration-only catalog has unknown availability — no native
-  choice is offered for that destination. Changing the **Host** line keeps a native
-  choice only when the new destination offers the same kind; otherwise the line goes
-  back to **Pi** and the form says so. The product description is
+  choice is offered for that destination. Whenever what the chosen host offers changes,
+  the selection stays if it is still offered, otherwise becomes **Pi** if that host can
+  start Pi, and otherwise has to be chosen; the form says so. The product description is
   [Remote native create and provider names](session-host-alpha.md#remote-native-create-and-provider-names).
 - The native **Path** field accepts exactly the spellings the Pi workspace path
   already accepts, because both go through the host's one existing resolver: a bare

@@ -503,7 +503,7 @@ test("an explicit native choice is never reinterpreted for another destination",
   focusSelector(harness, "Host"); // one more step back along the drawn ring
   harness.send(DOWN); // -> Lab Alpha
   const drawn = paneTexts(harness);
-  assert.ok(showsNotice(drawn, "Provider is Pi again: Lab Alpha does not offer"),
+  assert.ok(showsNotice(drawn, "Provider is now Pi: Claude Code (default) is not available on Lab Alpha"),
     JSON.stringify(drawn));
   assert.equal(selectorRowIndex(drawn, "Provider"), -1,
     `the stale native choice is not drawn as if it still applied: ${JSON.stringify(drawn)}`);
@@ -511,7 +511,7 @@ test("an explicit native choice is never reinterpreted for another destination",
     "a Host change never submits or launches anything");
 });
 
-test("a target the owner withdrew is refused instead of silently becoming Pi", () => {
+test("a target the owner withdrew gives way to Pi, says so, and creates only what is drawn", () => {
   const { harness } = newForm({ nativeCliTargets: TARGETS });
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha")]));
   void paneTexts(harness);
@@ -527,14 +527,14 @@ test("a target the owner withdrew is refused instead of silently becoming Pi", (
   // The owner still advertises the native lane, but no longer this target.
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha", [])]));
   harness.baseline = harness.actions.length;
-  settleNewForm(harness);
   harness.send(ENTER); // move to Create session
   harness.send(ENTER);
+  assert.deepEqual(harness.focusedActions(), [], "the form that still named Claude creates nothing");
   const drawn = paneTexts(harness);
-  assert.deepEqual(harness.focusedActions(), [],
-    "a withdrawn owner target is never submitted, and never quietly answered by a Pi create");
-  assert.ok(showsNotice(drawn, "Provider choice no longer applies to this"),
-    JSON.stringify(drawn));
+  assert.equal(selectorRowIndex(drawn, "Provider"), -1, "Pi is the only choice left");
+  settleNewForm(harness);
+  harness.send(ENTER);
+  assert.deepEqual(harness.focusedActions().map((action) => action.type), ["create-on-peer"]);
 });
 
 test("an older owner's advertised named worker profile is never a remote NEW choice (#493)", () => {
@@ -593,34 +593,28 @@ function chooseNativeOnOwner(harness: Harness, label = "Claude (owner)"): void {
   void paneTexts(harness);
 }
 
-test("reconnecting the same owner run never revives a native provider choice", () => {
+test("a native selection survives a reconnect to the same owner run, on a newly written form only", () => {
   const { harness } = newForm({ nativeCliTargets: TARGETS });
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha")]));
   chooseNativeOnOwner(harness);
-  // The destination drops and comes straight back with the SAME owner run, state,
-  // fingerprint, and advertised catalog. Every value the choice is compared against
-  // is identical again, so a comparison of present values would call it current.
+  settleNewForm(harness);
   harness.controller.setPeerUiSnapshot(
     peerSnapshot([peerHostNative("lab-a", "Lab Alpha", [], "disconnected")]),
   );
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Claude (owner) (checking)"),
+    JSON.stringify(paneTexts(harness)));
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha")]));
   harness.baseline = harness.actions.length;
-  // Redraw and settle exactly as Main would, so the refusal below cannot be blamed
-  // on a missing writer receipt.
-  void paneTexts(harness);
-  const drawn = harness.controller.captureCreateFormPresentation();
-  assert.ok(drawn !== undefined, "the drawn New form must be capturable");
-  assert.equal(harness.controller.settleCreateFormRender(drawn!.renderToken), true);
   harness.send(ENTER); // move to Create session
   harness.send(ENTER);
-  const after = paneTexts(harness);
-  assert.deepEqual(harness.focusedActions(), [],
-    "a reconnect to the same run submits nothing, and never quietly becomes a Pi create");
-  assert.ok(showsNotice(after, "Provider choice no longer applies to this"),
-    JSON.stringify(after));
+  assert.deepEqual(harness.focusedActions(), [], "a frame written before the drop creates nothing");
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Claude (owner)"), JSON.stringify(paneTexts(harness)));
+  settleNewForm(harness);
+  harness.send(ENTER);
+  assert.deepEqual(harness.focusedActions().map((action) => action.type), ["create-native-on-peer"]);
 });
 
-test("a target withdrawn and then restored never revives a native provider choice", () => {
+test("a target withdrawn and then restored does not come back by itself", () => {
   const catalog = [{ id: "claude", backend: "claude" as const, label: "Claude (owner)" }];
   const { harness } = newForm({ nativeCliTargets: TARGETS });
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha", catalog)]));
@@ -629,20 +623,13 @@ test("a target withdrawn and then restored never revives a native provider choic
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha", [])]));
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha", catalog)]));
   harness.baseline = harness.actions.length;
-  // The scope move already retired the receipt the earlier frame had earned, so the
-  // form is redrawn and settled again here: the refusal below is the provider-scope
-  // latch, never a missing writer receipt.
-  void paneTexts(harness);
-  const drawn = harness.controller.captureCreateFormPresentation();
-  assert.ok(drawn !== undefined, "the drawn New form must be capturable");
-  assert.equal(harness.controller.settleCreateFormRender(drawn!.renderToken), true);
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Pi"), JSON.stringify(paneTexts(harness)));
+  assert.ok(showsNotice(paneTexts(harness), "Provider is now Pi: Claude (owner) is not available"));
+  settleNewForm(harness);
   harness.send(ENTER); // move to Create session
   harness.send(ENTER);
-  const after = paneTexts(harness);
-  assert.deepEqual(harness.focusedActions(), [],
-    "a restored target is not the same grant as the withdrawn one, and nothing is sent");
-  assert.ok(showsNotice(after, "Provider choice no longer applies to this"),
-    JSON.stringify(after));
+  assert.deepEqual(harness.focusedActions().map((action) => action.type), ["create-on-peer"],
+    "Create sends the Pi selection that is drawn");
 });
 
 /**

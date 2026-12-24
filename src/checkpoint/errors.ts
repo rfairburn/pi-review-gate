@@ -170,7 +170,7 @@ export function killedChildUnconfirmed(event: "exit" | "close"): GitCheckpointEr
 
 /** Never eligible for fallback or retry, and never hidden behind the timeout or
  * cancellation that killed the child. */
-export function isCleanupUnconfirmed(error: unknown): boolean {
+export function isCleanupUnconfirmed(error: unknown): error is GitCheckpointError {
   return error instanceof GitCheckpointError && error.reason === "cleanup_unconfirmed";
 }
 

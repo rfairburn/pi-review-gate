@@ -4762,7 +4762,7 @@ export class BackgroundExecutionController {
     // first and routes through this same failed-interrupt path: the command stays
     // unacknowledged and an interrupt_with_merge never proceeds to the merge.
     const captureCloseUnconfirmed = runtime.captureCloseUnconfirmed;
-    const unverifiedWriter = captureCloseUnconfirmed ?? await this.unverifiedWriterAfterInterrupt(group, task);
+    const unverifiedWriter = captureCloseUnconfirmed ?? await this.unverifiedWriterAfterInterrupt(group, task, runtime);
     if (unverifiedWriter) {
       command.status = "failed";
       command.acknowledgedAt = undefined;
@@ -4821,10 +4821,13 @@ export class BackgroundExecutionController {
    * shutdown is unverified. The durable operation owner lease is the
    * authority: executor loops retain it when a started child never reported
    * a verified exit. A missing record means no executor operation started.
+   * #1202: this run's incidents also name a checkpoint's Git child that never
+   * confirmed its exit. An earlier run's incident does not affect this one.
    */
-  private async unverifiedWriterAfterInterrupt(group: BackgroundExecutionGroup, task: BackgroundTaskRecord): Promise<string | undefined> {
-    const captureCloseUnconfirmed = this.runtimes.get(task.taskId)?.captureCloseUnconfirmed;
-    if (captureCloseUnconfirmed) return captureCloseUnconfirmed;
+  private async unverifiedWriterAfterInterrupt(
+    group: BackgroundExecutionGroup, task: BackgroundTaskRecord, runtime = this.runtimes.get(task.taskId),
+  ): Promise<string | undefined> {
+    if (runtime?.captureCloseUnconfirmed) return runtime.captureCloseUnconfirmed;
     const artifactDir = this.durableArtifactDirOf(group, task);
     if (!artifactDir) return undefined;
     let record: OperationRecord;
@@ -4834,6 +4837,10 @@ export class BackgroundExecutionController {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       return `the operation record could not be read: ${messageOf(error)}`;
     }
+    const startedAt = runtime?.startedAt ?? "";
+    const stuckGit = record.incidents.find((incident) =>
+      incident.cleanupUnconfirmed && !incident.resolvedAt && incident.occurredAt >= startedAt);
+    if (stuckGit) return stuckGit.cleanupUnconfirmed;
     const ownership = operationOwnershipStatus(record);
     if (!ownership.processAlive) return undefined;
     const shutdown = [...record.incidents].reverse().find((incident) => incident.stage === "executor_shutdown" && !incident.resolvedAt);
@@ -6213,6 +6220,7 @@ export class BackgroundExecutionController {
     // their narrow capability slices; the controller keeps admission, runtime
     // registration, lease lifecycle, and handleLaunchRejection terminalization.
     // The optional lifecycleRunner seam substitutes only the runner itself.
+    const startedAt = new Date().toISOString();
     const lifecycle = this.input.lifecycleRunner
       ? this.input.lifecycleRunner(group, task, abort, lease)
       : group.kind === "research"
@@ -6242,7 +6250,7 @@ export class BackgroundExecutionController {
         this.signalActivityReadiness();
         void this.pump();
       });
-    this.runtimes.set(task.taskId, { abort, promise, controlStatus: "pending" });
+    this.runtimes.set(task.taskId, { abort, promise, startedAt, controlStatus: "pending" });
     this.censusRevision += 1;
     this.updateIndicator();
   }

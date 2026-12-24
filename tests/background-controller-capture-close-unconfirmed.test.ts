@@ -18,7 +18,7 @@
  * tests/wave-enumeration-cleanup.test.ts.
  */
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -157,7 +157,7 @@ function assertInterruptUnconfirmed(task: BackgroundTaskRecord, instructionId: s
   const command = task.commands.find((candidate) => candidate.instructionId === instructionId)!;
   assert.equal(command.status, "failed", JSON.stringify(command));
   assert.equal(command.acknowledgedAt, undefined);
-  assert.match(command.error ?? "", /Writer quiescence was not verified: cleanup_unconfirmed: /);
+  assert.match(command.error ?? "", /^Writer quiescence was not verified: cleanup_unconfirmed: git was killed/);
   assert.equal(task.error, command.error);
   assert.equal(task.summary, command.error);
   assert.doesNotMatch(task.activity.map((event) => event.message).join("\n"), /writer is quiesced|Writer quiesced/);
@@ -279,3 +279,112 @@ for (const stuck of [true, false]) {
     assert.equal(tasks[0]!.state, "interrupted");
   });
 }
+
+/** Report each turn's start outside the worktree, then end the turn as asked. */
+const turnScript = (log: string, end: string) =>
+  `require('node:fs').appendFileSync(${JSON.stringify(log)},'turn\\n');require('node:fs').writeFileSync('draft.txt','work\\n');process.stdin.resume();`
+  + `const turn=require('node:fs').readFileSync(${JSON.stringify(log)},'utf8').split('\\n').length-1;`
+  + `const finish=()=>console.log(JSON.stringify({type:'assistant',text:'done'})),wait=()=>setInterval(()=>{},1000);${end}`;
+
+for (const { name, kind, mode, end } of [
+  { name: "interrupted", kind: "execute", mode: "interrupt_as_failure", end: "wait()" },
+  { name: "interrupted", kind: "execute", mode: "interrupt_with_merge", end: "wait()" },
+  { name: "interrupted", kind: "research", mode: "interrupt_as_failure", end: "wait()" },
+  { name: "finished", kind: "execute", mode: "interrupt_with_merge", end: "finish()" },
+  { name: "failed", kind: "execute", mode: "interrupt_with_merge", end: "process.exitCode=1" },
+  { name: "resumed", kind: "execute", mode: "interrupt_with_merge", end: "turn===1?wait():finish()" },
+] as const) {
+  test(`#1202 ${mode} over a stuck checkpoint of ${kind === "research" ? "a research" : "a worktree"} worker's ${name} turn is unconfirmed`, posixOnly, async (t) => {
+    const base = await mkdtemp(join(tmpdir(), "pi-review-stuck-checkpoint-")), root = join(base, "source"), log = join(base, "turns");
+    await mkdir(root);
+    await initExecutorFixtureRepo(root);
+    let config = interruptConfig(turnScript(log, end), true);
+    if (kind === "research") {
+      // Only the managed CLIs run research: a Codex app server whose turn never ends.
+      const codex = join(base, "codex.cjs");
+      await writeFile(codex, [
+        "#!/usr/bin/env node",
+        "const send=(id,result)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\\n');",
+        "require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const {id,method}=JSON.parse(line);",
+        "if(method==='initialize')send(id,{userAgent:'test-codex'});",
+        "if(method==='thread/start')send(id,{thread:{id:'thread-1'}});",
+        `if(method==='turn/start'){send(id,{turn:{id:'turn-1'}});require('node:fs').appendFileSync(${JSON.stringify(log)},'turn\\n');}`,
+        "});",
+      ].join("\n"), { mode: 0o755 });
+      config = normalizeConfig({
+        ...config,
+        externalAgents: { never: { adapter: "codex-cli", command: codex, execution: {} } },
+        review: { activeReviewers: [] },
+        execution: { ...config.execution, routes: { execute: [], research: [{ resourceId: "default" }] } },
+      });
+    }
+    const controller = new BackgroundExecutionController({
+      pi: {}, state: createState(), cwd: () => root, config,
+    });
+    t.after(async () => {
+      await controller.shutdown().catch(() => undefined);
+      await controller.detach().catch(() => undefined);
+      await rm(base, { recursive: true, force: true });
+    });
+    const turns = (count: number) => waitForAsync(async () =>
+      (await readFile(log, "utf8").catch(() => "")).split("\n").length - 1 === count);
+    const interrupt = async (instructionId: string, as: "interrupt_as_failure" | "interrupt_with_merge") => (await controller.interrupt({
+      executionId: group.executionId, taskId, mode: as, instructionId, actor: "model",
+    })).tasks[0]!;
+    const status = (task: BackgroundTaskRecord, id: string) => task.commands.find((command) => command.instructionId === id)!.status;
+    // The checkpoint's staged-file listing exceeds its output limit, is killed
+    // and stays alive. The bound is long enough to interrupt while it is stuck.
+    const hang = () => hangGit(t, base, "ls-files -s -z", true, true, 1_500);
+
+    let stuck = name === "finished" || name === "failed" ? await hang() : undefined;
+    const readOnly = { executorToolCatalog: { allowedToolCatalog: ["read"], initialActiveTools: ["read"] } };
+    const group = await controller.start(kind === "research" ? work.map((task) => ({ ...task, ...readOnly })) : work, kind);
+    const taskId = group.tasks[0]!.taskId;
+    await turns(1);
+    if (name === "resumed") {
+      assert.equal(status(await interrupt("first", "interrupt_as_failure"), "first"), "acknowledged");
+      stuck = await hang();
+      await controller.continueTask({ executionId: group.executionId, taskId, instructions: "again", instructionId: "again", actor: "model" });
+    }
+    if (name === "interrupted") stuck = await hang();
+    else await waitForAsync(async () => (await stuck!.pids()).length === 1);
+    const task = await interrupt("stop", mode);
+    const command = task.commands.find((candidate) => candidate.instructionId === "stop")!;
+    assert.equal(command.status, "failed", JSON.stringify({ command, state: task.state, summary: task.summary }));
+    assert.equal(command.acknowledgedAt, undefined);
+    assert.match(command.error ?? "", /^Writer quiescence was not verified: cleanup_unconfirmed: git was killed/);
+    assert.deepEqual(stuck!.bounds, [60_000]);
+    assert.notEqual(task.state, "landed");
+    assert.equal(task.commands.some((candidate) => candidate.action === "force_merge"), false);
+    await assert.rejects(readFile(join(root, "draft.txt")), "nothing landed");
+
+    if (name !== "interrupted" || kind === "research" || mode === "interrupt_with_merge") return;
+    // The earlier run's child does not fail a later run's healthy interrupt.
+    stuck!.release();
+    await controller.continueTask({ executionId: group.executionId, taskId, instructions: "again", instructionId: "again", actor: "model", inPlace: true });
+    await turns(2);
+    assert.equal(status(await interrupt("later", "interrupt_as_failure"), "later"), "acknowledged");
+  });
+}
+
+test("#1202 interrupting a worker whose executor cannot start is unconfirmed when its checkpoint is stuck", posixOnly, async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "pi-review-stuck-start-")), root = join(base, "source");
+  await mkdir(root);
+  await initExecutorFixtureRepo(root);
+  const config = interruptConfig("", true);
+  const controller = new BackgroundExecutionController({ pi: {}, state: createState(), cwd: () => root, config });
+  t.after(async () => {
+    await controller.shutdown().catch(() => undefined);
+    await controller.detach().catch(() => undefined);
+    await rm(base, { recursive: true, force: true });
+  });
+  const stuck = await hangGit(t, base, "ls-files -s -z", true, true, 1_500);
+  delete config.externalAgents!.never!.execution;
+  const group = await controller.start(work, "execute");
+  const taskId = group.tasks[0]!.taskId;
+  await waitForAsync(async () => (await stuck.pids()).length === 1);
+  const { tasks } = await controller.interrupt({
+    executionId: group.executionId, taskId, mode: "interrupt_with_merge", instructionId: "stop", actor: "model",
+  });
+  assertInterruptUnconfirmed(tasks[0]!, "stop");
+});

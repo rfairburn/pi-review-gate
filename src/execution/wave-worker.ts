@@ -23,6 +23,7 @@ import type { ExecutorPoolAssignment } from "./executor-pool";
 import {
   createOperationRecord,
   createIncident,
+  markUnconfirmedCleanup,
   createReattachmentBundle,
   operationRecordPath,
   readOperationRecord,
@@ -788,6 +789,7 @@ async function runWithPoolFailover(input: {
         checkpoint = await checkpointCandidate(input.worker.capture, input.worker.taskId, candidate);
         input.operation.checkpoint = checkpoint;
       } catch (checkpointError) {
+        markUnconfirmedCleanup(incident, checkpointError);
         incident.retryable = false;
         incident.terminalCode = "recovery_state_corrupt_or_unverifiable";
         incident.message = `${message}; the recovery checkpoint could not be created or verified. ${checkpointError instanceof Error ? checkpointError.message : String(checkpointError)}`;
@@ -1122,7 +1124,7 @@ export async function runWaveWorker(input: WaveWorkerInput): Promise<WaveWorkerR
   } catch (error) {
     const message = error instanceof Error ? error.message : "Candidate normalization failed.";
     operation.state = "failed_critical";
-    operation.incidents.push(createIncident({
+    operation.incidents.push(markUnconfirmedCleanup(createIncident({
       attempt: operation.attempts.length,
       generation: operation.generation,
       cause: "workspace_error",
@@ -1130,7 +1132,7 @@ export async function runWaveWorker(input: WaveWorkerInput): Promise<WaveWorkerR
       message,
       retryable: false,
       terminalCode: "recovery_state_corrupt_or_unverifiable",
-    }));
+    }), error));
     await writeOperationRecord(operation);
     return {
       status: "executor_error",
@@ -1530,7 +1532,7 @@ export async function resumeWaveWorker(input: WaveWorkerContinuationInput): Prom
   } catch (error) {
     const message = error instanceof Error ? error.message : "Candidate normalization failed.";
     operation.state = "failed_critical";
-    operation.incidents.push(createIncident({
+    operation.incidents.push(markUnconfirmedCleanup(createIncident({
       attempt: operation.attempts.length,
       generation: operation.generation,
       cause: "workspace_error",
@@ -1538,7 +1540,7 @@ export async function resumeWaveWorker(input: WaveWorkerContinuationInput): Prom
       message,
       retryable: false,
       terminalCode: "recovery_state_corrupt_or_unverifiable",
-    }));
+    }), error));
     await writeOperationRecord(operation);
     return {
       status: "executor_error",

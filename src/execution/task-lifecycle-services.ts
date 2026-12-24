@@ -44,6 +44,8 @@ export interface EventSnapshot {
 export interface RuntimeTaskHandle {
   abort: AbortController;
   promise: Promise<void>;
+  /** ISO start of this run; separates its incidents from an earlier run's. */
+  startedAt?: string;
   control?: ExecutorLiveControl;
   controlStatus: "pending" | "registered" | "closed";
   /**

@@ -4052,6 +4052,9 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       if (record === undefined) continue;
       record.rowId = view.id;
       record.unavailableReason = undefined;
+      // An earlier attempt's reason ends with the session that proves its conversation.
+      if (record.recoveryProblem !== undefined && view.hasLiveProcess === true
+        && rowProvedConversation(view) === true) record.recoveryProblem = undefined;
       // A remembered Claude title belongs to the exact backend and workspace it was
       // recorded under; any change there forgets it (target and UUID are fenced below).
       if (record.claudeTitle !== undefined && (view.backend !== record.backend
@@ -4240,7 +4243,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   }
 
   function claudeRestoreReason(problem: NativeInstanceView["claudeRestoreProblem"]): string | undefined {
-    if (problem === "managed-route-unavailable") return "Claude is running this conversation in Agents view; its Review Gate route is not available to this host. The job was left running.";
+    if (problem === "managed-route-unavailable") return "Claude is running this conversation in Agents view, but this host has no route to it. It was left running.";
     if (problem === "workspace-mismatch") return "The live Claude job reports a different workspace. It was left running and the saved slot was kept.";
     if (problem === "inventory-unavailable" || problem === "inventory-cleanup-unconfirmed") return "Claude’s background inventory is unavailable; no duplicate session was started.";
     // #953: the bounded wait ended with Claude still holding the conversation
@@ -4713,6 +4716,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         reason = `This conversation's ${provider} launch target is no longer configured; it was not restarted`;
       } else if (workspace === undefined) {
         reason = "This conversation's recorded workspace is unavailable; it was not restarted";
+      } else if (entry.backend === "codex" && codexConversationOpen(conversationId)) {
+        reason = "This Codex conversation is already open in this host";
       } else {
         createOptions = {
           workspace,
@@ -4824,8 +4829,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     // admission half-way through restoration.
     const decisions = remembered.map((entry) => ({ entry, ...decideSlotRestore(entry, catalog) }));
     let initialActiveRowId: string | undefined;
-    for (const decision of decisions) {
+    for (const decided of decisions) {
       if (shutdownRequested || manager !== activeManager) return;
+      // A native slot needs no listing, and an earlier one may have opened its conversation since.
+      const decision = isNativeCliBackend(decided.entry.backend)
+        ? { entry: decided.entry, ...decideSlotRestore(decided.entry, undefined) } : decided;
       const slotId = decision.entry.slotId;
       const record = roster.getLocal(slotId);
       if (record === undefined) continue;
@@ -7287,12 +7295,14 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
   }
 
   /**
-   * Whether another live row of this host already holds this exact Codex
-   * conversation. Pi's saved admission and Claude's own inventory already answer
-   * that for theirs.
+   * Whether another live or still starting row of this host already holds this
+   * exact Codex conversation. Pi's saved admission and Claude's own inventory
+   * already answer that for theirs.
    */
-  function codexConversationOpen(owner: OwningHostManager, conversationId: string): boolean {
-    return owner.list().some((view) => view.backend === "codex" && view.hasLiveProcess !== false
+  function codexConversationOpen(conversationId: string): boolean {
+    const owner = manager;
+    return owner !== undefined && owner.list().some((view) => view.backend === "codex"
+      && (view.hasLiveProcess !== false || view.lifecycle === "starting")
       && owner.readNativeConversationIdentity?.(view.id)?.conversationId === conversationId);
   }
 
@@ -7312,10 +7322,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     const slotId = slotIdFromRosterErrorItemId(itemId) ?? rowSlots.get(itemId);
     const slot = slotId === undefined ? undefined : roster.getLocal(slotId);
     if (owner === undefined || ui === undefined || shutdownRequested || attempt.controller.signal.aborted) return { kind: "refused" };
-    const fail = (kind: "refused" | "failed", reason: string): OwnerRecoverFacts => {
+    const fail = (kind: "refused" | "failed" | "unknown", reason: string, keep = true): OwnerRecoverFacts => {
       ui.clearRowReplacement(itemId);
       if (shutdownRequested) return { kind: "unknown" };
-      if (slot !== undefined && roster.getLocal(slot.slotId) === slot) {
+      if (keep && slot !== undefined && roster.getLocal(slot.slotId) === slot) {
         slot.recoveryProblem = reason;
         if (slot.rowId === undefined) slot.unavailableReason = reason;
       }
@@ -7340,19 +7350,21 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       return oldId === itemId && view !== undefined && !rowStopTasks.has(oldId)
         && (view.lifecycle === "exited" && view.hasLiveProcess === false || restoredRowUnproved(slot, view));
     };
-    if (!unchanged()) return fail("refused", `This ${provider} row has already changed; nothing was restarted`);
+    // Says nothing about the row that is there now, so it is not kept on it.
+    const changed = (): OwnerRecoverFacts =>
+      fail("refused", `This ${provider} row has already changed; nothing was restarted`, false);
+    if (!unchanged()) return changed();
     const catalog = backend === undefined ? await readRecoveryCatalog() : undefined;
     if (shutdownRequested || manager !== owner || attempt.controller.signal.aborted) return { kind: "refused" };
-    if (!unchanged()) return fail("refused", `This ${provider} row has already changed; nothing was restarted`);
+    if (!unchanged()) return changed();
     const { createOptions, reason } = decideSlotRestore(slot, catalog);
     if (createOptions === undefined) return fail("refused", reason);
-    if (backend === "codex" && codexConversationOpen(owner, identity)) {
-      return fail("refused", "This Codex conversation is already open in this host");
-    }
     // A viewer's identity and grant are proved again before anything changes.
     if (stillAuthorized !== undefined && !stillAuthorized()) return { kind: "refused" };
     // An automatic attempt rechecks its slot's deadline after these admission reads.
     if (autoDeadline !== undefined && performance.now() >= autoDeadline) return { kind: "refused" };
+    // From here a deliberate attempt has taken over this slot: no automatic one follows it.
+    if (autoDeadline === undefined) cancelAutoRetry(slot.slotId);
     // Set before the row leaves, so the slot is never without a presentation.
     slot.unavailableReason = `The exact ${provider} conversation could not be reopened; Retry keeps this slot`;
     ui.noteRowReplacement(itemId);
@@ -7413,6 +7425,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           && owner.readNativeConversationIdentity?.(id)?.conversationId === identity ? "ready" : "pending";
       };
       if (await awaitRowReadiness(id, undefined, readiness) !== "ready" || readiness() !== "ready") {
+        // Still running, for example at a sign-in or trust prompt: neither outcome is known.
+        if (owner.list().find((entry) => entry.id === id)?.hasLiveProcess === true) {
+          return fail("unknown", `${provider} has not confirmed the saved conversation yet; check its card`, false);
+        }
         return fail("failed", `${provider} did not reopen the saved conversation; the slot was kept`);
       }
       if (shutdownRequested) return { kind: "unknown" };
@@ -7446,8 +7462,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     if (rowStopTasks.has(request.rowId) || running !== undefined && (running.spawned || !running.automatic)) {
       return { kind: "busy" };
     }
-    // A deliberate request takes over this slot: no automatic one follows it.
-    cancelAutoRetry(slotId);
     return launchRowResume(nextBackgroundRecoveryId--, request.rowId, true, undefined, stillAuthorized);
   }
 
@@ -10775,8 +10789,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         scheduleRedraw();
         return;
       case "retry-native-row":
-        // A deliberate Retry takes over this slot: no automatic one follows it.
-        cancelAutoRetry(slotIdFromRosterErrorItemId(action.id) ?? rowSlots.get(action.id));
         if (negotiationReady) void launchRowResume(action.requestId, action.id, true);
         else deferredRowResumes.set(action.requestId, { requestId: action.requestId, id: action.id, retryNative: true });
         scheduleRedraw();

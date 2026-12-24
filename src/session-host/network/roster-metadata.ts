@@ -697,7 +697,9 @@ function buildRow(
     busy: readObservation(ownField(record, "busy")),
     pendingInput: readObservation(ownField(record, "pendingInput")),
     inputSurface: readBoolean(ownField(record, "inputSurface")),
-    activity: readActivity(recoveryReason === undefined ? ownField(record, "activity") : [recoveryReason]),
+    // Bounded here, so a reason can never make this owner's whole roster unrepresentable.
+    activity: readActivity(typeof recoveryReason === "string"
+      ? [[...recoveryReason].slice(0, MAX_REMOTE_ACTIVITY_LINE_CHARS).join("")] : ownField(record, "activity")),
     nativeSession: readNativeSession(ownField(record, "nativeSession"), rejectUnknownNativeKeys),
     backgroundTasks: readCount(ownField(record, "backgroundTasks")),
     backgroundShells: readCount(ownField(record, "backgroundShells")),

@@ -1065,8 +1065,10 @@ missing-known-saved bindings are refused; the host never substitutes the
 original launch conversation or newest file. Successful replacement removes the
 old placeholder without taking over a later focus, pane, or draft, and keeps the
 replaced row's roster position and remembered active-slot mapping instead of
-reordering the roster; a failure retains the old row and any already-started
-child. Activating another session or hiding the sidebar changes only display and
+reordering the roster. Everything that can refuse a saved conversation is checked
+before its old row is removed; if the new process then fails, the slot and its saved
+conversation stay with **Retry**. A never-saved row is kept until its replacement is
+ready. An already-started child is never stopped. Activating another session or hiding the sidebar changes only display and
 input focus: it does not pause, stop, or transfer ownership of any session.
 Background work can continue while another session is active. If the active
 owner exits or disappears, the host does not automatically send input to a
@@ -2296,7 +2298,8 @@ is sent, and the viewer never decides eligibility.
 
 The owner checks the viewer's grant again, applies the same exact conversation,
 workspace, and ownership checks as its own card, and reopens the session in the
-same slot. Its own focus and selection do not change. A refused or failed request
+same slot. Its own focus and selection do not change; if it was still showing that
+session's last screen, that pane clears until the session is opened there. A refused or failed request
 keeps the row and its saved conversation, and the owner's card states the reason.
 One request per row runs at a time. The viewer waits up to 90 seconds; after that,
 or after a lost connection, the outcome is reported as unknown, nothing is sent

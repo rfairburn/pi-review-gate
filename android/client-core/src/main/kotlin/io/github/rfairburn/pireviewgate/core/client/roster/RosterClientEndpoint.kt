@@ -2493,6 +2493,14 @@ public class RosterClientEndpoint(
             if (phase == RosterClientPhase.READY || phase == RosterClientPhase.SUBSCRIBED) {
                 phase = RosterClientPhase.DETACHED
             }
+            // Detached, this endpoint hears neither an answer nor the coming channel
+            // loss, so whatever is still unanswered ends here as unknown.
+            settleAllCloses()
+            settleAllRecovers()
+            settleAllCreates()
+            settleAllRenames()
+            settleAllNativeRenames()
+            settleAllSaved()
             effects += RosterClientEffect.CloseChannel
         }
         if (detachAfterRetirement) {

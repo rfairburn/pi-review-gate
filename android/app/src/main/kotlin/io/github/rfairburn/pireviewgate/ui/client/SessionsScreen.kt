@@ -866,8 +866,8 @@ private fun SessionCard(
             // supersedes this line. Nothing is invented for a row that delivered no
             // nonblank line, and nothing is derived from counts, busy, or output.
             //
-            // A Retry row (#922) states its reason in these lines, so they are drawn whole.
-            if (!expanded && row.metadata.recovery == RemoteRecovery.RETRY) {
+            // A Resume or Retry row (#922) states its reason in these lines, so they are drawn whole.
+            if (!expanded && row.metadata.recovery != null) {
                 row.metadata.activity.filter { it.isNotBlank() }.forEach { line ->
                     Text(text = line, style = MaterialTheme.typography.bodySmall)
                 }

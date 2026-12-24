@@ -4411,3 +4411,106 @@ test("#922 a paired viewer can close a listed session that has no process, which
     await host.close();
   }
 });
+
+test("#922 a Codex conversation another row is still opening is never opened twice", async (t) => {
+  const other = "0199d0f1-2222-7abc-8def-0123456789ab";
+  const host = await recoveryHost(t, "codex-twice", {
+    entries: (ws) => [codexEntry(ws), { ...codexEntry(ws), slotId: "codex-b", nativeConversationId: other }],
+  });
+  const { manager } = host;
+  try {
+    manager.proveNativeConversation("row-1", CODEX_UUID);
+    manager.proveNativeConversation("row-2", other);
+    manager.proveNativeConversation("row-2", CODEX_UUID); // an in-pane /resume
+    manager.exitRow("row-1");
+    manager.exitRow("row-2");
+    let release!: () => void;
+    manager.gateCreateCall = 3;
+    manager.createGate = new Promise((resolve) => { release = resolve; });
+    const first = host.recover("row-1");
+    await host.settle();
+    assert.equal(manager.views.find((view) => view.id === "row-3")?.lifecycle, "starting");
+    assert.deepEqual(await host.recover("row-2"), { kind: "refused" });
+    assert.equal(manager.createCallCount, 3);
+    release();
+    await host.settle();
+    manager.proveNativeConversation("row-3", CODEX_UUID);
+    assert.deepEqual(await first, { kind: "reopened", rowId: "row-3" });
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 two remembered slots of one Codex conversation start it once", async (t) => {
+  const host = await recoveryHost(t, "codex-slots", {
+    entries: (ws) => [codexEntry(ws), { ...codexEntry(ws), slotId: "codex-b" }],
+  });
+  try {
+    await host.step(5_000);
+    assert.equal(host.manager.createCallCount, 1);
+    assert.deepEqual(host.slots().map((entry) => entry.slotId), ["codex-slot", "codex-b"], "both slots are kept");
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 a request that starts nothing leaves the automatic attempts running, and one for a replaced row leaves no reason behind", async (t) => {
+  const host = await recoveryHost(t, "auto-kept", { entries: (ws) => [piEntry(ws)], saved: null });
+  const { manager } = host;
+  try {
+    host.saved.ids = [PI_ID];
+    assert.deepEqual(await host.recover("roster-error:pi-slot", () => false), { kind: "refused" });
+    assert.equal(manager.createCallCount, 0);
+    await host.step(5_000);
+    assert.equal(manager.createCallCount, 1, "the background attempt still reopened it");
+    assert.deepEqual(await host.recover("roster-error:pi-slot"), { kind: "refused" }, "a stale card");
+    manager.exitRow("row-1");
+    await host.settle();
+    const row = host.service.readInventorySnapshot()?.rows[0];
+    assert.deepEqual([row?.recovery, row?.recoveryReason], ["resume", undefined]);
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 a session still waiting at a prompt is reported as unknown, and no failure outlives its proof", async (t) => {
+  const host = await recoveryHost(t, "slow-proof", {
+    entries: (ws) => [codexEntry(ws)],
+    prepare: (manager) => { manager.nextNativeLaunchRefused = true; },
+  });
+  const { manager } = host;
+  try {
+    const pending = host.recover("row-1");
+    for (let i = 0; i < 14; i += 1) await host.step(5_000);
+    assert.deepEqual(await pending, { kind: "unknown" });
+    assert.equal(manager.createCallCount, 2, "a live session is never replaced");
+    manager.proveNativeConversation("row-2", CODEX_UUID);
+    manager.exitRow("row-2");
+    await host.settle();
+    const row = host.service.readInventorySnapshot()?.rows[0];
+    assert.deepEqual([row?.id, row?.recovery, row?.recoveryReason], ["row-2", "resume", undefined]);
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 every Claude restore reason fits the line a paired viewer is sent", async (t) => {
+  for (const problem of ["managed-route-unavailable", "workspace-mismatch", "inventory-unavailable",
+    "inventory-cleanup-unconfirmed", "interactive-session-open"] as const) {
+    const host = await recoveryHost(t, `reason-${problem}`, {
+      entries: (ws) => [{ ...codexEntry(ws), backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID }],
+      prepare: (manager) => { manager.nextNativeLaunchRefused = true; },
+    });
+    try {
+      host.manager.views[0] = { ...host.manager.views[0]!, claudeRestoreProblem: problem };
+      host.manager.onChange?.("row-1");
+      await host.settle();
+      const row = host.service.readInventorySnapshot()!.rows[0]!;
+      assert.equal(row.recovery, "retry");
+      assert.deepEqual(toRemoteSessionMetadata(row, { recovery: true }).activity, [row.recoveryReason], problem);
+    } finally {
+      await host.close();
+      t.mock.reset();
+    }
+  }
+});

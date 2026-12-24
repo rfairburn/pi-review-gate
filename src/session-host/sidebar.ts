@@ -8201,6 +8201,12 @@ export class SidebarController {
     if (this.pendingRowResume?.kind === "retry" && this.pendingRowResume.id !== clickedItem?.id) {
       this.cancelRowResume();
     }
+    // #922: so does a click elsewhere while a paired host's recovery is outstanding.
+    const paired = this.pendingRemoteRecovery;
+    if (paired !== undefined && (target.remote?.hostId !== paired.hostId
+      || target.remote.hostRunId !== paired.hostRunId || target.remote.row.id !== paired.rowId)) {
+      this.pendingRemoteRecovery = undefined;
+    }
     this.selectedEntryKey = target.key;
     this.desiredSelectionId = undefined;
     this.noticeError = undefined;

@@ -5008,6 +5008,9 @@ test("#922 a row states its recovery only as one of two words, and its reason on
   assert.deepEqual(wire.activity, ["why"]);
   assert.equal("recoveryReason" in wire, false);
   assert.equal(parseRemoteSessionMetadata(wire)?.recovery, "resume");
+  const long = { ...row, recoveryReason: "é".repeat(500) };
+  assert.equal([...toRemoteSessionMetadata(long, { recovery: true }).activity[0]!].length, 120,
+    "a long reason is cut, never a reason to refuse the whole roster");
   for (const recovery of [null, "", "Resume", true]) assert.equal(parseRemoteSessionMetadata({ ...wire, recovery }), null);
 });
 

@@ -157,6 +157,21 @@ internal class RosterRecoverOperationsTest {
     }
 
     @Test
+    fun `an unconfirmed retirement settles a pending recover as unknown`() {
+        val harness = harness()
+        harness.recover()
+        harness.reportLast(RosterSendDisposition.Completed)
+        // A changed owner run ends the subscription, and its owner never confirms that.
+        harness.deliver(RosterFrame.SnapshotBegin(harness.subscriptionId(), "t-2", "run-0002", 2L, 1L, 1L))
+        harness.fireDeadline(RosterDeadlineKind.RETIREMENT_ACK)
+
+        assertEquals(RosterClientPhase.DETACHED, harness.endpoint.state().phase)
+        assertEquals(listOf<RosterRequestResult>(RosterRequestResult.Unknown), harness.results())
+        harness.push(harness.endpoint.onChannelClosed())
+        assertEquals(1, harness.results().size)
+    }
+
+    @Test
     fun `an owner that never acknowledged recover is asked nothing and keeps working`() {
         val harness = RosterClientHarness()
         harness.subscribed()

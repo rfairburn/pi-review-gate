@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SidebarController, type SidebarAction } from "../src/session-host/sidebar";
+import { SidebarController, type SidebarAction, type SidebarItem } from "../src/session-host/sidebar";
 import type { RemoteSessionMetadata } from "../src/session-host/network/roster-metadata";
 import type { PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
 
@@ -141,4 +141,26 @@ test("the highlight follows its slot when the owner's own retry replaces the row
   twice.sidebar.setPeerUiSnapshot(snapshot([row("row-5", { recovery: "retry" }), row("row-6", { recovery: "retry" })]));
   twice.press(ENTER);
   assert.deepEqual(twice.actions, []);
+});
+
+test("a click on another card retires an outstanding paired request, so its late answer takes nothing", () => {
+  const h = harness([row("row-1", { recovery: "retry" })]);
+  const local: SidebarItem = {
+    id: "local", label: "local card", backend: "codex", workspace: "/srv/app", agentDir: "", lifecycle: "exited",
+    hasLiveProcess: false, busy: null, pendingInput: null, inputSurface: false, activity: [], nativeSession: null,
+    retryNativeRestore: true,
+  };
+  h.sidebar.updateItems([local]);
+  h.highlight("label row-1");
+  h.press(ENTER);
+  const request = h.actions.at(-1);
+  assert.ok(request?.type === "recover-remote");
+  const frame = h.sidebar.renderRoster(COLS, ROWS);
+  const at = frame.lines.findIndex((line) => line.includes("local card"));
+  assert.ok(at >= 0 && h.sidebar.activateRosterAt(2, at, COLS, ROWS));
+  assert.equal(h.actions.at(-1)?.type, "retry-native-row");
+  const settled = h.actions.length;
+  h.sidebar.settleRemoteRecovery(request.requestId, "row-2");
+  assert.equal(h.actions.length, settled);
+  assert.equal(h.sidebar.selectedId, "local");
 });

@@ -47,12 +47,12 @@
  * settles. No descriptor is left to GC-closing (DEP0137).
  */
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
-import { updateReviewGateConfig } from "../src/settings/persistence";
+import { ConfigWriteNotAuthorizedError, updateReviewGateConfig } from "../src/settings/persistence";
 
 type FspModule = Record<string, any>;
 
@@ -538,6 +538,117 @@ test("config save never creates a missing parent directory and never reaches its
     assert.equal(outcome.tempPath, undefined, "no temp create may be attempted for a save that cannot read its target");
     assert.deepEqual(outcome.unlinkAttempts, [], "nothing may be unlinked when nothing was created");
     assert.deepEqual(readdirSync(dir).sort(), [], "the fixture directory must stay empty");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Save while recording the order of guard checks and rename attempts (#1288).
+ * `beforeRename` sees the 1-based attempt number and may throw in place of the
+ * real rename; otherwise the genuine rename runs.
+ */
+async function saveRecordingRenames(
+  t: test.TestContext,
+  configPath: string,
+  hooks: { beforeRename?: (attempt: number) => void; stillAuthorized?: () => boolean },
+): Promise<{ error?: unknown; events: string[]; sources: Set<string> }> {
+  const fsp = createRequire(__filename)("node:fs/promises") as typeof import("node:fs/promises");
+  const realRename = fsp.rename;
+  const events: string[] = [];
+  const sources = new Set<string>();
+  let attempt = 0;
+  const mocked = t.mock.method(fsp, "rename", async (...args: Parameters<typeof realRename>) => {
+    events.push("rename");
+    sources.add(String(args[0]));
+    hooks.beforeRename?.(++attempt);
+    return realRename(...args);
+  });
+  try {
+    await updateReviewGateConfig(configPath, (config) => { config.marker = "committed"; }, {
+      stillAuthorized: () => {
+        events.push("guard");
+        return hooks.stillAuthorized?.() ?? true;
+      },
+    });
+    return { events, sources };
+  } catch (error) {
+    return { error, events, sources };
+  } finally {
+    mocked.mock.restore();
+  }
+}
+
+const renamesIn = (events: string[]): number => events.filter((event) => event === "rename").length;
+/** One check before the read, then one directly before each rename attempt. */
+const guardedAttempts = (count: number): string[] => ["guard", ...Array.from({ length: count }, () => ["guard", "rename"]).flat()];
+
+test("#1288 a config save outlasts a reader that briefly holds the file open", async (t) => {
+  const { dir, configPath } = setupFixture("reader-released");
+  let reader: number | undefined = openSync(configPath, "r");
+  try {
+    // The reader lets go only once a rename has already met it, so on Windows
+    // the first attempts are refused by the operating system, not by a mock.
+    const outcome = await saveRecordingRenames(t, configPath, {
+      beforeRename: (attempt) => {
+        if (attempt !== 3 || reader === undefined) return;
+        closeSync(reader);
+        reader = undefined;
+      },
+    });
+    assert.equal(outcome.error, undefined, "a brief reader must not lose the save");
+    // Another program may briefly hold the file after our reader lets go, so a
+    // further attempt is allowed.
+    const attempts = renamesIn(outcome.events);
+    if (process.platform === "win32") assert.ok(attempts >= 3, "Windows must have refused the first two renames");
+    else assert.equal(attempts, 1);
+    assert.deepEqual(outcome.events, guardedAttempts(attempts),
+      "the destination guard must be re-read directly before every rename attempt");
+    assert.equal(outcome.sources.size, 1, "every attempt must publish the same staged file");
+    assert.equal((JSON.parse(readFileSync(configPath, "utf8")) as { marker: string }).marker, "committed");
+    assertSurvivalSet(dir);
+  } finally {
+    if (reader !== undefined) closeSync(reader);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("#1288 config rename retries are bounded, limited to Windows sharing errors, and stop when the guard refuses", async (t) => {
+  const { dir, configPath } = setupFixture("rename-retry-bounds");
+  const assertNothingPublished = (label: string): void => {
+    assert.equal(readFileSync(configPath, "utf8"), PRIOR_CONFIG_BYTES, `${label}: prior bytes must survive`);
+    assertSurvivalSet(dir);
+  };
+  const windows = process.platform === "win32";
+  try {
+    for (const code of ["EPERM", "EBUSY", "EACCES", "ENOSPC", "EXDEV"]) {
+      const faults: Error[] = [];
+      const outcome = await saveRecordingRenames(t, configPath, {
+        beforeRename: () => {
+          faults.push(Object.assign(new Error(code), { code }));
+          throw faults.at(-1);
+        },
+      });
+      const expected = windows && ["EPERM", "EBUSY", "EACCES"].includes(code) ? 5 : 1;
+      assert.deepEqual(outcome.events, guardedAttempts(expected), code);
+      assert.equal(outcome.error, faults.at(-1), `${code}: the last rename error must be reported unchanged`);
+      assertNothingPublished(code);
+    }
+
+    // Permission is withdrawn during the wait after the first refused rename.
+    // Only a guard read after that wait sees it and stops the second rename.
+    let refused = false;
+    const outcome = await saveRecordingRenames(t, configPath, {
+      beforeRename: () => {
+        setTimeout(() => { refused = true; }, 10);
+        throw Object.assign(new Error("sharing"), { code: "EPERM" });
+      },
+      stillAuthorized: () => !refused,
+    });
+    assert.equal(renamesIn(outcome.events), 1);
+    if (windows) assert.ok(outcome.error instanceof ConfigWriteNotAuthorizedError, "a refusal between attempts must be reported as one");
+    else assert.equal((outcome.error as NodeJS.ErrnoException).code, "EPERM");
+    assertNothingPublished("withdrawn");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

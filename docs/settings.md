@@ -322,6 +322,10 @@ exits:
   fields and unfinished external-worker Create/Edit forms first; Ctrl+S does not
   interrupt them.
 
+On Windows, another program reading the configuration file can block a save for a
+moment. Every save of that file then retries its final step up to four times, 50 ms
+apart. If the last try fails too, the save fails and the file is unchanged.
+
 Because Escape applies in memory, reopening `/review-settings` shows those choices and
 an immediate **Save changes** or Ctrl+S persists them without re-entering them.
 

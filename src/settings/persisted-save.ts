@@ -312,8 +312,8 @@ export type PersistedSaveCommit =
  * otherwise it is rethrown exactly as before. A destination guard refusal is
  * the one exception: it is always rethrown as
  * {@link ConfigWriteNotAuthorizedError} (after rolling back this Save's
- * prepared copies), because it is not a merge conflict and no rename was
- * attempted.
+ * prepared copies), because it is not a merge conflict and no rename
+ * succeeded.
  */
 export async function commitPersistedSave(input: PersistedSaveCommitInput): Promise<PersistedSaveCommit> {
   const keepMenuOpen = (input.selection.externalAgentOperations?.length ?? 0) > 0;
@@ -346,7 +346,7 @@ export async function commitPersistedSave(input: PersistedSaveCommitInput): Prom
   } catch (error) {
     if (error instanceof ConfigWriteNotAuthorizedError) {
       // Issue #716: the guard refused after the queue wait or immediately
-      // before the rename, so no rename was invoked. This is deliberately
+      // before a rename attempt, so no rename succeeded. This is deliberately
       // NOT the post-rename fault policy below: no publication can reference
       // the copies this Save prepared, so roll back exactly those owned
       // copies (the write boundary has already removed its own staged temp).

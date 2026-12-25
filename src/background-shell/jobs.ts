@@ -613,8 +613,8 @@ function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route:
   // The final record is written once the job is verified empty, and nothing
   // corrects it after this watchdog exits. Windows can refuse the write while
   // another process has the file open, so it is retried for about ten seconds
-  // (#1289). Waiting keeps no work alive. If every try fails the record stays
-  // "running", which readers already treat as unconfirmed.
+  // (#1289). Waiting keeps no work alive. If every try fails, a Store job stays
+  // unconfirmed; an ordinary job is read as clear once this watchdog is gone.
   const finalWrite = msix ? "__pi_mark $v" : "Set-Content -LiteralPath $mk -Value $v -ErrorAction Stop";
   const finalRecord =
     `function __pi_final($v) { for ($n = 0; $n -lt 100; $n++) { try { ${finalWrite}; return } catch { Start-Sleep -Milliseconds 100 } } }; `;

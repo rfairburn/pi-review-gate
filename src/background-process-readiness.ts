@@ -57,7 +57,8 @@ const SHELL_START_RESULT = /Started\s+"([^"]*)"\s+as\s+(\S+)\s+\(pid\s+(\d+)\)(?
  * Honest bounds: results that carry no ownership marker (older extension,
  * text-only fallback) degrade to root-pid liveness on Windows, which cannot see
  * descendants that outlive the shell; and a `running` record can over-report by
- * at most one watchdog poll after its last refresh.
+ * at most one watchdog poll after its last refresh, plus about ten seconds if
+ * another process blocks the final record write.
  */
 export class BackgroundProcessReadiness {
   /** Keyed by process group (root pid on Windows) — except a Store/MSIX job

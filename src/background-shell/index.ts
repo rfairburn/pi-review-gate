@@ -1109,7 +1109,8 @@ function scheduleAcknowledgedSettlement(pi: BackgroundShellHost, job: Job, code:
 
 /** Re-check a root-exited Windows job's ownership until it is verified
  *  complete, then settle it with the exit code the shell reported. One-second
- *  ticks only observe the watchdog's record — its own poll (default 5 s) is
+ *  ticks only observe the watchdog's record — its own poll (default 5 s),
+ *  plus about ten seconds if another process blocks the final record write, is
  *  what bounds how long "running" can be over-reported. */
 function scheduleOwnershipRelease(pi: BackgroundShellHost, job: Job, code: number): void {
   if (ownershipReleaseTimers.has(job.id)) return;

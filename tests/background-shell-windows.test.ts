@@ -3047,7 +3047,7 @@ describe("the watchdog's final record while another process has the file open (#
     throw new Error(`${name} is not closed`);
   };
 
-  it("retries on both routes until the reader lets go, and publishes the whole record", SKIP, async (t) => {
+  it("retries on both routes and editions until the reader lets go, and gives up after a bounded time", SKIP, async (t) => {
     if (!resolvePwshPrerequisite(probePwshPrerequisite(), (message) => t.skip(message))) return;
     const ordinary = wrapWithPowerShellWatchdog(4242, 5, ownership);
     const store = wrapWithMsixPowerShellLauncher(4242, 5, ownership);
@@ -3064,18 +3064,23 @@ describe("the watchdog's final record while another process has the file open (#
       ];
       // The reader shares only reading, as a scanner or backup tool may. It is
       // closed by the second wait, so two refused writes are certain
-      // and nothing depends on timing.
-      const script = routes.map(({ mark, functions, before, after }) => [
+      // and nothing depends on timing. A reader that never lets go ends the retries.
+      const attempt = ({ mark, functions, before, after }: typeof routes[number], releaseAt: number) => [
         `& { $mk = '${mark.replaceAll("'", "''")}'; [System.IO.File]::WriteAllText($mk, '${before}')`,
         "$script:reader = [System.IO.File]::Open($mk, 'Open', 'Read', 'Read'); $script:waits = 0",
-        "function Start-Sleep { $script:waits++; if ($script:waits -eq 2) { $script:reader.Dispose() } }",
+        "function Start-Sleep { $script:waits++; if ($script:waits -eq " + releaseAt + ") { $script:reader.Dispose() } }",
         functions,
-        `__pi_final '${after}'; Write-Output ('WAITS=' + $script:waits) }`,
-      ].join("; ")).join("\n");
-      const result = spawnSync("pwsh.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-        Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", windowsHide: true, timeout: 60_000 });
-      expect(result.stdout.trim().split(/\r?\n/), `stderr: ${result.stderr}`).toEqual(["WAITS=2", "WAITS=2"]);
-      for (const { mark, after } of routes) expect(readFileSync(mark, "utf8").trim()).toBe(after);
+        `__pi_final '${after}'; $script:reader.Dispose()`,
+        "Write-Output ('' + $script:waits + ' ' + [System.IO.File]::ReadAllText($mk).Trim()) }",
+      ].join("; ");
+      // The Store route needs PowerShell 7; the ordinary one also runs on 5.1.
+      for (const [shell, used] of [["pwsh.exe", routes], ["powershell.exe", routes.slice(0, 1)]] as const) {
+        const script = used.flatMap((route) => [attempt(route, 2), attempt(route, -1)]).join("\n");
+        const result = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+          Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", windowsHide: true, timeout: 60_000 });
+        expect(result.stdout.trim().split(/\r?\n/), `${shell} stderr: ${result.stderr}`)
+          .toEqual(used.flatMap(({ before, after }) => [`2 ${after}`, `100 ${before}`]));
+      }
       expect(readdirSync(dir).sort(), "no temporary record is left").toEqual(["ordinary.job", "store.job"]);
     } finally {
       await rmWithRetry(dir, { recursive: true });

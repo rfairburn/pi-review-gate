@@ -164,6 +164,8 @@ async function startSide(
 		readonly reuse?: SideStorage;
 		/** Owner-create providers and declarations, passed through unchanged. */
 		readonly ownerCreate?: Partial<PeerCoordinatorOptions>;
+		/** Retry clock or delays, added to the shared protection hooks. */
+		readonly retryHooks?: PeerCoordinatorTestHooks;
 	},
 ): Promise<Side & { readonly storage: SideStorage }> {
 	const storage: SideStorage = options.reuse ?? {
@@ -208,7 +210,7 @@ async function startSide(
 		inventory,
 		onChange: log.onChange,
 		onIncomingConsentArrival: log.onArrival,
-		testHooks: hooks(),
+		testHooks: { ...hooks(), ...options.retryHooks },
 		...(options.reviewSettingsProvider === undefined
 			? {}
 			: { reviewSettingsProvider: options.reviewSettingsProvider }),
@@ -362,9 +364,14 @@ async function relayFixture(
 		readonly reviewProvider?: OwnerReviewSettingsHandler;
 		readonly renameProvider?: OwnerRenameHandler;
 		readonly ownerCreate?: Partial<PeerCoordinatorOptions>;
+		/** Retry hooks for A, the viewer. */
+		readonly retryHooks?: PeerCoordinatorTestHooks;
 	} = {},
 ): Promise<RelayFixture> {
-	const a = await startSide(t, { inventory: createFakeInventory([]) });
+	const a = await startSide(t, {
+		inventory: createFakeInventory([]),
+		...(options.retryHooks === undefined ? {} : { retryHooks: options.retryHooks }),
+	});
 	const b = await startSide(t, { inventory: createFakeInventory([]) });
 	const c = await startSide(t, {
 		inventory: createFakeInventory([rowView("c1")]),
@@ -1143,9 +1150,9 @@ function catalogProbe(): CatalogProbe {
 }
 
 /** The A–B–C relay with C's catalog under test control and a second viewer D. */
-async function twoSpokes(t: TestContext, probe: CatalogProbe) {
-	const fixture = await relayFixture(t, { ownerCreate: probe.ownerCreate });
-	const d = await startSide(t, { inventory: createFakeInventory([]) });
+async function twoSpokes(t: TestContext, probe: CatalogProbe, retryHooks: PeerCoordinatorTestHooks = {}) {
+	const fixture = await relayFixture(t, { ownerCreate: probe.ownerCreate, retryHooks });
+	const d = await startSide(t, { inventory: createFakeInventory([]), retryHooks });
 	await pair(d, fixture.b, "Hub B");
 	await completeReverse(fixture);
 	await openRelay(fixture);
@@ -1180,7 +1187,8 @@ test("relayed rosters that go stale after the origin reconnects recover on both 
 
 test("relayed rosters recover when only the unadvertised link of the relay reconnects", async t => {
 	const probe = catalogProbe();
-	const { b, c, spokes } = await twoSpokes(t, probe);
+	// A slow relink must not leave the spokes waiting out a long retry delay.
+	const { b, c, spokes } = await twoSpokes(t, probe, { autoReconnectDelaysMs: [500] });
 	await listen(c);
 	await b.coordinator.perform({
 		type: "peer-add", label: "Direct C", host: "127.0.0.1", port: String(c.coordinator.read().listener.port),
@@ -1234,7 +1242,14 @@ test("a relayed roster replacement with no hello answer is retried and then reco
 });
 
 test("a waiting relayed roster retry ends when the relay withdraws the host", async t => {
-	const fixture = await relayFixture(t);
+	// A retry fires only if the test runs it, however long the withdrawal takes.
+	const scheduled: number[] = [];
+	const waiting = new Set<() => void>();
+	const fixture = await relayFixture(t, { retryHooks: { autoRetryScheduler: (operation, delayMs) => {
+		scheduled.push(delayMs);
+		waiting.add(operation);
+		return { cancel: () => { waiting.delete(operation); } };
+	} } });
 	const { a, b, c } = fixture;
 	await completeReverse(fixture);
 	const attach = rosterBridge.attachRosterBridgeViewer;
@@ -1249,10 +1264,12 @@ test("a waiting relayed roster retry ends when the relay withdraws the host", as
 	await channels[1].close();
 	await waitForHost(a, "a retry is waiting", host => host.id === origin.id && host.state === "disconnected"
 		&& host.roster.state === "stale");
+	assert.deepEqual(scheduled, [1000]);
+	assert.equal(waiting.size, 1);
 	await setRouting(b, "relayHostsEnabled", false);
 	await waitForNoHost(a, "C withdrawn", host => host.fingerprint === identity(c));
-	await delay(1500);
-	assert.equal(channels.length, 2, "the first one-second retry never opened a stream");
+	assert.equal(waiting.size, 0, "the withdrawal cancelled the retry");
+	assert.equal(channels.length, 2, "the retry never opened a stream");
 });
 
 test("a direct roster that goes stale on an open connection recovers unless access was refused", async t => {

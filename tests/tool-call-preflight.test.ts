@@ -267,7 +267,7 @@ test("activate registers duplicate preflight lifecycle hooks in primary and Pi e
       if (role === "executor") process.env.PI_REVIEW_GATE_RUNTIME_ROLE = "executor";
       else delete process.env.PI_REVIEW_GATE_RUNTIME_ROLE;
       await activate(pi);
-      for (const name of ["message_end", "tool_call", "tool_execution_start", "tool_result", "session_start", "session_shutdown"]) {
+      for (const name of ["message_end", "tool_call", "tool_execution_start", "tool_execution_end", "tool_result", "session_start", "session_shutdown"]) {
         assert.ok(hooks.has(name), `${role} registered ${name}`);
       }
       for (const handler of hooks.get("session_shutdown") ?? []) await handler({ type: "session_shutdown" });
@@ -2130,7 +2130,10 @@ async function preflightConcurrently(calls: ConcurrentCall[], order: number[]): 
   const blocked = calls.map((): boolean | undefined => undefined);
   for (const index of order) {
     const { name = "foo", validated } = calls[index]!;
-    if (!validated) continue;
+    if (!validated) {
+      await runtime.emit("tool_execution_end", { toolCallId: `cm-1197/${index + 1}`, toolName: name, isError: true, parentToolCallId: "cm-1197" });
+      continue;
+    }
     const nested = call(`cm-1197/${index + 1}`, name, validated);
     blocked[index] = (await runtime.emitNestedCall("cm-1197", nested, { skipStart: true })).block;
   }
@@ -2181,6 +2184,34 @@ test("#1197: a delayed or refused distinct call still separates identical concur
   }
 });
 
+test("#1197: a call Pi refused separates identical calls unless its arguments were the same", async () => {
+  const run = async (submitted: unknown): Promise<Array<boolean | undefined>> => {
+    const same: ConcurrentCall = { name: "WebFetch", submitted: { url: "u", limit: 5 }, validated: { url: "u", limit: 5 } };
+    return preflightConcurrently([same, { name: "WebFetch", submitted }, same], [0, 1, 2]);
+  };
+  // Pi drops only declared optional nulls, so an undeclared one makes the call invalid.
+  assert.deepEqual(await run({ url: "u", limit: 5, extra: null }), [false, undefined, false]);
+  assert.deepEqual(await run({ url: "u", limit: "5" }), [false, undefined, false]);
+  assert.deepEqual(await run({ limit: 5, url: "u" }), [false, undefined, true]);
+});
+
+test("#1197: a tool that rewrites its announced arguments does not hide an identical delayed call", async () => {
+  const runtime = nativePiHarness();
+  await startScript(runtime, "cm-rewrite");
+  const announced = [1, 2, 3].map(() => ({ path: "a", edits: '[{"oldText":"a"}]' }) as Record<string, unknown>);
+  for (const [index, args] of announced.entries()) {
+    await runtime.emit("tool_execution_start", { toolCallId: `cm-rewrite/${index + 1}`, toolName: "edit", args, parentToolCallId: "cm-rewrite" });
+  }
+  const blocked: boolean[] = [];
+  for (const index of [0, 2, 1]) {
+    // Pi's edit tool parses `edits` in place while preparing the call.
+    announced[index]!.edits = [{ oldText: "a" }];
+    const nested = call(`cm-rewrite/${index + 1}`, "edit", { path: "a", edits: [{ oldText: "a" }] });
+    blocked[index] = (await runtime.emitNestedCall("cm-rewrite", nested, { skipStart: true })).block;
+  }
+  assert.deepEqual(blocked, [false, true, true]);
+});
+
 test("#1197: a blocked call made by another nested call is described relative to that caller", async () => {
   const runtime = nativePiHarness();
   await startScript(runtime, "cm-caller");
@@ -2192,7 +2223,7 @@ test("#1197: a blocked call made by another nested call is described relative to
   await runtime.emitNestedToolResult("cm-caller/2", first, "success");
   assert.equal(
     (await runtime.emitNestedCall("cm-caller/2", call("cm-caller/2/2", "read", read))).reason,
-    "Duplicate read blocked: nested call 2 (read) made by the nested wrap call matches an earlier identical request in this sequence; this call did not run. Use the returned result.",
+    "Duplicate read blocked: nested call 2 (read) made by nested call 2 (wrap) matches an earlier identical request in this sequence; this call did not run. Use the returned result.",
   );
 
   // The script's own calls keep their wording and their own positions.

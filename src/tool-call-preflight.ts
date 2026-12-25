@@ -18,7 +18,7 @@ interface NestedCallRecord {
   name: string;
   /** Identity of the validated arguments. */
   fingerprint: string;
-  /** The arguments as announced, before validation, when they were comparable. */
+  /** A copy of the arguments as announced, before validation, when they were comparable. */
   submitted?: unknown;
   /** Place among the calls its direct caller made. */
   position: number;
@@ -41,7 +41,7 @@ interface NestedCallRecord {
  * never do so (unknown tool, invalid arguments, role boundary), but it still
  * separates the calls around it, as it does in a native batch.
  */
-type AnnouncedNestedCall = Pick<NestedCallRecord, "id" | "name" | "submitted"> & { outcome?: undefined };
+type AnnouncedNestedCall = Pick<NestedCallRecord, "id" | "name" | "submitted" | "executionEnded"> & { outcome?: undefined };
 
 type NestedLineageCause = "unrooted" | "blocked" | "settled";
 
@@ -106,6 +106,7 @@ export class NativeToolCallPreflight {
     const hooks = [
       registerHook(pi, "message_end", (...args) => this.onMessageEnd(args)),
       registerHook(pi, "tool_execution_start", (...args) => this.onExecutionStart(args)),
+      registerHook(pi, "tool_execution_end", (...args) => this.onExecutionEnd(args)),
       registerHook(pi, "tool_result", (...args) => this.onToolResult(args)),
       registerHook(pi, "session_tree", () => this.reset()),
     ];
@@ -342,6 +343,8 @@ export class NativeToolCallPreflight {
     // recently considered call comes first. Pi does not expose what a call still
     // awaiting preflight will validate to, so its announced arguments are matched
     // against these validated ones and every submission known to produce them (#1197).
+    // One that ended without reaching preflight never validated to anything, so
+    // only the very same arguments make it identical.
     const knownForms: unknown[] = [input];
     for (const call of issued) {
       if (call.outcome !== undefined && call.fingerprint === fingerprint && call.submitted !== undefined) knownForms.push(call.submitted);
@@ -351,7 +354,9 @@ export class NativeToolCallPreflight {
         ? candidate.fingerprint === fingerprint
         : candidate.name === event.name
           && candidate.submitted !== undefined
-          && knownForms.some((form) => couldValidateTo(candidate.submitted, form));
+          && knownForms.some((form) => candidate.executionEnded
+            ? toolCallFingerprint(event.name, candidate.submitted) === toolCallFingerprint(event.name, form)
+            : couldValidateTo(candidate.submitted, form));
     const run = new Set([
       ...matchingRun(issued, identical, index - 1, -1),
       ...matchingRun(issued, identical, index + 1, 1),
@@ -449,10 +454,15 @@ export class NativeToolCallPreflight {
     return { ok: true };
   }
 
-  /** Execution can end during evidence capture, before the audit even starts.
+  /** Execution can end during evidence capture, before the audit even starts, and a
+   * nested call Pi or an earlier guard refused ends without reaching preflight.
    * Remember this on the existing batch record, independently of result status. */
-  noteExecutionEnd(id: string): void {
-    const call = this.membersById.get(id) ?? this.nestedById.get(id);
+  private onExecutionEnd(args: unknown[]): void {
+    const id = eventCallId(args);
+    if (!id) return;
+    const parentToolCallId = eventParentToolCallId(args);
+    const call = this.membersById.get(id) ?? this.nestedById.get(id)
+      ?? (parentToolCallId ? this.nestedCallsByParent.get(parentToolCallId)?.find((candidate) => candidate.id === id) : undefined);
     if (call) call.executionEnded = true;
   }
 
@@ -480,7 +490,7 @@ export class NativeToolCallPreflight {
   ): string {
     // Positions count one caller's calls, and that caller can itself be a nested call.
     const caller = this.nestedById.get(record.parentToolCallId);
-    const location = `nested call ${record.position} (${record.name}) ${caller ? `made by the nested ${caller.name} call` : "in this codemode script"}`;
+    const location = `nested call ${record.position} (${record.name}) ${caller ? `made by nested call ${caller.position} (${caller.name})` : "in this codemode script"}`;
     let lead: string;
     if (record.name === "ShellStart" && cause === "active") {
       const identity = status?.state === "active" && status.identity ? ` ${status.identity}` : "";
@@ -696,8 +706,9 @@ export class NativeToolCallPreflight {
     if (!parentToolCallId || !isNestedChildCallId(id, parentToolCallId)) return;
     if (!this.resolveNestedLineage(parentToolCallId).ok) return;
     const submitted = eventArgs(args);
+    // Copied because a tool can rewrite its announced arguments while Pi prepares it.
     const comparable = toolCallFingerprint(name, submitted) !== undefined;
-    this.nestedCallsIssuedBy(parentToolCallId).push({ id, name, ...(comparable ? { submitted } : {}) });
+    this.nestedCallsIssuedBy(parentToolCallId).push({ id, name, ...(comparable ? { submitted: structuredClone(submitted) } : {}) });
   }
 
   private onToolResult(args: unknown[]): { isError: true } | undefined {
@@ -932,8 +943,9 @@ function matchingRun<T>(calls: readonly T[], matches: (call: T) => boolean, star
  * Whether Pi's validation could turn `submitted` into `target`, both already known
  * to be plain JSON. Pi converts between scalar types, wraps a single value for an
  * array, and drops an optional null; the target's own types stand in for the
- * schema. Two values of the same scalar type never match unless they are equal, so
- * paths `"1"` and `"01"` stay distinct.
+ * schema, so a field that accepts both forms still matches. Two values of the same
+ * scalar type never match unless they are equal: paths `"1"` and `"01"` are
+ * distinct, as are 5 and 5.9 even though an integer field would truncate the latter.
  */
 function couldValidateTo(submitted: unknown, target: unknown): boolean {
   if (Array.isArray(target)) {

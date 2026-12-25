@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import {
   __test as instancesTest,
@@ -3044,8 +3044,15 @@ test("#790 a managed Claude row keeps idle across /resume, and a refused hook en
   }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
 });
 
+/** A refused call waits on timers that do not keep Node alive, and Node 22 cancels a test whose event loop runs dry. */
+function holdEventLoop(t: TestContext): void {
+  const timer = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(timer));
+}
+
 function branchTurnsCase(title: string, platform: NodeJS.Platform): void {
-  test(title, async () => {
+  test(title, async (t) => {
+    holdEventLoop(t);
     const now = 1_000_000;
     const { cleanup } = installWitnessIo(platform);
     instancesTest.setNativeMcpClearClockForTests(() => now);
@@ -3118,7 +3125,8 @@ branchTurnsCase("#790 linux: a /branch keeps idle, settles its turns, and gets f
 branchTurnsCase("#790 win32: a /branch keeps idle, settles its turns, and gets fresh tools without the old conversation's work", "win32");
 
 function branchAdmissionCase(title: string, platform: NodeJS.Platform): void {
-  test(title, async () => {
+  test(title, async (t) => {
+    holdEventLoop(t);
     const now = 1_000_000;
     instancesTest.setNativeMcpClearClockForTests(() => now);
     const end = { reason: "resume", prompt_id: "branch-command", relayStartedAtMs: now - 10 };
@@ -3188,7 +3196,8 @@ function branchAdmissionCase(title: string, platform: NodeJS.Platform): void {
 branchAdmissionCase("#790 linux: a fork is a /branch only right after the bound conversation's own resume end", "linux");
 branchAdmissionCase("#790 win32: a fork is a /branch only right after the bound conversation's own resume end", "win32");
 
-test("#790 win32: a /branch keeps the replay veto on successors refused before the transcript was bound", async () => {
+test("#790 win32: a /branch keeps the replay veto on successors refused before the transcript was bound", async (t) => {
+  holdEventLoop(t);
   const now = 1_000_000;
   instancesTest.setNativeMcpClearClockForTests(() => now);
   try {
@@ -3215,7 +3224,8 @@ test("#790 win32: a /branch keeps the replay veto on successors refused before t
   }
 });
 
-test("#790 a /branch never takes the owner remembered for a proved continuation", async () => {
+test("#790 a /branch never takes the owner remembered for a proved continuation", async (t) => {
+  holdEventLoop(t);
   const now = 1_000_000;
   instancesTest.setNativeMcpClearClockForTests(() => now);
   try {

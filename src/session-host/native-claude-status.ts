@@ -682,13 +682,20 @@ export class NativeClaudeStatusReducer {
     return this.#busy === true ? this.#currentPromptId() : null;
   }
 
-  /** A missed prompt can qualify a pair only for the superseded-turn fence. */
+  /**
+   * A missed prompt can qualify a pair only for the superseded-turn fence. A running
+   * turn's compaction must not name another prompt. At rest, the last prompt's turn is
+   * over and its id constrains nothing: Claude 2.1.358 compacts an idle conversation
+   * under a new id that no prompt hook reported (#1281). A prompt this run missed is
+   * still caught by its own transcript row, not by this id.
+   */
   canMatchCompaction(sessionId: string, promptId: string | null, promptAlreadyMissed = false): boolean {
     const currentPromptId = this.#currentPromptId();
     return sessionId === this.#scope && !this.#scopeClosed && !this.#startupVouched
       && (promptAlreadyMissed
         || (this.#busy !== null && this.#foregroundOrigin !== null && !this.questionBlocksForeground()))
-      && (promptId === null || currentPromptId === null || promptId === currentPromptId);
+      && (promptId === null || currentPromptId === null || promptId === currentPromptId
+        || this.idleForegroundPublished());
   }
 
   /**

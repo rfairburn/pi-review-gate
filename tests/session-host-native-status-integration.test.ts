@@ -1218,6 +1218,49 @@ openingCompactionCase("#770 auto-compaction at the start of a turn, with a promp
 openingCompactionCase("#770 auto-compaction at the start of a turn, with a prompt row written after PreCompact, keeps it running until it settles", "opening", false);
 openingCompactionCase("#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn", "unreported", false);
 
+// Claude 2.1.358 compacts an idle conversation shortly before its prompt cache
+// expires, under a new prompt id that no UserPromptSubmit reported. Its summary row
+// carries that id too, between bookkeeping rows and a closing notice.
+test("#1281 idle compaction under a new prompt id keeps the row idle", async (t) => {
+  const idleRows = compactRow({ type: "pr-link" }) + compactBoundary
+    + compactRow({ ...compactSummary, promptId: "idle-compaction" })
+    + compactRow({ type: "attachment", attachment: { type: "environment" } })
+    + compactRow({ type: "system", subtype: "informational", tag: "compacted_while_away", isMeta: false });
+  for (const variant of ["idle", "missed prompt", "conflicting pair prompt ids", "running turn"] as const) {
+    await t.test(variant, async () => {
+      const harness = await makeHarness();
+      try {
+        const turn = await claudeCompactionTurn(harness, variant !== "running turn");
+        const before = harness.viewsOf(turn.id).length;
+        await turn.pre({ prompt_id: "idle-compaction" });
+        await turn.start({ prompt_id: variant === "conflicting pair prompt ids" ? "another" : "idle-compaction" });
+        if (variant === "conflicting pair prompt ids" || variant === "running turn") {
+          assert.equal(harness.view(turn.id).busy, null, "an unproved compaction carries nothing");
+          return;
+        }
+        assert.equal(harness.view(turn.id).busy, false, "the start hook itself keeps the row idle");
+        appendFileSync(turn.transcript, idleRows + (variant === "missed prompt" ? compactPromptRow : "")
+          + compactRow({ type: "custom-title", customTitle: "Idle compaction read" }));
+        await harness.waitView(turn.id, (view) => view.label === "Idle compaction read", "the compaction rows to be read");
+        if (variant === "missed prompt") {
+          assert.equal(harness.view(turn.id).busy, null, "a prompt the hooks never reported still ends the idle claim");
+          return;
+        }
+        assert.ok(harness.viewsOf(turn.id).slice(before).every((view) => view.busy === false && view.pendingInput === false),
+          "no intermediate published row left idle");
+        assert.deepEqual(harness.view(turn.id).activity, ["Ready"]);
+        await turn.prompt("next");
+        assert.equal(harness.view(turn.id).busy, true);
+        await turn.stop("next");
+        turn.finish("next");
+        await harness.waitView(turn.id, (view) => view.busy === false, "the next turn's terminal witness");
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+});
+
 test("#770 a persisted Stop summary cannot finish an uncorroborated compact carry", async (t) => {
   for (const journal of ["", compactBoundary]) {
     await t.test(journal ? "missing compact summary" : "missing both compact records", async () => {

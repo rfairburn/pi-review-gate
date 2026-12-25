@@ -531,13 +531,13 @@ jobs:
           node scripts/ci/session-host-windows-acceptance.cjs copy-scripts scripts "$root\scripts"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Native PowerShell host support prerequisite for live authority
-        # The live-authority case asserts Pi's builtin powershell only where the
-        # host supports it; a pass through the unsupported branch is not Windows
-        # parity evidence, so this runner must report support.
+        # The live-authority case expects Pi's builtin powershell on every Windows
+        # host without looking for the executable (#811), so this step proves that
+        # the runner really has a PowerShell that Pi's discovery order finds.
         id: live_authority_host_support
         timeout-minutes: 2
         run: >-
-          node -e 'const { probeNativePowerShellHostSupport } = require("./dist-test/src/native-powershell-support.js"); if (probeNativePowerShellHostSupport() !== true) { console.error("native PowerShell host support is required for live-authority Windows evidence"); process.exit(1); } console.log("native PowerShell host support: true");'
+          node -e 'const { findWindowsPowerShell } = require("./dist-test/src/background-shell/shell.js"); if (process.platform !== "win32" || findWindowsPowerShell() === null) { console.error("an installed PowerShell is required for live-authority Windows evidence"); process.exit(1); } console.log("PowerShell found: true");'
       - name: Live-registry native PowerShell authority (installed Pi, staged candidate)
         # The supported-host branch of the #421 live-registry case: Pi's builtin
         # powershell is declared with bash parity and is already active after

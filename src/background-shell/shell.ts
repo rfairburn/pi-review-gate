@@ -459,6 +459,38 @@ export async function selectWindowsPowerShellForJobsAsync(
   return selectWindowsPowerShell51(await findWindowsExecutableAsync("powershell.exe", deps), deps);
 }
 
+/**
+ * selectWindowsPowerShellForJobsAsync that remembers its answer the way Pi's
+ * `cacheShellConfig` does: later calls only check that the selected file still
+ * exists, and look again when it is gone. A failed selection throws and is not
+ * kept, and neither is one made after a lookup timed out, because a slow
+ * `where` may have hidden a preferred PowerShell. A PowerShell installed later
+ * is otherwise adopted by the next selector (session).
+ */
+export function createWindowsJobShellSelector(
+  deps: WindowsPowerShellDiscoveryDeps = {},
+): () => Promise<WindowsShellSelection> {
+  const pathExists = deps.pathExists ?? windowsPathExists;
+  const runWhere = deps.runWhereAsync ?? runWhereAsync;
+  let cached: WindowsShellSelection | undefined;
+  return async () => {
+    if (cached && existsOrFalse(pathExists, cached.executable)) return cached;
+    cached = undefined;
+    const timedOut = new Set<string>();
+    const selection = await selectWindowsPowerShellForJobsAsync({
+      ...deps,
+      runWhereAsync: async (executable, timeoutMs) => {
+        const probe = await runWhere(executable, timeoutMs);
+        if (probe.error?.code === "ETIMEDOUT") timedOut.add(executable);
+        else timedOut.delete(executable);
+        return probe;
+      },
+    });
+    if (timedOut.size === 0) cached = selection;
+    return selection;
+  };
+}
+
 /** Steps 1-2 of the selection order, from the `where pwsh.exe` matches. */
 function selectPowerShell7(pwshMatches: string[], deps: WindowsPowerShellDiscoveryDeps): WindowsShellSelection | null {
   const env = deps.env ?? process.env;

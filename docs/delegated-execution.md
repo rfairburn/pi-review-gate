@@ -1539,6 +1539,9 @@ jobs prefer unpackaged PowerShell 7 (`pwsh.exe`), then Microsoft Store/MSIX
 PowerShell 7, then Windows PowerShell 5.1 (`powershell.exe`). Installations can
 be found on `PATH` or in their standard Windows locations. This ordering is
 specific to background jobs; it does not change Pi's interactive shell discovery.
+The first job in a session looks the shell up, and later jobs reuse it while that
+file exists. A failed or timed-out lookup is not remembered. Start a new session
+to switch to a PowerShell installed after the first job.
 
 Windows jobs use a non-interactive, profile-free shell. Before running the
 command, a watchdog establishes ownership with a Windows Job Object and
@@ -1596,13 +1599,11 @@ authorization: a host that has not registered or authorized `powershell` never
 exposes it, and neither name widens a tool catalog on its own. Wherever both are
 authorized, both start active in the top-level baseline and in a new delegated
 worker's initial-active subset. Pi registers its builtin `powershell` on every
-platform but can run it only on Windows with a PowerShell that its discovery
-chain resolves — `pwsh.exe` or `powershell.exe` on PATH, or one of the standard
-install locations — so review-gate authorizes that builtin only where this host
-contract holds; elsewhere it is withheld from discovery, the baseline, and new
-worker catalogs. See
+platform but can run it only on Windows, so review-gate authorizes that builtin
+on Windows and withholds it elsewhere from discovery, the baseline, and new
+worker catalogs. If a Windows host has no PowerShell, Pi rejects the call. See
 [Native Pi tools](native-pi-tools.md#top-level-authority-comes-from-the-live-registry)
-for how the builtin is identified and when host support is checked.
+for how the builtin is identified.
 
 Each Shell tool result carries structured display metadata (command, job
 lifecycle, log range and drop counts, stdin delivery state) in the result's

@@ -2171,6 +2171,7 @@ test("#1197: a delayed or refused distinct call still separates identical concur
     ["another tool", a, { name: "bar", ...a }],
     ["another number", same({ limit: 5 }, { limit: 5 }), same({ limit: "6" }, { limit: 6 })],
     ["text that is only numerically equal", same({ path: "1" }, { path: "1" }), same({ path: "01" }, { path: "01" })],
+    ["text numerically equal to a submitted number", same({ path: 1 }, { path: "1" }), same({ path: "01" }, { path: "01" })],
     ["a longer array", same({ paths: ["a"] }, { paths: ["a"] }), same({ paths: ["a", "b"] }, { paths: ["a", "b"] })],
     ["an extra argument", same({ path: "a" }, { path: "a" }), same({ path: "a", limit: 1 }, { path: "a", limit: 1 })],
     ["a missing argument", same({ path: "a", limit: 1 }, { path: "a", limit: 1 }), same({ path: "a" }, { path: "a" })],

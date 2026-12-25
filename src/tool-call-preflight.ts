@@ -343,8 +343,9 @@ export class NativeToolCallPreflight {
     // recently considered call comes first. Pi does not expose what a call still
     // awaiting preflight will validate to, so its announced arguments are matched
     // against these validated ones and every submission known to produce them (#1197).
-    // One that ended without reaching preflight never validated to anything, so
-    // only the very same arguments make it identical.
+    // Only the very same arguments count when the call ended without reaching this
+    // guard, or when the known submission needed no conversion of the tool's own:
+    // a submitted 1 that became the path "1" says nothing about "01".
     const knownForms: unknown[] = [input];
     for (const call of issued) {
       if (call.outcome !== undefined && call.fingerprint === fingerprint && call.submitted !== undefined) knownForms.push(call.submitted);
@@ -354,7 +355,7 @@ export class NativeToolCallPreflight {
         ? candidate.fingerprint === fingerprint
         : candidate.name === event.name
           && candidate.submitted !== undefined
-          && knownForms.some((form) => candidate.executionEnded
+          && knownForms.some((form) => candidate.executionEnded || (form !== input && couldValidateTo(form, input))
             ? toolCallFingerprint(event.name, candidate.submitted) === toolCallFingerprint(event.name, form)
             : couldValidateTo(candidate.submitted, form));
     const run = new Set([

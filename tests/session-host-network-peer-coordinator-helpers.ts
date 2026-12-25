@@ -260,6 +260,7 @@ export async function startCoordinator(
 		readonly testHooks?: PeerCoordinatorOptions["testHooks"];
 		readonly log?: SnapshotLog;
 		readonly closeOwnedSession?: PeerCoordinatorOptions["closeOwnedSession"];
+		readonly recoverOwnedSession?: PeerCoordinatorOptions["recoverOwnedSession"];
 		readonly createOwnedSession?: PeerCoordinatorOptions["createOwnedSession"];
 		readonly renameOwnedSession?: PeerCoordinatorOptions["renameOwnedSession"];
 		readonly savedCatalogViewFactory?: PeerCoordinatorOptions["savedCatalogViewFactory"];
@@ -275,6 +276,7 @@ export async function startCoordinator(
 		onIncomingConsentArrival: log.onArrival,
 		...(options.testHooks === undefined ? {} : { testHooks: options.testHooks }),
 		...(options.closeOwnedSession === undefined ? {} : { closeOwnedSession: options.closeOwnedSession }),
+		...(options.recoverOwnedSession === undefined ? {} : { recoverOwnedSession: options.recoverOwnedSession }),
 		...(options.createOwnedSession === undefined ? {} : { createOwnedSession: options.createOwnedSession }),
 		...(options.renameOwnedSession === undefined ? {} : { renameOwnedSession: options.renameOwnedSession }),
 		...(options.savedCatalogViewFactory === undefined

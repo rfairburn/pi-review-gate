@@ -124,6 +124,14 @@ public data class SessionUiState(
     public val startingHarness: SessionBackend?
         get() = harness.takeIf { metadata.lifecycle == RosterLifecycle.STARTING }
 
+    /**
+     * False only for a recovery row (#922) whose owner reports an error and no live
+     * process: there is no terminal to open, so Open terminal is not offered. Every
+     * other row keeps the ordinary rules.
+     */
+    public val terminalOpenable: Boolean
+        get() = metadata.recovery == null || metadata.hasLiveProcess || metadata.lifecycle != RosterLifecycle.ERROR
+
     /** The owner's reported provider label (including Pi), or `null` when unreported. */
     public val providerLabel: String? get() = metadata.backend?.displayLabel
 

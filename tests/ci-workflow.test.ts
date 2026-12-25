@@ -1748,10 +1748,11 @@ test("the complete verification set is the nine real legs and the Windows matrix
 
 test("matrix keeps its fail-closed prerequisites, pins, and deadlines while reused", () => {
   const alpha = readSessionHostWorkflow();
-  // Two original opt-in acceptance steps plus the issue 776 console-attachment
-  // probe; the manifest contract pins which step each opt-in belongs to.
-  assert.equal((alpha.match(/PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: "1"/g) ?? []).length, 3,
-    "both opt-in fail-closed native acceptance steps and the opt-in console-attachment probe must survive the reuse conversion");
+  // Two original opt-in acceptance steps, the issue 776 console-attachment probe,
+  // and the issue 922 Resume acceptance; the manifest contract pins which step
+  // each opt-in belongs to.
+  assert.equal((alpha.match(/PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: "1"/g) ?? []).length, 4,
+    "every opt-in fail-closed native acceptance step and the opt-in console-attachment probe must survive the reuse conversion");
   for (const required of [
     "Real public Windows ConPTY Main acceptance (opt-in, fail-closed)",
     "Real source launcher acceptance (cmd and direct PowerShell, opt-in, fail-closed)",

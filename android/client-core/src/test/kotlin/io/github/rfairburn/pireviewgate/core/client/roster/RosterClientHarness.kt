@@ -304,6 +304,7 @@ internal fun RosterClientHarness.projectionEvents(): List<RosterProjection> =
 
 internal fun RosterClientHarness.lastRequestOf(type: String): String = when (type) {
     "close_request" -> sends.mapNotNull { (it.frame as? RosterFrame.CloseRequest)?.requestId }.last()
+    "recover_request" -> sends.mapNotNull { (it.frame as? RosterFrame.RecoverRequest)?.requestId }.last()
     "create_request" -> sends.mapNotNull { (it.frame as? RosterFrame.CreateRequest)?.requestId }.last()
     "rename_request" -> sends.mapNotNull { (it.frame as? RosterFrame.RenameRequest)?.requestId }.last()
     else -> sends.mapNotNull {

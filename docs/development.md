@@ -19,28 +19,56 @@ contract tests (`tests/ci-workflow.test.ts`,
 matrix contributes, and the repository ruleset that requires them, are confirmed
 from a live run and the live ruleset rather than from these tests.
 
-Windows CI coverage is classified in the checkout-only
-`.github/windows-test-coverage.json` (#776). Every top-level test file that is
-Windows-named, compares a platform value with the Windows platform id, or
-reaches such a comparison through an imported `tests/` support module has an
-entry with a triage class: **a** needs a real Windows runner (named pipes,
-ACLs, ConPTY, `cmd.exe`/PowerShell, Windows paths, or process trees), **b** is
-fully covered on Linux (pure logic or a mocked Windows layer), and **c** is
-POSIX-only (its Windows branches skip by design). Every class **a** file runs
-in a Windows job (Windows launcher, Windows shell, or the session-host alpha
-matrix). Its entry records the expected invocation: the job, a full-file run or
-the exact `--test-name-pattern` values, any required opt-in such as
+### Windows test coverage
+
+Every test case a pull request adds or renames in the Node test suite
+(`tests/*.test.ts`) runs in a Windows job (Windows launcher, Windows shell, or
+the session-host alpha matrix). There are no exceptions; see [Windows tests](../CONTRIBUTING.md#windows-tests).
+
+To add one, run its file in a step of a Windows job and record that run in the
+checkout-only `.github/windows-test-coverage.json`. Prefer running the whole
+file, so later cases in it are covered too. Otherwise list the exact
+`--test-name-pattern` values. An entry records the job, the full-file run or its
+patterns, any required opt-in such as
 `PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST=1`, and required earlier steps.
-Required native cases are bound to their exact test titles.
-`tests/ci-test-platform-manifest.test.ts` (run with the CI workflow contract
-tests) fails when a selected file is unclassified, when a class **a** file loses
-its Windows invocation, when a Windows command adds a skip or only filter,
+Required native cases are bound to their exact titles.
+
+`tests/ci-test-platform-manifest.test.ts` enforces this in the Verify jobs and
+on Windows. On a pull request it compares the tested merge with its base and
+fails when:
+
+- an added or renamed case is not selected by a Windows run;
+- a case starts to skip on Windows, or might;
+- a case that ran on Windows no longer does;
+- a new entry is marked as not running on Windows.
+
+It reads cases and subtests from the source, through shared options, aliases of
+`test`, suites, platform conditions around a declaration, and functions in the
+same file that forward a title. A case with a computed title needs a full-file
+run. A row added to the data a loop generates cases from is a new case. A row is
+known by its key, or by the fields its title uses, or else by its first text;
+rows without a name, and data built by a function, are compared as text. A skip
+it cannot decide counts as a skip, unless it reads an opt-in variable that the
+recorded Windows run sets. Options imported from a helper cannot be decided, so
+write a platform condition in the test file itself. Cases with the same title in
+one suite count as one, and one of them must run on Windows. To check a branch
+locally, build the tests and set `WINDOWS_COVERAGE_BASE` to its merge base with
+`main`.
+
+The same file also fails when a Windows command adds a skip or only filter,
 drops a declared filter or opt-in, changes a pinned prerequisite command, or
-moves behind a job or step condition, and when a required native case is
-renamed or commented out, or when a new case with an inline skip-unless-Windows
-option is left out of a filtered invocation. Other platform-gating idioms still
-require source review. Adding or changing a Windows-sensitive test therefore
-means updating its manifest entry in the same change.
+moves behind a job or step condition, and when a required native case is renamed
+or commented out.
+
+The comparison sees a skip at the first level of a test body, and an early
+return there on Windows without an `assert`. It does not see one deeper inside,
+an early return on a condition it cannot decide, a skip or subtest inside a
+helper function, or cases and rows that come from an imported helper. Those
+still need source review.
+
+Entries have a class. **a** runs on Windows. **b** (Linux only) and **c** (skips
+on Windows) record gaps from before this rule. They can only be removed or
+become **a**, and neither class can be added.
 
 ## Repository layout
 
@@ -147,13 +175,13 @@ commands, including the full CI command with its own diagnostics, do not use
 the wrapper automatically. The POSIX native Main legs allocate their
 strict-policy scratch beside the
 invocation root, never inside it. The opt-in Windows Main, source-launcher,
-reader, network, and console-probe witnesses use `createWindowsHarnessRoot()`
+Resume, reader, network, and console-probe witnesses use `createWindowsHarnessRoot()`
 under checkout-local `node_modules/.winmain/`, which the wrapper does not clean.
-The Windows alpha matrix runs all five, with a separate console-probe step.
-Main and both source-launcher legs retain their witness trees even on success.
+The Windows alpha matrix runs all six, with separate Resume and console-probe
+steps. Main, Resume, and both source-launcher legs retain their witness trees even on success.
 The reader, network, and console-probe teardown hooks remove their trees on
 success and report retained evidence on failure. Setup can fail before a hook
-is registered. A retained Main or launcher tree alone therefore does not
+is registered. A retained Main, Resume, or launcher tree alone therefore does not
 indicate a settlement failure.
 The native external-editor witness keeps its
 edit fixture in its own private temporary root so an interrupted edit cannot

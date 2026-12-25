@@ -867,6 +867,7 @@ test("a restart from a different launch configuration restores the remembered ro
     first.terminal.emitInput(DOWN); // row-2 -> row-3
     assert.equal(first.sidebar?.activeMainOwnerID, "row-2");
     firstManager.exitRow("row-3");
+    await nextTurn(); // the stopped card, now offering Resume, is drawn before Delete
     first.terminal.emitInput(DELETE); // explicit removal of C
     await nextTurn();
     assert.deepEqual(firstManager.views.map((view) => view.workspace), [realpathSync(workspaceA), realpathSync(workspaceB)]);
@@ -1235,6 +1236,7 @@ test("a deliberate activation during a slow restore is never overridden by the l
     assert.equal(harness.sidebar?.activeMainOwnerID, "row-1");
     harness.terminal.emitInput(ALT_LEFT);
     manager.exitRow("row-1");
+    await nextTurn(); // the stopped card, now offering Resume, is drawn before Delete
     harness.terminal.emitInput(DELETE); // explicit removal of the activated row
     await nextTurn();
     assert.equal(harness.sidebar?.activeMainOwnerID, undefined);
@@ -4132,5 +4134,409 @@ test("a remembered Claude title survives a refused restore and returns on the Re
   } finally {
     await shutdown?.();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- #922: exact-slot recovery is one path for every backend. ---
+
+const PI_ID = "conv-ws";
+
+interface RecoveryHost {
+  readonly agentDir: string;
+  readonly workspace: string;
+  readonly harness: Harness;
+  readonly manager: FakeManager;
+  readonly service: OwningHostService;
+  readonly coordinator: PeerCoordinatorOptions;
+  /** Saved conversations the native listing reports; `undefined` makes it fail. */
+  readonly saved: { ids: readonly string[] | undefined; reads: number };
+  step(ms: number): Promise<void>;
+  settle(): Promise<void>;
+  recover(rowId: string, authorized?: () => boolean): Promise<unknown>;
+  slots(): RosterEntry[];
+  select(id: string): void;
+  close(): Promise<void>;
+}
+
+async function recoveryHost(t: TestContext, name: string, setup: {
+  readonly entries: (workspace: string) => readonly RosterEntry[];
+  readonly saved?: readonly string[] | null;
+  readonly prepare?: (manager: FakeManager) => void;
+}): Promise<RecoveryHost> {
+  const root = makeRoot(name);
+  const agentDir = join(root, "agent");
+  const workspacePath = join(root, "ws");
+  [agentDir, workspacePath].forEach((dir) => mkdirSync(dir));
+  const workspace = realpathSync(workspacePath);
+  writeSavedConversation(agentDir, PI_ID, workspace);
+  writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: [...setup.entries(workspace)] });
+  const saved = { ids: setup.saved === null ? undefined : setup.saved ?? [PI_ID], reads: 0 };
+  const peer = new FakePeerCoordinator();
+  let service: OwningHostService | undefined;
+  const harness = createHarness(agentDir, async () => {
+    saved.reads += 1;
+    if (saved.ids === undefined) throw new Error("synthetic listing failure");
+    return catalogFor(agentDir, saved.ids.map((id) => ({ id, cwd: workspace })));
+  }, {}, {
+    nativeCliHosting: restoreHosting(),
+    createPeerCoordinator: (peerOptions) => { peer.options = peerOptions; return peer; },
+    createOwningHostService: (dependencies) => { service = createLocalOwningHostService(dependencies); return service; },
+  });
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const manager = await readyWith(harness, setup.prepare ?? (() => undefined));
+  const settle = async (): Promise<void> => { for (let i = 0; i < 12; i += 1) await nextTurn(); };
+  await settle();
+  assert.ok(service && peer.options);
+  const owner = service;
+  const coordinator = peer.options;
+  return {
+    agentDir, workspace, harness, manager, service: owner, coordinator, saved, settle,
+    step: async (ms) => { clock += ms; t.mock.timers.tick(ms); await settle(); },
+    recover: (rowId, authorized = () => true) => coordinator.recoverOwnedSession!(
+      { hostRunId: owner.readInventorySnapshot()!.hostRunId, rowId }, authorized),
+    slots: () => rememberedSlots(loadedRoster(agentDir)),
+    select: (id) => {
+      if (harness.sidebar?.focus === "main") harness.terminal.emitInput(ALT_LEFT);
+      for (let i = 0; i < 12 && harness.sidebar?.selectedId !== id; i += 1) harness.terminal.emitInput(UP);
+      assert.equal(harness.sidebar?.selectedId, id);
+    },
+    close: async () => {
+      t.mock.timers.reset();
+      try { assert.equal(await quit(harness), 0); } finally { rmSync(root, { recursive: true, force: true }); }
+    },
+  };
+}
+
+const piEntry = (workspace: string): RosterEntry =>
+  ({ slotId: "pi-slot", sessionId: PI_ID, workspace, persistence: "saved", name: `Name ${PI_ID}` });
+const codexEntry = (workspace: string): RosterEntry =>
+  ({ slotId: "codex-slot", workspace, backend: "codex", nativeTargetId: "codex", nativeConversationId: CODEX_UUID });
+
+function recoveryFacts(host: RecoveryHost): unknown[] {
+  const snapshot = host.service.readInventorySnapshot()!;
+  return [...snapshot.rows, ...snapshot.unavailableRows ?? []].map((row) => [row.id, row.rosterSlotId, row.recovery]);
+}
+
+test("#922 Pi left with Ctrl+D stays stopped, is never restarted automatically, and Resume reopens the exact conversation in its slot", async (t) => {
+  const host = await recoveryHost(t, "pi-ctrl-d", { entries: (ws) => [piEntry(ws), codexEntry(ws)] });
+  const { manager, harness } = host;
+  try {
+    assert.deepEqual(recoveryFacts(host).map((fact) => (fact as unknown[])[2]), [undefined, undefined], "a live row offers nothing");
+    manager.exitRow("row-1");
+    const creates = manager.createCallCount;
+    for (let i = 0; i < 12; i += 1) await host.step(5_000);
+    assert.equal(manager.createCallCount, creates, "a proved session that exits is never restarted by itself");
+    const item = harness.sidebar?.items.find((entry) => entry.id === "row-1");
+    assert.equal(item?.lifecycle, "exited");
+    assert.equal(item?.unavailable, undefined, "a stopped session is not an error");
+    assert.equal(item?.retryNativeRestore, true);
+    assert.ok(drawnSidebar(harness.sidebar!).includes("Resume (enter to resume)"));
+    assert.deepEqual(recoveryFacts(host)[0], ["row-1", "pi-slot", "resume"]);
+    host.select("row-1");
+    await nextTurn();
+    harness.terminal.emitInput(ENTER);
+    await host.settle();
+    assert.equal(manager.createCallCount, creates + 1);
+    assert.equal(manager.createOptions.at(-1)?.savedSession?.sessionId, PI_ID, "the exact branded admission, never a fresh session");
+    assert.deepEqual(manager.views.map((view) => view.id), ["row-2", "row-3"], "the old row is replaced, not duplicated");
+    assert.deepEqual(host.slots().map((entry) => [entry.slotId, entry.sessionId]),
+      [["pi-slot", PI_ID], ["codex-slot", undefined]], "same slot, same position");
+    assert.equal(harness.sidebar?.activeMainOwnerID, "row-3", "a deliberate Resume opens the session");
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 a refused Resume keeps the stopped Pi row, its identity, and a truthful reason", async (t) => {
+  const host = await recoveryHost(t, "pi-missing", { entries: (ws) => [piEntry(ws)] });
+  const { manager, harness } = host;
+  try {
+    manager.exitRow("row-1");
+    await host.settle();
+    host.saved.ids = [];
+    host.select("row-1");
+    await nextTurn();
+    harness.terminal.emitInput(ENTER);
+    await host.settle();
+    assert.equal(manager.createCallCount, 1, "nothing is started in its place");
+    assert.deepEqual(manager.views.map((view) => view.id), ["row-1"]);
+    assert.equal(host.slots()[0]?.sessionId, PI_ID);
+    const item = harness.sidebar?.items[0];
+    assert.equal(item?.retryNativeRestore, true, "the action stays offered");
+    assert.deepEqual(item?.activity, ["This conversation is no longer saved to disk; it was not restarted"]);
+    assert.equal(host.service.readInventorySnapshot()?.rows[0]?.recoveryReason,
+      "This conversation is no longer saved to disk; it was not restarted");
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 a Pi restore refused at startup is a retried placeholder that holds up no other row and takes no focus", async (t) => {
+  const host = await recoveryHost(t, "pi-auto", { entries: (ws) => [piEntry(ws), codexEntry(ws)], saved: null });
+  const { manager, harness } = host;
+  try {
+    assert.deepEqual(manager.createOptions.map((option) => option.backend), ["codex"], "the later row starts immediately");
+    assert.deepEqual(recoveryFacts(host).at(-1), ["roster-error:pi-slot", "pi-slot", "retry"]);
+    const focus = [harness.sidebar?.focus, harness.sidebar?.activeMainOwnerID];
+    await host.step(5_000);
+    assert.equal(host.saved.reads, 2, "the refused slot is attempted again");
+    assert.equal(manager.createCallCount, 1);
+    host.saved.ids = [PI_ID];
+    await host.step(5_000);
+    assert.equal(manager.createOptions.at(-1)?.savedSession?.sessionId, PI_ID);
+    assert.equal(manager.createCallCount, 2);
+    assert.deepEqual(harness.sidebar?.items.map((item) => item.id), ["row-2", "row-1"], "the slot keeps its position");
+    assert.deepEqual([harness.sidebar?.focus, harness.sidebar?.activeMainOwnerID], focus);
+    for (let i = 0; i < 9; i += 1) await host.step(5_000);
+    assert.equal(manager.createCallCount, 2, "a proved session ends the automatic attempts");
+    assert.equal(host.service.readInventorySnapshot()?.unavailableRows, undefined);
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 automatic Pi attempts stop at the shared deadline and leave Retry", async (t) => {
+  const host = await recoveryHost(t, "pi-deadline", { entries: (ws) => [piEntry(ws)], saved: null });
+  try {
+    for (let i = 0; i < 14; i += 1) await host.step(5_000);
+    assert.equal(host.saved.reads, 9, "one startup read and eight rechecks inside 45 seconds");
+    assert.deepEqual(recoveryFacts(host), [["roster-error:pi-slot", "pi-slot", "retry"]]);
+    host.saved.ids = [PI_ID];
+    host.select("roster-error:pi-slot");
+    await nextTurn();
+    host.harness.terminal.emitInput(ENTER);
+    await host.settle();
+    assert.equal(host.manager.createOptions.at(-1)?.savedSession?.sessionId, PI_ID);
+    assert.deepEqual(host.slots().map((entry) => entry.slotId), ["pi-slot"]);
+  } finally {
+    await host.close();
+  }
+});
+
+for (const typed of [false, true]) {
+  test(`#922 a restored Pi that exits before reporting its session ${typed ? "after someone typed waits for Retry" : "is retried automatically"}`, async (t) => {
+    const host = await recoveryHost(t, `pi-early-${typed}`, {
+      entries: (ws) => [piEntry(ws)],
+      prepare: (manager) => {
+        manager.neverReportsIdentity = true;
+        (manager as unknown as { receivedUserInput: () => boolean }).receivedUserInput = () => typed;
+      },
+    });
+    const { manager } = host;
+    try {
+      manager.exitRow("row-1");
+      manager.neverReportsIdentity = false;
+      await host.step(5_000);
+      assert.equal(manager.createCallCount, typed ? 1 : 2);
+      if (typed) {
+        assert.deepEqual(recoveryFacts(host), [["row-1", "pi-slot", "retry"]]);
+        assert.deepEqual(await host.recover("row-1"), { kind: "reopened", rowId: "row-2" });
+      }
+      assert.deepEqual(host.slots().map((entry) => [entry.slotId, entry.sessionId]), [["pi-slot", PI_ID]]);
+    } finally {
+      await host.close();
+    }
+  });
+}
+
+test("#922 a refused Codex restore is retried in its slot, a proved exit is not, and a second live row refuses Resume", async (t) => {
+  const host = await recoveryHost(t, "codex-auto", {
+    entries: (ws) => [codexEntry(ws)],
+    prepare: (manager) => { manager.nextNativeLaunchRefused = true; },
+  });
+  const { manager } = host;
+  try {
+    assert.deepEqual(recoveryFacts(host), [["row-1", "codex-slot", "retry"]]);
+    await host.step(5_000);
+    assert.deepEqual(manager.createOptions.map((option) => [option.backend, option.nativeResumeConversationId]),
+      [["codex", CODEX_UUID], ["codex", CODEX_UUID]]);
+    assert.equal(manager.proveNativeConversation("row-2", CODEX_UUID), true);
+    manager.exitRow("row-2");
+    for (let i = 0; i < 9; i += 1) await host.step(5_000);
+    assert.equal(manager.createCallCount, 2);
+    assert.deepEqual(recoveryFacts(host), [["row-2", "codex-slot", "resume"]]);
+    // Another live row of this host already holds that exact conversation.
+    await manager.create({ workspace: host.workspace, backend: "codex" });
+    manager.proveNativeConversation("row-3", CODEX_UUID);
+    assert.deepEqual(await host.recover("row-2"), { kind: "refused" });
+    assert.equal(manager.createCallCount, 3);
+    assert.equal(manager.views.some((view) => view.id === "row-2"), true, "the stopped row is kept");
+    assert.equal(host.service.readInventorySnapshot()?.rows[0]?.recoveryReason,
+      "This Codex conversation is already open in this host");
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 the owner re-decides every paired request, answers one at a time, and never moves its own focus", async (t) => {
+  const host = await recoveryHost(t, "owner-recover", { entries: (ws) => [piEntry(ws), codexEntry(ws)] });
+  const { manager, harness, coordinator } = host;
+  try {
+    const provider = coordinator.recoverOwnedSession!;
+    const hostRunId = host.service.readInventorySnapshot()!.hostRunId;
+    assert.deepEqual(await host.recover("row-1"), { kind: "refused" }, "a live row");
+    assert.deepEqual(await host.recover("row-9"), { kind: "refused" }, "an unknown row");
+    assert.deepEqual(await host.recover("roster-error:pi-slot"), { kind: "refused" }, "a slot that has a row");
+    manager.exitRow("row-1");
+    await host.settle();
+    assert.deepEqual(await provider({ hostRunId: "another-run", rowId: "row-1" }, () => true), { kind: "refused" });
+    assert.deepEqual(await host.recover("row-1", () => false), { kind: "refused" }, "a grant revoked meanwhile");
+    assert.deepEqual(manager.views.map((view) => view.id), ["row-1", "row-2"], "every refusal keeps the row");
+    assert.equal(manager.createCallCount, 2);
+    const focus = [harness.sidebar?.focus, harness.sidebar?.activeMainOwnerID];
+    const first = host.recover("row-1");
+    assert.deepEqual(await host.recover("row-1"), { kind: "busy" });
+    assert.deepEqual(await first, { kind: "reopened", rowId: "row-3" });
+    assert.equal(manager.createCallCount, 3, "one session for two requests");
+    assert.deepEqual([harness.sidebar?.focus, harness.sidebar?.activeMainOwnerID], focus);
+    assert.deepEqual(host.slots().map((entry) => entry.slotId), ["pi-slot", "codex-slot"]);
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 a paired viewer can close a listed session that has no process, which forgets only its slot", async (t) => {
+  const host = await recoveryHost(t, "close-placeholder", { entries: (ws) => [piEntry(ws), codexEntry(ws)], saved: null });
+  try {
+    const hostRunId = host.service.readInventorySnapshot()!.hostRunId;
+    const request = { hostRunId, rowId: "roster-error:pi-slot", confirmed: false };
+    assert.deepEqual(await host.coordinator.closeOwnedSession!(request), { kind: "removed" });
+    assert.deepEqual(await host.coordinator.closeOwnedSession!(request), { kind: "refused" });
+    await host.step(5_000);
+    assert.deepEqual(host.slots().map((entry) => entry.slotId), ["codex-slot"]);
+    assert.equal(host.manager.createCallCount, 1, "and ends its automatic attempts");
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 a Codex conversation another row is still opening is never opened twice", async (t) => {
+  const other = "0199d0f1-2222-7abc-8def-0123456789ab";
+  const host = await recoveryHost(t, "codex-twice", {
+    entries: (ws) => [codexEntry(ws), { ...codexEntry(ws), slotId: "codex-b", nativeConversationId: other }],
+  });
+  const { manager } = host;
+  try {
+    manager.proveNativeConversation("row-1", CODEX_UUID);
+    manager.proveNativeConversation("row-2", other);
+    manager.proveNativeConversation("row-2", CODEX_UUID); // an in-pane /resume
+    manager.exitRow("row-1");
+    manager.exitRow("row-2");
+    let release!: () => void;
+    manager.gateCreateCall = 3;
+    manager.createGate = new Promise((resolve) => { release = resolve; });
+    const first = host.recover("row-1");
+    await host.settle();
+    assert.equal(manager.views.find((view) => view.id === "row-3")?.lifecycle, "starting");
+    assert.deepEqual(await host.recover("row-2"), { kind: "refused" });
+    assert.equal(manager.createCallCount, 3);
+    release();
+    await host.settle();
+    manager.proveNativeConversation("row-3", CODEX_UUID);
+    assert.deepEqual(await first, { kind: "reopened", rowId: "row-3" });
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 two remembered slots of one Codex conversation start it once", async (t) => {
+  const host = await recoveryHost(t, "codex-slots", {
+    entries: (ws) => [codexEntry(ws), { ...codexEntry(ws), slotId: "codex-b" }],
+  });
+  try {
+    host.manager.proveNativeConversation("row-1", CODEX_UUID);
+    host.manager.exitRow("row-1");
+    for (let i = 0; i < 9; i += 1) await host.step(5_000);
+    assert.equal(host.manager.createCallCount, 1, "closing one never lets the other reopen it by itself");
+    assert.deepEqual(host.slots().map((entry) => entry.slotId), ["codex-slot", "codex-b"], "both slots are kept");
+    assert.deepEqual(recoveryFacts(host).map((fact) => (fact as unknown[])[2]), ["resume", "retry"]);
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 a request that starts nothing leaves the automatic attempts running, and one for a replaced row leaves no reason behind", async (t) => {
+  const host = await recoveryHost(t, "auto-kept", { entries: (ws) => [piEntry(ws)], saved: null });
+  const { manager } = host;
+  try {
+    host.saved.ids = [PI_ID];
+    assert.deepEqual(await host.recover("roster-error:pi-slot", () => false), { kind: "refused" });
+    assert.equal(manager.createCallCount, 0);
+    await host.step(5_000);
+    assert.equal(manager.createCallCount, 1, "the background attempt still reopened it");
+    assert.deepEqual(await host.recover("roster-error:pi-slot"), { kind: "refused" }, "a stale card");
+    manager.exitRow("row-1");
+    await host.settle();
+    const row = host.service.readInventorySnapshot()?.rows[0];
+    assert.deepEqual([row?.recovery, row?.recoveryReason], ["resume", undefined]);
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 a session still waiting at a prompt is reported as unknown, and no failure outlives its proof", async (t) => {
+  const host = await recoveryHost(t, "slow-proof", {
+    entries: (ws) => [codexEntry(ws)],
+    prepare: (manager) => { manager.nextNativeLaunchRefused = true; },
+  });
+  const { manager } = host;
+  try {
+    const pending = host.recover("row-1");
+    for (let i = 0; i < 14; i += 1) await host.step(5_000);
+    assert.deepEqual(await pending, { kind: "unknown" });
+    assert.equal(manager.createCallCount, 2, "a live session is never replaced");
+    manager.proveNativeConversation("row-2", CODEX_UUID);
+    manager.exitRow("row-2");
+    await host.settle();
+    const row = host.service.readInventorySnapshot()?.rows[0];
+    assert.deepEqual([row?.id, row?.recovery, row?.recoveryReason], ["row-2", "resume", undefined]);
+  } finally {
+    await host.close();
+  }
+});
+
+test("#922 every Claude restore reason fits the line a paired viewer is sent", async (t) => {
+  for (const problem of ["managed-route-unavailable", "workspace-mismatch", "inventory-unavailable",
+    "inventory-cleanup-unconfirmed", "interactive-session-open"] as const) {
+    const host = await recoveryHost(t, `reason-${problem}`, {
+      entries: (ws) => [{ ...codexEntry(ws), backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID }],
+      prepare: (manager) => { manager.nextNativeLaunchRefused = true; },
+    });
+    try {
+      host.manager.views[0] = { ...host.manager.views[0]!, claudeRestoreProblem: problem };
+      host.manager.onChange?.("row-1");
+      await host.settle();
+      const row = host.service.readInventorySnapshot()!.rows[0]!;
+      assert.equal(row.recovery, "retry");
+      assert.deepEqual(toRemoteSessionMetadata(row, { recovery: true }).activity, [row.recoveryReason], problem);
+    } finally {
+      await host.close();
+      t.mock.reset();
+    }
+  }
+});
+
+test("#922 a session that already exited is a failure even while its process is still settling", async (t) => {
+  const host = await recoveryHost(t, "settling-exit", {
+    entries: (ws) => [codexEntry(ws)],
+    prepare: (manager) => { manager.nextNativeLaunchRefused = true; },
+  });
+  const { manager } = host;
+  try {
+    const pending = host.recover("row-1");
+    await host.settle();
+    manager.views[0] = { ...manager.views[0]!, lifecycle: "exited", hasLiveProcess: true };
+    manager.onChange?.("row-2");
+    await host.step(5_000);
+    assert.deepEqual(await pending, { kind: "failed" });
+    manager.exitRow("row-2");
+    await host.settle();
+    const row = host.service.readInventorySnapshot()?.rows[0];
+    assert.deepEqual([row?.recovery, row?.recoveryReason],
+      ["retry", "Codex did not reopen the saved conversation; the slot was kept"]);
+  } finally {
+    await host.close();
   }
 });

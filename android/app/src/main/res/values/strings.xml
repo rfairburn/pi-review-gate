@@ -68,6 +68,17 @@
     <string name="session_host_context">On %1$s</string>
     <string name="session_slot">Slot %1$s</string>
     <string name="session_error">Owner reported an error: %1$s</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_retry">Retry</string>
+    <string name="session_recovery_resuming">Resuming…</string>
+    <string name="session_recovery_retrying">Retrying…</string>
+    <string name="session_recovery_reopened">%1$s is open again.</string>
+    <string name="session_recovery_failed">%1$s did not reopen. It was kept; its card shows the reason.</string>
+    <string name="session_recovery_refused">The host declined to reopen %1$s. Nothing was attempted.</string>
+    <string name="session_recovery_busy">%1$s is already being reopened.</string>
+    <string name="session_recovery_unknown">No confirmed result for %1$s. Check its card. Nothing was sent again.</string>
+    <string name="session_recovery_stale">%1$s changed or is no longer available. Nothing was sent.</string>
+    <string name="session_recovery_not_sent">The request for %1$s could not be sent. Nothing was attempted.</string>
     <string name="session_no_native">No native conversation reported for this row.</string>
     <string name="session_no_activity">No activity lines reported.</string>
     <string name="session_activity_lines">Activity</string>

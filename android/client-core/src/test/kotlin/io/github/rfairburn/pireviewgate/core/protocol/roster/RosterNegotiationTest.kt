@@ -221,6 +221,7 @@ class RosterNegotiationTest {
                 RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY,
                 RosterWire.CLONE_WORKSPACE_CAPABILITY,
                 RosterWire.CALLBACK_HEALTH_CAPABILITY,
+                RosterWire.RECOVER_CAPABILITY,
             ),
             RosterWire.KNOWN_OPTIONAL_CAPABILITIES,
         )

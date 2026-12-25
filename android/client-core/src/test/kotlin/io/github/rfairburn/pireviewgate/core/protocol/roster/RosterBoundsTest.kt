@@ -51,6 +51,7 @@ class RosterBoundsTest {
             { value -> RosterBounds(maxIdentifierBytes = value) },
             { value -> RosterBounds(helloTimeoutMs = value) },
             { value -> RosterBounds(closeResultTimeoutMs = value) },
+            { value -> RosterBounds(recoverResultTimeoutMs = value) },
         )
         for (builder in builders) {
             assertRefused("zero must be refused", builder, 0L)
@@ -162,6 +163,7 @@ class RosterBoundsTest {
             { value -> RosterBounds(maxIdentifierBytes = value) },
             { value -> RosterBounds(helloTimeoutMs = value) },
             { value -> RosterBounds(closeResultTimeoutMs = value) },
+            { value -> RosterBounds(recoverResultTimeoutMs = value) },
         )
         for (builder in builders) {
             assertRefused("beyond the safe-integer ceiling", builder, MAX_SAFE_INTEGER + 1L)

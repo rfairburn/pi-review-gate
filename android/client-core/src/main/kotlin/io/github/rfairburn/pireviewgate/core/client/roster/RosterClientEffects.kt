@@ -3,6 +3,7 @@ package io.github.rfairburn.pireviewgate.core.client.roster
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerCloseFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerCreateFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerNativeRenameFacts
+import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerRecoverFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerRenameFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerSavedDeleteFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerSavedEntry
@@ -51,6 +52,9 @@ public enum class RosterDeadlineKind {
 
     /** Requester patience for one `close_result`. */
     CLOSE_RESULT,
+
+    /** Requester patience for one `recover_result`. */
+    RECOVER_RESULT,
 
     /** Requester patience for one `create_result`. */
     CREATE_RESULT,
@@ -170,7 +174,7 @@ public enum class RosterNotSentReason {
     /** This endpoint already has that row, that slot, or that operation outstanding. */
     BUSY,
 
-    /** This channel's outstanding-close table has reached its bound. */
+    /** This channel's outstanding close or recover table has reached its bound. */
     ROW_LIMIT,
 
     /** This channel's monotonic attempt scalar is exhausted. */
@@ -201,6 +205,7 @@ public enum class RosterSubscriptionRefusal {
 /** One owner answer, exactly as the owner reported it, with nothing added. */
 public sealed interface RosterOwnerOutcome {
     public data class Close(public val facts: OwnerCloseFacts) : RosterOwnerOutcome
+    public data class Recover(public val facts: OwnerRecoverFacts) : RosterOwnerOutcome
     public data class Create(public val facts: OwnerCreateFacts) : RosterOwnerOutcome
     public data class Rename(public val facts: OwnerRenameFacts) : RosterOwnerOutcome
     public data class NativeRename(public val facts: OwnerNativeRenameFacts) : RosterOwnerOutcome

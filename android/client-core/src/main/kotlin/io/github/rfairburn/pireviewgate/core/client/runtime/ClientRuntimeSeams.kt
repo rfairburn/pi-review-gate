@@ -201,6 +201,7 @@ data class ClientRuntimeConfig(
             RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY,
             RosterWire.CLONE_WORKSPACE_CAPABILITY,
             RosterWire.CALLBACK_HEALTH_CAPABILITY,
+            RosterWire.RECOVER_CAPABILITY,
         )
 
         /**

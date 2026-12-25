@@ -523,6 +523,14 @@ replaces the creation arguments with a fixed marker and omits the destination.
 The session roster still shows the workspace as usual. Partial files may remain,
 and neither a lost reply nor a failed launch implies a rollback.
 
+A negotiated `roster-recover-v1` lets the same authorized peer ask the owner to
+reopen one stopped or unavailable row. The request names only the owner's current
+run and row. The owner re-checks the grant before it starts anything and applies
+its own conversation, workspace, and ownership checks, so a peer cannot choose a
+conversation, path, or command. Such a peer also sees the owner's remembered
+sessions that have no process, and may remove one with the existing Close request.
+It grants nothing that session creation and saved resume did not already grant.
+
 One deliberate local selection may instead display one exact owner row's native
 viewport, on the additive content lane of the same TLS/WSS listener and `/app`
 path, under the same exact TLS-proved peer key, current remembered pin, and

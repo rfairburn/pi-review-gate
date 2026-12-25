@@ -35,6 +35,30 @@ enum class OwnerCloseFacts(val wireName: String) {
     }
 }
 
+/**
+ * The fixed facts one owner recovery (#922) established. None of them changes a row
+ * here: the owner's next complete snapshot is the only thing that does.
+ */
+sealed interface OwnerRecoverFacts {
+    /**
+     * The exact conversation is open again in the same slot. [rowId] is its new
+     * opaque row id; nothing is claimed about focus, selection, or display.
+     */
+    data class Reopened(val rowId: String) : OwnerRecoverFacts
+
+    /** An attempt ran and did not reopen it; the slot and identity were kept. */
+    data object Failed : OwnerRecoverFacts
+
+    /** Nothing was attempted. */
+    data object Refused : OwnerRecoverFacts
+
+    /** An attempt for this row is already running; nothing was queued. */
+    data object Busy : OwnerRecoverFacts
+
+    /** Unobservable: neither success nor failure is established. */
+    data object Unknown : OwnerRecoverFacts
+}
+
 /** The fixed facts one owner create established. */
 sealed interface OwnerCreateFacts {
     /**

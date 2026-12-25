@@ -281,6 +281,7 @@ import {
   type PeerUiTrustedPeer,
 } from "./peer-ui-protocol";
 import { isOwnerSavedWindowFacts, type OwnerSavedWindowFacts } from "./network/peer-saved";
+import { isSavedRowRecovery, type SavedRowRecovery } from "./network/peer-recover";
 import { isNativeNameSelection, isOwnerCodexRenameRowStillCurrent } from "./network/peer-rename";
 import {
   sidebarScrollbarGeometry,
@@ -340,14 +341,12 @@ export interface SidebarItem {
    */
   readonly backend?: SessionBackend;
   /**
-   * #912: present (only ever `true`) exactly when Main itself marked this row as
-   * the EXACT native Claude restore whose previous attempt settled unavailable or
-   * stopped and for which a dedicated Retry can actually be admitted. Main is the
-   * sole authority for that fact; the sidebar never infers it from a label, an
-   * activity phrase, a lifecycle, or its own failure notice. A value other than
-   * `true` is dropped, so an unflagged row — every Pi row, every Codex row, and
-   * every Claude row Main did not mark — keeps its existing behavior byte for
-   * byte.
+   * #912, #922: present (only ever `true`) exactly when Main itself marked this
+   * row, of any backend, as one whose exact saved conversation it can reopen in
+   * the same slot: a restore that settled unavailable, or a session that stopped.
+   * Main is the sole authority for that fact; the sidebar never infers it from a
+   * label, an activity phrase, a lifecycle, or its own failure notice. A value
+   * other than `true` is dropped, and an unflagged row keeps its own behavior.
    */
   readonly retryNativeRestore?: true;
   /**
@@ -585,9 +584,9 @@ export type SidebarAction =
   | { readonly type: "resume-row"; readonly requestId: number; readonly id: string }
   | { readonly type: "resume-row-cancel"; readonly requestId: number }
   /**
-   * #912: one deliberate Retry of the EXACT native Claude restore Main itself
-   * flagged with `retryNativeRestore` after its attempt settled unavailable or
-   * stopped. It names only that row's id and this request id: it is never a
+   * #912, #922: one deliberate Resume or Retry of the EXACT saved conversation
+   * Main itself flagged with `retryNativeRestore` after its row settled
+   * unavailable or stopped. It names only that row's id and this request id: it is never a
    * `select`, never a Pi exited-row `resume-row`, never a create, stop, remove,
    * or quit, and it asks for no focus or activation change. Main owns admission,
    * the fresh exact-conversation proof, and whatever happens to the placeholder —
@@ -602,6 +601,18 @@ export type SidebarAction =
    * `resume-row-cancel`: it cancels no launch, stops nothing, and removes no row.
    */
   | { readonly type: "retry-native-row-cancel"; readonly requestId: number }
+  /**
+   * #922: one deliberate Resume or Retry of a paired host's row that its owner
+   * says it can reopen. The owner performs it in that row's own slot; this side
+   * types nothing into any provider pane and changes no selection until it settles.
+   */
+  | {
+      readonly type: "recover-remote";
+      readonly requestId: number;
+      readonly hostId: string;
+      readonly hostRunId: string;
+      readonly rowId: string;
+    }
   /**
    * Stop an owned live session and remove its row. confirmed:false is a
    * known-idle request the parent revalidates with fresh idle state;
@@ -1469,8 +1480,8 @@ function remoteNativeSessionIdentity(row: SidebarRemoteRosterRow): readonly [str
 /**
  * True when a captured remote card still names the same owner target: the same
  * host, the same exact (or absent) owner run, the same owner row id, the same
- * lifecycle/process observation, the same native-session tuple/epoch, and the
- * same current-vs-stale observation. Display-only facts (activity, counts,
+ * lifecycle/process observation, the same confirmed recovery offer, the same
+ * native-session tuple/epoch, and the same current-vs-stale observation. Display-only facts (activity, counts,
  * error text) are not target identity.
  */
 function sameRemoteEntry(a: SidebarRemoteEntry, b: SidebarRemoteEntry): boolean {
@@ -1482,13 +1493,24 @@ function sameRemoteEntry(a: SidebarRemoteEntry, b: SidebarRemoteEntry): boolean 
     && a.row.id === b.row.id
     && a.row.lifecycle === b.row.lifecycle
     && a.row.hasLiveProcess === b.row.hasLiveProcess
+    && remoteRecoveryOffer(a) === remoteRecoveryOffer(b)
     && JSON.stringify(remoteNativeSessionIdentity(a.row))
       === JSON.stringify(remoteNativeSessionIdentity(b.row));
+}
+
+/**
+ * #922: the recovery a paired card offers: exactly what its owner confirmed, only
+ * on a current observation of one exact run and never on a row with a live process.
+ */
+function remoteRecoveryOffer(remote: SidebarRemoteEntry): SavedRowRecovery | undefined {
+  return remote.rosterState === "current" && remote.hostRunId !== null && remote.row.hasLiveProcess !== true
+    && isSavedRowRecovery(remote.row.recovery) ? remote.row.recovery : undefined;
 }
 
 function remoteEntryActivationIdentity(entryKey: string, remote: SidebarRemoteEntry): readonly unknown[] {
   return [entryKey, "remote", remote.hostId, remote.hostRunId, remote.rosterState,
     remote.hostLabel, remote.relayLabel ?? null, remote.row.id, remote.row.lifecycle, remote.row.hasLiveProcess,
+    remoteRecoveryOffer(remote) ?? null,
     remoteNativeSessionIdentity(remote.row)];
 }
 
@@ -3214,14 +3236,13 @@ function offersClaudeRestoreWait(item: SessionStatusFacts): boolean {
 }
 
 /**
- * #912: the dedicated Retry affordance row drawn on a flagged exact Claude
- * restore. `Retry` leads so truncation in a narrow pane can never hide the offer.
+ * #912: the dedicated Retry affordance row drawn on a flagged exact restore, local
+ * or on a paired card (#922). `Retry` leads so truncation in a narrow pane can never hide the offer.
  */
 const NATIVE_ROW_RETRY_AFFORDANCE = "  Retry (enter to retry)";
 /**
- * #912: the same dedicated action on a flagged proved EXACT Claude row that
- * stopped with no owned live PTY. The operator is attaching to that remembered
- * conversation again, so the row says `Resume`; the emitted action, its pending
+ * #912: the same dedicated action on a flagged proved EXACT row that stopped with
+ * no owned live PTY. The operator is opening that remembered conversation again, so the row says `Resume`; the emitted action, its pending
  * state, its cancellation, and its settlement are identical — only the words.
  */
 const NATIVE_ROW_RESUME_AFFORDANCE = "  Resume (enter to resume)";
@@ -4099,17 +4120,15 @@ function requiresQuitConfirmation(item: SidebarItem): boolean {
 }
 
 /**
- * #912: the ONE eligibility rule for the dedicated exact-Claude-restore Retry.
- * Main is the authority that a row is a genuine exact restore whose attempt
- * settled unavailable or stopped, and it marks exactly those rows. The sidebar's
- * own guard keeps the offer honest about what it may draw and act on: a flagged
- * Pi or Codex row, or a flagged row that is live or starting, keeps its existing
- * behavior exactly, so a mis-set flag can never turn another provider's row into
- * a retry target, make a live row look stopped, or replace a real process.
+ * #912, #922: the ONE eligibility rule for the dedicated exact-slot recovery, the
+ * same for every backend. Main is the authority that a row's exact saved
+ * conversation can be reopened, and it marks exactly those rows. The sidebar's own
+ * guard keeps the offer honest about what it may draw and act on: a flagged row
+ * that is live or starting keeps its existing behavior exactly, so a mis-set flag
+ * can never make a live row look stopped or replace a real process.
  */
 function offersNativeRowRetry(item: SidebarItem): boolean {
   return item.retryNativeRestore === true
-    && item.backend === "claude"
     // Fail closed on an owned process: only a row this host positively reports
     // as holding no live PTY is offered, so the dedicated action can never be
     // aimed at a running session.
@@ -4125,7 +4144,12 @@ function offersNativeRowRetry(item: SidebarItem): boolean {
  * state alone, so a pending request never resizes a card.
  */
 function nativeRowRecoveryWords(item: SidebarItem): { readonly affordance: string; readonly notice: string } {
-  return item.unavailable === true
+  return recoveryWords(item.unavailable === true ? "retry" : "resume");
+}
+
+/** The words of one recovery offer, the same on a local row and a paired card. */
+function recoveryWords(recovery: SavedRowRecovery): { readonly affordance: string; readonly notice: string } {
+  return recovery === "retry"
     ? { affordance: NATIVE_ROW_RETRY_AFFORDANCE, notice: "Retrying this conversation" }
     : { affordance: NATIVE_ROW_RESUME_AFFORDANCE, notice: "Opening this conversation" };
 }
@@ -4382,6 +4406,9 @@ function copyPeerRosterRow(value: unknown): PeerRosterRow | null {
     ...copyStatusSupportFields(source.statusSupport),
     // #822: the owner's degraded callback-delivery state, only when it sent one.
     ...copyCallbackDeliveryFields(source.callbackDelivery),
+    // #922: the recovery its owner confirmed, and the durable slot a recovered row keeps.
+    ...(isSavedRowRecovery(source.recovery) ? { recovery: source.recovery } : {}),
+    ...(displayText(source.rosterSlotId) ? { rosterSlotId: displayText(source.rosterSlotId) } : {}),
     ...(displayNumber(source.exitCode) === undefined ? {} : { exitCode: displayNumber(source.exitCode) }),
     ...(displayText(source.error) === undefined ? {} : { error: displayText(source.error) }),
   };
@@ -5174,10 +5201,14 @@ export class SidebarController {
   private pendingSavedList: { readonly requestId: number } | undefined;
   /** Deliberate saved-open in flight; late results are fenced by requestId. */
   private pendingSavedOpen: { readonly requestId: number } | undefined;
+  /** #922: the one paired-host recovery whose settlement may still open its row here. */
+  private pendingRemoteRecovery:
+    | { readonly requestId: number; readonly hostId: string; readonly hostRunId: string; readonly rowId: string }
+    | undefined;
   /**
    * The ONE outstanding row-recovery intent. `kind: "resume"` is the existing
    * deliberate exited-row restart; `kind: "retry"` (#912) is the dedicated Retry
-   * of one exact flagged Claude restore. Both share this single slot on purpose:
+   * of one exact flagged row. Both share this single slot on purpose:
    * at most one recovery request can be outstanding across the whole roster, so a
    * held key, a second Enter, or a second click can never stack a second request
    * for the same row or race a retry against a resume.
@@ -5519,7 +5550,7 @@ export class SidebarController {
     // outstanding Retry, so it retires that request (and only Retry: the Pi
     // exited-row resume path is unchanged) before focus changes. A later
     // settlement can then never redirect the input the operator just returned.
-    if (this.pendingRowResume?.kind === "retry") this.cancelRowResume();
+    if (this.pendingRowResume?.kind === "retry" || this.pendingRemoteRecovery !== undefined) this.cancelRowResume();
     this.endSessionMoveMode();
     this._focus = "main";
     this.onInvalidate?.();
@@ -6799,7 +6830,28 @@ export class SidebarController {
     }
   }
 
+  /**
+   * #922: settle one paired host's recovery by its own request id. A reopened row
+   * is opened here only while the operator still stands on that request; any later
+   * choice, or leaving the roster, retired it, and the row is then just listed.
+   */
+  settleRemoteRecovery(requestId: number, reopenedRowId: string | undefined, notice?: string): void {
+    const pending = this.pendingRemoteRecovery;
+    if (pending === undefined || pending.requestId !== requestId) return;
+    this.pendingRemoteRecovery = undefined;
+    if (!this._visible) return;
+    this.noticeError = notice === undefined ? undefined : sanitizeBounded(notice, ERROR_TEXT_MAX_CODEPOINTS);
+    if (reopenedRowId === undefined || (this._focus !== "sidebar" && this._focus !== "main")) return;
+    this.selectedEntryKey = this.entries.find((entry) => entry.key === remoteRosterEntryKey(pending.hostId, reopenedRowId))?.key;
+    this.desiredSelectionId = undefined;
+    this._focus = "main";
+    this.emit({ type: "select-remote", hostId: pending.hostId, hostRunId: pending.hostRunId, rowId: reopenedRowId });
+  }
+
   private cancelRowResume(): void {
+    // The owner keeps working on a request already sent; only this side's claim
+    // to open the row when it settles is retired.
+    this.pendingRemoteRecovery = undefined;
     const pending = this.pendingRowResume;
     this.pendingRowResume = undefined;
     if (pending === undefined) return;
@@ -8148,6 +8200,12 @@ export class SidebarController {
     // The Pi exited-row resume path is deliberately untouched.
     if (this.pendingRowResume?.kind === "retry" && this.pendingRowResume.id !== clickedItem?.id) {
       this.cancelRowResume();
+    }
+    // #922: so does a click elsewhere while a paired host's recovery is outstanding.
+    const paired = this.pendingRemoteRecovery;
+    if (paired !== undefined && (target.remote?.hostId !== paired.hostId
+      || target.remote.hostRunId !== paired.hostRunId || target.remote.row.id !== paired.rowId)) {
+      this.pendingRemoteRecovery = undefined;
     }
     this.selectedEntryKey = target.key;
     this.desiredSelectionId = undefined;
@@ -9651,7 +9709,7 @@ export class SidebarController {
       // a stale draw may legitimately stop the focus transition, but it must
       // never leave a request outstanding that can later select over the
       // operator's return command. The Pi exited-row resume path is unchanged.
-      if (this.pendingRowResume?.kind === "retry") this.cancelRowResume();
+      if (this.pendingRowResume?.kind === "retry" || this.pendingRemoteRecovery !== undefined) this.cancelRowResume();
       // A roster-only return never activates a row and is fenced by the exact
       // complete draw just like the existing Alt+Right action.
       if (!this.selectionFitsLastRoster()) return;
@@ -9965,7 +10023,8 @@ export class SidebarController {
       const callback = entry.remote !== undefined && callbackDeliveryOf(entry.remote.row.callbackDelivery) !== undefined ? 1 : 0;
       return (this.collapsedRemoteEntryKeys.has(entry.key)
         ? REMOTE_CARD_COLLAPSED_ROWS
-        : REMOTE_CARD_EXPANDED_ROWS) + callback;
+        : REMOTE_CARD_EXPANDED_ROWS) + callback
+        + (entry.remote !== undefined && remoteRecoveryOffer(entry.remote) !== undefined ? 1 : 0);
     }
     if (entry?.kind !== "item" || entry.item === undefined) {
       return 1;
@@ -10049,6 +10108,22 @@ export class SidebarController {
       const shown = displayed?.kind === "remote" ? displayed : undefined;
       const remote = shown?.remote;
       if (shown === undefined || remote === undefined || !sameSidebarEntry(entry, shown)) return;
+      const recovery = remoteRecoveryOffer(remote);
+      if (recovery !== undefined && remote.hostRunId !== null) {
+        const pending = this.pendingRemoteRecovery;
+        if (pending?.hostId === remote.hostId && pending.rowId === remote.row.id) {
+          this.noticeError = "This conversation is already starting";
+          return;
+        }
+        this.cancelRowResume();
+        this.selectedEntryKey = entry.key;
+        this.desiredSelectionId = undefined;
+        const requestId = this.nextRequestId++;
+        this.pendingRemoteRecovery = { requestId, hostId: remote.hostId, hostRunId: remote.hostRunId, rowId: remote.row.id };
+        this.noticeError = recoveryWords(recovery).notice;
+        this.emit({ type: "recover-remote", ...this.pendingRemoteRecovery });
+        return;
+      }
       this.cancelRowResume();
       this.selectedEntryKey = entry.key;
       this.desiredSelectionId = undefined;
@@ -18330,6 +18405,7 @@ export class SidebarController {
   // --- Entry bookkeeping. ---
 
   private rebuildEntries(): void {
+    const selectedBefore = this.currentEntry()?.remote;
     this.entries = [
       ...this.applySessionOrder([
         ...this.rowStore.map(
@@ -18362,9 +18438,25 @@ export class SidebarController {
         : []),
       { key: ENTRY_QUIT_KEY, kind: "quit" },
     ];
+    this.followRecoveredRemoteSelection(selectedBefore);
     this.pruneVanishedRemoteSelection();
     this.pruneRemoteExpansionMemory();
     this.reconcileSessionMove();
+  }
+
+  /**
+   * #922: an owner that reopens a session replaces its row id but keeps its slot,
+   * so a highlight on that card stays on it, retries included. Only the highlight
+   * moves: activation still needs the card as it was last drawn.
+   */
+  private followRecoveredRemoteSelection(before: SidebarRemoteEntry | undefined): void {
+    const slot = before?.row.rosterSlotId;
+    if (before === undefined || slot === undefined || this.selectedEntryKey === undefined
+      || before.row.hasLiveProcess === true
+      || this.entries.some((entry) => entry.key === this.selectedEntryKey)) return;
+    const matches = this.entries.filter((entry) => entry.remote?.hostId === before.hostId
+      && entry.remote.hostRunId === before.hostRunId && entry.remote.row.rosterSlotId === slot);
+    if (matches.length === 1) this.selectedEntryKey = matches[0]!.key;
   }
 
   /**
@@ -19185,6 +19277,8 @@ export class SidebarController {
     ];
     const callback = this.cardCallbackLine(remote.row.callbackDelivery, cols);
     if (callback !== undefined) lines.push(callback);
+    const recovery = remoteRecoveryOffer(remote);
+    if (recovery !== undefined) lines.push(wrapRow(recoveryWords(recovery).affordance, cols));
     if (!this.collapsedRemoteEntryKeys.has(entry.key)) {
       const activity = renderActivityLines(remote.row.activity, cols);
       while (activity.length < ACTIVITY_LINES_MAX) {

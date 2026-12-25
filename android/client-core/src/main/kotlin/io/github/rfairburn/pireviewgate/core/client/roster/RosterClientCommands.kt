@@ -154,6 +154,19 @@ public data class RosterCloseCommand(
     public val confirmation: RosterUiProof? = null,
 )
 
+/**
+ * Ask this owner to reopen exactly one row it currently offers recovery on (#922).
+ *
+ * It names the run and row only. Which recovery runs, and whether it still can, is the
+ * owner's decision; no conversation, slot, workspace, or recovery word is expressible.
+ */
+public data class RosterRecoverCommand(
+    public val hostRunId: String,
+    public val rowId: String,
+    /** Drawn-row proof. Absent means this endpoint refuses the request as never submitted. */
+    public val proof: RosterSendProof.RowAction? = null,
+)
+
 /** Ask this owner to create one blank child in one run. Rowless: no row, selection, or tuple. */
 public data class RosterCreateCommand(
     public val hostRunId: String,

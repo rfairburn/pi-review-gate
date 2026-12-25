@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Windows CI coverage classification (issue 776). Every Windows-named, Windows-platform-comparing, or helper-delegated top-level test file is classified: triage a = needs a real Windows runner, b = fully covered on Linux (pure or mocked Windows layer), c = POSIX-only (Windows branches skip by design). invocations record the expected effective Windows commands (job, full-file or exact name filters, required opt-in environment, required earlier step ids); nativeCases bind required native cases to exact declared titles. Enforced by tests/ci-test-platform-manifest.test.ts.",
+  "description": "Windows CI coverage (issue 776). Every test case a pull request adds or renames runs in a Windows job, without exceptions (CONTRIBUTING.md). Every Windows-named, Windows-platform-comparing, or helper-delegated top-level test file has an entry: triage a = runs on Windows; b (Linux only) and c (skips on Windows) record gaps from before that rule and cannot be added. invocations record the expected effective Windows commands (job, full-file or exact name filters, required opt-in environment, required earlier step ids); nativeCases bind required native cases to exact declared titles. Enforced by tests/ci-test-platform-manifest.test.ts.",
   "files": {
     "tests/admitted-pi-command.test.ts": {
       "triage": "b",
@@ -449,6 +449,19 @@
     "tests/capture.test.ts": {
       "triage": "c",
       "reason": "Symlink and chmod-race cases skip on win32 (L442, 705, 732, 809, 963)."
+    },
+    "tests/ci-test-platform-manifest.test.ts": {
+      "triage": "a",
+      "reason": "The Windows coverage contract itself, including the comparison of a pull request with its base (#1280).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full",
+          "env": {
+            "WINDOWS_COVERAGE_BASE": "${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}"
+          }
+        }
+      ]
     },
     "tests/claude-daemon-inbox-pipe-send.test.ts": {
       "triage": "a",
@@ -2732,6 +2745,16 @@
         }
       ]
     },
+    "tests/session-host-native-roster-witness.test.ts": {
+      "triage": "a",
+      "reason": "The card parser the Windows ConPTY acceptance relies on, including the Resume or Retry row (#922).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
+    },
     "tests/session-host-native-row-lifecycle.test.ts": {
       "triage": "c",
       "reason": "resolveRowLifecycleRuntimePin (tests/helpers/session-host-native-row-lifecycle.ts:54) skips on win32: the real native row-lifecycle proof needs a POSIX PTY; Windows ConPTY is separate acceptance. The real case is at test L598-601; the other cases are pure renderer/witness checks.",
@@ -2888,6 +2911,22 @@
         }
       ]
     },
+    "tests/session-host-native-windows-row-recovery.test.ts": {
+      "triage": "a",
+      "reason": "Real Main, pinned real Pi and a real ConPTY: Ctrl+D leaves a stopped card, and Resume reopens the same conversation in a new process (#922).",
+      "nativeCases": [
+        "#922 real Pi left with Ctrl+D on Windows stays stopped, and Resume reopens the same conversation in its slot"
+      ],
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full",
+          "env": {
+            "PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST": "1"
+          }
+        }
+      ]
+    },
     "tests/session-host-native-windows-trust.test.ts": {
       "triage": "b",
       "reason": "Synthetic agent-settings writer on the plain filesystem; no Windows mechanism."
@@ -2929,6 +2968,16 @@
       ],
       "nativeCases": [
         "a native create invokes the injected provider once with the exact fields and final re-proof"
+      ]
+    },
+    "tests/session-host-network-peer-coordinator-recover.test.ts": {
+      "triage": "a",
+      "reason": "A paired recovery reaches its owner over loopback TLS under the genuine Windows peer-protection policy (#922).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
       ]
     },
     "tests/session-host-network-peer-coordinator-rename.test.ts": {
@@ -3093,6 +3142,16 @@
         "a live preferences reader keeps the previous document while a later publication replaces it",
         "a peer state publication refuses a substituted destination and never overwrites it",
         "a preferences publication refuses a substituted destination and never overwrites it"
+      ]
+    },
+    "tests/session-host-network-roster-bridge.test.ts": {
+      "triage": "a",
+      "reason": "The roster protocol, including recovery offers and requests, on native Windows (#922).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
       ]
     },
     "tests/session-host-network-selected-content-coordinator.test.ts": {
@@ -3277,9 +3336,29 @@
       "triage": "c",
       "reason": "Real host, executor or paired-TLS acceptance on POSIX; skips on win32."
     },
+    "tests/session-host-remote-row-recovery-ui.test.ts": {
+      "triage": "a",
+      "reason": "The sidebar offers and settles a paired host's Resume or Retry (#922).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
+    },
     "tests/session-host-reporter.test.ts": {
       "triage": "a",
       "reason": "Named-pipe socket path on win32 (L210, 3184, 3319) and a win32 open-flag branch (L4682/L4855).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
+    },
+    "tests/session-host-retry-native-row-ui.test.ts": {
+      "triage": "a",
+      "reason": "The sidebar offers and sends Resume or Retry for every backend (#922).",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -3307,8 +3386,24 @@
       "reason": "The Windows branch only skips a POSIX mode-bit assertion or a symlink case; the rest is portable."
     },
     "tests/session-host-roster-main.test.ts": {
-      "triage": "c",
-      "reason": "The Claude roster restart regression exercises a POSIX launch descriptor and real Unix socket; it skips on Windows."
+      "triage": "a",
+      "reason": "Main restores, resumes and retries saved rows over native Windows paths, roster and session files (#922). Two Claude cases that need a POSIX launch descriptor and a Unix socket still skip there, a gap from before #922.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
+    },
+    "tests/session-host-row-resume-main.test.ts": {
+      "triage": "a",
+      "reason": "Main resumes an exited row in its slot over native Windows paths and session files (#922).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
     },
     "tests/session-host-saved-main-parent-control.test.ts": {
       "triage": "a",

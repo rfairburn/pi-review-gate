@@ -103,6 +103,7 @@ import {
   type RosterBridgeProtocolError,
   type RosterBridgeHelloFrame,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+  ROSTER_BRIDGE_RECOVER_CAPABILITY,
 } from "../src/session-host/network/roster-bridge-protocol";
 import {
   parseRemoteSessionMetadata,
@@ -387,6 +388,7 @@ test("roster-native-v1 is one more optional lane of the same negotiation", () =>
       ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
       ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
       ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+      ROSTER_BRIDGE_RECOVER_CAPABILITY,
     ].sort(),
   );
   assert.ok(!ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES.includes(ROSTER_BRIDGE_REQUIRED_CAPABILITY));

@@ -2704,6 +2704,8 @@ interface ManagedInstance {
 	 * carries the ordinal of the input that established its recipient.
 	 */
 	lastInputOrdinal: number;
+	/** Deliberate keyboard or paste input reached this child, from any surface (#922). */
+	userInputSeen?: true;
 	/**
 	 * The owner-side OPTIONAL native status source of THIS row's current provider
 	 * child (issue #277 native status owner slice): the broker registration issued
@@ -4836,6 +4838,11 @@ function isOwnedDuplicateLaunchError(error: unknown): boolean {
 	return error instanceof Error && error.message.includes("already open in this host");
 }
 
+/** Mouse and focus reports the terminal sends on its own; neither is a user's keystroke. */
+function isPointerOrFocusReport(data: string | Buffer): boolean {
+	return /^(?:\x1b\[(?:[IO]|<[\d;]+[Mm]|M[\s\S]{3}))+$/.test(typeof data === "string" ? data : data.toString("latin1"));
+}
+
 /**
  * Manager of independently owned native session-host instances. See the
  * module documentation for the ownership, isolation, and shutdown rules.
@@ -6538,7 +6545,7 @@ export class InstanceManager {
 		}
 		// The bytes were handed to THIS child, so this surface is now the recipient of
 		// any later copy capture on this incarnation. A refusal above never reaches here.
-		this.#noteHostViewerInput(record, viewer.id, source.sourceToken, "native-cli");
+		this.#noteHostViewerInput(record, viewer.id, source.sourceToken, "native-cli", data);
 		return { status: "submitted" };
 	}
 
@@ -6606,7 +6613,7 @@ export class InstanceManager {
 		}
 		// The bytes were handed to THIS child, so this viewer is now the recipient of
 		// any later copy capture on this row. A refusal above never reaches here.
-		this.#noteHostViewerInput(record, viewer.id, source.sourceToken, scope);
+		this.#noteHostViewerInput(record, viewer.id, source.sourceToken, scope, data);
 		return { status: "submitted" };
 	}
 
@@ -6666,6 +6673,7 @@ export class InstanceManager {
 			return;
 		}
 		record.lastInputOrdinal += 1;
+		if (!isPointerOrFocusReport(data)) record.userInputSeen = true;
 		record.lastInputController = Object.freeze({ kind: "local" as const, ordinal: record.lastInputOrdinal });
 	}
 
@@ -6682,11 +6690,13 @@ export class InstanceManager {
 		viewerId: string,
 		sourceToken: string,
 		scope: HostCopyViewerController["scope"],
+		data: string | Buffer,
 	): void {
 		const pty = record.pty;
 		if (pty === undefined || !this.#hostInputAdmissible(record, pty)) {
 			return;
 		}
+		if (!isPointerOrFocusReport(data)) record.userInputSeen = true;
 		record.lastInputOrdinal += 1;
 		record.lastInputController = Object.freeze({
 			kind: "viewer" as const,
@@ -7901,6 +7911,15 @@ export class InstanceManager {
 		const record = this.#records.get(instanceId);
 		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true
 			&& (record.claudeAttachRouting?.attached !== true || record.claudeAttachMcpProved === true);
+	}
+
+	/**
+	 * Whether anyone typed into this exact row's child, locally or from a viewer.
+	 * The host uses it only to leave a restored row that a user may have closed
+	 * (Ctrl+D, `/quit`) for a deliberate Retry instead of restarting it (#922).
+	 */
+	receivedUserInput(instanceId: string): boolean {
+		return this.#records.get(instanceId)?.userInputSeen === true;
 	}
 
 	/**

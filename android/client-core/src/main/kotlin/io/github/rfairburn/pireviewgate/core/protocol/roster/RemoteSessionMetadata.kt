@@ -81,6 +81,22 @@ data class RemoteCallbackDelivery(
 )
 
 /**
+ * The recovery an owner offers on one row (#922), carried only on a channel that
+ * negotiated [RosterWire.RECOVER_CAPABILITY]. The word is the owner's own: absence
+ * means no recovery is offered, and it is never inferred from a lifecycle, label,
+ * backend, or error text.
+ */
+enum class RemoteRecovery(val wireName: String) {
+    RESUME("resume"),
+    RETRY("retry"),
+    ;
+
+    companion object {
+        fun fromWireName(value: String): RemoteRecovery? = entries.firstOrNull { it.wireName == value }
+    }
+}
+
+/**
  * Display-only roster row for one remote session.
  *
  * @property id Stable row id. Opaque and bounded; data, never a path.
@@ -108,6 +124,8 @@ data class RemoteCallbackDelivery(
  * @property callbackDelivery The owner's degraded callback-delivery state, or
  *   `null` when the row carries none. Unlike the honest-absence fields above, an
  *   explicit wire `null` is a malformed row, never absence.
+ * @property recovery The recovery the owner offers on this row, or `null` when it
+ *   offers none. An explicit wire `null` is a malformed row, never absence.
  */
 data class RemoteSessionMetadata(
     val id: String,
@@ -140,4 +158,9 @@ data class RemoteSessionMetadata(
      * [RosterWire.CALLBACK_HEALTH_CAPABILITY]. Absence is never "callbacks work".
      */
     val callbackDelivery: RemoteCallbackDelivery? = null,
+    /**
+     * The owner's offered recovery (#922), present only on a channel that negotiated
+     * [RosterWire.RECOVER_CAPABILITY]. Absence is "not offered" and is never filled in.
+     */
+    val recovery: RemoteRecovery? = null,
 )

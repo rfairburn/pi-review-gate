@@ -54,7 +54,9 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
@@ -90,6 +92,9 @@ import io.github.rfairburn.pireviewgate.core.client.ui.SessionCardOpenKey
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionDragHover
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionDragItemSpan
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionIdentityIndex
+import io.github.rfairburn.pireviewgate.core.client.ui.SessionRecoveryNotice
+import io.github.rfairburn.pireviewgate.core.client.ui.SessionRecoveryOutcome
+import io.github.rfairburn.pireviewgate.core.client.ui.SessionRecoveryUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionRowKey
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusRole
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusStyle
@@ -101,6 +106,7 @@ import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardAccessibleMove
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardActivityLine
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardBackground
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardCallbacks
+import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardRecovery
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardStatusRoles
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCountStatusRole
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionDragEdgeScroll
@@ -109,6 +115,7 @@ import io.github.rfairburn.pireviewgate.core.client.ui.style
 import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteNativePersistence
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteRecovery
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWire
 import kotlinx.coroutines.flow.collectLatest
@@ -233,6 +240,7 @@ fun SessionsScreen(
         // so drag coordinates, edge scrolling, and hover spans stay measured against
         // the list container alone.
         SessionsHeader(state = state, onIntent = onIntent, dragActive = dragValid)
+        state.recovery.notice?.let { RecoveryNotice(it, onIntent) }
         if (sessions.isEmpty() && emptyHosts.isEmpty()) {
             EmptyMessage(
                 text = stringResource(R.string.sessions_empty_no_hosts),
@@ -257,6 +265,7 @@ fun SessionsScreen(
                     host = state.hostState(row.hostId),
                     orderedRows = sessions,
                     identityIndex = identityIndex,
+                    recoveryState = state.recovery,
                     covered = covered,
                     dragActive = dragValid,
                     isDragSource = dragValid && current?.source == key,
@@ -622,6 +631,7 @@ private fun SessionCard(
     host: HostUiState?,
     orderedRows: List<SessionUiState>,
     identityIndex: SessionIdentityIndex,
+    recoveryState: SessionRecoveryUiState,
     covered: Boolean,
     dragActive: Boolean,
     isDragSource: Boolean,
@@ -750,7 +760,7 @@ private fun SessionCard(
                         }
                     }
                 },
-                enabled = live && row.selectProof != null && !dragActive,
+                enabled = live && row.selectProof != null && row.terminalOpenable && !dragActive,
                 modifier = selectGuard.modifier,
             ) { Text(stringResource(R.string.action_open_terminal)) }
             Box {
@@ -855,7 +865,13 @@ private fun SessionCard(
             // full delivered list stays untouched in the details expansion, which
             // supersedes this line. Nothing is invented for a row that delivered no
             // nonblank line, and nothing is derived from counts, busy, or output.
-            if (!expanded) {
+            //
+            // A Resume or Retry row (#922) states its reason in these lines, so they are drawn whole.
+            if (!expanded && row.metadata.recovery != null) {
+                row.metadata.activity.filter { it.isNotBlank() }.forEach { line ->
+                    Text(text = line, style = MaterialTheme.typography.bodySmall)
+                }
+            } else if (!expanded) {
                 sessionCardActivityLine(row.metadata)?.let { activity ->
                     Text(
                         text = activity,
@@ -870,7 +886,55 @@ private fun SessionCard(
 
             if (expanded) SessionDetails(row)
         }
+
+        // The owner's own offer (#922), outside the drag regions like every other button.
+        // No commit proof is spent: the controller re-checks the row this names.
+        sessionCardRecovery(row, host, recoveryState)?.let { action ->
+            Button(
+                onClick = { onIntent(ClientIntent.RecoverSession(selectTarget)) },
+                enabled = !action.inProgress && !dragActive,
+            ) { Text(recoveryActionText(action.recovery, action.inProgress)) }
+        }
     }
+}
+
+@Composable
+private fun recoveryActionText(recovery: RemoteRecovery, inProgress: Boolean): String = stringResource(
+    when (recovery) {
+        RemoteRecovery.RESUME -> if (inProgress) R.string.session_recovery_resuming else R.string.action_resume
+        RemoteRecovery.RETRY -> if (inProgress) R.string.session_recovery_retrying else R.string.action_retry
+    },
+)
+
+/**
+ * How the last Resume/Retry ended (#922), above the list until dismissed. Announced
+ * politely; it takes no focus and changes no row.
+ */
+@Composable
+private fun RecoveryNotice(notice: SessionRecoveryNotice, onIntent: (ClientIntent) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(recoveryNoticeText(notice.outcome), notice.title),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        TextButton(onClick = { onIntent(ClientIntent.DismissRecoveryNotice) }) {
+            Text(stringResource(R.string.dialog_dismiss))
+        }
+    }
+}
+
+private fun recoveryNoticeText(outcome: SessionRecoveryOutcome): Int = when (outcome) {
+    SessionRecoveryOutcome.REOPENED -> R.string.session_recovery_reopened
+    SessionRecoveryOutcome.FAILED -> R.string.session_recovery_failed
+    SessionRecoveryOutcome.REFUSED -> R.string.session_recovery_refused
+    SessionRecoveryOutcome.BUSY -> R.string.session_recovery_busy
+    SessionRecoveryOutcome.UNKNOWN -> R.string.session_recovery_unknown
+    SessionRecoveryOutcome.STALE -> R.string.session_recovery_stale
+    SessionRecoveryOutcome.NOT_SENT -> R.string.session_recovery_not_sent
 }
 
 /**

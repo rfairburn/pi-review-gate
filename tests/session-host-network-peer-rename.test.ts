@@ -70,6 +70,7 @@ import {
   type RosterBridgeRenameRequestFrame,
   type RosterBridgeRenameResultFrame,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+  ROSTER_BRIDGE_RECOVER_CAPABILITY,
 } from "../src/session-host/network/roster-bridge-protocol";
 
 const REQUEST_KEYS = [
@@ -151,6 +152,7 @@ test("roster-rename-v1 is an optional known capability that never replaces the b
       ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
       ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
       ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+      ROSTER_BRIDGE_RECOVER_CAPABILITY,
     ].sort(),
   );
   assert.ok(!ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES.includes(ROSTER_BRIDGE_REQUIRED_CAPABILITY));

@@ -108,6 +108,8 @@ jobs:
           # Empty except on a reused release call, so checkout keeps its
           # default event commit; a release selects its exact folded commit.
           ref: ${{ inputs.target_sha }}
+          # A pull request's tested merge and the base it was built on.
+          fetch-depth: 2
       - name: Verify exact checkout
         # Fail closed before any test. A reused release call must have checked
         # out exactly inputs.target_sha; every ordinary run must have checked
@@ -273,6 +275,27 @@ jobs:
         env:
           PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: "1"
         run: node --test dist-test/tests/session-host-native-windows-main.test.js dist-test/tests/session-host-native-windows-network.test.js dist-test/tests/session-host-native-windows-conpty-reader.test.js
+      - name: Saved session Resume and Retry (whole files)
+        # Issue #922: Main, the sidebar, and paired hosts over native Windows
+        # paths, files, and loopback TLS. Whole files, so later cases in them
+        # run here too.
+        timeout-minutes: 8
+        run: >-
+          node --test --test-concurrency=4
+          dist-test/tests/session-host-roster-main.test.js
+          dist-test/tests/session-host-row-resume-main.test.js
+          dist-test/tests/session-host-retry-native-row-ui.test.js
+          dist-test/tests/session-host-remote-row-recovery-ui.test.js
+          dist-test/tests/session-host-network-peer-coordinator-recover.test.js
+          dist-test/tests/session-host-network-roster-bridge.test.js
+          dist-test/tests/session-host-native-roster-witness.test.js
+      - name: Real Pi left with Ctrl+D and resumed in its slot (opt-in, fail-closed)
+        # Issue #922: the real Main and the pinned real Pi in a real ConPTY. A
+        # missing prerequisite is a failure once opted in.
+        timeout-minutes: 8
+        env:
+          PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: "1"
+        run: node --test dist-test/tests/session-host-native-windows-row-recovery.test.js
       - name: Real source launcher acceptance (cmd and direct PowerShell, opt-in, fail-closed)
         # Exercises BOTH real shipped source wrappers through the real staged,
         # lockfile-exact, script-free install and build, at least one real
@@ -514,3 +537,11 @@ jobs:
           $env:PI_REVIEW_GATE_CANDIDATE_ENTRY = Join-Path $env:GITHUB_WORKSPACE ".prg-live-authority-candidate\dist\src\index.js"
           node --test --test-name-pattern="manual codemode follows the live registry" dist-test/tests/pi-native-tools-live-authority.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Windows coverage contract
+        # Issue #1280: the same comparison with the pull request's base that the
+        # Verify jobs run, on a Windows checkout. HEAD^1 is that base. It comes
+        # last, so that a refusal hides no other Windows result.
+        timeout-minutes: 3
+        env:
+          WINDOWS_COVERAGE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        run: node --test dist-test/tests/ci-test-platform-manifest.test.js

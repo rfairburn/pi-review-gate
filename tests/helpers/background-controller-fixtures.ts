@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -30,6 +31,17 @@ export async function initGitRepo(
   root: string,
   entries: Record<string, string> = { "base.txt": "base\n" },
 ): Promise<void> {
+  const key = JSON.stringify(entries);
+  const metadata = join(root, ".git");
+  const saved = savedRepositories.get(key);
+  if (saved !== undefined && !existsSync(metadata)) {
+    await writeRepository(metadata, saved);
+    for (const [name, content] of Object.entries(entries)) await writeFile(join(root, name), content, "utf8");
+    // The copied index still describes the first repository's files.
+    if (Object.keys(entries).length > 0) await execFileAsync("git", ["update-index", "-q", "--refresh"], { cwd: root });
+    return;
+  }
+  const fresh = !existsSync(metadata);
   await execFileAsync("git", ["init", "-q"], { cwd: root });
   await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: root });
   await execFileAsync("git", ["config", "user.name", "Test"], { cwd: root });
@@ -40,6 +52,32 @@ export async function initGitRepo(
   if (names.length > 0) {
     await execFileAsync("git", ["add", ...names], { cwd: root });
     await execFileAsync("git", ["commit", "-qm", "base"], { cwd: root });
+  }
+  if (fresh) savedRepositories.set(key, await readRepository(metadata));
+}
+
+/** The first repository built for each set of entries in this test process.
+ *  Later fixtures get their own copy of its bytes, with no shared files. */
+const savedRepositories = new Map<string, SavedEntry[]>();
+type SavedEntry = { path: string; bytes?: Buffer; mode: number };
+
+async function readRepository(directory: string, prefix = ""): Promise<SavedEntry[]> {
+  const saved: SavedEntry[] = [{ path: prefix, mode: 0 }];
+  for (const entry of await readdir(join(directory, prefix), { withFileTypes: true })) {
+    const path = join(prefix, entry.name);
+    if (entry.isDirectory()) saved.push(...await readRepository(directory, path));
+    else if (entry.isFile()) {
+      const file = join(directory, path);
+      saved.push({ path, bytes: await readFile(file), mode: (await stat(file)).mode & 0o777 });
+    } else throw new Error(`the fixture repository holds ${path}, which is neither a plain file nor a directory`);
+  }
+  return saved;
+}
+
+async function writeRepository(directory: string, saved: readonly SavedEntry[]): Promise<void> {
+  for (const { path, bytes, mode } of saved) {
+    if (bytes === undefined) await mkdir(join(directory, path));
+    else await writeFile(join(directory, path), bytes, { mode });
   }
 }
 

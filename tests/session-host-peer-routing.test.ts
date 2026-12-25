@@ -955,6 +955,7 @@ test("revocation, relay opt-out, and connection loss each remove the relayed ori
 	// a fresh load on the RESTORED handle succeeds before the revocation.
 	await c.coordinator.perform({ type: "peer-connect", hostId: cToBHostId });
 	const restored = await waitForRelayReviewOn(a, c);
+	assert.equal(restored.id, relayed.id, "a returning relayed host keeps its id, so its cards keep their places (#1292)");
 	assert.equal(c.coordinator.read().consents.length, 0, "the reconnect asked for no new consent");
 	const loadsBeforeRevoke = provider.calls.length;
 	assert.deepEqual(await a.coordinator.loadRemoteReviewSettings(

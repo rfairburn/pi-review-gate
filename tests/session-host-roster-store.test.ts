@@ -158,7 +158,7 @@ test("malformed, oversized, unsafe, and non-regular rosters are reported truthfu
     assert.equal(readFileSync(path, "utf8"), "{not json");
     assert.equal(opened.state.release(), true);
 
-    writeFileSync(path, JSON.stringify({ version: ROSTER_STORE_VERSION, entries: [], padding: "x".repeat(70 * 1024) }), "utf8");
+    writeFileSync(path, JSON.stringify({ version: ROSTER_STORE_VERSION, entries: [], padding: "x".repeat(MAX_ROSTER_FILE_BYTES) }), "utf8");
     const oversized = readRosterStore(agentDir);
     assert.equal(oversized.status, "unavailable");
     assert.match(oversized.status === "unavailable" ? oversized.reason : "", /exceeds/);
@@ -773,11 +773,11 @@ test("the 64 remembered-slot allowance is local-only and independent of remote p
       entries: [...locals, { slotId: `slot-${MAX_ROSTER_ENTRIES}`, sessionId: `conv-${MAX_ROSTER_ENTRIES}`, workspace: "/ws" }, ...remotes],
     }), undefined);
 
-    // The shared whole-document byte bound is unchanged for a mixed document.
+    // The shared whole-document byte bound also covers remote references.
     mkdirSync(sessionHostStateDir(agentDir), { recursive: true });
     const oversized = {
       version: ROSTER_STORE_VERSION,
-      entries: Array.from({ length: 400 }, (_unused, index) => ({
+      entries: Array.from({ length: 5_000 }, (_unused, index) => ({
         kind: "remote" as const,
         hostId: `host-${index}`,
         owner: { kind: "slot" as const, id: `owner-slot-${index}-${"x".repeat(200)}` },
@@ -787,7 +787,7 @@ test("the 64 remembered-slot allowance is local-only and independent of remote p
     const refused = readRosterStore(agentDir);
     assert.equal(refused.status, "unavailable");
     assert.match(refused.status === "unavailable" ? refused.reason : "", /exceeds the .* supported size/);
-    assert.deepEqual(JSON.parse(readFileSync(rosterStorePath(agentDir), "utf8")).entries.length, 400,
+    assert.deepEqual(JSON.parse(readFileSync(rosterStorePath(agentDir), "utf8")).entries.length, 5_000,
       "an oversized document is left exactly as it was found");
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1071,16 +1071,19 @@ test("bounded Claude titles have their own allowance and never block a roster th
   const agentDir = join(root, "agent");
   mkdirSync(agentDir);
   try {
-    // The supported 64 local slots with long workspaces nearly fill the shared bound
-    // on their own; maximal four-byte titles on every slot would overflow it.
+    // The supported 64 local slots beside many remote placements nearly fill the
+    // shared bound; maximal four-byte titles on every slot would overflow it.
     const title = "\u{1F600}".repeat(MAX_NATIVE_SESSION_NAME_LENGTH);
     assert.equal(Buffer.byteLength(title, "utf8"), MAX_NATIVE_SESSION_NAME_LENGTH * 4);
     const workspace = `/${"w".repeat(780)}`;
+    const remotes = (hostIdLength: number): StoredRoster["entries"] => Array.from({ length: 5_000 }, (_unused, index) => ({
+      kind: "remote" as const, hostId: "h".repeat(hostIdLength), owner: { kind: "slot" as const, id: `slot-${String(index).padStart(4, "0")}` },
+    }));
     const uuid = (index: number): string => `${NATIVE_UUID.slice(0, -4)}${index.toString(16).padStart(4, "0")}`;
     const entries: RosterEntry[] = Array.from({ length: MAX_ROSTER_ENTRIES }, (_, index) => ({
       slotId: `slot-${index}`, workspace, backend: "claude", nativeTargetId: "claude", nativeConversationId: uuid(index), claudeTitle: title,
     }));
-    const full: StoredRoster = { version: ROSTER_STORE_VERSION, entries };
+    const full: StoredRoster = { version: ROSTER_STORE_VERSION, entries: [...entries, ...remotes(122)] };
     const untitled = (roster: StoredRoster): StoredRoster => ({ ...roster, entries: roster.entries.map((entry) => {
       if (!isLocalRosterEntry(entry)) return entry;
       const { claudeTitle: _omitted, ...rest } = entry;
@@ -1094,8 +1097,8 @@ test("bounded Claude titles have their own allowance and never block a roster th
     assert.deepEqual(readRosterStore(agentDir), { status: "loaded", roster: full });
 
     // A later identity change on a titled slot is still published, with every other title kept.
-    const moved: StoredRoster = { ...full, entries: entries.map((entry, index) => {
-      if (index !== 0) return entry;
+    const moved: StoredRoster = { ...full, entries: full.entries.map((entry, index) => {
+      if (index !== 0 || !isLocalRosterEntry(entry)) return entry;
       const { claudeTitle: _oldTitle, ...identity } = entry;
       return { ...identity, nativeConversationId: LATER_NATIVE_UUID };
     }) };
@@ -1103,8 +1106,7 @@ test("bounded Claude titles have their own allowance and never block a roster th
     assert.deepEqual(readRosterStore(agentDir), { status: "loaded", roster: moved });
 
     // Titles never subsidize other data: a titleless body over the base budget is still refused.
-    const padded: StoredRoster = { ...full, entries: untitled(full).entries.map((entry) => isLocalRosterEntry(entry)
-      ? { ...entry, workspace: `/${"w".repeat(1100)}` } : entry) };
+    const padded: StoredRoster = { ...full, entries: [...untitled(full).entries.slice(0, MAX_ROSTER_ENTRIES), ...remotes(128)] };
     assert.ok(bytes(padded) > MAX_ROSTER_FILE_BYTES);
     assert.throws(() => writeRosterStore(agentDir, padded), "the unchanged base bound still refuses other data");
     assert.throws(() => writeRosterStore(agentDir, { ...padded, entries: padded.entries.map((entry) => isLocalRosterEntry(entry)

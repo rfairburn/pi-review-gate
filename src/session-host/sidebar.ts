@@ -7348,6 +7348,12 @@ export class SidebarController {
     this.noticeError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
   }
 
+  /** Replaces or clears one {@link showError} notice, only while it is still the one shown. */
+  updateError(shown: string, next: string | undefined): void {
+    if (this.noticeError !== sanitizeBounded(shown, ERROR_TEXT_MAX_CODEPOINTS)) return;
+    this.noticeError = next === undefined ? undefined : sanitizeBounded(next, ERROR_TEXT_MAX_CODEPOINTS);
+  }
+
   /**
    * Capture the immutable draw-derived hit maps for one render. Main retains
    * this token beside the composed frame until the frame writer settles it;

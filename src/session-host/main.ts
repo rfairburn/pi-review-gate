@@ -182,8 +182,8 @@ import {
   type SidebarAppearance,
 } from "./sidebar-theme";
 import {
-  MAX_ROSTER_ENTRIES,
   ROSTER_STORE_VERSION,
+  fitRosterToLimits,
   isLocalRosterEntry,
   isValidRosterName,
   isValidRosterRemoteHostId,
@@ -193,10 +193,12 @@ import {
   sessionHostStateDir,
   type HostStateHandle,
   type HostStateOpenResult,
+  type RosterOmissions,
   type StoredRoster,
   type StoredRosterEntry,
 } from "./roster-store";
 import { pruneNativeManagedAssociations } from "./native-managed-association-store";
+import { isRoutedPeerHostId } from "./peer-destination-id";
 import {
   PresentationRoster,
   type PresentationIdentity,
@@ -337,7 +339,27 @@ const ROSTER_UNAVAILABLE_MESSAGE = "That remembered conversation is unavailable;
 const LOCAL_VIEW_DETACHED_MESSAGE = "No session is displayed. Every session keeps running; press enter on a row to display it.";
 const NO_LOCAL_VIEW_MESSAGE = "No session is displayed already; press enter on a row to display it";
 const ROSTER_SAVE_FAILURE_MESSAGE = "The session roster could not be saved; these rows will not be restored after a restart";
-const ROSTER_OVERFLOW_MESSAGE = "The session roster is larger than this host can save; the saved roster was left unchanged";
+/** #1292: what the full roster left out, for the sidebar notice. */
+function rosterLimitMessage(omissions: RosterOmissions): string {
+  const entries = (count: number, kind: string): string => `${count} ${kind} ${count === 1 ? "entry" : "entries"}`;
+  const omitted = [
+    ...(omissions.active === 0 ? [] : [entries(omissions.active, "active")]),
+    ...(omissions.inactive === 0 ? [] : [entries(omissions.inactive, "inactive")]),
+  ].join(" and ");
+  return `The saved session roster is full: ${omitted} will not be restored after a restart. Remove sessions you no longer need`;
+}
+/**
+ * How long a paired host must keep one roster current before a remembered card it
+ * does not list counts as gone (#1292). A host that just started lists its sessions
+ * one by one as it restores them, so an early roster is no proof.
+ */
+const REMOTE_ROSTER_SETTLE_MS = 15 * 60_000;
+/** Days an absent remote card keeps its position after its owner last listed it (#1292). */
+const REMOTE_PLACEMENT_EXPIRY_DAYS = 30;
+/** Today, in whole days since the Unix epoch. */
+function currentDay(): number {
+  return Math.floor(Date.now() / 86_400_000);
+}
 /**
  * Fixed notice for one reorder this host could not revalidate. A refused move
  * changes nothing: the roster keeps the order it had, every card stays live, and
@@ -2053,7 +2075,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let rosterPruneGeneration = 0;
   let lastPrunedSlotMembership: string | undefined;
   let rosterSaveFailureNoted = false;
-  let rosterOverflowNoted = false;
+  /** What the last roster save left out at the size limits (#1292); undefined when everything fits. */
+  let rosterOmissions: RosterOmissions | undefined;
+  /** Since when each paired host's CURRENT run has been continuously current here (#1292). */
+  const remoteRosterCurrentSince = new Map<string, { readonly hostRunId: string; readonly since: number }>();
+  /** The day each remembered remote card was last listed by its current owner, by identity key (#1292). */
+  const remoteLastSeenDays = new Map<string, number>();
+  /** When this run first checked for expired remote cards on the current day (#1292). */
+  let expiryWait: { readonly day: number; readonly since: number } | undefined;
   let rosterProblemNoted = false;
   let restoreAbort: AbortController | undefined;
   // Every deliberate sidebar action (activation, removal, stop, navigation
@@ -2863,13 +2892,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // unchanged either way, because the sidebar's own order projection already
     // places an identity the canonical sequence does not name yet in the
     // snapshot's source order, after the ordered cards and before the actions.
-    const rememberedNewPosition = observeRemotePresentationIdentities(snapshot);
-    // A first-observed remote position is a roster change exactly like a local
+    const positionsChanged = observeRemotePresentationIdentities(snapshot, previousSnapshot);
+    // A new or forgotten remote position is a roster change exactly like a local
     // row create or a committed reorder: it is published once through the same
     // honest persistence path (bounded notice on failure, the previously
     // published document untouched, and no claim that an order was saved when
-    // the write was refused). An unchanged observation writes nothing.
-    if (rememberedNewPosition) persistRoster();
+    // the write was refused). An unchanged observation writes nothing. A full
+    // roster is fitted again, because which cards are active may have changed.
+    if (positionsChanged || rosterOmissions !== undefined) persistRoster();
     // A reminder this host can positively see no longer applies is dropped here;
     // nothing is opened, retried, or confirmed by this reconciliation.
     reconcileRemoteCloseMarkers(snapshot);
@@ -3466,10 +3496,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // header only while no sidebar pane is drawn to carry it, so an ordinary
         // wide layout still shows it in the roster exactly like every other
         // sidebar notice.
-        const diagnosticsHeaderNotice = terminalDiagnosticsHeaderNotice(diagnosticsWarning.view());
+        // A full roster (#1292) goes first: unlike diagnostics, it has no roster
+        // entry of its own to stay visible in.
+        const persistentHeaderNotice = rosterOmissions !== undefined
+          ? `! Session roster full: ${rosterOmissions.active + rosterOmissions.inactive} not saved`
+          : terminalDiagnosticsHeaderNotice(diagnosticsWarning.view());
         const headerNotice = remoteInputNotice !== undefined && currentLayout.sidebar === undefined
           ? remoteInputNotice
-          : diagnosticsHeaderNotice;
+          : persistentHeaderNotice;
         const composed = composeHostFrame(currentLayout, {
           main: mainFrame,
           sidebar: sidebarFrame,
@@ -4334,20 +4368,64 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   }
 
   /**
-   * First observation of every remote card the given snapshot shows, in arrival
-   * (source) order, called only AFTER the sidebar accepted that same snapshot, so
+   * Bring the canonical sequence up to date with the remote cards the given
+   * snapshot shows, called only AFTER the sidebar accepted that same snapshot, so
    * a rebuild the sidebar refused never spends the first observation of an
-   * identity the next accepted snapshot still shows. A previously observed
-   * identity is never re-appended, moved, or reordered by a matching return, and
-   * a card this snapshot does not show keeps its remembered position: nothing
-   * here invents a placeholder, removes a stale identity, expires anything, or
-   * copies any remote session fact into this host's roster. Returns whether any
-   * NEW position entered the canonical sequence, which is a roster change like
-   * any other and is therefore published through the existing persistence path.
+   * identity the next accepted snapshot still shows. New identities append in
+   * arrival (source) order; an already observed one is never re-appended, moved,
+   * or reordered.
+   *
+   * An absent card keeps its position until its session is known to be gone
+   * (#1292): losing a host, or restarting either side, proves nothing. It is gone
+   * when
+   * - its host is neither listed, nor saved, nor one that can return under the
+   *   same id through another host;
+   * - its host is current and the card names an owner run and row, which a later
+   *   roster can never bring back;
+   * - its host is current and dropped the card within the run that listed it; or
+   * - its host has been current for {@link REMOTE_ROSTER_SETTLE_MS} without it.
+   *
+   * One whose host never returns expires instead ({@link forgetExpiredPlacements}).
+   * Returns whether any position was added or forgotten.
    */
-  function observeRemotePresentationIdentities(snapshot: PeerUiSnapshot | undefined): boolean {
-    let rememberedAny = false;
-    for (const host of snapshot?.hosts ?? []) {
+  function observeRemotePresentationIdentities(snapshot: PeerUiSnapshot, previous: PeerUiSnapshot | undefined): boolean {
+    const hosts = snapshot.hosts;
+    // `null` means the saved destinations are not loaded: nothing is known yet.
+    if (hosts === null) return false;
+    let changed = false;
+    const now = performance.now();
+    const currentRuns = new Map<string, { readonly hostRunId: string; readonly settled: boolean }>();
+    for (const host of hosts) {
+      const hostRunId = observedRosterRunId(host);
+      if (host.roster.state !== "current" || host.roster.rows === null || hostRunId === null) continue;
+      let current = remoteRosterCurrentSince.get(host.id);
+      if (current?.hostRunId !== hostRunId) {
+        current = { hostRunId, since: now };
+        remoteRosterCurrentSince.set(host.id, current);
+      }
+      currentRuns.set(host.id, { hostRunId, settled: now - current.since >= REMOTE_ROSTER_SETTLE_MS });
+    }
+    for (const hostId of [...remoteRosterCurrentSince.keys()]) {
+      if (!currentRuns.has(hostId)) remoteRosterCurrentSince.delete(hostId);
+    }
+    const known = new Set([...hosts, ...(snapshot.savedHosts ?? [])].map((host) => host.id));
+    const listed = listedRemoteCards(snapshot);
+    const listedBefore = listedRemoteCards(previous);
+    for (const entry of roster.entries()) {
+      if (entry.kind !== "remote") continue;
+      const { hostId, owner } = entry.identity;
+      const key = presentationIdentityKeyOf(entry.identity);
+      if (listed.has(key)) continue;
+      const current = currentRuns.get(hostId);
+      const gone = current === undefined
+        ? !known.has(hostId) && !isRoutedPeerHostId(hostId)
+        : owner.kind === "runtime" || current.settled || listedBefore.get(key)?.hostRunId === current.hostRunId;
+      if (!gone) continue;
+      roster.deleteRemote(entry.identity);
+      remoteLastSeenDays.delete(key);
+      changed = true;
+    }
+    for (const host of hosts) {
       const rows = host.roster.rows;
       // `null` means no complete observation: not an empty roster, and no
       // evidence about any identity this host already remembers.
@@ -4355,10 +4433,85 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       const hostRunId = observedRosterRunId(host);
       for (const row of rows) {
         const identity = remoteIdentityForRemoteRow(host.id, hostRunId, row);
-        if (identity !== undefined && roster.rememberRemote(identity)) rememberedAny = true;
+        if (identity === undefined) continue;
+        if (roster.rememberRemote(identity)) changed = true;
+        // At most one write a day: only the day is kept.
+        const key = presentationIdentityKeyOf(identity);
+        const today = currentDay();
+        if (host.roster.state === "current" && (remoteLastSeenDays.get(key) ?? -1) < today) {
+          remoteLastSeenDays.set(key, today);
+          changed = true;
+        }
       }
     }
-    return rememberedAny;
+    // Checked on every snapshot: on a viewer with no session of its own, nothing
+    // else would check again once the day's wait is over.
+    return forgetExpiredPlacements() || changed;
+  }
+
+  /**
+   * Forget every absent remote card its owner has not listed for
+   * {@link REMOTE_PLACEMENT_EXPIRY_DAYS}. Each day starts with time for paired hosts
+   * to reconnect, so a viewer that was itself closed or asleep for that long, or
+   * whose clock was just corrected, loses nothing. Returns whether any was forgotten.
+   */
+  function forgetExpiredPlacements(): boolean {
+    if ((peerUiSnapshot?.hosts ?? null) === null) return false;
+    const now = performance.now();
+    const today = currentDay();
+    if (expiryWait?.day !== today) expiryWait = { day: today, since: now };
+    if (now - expiryWait.since < REMOTE_ROSTER_SETTLE_MS) return false;
+    let changed = false;
+    const oldest = today - REMOTE_PLACEMENT_EXPIRY_DAYS;
+    let listed: ReturnType<typeof listedRemoteCards> | undefined;
+    for (const entry of roster.entries()) {
+      if (entry.kind !== "remote") continue;
+      const key = presentationIdentityKeyOf(entry.identity);
+      if ((remoteLastSeenDays.get(key) ?? oldest) >= oldest) continue;
+      listed ??= listedRemoteCards(peerUiSnapshot);
+      if (listed.has(key)) continue;
+      roster.deleteRemote(entry.identity);
+      remoteLastSeenDays.delete(key);
+      changed = true;
+    }
+    return changed;
+  }
+
+  /**
+   * Every remote card one snapshot lists, by presentation identity: the owner run
+   * it was observed in, and whether it is active (its owner is current and its
+   * session has not ended). Derived on each read and never stored.
+   */
+  function listedRemoteCards(snapshot: PeerUiSnapshot | undefined): Map<string, { readonly hostRunId: string | null; readonly active: boolean }> {
+    const listed = new Map<string, { readonly hostRunId: string | null; readonly active: boolean }>();
+    for (const host of snapshot?.hosts ?? []) {
+      const hostRunId = observedRosterRunId(host);
+      for (const row of host.roster.rows ?? []) {
+        const identity = remoteIdentityForRemoteRow(host.id, hostRunId, row);
+        if (identity === undefined) continue;
+        const key = presentationIdentityKeyOf(identity);
+        const active = listed.get(key)?.active === true || (host.roster.state !== "stale" && !rowEnded(row));
+        listed.set(key, { hostRunId, active });
+      }
+    }
+    return listed;
+  }
+
+  /** Whether one local or remote row's session has ended, rather than starting or running. */
+  function rowEnded(row: { readonly hasLiveProcess: boolean; readonly lifecycle: string }): boolean {
+    return !row.hasLiveProcess && (row.lifecycle === "exited" || row.lifecycle === "error");
+  }
+
+  /**
+   * Whether one remembered local slot has no running session: its row ended, or
+   * its conversation could not be restored. A slot still awaiting its restore
+   * attempt, or being resumed or retried, is active.
+   */
+  function localSlotInactive(record: RosterRecord): boolean {
+    if (rowResumeTasks.has(record.rowId ?? rosterErrorItemId(record.slotId))) return false;
+    if (record.rowId === undefined) return record.unavailableReason !== undefined;
+    const view = views.find((candidate) => candidate.id === record.rowId);
+    return view !== undefined && rowEnded(view);
   }
 
   /**
@@ -4501,26 +4654,32 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    * nothing else. A local slot with no authenticated conversation id or no known
    * workspace is still persisted (it can only ever restore as an unavailable
    * error entry), and a display-only name outside the native bound is dropped
-   * rather than making the whole roster unpublishable. Undefined when the local
-   * roster exceeds the publishable bound, in which case the published roster is
-   * left exactly as it was.
+   * rather than making the whole roster unpublishable. `inactive` names the
+   * entries to leave out first if the roster is too large.
    */
-  function buildRosterProjection(): StoredRoster | undefined {
+  function buildRosterProjection(): {
+    readonly roster: StoredRoster;
+    readonly inactive: ReadonlySet<StoredRosterEntry>;
+  } {
     const entries: StoredRosterEntry[] = [];
-    let localEntries = 0;
+    const inactive = new Set<StoredRosterEntry>();
+    const remoteCards = listedRemoteCards(peerUiSnapshot);
     for (const entry of roster.entries()) {
       if (entry.kind === "remote") {
-        entries.push({
+        const key = presentationIdentityKeyOf(entry.identity);
+        const lastSeenDay = remoteLastSeenDays.get(key);
+        const placement: StoredRosterEntry = {
           kind: "remote",
           hostId: entry.identity.hostId,
           owner: { kind: entry.identity.owner.kind, id: entry.identity.owner.id },
-        });
+          ...(lastSeenDay === undefined ? {} : { lastSeenDay }),
+        };
+        entries.push(placement);
+        if (remoteCards.get(key)?.active !== true) inactive.add(placement);
         continue;
       }
-      if (localEntries >= MAX_ROSTER_ENTRIES) return undefined;
-      localEntries += 1;
       const record = entry.record;
-      entries.push({
+      const slot: StoredRosterEntry = {
         slotId: record.slotId,
         ...(record.sessionId !== undefined && isValidNativeSessionId(record.sessionId)
           ? { sessionId: record.sessionId } : {}),
@@ -4543,25 +4702,48 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
           && isNativeCliTargetId(record.nativeTargetId)
           && record.claudeTitle !== undefined && isValidRosterName(record.claudeTitle)
           ? { claudeTitle: record.claudeTitle } : {}),
-      });
+      };
+      entries.push(slot);
+      if (localSlotInactive(record)) inactive.add(slot);
     }
     const localId = localActiveId();
     const activeSlotId = localId !== undefined ? rowSlots.get(localId) : rememberedActiveSlot;
     const active = activeSlotId !== undefined && entries.some((entry) => isLocalRosterEntry(entry) && entry.slotId === activeSlotId)
       ? { activeSlotId }
       : {};
-    return { version: ROSTER_STORE_VERSION, entries, ...active };
+    return { roster: { version: ROSTER_STORE_VERSION, entries, ...active }, inactive };
+  }
+
+  /**
+   * Announce a full roster (#1292). The header notice stays for as long as
+   * anything is left out; the bell and the sidebar notice repeat each time more is.
+   */
+  function noteRosterOmissions(omissions: RosterOmissions): void {
+    const before = rosterOmissions ?? { inactive: 0, active: 0 };
+    if (before.active === omissions.active && before.inactive === omissions.inactive) return;
+    const total = omissions.active + omissions.inactive;
+    rosterOmissions = total === 0 ? undefined : omissions;
+    if (omissions.active > before.active || total > before.active + before.inactive) {
+      sidebar?.showError(rosterLimitMessage(omissions));
+      if (terminalStarted && terminal && peerUiSnapshot?.settings?.bellEnabled !== false) {
+        try { terminal.write("\x07"); } catch { /* Best-effort attempt only; the notices remain. */ }
+      }
+    } else {
+      sidebar?.updateError(rosterLimitMessage(before), total === 0 ? undefined : rosterLimitMessage(omissions));
+    }
+    scheduleRedraw();
   }
 
 /**
  * What one roster publication attempt achieved. Only `"persisted"` and
- * `"unchanged"` mean the current state is on disk; every other member means the
- * in-memory roster moved ahead of what a restart can restore.
+ * `"unchanged"` mean the current state is on disk, less anything the size limits
+ * left out and announced; every other member means the in-memory roster moved
+ * ahead of what a restart can restore.
  *
  * `"deferred"` is the re-entrant case: a sync is already in progress, so this
  * call queued one and no publication was attempted here.
  */
-type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" | "failed" | "deferred";
+type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | "deferred";
 
   /**
    * Publish the roster only when it actually changed. A malformed or unwritable
@@ -4579,18 +4761,18 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       }
       return "disabled";
     }
-    const projection = buildRosterProjection();
-    if (projection === undefined) {
-      if (!rosterOverflowNoted && sidebar) {
-        rosterOverflowNoted = true;
-        sidebar.showError(ROSTER_OVERFLOW_MESSAGE);
-        scheduleRedraw();
-      }
-      return "overflow";
-    }
+    forgetExpiredPlacements();
+    const { roster: full, inactive } = buildRosterProjection();
+    const { roster: projection, omitted } = fitRosterToLimits(full, inactive);
+    noteRosterOmissions(omitted);
     const serialized = JSON.stringify(projection);
     // The durable document already holds exactly this state.
-    if (serialized === lastPersistedRoster) return "unchanged";
+    if (serialized === lastPersistedRoster) {
+      // A removed slot that the size limits had left out changes no document (#1292).
+      // Without an earlier prune, no read or commit has authorized one yet.
+      if (lastPrunedSlotMembership !== undefined) pruneCommittedRosterAssociations();
+      return "unchanged";
+    }
     if (!handle.persist(projection)) {
       if (!rosterSaveFailureNoted && sidebar) {
         rosterSaveFailureNoted = true;
@@ -4600,16 +4782,19 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       return "failed";
     }
     lastPersistedRoster = serialized;
-    pruneCommittedRosterAssociations(projection);
+    pruneCommittedRosterAssociations();
     return "persisted";
   }
 
-  /** Only a positively read or successfully committed roster authorizes removal. */
-  function pruneCommittedRosterAssociations(stored: StoredRoster): void {
+  /**
+   * Only a positively read or successfully committed roster authorizes removal. A
+   * slot the size limits left out of that roster is still this host's, so it is kept.
+   */
+  function pruneCommittedRosterAssociations(): void {
     const state = hostState;
     const agentDir = sessionSetup?.nativeAgentDir;
     if (state === undefined || state.problem !== undefined || typeof agentDir !== "string" || agentDir === "") return;
-    const ids = stored.entries.filter(isLocalRosterEntry).map((entry) => entry.slotId).sort();
+    const ids = roster.localRecords().map((record) => record.slotId).sort();
     const membership = JSON.stringify(ids);
     if (lastPrunedSlotMembership === membership) return;
     lastPrunedSlotMembership = membership;
@@ -4633,7 +4818,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     if (stored !== undefined) {
       for (const entry of stored.entries) {
         if (entry.kind === "remote") {
-          roster.rememberRemote({ kind: "remote", hostId: entry.hostId, owner: { kind: entry.owner.kind, id: entry.owner.id } });
+          const identity = { kind: "remote" as const, hostId: entry.hostId, owner: { kind: entry.owner.kind, id: entry.owner.id } };
+          roster.rememberRemote(identity);
+          if (entry.lastSeenDay !== undefined) remoteLastSeenDays.set(presentationIdentityKeyOf(identity), entry.lastSeenDay);
           continue;
         }
         if (roster.getLocal(entry.slotId) !== undefined) continue;
@@ -4655,8 +4842,15 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     }
     rememberedActiveSlot = stored?.activeSlotId;
     // Baseline the published projection so an unchanged roster is never rewritten.
-    const baseline = buildRosterProjection();
-    lastPersistedRoster = baseline === undefined ? "" : JSON.stringify(baseline);
+    lastPersistedRoster = JSON.stringify(buildRosterProjection().roster);
+    // Entries from before the day was recorded start counting now. That is not in
+    // the baseline, so the next save writes it.
+    const today = currentDay();
+    for (const entry of roster.entries()) {
+      if (entry.kind !== "remote") continue;
+      const key = presentationIdentityKeyOf(entry.identity);
+      if (!remoteLastSeenDays.has(key)) remoteLastSeenDays.set(key, today);
+    }
   }
 
   /**
@@ -7714,11 +7908,18 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     const oldSlot = rowSlots.get(id);
     const replacementSlot = replacementId === undefined ? undefined : rowSlots.get(replacementId);
     const replacementRecord = replacementSlot === undefined ? undefined : roster.getLocal(replacementSlot);
+    const transferable = replacing && replacementId !== undefined && oldSlot !== undefined
+      && replacementSlot !== undefined && replacementSlot !== oldSlot
+      && replacementRecord !== undefined && roster.getLocal(oldSlot) !== undefined;
     const wasSyncing = rosterSyncInProgress;
     if (replacing) sidebar.noteRowReplacement(id);
-    let removed: boolean;
+    let removed = false;
     try {
       if (replacing) rosterSyncInProgress = true;
+      // Closing the old row publishes the inventory. The replacement already names
+      // the old slot there, or a paired viewer would see the session disappear and
+      // drop its place (#1292).
+      if (transferable) rowSlots.set(replacementId, oldSlot);
       removed = manager.closeExited(id);
     }
     catch {
@@ -7726,6 +7927,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       else if (notify) { sidebar.showError(REMOVE_FAILURE_MESSAGE); scheduleRedraw(); }
       return "failed";
     } finally {
+      if (transferable && !removed) rowSlots.set(replacementId, replacementSlot);
       rosterSyncInProgress = wasSyncing;
     }
     if (!removed && !replacing) {
@@ -7744,16 +7946,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     }
     removedExitedIds.add(id);
     let slotTransferred = false;
-    if (replacing && replacementId !== undefined && oldSlot !== undefined
-      && replacementSlot !== undefined && replacementSlot !== oldSlot
-      && replacementRecord !== undefined && roster.getLocal(oldSlot) !== undefined) {
+    if (transferable) {
       // Updating an existing canonical entry keeps its original remembered
       // position; the replacement's own appended slot is dropped at the same
       // moment, and no remote entry moves.
       roster.setLocal({ ...replacementRecord, slotId: oldSlot, rowId: replacementId });
       roster.deleteLocal(replacementSlot);
       rowSlots.delete(id);
-      rowSlots.set(replacementId, oldSlot);
       if (rememberedActiveSlot === replacementSlot) rememberedActiveSlot = oldSlot;
       slotTransferred = true;
     }
@@ -7764,11 +7963,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     // Authoritatively settled removal never activates a sibling or loses its owner.
     syncRosterAndSchedule();
     if (slotTransferred) {
-      // The transferred slot is a fact of THIS host's roster authority, not of
+      // The transferred record is a fact of THIS host's roster authority, not of
       // the manager, and the manager change that already published the rows
       // happened before the transfer. Ask the owning-host service for one more
-      // guarded observation so a live inventory watcher never keeps the
-      // replacement's temporary slot. No slot state is copied or cached here;
+      // guarded observation so a live inventory watcher never keeps facts of the
+      // replaced record. No slot state is copied or cached here;
       // the service re-reads the same authority through the same accessor.
       hostService.notifyRosterAuthorityChange();
     }
@@ -11498,7 +11697,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       hostState = opened.state;
       initializeRosterRecords(opened.state.roster);
       if (opened.state.roster !== undefined && opened.state.problem === undefined) {
-        pruneCommittedRosterAssociations(opened.state.roster);
+        pruneCommittedRosterAssociations();
       }
     }
     const activeSessionSetup = sessionSetup;

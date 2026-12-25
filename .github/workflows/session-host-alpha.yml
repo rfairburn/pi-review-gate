@@ -283,6 +283,8 @@ jobs:
         run: >-
           node --test --test-concurrency=4
           dist-test/tests/session-host-roster-main.test.js
+          dist-test/tests/session-host-roster-limits.test.js
+          dist-test/tests/session-host-presentation-roster.test.js
           dist-test/tests/session-host-row-resume-main.test.js
           dist-test/tests/session-host-retry-native-row-ui.test.js
           dist-test/tests/session-host-remote-row-recovery-ui.test.js

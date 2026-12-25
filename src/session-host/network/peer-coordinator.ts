@@ -356,6 +356,7 @@ import {
 	ROSTER_BRIDGE_ROSTER_SLOT_CAPABILITY,
 	ROSTER_BRIDGE_SAVED_CAPABILITY,
 } from "./roster-bridge-protocol";
+import { routedPeerHostId } from "../peer-destination-id";
 import {
 	attachRosterBridgeViewer,
 	isRosterBridgeViewerError,
@@ -3313,7 +3314,7 @@ class OwnedPeerCoordinator implements
 		if (!identity) return;
 		for (const [key, route] of candidates) {
 			if (deferred(route) || (!saved.has(key) && free <= 0)) continue;
-			const id = saved.get(key) ?? randomUUID();
+			const id = saved.get(key) ?? routedPeerHostId(peerHandleFor(key));
 			if (this.#routed.has(id) || (!saved.has(key) && this.#destination(id))) continue;
 			const runtime = this.#newRuntime(id);
 			if (!openViewer(route, runtime, identity.key)) continue;

@@ -274,15 +274,19 @@ test("durable remote slot identity and legacy runtime row identity stay distinct
   ]);
 });
 
-test("absent remote identities stay in the canonical sequence", () => {
+test("a remote identity leaves the canonical sequence only when it is deleted", () => {
   const roster = build(["A"]);
   roster.rememberRemote(remote("host-1", "slot", "B"));
   roster.setLocal(localRecord("C"));
   const before = order(roster);
 
-  // Nothing in this model removes a remote identity: no expiry, no cleanup, no
-  // hiding it because no row currently matches.
+  // This model never expires or hides a remote identity by itself, and deleting
+  // another kind, host, or malformed identity never touches it.
   assert.equal(roster.deleteLocal("B"), false);
+  assert.equal(roster.deleteRemote(remote("host-2", "slot", "B")), false);
+  assert.equal(roster.deleteRemote(remote("host-1", "runtime", "B")), false);
+  assert.equal(roster.deleteRemote({ kind: "local", slotId: "A" } as never), false);
+  assert.equal(roster.deleteRemote({ kind: "remote", hostId: "", owner: { kind: "slot", id: "B" } }), false);
   assert.equal(roster.has(remote("host-1", "slot", "B")), true);
   assert.deepEqual(order(roster), before);
   assert.deepEqual(roster.localRecords().map((record) => record.slotId), ["A", "C"]);
@@ -293,6 +297,14 @@ test("absent remote identities stay in the canonical sequence", () => {
   assert.deepEqual(order(roster), ["remote:host-1/slot:B", "local:C"]);
   assert.equal(roster.setLocal(localRecord("A")), true);
   assert.deepEqual(order(roster), ["remote:host-1/slot:B", "local:C", "local:A"]);
+
+  // A deleted remote identity is gone too: the rest keep their order, and a
+  // return appends.
+  assert.equal(roster.deleteRemote(remote("host-1", "slot", "B")), true);
+  assert.equal(roster.deleteRemote(remote("host-1", "slot", "B")), false);
+  assert.deepEqual(order(roster), ["local:C", "local:A"]);
+  assert.equal(roster.rememberRemote(remote("host-1", "slot", "B")), true);
+  assert.deepEqual(order(roster), ["local:C", "local:A", "remote:host-1/slot:B"]);
 });
 
 test("hydrate replaces the sequence from ordered entries and round-trips exactly", () => {

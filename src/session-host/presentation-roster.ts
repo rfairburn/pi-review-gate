@@ -28,9 +28,9 @@
  *   are frozen copies, so a caller cannot mutate the roster's own identities.
  * - First observation of an identity appends; an already-present identity is
  *   never moved, re-appended, or reordered by a matching return.
- * - Absence is retained: a remembered remote identity stays in the canonical
- *   sequence when no row currently matches it, and this model never invents a
- *   display row, an expiry, or a cleanup pass for it.
+ * - Absence is the caller's fact: this model never invents a display row or an
+ *   expiry for a remote identity no row currently matches. The host removes one
+ *   explicitly once its session is known to be gone (#1292).
  *
  * Out of scope by design: persistence, IO, schema, configuration, sorting,
  * grouping, pinning, user reset, lifecycle, and any UI move-mode or drag
@@ -282,6 +282,13 @@ export class PresentationRoster<T extends PresentationLocalRecord> {
     if (this.canonical.has(key)) return false;
     this.canonical.set(key, { kind: "remote", identity: snapshot });
     return true;
+  }
+
+  /** Remove one remote identity. Returns whether anything was removed. */
+  deleteRemote(identity: RemotePresentationIdentity): boolean {
+    const snapshot = snapshotIdentity(identity);
+    if (snapshot === undefined || snapshot.kind !== "remote") return false;
+    return this.canonical.delete(keyOfIdentity(snapshot));
   }
 
   /** Ordered identities of every canonical entry, local and remote. */

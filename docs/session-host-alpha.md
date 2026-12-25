@@ -3244,12 +3244,35 @@ publishes.
 for this viewer, including an order that mixes local cards with cards from
 several paired destinations, and is restored when this host starts again. A
 session this viewer observes for the first time is placed after the ordered
-cards and before the action entries, in first-observed order. A remote card
-whose owner row is currently absent keeps its remembered position through that
-absence, a reconnect, and a viewer restart, and a matching returned row reclaims
-that position. Absence adds no placeholder card and changes no existing
-stale-display rule: rows of a lost or unavailable owner still mean *not
-current*, never idle and never zero.
+cards and before the action entries, in first-observed order.
+
+A remote card keeps its position while its owner is absent, through a reconnect,
+and through a restart of either host. This applies to direct and relayed cards.
+Absence adds no placeholder card and changes no existing stale-display rule: rows
+of a lost or unavailable owner still mean *not current*, never idle and never zero.
+
+A position is removed from the saved roster once its session is known to be gone:
+
+- The owner removes the session while this viewer is connected. The position is
+  removed at once.
+- The session is missing after a reconnect or a restart. The position is removed
+  when the owner has stayed connected for 15 minutes without listing it. A host
+  that just started lists its sessions one by one as it restores them, so an
+  early roster does not show that a session is gone.
+- Its destination is no longer saved here. This also clears positions that earlier
+  versions kept for relayed hosts, which got a new identity on every connection.
+- Its owner has not listed the session for 30 days. The roster records the day each
+  remote card was last seen. A card that is still in the list does not expire. After
+  startup, sleep, or a change of date, this host first waits 15 minutes for its
+  paired hosts to reconnect.
+
+These are minimum times. This host checks them when a peer or a session changes, not
+on a timer, so an idle viewer can keep a position longer.
+
+The remaining cards always keep their order. A session that returns after its
+position was removed is placed like a new one. So are the cards of a relayed host
+that you later save as a destination of its own, and possibly a session resumed on an
+owner that runs a much older version.
 
 **Restart-safe placement and older owners.** Restoring a mixed order after a
 restart needs an identity that outlives one owner service run. The durable
@@ -3273,14 +3296,33 @@ of local remembered records and remote placement identities, not a second roster
 or a copied remote status store. A valid local-only version-1 document is read
 in its existing order and normalized to version 2 for the next successful
 publication. Older hosts cannot read version 2; they report the unsupported
-roster and leave it untouched rather than restore a partial list. The existing
-limit of 64 remembered local slots is unchanged; remote placement references do
-not consume those slots, but share the existing 64 KiB roster budget. Only bounded
-private Claude titles have a separate byte allowance. Retained
-identities, including old runtime identities from legacy owners, continue
-consuming that budget; reaching the limit can prevent later roster saves. A
-refused save is reported and leaves the previous published document intact; it
-does not establish that the current order will restore after a restart.
+roster and leave it untouched rather than restore a partial list. A refused save
+is reported and leaves the previous published document intact; it does not
+establish that the current order will restore after a restart.
+
+**Size limits.** The saved roster holds up to 64 local sessions and 1 MiB of
+data. Remote positions use no local slot but share the 1 MiB. Only bounded
+private Claude titles have a separate byte allowance. Hosts from before the limit
+was raised accept 64 KiB: they report a larger roster and leave it untouched.
+
+When the roster does not fit, this host saves as much as it can. It leaves out
+inactive entries first: remote cards that are absent, `[stale]`, or ended, then
+local sessions that have ended or could not be restored. Active entries are left
+out only if that is not enough, remote positions before running local sessions.
+Within each group, cards lower in the list go first. Remote positions never make
+room for a local session over the limit of 64. Nothing is removed from the list or
+stopped, but an entry left out is not restored after a restart.
+
+The host announces a full roster in three ways:
+
+- The header shows `! Session roster full: N not saved` until everything fits
+  again, even while the sidebar is hidden. A notice about input to a remote session
+  can briefly take its place.
+- The sidebar shows how many active and inactive entries were left out.
+- The terminal bell rings, unless **Incoming bell** is off.
+
+The bell and sidebar notice repeat whenever more entries are left out. Remove
+sessions you no longer need to make room.
 
 **What stays unchanged.** Existing selection, active-owner, and expansion
 persistence keep their current rules, and there is no order-reset control, no

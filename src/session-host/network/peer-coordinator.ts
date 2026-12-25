@@ -358,6 +358,7 @@ import {
 } from "./roster-bridge-protocol";
 import {
 	attachRosterBridgeViewer,
+	isRosterBridgeViewerError,
 	type RosterBridgeProjection,
 	type RosterBridgeSavedViewer,
 	type RosterBridgeReviewSettingsViewer,
@@ -978,6 +979,16 @@ interface DestinationRuntime {
 	 * create of any lane is submitted here, and a second request shares its result.
 	 */
 	nativeRefresh: Promise<PeerNativeTargetsRefreshResult> | null;
+	/** Pending fresh-roster request for a viewer that went stale on an open channel. */
+	recoveryTimer: AutoRetryTimer | null;
+	/** Index of the next recovery delay; a new channel or complete snapshot resets it. */
+	recoveryAttempts: number;
+}
+
+/** Backoff of one route whose last stream ended before a complete snapshot. */
+interface RouteRetry {
+	attempts: number;
+	timer: AutoRetryTimer | null;
 }
 
 interface PendingConsent {
@@ -2467,6 +2478,7 @@ class OwnedPeerCoordinator implements
 		this.#clearContentForShutdown();
 		for (const { runtime } of this.#routed.values()) this.#retireDestinationResources(runtime);
 		this.#routed.clear();
+		for (const route of [...this.#routeRetries.keys()]) this.#forgetRouteRetry(route);
 		this.#routes?.close();
 		this.#routes = null;
 		for (const runtime of this.#runtime.values()) {
@@ -3043,9 +3055,10 @@ class OwnedPeerCoordinator implements
 	#routes: PeerRoutes | null = null;
 	readonly #routed = new Map<string, { route: PeerRoute; runtime: DestinationRuntime }>();
 	#routesPending = false;
-	// A refused virtual roster is terminal for this offer. Publication of an
-	// unrelated snapshot must not start a loop of open/refuse attempts.
-	readonly #failedRoutes = new WeakSet<PeerRoute>();
+	// A stream that ends before a complete snapshot is retried only on its own
+	// backoff. Publication of an unrelated snapshot must not start a loop of
+	// open/refuse attempts.
+	readonly #routeRetries = new Map<PeerRoute, RouteRetry>();
 
 	#messaging = new AbortController();
 
@@ -3184,15 +3197,43 @@ class OwnedPeerCoordinator implements
 		});
 	}
 
+	/** Back off one route after a stream that never completed a snapshot. */
+	#deferRoute(route: PeerRoute): void {
+		const retry = this.#routeRetries.get(route) ?? { attempts: 0, timer: null };
+		this.#routeRetries.set(route, retry);
+		retry.timer?.cancel();
+		const delays = this.#autoReconnectDelaysMs;
+		const delay = delays[retry.attempts] as number;
+		retry.attempts = Math.min(retry.attempts + 1, delays.length - 1);
+		retry.timer = this.#autoRetryScheduler(() => {
+			retry.timer = null;
+			if (this.#routeRetries.get(route) === retry) this.#emit();
+		}, delay);
+	}
+
+	#forgetRouteRetry(route: PeerRoute): void {
+		this.#routeRetries.get(route)?.timer?.cancel();
+		this.#routeRetries.delete(route);
+	}
+
 	#syncRoutes(): void {
 		const identity = this.#currentIdentity();
 		const candidates = new Map<string, PeerRoute>();
-		if (identity && this.#preferences && this.#routes) {
-			for (const route of this.#routes.routes()) {
+		const offered = this.#routes?.routes() ?? [];
+		for (const route of [...this.#routeRetries.keys()]) {
+			if (!offered.includes(route)) this.#forgetRouteRetry(route);
+		}
+		const deferred = (route: PeerRoute): boolean => (this.#routeRetries.get(route)?.timer ?? null) !== null;
+		if (identity && this.#preferences) {
+			for (const route of offered) {
 				const key = route.key.keyId;
-				if (key === identity.key.keyId || this.#failedRoutes.has(route)) continue;
+				if (key === identity.key.keyId) continue;
 				const other = candidates.get(key);
-				if (!other || (other.via && !route.via)) candidates.set(key, route);
+				// A route still recovering never displaces a working one.
+				const failing = this.#routeRetries.has(route);
+				const otherFailing = other !== undefined && this.#routeRetries.has(other);
+				if (!other || (otherFailing && !failing)
+					|| (otherFailing === failing && other.via && !route.via)) candidates.set(key, route);
 			}
 		}
 		const saved = new Map<string, string>();
@@ -3212,6 +3253,8 @@ class OwnedPeerCoordinator implements
 				return false;
 			}
 			runtime.state = "connected";
+			runtime.message = null;
+			runtime.recoveryAttempts = 0;
 			runtime.channel = channel;
 			runtime.client = {
 				key: localKey,
@@ -3227,9 +3270,10 @@ class OwnedPeerCoordinator implements
 			const lost = (): void => {
 				if (runtime.channel !== channel || this.#routed.get(id)?.runtime !== runtime) return;
 				// A stalled refresh can mark the roster stale before closing.
-				// Only this viewer's own completed snapshot qualifies for recovery.
+				// Only this viewer's own completed snapshot qualifies for an
+				// immediate replacement; anything else waits for its backoff.
 				const projection = runtime.viewer?.projection;
-				if (!projection || projection.revision === null) this.#failedRoutes.add(route);
+				if (!projection || projection.revision === null) this.#deferRoute(route);
 				this.#markRosterStale(runtime);
 				runtime.epoch++;
 				runtime.state = "disconnected";
@@ -3249,7 +3293,11 @@ class OwnedPeerCoordinator implements
 			if (identity && candidates.get(key) === route && (saved.get(key) ?? id) === id
 				&& (saved.has(key) || (free > 0 && !this.#destination(id)))) {
 				candidates.delete(key);
-				if (!runtime.channel && !openViewer(route, runtime, identity.key)) {
+				// While a retry waits, keep the last rows as stale. A runtime that
+				// never had any gives way to the saved destination's own view.
+				const opened = runtime.channel !== null
+					|| (deferred(route) ? runtime.roster.rows !== null : openViewer(route, runtime, identity.key));
+				if (!opened) {
 					this.#routed.delete(id);
 					continue;
 				}
@@ -3264,7 +3312,7 @@ class OwnedPeerCoordinator implements
 		}
 		if (!identity) return;
 		for (const [key, route] of candidates) {
-			if (!saved.has(key) && free <= 0) continue;
+			if (deferred(route) || (!saved.has(key) && free <= 0)) continue;
 			const id = saved.get(key) ?? randomUUID();
 			if (this.#routed.has(id) || (!saved.has(key) && this.#destination(id))) continue;
 			const runtime = this.#newRuntime(id);
@@ -3468,6 +3516,8 @@ class OwnedPeerCoordinator implements
 			channel: null,
 			epoch: 0,
 			nativeRefresh: null,
+			recoveryTimer: null,
+			recoveryAttempts: 0,
 		};
 	}
 
@@ -3665,6 +3715,8 @@ class OwnedPeerCoordinator implements
 		runtime.viewer = null;
 		runtime.channel = null;
 		runtime.client = null;
+		runtime.recoveryTimer?.cancel();
+		runtime.recoveryTimer = null;
 		if (viewer === null && channel === null && client === null) return;
 		const cleanup = (async () => {
 			try {
@@ -3844,6 +3896,7 @@ class OwnedPeerCoordinator implements
 			runtime.state = "connected";
 			runtime.message = null;
 			runtime.autoAttempts = 0;
+			runtime.recoveryAttempts = 0;
 			runtime.roster = { state: "never", rows: null, hostRunId: null, nativeCliTargets: null };
 			this.#markPreviouslyConnected(id);
 			this.#emit();
@@ -4011,19 +4064,67 @@ class OwnedPeerCoordinator implements
 			return;
 		}
 		runtime.viewer = viewer;
+		let accepted = false;
 		try {
 			await viewer.hello;
+			accepted = true;
 			if (runtime.epoch !== epoch || this.#closed) return;
 			const projection = await viewer.subscribe();
 			if (runtime.epoch !== epoch || this.#closed) return;
 			this.#onProjection(runtime, epoch, projection, viewer);
-		} catch {
+		} catch (error) {
 			if (runtime.epoch !== epoch || this.#closed) return;
 			// The authenticated connection still exists; only its metadata view is
 			// not current, and it is never replaced by a fabricated empty roster.
 			runtime.message = HOST_MESSAGE.metadataUnavailable;
 			this.#emit();
+			if (accepted) {
+				this.#scheduleRosterRecovery(runtime, epoch, viewer);
+			} else if (this.#routed.get(runtime.id)?.runtime === runtime && isRosterBridgeViewerError(error)
+				&& (error.code === "timeout" || error.code === "send-failed")) {
+				// An unanswered hello cannot be repeated on the same stream. End only
+				// this virtual one; its loss puts the route on its backoff. A direct
+				// roster shares its connection with everything else and is left alone.
+				void channel.close().catch(() => undefined);
+			}
 		}
+	}
+
+	/**
+	 * A roster can stop being current while its channel stays open: the owner
+	 * ended the subscription, or a transfer timed out. No close event follows, so
+	 * ask that same viewer for a fresh subscription on the reconnect backoff.
+	 * Read-only: it opens no connection and replays no owner request.
+	 */
+	#scheduleRosterRecovery(runtime: DestinationRuntime, epoch: number, viewer: RosterBridgeViewer): void {
+		if (this.#closed || this.#tearingDown || runtime.epoch !== epoch || runtime.viewer !== viewer) return;
+		if (runtime.recoveryTimer !== null) return;
+		const { state, reason } = viewer.projection;
+		// A refused grant is final here, and a closing channel has its own recovery.
+		if (state === "current" || reason === "authorization-refused" || reason === "channel-closed") return;
+		const delay = this.#autoReconnectDelaysMs[runtime.recoveryAttempts] as number;
+		runtime.recoveryTimer = this.#autoRetryScheduler(() => {
+			runtime.recoveryTimer = null;
+			void this.#recoverRoster(runtime, epoch, viewer);
+		}, delay);
+	}
+
+	async #recoverRoster(runtime: DestinationRuntime, epoch: number, viewer: RosterBridgeViewer): Promise<void> {
+		if (this.#closed || this.#tearingDown || runtime.epoch !== epoch || runtime.viewer !== viewer) return;
+		// A live subscription is already current or reports its own failure.
+		if (viewer.subscriptionId !== null) return;
+		// The owner may answer an outstanding request only on its own subscription.
+		// Waiting for one is not an attempt and does not lengthen the delay.
+		if (viewer.ownerRequestInFlight !== true && runtime.nativeRefresh === null) {
+			runtime.recoveryAttempts = Math.min(runtime.recoveryAttempts + 1, this.#autoReconnectDelaysMs.length - 1);
+			try {
+				await viewer.resync();
+				return;
+			} catch {
+				// Still not current: wait for the next delay.
+			}
+		}
+		this.#scheduleRosterRecovery(runtime, epoch, viewer);
 	}
 
 	#onProjection(
@@ -4061,6 +4162,17 @@ class OwnedPeerCoordinator implements
 				// viewer observed and stays true of them after they go stale.
 				backendReported: viewer?.supportsNative === true,
 			};
+			if (projection.state === "current") {
+				runtime.recoveryTimer?.cancel();
+				runtime.recoveryTimer = null;
+				runtime.recoveryAttempts = 0;
+				const routed = this.#routed.get(runtime.id);
+				if (routed?.runtime === runtime) this.#forgetRouteRetry(routed.route);
+				if (runtime.message === HOST_MESSAGE.metadataUnavailable) runtime.message = null;
+			} else if (viewer !== null && projection.reason !== "stopped") {
+				// "stopped" is this side's own resync or teardown in progress.
+				this.#scheduleRosterRecovery(runtime, epoch, viewer);
+			}
 		}
 		this.#emit();
 		// A projection is the only thing that can make a deliberate selection reachable
@@ -4634,6 +4746,7 @@ class OwnedPeerCoordinator implements
 			// replaced by a fabricated empty roster, and nothing is retried here.
 			runtime.message = HOST_MESSAGE.metadataUnavailable;
 			this.#emit();
+			this.#scheduleRosterRecovery(runtime, destinationEpoch, viewer);
 			return { kind: "failed" };
 		}
 		// The returned first snapshot is NEVER replayed: by the time this continuation

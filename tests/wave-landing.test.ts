@@ -8,7 +8,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, wr
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
-import test, { type TestContext } from "node:test";
+import test, { after, type TestContext } from "node:test";
 import { captureWaveBase, WaveCaptureResult } from "../src/execution/wave-repository";
 import {
   createWorkerWorktree,
@@ -206,51 +206,60 @@ test("wave landing supports SHA-256 object-format repositories", async (t) => {
 
 // ── Test: modify action (current == base) ────────────────────────────────────
 
-test("wave-landing — modify action when current equals base", async () => {
-  const artifactDir = await mkTmp("pi-wl-modify-");
-  try {
-    const { sourceDir, capture, integration } = await setupLanding(artifactDir, 1);
-
-    const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
-
-    // The wave added file-0.txt. Source still has the base state (readme.md only).
-    // file-0.txt is a new file in the wave, absent in base, present in result.
-    // Source doesn't have it → apply.
-    assert.equal(plan.paths.length, 1);
-    const path = plan.paths[0] as LandingPath;
-    assert.equal(path.path, "file-0.txt");
-    assert.equal(path.action, "apply");
-    assert.equal(path.base, null);
-    assert.ok(path.result !== null);
-    assert.equal(path.result!.blobId!.length, 40);
-    assert.equal(path.result!.mode, "100644");
-
-    assert.equal(plan.changedPaths.length, 1);
-    assert.equal(plan.changedPaths[0], "file-0.txt");
-    assert.equal(plan.conflicts.length, 0);
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-  }
+/**
+ * One captured and integrated one-file wave for the planner cases that only read
+ * it. Planning never writes (the first case proves it), so each case changes the
+ * source, plans, and takes its change back.
+ */
+let plannerLanding: Promise<Awaited<ReturnType<typeof setupLanding>> & { artifactDir: string }> | undefined;
+function sharedPlannerLanding() {
+  return (plannerLanding ??= (async () => {
+    const artifactDir = await mkTmp("pi-wl-planner-");
+    return { artifactDir, ...await setupLanding(artifactDir, 1) };
+  })());
+}
+after(async () => {
+  if (plannerLanding === undefined) return;
+  const { artifactDir, sourceDir } = await plannerLanding;
+  await rm(artifactDir, { recursive: true, force: true });
+  await rm(sourceDir, { recursive: true, force: true });
 });
 
-// ── Test: add action (new file) ──────────────────────────────────────────────
+test("wave-landing — modify action when current equals base", async () => {
+  const { sourceDir, capture, integration } = await sharedPlannerLanding();
+  const sourceState = async () => [
+    await git(["rev-parse", "HEAD"], sourceDir),
+    await git(["status", "--porcelain"], sourceDir),
+    await readFile(join(sourceDir, "readme.md"), "utf8"),
+  ];
+  const before = await sourceState();
 
-test("wave-landing — add action for new file", async () => {
-  const artifactDir = await mkTmp("pi-wl-add-");
-  try {
-    const { sourceDir, capture, integration } = await setupLanding(artifactDir, 1);
+  const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
 
-    const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
+  // The wave added file-0.txt. Source still has the base state (readme.md only).
+  // file-0.txt is a new file in the wave, absent in base, present in result.
+  // Source doesn't have it → apply.
+  assert.equal(plan.paths.length, 1);
+  const path = plan.paths[0] as LandingPath;
+  assert.equal(path.path, "file-0.txt");
+  assert.equal(path.action, "apply");
+  assert.equal(path.base, null);
+  assert.ok(path.result !== null);
+  assert.equal(path.result!.blobId!.length, 40);
+  assert.equal(path.result!.mode, "100644");
 
-    // file-0.txt is new (absent in base, present in result).
-    // Source doesn't have it → apply.
-    const path = plan.paths[0] as LandingPath;
-    assert.equal(path.action, "apply");
-    assert.equal(path.base, null);
-    assert.ok(path.result !== null);
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-  }
+  assert.equal(plan.changedPaths.length, 1);
+  assert.equal(plan.changedPaths[0], "file-0.txt");
+  assert.equal(plan.conflicts.length, 0);
+
+  // The plan names what it was made from.
+  assert.equal(plan.sourceRoot, sourceDir);
+  assert.equal(plan.baseCommit, capture.baseCommit);
+  assert.equal(plan.integratedCommitSha, integration.finalCommitSha);
+  assert.ok(plan.integratedRef.includes("test-wave"));
+  assert.ok(plan.integratedRef.includes("integrated"));
+
+  assert.deepEqual(await sourceState(), before, "planning leaves the source HEAD, status and files unchanged");
 });
 
 // ── Test: delete action ──────────────────────────────────────────────────────
@@ -485,9 +494,8 @@ test("wave-landing — binary file action", async () => {
 // ── Test: already-applied path ───────────────────────────────────────────────
 
 test("wave-landing — already-applied path (current == result)", async () => {
-  const artifactDir = await mkTmp("pi-wl-applied-");
+  const { sourceDir, capture, integration } = await sharedPlannerLanding();
   try {
-    const { sourceDir, capture, integration } = await setupLanding(artifactDir, 1);
 
     // Manually apply the change to the source filesystem.
     await writeFile(join(sourceDir, "file-0.txt"), "content-0\n", "utf8");
@@ -503,40 +511,15 @@ test("wave-landing — already-applied path (current == result)", async () => {
     assert.equal(plan.changedPaths.length, 0);
     assert.equal(plan.conflicts.length, 0);
   } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-  }
-});
-
-// ── Test: local same-path drift conflict ─────────────────────────────────────
-
-test("wave-landing — local same-path drift conflict", async () => {
-  const artifactDir = await mkTmp("pi-wl-drift-");
-  try {
-    const { sourceDir, capture, integration } = await setupLanding(artifactDir, 1);
-
-    // Modify the source file to something different from both base and result.
-    await writeFile(join(sourceDir, "readme.md"), "# modified locally\n", "utf8");
-
-    // The wave added file-0.txt, but readme.md was also modified locally.
-    // Since readme.md is not in the wave delta, it should not appear.
-    // file-0.txt is new → apply.
-    const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
-
-    // Only file-0.txt should be in the plan (readme.md is not in the wave delta).
-    assert.equal(plan.paths.length, 1);
-    assert.equal(plan.paths[0].path, "file-0.txt");
-    assert.equal(plan.paths[0].action, "apply");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
+    await rm(join(sourceDir, "file-0.txt"), { force: true });
   }
 });
 
 // ── Test: newly-created path collision ───────────────────────────────────────
 
 test("wave-landing — newly-created path collision conflict", async () => {
-  const artifactDir = await mkTmp("pi-wl-collision-");
+  const { sourceDir, capture, integration } = await sharedPlannerLanding();
   try {
-    const { sourceDir, capture, integration } = await setupLanding(artifactDir, 1);
 
     // Create the file that the wave wants to add, with different content.
     await writeFile(join(sourceDir, "file-0.txt"), "different content\n", "utf8");
@@ -551,19 +534,19 @@ test("wave-landing — newly-created path collision conflict", async () => {
     assert.equal(plan.conflicts.length, 1);
     assert.equal(plan.conflicts[0].path, "file-0.txt");
   } finally {
-    await rm(artifactDir, { recursive: true, force: true });
+    await rm(join(sourceDir, "file-0.txt"), { force: true });
   }
 });
 
 // ── Test: unrelated local edits allowed ──────────────────────────────────────
 
 test("wave-landing — unrelated local edits do not block", async () => {
-  const artifactDir = await mkTmp("pi-wl-unrelated-");
+  const { sourceDir, capture, integration } = await sharedPlannerLanding();
   try {
-    const { sourceDir, capture, integration } = await setupLanding(artifactDir, 1);
 
-    // Create an unrelated file on the source filesystem.
+    // Create one unrelated file, and edit a tracked one the wave never touched.
     await writeFile(join(sourceDir, "unrelated.txt"), "unrelated\n", "utf8");
+    await writeFile(join(sourceDir, "readme.md"), "# modified locally\n", "utf8");
 
     const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
 
@@ -573,7 +556,8 @@ test("wave-landing — unrelated local edits do not block", async () => {
     assert.equal(plan.paths[0].action, "apply");
     assert.equal(plan.conflicts.length, 0);
   } finally {
-    await rm(artifactDir, { recursive: true, force: true });
+    await rm(join(sourceDir, "unrelated.txt"), { force: true });
+    await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
   }
 });
 
@@ -944,34 +928,6 @@ test("wave-landing — integrated ref mismatch throws", async () => {
   }
 });
 
-// ── Test: source index/files unchanged by planning ───────────────────────────
-
-test("wave-landing — source index and files unchanged by planning", async () => {
-  const artifactDir = await mkTmp("pi-wl-unchanged-");
-  try {
-    const { sourceDir, capture, integration } = await setupLanding(artifactDir, 1);
-
-    // Record source state before planning.
-    const originalHead = await git(["rev-parse", "HEAD"], sourceDir);
-    const originalStatus = await git(["status", "--porcelain"], sourceDir);
-    const originalReadme = await readFile(join(sourceDir, "readme.md"), "utf8");
-
-    // Run the plan.
-    await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
-
-    // Verify source is unchanged.
-    const afterHead = await git(["rev-parse", "HEAD"], sourceDir);
-    const afterStatus = await git(["status", "--porcelain"], sourceDir);
-    const afterReadme = await readFile(join(sourceDir, "readme.md"), "utf8");
-
-    assert.equal(afterHead, originalHead, "source HEAD should be unchanged");
-    assert.equal(afterStatus, originalStatus, "source status should be unchanged");
-    assert.equal(afterReadme, originalReadme, "source files should be unchanged");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-  }
-});
-
 // ── Test: modify conflict (source differs from both base and result) ─────────
 
 test("wave-landing — modify conflict when source differs from both base and result", async () => {
@@ -1162,23 +1118,6 @@ test("wave-landing — multiple paths with mixed actions", async () => {
     assert.equal(plan.changedPaths.length, 1);
     assert.equal(plan.changedPaths[0], "new.txt");
     assert.equal(plan.conflicts.length, 0);
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-  }
-});
-
-// ── Test: plan returns correct integrated ref and commit ─────────────────────
-
-test("wave-landing — plan returns correct integrated ref and commit", async () => {
-  const artifactDir = await mkTmp("pi-wl-ref-");
-  try {
-    const { sourceDir, capture, integration } = await setupLanding(artifactDir, 1);
-
-    const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
-
-    assert.equal(plan.integratedCommitSha, integration.finalCommitSha);
-    assert.ok(plan.integratedRef.includes("test-wave"));
-    assert.ok(plan.integratedRef.includes("integrated"));
   } finally {
     await rm(artifactDir, { recursive: true, force: true });
   }
@@ -1705,23 +1644,6 @@ test("wave-landing — wrong source root is rejected", async () => {
     );
 
     await rm(wrongDir, { recursive: true, force: true });
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-  }
-});
-
-// ── Test: plan includes sourceRoot and baseCommit ────────────────────────────
-
-test("wave-landing — plan includes sourceRoot and baseCommit", async () => {
-  const artifactDir = await mkTmp("pi-wl-plan-fields-");
-  try {
-    const { sourceDir, capture, integration } = await setupLanding(artifactDir, 1);
-
-    const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
-
-    // Plan should include sourceRoot and baseCommit.
-    assert.equal(plan.sourceRoot, sourceDir);
-    assert.equal(plan.baseCommit, capture.baseCommit);
   } finally {
     await rm(artifactDir, { recursive: true, force: true });
   }

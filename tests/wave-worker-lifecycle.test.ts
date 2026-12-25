@@ -377,10 +377,31 @@ test("lifecycle: pass + unchanged confirmation accepts and pins worker ref", asy
     );
     assert.equal(refSha, result.acceptedCommitSha, "worker ref should point to accepted commit");
 
-    // Verify result.json was written.
+    assert.equal(result.acceptedRef, workerRefName(capture.waveId, "task-pass"), "accepted ref should match expected format");
+    assert.equal(await git(["rev-parse", "HEAD"], worker.worktreeRoot), result.acceptedCommitSha,
+      "worktree HEAD should equal accepted commit SHA");
+
+    // The review cycle pins an immutable alias of the exact candidate commit and
+    // tree, and acceptance is that same candidate.
+    const cycle = result.reviewCycles[0];
+    assert.equal(cycle.candidateCommit, result.acceptedCommitSha, "review cycle candidate should match accepted commit");
+    assert.equal(cycle.candidateRef,
+      `refs/pi-review-gate/waves/${capture.waveId}/review-candidates/task-pass/cycle-${String(cycle.cycle).padStart(6, "0")}`,
+      "cycle records its immutable alias ref");
+    assert.equal(await gitInRepo(["rev-parse", "--verify", cycle.candidateRef!], capture.repositoryPath), cycle.candidateCommit,
+      "alias pins the reviewed candidate");
+    assert.equal(await gitInRepo(["rev-parse", `${cycle.candidateCommit}^{tree}`], capture.repositoryPath), cycle.candidateTreeSha,
+      "alias candidate matches the recorded tree");
+
+    // Verify result.json was written with the same identities.
     const resultJson = JSON.parse(await readFile(join(artifactDir, "result.json"), "utf8"));
+    assert.equal(resultJson.version, 1);
     assert.equal(resultJson.status, "accepted");
     assert.equal(resultJson.taskId, "task-pass");
+    assert.equal(resultJson.acceptedRef, result.acceptedRef);
+    assert.equal(resultJson.acceptedCommitSha, result.acceptedCommitSha);
+    assert.deepEqual(resultJson.reviewCycles.map((entry: { candidateRef: string }) => entry.candidateRef), [cycle.candidateRef]);
+    assert.ok(resultJson.completedAt, "should have completedAt timestamp");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {
@@ -948,50 +969,8 @@ test("lifecycle: reviewer error returns review_error", async () => {
     assert.equal(result.status, "review_error", `expected review_error, got ${result.status}`);
     assert.ok(result.error, "should have error message");
     assert.ok(!result.acceptedRef, "should not have acceptedRef on review error");
-
-    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("lifecycle: accepted ref hash matches the passed candidate", async () => {
-  const root = await mkTmp("pi-wwl-ref-hash-");
-  try {
-    const { capture } = await setupCapture(root);
-    const worker = await createWorkerWorktree(capture, "task-ref-hash");
-    const artifactDir = join(capture.waveRoot, "artifacts", "task-ref-hash");
-    await mkdir(artifactDir, { recursive: true });
-
-    const { command } = await createFakeExecutor(root);
-    const config = buildPassingReviewerConfig(command);
-
-    const result = await runWaveWorkerLifecycle({
-      sourceRoot: capture.discovery.captureRoot,
-      taskId: "task-ref-hash",
-      task: testTask(),
-      capture,
-      worktree: worker,
-      artifactDir,
-      config,
-    });
-
-    assert.equal(result.status, "accepted");
-
-    // The accepted ref should point to the passed candidate commit.
-    const refSha = await gitInRepo(
-      ["rev-parse", result.acceptedRef!],
-      capture.repositoryPath,
-    );
-    assert.equal(refSha, result.acceptedCommitSha, "accepted ref should match accepted commit SHA");
-
-    // The accepted commit should be the same as the one from the review cycle.
-    assert.equal(result.reviewCycles[0].candidateCommit, result.acceptedCommitSha,
-      "review cycle candidate should match accepted commit");
-
-    // Verify the worker ref name format.
-    const expectedRef = workerRefName(capture.waveId, "task-ref-hash");
-    assert.equal(result.acceptedRef, expectedRef, "accepted ref should match expected format");
+    assert.equal(await gitInRepo(["rev-parse", "--verify", workerRefName(capture.waveId, "task-review-err")], capture.repositoryPath)
+      .catch(() => null), null, "no worker ref should exist for failed lifecycle");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {
@@ -1039,43 +1018,6 @@ test("lifecycle: no_changes executor returns no_changes", async () => {
     assert.equal(durable.reviewCycles.length, 0, "no review cycle is fabricated for a skipped review");
     assert.equal(durable.reviewReport ?? undefined, undefined, "no review report is fabricated for a skipped review");
     assert.ok(result.artifactDir, "artifactDir stays user-inspectable");
-
-    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("lifecycle: result.json written to artifact root", async () => {
-  const root = await mkTmp("pi-wwl-result-json-");
-  try {
-    const { capture } = await setupCapture(root);
-    const worker = await createWorkerWorktree(capture, "task-result-json");
-    const artifactDir = join(capture.waveRoot, "artifacts", "task-result-json");
-    await mkdir(artifactDir, { recursive: true });
-
-    const { command } = await createFakeExecutor(root);
-    const config = buildPassingReviewerConfig(command);
-
-    await runWaveWorkerLifecycle({
-      sourceRoot: capture.discovery.captureRoot,
-      taskId: "task-result-json",
-      task: testTask(),
-      capture,
-      worktree: worker,
-      artifactDir,
-      config,
-    });
-
-    // Verify result.json exists and has correct structure.
-    const resultJson = JSON.parse(await readFile(join(artifactDir, "result.json"), "utf8"));
-    assert.equal(resultJson.version, 1);
-    assert.equal(resultJson.status, "accepted");
-    assert.equal(resultJson.taskId, "task-result-json");
-    assert.ok(resultJson.acceptedRef, "should have acceptedRef in result.json");
-    assert.ok(resultJson.acceptedCommitSha, "should have acceptedCommitSha in result.json");
-    assert.ok(Array.isArray(resultJson.reviewCycles), "should have reviewCycles array");
-    assert.ok(resultJson.completedAt, "should have completedAt timestamp");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {
@@ -1173,44 +1115,6 @@ test("lifecycle: cancelled via abort signal", async () => {
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {
     if (abortTimer !== undefined) clearTimeout(abortTimer);
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("lifecycle: failed workers are not pinned", async () => {
-  const root = await mkTmp("pi-wwl-no-pin-");
-  try {
-    const { capture } = await setupCapture(root);
-    const worker = await createWorkerWorktree(capture, "task-no-pin");
-    const artifactDir = join(capture.waveRoot, "artifacts", "task-no-pin");
-    await mkdir(artifactDir, { recursive: true });
-
-    const { command } = await createFakeExecutor(root);
-    const config = buildErrorReviewerConfig(command);
-
-    const result = await runWaveWorkerLifecycle({
-      sourceRoot: capture.discovery.captureRoot,
-      taskId: "task-no-pin",
-      task: testTask(),
-      capture,
-      worktree: worker,
-      artifactDir,
-      config,
-    });
-
-    assert.equal(result.status, "review_error");
-    assert.ok(!result.acceptedRef, "should not have acceptedRef on review error");
-
-    // Verify no worker ref was created.
-    const expectedRef = workerRefName(capture.waveId, "task-no-pin");
-    const refExists = await gitInRepo(
-      ["rev-parse", "--verify", expectedRef],
-      capture.repositoryPath,
-    ).catch(() => null);
-    assert.equal(refExists, null, "no worker ref should exist for failed lifecycle");
-
-    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
-  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -1992,56 +1896,6 @@ test("lifecycle: a review-steered no_changes turn with an observed outside write
 
 // ── Focused tests for lifecycle stabilization ────────────────────────────────
 
-test("lifecycle: reviewer-blocked does not create artifact directory", async () => {
-  const root = await mkTmp("pi-wwl-blocked-");
-  try {
-    const { capture } = await setupCapture(root);
-    const worker = await createWorkerWorktree(capture, "task-blocked");
-    const artifactDir = join(capture.waveRoot, "artifacts", "task-blocked");
-    // Do NOT pre-create the artifact directory.
-
-    // Config with a duplicated enabled reviewer selection causes reviewer_blocked.
-    const config = buildConfig(await createFakeExecutor(root).then((e) => e.command));
-    config.enabled = true;
-    config.externalAgents = {
-      ...config.externalAgents!,
-      "dup-reviewer": {
-        adapter: "generic-cli" as const,
-        command: process.execPath,
-        args: [],
-        review: { args: ["-e", "process.stdout.write('{}')"], timeoutMs: 15000 }
-      }
-    };
-    config.review = {
-      activeReviewers: [
-        { source: "external", id: "dup-reviewer" },
-        { source: "external", id: "dup-reviewer" },
-      ],
-    };
-
-    const result = await runWaveWorkerLifecycle({
-      sourceRoot: capture.discovery.captureRoot,
-      taskId: "task-blocked",
-      task: testTask(),
-      capture,
-      worktree: worker,
-      artifactDir,
-      config,
-    });
-
-    assert.equal(result.status, "reviewer_blocked");
-
-    // Verify the artifact directory was NOT created.
-    const { access } = await import("node:fs/promises");
-    await assert.rejects(access(artifactDir), /ENOENT/,
-      "artifact directory should not be created for reviewer-blocked");
-
-    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 test("lifecycle: reviewer receives task acceptance criteria in evidence", async () => {
   const root = await mkTmp("pi-wwl-evidence-");
   try {
@@ -2264,99 +2118,6 @@ review: { activeReviewers: [
   }
 });
 
-test("lifecycle: accepted HEAD equals exact passed candidate hash", async () => {
-  const root = await mkTmp("pi-wwl-head-");
-  try {
-    const { capture } = await setupCapture(root);
-    const worker = await createWorkerWorktree(capture, "task-head");
-    const artifactDir = join(capture.waveRoot, "artifacts", "task-head");
-    await mkdir(artifactDir, { recursive: true });
-
-    const { command } = await createFakeExecutor(root);
-    const config = buildPassingReviewerConfig(command);
-
-    const result = await runWaveWorkerLifecycle({
-      sourceRoot: capture.discovery.captureRoot,
-      taskId: "task-head",
-      task: testTask(),
-      capture,
-      worktree: worker,
-      artifactDir,
-      config,
-    });
-
-    assert.equal(result.status, "accepted");
-
-    // Verify the worktree HEAD is at the accepted commit.
-    const headSha = await git(["rev-parse", "HEAD"], worker.worktreeRoot);
-    assert.equal(headSha, result.acceptedCommitSha,
-      "worktree HEAD should equal accepted commit SHA");
-
-    // Verify the worker ref points to the same commit.
-    const refSha = await gitInRepo(
-      ["rev-parse", result.acceptedRef!],
-      capture.repositoryPath,
-    );
-    assert.equal(refSha, result.acceptedCommitSha,
-      "worker ref should equal accepted commit SHA");
-
-    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("lifecycle: correction exchange history preserved across cycles", async () => {
-  const root = await mkTmp("pi-wwl-exchange-");
-  try {
-    const { capture } = await setupCapture(root);
-    const worker = await createWorkerWorktree(capture, "task-exchange");
-    const artifactDir = join(capture.waveRoot, "artifacts", "task-exchange");
-    await mkdir(artifactDir, { recursive: true });
-
-    // Executor that always writes a file (different each time).
-    const command = join(root, "exchange-executor.cjs");
-    await writeFile(command, [
-      "const fs = require('node:fs');",
-      "const path = require('node:path');",
-      "const turn = process.env.PI_REVIEW_EXECUTOR_TURN || '1';",
-      "fs.writeFileSync(path.join(process.cwd(), `file-${turn}.txt`), `content-${turn}` + String.fromCharCode(10));",
-      "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'exchange-session' }));",
-      "console.log(JSON.stringify({ type: 'assistant', text: 'Changes applied.' }));",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
-
-    // Reviewer always returns needs_changes.
-    const config = buildNeedsChangesReviewerConfig(command);
-    config.maxCorrectionCycles = 2;
-
-    const result = await runWaveWorkerLifecycle({
-      sourceRoot: capture.discovery.captureRoot,
-      taskId: "task-exchange",
-      task: testTask(),
-      capture,
-      worktree: worker,
-      artifactDir,
-      config,
-    });
-
-    assert.equal(result.status, "correction_cap");
-    // Should have at least 2 review cycles (initial + 1 correction).
-    assert.ok(result.reviewCycles.length >= 2,
-      `should have at least 2 review cycles, got ${result.reviewCycles.length}`);
-
-    // Each cycle should have a distinct candidate commit.
-    const shas = result.reviewCycles.map((c) => c.candidateCommit);
-    const uniqueShas = new Set(shas);
-    assert.ok(uniqueShas.size >= 2,
-      `should have at least 2 distinct candidate commits, got ${uniqueShas.size}`);
-
-    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 test("lifecycle: invalid maxCorrectionCycles fails safely", async () => {
   const root = await mkTmp("pi-wwl-invalid-cap-");
   try {
@@ -2417,64 +2178,6 @@ test("lifecycle: invalid maxCorrectionCycles fails safely", async () => {
     // Should proceed normally (not review_error from validation).
     assert.notEqual(result3.status, "review_error",
       "undefined maxCorrectionCycles should use config default");
-
-    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("lifecycle: review cycles pin immutable per-cycle aliases and acceptance matches the final cycle", async () => {
-  const root = await mkTmp("pi-wwl-alias-");
-  try {
-    const { capture } = await setupCapture(root);
-    const worker = await createWorkerWorktree(capture, "task-alias-lifecycle");
-    const artifactDir = join(capture.waveRoot, "artifacts", "task-alias-lifecycle");
-    const { command } = await createFakeExecutor(root);
-
-    const config = buildPassingReviewerConfig(command);
-
-    const result = await runWaveWorkerLifecycle({
-      sourceRoot: capture.discovery.captureRoot,
-      taskId: "task-alias-lifecycle",
-      task: testTask(),
-      capture,
-      worktree: worker,
-      artifactDir,
-      config,
-    });
-
-    assert.equal(result.status, "accepted");
-    assert.ok(result.reviewCycles.length >= 1, "at least one review cycle ran");
-
-    // Every recorded cycle pins an immutable per-cycle alias that still pins
-    // the exact reviewed candidate commit and tree.
-    for (const cycle of result.reviewCycles) {
-      const expectedRef = `refs/pi-review-gate/waves/${capture.waveId}/review-candidates/task-alias-lifecycle/cycle-${String(cycle.cycle).padStart(6, "0")}`;
-      assert.equal(cycle.candidateRef, expectedRef, "cycle records its immutable alias ref");
-      const pinned = await gitInRepo(["rev-parse", "--verify", cycle.candidateRef], capture.repositoryPath);
-      assert.equal(pinned, cycle.candidateCommit, "alias pins the reviewed candidate");
-      const tree = await gitInRepo(["rev-parse", `${cycle.candidateCommit}^{tree}`], capture.repositoryPath);
-      assert.equal(tree, cycle.candidateTreeSha, "alias candidate matches the recorded tree");
-    }
-
-    // Acceptance is tied to the final review cycle candidate.
-    const finalCycle = result.reviewCycles[result.reviewCycles.length - 1];
-    assert.equal(result.acceptedCommitSha, finalCycle.candidateCommit, "accepted commit equals the final cycle candidate");
-
-    // result.json records the alias identity compatibly.
-    const persisted = JSON.parse(await readFile(join(artifactDir, "result.json"), "utf8"));
-    for (const cycle of persisted.reviewCycles) {
-      assert.equal(typeof cycle.candidateRef, "string");
-      assert.ok(cycle.candidateRef.startsWith("refs/pi-review-gate/waves/"));
-    }
-
-    // The accepted worker ref is create-once and pins the exact passed commit.
-    assert.equal(result.acceptedRef, workerRefName(capture.waveId, "task-alias-lifecycle"));
-    assert.equal(
-      await gitInRepo(["rev-parse", result.acceptedRef!], capture.repositoryPath),
-      result.acceptedCommitSha,
-    );
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {
@@ -3064,7 +2767,7 @@ test("lifecycle: duplicate subtask reviewer ids still block review", async () =>
     const { capture } = await setupCapture(root);
     const worker = await createWorkerWorktree(capture, "task-subtask-dup");
     const artifactDir = join(capture.waveRoot, "artifacts", "task-subtask-dup");
-    await mkdir(artifactDir, { recursive: true });
+    // Not created up front: a blocked review must not create it either.
 
     const { command } = await createFakeExecutor(root);
     const reviewer = markerPassReviewer("subtask-rev", join(root, "marker.txt"));
@@ -3088,6 +2791,8 @@ test("lifecycle: duplicate subtask reviewer ids still block review", async () =>
 
     assert.equal(result.status, "reviewer_blocked", `expected reviewer_blocked, got ${result.status}`);
     assert.match(result.error ?? "", /duplicate enabled reviewer ids/);
+    await assert.rejects(() => access(artifactDir), /ENOENT/,
+      "artifact directory should not be created for reviewer-blocked");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {

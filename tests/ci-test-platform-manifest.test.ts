@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import test from "node:test";
@@ -10,9 +11,11 @@ import ts from "typescript";
 // with the Windows platform id, or reaches such a comparison through an
 // imported tests/ support module must be classified in
 // .github/windows-test-coverage.json:
-//   (a) needs a real Windows runner,
-//   (b) fully covered on Linux (pure logic or a mocked Windows layer),
-//   (c) POSIX-only (its Windows branches skip by design).
+//   (a) runs on Windows,
+//   (b) runs only on Linux, a gap from before every case had to run on Windows,
+//   (c) skips on Windows, the same kind of gap.
+// No entry may be added to (b) or (c), and every case a pull request adds or
+// renames must run on Windows (addedCaseProblems, against the tested base).
 // Every (a) file must keep a declared Windows invocation, and the declared
 // invocations are compared with the commands that actually run on the
 // enforced triggers: files, name filters (no skip/only filters), opt-in
@@ -233,7 +236,15 @@ function gatesOnSymlink(callback: ts.ArrowFunction | ts.FunctionExpression): boo
 }
 
 /** Parsed declaration facts for one exact source text. */
-type CaseFacts = { titles: Set<string>; windowsOnly: string[]; symlinkGated: string[] };
+type CaseFacts = {
+  titles: Set<string>;
+  windowsOnly: string[];
+  symlinkGated: string[];
+  /** Title expressions that are not literals, with how often each is declared. */
+  computed: Map<string, number>;
+  /** Literal titles and title expressions whose `skip` option holds on Windows. */
+  skippedOnWindows: Set<string>;
+};
 
 /**
  * Declaration facts keyed by the exact source text they were parsed from. A case
@@ -256,17 +267,82 @@ function declaredCases(source: string): CaseFacts {
     parsed = parseCaseFacts(source);
     caseFacts.set(source, parsed);
   }
-  return { titles: new Set(parsed.titles), windowsOnly: [...parsed.windowsOnly], symlinkGated: [...parsed.symlinkGated] };
+  return {
+    titles: new Set(parsed.titles), windowsOnly: [...parsed.windowsOnly], symlinkGated: [...parsed.symlinkGated],
+    computed: new Map(parsed.computed), skippedOnWindows: new Set(parsed.skippedOnWindows),
+  };
+}
+
+/**
+ * Whether an expression is truthy on Windows, as far as its own text and the
+ * file's constants say; undefined when it depends on anything else.
+ */
+function truthyOnWindows(node: ts.Expression, constants: ReadonlyMap<string, ts.Expression>, depth = 0): boolean | undefined {
+  const read = (inner: ts.Expression): boolean | undefined => depth > 20 ? undefined : truthyOnWindows(inner, constants, depth + 1);
+  if (ts.isParenthesizedExpression(node)) return read(node.expression);
+  if (ts.isStringLiteralLike(node)) return node.text !== "";
+  if (ts.isTemplateExpression(node)) return true;
+  if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
+  if (ts.isIdentifier(node)) {
+    if (node.text === "undefined") return false;
+    const constant = constants.get(node.text);
+    return constant === undefined ? undefined : read(constant);
+  }
+  if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
+    const value = read(node.operand);
+    return value === undefined ? undefined : !value;
+  }
+  if (ts.isConditionalExpression(node)) {
+    const condition = read(node.condition);
+    if (condition !== undefined) return read(condition ? node.whenTrue : node.whenFalse);
+    const [yes, no] = [read(node.whenTrue), read(node.whenFalse)];
+    return yes === no ? yes : undefined;
+  }
+  if (!ts.isBinaryExpression(node)) return undefined;
+  const operator = node.operatorToken.kind;
+  if (operator === ts.SyntaxKind.BarBarToken || operator === ts.SyntaxKind.AmpersandAmpersandToken) {
+    const decisive = operator === ts.SyntaxKind.BarBarToken;
+    const values = [read(node.left), read(node.right)];
+    return values.includes(decisive) ? decisive : values.includes(undefined) ? undefined : !decisive;
+  }
+  const sides = [node.left, node.right];
+  const id = sides.find(ts.isStringLiteralLike);
+  if (id === undefined || !sides.some((side) => side.getText() === "process.platform")) return undefined;
+  if (operator === ts.SyntaxKind.EqualsEqualsEqualsToken || operator === ts.SyntaxKind.EqualsEqualsToken) return id.text === WIN_ID;
+  if (operator === ts.SyntaxKind.ExclamationEqualsEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsToken) return id.text !== WIN_ID;
+  return undefined;
 }
 
 function parseCaseFacts(source: string): CaseFacts {
   const titles = new Set<string>();
   const windowsOnly: string[] = [];
   const symlinkGated: string[] = [];
+  const computed = new Map<string, number>();
+  const skippedOnWindows = new Set<string>();
   const file = ts.createSourceFile("case.test.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const constants = new Map<string, ts.Expression>();
+  for (const statement of file.statements) {
+    if (!ts.isVariableStatement(statement) || (statement.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    for (const { name, initializer } of statement.declarationList.declarations) {
+      if (ts.isIdentifier(name) && initializer !== undefined) constants.set(name.text, initializer);
+    }
+  }
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && ["test", "it", "nodeTest"].includes(node.expression.text)) {
       const [first, second] = node.arguments;
+      const title = first === undefined ? undefined : ts.isStringLiteralLike(first) ? first.text : first.getText();
+      if (title !== undefined) {
+        if (!ts.isStringLiteralLike(first!)) computed.set(title, (computed.get(title) ?? 0) + 1);
+        const options = node.arguments.find(ts.isObjectLiteralExpression);
+        const skipped = options?.properties.some((property) => {
+          if (property.name?.getText() !== "skip") return false;
+          const value = ts.isPropertyAssignment(property) ? property.initializer
+            : ts.isShorthandPropertyAssignment(property) ? property.name : undefined;
+          return value !== undefined && truthyOnWindows(value, constants) === true;
+        });
+        if (skipped) skippedOnWindows.add(title);
+      }
       if (first !== undefined && ts.isStringLiteralLike(first)) {
         titles.add(first.text);
         const skip = second !== undefined && ts.isObjectLiteralExpression(second)
@@ -280,7 +356,7 @@ function parseCaseFacts(source: string): CaseFacts {
     ts.forEachChild(node, visit);
   };
   visit(file);
-  return { titles, windowsOnly, symlinkGated };
+  return { titles, windowsOnly, symlinkGated, computed, skippedOnWindows };
 }
 
 /** Repository-relative support modules a test imports, transitively, within tests/. */
@@ -306,15 +382,8 @@ function supportClosure(start: string, read: (path: string) => string | undefine
   return [...seen];
 }
 
-/** Every drift problem; an empty list means the manifest and workflows agree. */
-function coverageProblems(input: CoverageInput): string[] {
-  const problems: string[] = [];
-  const jobs = windowsJobs(input.ci, input.alpha);
-  if (jobs.size < 3) problems.push(`expected at least three enforced Windows jobs, found ${[...jobs.keys()].join(", ") || "none"}`);
-  const files = input.manifest.files ?? {};
-  const keyOf = (name: string): string => `tests/${name}.test.ts`;
-
-  // Commands that reference each file, per enforced Windows job.
+/** Commands that reference each file, per enforced Windows job. */
+function windowsReferences(jobs: Map<string, Job>): Map<string, Array<{ job: string; step: Step; stepIndex: number; command: Command }>> {
   const references = new Map<string, Array<{ job: string; step: Step; stepIndex: number; command: Command }>>();
   for (const [jobKey, job] of jobs) {
     job.steps.forEach((step, stepIndex) => {
@@ -328,6 +397,67 @@ function coverageProblems(input: CoverageInput): string[] {
       }
     });
   }
+  return references;
+}
+
+type ComparedInput = Pick<CoverageInput, "ci" | "alpha" | "manifest" | "tests">;
+
+/**
+ * What a change leaves out on Windows, compared with its base: a case it adds or
+ * renames that no enforced Windows command selects, a case that starts skipping
+ * there, a case that stops running there, and a new entry that records a gap.
+ */
+function addedCaseProblems(base: ComparedInput, head: ComparedInput): string[] {
+  const problems: string[] = [];
+  const keyOf = (name: string): string => `tests/${name}.test.ts`;
+  const runsOnWindows = (input: ComparedInput) => {
+    const references = windowsReferences(windowsJobs(input.ci, input.alpha));
+    // A computed title (undefined here) can only be covered by a run of the whole file.
+    return (name: string, title?: string): boolean => (references.get(name) ?? []).some(({ command }) =>
+      command.skipPatterns === 0 && !command.only && (command.namePatterns.length === 0
+        || (title !== undefined && command.namePatterns.some((pattern) => new RegExp(pattern).test(title)))));
+  };
+  const [ranBefore, runsNow] = [runsOnWindows(base), runsOnWindows(head)];
+  const none: CaseFacts = declaredCases("");
+
+  for (const [name, source] of head.tests) {
+    const before = base.tests.get(name);
+    const now = declaredCases(source);
+    const then = before === undefined ? none : declaredCases(before);
+    for (const title of now.titles) {
+      const shown = `${keyOf(name)}: case ${JSON.stringify(title)}`;
+      if (!then.titles.has(title)) {
+        if (!runsNow(name, title)) problems.push(`${shown} is new and must run in a Windows job`);
+      } else if (ranBefore(name, title) && !runsNow(name, title)) problems.push(`${shown} no longer runs in a Windows job`);
+    }
+    for (const [title, count] of now.computed) {
+      const shown = `${keyOf(name)}: case titled by ${title}`;
+      if (count > (then.computed.get(title) ?? 0)) {
+        if (!runsNow(name)) problems.push(`${shown} is new and needs a Windows run of the whole file`);
+      } else if (ranBefore(name) && !runsNow(name)) problems.push(`${shown} no longer runs in a Windows job`);
+    }
+    for (const title of now.skippedOnWindows) {
+      if (!then.skippedOnWindows.has(title)) problems.push(`${keyOf(name)}: case ${JSON.stringify(title)} skips on Windows`);
+    }
+  }
+  for (const [key, { triage }] of Object.entries(head.manifest.files)) {
+    const before = base.manifest.files[key]?.triage;
+    if (triage !== "a" && (before === undefined || before === "a")) {
+      problems.push(`${key}: class (${triage}) records a gap and cannot be added; the file must run in a Windows job`);
+    }
+  }
+  return problems;
+}
+
+/** Every drift problem; an empty list means the manifest and workflows agree. */
+function coverageProblems(input: CoverageInput): string[] {
+  const problems: string[] = [];
+  const jobs = windowsJobs(input.ci, input.alpha);
+  if (jobs.size < 3) problems.push(`expected at least three enforced Windows jobs, found ${[...jobs.keys()].join(", ") || "none"}`);
+  const files = input.manifest.files ?? {};
+  const keyOf = (name: string): string => `tests/${name}.test.ts`;
+
+  const references = windowsReferences(jobs);
 
   // Selection: named, compared, or helper-delegated.
   const selected = new Map<string, string>();
@@ -495,6 +625,27 @@ function baseInput(): CoverageInput {
   };
 }
 
+/** The inputs at `revision`, reading only what differs from `head` out of Git. */
+function inputAt(revision: string, head: CoverageInput): ComparedInput {
+  const git = (...args: string[]): string => execFileSync("git", ["-C", projectRoot, ...args],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+  const base = git("rev-parse", "--verify", `${revision}^{commit}`).trim();
+  const lines = (text: string): string[] => text.split("\0").filter((line) => line !== "");
+  const changed = new Set(lines(git("diff", "--no-renames", "--name-only", "-z", base, "--", "tests", ".github")));
+  const show = (path: string, same: string): string => changed.has(path) ? git("show", `${base}:${path}`) : same;
+  const tests = new Map<string, string>();
+  for (const path of lines(git("ls-tree", "--name-only", "-z", base, "tests/"))) {
+    const name = /^tests\/([^/]+)\.test\.ts$/.exec(path)?.[1];
+    if (name !== undefined) tests.set(name, show(path, head.tests.get(name) ?? ""));
+  }
+  return {
+    ci: show(".github/workflows/ci.yml", head.ci),
+    alpha: show(".github/workflows/session-host-alpha.yml", head.alpha),
+    manifest: JSON.parse(show(".github/windows-test-coverage.json", JSON.stringify(head.manifest))) as Manifest,
+    tests,
+  };
+}
+
 /** Replace exactly one occurrence, so a mutation can never silently miss. */
 function once(text: string, from: string, to: string): string {
   const normalized = lf(text);
@@ -525,12 +676,81 @@ test("the Windows coverage manifest classifies every selected test file and matc
   assert.deepEqual(coverageProblems(input), []);
 });
 
-test("every class (a) file has a Windows invocation and every class is accounted for", () => {
+const COVERAGE_BASE = process.env.WINDOWS_COVERAGE_BASE?.trim() ?? "";
+
+test("every case this change adds or renames runs on Windows, and none stops running there", {
+  skip: COVERAGE_BASE === "" ? "WINDOWS_COVERAGE_BASE names no commit to compare with" : false,
+}, () => {
+  const head = baseInput();
+  assert.deepEqual(addedCaseProblems(inputAt(COVERAGE_BASE, head), head), []);
+});
+
+test("the Verify jobs compare a pull request with the base its tested merge was built on", () => {
+  const verify = parseSteps(jobBlocks(baseInput().ci).get("verify") ?? []);
+  const step = verify.find(({ commands }) => commands.some(({ files }) => files.includes("ci-test-platform-manifest")));
+  assert.ok(step !== undefined && step.condition === undefined);
+  assert.equal(step.env.WINDOWS_COVERAGE_BASE, "${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}");
+  assert.ok(verify.findIndex(({ run }) => run === "node scripts/release/pr-candidate.cjs") < verify.indexOf(step),
+    "the step that proves HEAD^1 is the pull request's base runs first");
+});
+
+test("a change that leaves a case out on Windows is refused, whatever the reason", () => {
+  const head = baseInput();
+  const file = "synthetic-added";
+  const key = `tests/${file}.test.ts`;
+  const old = 'test("old", () => {});';
+  const anchor = "      - name: Reviewer CLI launch preparation (native cmd.exe, UNC, volume)\n";
+  const at = (source: string | undefined, run?: string, triage?: Triage): ComparedInput => ({
+    ...head,
+    tests: source === undefined ? head.tests : new Map(head.tests).set(file, source),
+    ci: run === undefined ? head.ci : once(head.ci, anchor, `      - name: Synthetic\n        run: ${run}\n${anchor}`),
+    manifest: triage === undefined ? head.manifest
+      : { ...head.manifest, files: { ...head.manifest.files, [key]: { triage, reason: "synthetic" } } },
+  });
+  const whole = `node --test dist-test/tests/${file}.test.js`;
+  const only = (title: string): string => `node --test --test-name-pattern="^${title}$" dist-test/tests/${file}.test.js`;
+  const added = `${old} test("new", () => {});`;
+  const refused = (base: ComparedInput, next: ComparedInput, ...reasons: RegExp[]): void => {
+    const problems = addedCaseProblems(base, next);
+    assert.equal(problems.length, reasons.length, JSON.stringify(problems));
+    reasons.forEach((reason, index) => assert.match(problems[index]!, reason));
+  };
+
+  refused(at(old), at(old)); // a gap from before is not this change's
+  refused(at(old), at(added), /"new" is new/);
+  refused(at(undefined), at(old), /"old" is new/);
+  refused(at(old), at('test("renamed", () => {});'), /"renamed" is new/);
+  refused(at(old), at(added, whole));
+  refused(at(old), at(added, only("new")));
+  refused(at(old), at(added, only("old")), /"new" is new/);
+  refused(at(old), at(added, whole.replace("--test ", "--test --test-skip-pattern=new ")), /"new" is new/);
+
+  refused(at(old), at(`${old} for (const x of xs) test(\`new \${x}\`, () => {});`), /whole file/);
+  refused(at(old), at(`${old} for (const x of xs) test(\`new \${x}\`, () => {});`, only("new")), /whole file/);
+  refused(at(old), at(`${old} for (const x of xs) test(\`new \${x}\`, () => {});`, whole));
+
+  refused(at(old, whole), at(old), /"old" no longer runs/);
+  refused(at(added, whole), at(added, only("new")), /"old" no longer runs/);
+  refused(at(old, whole), at(undefined)); // a deleted case has nothing to run
+
+  for (const skip of [`process.platform === "${WIN_ID}"`, `process.platform === "${WIN_ID}" ? "why" : false`,
+    'process.platform !== "darwin"', `POSIX ? false : "why"`, "true"]) {
+    refused(at(old, whole), at(`const POSIX = process.platform !== "${WIN_ID}"; test("old", { skip: ${skip} }, () => {});`, whole),
+      /"old" skips on Windows/);
+  }
+  for (const skip of [`process.platform !== "${WIN_ID}"`, `process.env.OPT_IN === "1" ? false : "why"`, "false"]) {
+    refused(at(old, whole), at(`test("old", { skip: ${skip} }, () => {});`, whole));
+  }
+
+  refused(at(old), at(old, undefined, "b"), /class \(b\) records a gap/);
+  refused(at(old, undefined, "a"), at(old, undefined, "c"), /class \(c\) records a gap/);
+  refused(at(old, undefined, "c"), at(old, undefined, "c"));
+});
+
+test("every class (a) file has a Windows invocation", () => {
   const { manifest } = baseInput();
   const entries = Object.values(manifest.files);
   assert.ok(entries.some((entry) => entry.triage === "a"), "class (a) entries exist");
-  assert.ok(entries.some((entry) => entry.triage === "b"), "class (b) entries exist");
-  assert.ok(entries.some((entry) => entry.triage === "c"), "class (c) entries exist");
   for (const [key, entry] of Object.entries(manifest.files)) {
     if (entry.triage === "a") assert.ok((entry.invocations ?? []).length > 0, `${key} is class (a) and must run on Windows`);
   }

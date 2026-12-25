@@ -13,7 +13,11 @@
  *   row 4  generic sanitized activity (expanded only)
  *   row 5  generic sanitized activity (expanded only)
  *
+ *   row 6  the Resume or Retry offer, only on a row with no live process whose
+ *          saved conversation its host can reopen (#922); row 4 when collapsed
+ *
  * A card is therefore exactly 5 rows expanded (default) or 3 rows collapsed,
+ * plus that one offer row,
  * one card's extent never overlaps another's, and the three required fixed
  * actions ("Saved conversations", "New session", "Quit host") follow every
  * native card as ordered one-row entries. ONE optional one-row action may
@@ -68,6 +72,10 @@ const ACTIVITY_PREFIX = "    ";
 /** Two-cell marker + one-cell separator are always ASCII and never clipped. */
 const MARKER_CELLS = 2;
 
+/** The one extra row of a card whose saved conversation can be reopened (#922). */
+const RESUME_OFFER = `${MARKER_PLAIN}Resume (enter to resume)`;
+const RETRY_OFFER = `${MARKER_PLAIN}Retry (enter to retry)`;
+
 /** The three required fixed host actions, in their rendered order. */
 export const ROSTER_ACTIONS = ["Saved conversations", "New session", "Quit host"] as const;
 /**
@@ -115,8 +123,10 @@ export interface RosterCardEntry {
   /** Non-empty generic activity lines drawn in the fourth/fifth rows. */
   readonly activity: readonly string[];
   readonly selected: boolean;
-  /** Complete drawn card extent: exactly 5 expanded or 3 collapsed. */
-  readonly rows: 3 | 5;
+  /** The recovery its last row offers, when the card offers one. */
+  readonly recovery?: "resume" | "retry";
+  /** Complete drawn card extent: 5 expanded or 3 collapsed, plus one offer row. */
+  readonly rows: 3 | 4 | 5 | 6;
   /** The complete drawn card, joined for diagnostics; never a fabricated badge. */
   readonly raw: string;
 }
@@ -349,6 +359,13 @@ function isSubmenuRowRemnant(rendered: string, unpadded: string, width: number):
   return false;
 }
 
+/** The offer row exactly as the renderer draws it at this width, or undefined. */
+function recoveryOffer(line: string | undefined, width: number): "resume" | "retry" | undefined {
+  const rendered = line?.trimEnd();
+  if (rendered === renderedActionRow(RESUME_OFFER, width)) return "resume";
+  return rendered === renderedActionRow(RETRY_OFFER, width) ? "retry" : undefined;
+}
+
 interface CardRead {
   readonly entry: RosterCardEntry;
   readonly next: number;
@@ -383,10 +400,14 @@ function readCard(body: readonly string[], start: number, position: number, widt
   const activity = expanded
     ? [fourth!, fifth!].filter((line) => isActivityRow(line)).map((line) => line.slice(ACTIVITY_PREFIX.length).trimEnd())
     : [];
-  const rows: 3 | 5 = expanded ? 5 : 3;
-  const rawLines = expanded
-    ? [titleLine, statusLine, backgroundLine, fourth!, fifth!]
-    : [titleLine, statusLine, backgroundLine];
+  const offerLine = body[start + (expanded ? 5 : 3)];
+  const recovery = /^(?:exited|error)\b/u.test(status) ? recoveryOffer(offerLine, width) : undefined;
+  const rawLines = [
+    titleLine, statusLine, backgroundLine,
+    ...(expanded ? [fourth!, fifth!] : []),
+    ...(recovery === undefined ? [] : [offerLine!]),
+  ];
+  const rows = rawLines.length as RosterCardEntry["rows"];
   return {
     entry: {
       kind: "native",
@@ -397,6 +418,7 @@ function readCard(body: readonly string[], start: number, position: number, widt
       background,
       activity,
       selected: marker === "selected",
+      ...(recovery === undefined ? {} : { recovery }),
       rows,
       raw: rawLines.join("\n"),
     },

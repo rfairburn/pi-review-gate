@@ -148,6 +148,11 @@ jobs:
         # workflow contracts: a Windows-named, win32-branching, or helper-
         # delegated test file must be classified in .github/windows-test-coverage.json,
         # and every class (a) file must keep its declared Windows invocation.
+        # On a pull request it also compares the tested merge with its base, which
+        # the candidate check above proved to be HEAD^1: every case the change adds
+        # or renames must run in a Windows job. Other events have nothing to compare.
+        env:
+          WINDOWS_COVERAGE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: node --test dist-test/tests/ci-workflow.test.js dist-test/tests/ci-test-platform-manifest.test.js
       - name: Package smoke
         run: npm run test:package
@@ -3536,6 +3541,17 @@ jobs:
       - name: Direct Git clone and failure handling
         timeout-minutes: 3
         run: node --test dist-test/tests/session-host-workspace-clone.test.js
+      - name: Saved session Resume and Retry (whole files)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          dist-test/tests/session-host-roster-main.test.js
+          dist-test/tests/session-host-row-resume-main.test.js
+          dist-test/tests/session-host-retry-native-row-ui.test.js
+          dist-test/tests/session-host-remote-row-recovery-ui.test.js
+          dist-test/tests/session-host-network-peer-coordinator-recover.test.js
+          dist-test/tests/session-host-network-roster-bridge.test.js
+          dist-test/tests/session-host-native-roster-witness.test.js
       # The existing macOS-only real-Main/PTY legs, in three bounded serial
       # steps over whole compiled files. Each step sets
       # PI_REVIEW_GATE_REQUIRE_PI_HOST=1, so a missing pin, Node floor, or PTY

@@ -838,6 +838,10 @@ Genuine holes in the ledger withdraw exactly as described below.
   claim, and a source gap cannot restore it. This is observation only: `PreCompact`
   carries only the existing bounded metadata and the `auto`/`manual` trigger.
   Compaction neither proves a turn ended nor carries a stopped-on-input claim.
+  Claude also compacts an idle conversation shortly before its prompt cache expires,
+  under a prompt id no prompt hook reported. The finished turn's id does not have to
+  match it, so the row stays idle. A running turn's compaction must not name another
+  prompt.
   If the transcript shows a newer prompt that the hook observer missed, an
   ordered `Stop` summary alone cannot identify the turn that ended. The next
   accepted prompt re-establishes the binding for terminal confirmation.

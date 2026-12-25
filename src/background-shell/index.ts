@@ -9,7 +9,7 @@ import { onExit } from "signal-exit";
 import { expandableResult, type ToolResultRenderCallback } from "../tool-result-expansion";
 import { isToolCallFingerprint, toolCallFingerprint, type StartLiveness, type SubmittedToolCallFingerprint } from "../tool-call-fingerprint";
 import {
-  selectWindowsPowerShellForJobsAsync,
+  createWindowsJobShellSelector,
   spawnBackgroundJob,
   type WindowsJobShellRoute,
   type WindowsShellSelection,
@@ -1342,6 +1342,7 @@ export function registerBackgroundShell(
   submittedFingerprintFor?: SubmittedToolCallFingerprint,
   onNativeToolError?: (toolCallId: string, toolName: string) => void,
 ): BackgroundShellController {
+  const selectJobShell = createWindowsJobShellSelector();
   const registerTool = (tool: BackgroundShellTool): void => {
     const execute = tool.execute;
     pi.registerTool({
@@ -1422,7 +1423,8 @@ export function registerBackgroundShell(
         // watchdog all take the whole tree down.
         // Windows shell selection (#800) runs no candidate: ordinary
         // PowerShell 7 first, then Store/MSIX PowerShell 7 on its launcher
-        // route, then Windows PowerShell 5.1. Its bounded `where` lookups run
+        // route, then Windows PowerShell 5.1. The first start looks it up and
+        // later ones reuse it while it exists. Its bounded `where` lookups run
         // asynchronously so discovery never blocks the host's event loop
         // (other jobs' output, wakes, stops, and cancellation keep flowing).
         // Everything that can change during that wait is re-checked before
@@ -1433,7 +1435,7 @@ export function registerBackgroundShell(
         let selection: WindowsShellSelection | undefined;
         if (process.platform === "win32") {
           const generation = sessionGeneration;
-          selection = await selectWindowsPowerShellForJobsAsync();
+          selection = await selectJobShell();
           if (_signal?.aborted) return errorResult("ShellStart was cancelled before the job started.");
           if (generation !== sessionGeneration) {
             return errorResult("ShellStart was superseded by a session change before the job started; no job was started.");

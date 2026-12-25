@@ -94,6 +94,16 @@
  *   empty baseline from its own spawn, and that vouch is what lets the provider's
  *   later `SessionStart` rebind the scope without blinking the row through
  *   unknown. Either way the claim dies the moment real work is observed.
+ * - A `/resume` typed at an idle prompt keeps the row idle (#790). The provider
+ *   reports it as a root `SessionEnd(reason: resume)` and then a root
+ *   `SessionStart(source: resume)`. When the end finds the root idle with nothing
+ *   pending, no turn is running in this process, and the resumed history cannot
+ *   start one. So that idle claim stands from the end through its paired start. It
+ *   is never made over a running, unknown, or stopped-on-input foreground, and any
+ *   root work or possible question before the start ends it, input none included.
+ *   `/branch` sends that same end and then a `SessionStart(source: fork)` under the
+ *   same prompt id, and is treated the same. Any other `fork` is an Agents-view move or
+ *   a background copy, whose turn may still be running, so it carries nothing.
  * - A question request also terminates when the source shows its OWN persisted
  *   `tool_result` for that exact `tool_use_id` — the shape a declined or
  *   cancelled question leaves behind when no `Post*` hook ever arrived. That
@@ -394,6 +404,10 @@ export interface NativeClaudeTurnEndConfirmation {
 const WORKING_ACTIVITY = "Working";
 /** Existing sidebar idle label, emitted only for a confirmed root turn end. */
 const READY_ACTIVITY = "Ready";
+/** `SessionEnd.reason` and `SessionStart.source` of a conversation switched by `/resume`. */
+const RESUME = "resume";
+/** `SessionStart.source` after `/branch`, whose end carries reason `resume` too. */
+const FORK = "fork";
 /** Lowercased native question-tool type; matches the shipped AskUserQuestion tool name. */
 const QUESTION_TOOL_TYPE = "askuserquestion";
 
@@ -491,6 +505,10 @@ export class NativeClaudeStatusReducer {
   #scopeFullyObserved = false;
   /** True after an observed root SessionEnd: only a new SessionStart rebinds. */
   #scopeClosed = false;
+  /** True from an idle `/resume` or `/branch` end until its start, or until work shows that start was lost. */
+  #resumeHeld = false;
+  /** The prompt id of the command that end belonged to, which a `/branch` start repeats. */
+  #resumeHeldPromptId: string | null = null;
   /**
    * Which lane last established the current foreground claim. `observed` means
    * this run's own lifecycle lane or the host's own launch of it (including a
@@ -644,10 +662,11 @@ export class NativeClaudeStatusReducer {
 
   /**
    * True only while the published `busy: false` is a genuine IDLE claim: a
-   * source-read terminal record, a corroborated fresh start, or the host's own
-   * launch baseline. A `false` published because a question request stands is a
-   * turn paused on a human, not a conversation at rest, and a caller watching for
-   * what can contradict an idle claim must not treat it as one.
+   * source-read terminal record, a corroborated fresh start, the host's own launch
+   * baseline, or any of those carried across a `/resume` or `/branch`. A `false`
+   * published because a question request stands is a turn paused on a human, not a
+   * conversation at rest, and a caller watching for what can contradict an idle claim
+   * must not treat it as one.
    */
   idleForegroundPublished(): boolean {
     return this.#busy === false;
@@ -658,13 +677,25 @@ export class NativeClaudeStatusReducer {
     return this.#busy === false && this.#foregroundOrigin === "transcript";
   }
 
-  /** A missed prompt can qualify a pair only for the superseded-turn fence. */
+  /** The prompt the running root turn was reported with, or null when none is known. */
+  runningPromptId(): string | null {
+    return this.#busy === true ? this.#currentPromptId() : null;
+  }
+
+  /**
+   * A missed prompt can qualify a pair only for the superseded-turn fence. A running
+   * turn's compaction must not name another prompt. At rest, the last prompt's turn is
+   * over and its id constrains nothing: Claude 2.1.358 compacts an idle conversation
+   * under a new id that no prompt hook reported (#1281). A prompt this run missed is
+   * still caught by its own transcript row, not by this id.
+   */
   canMatchCompaction(sessionId: string, promptId: string | null, promptAlreadyMissed = false): boolean {
     const currentPromptId = this.#currentPromptId();
     return sessionId === this.#scope && !this.#scopeClosed && !this.#startupVouched
       && (promptAlreadyMissed
         || (this.#busy !== null && this.#foregroundOrigin !== null && !this.questionBlocksForeground()))
-      && (promptId === null || currentPromptId === null || promptId === currentPromptId);
+      && (promptId === null || currentPromptId === null || promptId === currentPromptId
+        || this.idleForegroundPublished());
   }
 
   /**
@@ -959,12 +990,19 @@ export class NativeClaudeStatusReducer {
    *
    * `allowChildAttribution` is the caller's statement that it owns the source this
    * edge arrived on — the child's hook is attributable to THIS run and to the one
-   * transcript whose rows its own terminal record will land in. Withholding it does
+   * transcript whose rows its own terminal record will land in. `predatesStart` is the
+   * caller's statement that this edge's relay began before that of a root start already
+   * reduced, so the edge belongs to an earlier visit. Withholding attribution does
    * not soften the reduction: the hole is still declared, and still degrades the
    * census, it simply stays provenance-wide because the caller cannot say which
    * conversation's file the follow-up would be written to.
    */
-  reduce(event: unknown, allowChildAttribution = true, compaction: CompactStartEvidence = "none"): NativeClaudeReduceResult {
+  reduce(
+    event: unknown,
+    allowChildAttribution = true,
+    compaction: CompactStartEvidence = "none",
+    predatesStart = false,
+  ): NativeClaudeReduceResult {
     if (!isRecord(event)) return this.#invalid("malformed-envelope", UNATTRIBUTABLE);
     const scope = readScope(event.agent_id);
     const hookEventName = readToken(event.hook_event_name);
@@ -994,8 +1032,9 @@ export class NativeClaudeStatusReducer {
     const sessionId = readToken(event.session_id);
 
     if (hookEventName === "SessionStart") {
-      return this.#reduceSessionStart(sessionId, scope, event.source, compaction);
+      return this.#reduceSessionStart(sessionId, scope, event.source, readToken(event.prompt_id), compaction, predatesStart);
     }
+    this.releaseResumeIdle(event);
 
     // Every other event is only interpretable against the scope it belongs to.
     if (sessionId === null) {
@@ -1044,10 +1083,14 @@ export class NativeClaudeStatusReducer {
     // A root event whose prompt correlation conflicts with the turn this
     // reducer positively observed is a known-older edge: it can neither move
     // the foreground nor open a request. `UserPromptSubmit` is the prompt
-    // boundary itself, so it always re-establishes the correlation.
+    // boundary itself, so it always re-establishes the correlation. A `/resume`
+    // end carries the id of the `/resume` command, never of the turn before it, and
+    // it ends the session rather than a prompt, so that id cannot make it stale. Only
+    // the end of an earlier visit to this same conversation is still refused by it.
     if (
       scope === "root"
       && hookEventName !== "UserPromptSubmit"
+      && !(hookEventName === "SessionEnd" && readToken(event.reason) === RESUME && !predatesStart)
       && !isQuestionClose
       && promptId !== null
       && currentPromptId !== null
@@ -1062,7 +1105,7 @@ export class NativeClaudeStatusReducer {
 
     switch (hookEventName) {
       case "SessionEnd":
-        return this.#reduceSessionEnd(scope);
+        return this.#reduceSessionEnd(scope, event.reason, promptId);
       case "UserPromptSubmit":
         return this.#reduceUserPromptSubmit(scope, promptId);
       case "Stop":
@@ -1083,9 +1126,11 @@ export class NativeClaudeStatusReducer {
 
   /**
    * A genuine root SessionStart is the only rebind. Apart from the owned startup
-   * vouch and the caller's proved same-root auto-compaction foreground, the new
-   * scope inherits no observations, and only this boundary can
-   * mark the scope fully observed and vouch its question census empty. A
+   * vouch, the caller's proved same-root auto-compaction foreground, and the idle
+   * claim a paired `/resume` end left standing, the new scope inherits no
+   * observations, and only this boundary can mark the scope fully observed and vouch
+   * its question census empty. A start older than one already reduced inherits none of
+   * them: the process has moved on from the conversation it names. A
    * subagent SessionStart never rebinds. A `startup` or `clear` additionally
    * states a brand-new conversation, but the IDLE claim it would support is held
    * until the caller corroborates that the bound source shows no prerecorded
@@ -1101,7 +1146,9 @@ export class NativeClaudeStatusReducer {
     sessionId: string | null,
     scope: ObservedScope,
     source: unknown,
+    promptId: string | null,
     compaction: CompactStartEvidence,
+    predatesStart: boolean,
   ): NativeClaudeReduceResult {
     if (scope === "subagent") return { outcome: "ignored", reason: "subagent-scope" };
     const sameScope = sessionId !== null && sessionId === this.#scope;
@@ -1130,7 +1177,13 @@ export class NativeClaudeStatusReducer {
     // blinking the row through unknown between the host's baseline and the
     // provider's notice. Once ANY work has been observed the vouch is gone, so
     // this never preserves a live or ended turn across a boundary.
-    const preserve = this.#startupVouched && !this.#workObserved();
+    const preserve = this.#startupVouched && !this.#workObserved() && !predatesStart;
+    // The other half of a `/resume` typed at an idle prompt: see #reduceSessionEnd. The
+    // end's relay can lose the race to this start, which then finds the same idle claim
+    // still standing on the conversation it replaces.
+    const switched = readToken(source) === RESUME ? this.#scopeClosed || !sameScope
+      : readToken(source) === FORK && this.#resumeHeld && promptId !== null && promptId === this.#resumeHeldPromptId;
+    const resumedIdle = sessionId !== null && switched && !predatesStart && this.#idleWithNothingPending();
     const sameCompactScope = sameScope && readToken(source) === "compact" && compaction !== "none";
     const carryForeground = sameCompactScope && compaction === "proved-auto"
       && this.canMatchCompaction(sessionId, null);
@@ -1170,10 +1223,10 @@ export class NativeClaudeStatusReducer {
       && !preserve
       && !hadWork
       && isNativeClaudeFreshStartSource(source);
-    if (preserve || carryForeground) {
+    if (preserve || carryForeground || resumedIdle) {
       this.#busy = preservedBusy;
       this.#activity = preservedActivity;
-      this.#foregroundOrigin = preservedOrigin;
+      this.#foregroundOrigin = resumedIdle ? "observed" : preservedOrigin;
       if (carryForeground && rootPrompt !== null) {
         // In idle carry the previous turn's id is only available if a missed
         // prompt later defeats continuity; it is not the current turn's id.
@@ -1189,12 +1242,49 @@ export class NativeClaudeStatusReducer {
       : { outcome: "applied", reason: "scope-rebound", snapshot: this.snapshot() };
   }
 
-  /** An observed root SessionEnd invalidates everything it bounded. */
-  #reduceSessionEnd(scope: ObservedScope): NativeClaudeReduceResult {
+  /**
+   * An observed root SessionEnd invalidates everything it bounded, except that a
+   * `/resume` end keeps a row that is idle with nothing pending exactly that until
+   * its paired start arrives. The claim is about this process, not about either
+   * conversation's transcript, so losing one of those files does not withdraw it.
+   */
+  #reduceSessionEnd(scope: ObservedScope, reason: unknown, promptId: string | null): NativeClaudeReduceResult {
     if (scope === "subagent") return { outcome: "ignored", reason: "subagent-scope" };
+    const idle = readToken(reason) === RESUME && this.#idleWithNothingPending();
     this.#clearObservations();
     this.#scopeClosed = true;
+    if (idle) {
+      this.#busy = false;
+      this.#activity = [READY_ACTIVITY];
+      this.#foregroundOrigin = "observed";
+      this.#scopeFullyObserved = true;
+      this.#resumeHeld = true;
+      this.#resumeHeldPromptId = promptId;
+    }
     return { outcome: "applied", reason: "scope-ended", snapshot: this.snapshot() };
+  }
+
+  /** The root is known idle and no question of any provenance is, or may be, open. */
+  #idleWithNothingPending(): boolean {
+    return this.#busy === false && this.#pendingInput() === false;
+  }
+
+  /**
+   * A hook arrived between an idle `/resume` end and its start, whether or not this
+   * reducer may otherwise read it. Root work, or a question that may have opened in
+   * any scope, means that start was probably lost, so neither idle nor input none can
+   * be defended any longer. Other child work says nothing about the root. Returns
+   * whether a claim was withdrawn.
+   */
+  releaseResumeIdle(event: Record<string, unknown>): boolean {
+    if (!this.#resumeHeld) return false;
+    const name = readToken(event.hook_event_name);
+    const root = readScope(event.agent_id) === "root";
+    const toolType = normalizeToolType(event.tool_name);
+    const mayAsk = name === "PreToolUse" && (toolType === null || toolType === QUESTION_TOOL_TYPE);
+    if (!mayAsk && !(root && name !== null && (name === "SessionStart" || ADOPTABLE_EVENTS.has(name)))) return false;
+    this.#clearObservations();
+    return true;
   }
 
   /**
@@ -1685,6 +1775,8 @@ export class NativeClaudeStatusReducer {
     this.#foregroundOrigin = null;
     this.#freshStartPending = false;
     this.#startupVouched = false;
+    this.#resumeHeld = false;
+    this.#resumeHeldPromptId = null;
     this.#clearTurnToolState();
     this.#openQuestions.clear();
     this.#closedRequests = [];

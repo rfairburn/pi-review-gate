@@ -799,6 +799,20 @@ Genuine holes in the ledger withdraw exactly as described below.
   root. Trailing assistant and tool-result rows before a terminal summary belong
   to the finishing turn; newer work after that terminal boundary can withdraw
   its Ready claim.
+- **`/resume` or `/branch` typed in a live row** ends one conversation and starts
+  another in the same Claude process. If the agent was `idle` with input `none`,
+  both stay that way across the switch, before any new prompt. If it was running,
+  waiting, or `unknown`, the switch does not make it idle, and the agent stays
+  `unknown` until the next prompt or turn end proves otherwise. The earlier history
+  is never read as current activity, and neither is the placeholder reply Claude
+  adds when it reopens a conversation that was interrupted. If Claude's start notice
+  for the new conversation is lost, the next prompt, root tool use, turn end, or
+  question the host sees ends the claim. Agent and input both become `unknown` and
+  stay so until Claude reports another start.
+- A transcript row belongs to the conversation its `sessionId` names. Claude also
+  writes `session_id`, which keeps naming the session the process was launched with
+  after `/resume`, `/clear`, or `/branch`. The host uses it only on a row that has no
+  `sessionId`.
 - An **interrupted turn** sends `Interrupt` instead of `Stop`. The event must name
   this run's root session and the interrupted prompt. The observer checks the
   bound transcript for newer work. With none, the card shows `Claude idle`; when a
@@ -838,6 +852,10 @@ Genuine holes in the ledger withdraw exactly as described below.
   claim, and a source gap cannot restore it. This is observation only: `PreCompact`
   carries only the existing bounded metadata and the `auto`/`manual` trigger.
   Compaction neither proves a turn ended nor carries a stopped-on-input claim.
+  Claude also compacts an idle conversation shortly before its prompt cache expires,
+  under a prompt id no prompt hook reported. The finished turn's id does not have to
+  match it, so the row stays idle. A running turn's compaction must not name another
+  prompt.
   If the transcript shows a newer prompt that the hook observer missed, an
   ordered `Stop` summary alone cannot identify the turn that ended. The next
   accepted prompt re-establishes the binding for terminal confirmation.
@@ -876,8 +894,8 @@ Genuine holes in the ledger withdraw exactly as described below.
   kind of record. The host takes a last line in the exact form of Claude's notice as
   the end, and anything else as output. A command that prints such a line itself makes
   the task count one too low until a later list.
-- Work belongs to the process, not to one conversation. `/clear`, `/resume`, and
-  compaction leave it running, so the counts carry over. They end with the process.
+- Work belongs to the process, not to one conversation. `/clear`, `/resume`, `/branch`,
+  and compaction leave it running, so the counts carry over. They end with the process.
 - A count shows `unknown` only when work may have been missed and no complete list has
   arrived since. This happens:
   - in a session the host did not start, until its first list;
@@ -1431,10 +1449,12 @@ change has no effect on existing work until the next of these three calls. An
 `SubtasksInspect` can read an owned result even when no completion message
 arrived. Recovery tools operate on work owned by that conversation;
 reusing a sidebar row does not transfer old handles. On a supported, proved
-Claude `/clear` or `/resume`, the new conversation regains tool access without
-inheriting the old one's work. On Linux and macOS a fresh tool call needs its own matching
-hook from the current visit, including when you `/resume` back to a previous
-conversation. On other platforms the existing revisit window still applies:
+Claude `/clear`, `/resume`, or `/branch`, the new conversation regains tool access
+without inheriting the old one's work. If the host misses the hook that ends the old
+conversation, or gets it late, a `/branch` has no tools until the next `/resume` or
+`/clear`. On Linux and macOS a fresh tool call needs
+its own matching hook from the current visit, including when you `/resume` back to a
+previous conversation. On other platforms the existing revisit window still applies:
 after 15 seconds, a tool call needs a hook that started after both the window
 and the return, never a late-delivered one from the earlier visit.
 On an owned Codex row, an in-session `/new`, `/resume`, or `/fork` keeps tool
@@ -1778,6 +1798,9 @@ support.
   persisted tool items), and the `-c` / `hooks.SessionStart` configuration layer.
   Those are code readings against pinned versions, not observed provider behavior,
   and they carry the same moves-independently caveat as the clipboard findings above.
+  One part was observed running: isolated Claude Code **2.1.358** sessions on Linux
+  showed the `/resume` and `/branch` hook order and the `sessionId`/`session_id`
+  difference on transcript rows. macOS and Windows builds were not observed.
 - **Naming compatibility observations, separate from the source review above.**
   An isolated Claude Code **2.1.333** probe on Linux observed the native startup
   name before any input. Claude can normalize or truncate what `--name` receives;

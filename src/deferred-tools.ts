@@ -308,11 +308,10 @@ export class DeferredToolManager {
     private readonly isToolEnabledBySettings: (name: string) => boolean = () => true,
     /**
      * Native host support for Pi's builtin `powershell` (#421/#94). Consulted
-     * lazily, at most once per refresh (session start and operating-mode
-     * transitions), and only when the live registry actually carries the
-     * native builtin: for top-level (dynamic) authority and to narrow a
-     * failed startup's retained set. Frozen worker ceilings never consult it.
-     * A throwing probe counts as unsupported.
+     * only when the live registry actually carries the native builtin: for
+     * top-level (dynamic) authority and to narrow a failed startup's retained
+     * set. Frozen worker ceilings never consult it. A throwing probe counts as
+     * unsupported.
      */
     private readonly probeNativePowerShellHost: () => boolean = probeNativePowerShellHostSupport,
     /**
@@ -326,19 +325,6 @@ export class DeferredToolManager {
      */
     private readonly isToolDeniedForPrimaryRole: (name: string) => boolean = () => false,
   ) {}
-
-  /** Cached probe answer; undefined until first needed after the latest refresh. */
-  private nativePowerShellSupported: boolean | undefined;
-
-  /**
-   * Discard the cached native PowerShell host-support answer so the next
-   * reconciliation that meets Pi's builtin `powershell` probes again. The
-   * parent calls this on operating-mode transitions; sessionStart refreshes
-   * on its own. It never probes eagerly and never widens a frozen ceiling.
-   */
-  refreshNativeHostSupport(): void {
-    this.nativePowerShellSupported = undefined;
-  }
 
   /**
    * Issue #434: whether the primary agent's own settings deny list covers
@@ -637,16 +623,11 @@ export class DeferredToolManager {
   }
 
   private nativePowerShellHostSupported(): boolean {
-    if (this.nativePowerShellSupported === undefined) {
-      let supported = false;
-      try {
-        supported = this.probeNativePowerShellHost() === true;
-      } catch {
-        supported = false;
-      }
-      this.nativePowerShellSupported = supported;
+    try {
+      return this.probeNativePowerShellHost() === true;
+    } catch {
+      return false;
     }
-    return this.nativePowerShellSupported;
   }
 
   register(parameters?: Record<string, unknown>): boolean {
@@ -778,7 +759,6 @@ export class DeferredToolManager {
     this.registryUnreadable = false;
     this.activeSetEstablished = false;
     this.sessionDeferred = deferredEnabled;
-    this.nativePowerShellSupported = undefined;
     if (!isDeferredToolHost(this.pi)) return false;
     if (!isObjectIdentity(sessionIdentity)) return this.failClosed(this.pi);
     const registry = authorizationBoundaryRegistry();
@@ -1453,9 +1433,8 @@ export class DeferredToolManager {
       return entry !== undefined && entry.exposure !== "hidden";
     };
 
-    // The host-support probe runs only when the dynamic registry actually
-    // carries Pi's native powershell builtin, and then at most once per
-    // refresh (cached), never per reconciliation.
+    // Host support matters only when the dynamic registry actually carries
+    // Pi's native powershell builtin.
     const authorizedNames = boundary.dynamic
       ? dynamicAuthorizedNames(
         registryEntries,
@@ -1824,11 +1803,10 @@ function createAuthorizationBoundary(input: {
  * this at every surface.
  *
  * Native host support (#421/#94): Pi registers its builtin `powershell` on
- * every platform although it can only run it on Windows with `pwsh.exe` or
- * `powershell.exe` available. The builtin (identified by Pi's public
- * `sourceInfo`, never by name alone) is therefore authorized only when
- * `nativePowerShellSupported` is true; extension or SDK tools that share the
- * name are untouched.
+ * every platform although it can only run it on Windows. The builtin
+ * (identified by Pi's public `sourceInfo`, never by name alone) is therefore
+ * authorized only when `nativePowerShellSupported` is true; extension or SDK
+ * tools that share the name are untouched.
  */
 function dynamicAuthorizedNames(
   registryEntries: ReadonlyMap<string, ToolMetadata>,

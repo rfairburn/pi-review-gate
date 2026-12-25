@@ -984,6 +984,100 @@ const compactSummary = {
 };
 const compactBoundary = compactRow({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "auto" } });
 
+/**
+ * An in-pane `/resume`, replayed from a Claude Code 2.1.358 session on Linux: the hook
+ * order, the `/resume` command's own prompt id on both boundary hooks, and rows whose
+ * `sessionId` is the resumed conversation while `session_id` stays the launch session.
+ */
+function inPaneResumeCase(title: string, warm: boolean): void {
+  test(title, async () => {
+    const harness = await makeHarness();
+    try {
+      const id = await harness.create("claude");
+      const bootstrap = bootstrapOf(harness);
+      const launched = { session: COMPACT_SESSION, path: transcriptFile(harness, "launched.jsonl") };
+      const resumed = { session: OTHER_COMPACT_SESSION, path: transcriptFile(harness, "resumed.jsonl") };
+      const hook = async (at: typeof launched, name: string, extra: Record<string, unknown> = {}) => {
+        const outcome = await harness.relay(bootstrap, claudeHook(at.path, at.session, name, { cwd: harness.workspace, ...extra }));
+        assert.equal(outcome.delivered, "event", name);
+      };
+      const row = (at: typeof launched, fields: Record<string, unknown>) => appendFileSync(at.path, `${JSON.stringify({
+        sessionId: at.session, session_id: launched.session, isSidechain: false, ...fields,
+      })}\n`);
+      const summary = (at: typeof launched) => appendFileSync(at.path, claudeSummaryRow({
+        sessionId: at.session, session_id: launched.session, hookEventName: undefined, isSidechain: false,
+        preventedContinuation: false, failedHookErrorIndexes: [],
+      }));
+      const turn = async (at: typeof launched, prompt_id: string) => {
+        await hook(at, "UserPromptSubmit", { prompt_id });
+        assert.equal(harness.view(id).busy, true);
+        appendFileSync(at.path, `${JSON.stringify({ type: "user", sessionId: at.session, isSidechain: false,
+          promptId: prompt_id, message: { role: "user", content: SECRET_PROMPT } })}\n`);
+        const tool = { tool_name: "Bash", tool_use_id: `tool-${prompt_id}`, prompt_id };
+        await hook(at, "PreToolUse", tool);
+        assert.deepEqual(harness.view(id).activity, ["bash"]);
+        row(at, { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: tool.tool_use_id, name: "Bash" }] } });
+        await hook(at, "PostToolUse", tool);
+        row(at, { type: "user", promptId: prompt_id, message: { role: "user", content: [{ type: "tool_result", tool_use_id: tool.tool_use_id }] } });
+        row(at, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: SECRET_AGENT_MESSAGE }] } });
+        await hook(at, "Stop", { prompt_id, background_tasks: [] });
+        assert.equal(harness.view(id).busy, true, "Stop alone is not the end");
+        summary(at);
+        assertIdle(await harness.waitView(id, (view) => view.busy === false, `the end of ${prompt_id}`));
+      };
+      // Every fact the card needs for `Claude idle | input none`, and both counts.
+      const assertIdle = (view: NativeInstanceView) => {
+        assert.deepEqual([view.busy, view.pendingInput, view.activity, view.activeTasks, view.activeShells],
+          [false, false, ["Ready"], 0, 0]);
+      };
+      // The resumed conversation has history, which must never read as current work.
+      row(resumed, { type: "user", message: { role: "user", content: SECRET_PROMPT } });
+      row(resumed, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: SECRET_AGENT_MESSAGE }] } });
+      summary(resumed);
+
+      await hook(launched, "SessionStart", { source: "startup" });
+      assertIdle(harness.view(id));
+      if (warm) await turn(launched, "warm-up");
+
+      const before = harness.viewsOf(id).length;
+      await hook(launched, "SessionEnd", { reason: "resume", prompt_id: "resume-command" });
+      assertIdle(harness.view(id));
+      await hook(resumed, "SessionStart", { source: "resume", prompt_id: "resume-command" });
+      assertIdle(harness.view(id));
+      await turn(resumed, "first");
+      await turn(resumed, "second");
+      assert.ok(harness.viewsOf(id).slice(before).every((view) => view.busy !== null && view.pendingInput === false
+        && view.activeTasks === 0 && view.activeShells === 0), "no field was ever unknown");
+
+      // And back to the launch conversation.
+      await hook(resumed, "SessionEnd", { reason: "resume", prompt_id: "resume-command-2" });
+      await hook(launched, "SessionStart", { source: "resume", prompt_id: "resume-command-2" });
+      assertIdle(harness.view(id));
+      await turn(launched, "back");
+
+      // Rows after /clear keep the launch session too, so its turns settle the same way.
+      const cleared = { session: "77777777-7777-4777-8777-777777777777", path: transcriptFile(harness, "cleared.jsonl") };
+      await hook(launched, "SessionEnd", { reason: "clear", prompt_id: "clear-command" });
+      await hook(cleared, "SessionStart", { source: "clear", prompt_id: "clear-command" });
+      await turn(cleared, "after-clear");
+
+      // /branch: the same end as /resume, then a start with source fork.
+      const branched = { session: "88888888-8888-4888-8888-888888888888", path: transcriptFile(harness, "branched.jsonl") };
+      const beforeBranch = harness.viewsOf(id).length;
+      await hook(cleared, "SessionEnd", { reason: "resume", prompt_id: "branch-command" });
+      assertIdle(harness.view(id));
+      await hook(branched, "SessionStart", { source: "fork", prompt_id: "branch-command" });
+      assertIdle(harness.view(id));
+      await turn(branched, "after-branch");
+      assert.ok(harness.viewsOf(id).slice(beforeBranch).every((view) => view.busy !== null), "/branch never shows unknown");
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+inPaneResumeCase("#790 an in-pane /resume before any prompt stays idle, and the next turn runs and settles", false);
+inPaneResumeCase("#790 an in-pane /resume after a finished turn stays idle, and the next turn runs and settles", true);
+
 async function claudeCompactionTurn(harness: Harness, idle: boolean, keyFirstPrompt = true) {
   const id = await harness.create("claude");
   const transcript = transcriptFile(harness, "compaction.jsonl");
@@ -1023,8 +1117,10 @@ async function claudeCompactionTurn(harness: Harness, idle: boolean, keyFirstPro
   return { id, transcript, bootstrap, hook, start, pre, stop, finish, prompt };
 }
 
-for (const idle of [false, true]) {
-  test(`#770 auto-compaction preserves the observed ${idle ? "transcript-confirmed idle" : "running Read"} foreground`, async () => {
+function autoCompactionCase(title: string, idle: boolean, launchSession: Record<string, unknown> = {}): void {
+  const summaryRow = compactRow({ ...compactSummary, ...launchSession });
+  const boundaryRow = compactRow({ ...JSON.parse(compactBoundary) as object, ...launchSession });
+  test(title, async () => {
     const harness = await makeHarness();
     try {
       const turn = await claudeCompactionTurn(harness, idle);
@@ -1044,7 +1140,7 @@ for (const idle of [false, true]) {
       const result = idle ? "" : compactRow({ type: "user", message: {
         role: "user", content: [{ type: "tool_result", tool_use_id: "read-1", content: SECRET_TOOL_INPUT }],
       } });
-      appendFileSync(turn.transcript, `${result}${compactBoundary}${compactRow({
+      appendFileSync(turn.transcript, `${result}${boundaryRow}${compactRow({
         type: "attachment", attachment: { type: "compact_file_reference" },
       })}`);
       if (idle) {
@@ -1056,10 +1152,10 @@ for (const idle of [false, true]) {
           await harness.waitView(turn.id, (view) => view.label === customTitle, "the watched append to be read");
         };
         await appendThrough("", "Compaction boundary read");
-        await appendThrough(compactRow(compactSummary), "Compaction summary read");
+        await appendThrough(summaryRow, "Compaction summary read");
         assertForeground(harness.view(turn.id));
       } else {
-        appendFileSync(turn.transcript, compactRow(compactSummary));
+        appendFileSync(turn.transcript, summaryRow);
         await turn.stop("first");
         assertForeground(harness.view(turn.id)); // Stop is not a terminal witness
         turn.finish("first");
@@ -1081,6 +1177,90 @@ for (const idle of [false, true]) {
     }
   });
 }
+autoCompactionCase("#770 auto-compaction preserves the observed running Read foreground", false);
+autoCompactionCase("#770 auto-compaction preserves the observed transcript-confirmed idle foreground", true);
+// After an in-pane /resume the provider's rows keep the launch session in `session_id` (#790).
+autoCompactionCase("#770 auto-compaction preserves the observed transcript-confirmed idle foreground with an in-pane resumed conversation's row fields",
+  true, { session_id: OTHER_COMPACT_SESSION });
+
+// Claude writes the prompt's own row after its hook, so a compaction that opens the
+// turn finds that row above the position the hook recorded.
+function openingCompactionCase(title: string, rowPromptId: string, early: boolean): void {
+  test(title, async () => {
+    const harness = await makeHarness();
+    try {
+      const turn = await claudeCompactionTurn(harness, true);
+      const before = harness.viewsOf(turn.id).length;
+      const promptRow = compactRow({ type: "user", promptId: rowPromptId, message: { role: "user", content: SECRET_PROMPT } });
+      await turn.hook("UserPromptSubmit", { prompt_id: "opening" });
+      if (early) appendFileSync(turn.transcript, promptRow);
+      await turn.pre({ prompt_id: "opening" });
+      if (!early) appendFileSync(turn.transcript, promptRow);
+      if (rowPromptId !== "opening") {
+        await harness.waitView(turn.id, (view) => view.busy === null, "an unreported prompt is still newer work");
+        return;
+      }
+      await turn.start({ prompt_id: "opening" });
+      appendFileSync(turn.transcript, compactBoundary + compactRow(compactSummary)
+        + compactRow({ type: "custom-title", customTitle: "Opening compaction read" }));
+      await harness.waitView(turn.id, (view) => view.label === "Opening compaction read", "the compaction rows to be read");
+      assert.equal(harness.view(turn.id).busy, true);
+      await turn.stop("opening");
+      turn.finish("opening");
+      const ready = await harness.waitView(turn.id, (view) => view.busy === false, "the turn's own witness");
+      assert.deepEqual([ready.pendingInput, ready.activity], [false, ["Ready"]]);
+      assert.ok(harness.viewsOf(turn.id).slice(before).every((view) => view.busy !== null), "never unknown");
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+openingCompactionCase("#770 auto-compaction at the start of a turn, with a prompt row written before PreCompact, keeps it running until it settles", "opening", true);
+openingCompactionCase("#770 auto-compaction at the start of a turn, with a prompt row written after PreCompact, keeps it running until it settles", "opening", false);
+openingCompactionCase("#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn", "unreported", false);
+
+// Claude 2.1.358 compacts an idle conversation shortly before its prompt cache
+// expires, under a new prompt id that no UserPromptSubmit reported. Its summary row
+// carries that id too, between bookkeeping rows and a closing notice.
+test("#1281 idle compaction under a new prompt id keeps the row idle", async (t) => {
+  const idleRows = compactRow({ type: "pr-link" }) + compactBoundary
+    + compactRow({ ...compactSummary, promptId: "idle-compaction" })
+    + compactRow({ type: "attachment", attachment: { type: "environment" } })
+    + compactRow({ type: "system", subtype: "informational", tag: "compacted_while_away", isMeta: false });
+  for (const variant of ["idle", "missed prompt", "conflicting pair prompt ids", "running turn"] as const) {
+    await t.test(variant, async () => {
+      const harness = await makeHarness();
+      try {
+        const turn = await claudeCompactionTurn(harness, variant !== "running turn");
+        const before = harness.viewsOf(turn.id).length;
+        await turn.pre({ prompt_id: "idle-compaction" });
+        await turn.start({ prompt_id: variant === "conflicting pair prompt ids" ? "another" : "idle-compaction" });
+        if (variant === "conflicting pair prompt ids" || variant === "running turn") {
+          assert.equal(harness.view(turn.id).busy, null, "an unproved compaction carries nothing");
+          return;
+        }
+        assert.equal(harness.view(turn.id).busy, false, "the start hook itself keeps the row idle");
+        appendFileSync(turn.transcript, idleRows + (variant === "missed prompt" ? compactPromptRow : "")
+          + compactRow({ type: "custom-title", customTitle: "Idle compaction read" }));
+        await harness.waitView(turn.id, (view) => view.label === "Idle compaction read", "the compaction rows to be read");
+        if (variant === "missed prompt") {
+          assert.equal(harness.view(turn.id).busy, null, "a prompt the hooks never reported still ends the idle claim");
+          return;
+        }
+        assert.ok(harness.viewsOf(turn.id).slice(before).every((view) => view.busy === false && view.pendingInput === false),
+          "no intermediate published row left idle");
+        assert.deepEqual(harness.view(turn.id).activity, ["Ready"]);
+        await turn.prompt("next");
+        assert.equal(harness.view(turn.id).busy, true);
+        await turn.stop("next");
+        turn.finish("next");
+        await harness.waitView(turn.id, (view) => view.busy === false, "the next turn's terminal witness");
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+});
 
 test("#770 a persisted Stop summary cannot finish an uncorroborated compact carry", async (t) => {
   for (const journal of ["", compactBoundary]) {

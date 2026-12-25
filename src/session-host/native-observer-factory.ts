@@ -93,6 +93,7 @@ export function createNativeStatusObserver(
       acceptHook: (event: NativeHookEvent, reconfirmRootStartIdentity?: boolean): void =>
         controller.acceptHook(event, reconfirmRootStartIdentity),
       acceptFailure: (failure: NativeHookFailure): void => controller.acceptFailure(failure),
+      noteRefusedHook: (event: NativeHookEvent): void => controller.noteRefusedHook(event),
       ...(claudeStatusLine ? { acceptClaudeStatusLine: controller.acceptClaudeStatusLine.bind(controller) } : {}),
       // Read-only statusLine model for the exact live conversation; undefined
       // whenever no current published sample of that conversation stated one.

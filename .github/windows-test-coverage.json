@@ -1075,7 +1075,7 @@
     },
     "tests/native-powershell-support.test.ts": {
       "triage": "a",
-      "reason": "Native Windows case L299 (skip !== win32) runs the real pwsh.exe/powershell.exe host probe; the rest is injected.",
+      "reason": "The native Windows case (skip !== win32) runs the default host-support check through the real platform; the rest is injected.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -1257,7 +1257,7 @@
             },
             {
               "id": "live_authority_host_support",
-              "run": "node -e 'const { probeNativePowerShellHostSupport } = require(\"./dist-test/src/native-powershell-support.js\"); if (probeNativePowerShellHostSupport() !== true) { console.error(\"native PowerShell host support is required for live-authority Windows evidence\"); process.exit(1); } console.log(\"native PowerShell host support: true\");'"
+              "run": "node -e 'const { findWindowsPowerShell } = require(\"./dist-test/src/background-shell/shell.js\"); if (process.platform !== \"win32\" || findWindowsPowerShell() === null) { console.error(\"an installed PowerShell is required for live-authority Windows evidence\"); process.exit(1); } console.log(\"PowerShell found: true\");'"
             }
           ]
         }
@@ -1945,7 +1945,7 @@
     },
     "tests/session-host-native-claude-acquisition.test.ts": {
       "triage": "a",
-      "reason": "The six transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement, and draining the accepted prompt's recorded monitoring reads — whose settled, gap-free commit proves the original file's identity was accepted — so the single rename onto the now-unheld path cannot collide with them. The two local-command cases check that a command's rows are carried across reads by that same file identity, and that genuine work after them still counts. Other acquisition cases still run in the Linux full suite.",
+      "reason": "The six transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement, and draining the accepted prompt's recorded monitoring reads — whose settled, gap-free commit proves the original file's identity was accepted — so the single rename onto the now-unheld path cannot collide with them. The two local-command cases check that a command's rows are carried across reads by that same file identity, and that genuine work after them still counts. The cases #790 added or changed run too; the others still run in the Linux full suite.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1957,7 +1957,12 @@
             "^title: a Stop whose barrier sizes a replaced file arms no title read of that replacement$",
             "^replacing the bound transcript file is a gap, not a witness$",
             "^local command: changing /effort at the prompt keeps idle, input, and counts \\(#1251\\)$",
-            "^local command: genuine work after /effort still withdraws idle \\(#1251\\)$"
+            "^local command: genuine work after /effort still withdraws idle \\(#1251\\)$",
+            "^#790 ",
+            "^#770 a prompt row scanned before PreCompact is the running prompt\\x27s own, so compaction carries it$",
+            "^#770 a prompt row scanned before PreCompact of another prompt still defeats the carry$",
+            "^#770 interrupt: a queued prompt that compacts before its first tool stays running, then ends normally$",
+            "^foreign: a summary naming another session or another prompt is inert, and this run\\x27s own summary after it still decides$"
           ]
         }
       ],
@@ -2183,6 +2188,16 @@
     "tests/session-host-native-claude-inbox-instances.test.ts": {
       "triage": "c",
       "reason": "Unix domain sockets and POSIX ownership; skips on win32."
+    },
+    "tests/session-host-native-claude-status.test.ts": {
+      "triage": "a",
+      "reason": "The conversation-switch cases #790 added; the others still run in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": ["^#790 "]
+        }
+      ]
     },
     "tests/session-host-native-claude-version-probe.test.ts": {
       "triage": "a",
@@ -2447,7 +2462,7 @@
     },
     "tests/session-host-native-hook.test.ts": {
       "triage": "a",
-      "reason": "Two admission-pressure cases hold eight one-shot deliveries from one source against a real local broker to fill its delivery budget (the broker counts deliveries globally), then prove the closed lane under that pressure: a discarded matching delivery is acknowledged as rejected and reports exactly one host-local delivery-refused failure to its own source only, wrong, stale, cross-family, and unauthenticated probes plus a malformed frame acknowledge nothing, deliver nothing, and change no lane count, and freeing one held slot admits the next genuine delivery. On Windows named pipes full ACK reads can drain the held slots during the probes, so the holders bind a bounded one-byte client read that never continues: each holder reads one ACK byte and the rest stays pending, keeping the eight deliveries and connections occupied through every probe. Only these two titles are scheduled; the rest of the file stays in the Linux full suite.",
+      "reason": "Two admission-pressure cases hold eight one-shot deliveries from one source against a real local broker to fill its delivery budget (the broker counts deliveries globally), then prove the closed lane under that pressure: a discarded matching delivery is acknowledged as rejected and reports exactly one host-local delivery-refused failure to its own source only, wrong, stale, cross-family, and unauthenticated probes plus a malformed frame acknowledge nothing, deliver nothing, and change no lane count, and freeing one held slot admits the next genuine delivery. On Windows named pipes full ACK reads can drain the held slots during the probes, so the holders bind a bounded one-byte client read that never continues: each holder reads one ACK byte and the rest stays pending, keeping the eight deliveries and connections occupied through every probe. The case #790 changed runs too; the rest of the file stays in the Linux full suite.",
       "nativeCases": [
         "authenticated matching native admission loss reports one closed host-local failure to that source only",
         "wrong, stale, cross-family, and unauthenticated traffic under admission loss cannot reach a valid source"
@@ -2457,7 +2472,8 @@
           "job": "ci.yml#windows-shell",
           "filter": [
             "^authenticated matching native admission loss reports one closed host-local failure to that source only$",
-            "^wrong, stale, cross-family, and unauthenticated traffic under admission loss cannot reach a valid source$"
+            "^wrong, stale, cross-family, and unauthenticated traffic under admission loss cannot reach a valid source$",
+            "^an optional title-order stamp cannot overflow an otherwise valid Claude SessionStart$"
           ]
         }
       ]
@@ -2537,11 +2553,14 @@
     },
     "tests/session-host-native-mcp-lane-instances.test.ts": {
       "triage": "a",
-      "reason": "The unpinned continuation uses the real Windows transcript reader in an instance-level flow. The paired route-less case checks that the successor cannot inherit the managed owner.",
+      "reason": "The unpinned continuation uses the real Windows transcript reader in an instance-level flow. The paired route-less case checks that the successor cannot inherit the managed owner. The #790 cases check tool access across /resume and /branch.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": ["^#911 Windows, real reader: a startup whose proof never answered adopts the late exact record unpinned$|^#911/#912 Windows: a row without the managed route never transfers its owner, even to an exactly recorded fork$"]
+          "filter": [
+            "^#911 Windows, real reader: a startup whose proof never answered adopts the late exact record unpinned$|^#911/#912 Windows: a row without the managed route never transfers its owner, even to an exactly recorded fork$",
+            "^#790 "
+          ]
         }
       ],
       "nativeCases": ["#911 Windows, real reader: a startup whose proof never answered adopts the late exact record unpinned"]
@@ -2778,7 +2797,7 @@
     },
     "tests/session-host-native-status-integration.test.ts": {
       "triage": "a",
-      "reason": "#833: the run-retirement case proves the real Windows stop ladder natively with every child still a fake PTY (no ConPTY, no real provider binary): the confirmed Stop retires the registration and invalidates the capture, the full grace window passes with no PTY signal, and the forced step is exactly one zero-argument kill() on the row's OWN PTY - the synthetic PTY records every call's real argument list, so [] is distinguished from [undefined] and a Windows run cannot claim a POSIX SIGTERM it did not send - and that call's own exit event is what settles the row, releases the staged lease exactly once, and keeps a late file or hook from reviving the retired capture. POSIX keeps its unchanged SIGTERM grace signal and exit code. Only this title is scheduled; the rest of the file stays in the Linux full suite.",
+      "reason": "#833: the run-retirement case proves the real Windows stop ladder natively with every child still a fake PTY (no ConPTY, no real provider binary): the confirmed Stop retires the registration and invalidates the capture, the full grace window passes with no PTY signal, and the forced step is exactly one zero-argument kill() on the row's OWN PTY - the synthetic PTY records every call's real argument list, so [] is distinguished from [undefined] and a Windows run cannot claim a POSIX SIGTERM it did not send - and that call's own exit event is what settles the row, releases the staged lease exactly once, and keeps a late file or hook from reviving the retired capture. POSIX keeps its unchanged SIGTERM grace signal and exit code. The cases #790 added or changed run too; the rest of the file stays in the Linux full suite.",
       "nativeCases": [
         "retiring the run releases the registration, invalidates the capture, and a late file or hook restores nothing"
       ],
@@ -2786,7 +2805,14 @@
         {
           "job": "ci.yml#windows-shell",
           "filter": [
-            "^retiring the run releases the registration, invalidates the capture, and a late file or hook restores nothing$"
+            "^retiring the run releases the registration, invalidates the capture, and a late file or hook restores nothing$",
+            "^#790 ",
+            "^#770 auto-compaction preserves the observed running Read foreground$",
+            "^#770 auto-compaction preserves the observed transcript-confirmed idle foreground$",
+            "^#770 auto-compaction preserves the observed transcript-confirmed idle foreground with an in-pane resumed conversation\\x27s row fields$",
+            "^#770 auto-compaction at the start of a turn, with a prompt row written before PreCompact, keeps it running until it settles$",
+            "^#770 auto-compaction at the start of a turn, with a prompt row written after PreCompact, keeps it running until it settles$",
+            "^#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn$"
           ]
         }
       ]

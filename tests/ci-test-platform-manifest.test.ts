@@ -362,17 +362,19 @@ function addedCaseProblems(base: ComparedInput, head: ComparedInput): string[] {
   };
   const [ranBefore, runsNow] = [runsOnWindows(base), runsOnWindows(head)];
 
-  // Same-titled cases of one suite are one group: how many there are, and how many Windows runs.
-  type Group = { declared: DeclaredCase; count: number; running: number };
+  // Same-titled cases of one suite are one group: how many there are, how many
+  // Windows runs, and the rows that generate them.
+  type Group = { declared: DeclaredCase; count: number; running: number; rows: string[] };
   const groups = (input: ComparedInput, name: string, source: string): Map<string, Group> => {
     const found = new Map<string, Group>();
     const set = new Set((input.manifest.files[keyOf(name)]?.invocations ?? []).flatMap(({ env }) => Object.keys(env ?? {})));
     const path = (declared: DeclaredCase): unknown[] =>
-      [declared.title, declared.computed, declared.data, ...(declared.parent === undefined ? [] : path(declared.parent))];
+      [declared.title, declared.computed, declared.suites, ...(declared.parent === undefined ? [] : path(declared.parent))];
     for (const declared of casesOf(source)) {
       const key = JSON.stringify(path(declared));
-      const group = found.get(key) ?? { declared, count: 0, running: 0 };
+      const group = found.get(key) ?? { declared, count: 0, running: 0, rows: [] };
       group.count += 1;
+      group.rows.push(...declared.rows);
       const optedIn = declared.optIns.some((variable) => set.has(variable) || (variable === "*" && set.size > 0));
       if (declared.windows === "runs" || (declared.windows === "unknown" && optedIn)) group.running += 1;
       found.set(key, group);
@@ -384,10 +386,16 @@ function addedCaseProblems(base: ComparedInput, head: ComparedInput): string[] {
     const earlier = base.tests.get(name);
     const now = groups(head, name, source);
     const then = groups(base, name, earlier ?? "");
-    for (const [key, { declared, count, running }] of now) {
+    for (const [key, { declared, count, running, rows }] of now) {
       const shown = `${keyOf(name)}: case ${declared.computed ? `titled by ${declared.title}` : JSON.stringify(declared.title)}`;
-      const before = then.get(key) ?? { count: 0, running: 0 };
-      const added = count > before.count;
+      const before = then.get(key) ?? { count: 0, running: 0, rows: [] };
+      const left = [...before.rows];
+      const newRow = rows.some((row) => {
+        const at = left.indexOf(row);
+        if (at !== -1) left.splice(at, 1);
+        return at === -1;
+      });
+      const added = count > before.count || newRow;
       if (added && !runsNow(name, declared)) {
         problems.push(`${shown} is new and must run in a Windows job${declared.computed ? ", in a run of the whole file" : ""}`);
       } else if (!added && ranBefore(name, declared) && !runsNow(name, declared)) problems.push(`${shown} no longer runs in a Windows job`);
@@ -703,6 +711,15 @@ test("a change that leaves a case out on Windows is refused, whatever the reason
   refused(at(table("1")), at(table("1, 2"), whole));
   refused(at(table('{ name: "a", want: 1 }')), at(table('{ name: "a", want: 2 }'))); // a corrected row is the same case
   refused(at(table('{ name: "a" }')), at(table('{ name: "b" }')), /whole file/);
+  refused(at(table('"a", "b"')), at(table('"b"'))); // fewer rows, or another order, add no case
+  refused(at(table('"a", "b"')), at(table('"b", "a"')));
+  const staged = (stage: string): string => `for (const { kind, stage } of [{ kind: "a", stage: "one" }, { kind: "a", stage: "${stage}" }]) test(\`\${kind} \${stage}\`, () => {});`;
+  refused(at(staged("two")), at(staged("three")), /whole file/);
+  // Two tests with a table of the same name each read their own.
+  const tables = (first: string, second: string): string => `test("one", () => { const rows = [${first}]; use(rows); });
+    test("two", async (t) => { const rows = [${second}]; for (const row of rows) await t.test(row, () => {}); });`;
+  refused(at(tables('"a"', '"a"')), at(tables('"a", "b"', '"a"')));
+  refused(at(tables('"a"', '"a"')), at(tables('"a"', '"a", "b"')), /titled by row is new/);
   const keyed = (rows: string): string => `const ROWS = {${rows}}; for (const [name] of Object.entries(ROWS)) test(name, () => {});`;
   refused(at(keyed("a: 1")), at(keyed("a: 1, b: 2")), /whole file/);
   refused(at(keyed("a: 1")), at(keyed("a: 2")));
@@ -719,7 +736,24 @@ test("a change that leaves a case out on Windows is refused, whatever the reason
   refused(at(wrapped("{}", "")), at(wrapped("{}", 'own("new", () => {});')), /"new" is new/);
   refused(at(wrapped("{}", ""), whole), at(wrapped("{}", 'own("new", () => {});'), whole));
 
+  // A function named `test` that also forwards options leaves the skip to its caller.
   const windows = `process.platform === "${WIN_ID}"`;
+  const harness = (call: string): string => `function test(name, optionsOrBody, maybeBody) {
+    const options = typeof optionsOrBody === "function" ? {} : optionsOrBody;
+    const body = typeof optionsOrBody === "function" ? optionsOrBody : maybeBody;
+    return nodeTest(name, options, async (t) => body(t)); } ${call}`;
+  const overloaded = (call: string): string => `function test(name, optionsOrBody, maybeBody) {
+    const tracked = (t) => (maybeBody ?? optionsOrBody)(t);
+    if (typeof optionsOrBody === "function") { void nodeTest(name, tracked); } else { void nodeTest(name, optionsOrBody as never, tracked); } } ${call}`;
+  for (const own of [harness, overloaded]) {
+    for (const call of ['test("new", () => {});', 'test("new", { timeout: 1 }, () => {});', 'test("new", body);']) {
+      refused(at(own(""), whole), at(own(call), whole));
+      refused(at(own("")), at(own(call)), /"new" is new/);
+    }
+    refused(at(own(""), whole), at(own(`test("new", { skip: ${windows} }, () => {});`), whole), /"new" skips on Windows/);
+    refused(at(own(""), whole), at(own('test("new", { skip: !canRun() }, () => {});'), whole), /"new" skips on Windows/);
+  }
+
   const skipping = [
     ...[windows, `${windows} ? "why" : false`, 'process.platform !== "darwin"', `POSIX ? false : "why"`, "true", "!canRun()",
       'process.env.OPT_IN === "1" ? false : "why"'].map((skip) => `test("old", { skip: ${skip} }, () => {});`),
@@ -746,6 +780,7 @@ test("a change that leaves a case out on Windows is refused, whatever the reason
   for (const source of [`test("old", { skip: process.platform !== "${WIN_ID}" }, () => {});`, 'test("old", { skip: false }, () => {});',
     `test("old", (t) => { if (process.platform !== "${WIN_ID}") { t.skip("why"); return; } });`,
     `test("old", () => { if (${windows}) { assert.ok(true); return; } });`,
+    `test("old", () => { if (${windows}) return assert.rejects(refusal()); });`,
     // One title with a case for each system still runs on Windows.
     `${old} test("old", { skip: ${windows} }, () => {});`]) {
     refused(at(old, whole), at(source, whole));
@@ -765,6 +800,7 @@ test("a change that leaves a case out on Windows is refused, whatever the reason
   refused(at("", whole), at(opted, whole, "a", { OPT_IN: "1" }));
   refused(at("", whole), at(opted, whole, "a", {}), /"old" skips on Windows, or may/);
   refused(at("", whole), at(opted, whole, "a", { OTHER: "1" }), /"old" skips on Windows, or may/);
+  refused(at("", whole), at('test("old", { skip: !canRun() }, () => { use(process.env.OPT_IN); });', whole, "a", { OPT_IN: "1" }), /"old" skips on Windows, or may/);
 
   refused(at(old), { ...at(added), ci: once(head.ci, anchor,
     `      - name: Synthetic\n        continue-on-error: true\n        run: ${whole}\n${anchor}`) }, /"new" is new/);

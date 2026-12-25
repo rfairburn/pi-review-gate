@@ -130,8 +130,7 @@ test("merge-file execution failures and invalid output fail before any source mu
     ["real signal kill", () => execFileAsync(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"], { encoding: "buffer" })],
     ["real spawn failure", () => execFileAsync(join(root, "missing-executable"), [], { encoding: "buffer" })],
     ["real maxBuffer failure with partial stdout", () => execFileAsync(process.execPath, ["-e", "process.stdout.write('x'.repeat(4096))"], { encoding: "buffer", maxBuffer: 1024 })],
-    // Below, above, between and outside the documented conflict counts, 1..127.
-    ...[0, 128, 1.5, "3"].map((code): [string, () => Promise<Output>] =>
+    ...[0, -1, 128, 255, 1.5, "3", "ENOENT", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"].map((code): [string, () => Promise<Output>] =>
       [`invalid exit code ${JSON.stringify(code)}`, async () => { throw failure({ code }); }]),
     ["conflict count with killed flag", async () => { throw failure({ killed: true }); }],
     ["conflict count with signal", async () => { throw failure({ signal: "SIGTERM" }); }],

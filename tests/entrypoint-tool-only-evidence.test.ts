@@ -380,8 +380,9 @@ test("real settings apply warns Tools + workspace changes → Tools only reset; 
 // but cannot retroactively certify work preceding a recovery/policy baseline.
 // How the history arose and how the checkpoint is stored are independent, so
 // each mode runs once and both strategies advance shared or distinct owners.
-for (const [strategy, modes] of [["raw", ["disable-shared", "fallback"]], ["git", ["disable-distinct", "snapshot"]]] as const) {
-  for (const mode of modes) {
+for (const strategy of ["raw", "git"] as const) {
+  for (const mode of ["disable-distinct", "disable-shared", "fallback", "snapshot"] as const) {
+    if ((strategy === "raw") !== (mode === "disable-shared" || mode === "fallback")) continue;
     test(`${strategy} parent advancement preserves historical coverage: ${mode}`, async () => {
       const historical = mode !== "snapshot";
       const f = await fixture(mode.startsWith("disable") ? { primaryToolOnly: true }

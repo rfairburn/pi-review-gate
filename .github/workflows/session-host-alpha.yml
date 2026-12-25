@@ -289,13 +289,6 @@ jobs:
           dist-test/tests/session-host-network-peer-coordinator-recover.test.js
           dist-test/tests/session-host-network-roster-bridge.test.js
           dist-test/tests/session-host-native-roster-witness.test.js
-      - name: Windows coverage contract
-        # Issue #1280: the same comparison with the pull request's base that the
-        # Verify jobs run, on a Windows checkout. HEAD^1 is that base.
-        timeout-minutes: 3
-        env:
-          WINDOWS_COVERAGE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
-        run: node --test dist-test/tests/ci-test-platform-manifest.test.js
       - name: Real Pi left with Ctrl+D and resumed in its slot (opt-in, fail-closed)
         # Issue #922: the real Main and the pinned real Pi in a real ConPTY. A
         # missing prerequisite is a failure once opted in.
@@ -544,3 +537,11 @@ jobs:
           $env:PI_REVIEW_GATE_CANDIDATE_ENTRY = Join-Path $env:GITHUB_WORKSPACE ".prg-live-authority-candidate\dist\src\index.js"
           node --test --test-name-pattern="manual codemode follows the live registry" dist-test/tests/pi-native-tools-live-authority.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Windows coverage contract
+        # Issue #1280: the same comparison with the pull request's base that the
+        # Verify jobs run, on a Windows checkout. HEAD^1 is that base. It comes
+        # last, so that a refusal hides no other Windows result.
+        timeout-minutes: 3
+        env:
+          WINDOWS_COVERAGE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        run: node --test dist-test/tests/ci-test-platform-manifest.test.js

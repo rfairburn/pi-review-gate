@@ -353,33 +353,37 @@ function addedCaseProblems(base: ComparedInput, head: ComparedInput): string[] {
   const keyOf = (name: string): string => `tests/${name}.test.ts`;
   const runsOnWindows = (input: ComparedInput) => {
     const references = windowsReferences(windowsJobs(input.ci, input.alpha));
-    // A computed title can only be covered by a run of the whole file.
-    return (name: string, { title, computed }: DeclaredCase): boolean => (references.get(name) ?? []).some(({ command }) =>
-      command.skipPatterns === 0 && !command.only && (command.namePatterns.length === 0
-        || (!computed && command.namePatterns.some((pattern) => new RegExp(pattern).test(title)))));
+    // A computed title can only be covered by a run of the whole file, and a
+    // subtest runs with the case it is in.
+    const runs = (name: string, { title, computed, parent }: DeclaredCase): boolean => parent !== undefined ? runs(name, parent)
+      : (references.get(name) ?? []).some(({ command }) => command.skipPatterns === 0 && !command.only
+        && (command.namePatterns.length === 0 || (!computed && command.namePatterns.some((pattern) => new RegExp(pattern).test(title)))));
+    return runs;
   };
   const [ranBefore, runsNow] = [runsOnWindows(base), runsOnWindows(head)];
 
-  // Same-titled cases are one group: how many there are, and how many Windows runs.
+  // Same-titled cases of one suite are one group: how many there are, and how many Windows runs.
   type Group = { declared: DeclaredCase; count: number; running: number };
-  const groups = (source: string, optedIn: boolean): Map<string, Group> => {
+  const groups = (input: ComparedInput, name: string, source: string): Map<string, Group> => {
     const found = new Map<string, Group>();
+    const set = new Set((input.manifest.files[keyOf(name)]?.invocations ?? []).flatMap(({ env }) => Object.keys(env ?? {})));
+    const path = (declared: DeclaredCase): unknown[] =>
+      [declared.title, declared.computed, declared.data, ...(declared.parent === undefined ? [] : path(declared.parent))];
     for (const declared of casesOf(source)) {
-      const key = JSON.stringify([declared.title, declared.computed, declared.data]);
+      const key = JSON.stringify(path(declared));
       const group = found.get(key) ?? { declared, count: 0, running: 0 };
       group.count += 1;
+      const optedIn = declared.optIns.some((variable) => set.has(variable) || (variable === "*" && set.size > 0));
       if (declared.windows === "runs" || (declared.windows === "unknown" && optedIn)) group.running += 1;
       found.set(key, group);
     }
     return found;
   };
-  const optedIn = (input: ComparedInput, name: string): boolean => (input.manifest.files[keyOf(name)]?.invocations ?? [])
-    .some(({ env }) => Object.keys(env ?? {}).length > 0);
 
   for (const [name, source] of head.tests) {
     const earlier = base.tests.get(name);
-    const now = groups(source, optedIn(head, name));
-    const then = earlier === source ? now : groups(earlier ?? "", optedIn(base, name));
+    const now = groups(head, name, source);
+    const then = groups(base, name, earlier ?? "");
     for (const [key, { declared, count, running }] of now) {
       const shown = `${keyOf(name)}: case ${declared.computed ? `titled by ${declared.title}` : JSON.stringify(declared.title)}`;
       const before = then.get(key) ?? { count: 0, running: 0 };
@@ -387,14 +391,14 @@ function addedCaseProblems(base: ComparedInput, head: ComparedInput): string[] {
       if (added && !runsNow(name, declared)) {
         problems.push(`${shown} is new and must run in a Windows job${declared.computed ? ", in a run of the whole file" : ""}`);
       } else if (!added && ranBefore(name, declared) && !runsNow(name, declared)) problems.push(`${shown} no longer runs in a Windows job`);
-      if (added ? running - before.running < count - before.count && running <= before.running : running === 0 && before.running > 0) {
+      if (running === 0 && (added || before.running > 0)) {
         problems.push(`${shown} skips on Windows, or may`);
       }
     }
   }
   for (const [key, { triage }] of Object.entries(head.manifest.files)) {
     const before = base.manifest.files[key]?.triage;
-    if (triage !== "a" && (before === undefined || before === "a")) {
+    if (triage !== "a" && triage !== before) {
       problems.push(`${key}: class (${triage}) records a gap and cannot be added; the file must run in a Windows job`);
     }
   }
@@ -697,6 +701,20 @@ test("a change that leaves a case out on Windows is refused, whatever the reason
   refused(at(table("1")), at(table("1")));
   refused(at(table("1")), at(table("1, 2")), /whole file/);
   refused(at(table("1")), at(table("1, 2"), whole));
+  refused(at(table('{ name: "a", want: 1 }')), at(table('{ name: "a", want: 2 }'))); // a corrected row is the same case
+  refused(at(table('{ name: "a" }')), at(table('{ name: "b" }')), /whole file/);
+  const keyed = (rows: string): string => `const ROWS = {${rows}}; for (const [name] of Object.entries(ROWS)) test(name, () => {});`;
+  refused(at(keyed("a: 1")), at(keyed("a: 1, b: 2")), /whole file/);
+  refused(at(keyed("a: 1")), at(keyed("a: 2")));
+  // A property is not the constant that happens to share its name.
+  const property = (value: number): string => `const clone = ${value}; for (const row of [{ clone: false }]) test(String(row), () => {});`;
+  refused(at(property(1)), at(property(2)));
+  const built = (rows: string): string => `const make = () => [${rows}]; for (const row of make().filter(Boolean)) test(row, () => {});`;
+  refused(at(built("1")), at(built("1, 2")), /whole file/);
+  const counted = (last: number): string => `for (let i = 0; i < ${last}; i += 1) test(String(i), () => {});`;
+  refused(at(counted(1)), at(counted(2)), /whole file/);
+  const constant = (title: string): string => `const TITLE = "${title}"; test(TITLE, () => {});`;
+  refused(at(constant("old")), at(constant("new")), /"new" is new/);
   const wrapped = (options: string, calls: string): string => `function own(name, run) { test(name, ${options}, run); } ${calls}`;
   refused(at(wrapped("{}", "")), at(wrapped("{}", 'own("new", () => {});')), /"new" is new/);
   refused(at(wrapped("{}", ""), whole), at(wrapped("{}", 'own("new", () => {});'), whole));
@@ -714,6 +732,11 @@ test("a change that leaves a case out on Windows is refused, whatever the reason
     wrapped(`{ skip: ${windows} }`, 'own("old", () => {});'),
     `test("old", (t) => { if (${windows}) { t.skip("why"); return; } });`,
     `test("old", () => { if (${windows}) return; });`,
+    `test("old", () => { if (${windows}) { note(); return; } });`,
+    'test("old", (t) => { if (!agent) return t.skip("why"); });',
+    wrapped("{}", `own("old", () => { if (${windows}) return; });`),
+    'if (POSIX) { test("old", () => {}); }', `if (${windows}) {} else test("old", () => {});`, 'POSIX && test("old", () => {});',
+    'if (canRun()) test("old", () => {});', 'const alias = POSIX ? test : () => {}; alias("old", () => {});',
   ].map((source) => `const POSIX = process.platform !== "${WIN_ID}"; ${source}`);
   for (const source of skipping) {
     refused(at(old, whole), at(source, whole), /"old" skips on Windows, or may/);
@@ -722,13 +745,26 @@ test("a change that leaves a case out on Windows is refused, whatever the reason
   }
   for (const source of [`test("old", { skip: process.platform !== "${WIN_ID}" }, () => {});`, 'test("old", { skip: false }, () => {});',
     `test("old", (t) => { if (process.platform !== "${WIN_ID}") { t.skip("why"); return; } });`,
+    `test("old", () => { if (${windows}) { assert.ok(true); return; } });`,
+    // One title with a case for each system still runs on Windows.
     `${old} test("old", { skip: ${windows} }, () => {});`]) {
-    refused(at(source.startsWith(old) ? `${old} ${old}` : old, whole), at(source, whole));
+    refused(at(old, whole), at(source, whole));
+    refused(at("", whole), at(source, whole));
   }
+  const suites = (skip: string): string => `describe("one", () => { it("same", () => {}); }); describe("two", () => { it("same", { skip: ${skip} }, () => {}); });`;
+  refused(at(suites("false"), whole), at(suites(windows), whole), /"same" skips on Windows/);
+
+  // A subtest runs with its case, and may not skip either.
+  const parent = (child: string): string => `test("old", async (t) => { ${child} });`;
+  refused(at(parent(""), whole), at(parent('await t.test("child", () => {});'), whole));
+  refused(at(parent("")), at(parent('await t.test("child", () => {});')), /"child" is new/);
+  refused(at(parent(""), whole), at(parent(`await t.test("child", { skip: ${windows} }, () => {});`), whole), /"child" skips on Windows/);
+
   // An opt-in counts only once the declared Windows run sets it.
   const opted = 'test("old", { skip: process.env.OPT_IN === "1" ? false : "why" }, () => {});';
   refused(at("", whole), at(opted, whole, "a", { OPT_IN: "1" }));
   refused(at("", whole), at(opted, whole, "a", {}), /"old" skips on Windows, or may/);
+  refused(at("", whole), at(opted, whole, "a", { OTHER: "1" }), /"old" skips on Windows, or may/);
 
   refused(at(old), { ...at(added), ci: once(head.ci, anchor,
     `      - name: Synthetic\n        continue-on-error: true\n        run: ${whole}\n${anchor}`) }, /"new" is new/);
@@ -736,6 +772,7 @@ test("a change that leaves a case out on Windows is refused, whatever the reason
   refused(at(old), at(old, undefined, "b"), /class \(b\) records a gap/);
   refused(at(old, undefined, "a"), at(old, undefined, "c"), /class \(c\) records a gap/);
   refused(at(old, undefined, "c"), at(old, undefined, "c"));
+  refused(at(old, undefined, "b"), at(old, undefined, "c"), /class \(c\) records a gap/);
 });
 
 test("every class (a) file has a Windows invocation", () => {

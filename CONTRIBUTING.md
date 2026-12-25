@@ -100,16 +100,16 @@ description — truthful tests only, never fabricated or placeholder results:
 
 Every test case a pull request adds or renames in the Node test suite
 (`tests/*.test.ts`) runs in a Windows CI job in that same pull request. There
-are no exceptions: that the code has no Windows
-branch, that Linux covers the logic, or that a fixture only works on POSIX is
-not a reason to leave Windows out. Where Windows does something differently,
+are no exceptions: that the code has no Windows branch, that Linux covers the
+logic, or that a fixture only works on POSIX is not a reason to leave Windows
+out. Where Windows does something differently,
 the case tests what Windows does. A case that already runs on Windows keeps
 running there.
 
 CI compares the pull request with its base and fails when it finds a case that is
-left out, skips on Windows, or loses its Windows run. The few skips it cannot
-see break the rule just the same. The remaining files listed as not
-running on Windows are gaps to close, not a precedent. See
+left out, skips on Windows, or loses its Windows run. What it cannot see breaks
+the rule just the same. The remaining files listed as not running on Windows are
+gaps to close, not a precedent. See
 [Windows test coverage](docs/development.md#windows-test-coverage).
 
 ## Documentation and changelog

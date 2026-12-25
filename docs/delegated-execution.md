@@ -128,8 +128,8 @@ per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch
   worker reported, then the recorded selection, then the recorded entry ID, or
   `executor pending` when none is recorded. `SubtasksWatch` and the live widget
   use the same order, so they agree after a failover; the one difference is a
-  task with only an entry ID, which they look up in current settings. The label
-  is cut at 200 characters. An operation that
+  task with only an entry ID, which they look up in current settings. `SubtasksInspect`
+  also puts the label on one line and cuts it at 200 characters. An operation that
   fails after input validation returns a snapshot scoped to the execution (and
   exact task) the request actually named — or, when it named neither, the sole
   associated execution for operations that act on an existing one (several

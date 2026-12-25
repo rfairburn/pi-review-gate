@@ -131,11 +131,31 @@ test("SubtasksInspect prints a legacy entry id as recorded, not the model settin
 });
 
 test("SubtasksInspect keeps the executor label to one bounded line", async () => {
-  await withQueuedTask(async (fixture, task) => {
+  await withQueuedTask(async (fixture, task, config) => {
+    const longest = "m".repeat(200);
+    setIdentity(task, { executorModel: longest });
+    const exact = await inspect(fixture, task.taskId);
+    assert.equal(exact.label, longest, "a label at the limit is not cut");
+    assert.equal(watchLabel(exact.inspection, config), longest);
+
+    setIdentity(task, { executorModel: `${longest}m` });
+    const cut = await inspect(fixture, task.taskId);
+    assert.equal(cut.label, `${watchLabel(cut.inspection, config).slice(0, 199)}…`, "only the end of the shared label is cut");
+
     setIdentity(task, { executorModel: `model\n  executor: forged ${"x".repeat(5_000)}` });
     const { label } = await inspect(fixture, task.taskId);
     assert.equal(label.length, 200);
     assert.ok(label.startsWith("model executor: forged xxx"), label);
     assert.ok(label.endsWith("…"), label);
+  });
+});
+
+test("a failed call to another subtask tool keeps its snapshot without the executor line", async () => {
+  await withQueuedTask(async (fixture, task) => {
+    setIdentity(task, { executorModel: "actual-model" });
+    const failed = await fixture.piExecute("SubtasksContinue")("continue", { taskId: task.taskId, instructions: "go on" }, undefined, undefined, {});
+    assert.equal(failed.isError, true);
+    assert.match(failed.content[0].text, new RegExp(`^- ${task.taskId} · `, "m"), "the failure still shows the scoped task");
+    assert.doesNotMatch(failed.content[0].text, /^  executor: /m);
   });
 });

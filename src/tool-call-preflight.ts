@@ -16,7 +16,11 @@ interface NestedCallRecord {
   id: string;
   parentToolCallId: string;
   name: string;
+  /** Identity of the validated arguments. */
   fingerprint: string;
+  /** A copy of the arguments as announced, before validation, when they were comparable. */
+  submitted?: unknown;
+  /** Place among the calls its direct caller made. */
   position: number;
   admission?: "allowed" | "blocked";
   /**
@@ -37,7 +41,7 @@ interface NestedCallRecord {
  * never do so (unknown tool, invalid arguments, role boundary), but it still
  * separates the calls around it, as it does in a native batch.
  */
-type AnnouncedNestedCall = Pick<NestedCallRecord, "id" | "name"> & { fingerprint?: string; outcome?: undefined };
+type AnnouncedNestedCall = Pick<NestedCallRecord, "id" | "name" | "submitted" | "executionEnded"> & { outcome?: undefined };
 
 type NestedLineageCause = "unrooted" | "blocked" | "settled";
 
@@ -102,6 +106,7 @@ export class NativeToolCallPreflight {
     const hooks = [
       registerHook(pi, "message_end", (...args) => this.onMessageEnd(args)),
       registerHook(pi, "tool_execution_start", (...args) => this.onExecutionStart(args)),
+      registerHook(pi, "tool_execution_end", (...args) => this.onExecutionEnd(args)),
       registerHook(pi, "tool_result", (...args) => this.onToolResult(args)),
       registerHook(pi, "session_tree", () => this.reset()),
     ];
@@ -327,16 +332,32 @@ export class NativeToolCallPreflight {
     // observed start arrives as an announced call; admission marks the call
     // started exactly like the direct member path does.
     const announced = issued[index];
-    if (announced?.name === event.name) record.executionStartObserved = true;
+    if (announced?.name === event.name) {
+      record.executionStartObserved = true;
+      record.submitted = announced.submitted;
+    }
     issued[index] = record;
 
-    // The same consecutive-run rule as the direct path (#1194). Validation can
-    // normalize arguments, so a call still awaiting preflight is compared by what
-    // was announced. Concurrent calls can preflight out of issue order: the run
-    // extends both ways, and the most recently considered call comes first.
+    // The same consecutive-run rule as the direct path (#1194). Concurrent calls
+    // can preflight out of issue order: the run extends both ways, and the most
+    // recently considered call comes first. Pi does not expose what a call still
+    // awaiting preflight will validate to, so its announced arguments are matched
+    // against these validated ones and every submission known to produce them (#1197).
+    // Only the very same arguments count when the call ended without reaching this
+    // guard, or when the known submission needed no conversion of the tool's own:
+    // a submitted 1 that became the path "1" says nothing about "01".
+    const knownForms: unknown[] = [input];
+    for (const call of issued) {
+      if (call.outcome !== undefined && call.fingerprint === fingerprint && call.submitted !== undefined) knownForms.push(call.submitted);
+    }
     const identical = (candidate: AnnouncedNestedCall | NestedCallRecord) =>
-      candidate.fingerprint !== undefined
-      && candidate.fingerprint === (candidate.outcome === undefined ? announced?.fingerprint : fingerprint);
+      candidate.outcome !== undefined
+        ? candidate.fingerprint === fingerprint
+        : candidate.name === event.name
+          && candidate.submitted !== undefined
+          && knownForms.some((form) => candidate.executionEnded || (form !== input && couldValidateTo(form, input))
+            ? toolCallFingerprint(event.name, candidate.submitted) === toolCallFingerprint(event.name, form)
+            : couldValidateTo(candidate.submitted, form));
     const run = new Set([
       ...matchingRun(issued, identical, index - 1, -1),
       ...matchingRun(issued, identical, index + 1, 1),
@@ -434,10 +455,15 @@ export class NativeToolCallPreflight {
     return { ok: true };
   }
 
-  /** Execution can end during evidence capture, before the audit even starts.
+  /** Execution can end during evidence capture, before the audit even starts, and a
+   * nested call Pi or an earlier guard refused ends without reaching preflight.
    * Remember this on the existing batch record, independently of result status. */
-  noteExecutionEnd(id: string): void {
-    const call = this.membersById.get(id) ?? this.nestedById.get(id);
+  private onExecutionEnd(args: unknown[]): void {
+    const id = eventCallId(args);
+    if (!id) return;
+    const parentToolCallId = eventParentToolCallId(args);
+    const call = this.membersById.get(id) ?? this.nestedById.get(id)
+      ?? (parentToolCallId ? this.nestedCallsByParent.get(parentToolCallId)?.find((candidate) => candidate.id === id) : undefined);
     if (call) call.executionEnded = true;
   }
 
@@ -463,7 +489,9 @@ export class NativeToolCallPreflight {
     predecessor?: NestedCallRecord,
     earlierResultObserved = false,
   ): string {
-    const location = `nested call ${record.position} (${record.name}) in this codemode script`;
+    // Positions count one caller's calls, and that caller can itself be a nested call.
+    const caller = this.nestedById.get(record.parentToolCallId);
+    const location = `nested call ${record.position} (${record.name}) ${caller ? `made by nested call ${caller.position} (${caller.name})` : "in this codemode script"}`;
     let lead: string;
     if (record.name === "ShellStart" && cause === "active") {
       const identity = status?.state === "active" && status.identity ? ` ${status.identity}` : "";
@@ -487,7 +515,7 @@ export class NativeToolCallPreflight {
       } else if (predecessor && predecessor.outcome === "unknown") {
         lead = `Duplicate ${record.name} blocked: ${location} matches an adjacent request whose execution outcome was not observed; this call did not run.`;
       } else {
-        lead = `Duplicate ${record.name} blocked: ${location} matches an earlier identical request in this script; this call did not run.`;
+        lead = `Duplicate ${record.name} blocked: ${location} matches an earlier identical request in this ${caller ? "sequence" : "script"}; this call did not run.`;
       }
     }
     const nextStep = toolSpecificNextStep(record.name, earlierResultObserved);
@@ -678,9 +706,10 @@ export class NativeToolCallPreflight {
     const parentToolCallId = eventParentToolCallId(args);
     if (!parentToolCallId || !isNestedChildCallId(id, parentToolCallId)) return;
     if (!this.resolveNestedLineage(parentToolCallId).ok) return;
-    const input = eventArgs(args);
-    const fingerprint = input ? toolCallFingerprint(name, input) : undefined;
-    this.nestedCallsIssuedBy(parentToolCallId).push({ id, name, ...(fingerprint ? { fingerprint } : {}) });
+    const submitted = eventArgs(args);
+    // Copied because a tool can rewrite its announced arguments while Pi prepares it.
+    const comparable = toolCallFingerprint(name, submitted) !== undefined;
+    this.nestedCallsIssuedBy(parentToolCallId).push({ id, name, ...(comparable ? { submitted: structuredClone(submitted) } : {}) });
   }
 
   private onToolResult(args: unknown[]): { isError: true } | undefined {
@@ -912,6 +941,32 @@ function matchingRun<T>(calls: readonly T[], matches: (call: T) => boolean, star
 }
 
 /**
+ * Whether Pi's validation could turn `submitted` into `target`, both already known
+ * to be plain JSON. Pi converts between scalar types, wraps a single value for an
+ * array, and drops an optional null; the target's own types stand in for the
+ * schema, so a field that accepts both forms still matches. Two values of the same
+ * scalar type never match unless they are equal: paths `"1"` and `"01"` are
+ * distinct, as are 5 and 5.9 even though an integer field would truncate the latter.
+ */
+function couldValidateTo(submitted: unknown, target: unknown): boolean {
+  if (Array.isArray(target)) {
+    return Array.isArray(submitted)
+      ? submitted.length === target.length && submitted.every((item, index) => couldValidateTo(item, target[index]))
+      : target.length === 1 && couldValidateTo(submitted, target[0]);
+  }
+  if (isRecord(target)) {
+    return isRecord(submitted)
+      && Object.keys(target).every((key) => Object.hasOwn(submitted, key))
+      && Object.keys(submitted).every((key) => Object.hasOwn(target, key)
+        ? couldValidateTo(submitted[key], target[key])
+        : submitted[key] === null);
+  }
+  if (typeof submitted === typeof target || typeof submitted === "object" || target === null) return Object.is(submitted, target);
+  if (typeof target === "string") return String(submitted) === target;
+  return Number(submitted) === Number(target) || String(submitted).toLowerCase() === String(target);
+}
+
+/**
  * The call of one identical run (most recently considered first) that carries its
  * accounting: the latest executed result, refusal, or guard block, and otherwise
  * the latest timed-out audit attempt, which speaks for the identity only when
@@ -991,9 +1046,10 @@ function eventParentToolCallId(args: unknown[]): string | undefined {
   return undefined;
 }
 
-function eventArgs(args: unknown[]): Record<string, unknown> | undefined {
+/** The announced arguments. A script can pass any JSON value, which the tool may convert itself. */
+function eventArgs(args: unknown[]): unknown {
   for (const value of args) {
-    if (isRecord(value) && isRecord(value.args)) return value.args;
+    if (isRecord(value) && value.args !== undefined) return value.args;
   }
   return undefined;
 }

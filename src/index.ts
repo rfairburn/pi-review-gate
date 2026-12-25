@@ -246,7 +246,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   let toolCallObserver: (...args: unknown[]) => unknown = (...args) => nativeToolPreflight.preflight(args);
   const preflightHookReady = nativeToolPreflight.registerToolCallHook(pi, (...args) => toolCallObserver(...args));
   if (!lifecycleHooksReady || !preflightHookReady) {
-    throw new Error("review gate: native duplicate-call preflight requires Pi message_end, tool_call, tool_execution_start, tool_result, and session_tree hooks; no extension tools were registered");
+    throw new Error("review gate: native duplicate-call preflight requires Pi message_end, tool_call, tool_execution_start, tool_execution_end, tool_result, and session_tree hooks; no extension tools were registered");
   }
 
   const webTools = dependencies.webTools ?? (canRegisterWebTools(pi) ? new WebToolManager(pi, loaded.config) : undefined);
@@ -519,7 +519,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     if (!id) return;
     // Pi cancels outstanding nested calls when the script ends. Its child
     // signal isn't exposed to tool_call hooks, which may still be awaiting us.
-    nativeToolPreflight.noteExecutionEnd(id);
+    // The preflight's own hook, registered first, has already noted this end.
     overrides.retireInactive(callId => nativeToolPreflight.canOverride(callId));
   });
   let checkpointRestartBlocked: string | undefined;

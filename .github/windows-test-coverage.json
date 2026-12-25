@@ -3866,6 +3866,11 @@
       "triage": "c",
       "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
     },
+    "tests/tool-call-preflight.test.ts": {
+      "triage": "a",
+      "reason": "The whole file runs natively: portable duplicate-call admission over synthetic Pi events, plus one case that backs up and rereads real files.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
     "tests/tool-protection-override-admission.test.ts": {
       "triage": "b",
       "reason": "Injected auditor replies and operator decisions test portable admission behavior.",

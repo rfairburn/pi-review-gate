@@ -9820,6 +9820,7 @@ async #ensureNativeReviewDirectoryAsync(
 			if (!isNativeConversationId(sessionId) || !nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)) return false;
 			const windows = state.windows;
 			if (state.promoting?.event === event) return true;
+			const branched = event.source === "fork" && this.#isClaudeBranchStart(state, event);
 			if (windows !== undefined && event.source === "fork") {
 				// #911 Windows: every fork candidate is screened before the unbound and
 				// same-UUID shortcuts, and fences any capture begun before it. A fork never
@@ -9838,13 +9839,19 @@ async #ensureNativeReviewDirectoryAsync(
 				// accept either hex case); the live-predecessor check and the proof keep the
 				// exact provider strings.
 				windows.forkEpoch += 1;
+				const successorKey = sessionId.toLowerCase();
+				// A `/branch` (#790) reads no continuation and takes over no owner, so of
+				// these fences only the replay vetoes concern it.
+				if (branched) {
+					return successorKey !== state.providerId?.toLowerCase() && !windows.unpinnedSeen.has(successorKey)
+						&& windows.unpinnedSeen.size < CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS;
+				}
 				// #911/#912 Windows: Agents-view successor continuity is a privilege of the
 				// protected managed route alone. A row without it keeps its ordinary launch
 				// and its current conversation's tools (and /clear or /resume still give a
 				// fresh owner below), but a fork never starts a continuation proof, so the
 				// predecessor's logical owner can never transfer.
 				if (record.claudeAttachRouting?.windowsManaged !== true) return false;
-				const successorKey = sessionId.toLowerCase();
 				if (successorKey === state.providerId?.toLowerCase()) return false;
 				if (windows.unpinnedSeen.has(successorKey)
 					|| windows.unpinnedSeen.size >= CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS) return false;
@@ -9880,7 +9887,7 @@ async #ensureNativeReviewDirectoryAsync(
 					|| (state.end.reason === "clear" && event.source === "clear"
 						&& (state.end.relayAt === undefined || event.relayStartedAtMs === undefined || event.relayStartedAtMs >= state.end.relayAt));
 			}
-			if (event.source === "fork") {
+			if (event.source === "fork" && !branched) {
 				const transcript = state.transcript;
 				const scope = lane.scope;
 				const stamp = event.relayStartedAtMs;
@@ -9894,9 +9901,9 @@ async #ensureNativeReviewDirectoryAsync(
 				}
 				return false;
 			}
-			// /clear and /resume create a new logical owner; they never inherit the
+			// /clear, /resume and /branch create a new logical owner; they never inherit the
 			// predecessor's work. A resume/clear whose end hook was lost still recovers.
-			return event.source === "resume" || event.source === "clear";
+			return branched || event.source === "resume" || event.source === "clear";
 		}
 		if (state.providerId === undefined) return true;
 		if (sessionId !== state.providerId) {
@@ -9931,6 +9938,23 @@ async #ensureNativeReviewDirectoryAsync(
 		// An ambiguous end can race a provider restart. Keep the owner, but do not
 		// let a delayed turn or tool hook reopen it in place of a fresh root start.
 		return state.end === undefined;
+	}
+
+	/**
+	 * Claude reports two different things as a root `SessionStart(source=fork)`. An
+	 * Agents-view continuation moves the live conversation under a new id, with no
+	 * `SessionEnd`, and must prove that link before it takes over the owner. A `/branch`
+	 * (#790) first ends the bound conversation with `reason=resume`, exactly as
+	 * `/resume` does, and then starts a separate one, which gets the same fresh owner a
+	 * `/resume` gets. Only that recorded end tells them apart, so both relay stamps must
+	 * be present and show a recent start that followed it.
+	 */
+	#isClaudeBranchStart(state: ClaudeMcpContinuity, event: NativeHookEvent): boolean {
+		const endedAt = state.end?.reason === "resume" ? state.end.relayAt : undefined;
+		const startedAt = event.relayStartedAtMs;
+		const now = nativeMcpClearNow();
+		return endedAt !== undefined && startedAt !== undefined
+			&& startedAt >= Math.max(endedAt, now - CLAUDE_MCP_MAX_HOOK_AGE_MS) && startedAt <= now;
 	}
 
 	async #followClaudeMcpContinuation(

@@ -1327,16 +1327,16 @@ test("a launch baseline survives its own SessionStart but never crosses observed
 
 const IDLE: NativeClaudeForegroundObservation = { busy: false, pendingInput: false, activity: ["Ready"] };
 
-/** The two hooks Claude Code 2.1.358 sends for an in-pane `/resume`, under that command's own prompt id. */
-function inPaneResume(reducer: NativeClaudeStatusReducer): NativeClaudeForegroundObservation[] {
+/** The two hooks Claude Code 2.1.358 sends for an in-pane `/resume`, or for `/branch` with source `fork`. */
+function inPaneResume(reducer: NativeClaudeStatusReducer, source = "resume"): NativeClaudeForegroundObservation[] {
   const end = reducer.reduce(hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" }));
-  const start = reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source: "resume", prompt_id: "resume-command" }));
+  const start = reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source, prompt_id: "resume-command" }));
   expectOutcome(end, "applied", "scope-ended");
   expectOutcome(start, "applied", "scope-rebound");
   return [snapshotOf(end), snapshotOf(start)];
 }
 
-test("#790 a /resume at an idle prompt keeps the row idle through both halves of the boundary", () => {
+test("#790 a /resume or /branch at an idle prompt keeps the row idle through both halves of the boundary", () => {
   const idleBefore: Record<string, (reducer: NativeClaudeStatusReducer) => void> = {
     "no prompt yet": () => {},
     "a finished turn": (reducer) => {
@@ -1350,13 +1350,13 @@ test("#790 a /resume at an idle prompt keeps the row idle through both halves of
       reducer.confirmInterrupted("p1");
     },
   };
-  for (const [name, arrange] of Object.entries(idleBefore)) {
+  for (const [name, arrange] of Object.entries(idleBefore)) for (const source of ["resume", "fork"]) {
     const reducer = new NativeClaudeStatusReducer();
     reducer.observeOwnedStartup();
     reducer.reduce(hook("SessionStart", { source: "startup" }));
     arrange(reducer);
     assert.deepEqual(reducer.snapshot(), IDLE, name);
-    assert.deepEqual(inPaneResume(reducer), [IDLE, IDLE], name);
+    assert.deepEqual(inPaneResume(reducer, source), [IDLE, IDLE], `${name}, ${source}`);
     // The claim no longer rests on the outgoing conversation's transcript.
     assert.deepEqual(reducer.withdrawTranscriptForeground(), IDLE, name);
 
@@ -1369,10 +1369,12 @@ test("#790 a /resume at an idle prompt keeps the row idle through both halves of
     // The end hook can lose the race to the start: the same idle row, the same answer.
     const startOnly = snapshotOf(reducer.reduce(hook("SessionStart", { source: "resume" })));
     assert.deepEqual(startOnly, IDLE, name);
+    // A fork with no end before it is an Agents-view move: it carries nothing.
+    assert.equal(snapshotOf(reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source: "fork" }))).busy, null, name);
   }
 });
 
-test("#790 a /resume never idles a row that was running, waiting, or unknown", () => {
+test("#790 a /resume or /branch never idles a row that was running, waiting, or unknown", () => {
   const notAtRest: Record<string, (reducer: NativeClaudeStatusReducer) => void> = {
     "running": (reducer) => { reducer.reduce(hook("UserPromptSubmit", { prompt_id: "p1" })); },
     "stopped but not confirmed ended": (reducer) => {
@@ -1393,13 +1395,13 @@ test("#790 a /resume never idles a row that was running, waiting, or unknown", (
     "a lost hook lane": (reducer) => { reducer.invalidate(); reducer.reduce(hook("Stop")); },
   };
   for (const [name, arrange] of Object.entries(notAtRest)) {
-    for (const lostEnd of [false, true]) {
+    for (const [lostEnd, source] of [[false, "resume"], [true, "resume"], [false, "fork"], [true, "fork"]] as const) {
       const reducer = new NativeClaudeStatusReducer();
       reducer.observeOwnedStartup();
       reducer.reduce(hook("SessionStart", { source: "startup" }));
       arrange(reducer);
       if (!lostEnd) assert.equal(snapshotOf(reducer.reduce(hook("SessionEnd", { reason: "resume" }))).busy, null, name);
-      const start = snapshotOf(reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source: "resume" })));
+      const start = snapshotOf(reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source })));
       assert.deepEqual(start, { busy: null, pendingInput: false, activity: [] }, name);
     }
   }
@@ -1446,9 +1448,9 @@ test("#790 the idle claim held for a /resume start ends with any other boundary 
     assert.equal(late.busy, null, "and a later start cannot restore the claim");
   }
   for (const start of [
-    { session_id: OTHER_SESSION, source: "fork" },
     { session_id: OTHER_SESSION, source: "startup" },
     { session_id: undefined, source: "resume" },
+    { session_id: undefined, source: "fork" },
   ]) {
     const reducer = held();
     reducer.reduce(hook("SessionStart", start));

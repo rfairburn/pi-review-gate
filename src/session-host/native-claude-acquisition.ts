@@ -61,9 +61,9 @@
  *    ONE bounded read of the run's own transcript proves the file holds no
  *    conversation row — `resume`, `compact`, `fork`, an unreadable source, an
  *    unreadable or covered-only-partly transcript, and a start sitting on recorded
- *    work all publish nothing. An in-pane `/resume` is different: a row already known
- *    idle with nothing pending stays so across that boundary, because no turn is
- *    running in this process whichever conversation it now holds (#790). A brand-new
+ *    work all publish nothing. An in-pane `/resume` or `/branch` is different: a row
+ *    already known idle with nothing pending stays so across that boundary, because no
+ *    turn is running in this process whichever conversation it now holds (#790). A brand-new
  *    provider process states its own empty background set: those zeros are observed,
  *    never reconstructed, and every later membership fact replaces or withdraws them
  *    on its own evidence.
@@ -4927,7 +4927,12 @@ export class NativeClaudeAcquisitionController {
         && recordStart >= this.#foregroundFloor;
       if (rootRow !== "none") {
         if (foreground) foregroundWork = true;
-        if (foreground && rootRow === "prompt") newRootPromptWork = true;
+        // Claude writes a prompt's row after its hook. When a compaction opens the turn,
+        // the matched scan reaches that row above the floor, though it is the very prompt
+        // already running (#770).
+        const runningPromptId = compaction === null ? null : this.#reducer.runningPromptId();
+        if (foreground && rootRow === "prompt"
+          && (runningPromptId === null || readToken(parsed.promptId) !== runningPromptId)) newRootPromptWork = true;
         // Append order is the only ordering fact a JSONL window carries: a row
         // that starts after the closing turn's own summary is newer work, a row
         // that starts before it belongs to the turn that summary closed.

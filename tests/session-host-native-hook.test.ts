@@ -1219,7 +1219,7 @@ test("an optional title-order stamp cannot overflow an otherwise valid Claude Se
   const broker = await makeBroker();
   const recorded = recordingNative();
   const { bootstrap } = broker.registerNativeHookSource(INSTANCE_NATIVE, "claude", recorded.handlers);
-  for (const source of ["startup", "clear", "compact", "resume"]) {
+  for (const source of ["startup", "clear", "compact", "fork", "resume"]) {
     const metadata = {
       hook_event_name: "SessionStart" as const, source, session_id: INSTANCE_NATIVE,
       transcript_path: `/${"p".repeat(2047)}`, cwd: "/",
@@ -1239,12 +1239,15 @@ test("an optional title-order stamp cannot overflow an otherwise valid Claude Se
       assert.deepEqual(recorded.failures, []);
     }
   }
-  assert.equal(recorded.events.length, 3);
+  assert.equal(recorded.events.length, 4);
   const shortStart = { hook_event_name: "SessionStart", source: "startup", session_id: INSTANCE_NATIVE };
   assert.equal((await runRelay(bootstrap, shortStart)).status, "accepted");
   assert.equal(recorded.events.at(-1)?.relayStartedAtMs, undefined, "legacy producer has no extra stamp");
   assert.equal((await runRelay({ ...bootstrap, claudeStatusLineOrdering: true }, shortStart)).status, "accepted");
   assert.equal(typeof recorded.events.at(-1)?.relayStartedAtMs, "number", "opted-in producer stamps when it fits");
+  // #790: a /branch start is placed after its end by this stamp, so it needs no opt-in.
+  assert.equal((await runRelay(bootstrap, { ...shortStart, source: "fork" })).status, "accepted");
+  assert.equal(typeof recorded.events.at(-1)?.relayStartedAtMs, "number", "a fork is always stamped");
 });
 
 test("relay projects validated Stop/SubagentStop background counts and keeps absent distinct from zero", async () => {

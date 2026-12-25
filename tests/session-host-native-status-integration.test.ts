@@ -1059,6 +1059,16 @@ for (const warm of [false, true]) {
       await hook(launched, "SessionEnd", { reason: "clear", prompt_id: "clear-command" });
       await hook(cleared, "SessionStart", { source: "clear", prompt_id: "clear-command" });
       await turn(cleared, "after-clear");
+
+      // /branch: the same end as /resume, then a start with source fork.
+      const branched = { session: "88888888-8888-4888-8888-888888888888", path: transcriptFile(harness, "branched.jsonl") };
+      const beforeBranch = harness.viewsOf(id).length;
+      await hook(cleared, "SessionEnd", { reason: "resume", prompt_id: "branch-command" });
+      assertIdle(harness.view(id));
+      await hook(branched, "SessionStart", { source: "fork", prompt_id: "branch-command" });
+      assertIdle(harness.view(id));
+      await turn(branched, "after-branch");
+      assert.ok(harness.viewsOf(id).slice(beforeBranch).every((view) => view.busy !== null), "/branch never shows unknown");
     } finally {
       await harness.dispose();
     }
@@ -1161,6 +1171,42 @@ for (const [idle, launchSession] of [[false, {}], [true, {}], [true, { session_i
       const ready = await harness.waitView(turn.id, (view) => view.busy === false, "the next turn's terminal witness");
       assert.equal(ready.pendingInput, false);
       assert.deepEqual(ready.activity, ["Ready"]);
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+
+// Claude writes the prompt's own row after its hook, so a compaction that opens the
+// turn finds that row above the position the hook recorded.
+for (const [label, rowPromptId, early] of [
+  ["before PreCompact", "opening", true], ["after PreCompact", "opening", false], ["of another prompt", "unreported", false],
+] as const) {
+  test(`#770 auto-compaction at the start of a turn, with a prompt row written ${label}, ${
+    rowPromptId === "opening" ? "keeps it running until it settles" : "still withdraws the turn"}`, async () => {
+    const harness = await makeHarness();
+    try {
+      const turn = await claudeCompactionTurn(harness, true);
+      const before = harness.viewsOf(turn.id).length;
+      const promptRow = compactRow({ type: "user", promptId: rowPromptId, message: { role: "user", content: SECRET_PROMPT } });
+      await turn.hook("UserPromptSubmit", { prompt_id: "opening" });
+      if (early) appendFileSync(turn.transcript, promptRow);
+      await turn.pre({ prompt_id: "opening" });
+      if (!early) appendFileSync(turn.transcript, promptRow);
+      if (rowPromptId !== "opening") {
+        await harness.waitView(turn.id, (view) => view.busy === null, "an unreported prompt is still newer work");
+        return;
+      }
+      await turn.start({ prompt_id: "opening" });
+      appendFileSync(turn.transcript, compactBoundary + compactRow(compactSummary)
+        + compactRow({ type: "custom-title", customTitle: "Opening compaction read" }));
+      await harness.waitView(turn.id, (view) => view.label === "Opening compaction read", "the compaction rows to be read");
+      assert.equal(harness.view(turn.id).busy, true);
+      await turn.stop("opening");
+      turn.finish("opening");
+      const ready = await harness.waitView(turn.id, (view) => view.busy === false, "the turn's own witness");
+      assert.deepEqual([ready.pendingInput, ready.activity], [false, ["Ready"]]);
+      assert.ok(harness.viewsOf(turn.id).slice(before).every((view) => view.busy !== null), "never unknown");
     } finally {
       await harness.dispose();
     }

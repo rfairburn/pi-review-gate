@@ -1,4 +1,5 @@
-- Keep a Claude Code session's status right after `/resume` is typed in it.
+- Keep a Claude Code session's status and tools right after `/resume` or
+  `/branch` is typed in it.
 
   An idle session now stays `idle` with input `none` when you switch
   conversations. It used to show `unknown` until the next prompt. A session
@@ -11,6 +12,9 @@
   conversation and the one the process started with, and the host was rejecting
   the record that ends the turn because the second one differed.
 
-  Turns after `/branch` had the same problem and now finish too, except in a
-  session with the managed tool connection. That session still shows `unknown`
-  after `/branch`.
+  A session with Review Gate's managed tools no longer loses them after
+  `/branch`. As with `/resume`, the new conversation gets its own access and
+  does not take over the old one's subtasks.
+
+  A session also stays `running` when Claude compacts right after a prompt. It
+  used to show `unknown` until a later turn.

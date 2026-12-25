@@ -123,7 +123,13 @@ per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch
   executions; it is never inferred from group size, and an omitted ID fails
   immediately with a concise actionable diagnostic in both activity and evidence
   modes. The execution-wide overview remains available without a task handle:
-  start and add results list every task handle in the group. An operation that
+  start and add results list every task handle in the group. The text names the
+  task's executor on its own line, from recorded identity only: the model the
+  worker reported, then the recorded selection, then the recorded entry ID, or
+  `executor pending` when none is recorded. `SubtasksWatch` and the live widget
+  use the same order, so they agree after a failover; the one difference is a
+  task with only an entry ID, which they look up in current settings. The label
+  is cut at 200 characters. An operation that
   fails after input validation returns a snapshot scoped to the execution (and
   exact task) the request actually named — or, when it named neither, the sole
   associated execution for operations that act on an existing one (several

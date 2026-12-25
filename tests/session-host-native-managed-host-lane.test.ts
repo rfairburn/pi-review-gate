@@ -745,6 +745,7 @@ test("the armed lane uses the broker, the persisted name, and the canonical earl
   const inspected = await lane.delegate.callTool(laneContext(identity, first.run).context, { name: "SubtasksInspect", arguments: { taskId: task.taskId } });
   assert.equal(inspected?.isError, false, text(inspected));
   assert.match(text(inspected), new RegExp(task.taskId));
+  assert.match(text(inspected), /^  executor: \S.*$/m, "the MCP text names the task's executor (#821)");
   assert.equal(await lane.delegate.callTool(laneContext(identity, first.run).context, { name: "SubtasksWatch", arguments: {} }), undefined,
     "Watch stays unwired");
 

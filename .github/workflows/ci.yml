@@ -2203,6 +2203,11 @@ jobs:
           node --test
           --test-name-pattern="^watch checkpoint delivery options come from the shared notification policy$"
           dist-test/tests/background-controller-watch-widget.test.js
+      # #821: the whole file runs here, through Pi's registered tool and the
+      # shared managed tool the native MCP lane uses.
+      - name: SubtasksInspect recorded executor label (native)
+        timeout-minutes: 3
+        run: node --test dist-test/tests/subtasks-inspect-executor-label.test.js
       # #833: the external-agent catalog rename/edit/delete round-trip runs
       # natively on this Windows runner. The fixture keeps its chmod(0600)
       # setup, and because Windows chmod is advisory for a writable regular

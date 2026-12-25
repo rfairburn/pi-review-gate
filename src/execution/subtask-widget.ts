@@ -18,9 +18,15 @@ import {
 const SHORT_LINE_EXPANDED_LIMIT = 16;
 const SHORT_LINE_COMPACT_LIMIT = 3;
 
+/**
+ * The one executor label every surface shares: reported model, then recorded
+ * selection, then the legacy entry id. Without a `config` only recorded
+ * identity is used, so a legacy entry id is returned as recorded instead of
+ * being resolved to whatever model it names in current settings (#821).
+ */
 export function executorDisplayLabel(
   task: { executorEntryId?: string; executorSelection?: ExecutorSelection; executorModel?: string },
-  config: ReviewGateConfig,
+  config: ReviewGateConfig | undefined,
   kind: BackgroundTaskKind = "execute",
 ): string {
   // The model reported by the actual invocation is immutable identity: it
@@ -40,6 +46,7 @@ export function executorDisplayLabel(
   // Legacy fallback only (tasks recorded before selections were durable): an
   // entry id resolved against current configuration.
   if (!task.executorEntryId) return "executor pending";
+  if (!config) return task.executorEntryId;
   const entry = resolvedWorkerRoute(config, kind).find((candidate) => candidate.entryId === task.executorEntryId)
     ?? resolvedWorkerResource(config, task.executorEntryId);
   if (!entry) return task.executorEntryId;

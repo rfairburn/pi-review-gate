@@ -70,9 +70,12 @@ import { SESSION_HOSTS_TOOL_NAME } from "../session-host/hosts-tool";
 import { SESSION_PEER_TOOL_NAMES } from "../session-host/session-peer-tools";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, type ExecutionToolAction } from "./tool-names";
 import { formatSubtaskModelInventory, requestedModelStatus, SubtaskModelRefusal } from "./model-selection";
+import { executorDisplayLabel } from "./subtask-widget";
 
 /** Per-call batch bound, independent of worker concurrency and group admission. */
 const MAX_TASKS_PER_SUBMISSION = 128;
+/** #821: longest executor label SubtasksInspect prints for one task. */
+const EXECUTOR_LABEL_MAX_CHARS = 200;
 
 const ACTIONS = EXECUTION_TOOL_ACTIONS;
 type Action = ExecutionToolAction;
@@ -2380,6 +2383,8 @@ function formatInspectionForModel(summary: string, inspection: BackgroundInspect
         : "no live control currently registered";
     lines.push(`- ${task.taskId} · ${task.definition.title} · ${task.state} · ${control}`);
     if (includeTiming) {
+      // #821: recorded identity only, so no config is passed to the shared label.
+      lines.push(`  executor: ${clipPlain(executorDisplayLabel(task, undefined, inspection.kind), EXECUTOR_LABEL_MAX_CHARS)}`);
       lines.push(`  timing (ms): total ${task.timing.totalMs}; queued ${task.timing.queueMs}; capture ${task.timing.captureMs}; execution ${task.timing.executionMs}; review ${task.timing.reviewMs}; landing ${task.timing.landingMs}`);
     }
     const chosenModel = requestedModelStatus(task);

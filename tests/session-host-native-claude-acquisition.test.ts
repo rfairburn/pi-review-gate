@@ -894,7 +894,8 @@ function placeholderReplyCase(title: string, reply: Record<string, unknown>, idl
       const other = { session_id: OTHER_SESSION, transcript_path: next, prompt_id: "resume-command" };
       h.hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" });
       h.hook("SessionStart", { ...other, source: "resume" });
-      await drainObservedReads(() => opens.of(next));
+      // The first read of this file can be queued behind one still running on the startup file.
+      await drainObservedReads(() => [...opens.of(h.transcript), ...opens.of(next)]);
       assert.equal(h.latest().busy, false);
 
       const before = opens.of(next).length;

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { copyReleaseFixtureTree } from "./release-scripts";
 
 // Synthetic Git repositories for the changelog-fragment release tests. Every
 // repository lives in its own temporary directory and is removed by the
@@ -49,13 +50,28 @@ export function gitBuffer(root: string, args: string[], input?: Buffer | string)
   return execFileSync("git", ["-C", root, ...args], { env: cleanEnv(), input: input ?? "", maxBuffer: 64 * 1024 * 1024 });
 }
 
-export function makeRepo(): string {
+function makeRepoFromScratch(): string {
   const root = mkdtempSync(join(tmpdir(), "release-fragments-"));
   git(root, "init", "-q", "--initial-branch=main");
   git(root, "config", "user.email", "release-test@example.com");
   git(root, "config", "user.name", "release-test");
   git(root, "config", "commit.gpgsign", "false");
   git(root, "config", "core.autocrlf", "false");
+  return root;
+}
+
+let fragmentsRepoTemplate: string | undefined;
+
+export function makeRepo(): string {
+  // Init/config is identical for every fixture.  Reuse those bytes but copy
+  // the complete tree, including .git, so no fixture aliases another fixture.
+  if (!fragmentsRepoTemplate) {
+    fragmentsRepoTemplate = makeRepoFromScratch();
+    const templateRoot = fragmentsRepoTemplate;
+    process.on("exit", () => rmSync(templateRoot, { recursive: true, force: true }));
+  }
+  const root = mkdtempSync(join(tmpdir(), "release-fragments-"));
+  copyReleaseFixtureTree(fragmentsRepoTemplate, root);
   return root;
 }
 

@@ -179,6 +179,43 @@ export function createPeerProtectionTestPolicy(): PeerStateTestPolicy {
 	return wrapper;
 }
 
+/**
+ * Permission seam for tests above the stores: pairing, consent, routing, and
+ * roster behaviour of whole coordinators.
+ *
+ * Each native check starts a PowerShell child, and one coordinator pair makes
+ * about fifty of them, so on Windows this policy checks the real object type and
+ * records or refuses exactly like {@link createPeerProtectionTestPolicy}, but
+ * does not prove its ACL. It says nothing about Windows protection. That is
+ * proved on real NTFS objects by the store and permission suites
+ * (`session-host-peer-state-permissions-windows-native`,
+ * `session-host-network-peer-state-default`,
+ * `session-host-network-peer-preferences-store`,
+ * `session-host-network-peer-stores-windows-live-replacement`) and, for two
+ * complete coordinators, by the paired remote New case in `session-host-main`.
+ */
+export function createPeerCoordinatorTestPolicy(): PeerStateTestPolicy {
+	if (process.platform !== "win32") return createPosixTestPolicy();
+	const calls: RecordedPolicyCall[] = [];
+	const check = (operation: PeerStatePolicyOperation, kind: "directory" | "file") => (path: string): void => {
+		const stats = lstatSync(path);
+		if (stats.isSymbolicLink() || !(kind === "directory" ? stats.isDirectory() : stats.isFile())) refuse();
+		const call = { operation, path, size: kind === "file" ? stats.size : undefined };
+		calls.push(call);
+		if (policy.fail !== null && policy.fail(call)) refuse();
+	};
+	const policy: PeerStateTestPolicy = {
+		calls,
+		fail: null,
+		assertOwnerControlledDirectory: check("assertOwnerControlledDirectory", "directory"),
+		assertPrivateDirectory: check("assertPrivateDirectory", "directory"),
+		protectCreatedDirectory: check("protectCreatedDirectory", "directory"),
+		assertPrivateFile: check("assertPrivateFile", "file"),
+		protectCreatedFile: check("protectCreatedFile", "file"),
+	};
+	return policy;
+}
+
 export interface AgentDirFixture {
 	readonly root: string;
 	/** Lexical agent directory path (may contain platform symlinked parents). */

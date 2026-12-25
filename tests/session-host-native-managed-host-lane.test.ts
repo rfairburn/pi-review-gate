@@ -93,6 +93,7 @@ import type { ProfilePreparer } from "../src/session-host/profiles";
 import { hostOwnershipPath, ROSTER_STORE_VERSION, sessionHostStateDir, writeRosterStore } from "../src/session-host/roster-store";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { queuedTask } from "./managed-tool-fixtures";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 const CONVERSATION = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const OTHER_CONVERSATION = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
@@ -1330,7 +1331,7 @@ test("end to end: the real manager's proved lane routes SessionSpawn/SessionHost
   let manager: InstanceManager | undefined;
   let drain: (() => Promise<unknown>) | undefined;
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     await drain?.();
   });
   root.writeSettings(savedSettings());

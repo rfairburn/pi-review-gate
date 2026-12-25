@@ -72,6 +72,7 @@ import {
 } from "../src/session-host/native-hook-protocol";
 import { runNativeHookRelay, type NativeHookRelayOutcome } from "../src/session-host/native-hook-relay";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /* ----------------------------------------------------------------- fixtures */
 
@@ -388,7 +389,7 @@ async function makeHarness(claudeStatusLine = false): Promise<Harness> {
       stdin: Readable.from([Buffer.from(stdinText, "utf8")]),
     }),
     create: (backend) => manager.create({ workspace, backend } as CreateInstanceOptions),
-    dispose: async () => { await manager.dispose(); openBrokers.delete(broker); await broker.dispose(); },
+    dispose: async () => { await disposeInstanceManager(manager); openBrokers.delete(broker); await broker.dispose(); },
   };
 }
 

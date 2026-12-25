@@ -36,6 +36,7 @@ import {
 import type { NativeCliBackend } from "../src/session-host/session-backend";
 import { MAX_NATIVE_SESSION_NAME_LENGTH, MAX_SESSION_SPAWN_TITLE_BYTES } from "../src/session-host/protocol";
 import type { NativeHookSourceHandlers } from "../src/session-host/broker";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 const UUID_B = "1d6f2b9e-3c4a-4e5f-9a0b-1c2d3e4f5a6b";
 const UUID_C = "8e7d6c5b-4a39-4281-b7c6-d5e4f3a2b1c0";
@@ -222,7 +223,7 @@ async function withHarness(label: string, body: (harness: Harness) => Promise<vo
   try {
     await body(harness);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 }

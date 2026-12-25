@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
 import type { PeerCoordinatorOptions, PeerCoordinatorTestHooks } from "../src/session-host/network/peer-coordinator";
-import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -19,7 +19,7 @@ import {
 } from "./session-host-network-peer-coordinator-helpers";
 
 function hooks(): PeerCoordinatorTestHooks {
-	return { preferencesPermissions: createPeerProtectionTestPolicy(), peerStatePermissions: createPeerProtectionTestPolicy() };
+	return { preferencesPermissions: createPeerCoordinatorTestPolicy(), peerStatePermissions: createPeerCoordinatorTestPolicy() };
 }
 
 /** A connected requester that sees the owner's two rows, and that owner's current run. */

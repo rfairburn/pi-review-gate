@@ -53,6 +53,7 @@ import {
 } from "../src/session-host/native-review-hook-protocol";
 import type { NativeHookBootstrap, NativeHookEvent } from "../src/session-host/native-hook-protocol";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Focused coverage of the OPTIONAL automatic review lane of `InstanceManager`
@@ -406,7 +407,7 @@ async function withHarness(
   try {
     await body(harness);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 }
@@ -541,7 +542,7 @@ test("a Codex row arms its lane and gains the option with the host's stable hook
     assert.equal(option?.codexHookDirectory, realpathSync(expected), "the one stable directory every Codex row shares");
     assert.equal(statSync(expected).mode & 0o777, 0o700, "and it was created private (best effort)");
     assert.equal(harness.providerCalls[0]!.nativeHook !== undefined, true, "its own status source is untouched");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     assert.equal(existsSync(reviewDirFor(harness, id)), false, "the row's own lane directory goes with it");
     assert.ok(existsSync(expected), "retiring a lane never removes the shared stable hook directory");
   });
@@ -602,7 +603,7 @@ test("#824 both native backends' lanes receive an exact managed task census; no 
         "a host without a managed lane can hold no Start/Add work");
       assert.equal(await census!(""), null, "a missing conversation is unknown");
     }
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     for (const census of censuses) {
       assert.equal(await census!("0f8fad5b-d9cb-469f-a165-70867728950e"), null, "a retired run is unknown, never zero");
     }
@@ -689,7 +690,7 @@ test("#1217 a restored Claude row is unverified until its own provider resumes t
     resume(second);
     assert.equal(harness.creates[1]!.recovery!.verified(UUID_A), true, "the replacement run proves the conversation itself");
     assert.equal(before.verified(UUID_A), false, "the old run's proof never revives");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     assert.equal(harness.creates[1]!.recovery!.verified(UUID_A), false);
   }, { manager: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
 });
@@ -1002,7 +1003,7 @@ test("a throwing factory, a throwing review registrar, and a foreign registratio
         assert.equal(existsSync(reviewDirFor(harness, id)), false, `${mode}: its directory went with it`);
       }
     } finally {
-      await harness.manager.dispose();
+      await disposeInstanceManager(harness.manager);
       rmSync(harness.root, { recursive: true, force: true });
     }
   }
@@ -1349,10 +1350,10 @@ test("an existing world-readable checkpoint parent is used as it is: the lane ar
       assert.equal(statSync(root).mode & 0o777, 0o755, "the existing parent's mode is left exactly as it was");
       assert.equal(statSync(reviewDirFor(harness, id)).mode & 0o777, 0o700, "while the lane's own leaf is created private");
     }
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     assert.equal(existsSync(reviewDirFor(harness, id)), false, "and the leaf goes with the row");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -1408,7 +1409,7 @@ test("a null or malformed review bootstrap degrades to no lane, releasing and di
       harness.registrar.hookHandlers.get(id)!.onEvent(hook({ hook_event_name: "SessionStart", session_id: "s-1" }));
       assert.equal(harness.observers.get(id)!.hooks.length, 1, `${mode}: observation still lands`);
     } finally {
-      await harness.manager.dispose();
+      await disposeInstanceManager(harness.manager);
       rmSync(harness.root, { recursive: true, force: true });
     }
   }
@@ -1485,7 +1486,7 @@ test("an agent directory moved and replaced by a link is never deleted through",
       "an unprovable chain removes nothing at all, even inside a directory this lane made");
     assert.equal(handle.disposeCount, 1, "the lane was still disposed exactly once");
     assert.equal(harness.registrar.reviewSources.length, 1, "and this row's review source is still the only one");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   });
 });
 
@@ -1503,7 +1504,7 @@ test("a group-writable agent directory still arms a review lane: permissions are
     assert.ok(existsSync(reviewDirFor(harness, id)), "the lane's own directory was made");
     assert.equal(statSync(harness.agentDir).mode & 0o777, 0o775, "Pi's agent directory is left exactly as it was");
     assert.equal(harness.spawned.length, 1, "the row launched normally");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     assert.equal(existsSync(reviewDirFor(harness, id)), false, "and cleanup still removes the lane's directory");
   });
 });
@@ -1597,7 +1598,7 @@ test("an agent directory whose ACL grants another principal write rights still a
     assert.equal(request.nativeHook !== undefined, true, "and it still observes status");
     assert.ok(request.nativeReview !== undefined, "with the review option on the launch");
     assert.ok(existsSync(reviewDirFor(harness, id)), "and the lane's own directory was made");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     assert.equal(existsSync(reviewDirFor(harness, id)), false, "cleanup still removes it");
   });
 });
@@ -1631,7 +1632,7 @@ test("an agent directory carrying a sandbox-style Modify grant still arms Claude
     assert.ok(typeof codexOption?.codexHookDirectory === "string", "the Codex row has its stable hook directory");
     assert.ok(existsSync(reviewDirFor(harness, claude)), "the Claude lane's directory was made");
     assert.ok(existsSync(reviewDirFor(harness, codex)), "the Codex lane's directory was made");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     assert.equal(existsSync(reviewDirFor(harness, claude)), false, "cleanup still removes the Claude lane's directory");
     assert.equal(existsSync(reviewDirFor(harness, codex)), false, "and the Codex lane's");
   });

@@ -88,7 +88,7 @@ import { generatePeerIdentity, type PeerKey } from "../src/session-host/network/
 import { openPeerStateStoreWithPermissions } from "../src/session-host/network/peer-state-store";
 import type { PeerCoordinator } from "../src/session-host/peer-ui-protocol";
 import { assertRefused } from "./session-host-network-helpers";
-import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	SECRET_WORKSPACE,
 	consentsOf,
@@ -114,8 +114,8 @@ function policies(): {
 	peerStatePermissions: PeerStatePermissionPolicy;
 } {
 	return {
-		preferencesPermissions: createPeerProtectionTestPolicy(),
-		peerStatePermissions: createPeerProtectionTestPolicy(),
+		preferencesPermissions: createPeerCoordinatorTestPolicy(),
+		peerStatePermissions: createPeerCoordinatorTestPolicy(),
 	};
 }
 
@@ -507,7 +507,7 @@ test("saved hosting never regenerates a missing identity at startup", async (t) 
 	const port = await reserveLoopbackPort(t);
 	const store = openPeerPreferencesStoreWithPermissions({
 		agentDir: fixture.agentDir,
-		permissions: createPeerProtectionTestPolicy(),
+		permissions: createPeerCoordinatorTestPolicy(),
 	});
 	store.write({
 		...DEFAULT_PEER_PREFERENCES,
@@ -1311,10 +1311,10 @@ test("an address edit refuses an invalid address, an unknown destination, and a 
 
 test("a refused address save changes nothing on disk or in memory and reconnects nothing", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPeerProtectionTestPolicy();
+	const policy = createPeerCoordinatorTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerCoordinatorTestPolicy() },
 	});
 	const hostId = await addDestination(side, "B laptop", 7000);
 	const onDisk = readPreferencesJson(fixture).destinations as Record<string, unknown>[];
@@ -1609,7 +1609,7 @@ test("a receiving grant without an accepted identity is a valid partial fact, no
 	const fixture = createOwnedAgentDir(t);
 	const store = openPeerStateStoreWithPermissions({
 		agentDir: fixture.agentDir,
-		permissions: createPeerProtectionTestPolicy(),
+		permissions: createPeerCoordinatorTestPolicy(),
 	});
 	const identity = await store.initializeIdentity("owner-main");
 	const remote = await generatePeerIdentity("remote-peer");
@@ -2044,11 +2044,11 @@ test("a Disable applies hosting to the latest preferences, preserving concurrent
 test("a Revoke whose save fails is still restrictive for this lifecycle", async (t) => {
 	const aFixture = createOwnedAgentDir(t);
 	const bFixture = createOwnedAgentDir(t);
-	const peerStatePolicy = createPeerProtectionTestPolicy();
+	const peerStatePolicy = createPeerCoordinatorTestPolicy();
 	const b = await startCoordinator(t, {
 		agentDir: bFixture.agentDir,
 		testHooks: {
-			preferencesPermissions: createPeerProtectionTestPolicy(),
+			preferencesPermissions: createPeerCoordinatorTestPolicy(),
 			peerStatePermissions: peerStatePolicy,
 		},
 	});
@@ -2396,10 +2396,10 @@ test("close rejects with the fixed shutdown error when owned cleanup fails", asy
 
 test("failed preference writes are reported, keep pre-write protection, and stop restictive actions now", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPeerProtectionTestPolicy();
+	const policy = createPeerCoordinatorTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerCoordinatorTestPolicy() },
 	});
 	await side.coordinator.perform({ type: "peer-add", label: "B laptop", host: "127.0.0.1", port: "40000" });
 	const protection = policy.calls.filter((call) => call.operation === "protectCreatedFile");
@@ -2432,11 +2432,11 @@ test("failed preference writes are reported, keep pre-write protection, and stop
 
 test("a first-save protection failure leaves no document and creates no trust", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPeerProtectionTestPolicy();
+	const policy = createPeerCoordinatorTestPolicy();
 	policy.fail = (call) => call.operation === "protectCreatedFile";
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerCoordinatorTestPolicy() },
 	});
 	await side.coordinator.perform({ type: "peer-bell", enabled: false });
 	assert.equal(side.coordinator.read().settings?.bellEnabled, true);
@@ -4005,7 +4005,7 @@ test("an owner host's own viewer preference Off never changes what it serves to 
 
 test("viewer input/copy, owner history-deletion, and remote review opt-in persist independently and create no identity", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const preferencesPolicy = createPeerProtectionTestPolicy();
+	const preferencesPolicy = createPeerCoordinatorTestPolicy();
 	const open = async (): Promise<{ coordinator: ReturnType<typeof createPeerCoordinator>; log: SnapshotLog }> => {
 		const log = createSnapshotLog();
 		const coordinator = createPeerCoordinator({
@@ -4013,7 +4013,7 @@ test("viewer input/copy, owner history-deletion, and remote review opt-in persis
 			inventory: createFakeInventory(),
 			onChange: log.onChange,
 			onIncomingConsentArrival: log.onArrival,
-			testHooks: { preferencesPermissions: preferencesPolicy, peerStatePermissions: createPeerProtectionTestPolicy() },
+			testHooks: { preferencesPermissions: preferencesPolicy, peerStatePermissions: createPeerCoordinatorTestPolicy() },
 			nativeIo: { authorizeInput: () => true, onCopy: () => undefined },
 		});
 		t.after(async () => {
@@ -4129,10 +4129,10 @@ test("viewer input/copy, owner history-deletion, and remote review opt-in persis
 
 test("saving the remote review opt-in does not persist an unrelated session-only change", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPeerProtectionTestPolicy();
+	const policy = createPeerCoordinatorTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerCoordinatorTestPolicy() },
 	});
 	await side.coordinator.perform({ type: "peer-bell", enabled: false });
 	const saved = readPreferencesJson(fixture);
@@ -4257,8 +4257,8 @@ test("a detected parent protection refusal closes the remote review opt-in befor
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
 		testHooks: {
-			preferencesPermissions: createPeerProtectionTestPolicy(),
-			peerStatePermissions: createPeerProtectionTestPolicy(),
+			preferencesPermissions: createPeerCoordinatorTestPolicy(),
+			peerStatePermissions: createPeerCoordinatorTestPolicy(),
 		},
 	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
@@ -4296,8 +4296,8 @@ test("a trust-side session-host refusal closes the remote review opt-in before C
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
 		testHooks: {
-			preferencesPermissions: createPeerProtectionTestPolicy(),
-			peerStatePermissions: createPeerProtectionTestPolicy(),
+			preferencesPermissions: createPeerCoordinatorTestPolicy(),
+			peerStatePermissions: createPeerCoordinatorTestPolicy(),
 		},
 	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
@@ -4414,10 +4414,10 @@ function createLateSwapAfterProtectedTempClose(t: TestContext): {
 
 test("a trust-side late state-directory receipt refusal closes the remote review opt-in before publishing", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const trustPolicy = createPeerProtectionTestPolicy();
+	const trustPolicy = createPeerCoordinatorTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: createPeerProtectionTestPolicy(), peerStatePermissions: trustPolicy },
+		testHooks: { preferencesPermissions: createPeerCoordinatorTestPolicy(), peerStatePermissions: trustPolicy },
 	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
 	const port = await reserveLoopbackPort(t);
@@ -4490,10 +4490,10 @@ test("a trust-side late state-directory receipt refusal closes the remote review
 
 test("a late state-directory receipt refusal closes the remote review opt-in without publishing", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPeerProtectionTestPolicy();
+	const policy = createPeerCoordinatorTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerCoordinatorTestPolicy() },
 	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
 	const saved = readFileSync(fixture.preferencesPath);
@@ -4557,7 +4557,7 @@ test("unavailable protected preferences close viewer native I/O after a post-com
 		{ type: "peer-bell", enabled: true },
 	] as const) {
 		const fixture = createOwnedAgentDir(t);
-		const policy = createPeerProtectionTestPolicy();
+		const policy = createPeerCoordinatorTestPolicy();
 		const log = createSnapshotLog();
 		const coordinator = createPeerCoordinator({
 			agentDir: fixture.agentDir,

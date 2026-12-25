@@ -33,6 +33,7 @@ import {
 import { NativeAgentRegistry, ProfileRegistry } from "../src/session-host/profiles";
 import type { NativeClipboardEvent } from "../src/session-host/native-clipboard";
 import type { SessionHostNativeSession } from "../src/session-host/protocol";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 const ESC = "\x1b";
 const BEL = "\x07";
@@ -259,7 +260,7 @@ function makeHarness(label: string, options: { route?: Route; nativeSetup?: bool
     routes,
     manager,
     async close() {
-      await manager.dispose();
+      await disposeInstanceManager(manager);
       rmSync(root, { recursive: true, force: true });
     },
   };
@@ -405,7 +406,7 @@ test("an exited child, a closed row, shutdown, and dispose all stop routing", as
     await harness.manager.shutdown();
     await sendCopy(harness, next, "beta after shutdown");
     assert.equal(harness.routes.length, 2, "a stopping manager routes nothing");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     next.pty.emitData(osc52(encodedText("beta after dispose")));
     await settle();
     assert.equal(harness.routes.length, 2, "a disposed manager routes nothing");

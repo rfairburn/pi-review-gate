@@ -25,7 +25,7 @@
  * --preserve keeps the invocation's filesystem artifacts for evidence and
  * reports the retained path.
  */
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -65,6 +65,46 @@ function isInside(parent, candidate) {
     if (entry.dev === boundary.dev && entry.ino === boundary.ino) return true;
     if (path.dirname(current) === current) return false;
   }
+}
+
+/**
+ * Environment that makes each Git launch in the run cheaper without changing
+ * what Git does for a test. Git-heavy files launch thousands of processes.
+ *
+ * - Git for Windows' `cmd\git.exe` is a launcher that starts the real
+ *   `mingw64\bin\git.exe`; putting the latter first saves one process per call.
+ * - `git commit` and similar commands start a detached maintenance process that
+ *   disposable repositories never need. It is turned off in a private system
+ *   config that includes the installed one, so every other setting still
+ *   applies. GIT_CONFIG_COUNT is not used: production refuses some checkpoint
+ *   reuse while it is set, which would change what the tests exercise.
+ *
+ * Without a usable Git the environment is left alone and the tests report it.
+ */
+function gitTestEnvironment(root) {
+  const run = (args) => {
+    const result = spawnSync("git", args, { encoding: "utf8", windowsHide: true, timeout: 15_000 });
+    return result.status === 0 ? result.stdout : undefined;
+  };
+  const env = {};
+  const execPath = run(["--exec-path"])?.trim();
+  if (!execPath) return env;
+  if (process.platform === "win32") {
+    const directory = path.resolve(execPath, "..", "..", "bin");
+    if (fs.existsSync(path.join(directory, "git.exe"))) {
+      const key = Object.keys(process.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+      env[key] = `${directory}${path.delimiter}${process.env[key] ?? ""}`;
+    }
+  }
+  if (!process.env.GIT_CONFIG_SYSTEM && !process.env.GIT_CONFIG_NOSYSTEM) {
+    const listed = run(["config", "--system", "--list", "--show-origin", "--name-only", "-z"]) ?? "";
+    const installed = listed.split("\0").find((entry) => entry.startsWith("file:"))?.slice("file:".length);
+    const include = installed ? `[include]\n\tpath = "${installed.replace(/[\\"]/g, "\\$&")}"\n` : "";
+    const file = path.join(root, "gitconfig-system");
+    fs.writeFileSync(file, `${include}[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n`);
+    env.GIT_CONFIG_SYSTEM = file;
+  }
+  return env;
 }
 
 function parseArgs(argv) {
@@ -205,6 +245,7 @@ function main(argv) {
       stdio: ["inherit", "pipe", "pipe"],
       env: {
         ...process.env,
+        ...gitTestEnvironment(root),
         TMPDIR: root,
         TEMP: root,
         TMP: root,

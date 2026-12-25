@@ -92,6 +92,7 @@ import {
 import { decodeNativeInitialPromptFile } from "../src/session-host/native-initial-prompt";
 import { createLocalOwningHostService } from "../src/session-host/owning-host-service";
 import { MAX_NATIVE_SESSION_NAME_LENGTH, MAX_SESSION_SPAWN_TITLE_BYTES, isValidNativeDisplayName } from "../src/session-host/protocol";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /** The synthetic bearer, endpoint, and auth name every case shares. */
 const SYNTHETIC_BEARER = "synthetic-observer-bearer-never-public";
@@ -785,7 +786,7 @@ async function nameEditHarness(t: TestContext, options?: {
   t.after(async () => {
     try {
       h.settleAll();
-      await h.manager.dispose();
+      await disposeInstanceManager(h.manager);
       await until(() => server.connectionCount === 0, "both observer and write sockets close");
       assert.equal(watcher, undefined);
     } finally {
@@ -1185,7 +1186,7 @@ test("peer selection proof: a proof edge alone, with no status or title publishe
   t.after(async () => {
     try {
       h.settleAll();
-      await h.manager.dispose();
+      await disposeInstanceManager(h.manager);
     } finally {
       rmSync(h.root, { recursive: true, force: true });
       assert.equal(existsSync(h.root), false);
@@ -1349,7 +1350,7 @@ test("peer selection proof: no token for a Pi row, a Claude row, an unproved Cod
   t.after(async () => {
     try {
       h.settleAll();
-      await h.manager.dispose();
+      await disposeInstanceManager(h.manager);
     } finally {
       rmSync(h.root, { recursive: true, force: true });
       assert.equal(existsSync(h.root), false);
@@ -1732,7 +1733,7 @@ test("an owned plan creates one backend whose lease is retained before readiness
     lastLease(harness).settle();
     await until(() => viewOf(harness.manager, id).hasLiveProcess === false, "the settled backend releases the row");
     assert.equal(harness.manager.closeExited(id), true);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1764,7 +1765,7 @@ test("the observer seam fires once, after the exact live PTY capture and before 
     lease.settle();
     await stopping;
     assert.deepEqual(observer.events, ["backend", "startup"]);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1792,7 +1793,7 @@ test("a backend lease without retained root facts forwards a source that simply 
     assert.equal(viewOf(harness.manager, id).lifecycle, "alive");
     assert.equal(lease.createTuiConnectionCount, 1);
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1807,7 +1808,7 @@ test("an observer without the seam, and a manager without the observer pair, sti
     assert.deepEqual(lastObserver(noSeam).events, ["startup"], "the remaining optional call is unchanged");
     assert.equal(viewOf(noSeam.manager, id).lifecycle, "alive");
     noSeam.settleAll();
-    await noSeam.manager.dispose();
+    await disposeInstanceManager(noSeam.manager);
   } finally {
     rmSync(noSeam.root, { recursive: true, force: true });
   }
@@ -1821,7 +1822,7 @@ test("an observer without the seam, and a manager without the observer pair, sti
     assert.equal(viewOf(noPair.manager, id).lifecycle, "alive");
     assert.equal(viewOf(noPair.manager, id).busy, null, "no status is invented for an unobserved row");
     noPair.settleAll();
-    await noPair.manager.dispose();
+    await disposeInstanceManager(noPair.manager);
   } finally {
     rmSync(noPair.root, { recursive: true, force: true });
   }
@@ -1861,7 +1862,7 @@ test("an owned run whose descriptor says nothing about a hook keeps its source a
     assert.equal(viewOf(harness.manager, id).lifecycle, "alive");
     assert.equal(lastLease(harness).requestStopCount, 0);
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     assert.ok(observer.disposeCount >= 1, "teardown, not a missing hook, retires the source");
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
@@ -1904,7 +1905,7 @@ test("an explicit unavailable hook outcome still retires an owned run's callback
     assert.equal(lease.requestStopCount, 0, "retiring callbacks never stops the backend");
 
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1927,7 +1928,7 @@ test("a late observer answer is offered the run's backend once while it is still
     lease.settle();
     await stopping;
     assert.equal(observer.backendSources.length, 1, "no second delivery");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     assert.ok(observer.disposeCount >= 1);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
@@ -1952,7 +1953,7 @@ test("an observer that throws in the backend seam retires only its own callbacks
     assert.equal(publicSnapshot.includes(SYNTHETIC_BEARER), false);
 
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2002,7 +2003,7 @@ test("hook artifacts and row liveness wait for the backend's own settlement, not
     await until(() => staged.cleanupCount === 1, "the backend's settlement makes cleanup safe");
     assert.equal(viewOf(harness.manager, id).hasLiveProcess, false);
     assert.equal(harness.manager.closeExited(id), true);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2021,7 +2022,7 @@ test("a backend that settles first keeps a live TUI row live and never fabricate
     assert.equal(viewOf(harness.manager, id).hasLiveProcess, true);
     assert.equal(pty.exited, false);
     assert.equal(harness.manager.closeExited(id), false);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2050,7 +2051,7 @@ test("shutdown while the provider is pending creates no backend and no TUI", asy
     assert.equal(viewOf(harness.manager, id).lifecycle, "error");
     assert.equal(viewOf(harness.manager, id).error, LAUNCH_PREPARATION_ERROR);
     await shutdown;
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     releaseProvider?.({ file: "/synthetic/bin/codex", args: [], env: {}, cwd: harness.workspace });
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
@@ -2104,7 +2105,7 @@ test("a confirmed Stop while the provider is still preparing cancels the owned l
     // The Stop retired this run's observation path, once and deliberately.
     assert.equal(lastObserver(harness).disposeCount, 1, "the source was retired by the Stop");
     assert.deepEqual(harness.nativeRegistrar.releases, [id]);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2141,7 +2142,7 @@ test("shutdown while readiness is pending requests the exact owned stop, spawns 
     lease.settle();
     await shutdown;
     await until(() => harness.manager.hasLiveProcesses() === false, "the settled backend releases ownership");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2191,7 +2192,7 @@ test("a rejected readiness with the child still alive errors the row, spawns not
     await until(() => staged.cleanupCount === 1, "its settlement releases the files");
     assert.equal(viewOf(harness.manager, id).hasLiveProcess, false);
     assert.equal(harness.manager.closeError(id), true);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2226,7 +2227,7 @@ test("a confirmed stop requests the owned backend stop once, alongside the exist
     lease.settle();
     assert.deepEqual(await stopping, { status: "exited", forced: false });
     assert.equal(viewOf(harness.manager, id).hasLiveProcess, false);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2276,7 +2277,7 @@ test("a backend that never settles is reported as remaining, within a bounded wi
     lease.settle();
     await until(() => harness.manager.hasLiveProcesses() === false, "the late settlement");
     assert.equal(harness.manager.closeExited(id), true);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2294,7 +2295,7 @@ test("a backend that settles inside the stop window is not reported as remaining
     const result = await harness.manager.shutdown({ graceMs: 500, killMs: 100 });
     assert.deepEqual(result.remainingIds, [], "a settlement inside the window is not remaining");
     assert.equal(harness.manager.hasLiveProcesses(), false);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2340,7 +2341,7 @@ test("a graceful TUI exit with an owned backend force escalation reports forced,
     assert.deepEqual(shutdown.forcedIds, [id]);
     assert.deepEqual(shutdown.remainingIds, []);
     assert.equal(lease.requestStopCount, 1);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2516,7 +2517,7 @@ test("a confirmed Stop of a row whose TUI does not exist yet retires its backend
     assert.equal(harness.spawned.length, 0, "a late readiness answer starts no child");
     assert.equal(harness.plans[0]!.tuiRenders.length, 0, "and renders no TUI");
     assert.equal(harness.manager.closeError(id), true, "settled means the row is finally removable");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2544,7 +2545,7 @@ test("a failed owned row whose backend is still live is stoppable, and is not re
     lease.settle();
     assert.deepEqual(await stopping, { status: "exited", forced: false });
     assert.equal(harness.manager.closeError(id), true);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2575,7 +2576,7 @@ test("a backend that exits as its readiness arrives never gains a TUI, and stays
     lease.settle();
     await until(() => harness.manager.hasLiveProcesses() === false, "the settlement");
     assert.equal(harness.manager.closeError(id), true);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2613,7 +2614,7 @@ test("a Stop landing after the readiness helper returned but before the launch c
     lease.settle();
     await until(() => harness.manager.hasLiveProcesses() === false, "the settlement");
     assert.equal(harness.spawned.length, 0, "and settlement afterwards starts nothing");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2646,7 +2647,7 @@ test("a backend exit landing after the readiness helper returned but before the 
     lease.settle();
     await until(() => harness.manager.hasLiveProcesses() === false, "the settlement");
     assert.equal(harness.manager.closeError(id), true);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2712,7 +2713,7 @@ test("an observer that arrives only after its backend settled is offered nothing
     assert.deepEqual(observer.events, [], "and nothing else was claimed about a run it joined late");
 
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2755,7 +2756,7 @@ test("a late observer is offered no capability once its run's capture generation
     assert.equal(viewOf(harness.manager, id).lifecycle, "alive");
     assert.equal(lease.requestStopCount, 0);
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2782,7 +2783,7 @@ test("the typed owned-profile refusal reaches one fixed sanitized row error with
     assert.equal(harness.leases.length, 0);
     assert.equal(harness.manager.hasLiveProcesses(), false);
     assert.equal(harness.manager.closeError(id), true, "a refusal that owns nothing is removable");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2797,7 +2798,7 @@ test("an owned plan this host has no factory for is refused before any child of 
     assert.equal(view.error, LAUNCH_PREPARATION_ERROR);
     assert.equal(harness.spawned.length, 0, "no standalone fallback TUI is ever spawned");
     assert.equal(harness.manager.hasLiveProcesses(), false);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2816,7 +2817,7 @@ test("a factory answer with a foreign identity is refused and never leads to a T
     assert.equal(harness.spawned.length, 0, "a foreign lease never leads to a TUI");
     assert.equal(viewOf(harness.manager, id).error, LAUNCH_PREPARATION_ERROR);
     assert.equal(harness.manager.hasLiveProcesses(), false);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2858,7 +2859,7 @@ test("a present but unusable owned Codex plan is refused, and never becomes the 
       // And nothing was ever published: no capability, no bearer, no source.
       assert.equal(lastObserver(harness).backendSources.length, 0, `${label}: no capability publication`);
       assert.equal(harness.leases.length, 0, `${label}: no lease was ever created`);
-      await harness.manager.dispose();
+      await disposeInstanceManager(harness.manager);
     } finally {
       rmSync(harness.root, { recursive: true, force: true });
     }
@@ -2881,7 +2882,7 @@ test("a present but unusable owned Codex plan is refused, and never becomes the 
     assert.equal(absent.spawned.length, 1, "absence is still exactly one standalone TUI");
     assert.deepEqual(absent.spawned[0]!.spawnDescriptor.args, ["--interactive"], "spawned verbatim");
     assert.equal(viewOf(absent.manager, id).lifecycle, "alive");
-    await absent.manager.dispose();
+    await disposeInstanceManager(absent.manager);
   } finally {
     rmSync(absent.root, { recursive: true, force: true });
   }
@@ -2906,7 +2907,7 @@ test("a Windows batch plan's rendered command line reaches the pinned spawn verb
     assert.deepEqual(pty.spawnDescriptor.args, [], "argv stays empty for a batch child");
     assert.equal(pty.spawnDescriptor.commandLine, plan.batchTui.commandLine, "the literal command line is delivered verbatim");
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2954,7 +2955,7 @@ test("a SessionSpawn whose owned backend readiness is refused before any TUI is 
     await until(() => !existsSync(path), "the backend's own settlement releases the prompt file");
   } finally {
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -3009,7 +3010,7 @@ test("named SessionSpawn waits for the composite's preparation close, even acros
       } finally {
         signalClosed();
         raw?.settle();
-        await h.manager.dispose();
+        await disposeInstanceManager(h.manager);
         rmSync(h.root, { recursive: true, force: true });
       }
     });
@@ -3076,7 +3077,7 @@ test("own-host routed named SessionSpawn distinguishes settled possible creation
         assert.equal(result, possible ? "unknown" : "failed");
       } finally {
         raw?.settle();
-        await h.manager.dispose();
+        await disposeInstanceManager(h.manager);
         rmSync(h.root, { recursive: true, force: true });
       }
     });
@@ -3109,7 +3110,7 @@ test("named Codex startup refuses missing, malformed, misplaced, and noncomposit
         assert.equal(lease.requestStopCount, 1);
       } finally {
         h.settleAll();
-        await h.manager.dispose();
+        await disposeInstanceManager(h.manager);
         rmSync(h.root, { recursive: true, force: true });
       }
     });
@@ -3139,7 +3140,7 @@ test("stopping named Codex startup fences late readiness and keeps the prompt un
     await until(() => !existsSync(path), "actual backend settlement releases the prompt");
   } finally {
     h.settleAll();
-    await h.manager.dispose();
+    await disposeInstanceManager(h.manager);
     rmSync(h.root, { recursive: true, force: true });
   }
 });
@@ -3165,7 +3166,7 @@ test("a descriptor with no plan is the unchanged standalone launch, and Claude a
     assert.equal(viewOf(harness.manager, claudeId).lifecycle, "alive");
     assert.equal(viewOf(harness.manager, piId).lifecycle, "alive");
     assert.deepEqual(harness.piRegistrar.requests, [piId], "only the Pi row is registered");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -3196,7 +3197,7 @@ test("an owned Codex restore intent reaches the provider, the backend factory, a
     assert.deepEqual(harness.manager.readNativeConversationIdentity(id), { targetId: "codex", conversationId: resumeId });
     lastPty(harness).emitExit(0);
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -3216,7 +3217,7 @@ test("a fresh owned Codex launch forwards its canonical workspace and no resume 
     assert.deepEqual(harness.manager.readNativeConversationIdentity(id), { targetId: "codex" });
     lastPty(harness).emitExit(0);
     harness.settleAll();
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }

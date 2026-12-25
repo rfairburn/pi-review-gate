@@ -34,7 +34,7 @@ import {
 	type OwnerReviewSettingsRequest,
 } from "../src/session-host/network/peer-review-settings";
 import type { PeerUiHostReviewSettings, PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
-import { createPeerProtectionTestPolicy, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -47,10 +47,10 @@ import {
 } from "./session-host-network-peer-coordinator-helpers";
 
 function hooks(
-	preferencesPermissions: PeerStateTestPolicy = createPeerProtectionTestPolicy(),
+	preferencesPermissions: PeerStateTestPolicy = createPeerCoordinatorTestPolicy(),
 	extra: PeerCoordinatorTestHooks = {},
 ): PeerCoordinatorTestHooks {
-	return { preferencesPermissions, peerStatePermissions: createPeerProtectionTestPolicy(), ...extra };
+	return { preferencesPermissions, peerStatePermissions: createPeerCoordinatorTestPolicy(), ...extra };
 }
 
 /** One synthetic owner Review configuration envelope. Nothing here reads its fields. */
@@ -244,7 +244,7 @@ async function reviewPair(
 		inventory: createFakeInventory(),
 		testHooks: productionPolicy
 			? requesterHooks
-			: hooks(createPeerProtectionTestPolicy(), requesterHooks),
+			: hooks(createPeerCoordinatorTestPolicy(), requesterHooks),
 	});
 	await requester.coordinator.perform({ type: "peer-add", label: "Owner host", host: "127.0.0.1", port: String(port) });
 	const hostId = requester.coordinator.read().hosts?.[0]?.id;
@@ -405,7 +405,7 @@ test("an opted-in owner is described on the current run, and its opt-out reaches
 
 test("an owner whose protected settings lose authority fails the description closed, live", async (t) => {
 	const provider = reviewProvider();
-	const ownerPreferencesPolicy = createPeerProtectionTestPolicy();
+	const ownerPreferencesPolicy = createPeerCoordinatorTestPolicy();
 	const pair = await reviewPair(t, { provider: provider.handler, ownerPreferencesPolicy });
 	await waitReview(pair.requester, true, "the owner's initial On description");
 	assert.deepEqual(await pair.requester.coordinator.loadRemoteReviewSettings(

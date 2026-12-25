@@ -33,6 +33,7 @@ import {
 } from "../src/session-host/native-clipboard";
 import { TerminalSurface, type TerminalSurfaceOptions } from "../src/session-host/terminal-surface";
 import type { TerminalInputModes } from "../src/session-host/terminal-surface";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Focused coverage for the hosted provider TEXT copy core (issue 277 native
@@ -453,7 +454,7 @@ test("a hosted child's OSC 52 copy reaches only the viewer whose input this mana
     ]);
     assert.equal(receipt.dispatchId, 1, "the owner ordinal of the accepted input this copy is routed to");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -505,11 +506,11 @@ test("the most recent accepted input selects the recipient; the recipient is fro
         .map((receipt) => [copiedText(receipt), receipt.source.sourceToken]),
       [["accepted for D", sourceD.sourceToken]]);
     } finally {
-      await harness2.manager.dispose();
+      await disposeInstanceManager(harness2.manager);
       rmSync(harness2.root, { recursive: true, force: true });
     }
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -547,7 +548,7 @@ test("owner-local input replaces a remote controller; a protocol reply never ste
     assert.deepEqual(Object.keys(event).sort(), ["backend", "encoded", "kind"]);
     assert.equal(event.backend, "claude");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -592,7 +593,7 @@ test("stale sources, refused payloads, and a dead child deliver nothing and neve
     assert.equal(harness.localRoute.length, 0);
     assert.deepEqual(receiptsOf(harness, 0), []);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -628,7 +629,7 @@ test("the capture seam is bound to one run, and a Pi row keeps raw OSC 52 denied
     assert.equal(harness.piRoute.length, 0, "raw OSC 52 on a Pi row never reaches the Pi clipboard route");
     assert.equal(harness.localRoute.length, 0, "and never reaches the provider owner route either");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -697,7 +698,7 @@ test("a viewer write that throws after it was invoked leaves no copy recipient u
     assert.equal(harness.localRoute.length, 0);
     assert.equal(harness.piRoute.length, 0);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -758,7 +759,7 @@ test("an owner-local write that throws after it was invoked leaves no copy recip
     assert.equal(receiptsOf(harness, 0).length, 2);
     assert.equal(harness.piRoute.length, 0);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });

@@ -24,6 +24,7 @@ import {
 import { SESSION_HOST_BOOTSTRAP_ENV } from "../src/session-host/launch";
 import { parseNativeViewerScopeToken } from "../src/session-host/native-input-origin";
 import type { TerminalInputModes } from "../src/session-host/terminal-surface";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Focused manager coverage for remote native CLI input (issue 277 native
@@ -286,7 +287,7 @@ test("two hosted provider rows each state their own native CLI source and receiv
     assert.equal(claudePty.writtenText().includes("prg-ni-v2;"), false, "no Pi input framing exists on a provider child");
     assert.equal(codexPty.writtenText().includes("prg-ni-v2;"), false);
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -335,7 +336,7 @@ test("a Pi row and a hosted provider row both write raw bytes through their own 
     assert.equal(piPty.writtenText().includes("prg-ni-v2;"), false, "no Pi input framing exists anywhere");
     assert.equal(claudePty.writtenText().includes("prg-ni-v2;"), false, "no framing on a provider child");
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -418,7 +419,7 @@ test("stale, retired, mode-changed, stopped, and exited native targets write not
       { status: "refused", reason: "row-unavailable" });
     assert.equal(pty.writes.at(-1), "z", "the exit wrote nothing more");
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -441,7 +442,7 @@ test("a confirmed stop closes native input admission before the child is signall
     await stopping;
     assert.equal(harness.manager.readViewerInputSource(viewerId), undefined);
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -471,7 +472,7 @@ test("a native CLI input source can never carry a copy receipt", async () => {
     )), { status: "submitted" });
     assert.deepEqual(harness.copies, [], "no clipboard receipt was produced for a hosted provider row");
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -492,7 +493,7 @@ test("a hosted provider row never registers with the status broker, so no Pi boo
       { status: "submitted" }, "input works with no registration, no encoder, and no framing readiness");
     assert.deepEqual(pty.writes, ["y"]);
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }

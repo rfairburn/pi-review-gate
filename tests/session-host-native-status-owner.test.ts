@@ -43,6 +43,7 @@ import type {
   NativeStatusSubmitResult,
   NativeStatusSupportMap,
 } from "../src/session-host/native-status";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Focused component coverage for the OPTIONAL owner-side native status source in
@@ -479,7 +480,7 @@ test("without the optional pair: no native source, no hook option, and every pro
     capture.invalidate();
     assert.equal(viewOf(harness.manager, id).busy, null);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -519,7 +520,7 @@ test("a manager rejects a half-configured optional pair instead of silently armi
     } as never), /supplied together or not at all/);
     assert.equal(harness.spawned.length, 0, "the owned harness never launched a child");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -545,7 +546,7 @@ test("the source and observer are armed for a hosted row BEFORE the provider and
     assert.equal(harness.nativeRegistrar.requests.length, 1, "a Pi row never registers a native source");
     assert.equal(harness.observers.length, 1, "a Pi row never creates a native observer");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -569,7 +570,7 @@ test("the provider receives ONLY that registration's bootstrap for its own backe
     assert.equal(pty.spawnDescriptor.file, "/synthetic/bin/claude");
     assert.equal(pty.spawnDescriptor.cwd, harness.workspace);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -595,7 +596,7 @@ test("a foreign or cross-backend registration is released and the launch proceed
     assert.ok(!("statusSupport" in view));
     assert.ok(lastPty(harness), "the interactive child still launched");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -611,7 +612,7 @@ test("a registrar that throws leaves the row unobserved and its interactive laun
     assert.equal(harness.providerCalls.at(-1)!.request.nativeHook, undefined);
     assert.ok(lastPty(harness));
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -646,7 +647,7 @@ test("hook events dispatch synchronously to the observer and its observation lan
     assert.deepEqual(view.activity, ["running the synthetic suite"]);
     assert.deepEqual(view.statusSupport, { agent: "supported", tasks: "supported" });
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -662,7 +663,7 @@ test("a static unsupported declaration is published at activation, and no declar
     assert.equal(view.activeShells, null);
     assert.equal(view.busy, null);
   } finally {
-    await declaring.manager.dispose();
+    await disposeInstanceManager(declaring.manager);
   }
 
   const silent = makeOwnerHarness("silent");
@@ -672,7 +673,7 @@ test("a static unsupported declaration is published at activation, and no declar
     assert.ok(!("statusSupport" in view), "an observer that declares nothing publishes nothing");
     assert.equal(view.activeTasks, null);
   } finally {
-    await silent.manager.dispose();
+    await disposeInstanceManager(silent.manager);
   }
 });
 
@@ -692,7 +693,7 @@ test("a malformed observation is rejected whole and changes nothing", async () =
     assert.equal(after.activeTasks, 3);
     assert.equal(before.activeTasks, after.activeTasks);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -718,7 +719,7 @@ test("a recoverable gap publishes unknown on the same capture, and a later posit
     assert.equal(viewOf(harness.manager, id).busy, true);
     assert.equal(observer.disposeCount, 0, "a data gap never disposes the observer");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -743,7 +744,7 @@ test("a source can never touch Pi ownership fields or soften a stop decision", a
     // The stop contract is unchanged by an "active-looking" provider row.
     assert.deepEqual(await harness.manager.stop(id, { confirmed: false }), { status: "confirmation-required", forced: false });
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -767,7 +768,7 @@ test("a hook callback before native activation claims nothing and is never queue
     assert.equal(preActivation?.accepted, false, "but its write claims nothing before activation");
     assert.equal(viewOf(harness.manager, id).busy, null, "and nothing was queued behind it");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -780,7 +781,7 @@ test("a callback for another backend cannot route into this row", async () => {
     assert.equal(observer.hooks.length, 0);
     assert.equal(viewOf(harness.manager, id).busy, null);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -801,7 +802,7 @@ test("a throwing observer cannot disturb the row it reports on", async () => {
     assert.equal(view.lifecycle, "alive");
     assert.equal(view.busy, null);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -829,7 +830,7 @@ test("a late asynchronous observer for a row that already ended is disposed and 
     assert.equal(view.lifecycle, "exited");
     assert.equal(view.busy, null);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -857,7 +858,7 @@ test("the child's own exit retires callbacks, and a later observation cannot res
     assert.equal(view.busy, null);
     assert.equal(view.activeTasks, null);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -886,7 +887,7 @@ test("stop retires the source and observer immediately, before the child has set
       assert.deepEqual(pty.killSignals, [], "the graceful exit ended the stop with no signal at all");
     }
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -911,7 +912,7 @@ test("removing a row retires its source, and a re-created workspace arms a fresh
     assert.equal(viewOf(harness.manager, second).busy, true);
     assert.equal(firstObserver.emit({ busy: true }).accepted, false);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -956,7 +957,7 @@ test("an unavailable preparation releases the source and observer without changi
     assert.equal(view.busy, null);
     assert.ok(!("statusSupport" in view), "supported metadata stays truthfully unknown");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -990,7 +991,7 @@ test("a prepared launch keeps its artifacts while the child lives and releases t
     assert.equal(leases[0]!.cleanupCount, 1, "release happens exactly once");
     assert.equal(viewOf(harness.manager, id).lifecycle, "exited");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1020,7 +1021,7 @@ test("a failed spawn before any child exists releases the lease that launch stag
     assert.equal(view.lifecycle, "error");
     assert.equal(view.busy, null);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1053,7 +1054,7 @@ test("a child that never settles keeps its staged files instead of being treated
     assert.deepEqual(harness.nativeRegistrar.releases, [id]);
     assert.equal(lastObserver(harness).disposeCount, 1);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1110,7 +1111,7 @@ test("a confirmed Stop retires callbacks at once but releases the staged files o
       assert.deepEqual(pty.killSignals, [], "the child's own exit ended the stop with no signal sent");
     }
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1132,7 +1133,7 @@ test("an unconfirmed Stop preserves the files, and a later genuine exit releases
     await settle();
     assert.equal(leases[0]!.cleanupCount, 1, "the late exit is still the only release witness");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1183,7 +1184,7 @@ test("a wiring failure after the child exists keeps its staged files until that 
     await settle();
     assert.equal(leases[0]!.cleanupCount, 1);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1218,7 +1219,7 @@ test("a provider that answers after shutdown abandoned the launch still has its 
     assert.equal(lease.cleanupCount, 1, "an abandoned launch releases what its preparation staged");
     assert.equal(harness.spawned.length, 0, "and it still never spawns after shutdown");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1235,7 +1236,7 @@ test("a prepared descriptor this manager refuses still has its staged files rele
     assert.equal(harness.spawned.length, 0, "a refused descriptor is never spawned");
     assert.equal(leases[0]!.cleanupCount, 1, "rejection is not a licence to strand staged files");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1270,7 +1271,7 @@ test("an observer factory that rejects cannot delete the files the child is abou
     await settle();
     assert.equal(lease.cleanupCount, 1, "its own exit is what releases them");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1419,7 +1420,7 @@ test("an observer that throws in acceptHook collapses the row to unknown instead
     await settle();
     assert.equal(leases[0]!.cleanupCount, 1);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1440,7 +1441,7 @@ test("an observer that throws in acceptFailure collapses the row to unknown too"
     assert.equal(observer.disposeCount, 1);
     assert.equal(viewOf(harness.manager, id).lifecycle, "alive", "the row itself is untouched");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1505,7 +1506,7 @@ test("an observer that throws before activation cannot publish through the captu
     await settle();
     assert.equal(viewOf(harness.manager, id).lifecycle, "exited");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1530,7 +1531,7 @@ test("an observer that throws in acceptFailure before activation cannot publish 
     assert.equal(observer.emit({ busy: true }).accepted, false);
     assertCollapsedToUnknown(harness.manager, id);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1587,7 +1588,7 @@ test("the owner states the launch baseline once the capture is live and no hook 
       assert.deepEqual(pty.killSignals, [], "the baseline row's own exit ended the stop with no signal sent");
     }
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });
 
@@ -1611,6 +1612,6 @@ test("an observer that states no launch baseline keeps the row entirely unknown"
     assert.equal(view.activeShells, null);
     assert.deepEqual(view.activity, []);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   }
 });

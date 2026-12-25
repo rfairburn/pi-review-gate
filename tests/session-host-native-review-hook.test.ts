@@ -113,6 +113,7 @@ import { cloneFailureNotice } from "../src/session-host/workspace-creation";
 import {
   MAX_STATUS_FRAME_BYTES,
 } from "../src/session-host/protocol";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 const WINDOWS_PIPE_ADDRESS = /^\\\\\.\\pipe\\prg-st-[0-9a-f]{32}$/;
 const WINDOWS_PIPE_PATH = "\\\\.\\pipe\\prg-st-0123456789abcdef0123456789abcdef";
@@ -3044,7 +3045,7 @@ test("#961: a prompt queued into a busy Claude turn keeps the turn's evidence, a
     }
     assert.equal(children.size, 0, "owned relay children and their stdio closed");
   } finally {
-    await manager.dispose();
+    await disposeInstanceManager(manager);
     assert.deepEqual(reviewLaneCounts(broker), { inFlight: 0, heldConnections: 0, sources: 0 });
     await broker.dispose();
   }
@@ -3317,7 +3318,7 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
       assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the detached local reviewer exited");
     }
   } finally {
-    await manager.dispose();
+    await disposeInstanceManager(manager);
     if (plugin !== undefined) assert.equal(fs.existsSync(plugin), false, "manager retirement released the staged plugin");
     assert.deepEqual(reviewLaneCounts(broker), { inFlight: 0, heldConnections: 0, sources: 0 });
     await broker.dispose();

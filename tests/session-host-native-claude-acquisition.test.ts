@@ -431,6 +431,18 @@ async function replaceTranscript(h: Harness, contents: string): Promise<void> {
   }
 }
 
+/** Windows refuses to rename over a file while a reader briefly holds it open. */
+async function renameOver(from: string, to: string): Promise<void> {
+  for (const deadline = Date.now() + 2_000; ;) {
+    try {
+      return await fs.rename(from, to);
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM" || Date.now() > deadline) throw error;
+      await settle(5);
+    }
+  }
+}
+
 /** Start one owned turn: root SessionStart then the accepted root prompt. */
 async function beginTurn(h: Harness, promptId = "prompt-1"): Promise<void> {
   h.hook("SessionStart");
@@ -2241,7 +2253,7 @@ test("replacement of the bound file after Ready withdraws published state", asyn
 
   const replacement = path.join(h.dir, "replacement.jsonl");
   await fs.writeFile(replacement, priorHistory(), "utf8");
-  await fs.rename(replacement, h.transcript);
+  await renameOver(replacement, h.transcript);
   // The run's own next event is a bounded second chance after a lost watch callback.
   h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
 

@@ -1105,26 +1105,6 @@ jobs:
           node --test
           --test-name-pattern="^staleness: a retired generation, a stopped run, or an exited row cannot write or clear a title$"
           dist-test/tests/session-host-native-conversation-title.test.js
-      # #833: the native status pipeline's run-retirement case runs natively
-      # on this Windows runner's real stop ladder with every child still a
-      # fake PTY (no ConPTY, no real provider binary): the confirmed Stop
-      # retires the registration and invalidates the capture, the full grace
-      # window passes with no PTY signal, and the forced step is exactly one
-      # zero-argument kill() on the row's OWN PTY - the fake records each
-      # call's real argument list, so [] is distinguished from [undefined]
-      # and a Windows run can never claim a POSIX SIGTERM it did not send.
-      # That call's own exit event is what settles the row, releases the
-      # staged lease exactly once, and keeps a late file or hook from
-      # reviving the retired capture; POSIX keeps its unchanged SIGTERM grace
-      # signal and exit code. The filter selects exactly the one title
-      # declared for this file in .github/windows-test-coverage.json; the
-      # rest of the file stays in the Linux full suite.
-      - name: Windows native status run retirement and owned PTY force (Node 24)
-        timeout-minutes: 5
-        run: >-
-          node --test
-          --test-name-pattern="^retiring the run releases the registration, invalidates the capture, and a late file or hook restores nothing$"
-          dist-test/tests/session-host-native-status-integration.test.js
       # #833: the error-row manager's owned-unexited-child refusal case runs
       # natively on this Windows runner. A throwing data-subscription wiring on
       # the already-spawned fake child leaves the row in error while it still
@@ -1236,30 +1216,6 @@ jobs:
           --test-name-pattern="^fresh scoped catalogs keep every existing resume and deletion refusal$"
           --test-name-pattern="^fixture cleanup preserves failed-run witnesses and cleans successful ones$"
           dist-test/tests/session-host-saved-sessions.test.js
-      # #833: the native hook lane's two admission-pressure cases run
-      # natively on this Windows runner. Each holds eight one-shot
-      # deliveries from one source to fill its delivery budget (the
-      # broker counts deliveries globally) and proves the closed lane
-      # under that pressure: a discarded matching delivery reports one
-      # host-local delivery-refused failure to its own source only;
-      # wrong, stale, cross-family, and unauthenticated probes plus a
-      # malformed frame acknowledge nothing, deliver nothing, and
-      # change no lane count; freeing one held slot admits the next
-      # genuine delivery. On Windows named pipes full ACK reads can
-      # drain the held slots during the probes, so each holder binds a
-      # bounded one-byte onread read that never continues: the holder
-      # reads one ACK byte and the rest stays pending, so the eight
-      # deliveries and connections survive every probe. The filter
-      # selects exactly the two titles declared for this file in
-      # .github/windows-test-coverage.json; the rest of the file stays
-      # in the Linux full suite.
-      - name: Windows native hook admission loss under held deliveries (Node 24)
-        timeout-minutes: 3
-        run: >-
-          node --test
-          --test-name-pattern="^authenticated matching native admission loss reports one closed host-local failure to that source only$"
-          --test-name-pattern="^wrong, stale, cross-family, and unauthenticated traffic under admission loss cannot reach a valid source$"
-          dist-test/tests/session-host-native-hook.test.js
       # #833: the raw parent checkpoint's mode-only delta is proven natively
       # here. chmod 0755 leaves a Windows file's mode unchanged, so the case
       # switches to the real read-only attribute on this host: the frozen
@@ -3552,6 +3508,16 @@ jobs:
           dist-test/tests/session-host-network-peer-coordinator-recover.test.js
           dist-test/tests/session-host-network-roster-bridge.test.js
           dist-test/tests/session-host-native-roster-witness.test.js
+      - name: Claude status, hooks, and managed tool access (whole files)
+        # Issues #790 and #770, as in the Windows alpha matrix.
+        timeout-minutes: 10
+        run: >-
+          node --test --test-concurrency=2
+          dist-test/tests/session-host-native-claude-status.test.js
+          dist-test/tests/session-host-native-claude-acquisition.test.js
+          dist-test/tests/session-host-native-status-integration.test.js
+          dist-test/tests/session-host-native-mcp-lane-instances.test.js
+          dist-test/tests/session-host-native-hook.test.js
       # The existing macOS-only real-Main/PTY legs, in three bounded serial
       # steps over whole compiled files. Each step sets
       # PI_REVIEW_GATE_REQUIRE_PI_HOST=1, so a missing pin, Node floor, or PTY

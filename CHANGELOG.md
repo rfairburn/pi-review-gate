@@ -15,6 +15,166 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.403]
+
+- Choose the Host in terminal New Session from a searchable list. Press Enter on
+  Host or click its value; Left/Right still cycle it in place. New Session now has
+  a Create session button, and Enter in a text field moves on instead of creating.
+  Changing Host keeps the path, Workspace choice, and Git fields. The provider stays
+  selected while the host offers it, including after a reconnect; otherwise it becomes
+  Pi, or has to be chosen when the host cannot start Pi. Hosts 33 to 64 now appear in
+  the Host and Saved lists.
+
+- Make the Node test suite much faster to run locally, above all on Windows, by
+  removing idle waits, repeated setup and process launches. This is a first step
+  towards the target in #1182.
+
+  Tests changed: landing, checkpoint, wave, correction and parent-review cases,
+  native Claude and Codex session cases, peer hosts and their settings,
+  background shell jobs, both launchers, and the release scripts. Cases that
+  repeated each other were merged, and tables that ran every combination now run
+  each setting and each harness at least once. Cases about Windows file
+  protection still use the real protection, including every coordinator case
+  Windows CI runs to prove it. Other coordinator, preference and route-store
+  cases check only object types and identities.
+
+  The test runner now gives Git a private system configuration that includes the
+  installed one and turns off background maintenance. On Windows it also starts
+  Git directly instead of through its launcher.
+
+  Review checkpoints and landings ask Git for a repository's locations once
+  instead of three to five times. The release scripts read each commit, tree and
+  set of fragments with one Git launch, taking type and content from the same
+  read.
+
+- Stop reviews from waiting forever on a Git process that will not exit.
+
+  When a review's snapshot or worktree diff times out or is cancelled, the wait
+  for the killed Git process is now limited to 60 seconds. If the process still
+  has not stopped, the review reports `cleanup_unconfirmed` instead of the
+  timeout or cancellation. It does not fall back to Tools only, retry
+  automatically or count as a pass.
+
+  - If Git stops promptly, timeouts and cancellations behave as before.
+  - If new instructions interrupted a worker's review, the worker still applies
+    them and shows a warning about the unconfirmed process.
+  - If an interrupt runs into a stuck Git process while stopping a worker, it is
+    reported as failed instead of acknowledged, and nothing is merged.
+
+- Stop Subtasks tests from failing when another test has a Git repository in the
+  checkout.
+
+  "all nine Subtasks* operations produce envelopes that render through the
+  expanded callback" captured the live checkout, so a nested repository created
+  there by another test file could fail its task before the test steered it. The
+  tests in `tests/subtask-result-expanded.test.ts` now capture a disposable
+  repository of their own. The rendering and steering assertions are unchanged.
+
+  `tests/subtask-result-collapsed.test.ts`, `tests/execution-tool-batch.test.ts`,
+  and `tests/native-text-fields-shared-seam.test.ts` had the same hidden
+  dependency and are isolated the same way. Test-only; isolated capture still
+  rejects nested repositories.
+
+- `SubtasksStart` and `SubtasksAdd` from Claude Code and Codex now apply changed
+  settings the way native Pi does. Before, a task added to an existing group
+  still ran on the workers configured when that group started.
+
+  - Worker priority, concurrency limits and review settings read by a call apply
+    to its new tasks, to tasks still queued in any group of that conversation,
+    and to later steps of running tasks. A running worker is not moved.
+  - Changed `maxWorkers` and `maxConcurrent` values no longer need a new
+    conversation.
+  - Tasks keep the tools and review evidence choice they were admitted with.
+  - If the settings cannot be read, the call is refused and the previous
+    settings stay in effect.
+  - In native Pi, `SubtasksAdd` now refuses new tasks when no worker is
+    configured for them, as `SubtasksStart` and the other harnesses already did.
+    Before, they were queued with no notice.
+
+- Keep a Claude Code session's sidebar status at `running` when you answer its
+  question, instead of dropping to `unknown`.
+
+  Claude records its thinking and text from before a question slightly after it
+  asks. The sidebar read those late records as newer work and discarded the running
+  state while it still showed `waiting`, so the loss appeared only once you
+  answered and lasted until Claude's next tool call or the end of the turn. Those
+  records no longer change the status.
+
+- Keep an idle Claude Code session `idle` in the sidebar when Claude compacts it
+  while you are away, instead of dropping to `unknown` until your next prompt.
+
+  Claude Code 2.1.358 gives that compaction a new prompt id. The sidebar compared
+  it with the last finished prompt's id and discarded the idle status.
+
+- Subtasks can now start on a model the agent chooses, if you turn on **Subtask
+  model selection** in `/review-settings` → **Subtasks**. It is off by default,
+  and calls that don't name a model work as before.
+
+  - The new `SubtasksModels` tool lists the models each role can use, with their
+    limits and how many workers are running. `SubtasksStart` and `SubtasksAdd`
+    tasks accept one of those names in the new optional `model` field.
+  - A task that names a model starts on it immediately. If the model or the
+    session is full, or the name isn't listed, the whole call is refused and
+    nothing is started or queued.
+  - The choice sets where a task starts. It can still fail over, or move if you
+    remove its model from the priority list; results then name both models. This
+    part may change if it causes problems.
+  - Native Pi, Claude Code and Codex behave the same way. Changing the setting
+    applies to the next call, even in an open conversation.
+  - Editing another computer's review settings needs this version on both
+    computers.
+
+- Keep a Claude Code session's status and tools right after `/resume` or
+  `/branch` is typed in it.
+
+  An idle session now stays `idle` with input `none` when you switch
+  conversations, including to one that was interrupted. It used to show
+  `unknown` until the next prompt. A session that was running, waiting, or
+  `unknown` is still never shown as idle because of the switch.
+
+  The first turn after the switch now returns to `idle` when it finishes. With
+  Claude Code 2.1.358 it stayed `running` forever, and so did turns after
+  `/clear`. Claude marks those transcript records with both the current
+  conversation and the one the process started with, and the host was rejecting
+  the record that ends the turn because the second one differed.
+
+  A session with Review Gate's managed tools no longer loses them after
+  `/branch`. As with `/resume`, the new conversation gets its own access and
+  does not take over the old one's subtasks. If the host misses the event that
+  ends the old conversation, tools return at the next `/resume` or `/clear`.
+
+  A session also stays `running` when Claude compacts right after a prompt. It
+  used to show `unknown` until a later turn.
+
+- Keep sidebar clicks and typing responsive on Windows while a Claude Code or
+  Codex session starts or adds subtasks. Each `SubtasksStart`, `SubtasksAdd`,
+  and `SubtasksModels` call used to pause the sidebar while it looked for
+  PowerShell.
+
+  - Pi's `powershell` tool is now offered on every Windows host, as in Pi. If
+    PowerShell is missing, Pi rejects the call instead of the tool being hidden.
+    It stays hidden on macOS and Linux.
+  - `ShellStart` looks PowerShell up once per session and reuses it while the
+    file exists, instead of looking it up for every job.
+
+- Reopen a stopped or failed session from its own sidebar card. Pi and Codex cards
+  now offer the same Resume and Retry as Claude: Resume after a session stopped,
+  including Pi left with Ctrl+D, and Retry when its saved conversation could not be
+  restored. Each reopens the exact conversation in the same place, and a failure
+  keeps the card and says why.
+
+  Paired terminals and Android offer the same action on another host's card, and
+  that host does the work. Both sides need this version. After startup, a Pi or
+  Codex session that could not be restored is also retried in the background for up
+  to 45 seconds, as Claude already was, without taking focus or delaying other
+  sessions.
+
+  Every test case a pull request adds or renames in the Node suite must now run in
+  a Windows CI job, with no exceptions. CI compares the pull request with its base
+  and refuses one that leaves a case out, skips it on Windows, or stops running it
+  there. The Node recovery tests follow the rule, including one that leaves the real Pi with
+  Ctrl+D in a real Windows terminal and resumes it.
+
 ## [0.1.0-dev.402]
 
 - Give Pi workers the same MCP, extension and codemode tools whether Pi, hosted

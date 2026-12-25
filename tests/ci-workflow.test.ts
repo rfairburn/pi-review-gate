@@ -614,8 +614,8 @@ test("full-suite provisions Chromium with Linux OS dependencies, narrowly", () =
 
 /**
  * The exact full-suite command line CI runs. Its coverage is the local
- * `npm run test:run` command — same dist-test/tests/*.test.js glob, same
- * four-file concurrency — plus two additive, CI-only diagnostics: a 5-minute
+ * `npm run test:run` command — same dist-test/tests/*.test.js glob — with its own
+ * fixed four-file concurrency and two additive, CI-only diagnostics: a 5-minute
  * built-in per-test bound and the stderr-bound per-file progress reporter.
  */
 const FULL_SUITE_COMMAND = "node --test --test-concurrency=4 --test-timeout=300000 --test-reporter=spec --test-reporter=./scripts/ci/test-file-progress.cjs --test-reporter-destination=stdout --test-reporter-destination=stderr dist-test/tests/*.test.js";
@@ -636,7 +636,7 @@ function suiteStepOf(full: string): string {
 /** The suite step must run exactly the documented command: unchanged coverage plus only the two CI-only diagnostics. */
 function assertExactSuiteCommand(scope: string): void {
   assert.match(scope, new RegExp(`^        run: \\|\\n          umask 0002\\n          ${escapeRegExp(FULL_SUITE_COMMAND)}\\s*$`, "m"),
-    "the Full test suite step must run under umask 0002 (the modern Ubuntu default, #1045) and keep the exact suite command line: the same dist-test/tests/*.test.js glob and four-file concurrency as npm run test:run, plus only --test-timeout=300000 and the spec+progress reporter/destination pair; any other change alters coverage or diagnostics");
+    "the Full test suite step must run under umask 0002 (the modern Ubuntu default, #1045) and keep the exact suite command line: the same dist-test/tests/*.test.js glob as npm run test:run, its own fixed four-file concurrency, plus only --test-timeout=300000 and the spec+progress reporter/destination pair; any other change alters coverage or diagnostics");
 }
 
 test("full-suite compiles the test bundle and runs the compiled suite without mutating live dist", () => {
@@ -650,11 +650,10 @@ test("full-suite compiles the test bundle and runs the compiled suite without mu
     "the stderr-bound progress reporter must exist in the repository");
   const pkg = JSON.parse(readFileSync(join(projectRoot, "package.json"), "utf8")) as { scripts?: Record<string, string> };
   const localRun = pkg.scripts?.["test:run"] ?? "";
-  assert.match(localRun, /^node scripts\/test-scratch\.cjs -- node --test --test-concurrency=4 dist-test\/tests\/\*\.test\.js$/,
-    "the local full-suite command must keep the same glob and concurrency under scratch cleanup");
-  for (const fragment of ["--test-concurrency=4", "dist-test/tests/*.test.js"]) {
-    assert.ok(FULL_SUITE_COMMAND.includes(fragment), `the CI command must keep the local suite's ${fragment}`);
-  }
+  assert.match(localRun, /^node scripts\/test-scratch\.cjs -- node --test --test-concurrency=auto dist-test\/tests\/\*\.test\.js$/,
+    "the local full-suite command must keep the same glob under scratch cleanup, with concurrency from the CPU count");
+  assert.ok(FULL_SUITE_COMMAND.includes("dist-test/tests/*.test.js"), "the CI command must keep the local suite's selection");
+  assert.ok(FULL_SUITE_COMMAND.includes("--test-concurrency=4"), "the CI command keeps its own fixed concurrency");
   for (const line of full.split("\n").filter((candidate) => candidate.includes("run:"))) {
     assert.doesNotMatch(line, /npm (?:run )?test(?![\w:-])/, `unsafe full-suite command: ${line.trim()}`);
     assert.doesNotMatch(line, /npm run build(?![\w:-])/, "CI must not rebuild live dist; use build:test");

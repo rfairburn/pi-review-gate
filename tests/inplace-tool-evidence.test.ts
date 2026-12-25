@@ -1709,9 +1709,10 @@ test("#1200 in-place cancellation and blocking failures stay distinct from an ex
 
     // A programmer fault raised after expiry is not laundered into fallback.
     const faulty = await fixture(t, { toolOnly: false, fallback });
-    faulty.input.config.reviewCaptureTimeoutMs = 30;
-    t.mock.method(capture, "createWorkspaceSnapshot", async () => {
-      await new Promise((done) => setTimeout(done, 60));
+    // Long enough that the steps before the capture never use up the budget.
+    faulty.input.config.reviewCaptureTimeoutMs = 500;
+    t.mock.method(capture, "createWorkspaceSnapshot", async (_cwd: string, options: capture.SnapshotOptions) => {
+      await assert.rejects(hangUntilAborted(options));
       throw new TypeError("programmer fault after expiry");
     });
     await assert.rejects(runInplaceLifecycle(faulty.input), (error: Error) => error instanceof ReviewEvidenceCaptureFailure
@@ -1721,9 +1722,9 @@ test("#1200 in-place cancellation and blocking failures stay distinct from an ex
 
     // An ordinary I/O failure racing expiry stays eligible under its own reason.
     const io = await fixture(t, { toolOnly: false, fallback });
-    io.input.config.reviewCaptureTimeoutMs = 30;
-    t.mock.method(capture, "createWorkspaceSnapshot", async () => {
-      await new Promise((done) => setTimeout(done, 60));
+    io.input.config.reviewCaptureTimeoutMs = 500;
+    t.mock.method(capture, "createWorkspaceSnapshot", async (_cwd: string, options: capture.SnapshotOptions) => {
+      await assert.rejects(hangUntilAborted(options));
       throw Object.assign(new Error("disk fault"), { code: "EIO" });
     });
     assert.equal((await runInplaceLifecycle(io.input)).status, fallback ? "reviewed" : "unreviewed");

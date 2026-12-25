@@ -178,6 +178,20 @@ test("default run exports one external root and removes it after a settled child
     `the invocation root must stay outside the checkout: ${root}`);
   assert.equal(existsSync(root), false, "the default run removes its own invocation root");
   assert.match(run.stderr, /removed invocation root/);
+
+  // An automatic number of test files follows the CPU count within its bounds.
+  const { testConcurrency } = require(wrapper) as { testConcurrency(override: string, cpus: number): number };
+  assert.deepEqual([1, 4, 8, 12, 16, 64].map((cpus) => testConcurrency("", cpus)), [4, 4, 6, 9, 12, 12]);
+  const base = retainedFixtureBase();
+  const automatic = (override: string) => spawnSync(process.execPath, [wrapper, "--", process.execPath, "-e",
+    "process.stdout.write(process.argv.slice(1).join())", "--", "--test-concurrency=auto", "kept"], {
+    encoding: "utf8", timeout: 60_000,
+    env: { ...process.env, TMPDIR: base, TEMP: base, TMP: base, PI_TEST_CONCURRENCY: override },
+  });
+  assert.equal(automatic("3").stdout, "--test-concurrency=3,kept", "the command gets the number in place");
+  const refused = automatic("all");
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /PI_TEST_CONCURRENCY must be a positive whole number/);
 });
 
 test("default run removes the root after a failing child and keeps its diagnostics", () => {

@@ -5,7 +5,7 @@ import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { after, test } from "node:test";
+import { after, afterEach, test } from "node:test";
 import {
   automaticReviewEnabled,
   externalAgentCatalog,
@@ -18,6 +18,8 @@ import {
 import { persistSubtasksViewPreference } from "../src/settings/persistence";
 import { piAgentConfigPath, reviewGateConfigCandidates } from "../src/config-path";
 import { extensionFromArgs, isCompiledExtension, writeFakeNpm } from "./launcher-prepare-fixtures";
+import { capturePreparedLauncherState, seedPreparedLauncherState } from "./helpers/prepared-launcher-state";
+import type { PreparedLauncherState, PreparedLauncherStateMode } from "./helpers/prepared-launcher-state";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import { applyDirectoryWriteDeny, currentNumericSid, removeDirectoryWriteDeny } from "./helpers/windows-fixture-deny";
 
@@ -72,6 +74,9 @@ async function writeWindowsFakePi(bin: string): Promise<void> {
 
 let windowsDdgsBase: string | undefined;
 let windowsDdgsVenvPath: string | undefined;
+let preparedTemplate: Promise<PreparedLauncherState> | undefined;
+let preparedTemplateRoot: string | undefined;
+let bootstrapFixture: { agentDir: string; root: string; home: string } | undefined;
 
 /**
  * The one lazily shared, genuinely provisioned temporary DDGS venv every
@@ -90,7 +95,22 @@ function sharedWindowsDdgsVenv(): string {
   return windowsDdgsVenvPath;
 }
 
+afterEach(async () => {
+  if (!isWindows || preparedTemplate !== undefined || bootstrapFixture === undefined) return;
+  const fixture = bootstrapFixture;
+  bootstrapFixture = undefined;
+  try {
+    const state = await capturePreparedLauncherState(fixture);
+    preparedTemplate = Promise.resolve(state);
+    preparedTemplateRoot = fixture.root;
+  } catch {
+    // A filtered or failed bootstrap can use the lazy template instead.
+  }
+});
+
 after(async () => {
+  if (preparedTemplate) await preparedTemplate.catch(() => undefined);
+  if (preparedTemplateRoot) await rm(preparedTemplateRoot, { recursive: true, force: true });
   if (windowsDdgsBase !== undefined) {
     await rm(windowsDdgsBase, { recursive: true, force: true });
   }
@@ -191,7 +211,7 @@ interface LauncherFixture {
   removedConfigPath: string;
 }
 
-async function makeLauncherFixture(prefix: string): Promise<LauncherFixture> {
+async function makeLauncherFixture(prefix: string, options: { warm?: PreparedLauncherStateMode; bootstrap?: boolean; skills?: boolean } = {}): Promise<LauncherFixture> {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const home = join(root, "home");
   const bin = join(root, "bin");
@@ -228,7 +248,7 @@ async function makeLauncherFixture(prefix: string): Promise<LauncherFixture> {
   } else {
     await Promise.all([chmod(piPath, 0o755), chmod(ddgsPythonPath, 0o755)]);
   }
-  return {
+  const fixture = {
     root,
     home,
     bin,
@@ -239,6 +259,11 @@ async function makeLauncherFixture(prefix: string): Promise<LauncherFixture> {
     fallbackConfigPath: join(home, ".config", "pi-review-gate", "config.json"),
     removedConfigPath: join(home, ".config", "pi", "review-gate.json"),
   };
+  if (options.bootstrap) bootstrapFixture = fixture;
+  if (isWindows && options.warm !== undefined) {
+    await seedPreparedLauncherState(fixture, await ensurePreparedTemplate(), options.warm, { skills: options.skills });
+  }
+  return fixture;
 }
 
 function launcherEnv(fixture: LauncherFixture, overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
@@ -273,6 +298,18 @@ async function runLauncher(args: string[], env: NodeJS.ProcessEnv, cwd?: string)
     return execFileAsync(process.execPath, [launcherHelperPath, ...args], { env, ...(cwd ? { cwd } : {}) });
   }
   return execFileAsync(resolve("scripts/pi-review-gate.sh"), args, { env, ...(cwd ? { cwd } : {}) });
+}
+
+function ensurePreparedTemplate(): Promise<PreparedLauncherState> {
+  if (preparedTemplate === undefined) {
+    preparedTemplate = (async () => {
+      const fixture = await makeLauncherFixture("pi-review-launcher-template-");
+      preparedTemplateRoot = fixture.root;
+      await runLauncher(["--model", "template"], launcherEnv(fixture));
+      return capturePreparedLauncherState(fixture);
+    })();
+  }
+  return preparedTemplate;
 }
 
 async function runLauncherWithUmask(
@@ -319,7 +356,7 @@ async function writeRemovedConfig(fixture: LauncherFixture, body = "{}\n"): Prom
 }
 
 test("persistent launcher uses the compatibility fallback config and forwards arguments", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-fallback-use-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-fallback-use-", { bootstrap: true });
   const prior = '{"enabled":true,"marker":"fallback"}\n';
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, prior, "utf8");
@@ -366,7 +403,7 @@ test("persistent launcher uses the compatibility fallback config and forwards ar
 });
 
 test("persistent launcher honors the PI_REVIEW_GATE_DISABLED kill switch", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-disabled-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-disabled-", { warm: "all", skills: true });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
   if (!isWindows) {
@@ -396,7 +433,7 @@ test("persistent launcher honors the PI_REVIEW_GATE_DISABLED kill switch", async
 });
 
 test("persistent launcher clears an inherited scheduler flag and honors --scheduler", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-scheduler-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-scheduler-", { warm: "all", skills: true });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
   if (!isWindows) {
@@ -450,7 +487,7 @@ test("persistent launcher clears an inherited scheduler flag and honors --schedu
 });
 
 test("persistent launcher exports the wrapper codemode default without rewriting tool arguments", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-codemode-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-codemode-", { warm: "all", skills: true });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
   if (!isWindows) {
@@ -555,7 +592,7 @@ test("persistent launcher management passthrough (including native pi mcp) skips
 });
 
 test("persistent launcher refreshes stale installed orchestrator and completion skills", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-skill-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-skill-", { warm: "all" });
   const installedSkill = join(fixture.home, ".agents", "skills", "pi-review-gate-orchestrator", "SKILL.md");
   const installedRecovery = join(fixture.home, ".agents", "skills", "pi-review-gate-orchestrator", "references", "recovery.md");
   const installedCompletion = join(fixture.home, ".agents", "skills", "pi-review-gate-completion", "SKILL.md");
@@ -598,7 +635,7 @@ test("persistent launcher refreshes stale installed orchestrator and completion 
 });
 
 test("persistent launcher preserves unrelated custom skills under ~/.agents/skills", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-custom-skill-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-custom-skill-", { warm: "all" });
   const customSkill = join(fixture.home, ".agents", "skills", "my-custom-skill", "SKILL.md");
   const customContent = "---\nname: my-custom-skill\ndescription: user-owned skill\n---\nuser-owned\n";
   await Promise.all([
@@ -638,7 +675,7 @@ test("persistent launcher preserves unrelated custom skills under ~/.agents/skil
 });
 
 test("persistent launcher migrates proven pre-#151 generic skill copies and preserves modified or unrelated files (#151)", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-skill-migration-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-skill-migration-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
 
@@ -693,7 +730,7 @@ test("persistent launcher migrates proven pre-#151 generic skill copies and pres
 });
 
 test("persistent launcher preserves customized generic copies that normalize to shipped content and keeps recovery.md for a customized orchestrator (#154)", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-skill-ownership-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-skill-ownership-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
 
@@ -741,7 +778,7 @@ test("persistent launcher preserves customized generic copies that normalize to 
 });
 
 test("persistent launcher removes recovery.md together with a proven generic orchestrator SKILL.md (#154)", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-skill-paired-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-skill-paired-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
 
@@ -765,7 +802,7 @@ test("persistent launcher removes recovery.md together with a proven generic orc
 });
 
 test("persistent launcher never deletes through a symlinked legacy skill path (#151)", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-skill-alias-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-skill-alias-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
 
@@ -1017,7 +1054,7 @@ test("persistent launcher first launch creates a private zero-model default conf
 });
 
 test("persistent launcher subsequent launch preserves an existing default config", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-second-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-second-", { warm: "all", skills: true });
   const prior = '{"enabled":true,"retainBundles":"always","reviewerTimeoutMs":123456}\n';
   await mkdir(fixture.agentDir, { recursive: true });
   await writeFile(fixture.defaultConfigPath, prior, "utf8");
@@ -1033,7 +1070,7 @@ test("persistent launcher subsequent launch preserves an existing default config
 });
 
 test("persistent launcher keeps fallback discovery and does not initialize when a fallback exists", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-fallback-keep-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-fallback-keep-", { warm: "all", skills: true });
   const prior = '{"enabled":true,"marker":"fallback"}\n';
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, prior, "utf8");
@@ -1050,7 +1087,7 @@ test("persistent launcher keeps fallback discovery and does not initialize when 
 });
 
 test("persistent launcher prefers the default config over the compatibility fallback", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-precedence-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-precedence-", { warm: "all", skills: true });
   await mkdir(fixture.agentDir, { recursive: true });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.defaultConfigPath, '{"enabled":true,"marker":"default"}\n', "utf8");
@@ -1062,7 +1099,7 @@ test("persistent launcher prefers the default config over the compatibility fall
 });
 
 test("the removed ~/.config/pi/review-gate.json location is never discovered or initialized", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-removed-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-removed-", { warm: "all", skills: true });
   // Negative coverage only: a config left behind by a pre-#94 installation
   // must be ignored (no positive support remains), with no migration.
   const prior = '{"enabled":true,"marker":"removed"}\n';
@@ -1123,7 +1160,7 @@ test("persistent launcher honors PI_CODING_AGENT_DIR with native tilde semantics
 });
 
 test("persistent launcher never replaces a malformed existing config", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-malformed-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-malformed-", { warm: "all", skills: true });
   const malformed = "{not json";
   await mkdir(fixture.agentDir, { recursive: true });
   await writeFile(fixture.defaultConfigPath, malformed, "utf8");
@@ -1137,7 +1174,7 @@ test("persistent launcher never replaces a malformed existing config", async () 
 });
 
 test("first-launch default config validates under normalization with zero reviewers and workers", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-zero-model-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-zero-model-", { warm: "all", skills: true });
   await runLauncher([], launcherEnv(fixture));
 
   const raw = await readFile(fixture.defaultConfigPath, "utf8");
@@ -1163,7 +1200,7 @@ test("first-launch default config validates under normalization with zero review
 });
 
 test("first-launch default config stays usable for settings persistence", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-settings-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-settings-", { warm: "all", skills: true });
   await runLauncher([], launcherEnv(fixture));
 
   // /review-settings writes through the same atomic update path; the
@@ -1376,7 +1413,7 @@ test("config initialization preserves directories created by another process", a
 });
 
 test("a directory at a shipped-skill destination fails closed before pi starts", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-skill-dir-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-skill-dir-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
   const blocked = join(fixture.home, ".agents", "skills", "pi-review-gate-orchestrator", "SKILL.md");
@@ -1683,7 +1720,7 @@ test("ensure-ddgs keeps validation isolated from working-directory shadow module
 });
 
 test("persistent launcher fails closed over an invalid default config even when the fallback is valid", async () => {
-  const fixture = await makeLauncherFixture("pi-review-launcher-invalid-primary-");
+  const fixture = await makeLauncherFixture("pi-review-launcher-invalid-primary-", { warm: "all", skills: true });
   // A directory where the default config belongs must never be bypassed in
   // favor of the lower-priority compatibility fallback.
   await mkdir(fixture.defaultConfigPath, { recursive: true });

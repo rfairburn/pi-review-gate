@@ -3841,6 +3841,11 @@
         }
       ]
     },
+    "tests/subtasks-inspect-executor-label.test.ts": {
+      "triage": "a",
+      "reason": "The SubtasksInspect executor label cases run natively through Pi's registered tool and the shared managed tool the native MCP lane uses.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/temp-file-cleanup.test.ts": {
       "triage": "c",
       "reason": "chflags and POSIX owner fixtures (macOS job); skips on win32."

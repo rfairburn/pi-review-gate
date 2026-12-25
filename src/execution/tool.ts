@@ -70,9 +70,12 @@ import { SESSION_HOSTS_TOOL_NAME } from "../session-host/hosts-tool";
 import { SESSION_PEER_TOOL_NAMES } from "../session-host/session-peer-tools";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, type ExecutionToolAction } from "./tool-names";
 import { formatSubtaskModelInventory, requestedModelStatus, SubtaskModelRefusal } from "./model-selection";
+import { executorDisplayLabel } from "./subtask-widget";
 
 /** Per-call batch bound, independent of worker concurrency and group admission. */
 const MAX_TASKS_PER_SUBMISSION = 128;
+/** #821: longest executor label SubtasksInspect prints for one task. */
+const EXECUTOR_LABEL_MAX_CHARS = 200;
 
 const ACTIONS = EXECUTION_TOOL_ACTIONS;
 type Action = ExecutionToolAction;
@@ -1840,7 +1843,7 @@ export class ExecutionToolManager {
           ? [
             ...(target.note ? [`Note: ${target.note}`] : []),
             ...failureScopeLines(target, snapshot!),
-            formatInspectionForModel(`Durable execution state for ${target.executionId} (scoped to this request's target):`, snapshot!.inspection, true),
+            formatInspectionForModel(`Durable execution state for ${target.executionId} (scoped to this request's target):`, snapshot!.inspection, true, normalized.action === "inspect"),
           ]
           : [`No scoped durable snapshot: ${target.reason}. A failure never replays unrelated executions; retry with the exact executionId${normalized.taskId ? ` and taskId ${normalized.taskId}` : ""} returned by SubtasksStart/SubtasksAdd, or inspect a known taskId for its durable record.`]),
       ].join("\n");
@@ -2356,10 +2359,10 @@ function backgroundResult(
     summary += `\nGroup aggregate for this synchronous landing, folded into this result instead of a separate completion notification:\n${inspection.completionAggregate}`;
   }
   if (addendum) summary += `\n${addendum}`;
-  return result(formatInspectionForModel(summary, inspection, action === "inspect"), { action, ...inspection }, isError);
+  return result(formatInspectionForModel(summary, inspection, action === "inspect", action === "inspect"), { action, ...inspection }, isError);
 }
 
-function formatInspectionForModel(summary: string, inspection: BackgroundInspection, includeTiming = false): string {
+function formatInspectionForModel(summary: string, inspection: BackgroundInspection, includeTiming = false, includeExecutor = false): string {
   const lines = [summary];
   if (includeTiming) {
     const scheduling = inspection.scheduling;
@@ -2379,6 +2382,10 @@ function formatInspectionForModel(summary: string, inspection: BackgroundInspect
         ? task.dispatchState === "assigned_starting" ? "executor assigned; startup in progress" : "waiting for executor capacity"
         : "no live control currently registered";
     lines.push(`- ${task.taskId} · ${task.definition.title} · ${task.state} · ${control}`);
+    if (includeExecutor) {
+      // #821: recorded identity only, so no config is passed to the shared label.
+      lines.push(`  executor: ${clipPlain(executorDisplayLabel(task, undefined, inspection.kind), EXECUTOR_LABEL_MAX_CHARS)}`);
+    }
     if (includeTiming) {
       lines.push(`  timing (ms): total ${task.timing.totalMs}; queued ${task.timing.queueMs}; capture ${task.timing.captureMs}; execution ${task.timing.executionMs}; review ${task.timing.reviewMs}; landing ${task.timing.landingMs}`);
     }

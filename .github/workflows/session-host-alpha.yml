@@ -108,6 +108,8 @@ jobs:
           # Empty except on a reused release call, so checkout keeps its
           # default event commit; a release selects its exact folded commit.
           ref: ${{ inputs.target_sha }}
+          # A pull request's tested merge and the base it was built on.
+          fetch-depth: 2
       - name: Verify exact checkout
         # Fail closed before any test. A reused release call must have checked
         # out exactly inputs.target_sha; every ordinary run must have checked
@@ -287,7 +289,13 @@ jobs:
           dist-test/tests/session-host-network-peer-coordinator-recover.test.js
           dist-test/tests/session-host-network-roster-bridge.test.js
           dist-test/tests/session-host-native-roster-witness.test.js
-          dist-test/tests/ci-test-platform-manifest.test.js
+      - name: Windows coverage contract
+        # Issue #1280: the same comparison with the pull request's base that the
+        # Verify jobs run, on a Windows checkout. HEAD^1 is that base.
+        timeout-minutes: 3
+        env:
+          WINDOWS_COVERAGE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        run: node --test dist-test/tests/ci-test-platform-manifest.test.js
       - name: Real Pi left with Ctrl+D and resumed in its slot (opt-in, fail-closed)
         # Issue #922: the real Main and the pinned real Pi in a real ConPTY. A
         # missing prerequisite is a failure once opted in.

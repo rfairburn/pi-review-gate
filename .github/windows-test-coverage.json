@@ -452,11 +452,14 @@
     },
     "tests/ci-test-platform-manifest.test.ts": {
       "triage": "a",
-      "reason": "The Windows coverage contract itself. Comparing a pull request with its base needs Git history, so that case runs in the Verify jobs.",
+      "reason": "The Windows coverage contract itself, including the comparison of a pull request with its base (#1280).",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
+          "filter": "full",
+          "env": {
+            "WINDOWS_COVERAGE_BASE": "${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}"
+          }
         }
       ]
     },

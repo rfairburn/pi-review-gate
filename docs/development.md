@@ -21,9 +21,9 @@ from a live run and the live ruleset rather than from these tests.
 
 ### Windows test coverage
 
-Every test case a pull request adds or renames runs in a Windows job (Windows
-launcher, Windows shell, or the session-host alpha matrix). There are no
-exceptions; see [Windows tests](../CONTRIBUTING.md#windows-tests).
+Every test case a pull request adds or renames in the Node test suite
+(`tests/*.test.ts`) runs in a Windows job (Windows launcher, Windows shell, or
+the session-host alpha matrix). There are no exceptions; see [Windows tests](../CONTRIBUTING.md#windows-tests).
 
 To add one, run its file in a step of a Windows job and record that run in the
 checkout-only `.github/windows-test-coverage.json`. Prefer running the whole
@@ -33,23 +33,28 @@ patterns, any required opt-in such as
 `PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST=1`, and required earlier steps.
 Required native cases are bound to their exact titles.
 
-`tests/ci-test-platform-manifest.test.ts` enforces this in the Verify jobs, with
-the CI workflow contract tests. On a pull request it compares the tested merge
-with its base and fails when:
+`tests/ci-test-platform-manifest.test.ts` enforces this in the Verify jobs and
+on Windows. On a pull request it compares the tested merge with its base and
+fails when:
 
 - an added or renamed case is not selected by a Windows run;
-- a case gains an inline skip on Windows;
-- a case or entry that ran on Windows no longer does;
+- a case starts to skip on Windows, or might;
+- a case that ran on Windows no longer does;
 - a new entry is marked as not running on Windows.
 
-A case whose title is computed counts as added when its title expression is
-new, and needs a full-file run. To check a branch locally, build the tests and
+It reads each case from the source, through shared options, aliases of `test`,
+suites, functions in the same file that forward a title, and the data a loop
+generates cases from. A case with a computed title needs a full-file run. A skip
+it cannot decide counts as a skip, unless it is an opt-in that the recorded
+Windows run sets. To check a branch locally, build the tests and
 set `WINDOWS_COVERAGE_BASE` to its merge base with `main`.
 
 The same file also fails when a Windows command adds a skip or only filter,
 drops a declared filter or opt-in, changes a pinned prerequisite command, or
 moves behind a job or step condition, and when a required native case is renamed
-or commented out. Skips decided inside a test body still need source review.
+or commented out. It sees a skip or an early return at the first level of a test body, but not one
+deeper inside, nor cases or skips that an imported helper creates. Those still
+need source review.
 
 Entries have a class. **a** runs on Windows. **b** (Linux only) and **c** (skips
 on Windows) record gaps from before this rule. They can only be removed or
@@ -160,13 +165,13 @@ commands, including the full CI command with its own diagnostics, do not use
 the wrapper automatically. The POSIX native Main legs allocate their
 strict-policy scratch beside the
 invocation root, never inside it. The opt-in Windows Main, source-launcher,
-reader, network, and console-probe witnesses use `createWindowsHarnessRoot()`
+Resume, reader, network, and console-probe witnesses use `createWindowsHarnessRoot()`
 under checkout-local `node_modules/.winmain/`, which the wrapper does not clean.
-The Windows alpha matrix runs all five, with a separate console-probe step.
-Main and both source-launcher legs retain their witness trees even on success.
+The Windows alpha matrix runs all six, with separate Resume and console-probe
+steps. Main, Resume, and both source-launcher legs retain their witness trees even on success.
 The reader, network, and console-probe teardown hooks remove their trees on
 success and report retained evidence on failure. Setup can fail before a hook
-is registered. A retained Main or launcher tree alone therefore does not
+is registered. A retained Main, Resume, or launcher tree alone therefore does not
 indicate a settlement failure.
 The native external-editor witness keeps its
 edit fixture in its own private temporary root so an interrupted edit cannot

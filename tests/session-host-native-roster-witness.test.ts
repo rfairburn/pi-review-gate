@@ -1386,4 +1386,7 @@ test("#922 a card's Resume or Retry row belongs to a row with no live process, a
   ] as const) {
     assert.equal(read(status, "", "", offer).complete, false, `${status} / ${JSON.stringify(offer)}`);
   }
+  for (const offer of ["  Resume (enter to resume)", "  Retry (enter to retry)"]) {
+    assert.equal(sidebarRosterHidden(`header\n${offer}`), false, "a leftover offer row still shows a sidebar");
+  }
 });

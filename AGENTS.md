@@ -42,8 +42,8 @@ live in the public docs.
   package layout, shipped docs, or scripts change); a phase touching process,
   Git, or filesystem behavior requires the full suite. Command/tier reference:
   [docs/development.md](docs/development.md).
-- Every test case you add or rename runs in a Windows CI job in the same pull
-  request, without exceptions. Never leave Windows out because the code has no
+- Every test case you add or rename in the Node suite runs in a Windows CI job in
+  the same pull request, without exceptions. Never leave Windows out because the code has no
   Windows branch or Linux covers the logic. See
   [Windows tests](CONTRIBUTING.md#windows-tests).
 - Coordinated verification: in orchestrated work, workers normally run focused

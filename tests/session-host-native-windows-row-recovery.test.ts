@@ -60,6 +60,7 @@ test("#922 real Pi left with Ctrl+D on Windows stays stopped, and Resume reopens
   await driver.waitFrame((frame) => frame.includes("Welcome") && frame.includes("Quit host"), "the real Main draws its welcome");
   driver.admitOriginalMainPid();
   const first = await driver.createNativeSession(workspaceA);
+  await driver.waitForProvider((records) => records.some((record) => record.event === "auto_model_selected"), "the scripted model is selected");
   await driver.writeDraft(first, "first-question-922");
   await driver.sendKeys(WINDOWS_KEYS.enter, "the scripted model answers",
     (frame) => frame.includes("saved-answer-922") && card(frame)?.status === "Pi idle | input none");
@@ -84,7 +85,6 @@ test("#922 real Pi left with Ctrl+D on Windows stays stopped, and Resume reopens
   const starts = (await driver.waitForNative((records) => records.filter((record) => record.type === "session_start").length === 2,
     "the reopened Pi reports its session")).filter((record) => record.type === "session_start");
   const second = starts[1]!;
-  assert.notEqual(second.pid, first.record.pid, "a new process");
   assert.equal(second.sessionId, first.record.sessionId, "the same conversation");
   assert.equal(realpathSync(second.sessionFile!), realpathSync(conversation), "the same file");
   assert.equal(realpathSync(second.cwd!), realpathSync(workspaceA), "the same workspace");

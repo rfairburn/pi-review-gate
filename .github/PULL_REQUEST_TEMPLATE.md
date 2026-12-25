@@ -27,8 +27,8 @@ Truthful tests only — cite the commands actually run and what they demonstrate
 `npm run build:test` plus `npm run test:run`, `npm run test:package`). Never
 paste fabricated or placeholder results.
 
-- [ ] Every test case this PR adds or renames runs in a Windows CI job. There
-  are no exceptions; name the job here.
+- [ ] Every test case this PR adds or renames in the Node suite runs in a
+  Windows CI job. There are no exceptions; name the job here.
 
 ## Documentation
 

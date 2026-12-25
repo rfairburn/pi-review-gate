@@ -790,7 +790,8 @@ export function sidebarRosterHidden(text: string, sidebarColumns: number = SIDEB
         || rosterActionLabel(line, sidebarColumns) !== undefined
         || isSettingsActionRemnant(line, sidebarColumns)
         || isHostShortcutsSubmenuRemnant(line, sidebarColumns)
-        || isNetworkActionRemnant(line, sidebarColumns)) return true;
+        || isNetworkActionRemnant(line, sidebarColumns)
+        || recoveryOffer(line, sidebarColumns) !== undefined) return true;
     }
     return /(?:F8 toggle|e edit name|d stop\/remove|esc hide|q quit|space expand)/u.test(line);
   });

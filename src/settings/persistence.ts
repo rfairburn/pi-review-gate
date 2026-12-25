@@ -172,7 +172,7 @@ export type ConfigWriteStillAuthorized = () => boolean;
 /**
  * Thrown when a {@link ConfigWriteStillAuthorized} guard refuses a config
  * write (issue #716). This is a deliberate refusal BEFORE publication: no
- * rename was invoked, so a caller must not report it as a filesystem fault —
+ * rename succeeded, so a caller must not report it as a filesystem fault —
  * in particular not as the post-rename fault where the atomic write rejects
  * after the new bytes are already committed. The caller's own prepared assets
  * are unreferenced by any publication and must be rolled back, not kept "in
@@ -209,9 +209,10 @@ export interface UpdateReviewGateConfigOptions {
   /**
    * Optional synchronous destination-publication guard (issue #716), re-read
    * after this update has waited for its per-config predecessors and again
-   * immediately before every attempt at the publishing rename. A refusal (false or throw) is
-   * reported as {@link ConfigWriteNotAuthorizedError}, leaves the previous
-   * config bytes untouched, and removes only this update's own staged temp.
+   * immediately before every attempt at the publishing rename. A refusal
+   * (false or throw) is reported as {@link ConfigWriteNotAuthorizedError},
+   * leaves the previous config bytes untouched, and removes only this update's
+   * own staged temp.
    */
   stillAuthorized?: ConfigWriteStillAuthorized;
   /**

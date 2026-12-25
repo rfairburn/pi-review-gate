@@ -597,7 +597,12 @@ test("#1288 a config save outlasts a reader that briefly holds the file open", a
       },
     });
     assert.equal(outcome.error, undefined, "a brief reader must not lose the save");
-    assert.deepEqual(outcome.events, guardedAttempts(process.platform === "win32" ? 3 : 1),
+    // Another program may briefly hold the file after our reader lets go, so a
+    // further attempt is allowed.
+    const attempts = renamesIn(outcome.events);
+    if (process.platform === "win32") assert.ok(attempts >= 3, "Windows must have refused the first two renames");
+    else assert.equal(attempts, 1);
+    assert.deepEqual(outcome.events, guardedAttempts(attempts),
       "the destination guard must be re-read directly before every rename attempt");
     assert.equal(outcome.sources.size, 1, "every attempt must publish the same staged file");
     assert.equal((JSON.parse(readFileSync(configPath, "utf8")) as { marker: string }).marker, "committed");
@@ -630,11 +635,12 @@ test("#1288 config rename retries are bounded, limited to Windows sharing errors
       assertNothingPublished(code);
     }
 
-    // The guard withdraws after the first refused rename: no second rename.
+    // Permission is withdrawn during the wait after the first refused rename.
+    // Only a guard read after that wait sees it and stops the second rename.
     let refused = false;
     const outcome = await saveRecordingRenames(t, configPath, {
       beforeRename: () => {
-        refused = true;
+        setTimeout(() => { refused = true; }, 10);
         throw Object.assign(new Error("sharing"), { code: "EPERM" });
       },
       stillAuthorized: () => !refused,

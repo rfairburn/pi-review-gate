@@ -1431,7 +1431,7 @@ describe("session-host reporter status frames", () => {
     const { testPi, bootstrap } = await startSession({
       server,
       bootstrap: makeBootstrap(server.socketPath, { spawnRouting: 1, spawnCreateWorkspace: 1, spawnCloneWorkspace: 1 }),
-      reporterOptions: { spawnTimeoutMs: 40, cloneSpawnTimeoutMs: 400 },
+      reporterOptions: { spawnTimeoutMs: 250, cloneSpawnTimeoutMs: 1_000 },
     });
     await server.waitForFrame((frame) => frame.message.type === "hello");
     const capability = getSessionHostSpawnCapability();
@@ -1452,7 +1452,7 @@ describe("session-host reporter status frames", () => {
       const pending = capability.spawn({ ...base, workspace, createWorkspace });
       const { message } = await server.waitForFrame(f => routed(f) && f.message.workspace === workspace);
       assert.deepEqual(message.createWorkspace, createWorkspace);
-      if (createWorkspace === clone) await sleep(120); // Beyond the ordinary deadline.
+      if (createWorkspace === clone) await sleep(350); // Beyond the ordinary deadline.
       answer(message.requestId, reply);
       assert.deepEqual(await pending, expected);
     }

@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { loadReleaseModule } from "./helpers/release-scripts";
+import { loadReleaseModule, reuseGitObjectAnswers, withEveryGitCall } from "./helpers/release-scripts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const REPO = "rfairburn/pi-review-gate";
@@ -13,6 +13,7 @@ const TOKEN = "fixture-token-not-a-secret";
 const N = 5;
 const TAG = "b5";
 const BRANCH = "backport/b5";
+reuseGitObjectAnswers();
 const fragments = loadReleaseModule<any>("fragments.cjs");
 const publisher = loadReleaseModule<any>("publish.cjs");
 const branchPlan = loadReleaseModule<any>("branch-plan.cjs");
@@ -305,7 +306,7 @@ function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2", l
 
 test("opens one exact backport at the published fold whose merge is only the published section and the consumed fragments", async (t) => {
   const { remote, work, base, later, target, state, run, remoteRefs, mergedTree } = fixture(t);
-  const result = await run();
+  const result = await withEveryGitCall(() => run());
   assert.equal(result.outcome, "created");
   assert.equal(result.url, `https://github.com/${REPO}/pull/42`);
   const head = refOf(remote, `refs/heads/${BRANCH}`)!;

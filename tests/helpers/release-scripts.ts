@@ -1,3 +1,5 @@
+import childProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
@@ -261,4 +263,58 @@ export function copyReleaseFixtureTree(from: string, to: string): void {
       throw new Error(`release fixture template contains a non-plain entry: ${source}`);
     }
   }
+}
+
+let everyCall = false;
+let reusing = false;
+
+/**
+ * Answer repeated Git object reads and writes from memory in this test process.
+ * Call it before loading a release script, which binds `execFileSync` on load.
+ *
+ * Only `cat-file --batch` by full object ID and `hash-object -w` are reused:
+ * within one repository, the same request always has the same answer. An answer
+ * that reports a missing object is never kept, because the object can be added
+ * later. Everything else, including refs and paths, always runs Git.
+ */
+export function reuseGitObjectAnswers(): void {
+  if (reusing) return;
+  reusing = true;
+  const answers = new Map<string, Buffer>();
+  const run = childProcess.execFileSync;
+  const reuse = (file: string, args: readonly string[] = [], options: childProcess.ExecFileSyncOptions = {}): string | Buffer => {
+    const key = everyCall ? undefined : objectRequest(file, args, options);
+    const known = key === undefined ? undefined : answers.get(key);
+    if (known !== undefined) return Buffer.from(known);
+    const answer = run(file, args, options);
+    if (key !== undefined && Buffer.isBuffer(answer) && !/^[0-9a-f]+ missing$/m.test(answer.toString("latin1"))) {
+      answers.set(key, Buffer.from(answer));
+    }
+    return answer;
+  };
+  childProcess.execFileSync = reuse as typeof childProcess.execFileSync;
+}
+
+/** Run `body` with every Git call made for real. */
+export async function withEveryGitCall<T>(body: () => Promise<T> | T): Promise<T> {
+  everyCall = true;
+  try {
+    return await body();
+  } finally {
+    everyCall = false;
+  }
+}
+
+function objectRequest(file: string, args: readonly string[], options: childProcess.ExecFileSyncOptions): string | undefined {
+  const [flag, root, command, ...rest] = args;
+  if (file !== "git" || flag !== "-C" || root === undefined || options.encoding !== undefined) return undefined;
+  const input = options.input;
+  if (typeof input !== "string" && !Buffer.isBuffer(input)) return undefined;
+  const read = command === "cat-file" && rest.join(" ") === "--batch" && /^(?:[0-9a-f]{40}\n|[0-9a-f]{64}\n)+$/.test(input.toString("latin1"));
+  if (!read && !(command === "hash-object" && rest.includes("-w") && rest.includes("--stdin"))) return undefined;
+  // A repository recreated at the same path is a different one.
+  const metadata = [path.join(root, ".git"), root].find((candidate) => fs.existsSync(candidate));
+  if (metadata === undefined) return undefined;
+  const { ino, birthtimeNs } = fs.statSync(metadata, { bigint: true });
+  return JSON.stringify([root, String(ino), String(birthtimeNs), command, ...rest, createHash("sha256").update(input).digest("hex")]);
 }

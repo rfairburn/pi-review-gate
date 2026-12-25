@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { PassThrough, Readable, type Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
@@ -44,11 +44,11 @@ import {
   fitRosterToLimits,
   hostOwnershipPath,
   isLocalRosterEntry,
-  openHostState,
+  openHostState as openProductionHostState,
   readRosterStore,
   rosterStorePath,
   sessionHostStateDir,
-  writeRosterStore,
+  writeRosterStore as writeProductionRosterStore,
   type RosterEntry,
   type StoredRoster,
 } from "../src/session-host/roster-store";
@@ -62,7 +62,8 @@ import {
 } from "../src/session-host/owning-host-service";
 import { parseRemoteSessionMetadata, toRemoteSessionMetadata, type RemoteSessionMetadata } from "../src/session-host/network/roster-metadata";
 import type { PeerCoordinator, PeerUiHost, PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
-import type { PeerCoordinatorOptions } from "../src/session-host/network/peer-coordinator";
+import { createPeerCoordinator as createProductionPeerCoordinator, type PeerCoordinatorOptions } from "../src/session-host/network/peer-coordinator";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
 
 /**
  * Focused hermetic Main-level tests for the global sidebar roster (#331 and the
@@ -73,6 +74,11 @@ import type { PeerCoordinatorOptions } from "../src/session-host/network/peer-co
  * conversation catalog are the REAL implementations against a fresh temporary
  * Pi agent directory under an owned temporary root outside the checkout. No real
  * user agent data, lock, or saved conversation is ever read, written, or removed.
+ *
+ * On Windows only the first restart case uses the genuine Windows protection, with
+ * production's one PowerShell process per check. The other cases use the light
+ * policy, which checks object types; the roster and peer store suites prove the
+ * protection itself.
  */
 
 const ESC = "\x1b";
@@ -649,6 +655,62 @@ class FakeManager {
 
 type MainTestDependencies = NonNullable<Parameters<typeof __test.runWithDependencies>[1]>;
 
+let nativeRosterProtection = false;
+
+/** Opt one case into the genuine Windows policy for every protected store. */
+function useNativeRosterProtection(t: TestContext): void {
+  nativeRosterProtection = true;
+  t.after(() => { nativeRosterProtection = false; });
+  useNativePeerProtection(t);
+}
+
+/**
+ * On Windows, light Main-level fixtures use the real roster and coordinator
+ * stores, but not a fresh trusted DACL helper for every object. The shared
+ * policy checks the real object kind, while native cases opt out of this fixture
+ * preparation and let production create and protect the directory.
+ */
+function prepareRosterStateForTest(agentDir: string): void {
+  if (process.platform !== "win32" || nativeRosterProtection || !isAbsolute(agentDir)) return;
+  let stats;
+  try { stats = lstatSync(agentDir); } catch { return; }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) return;
+  const stateDir = join(realpathSync(agentDir), "session-host");
+  let created = false;
+  try {
+    mkdirSync(stateDir, { mode: 0o700 });
+    created = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+  }
+  if (created) createPeerCoordinatorTestPolicy().protectCreatedDirectory(stateDir);
+}
+
+function writeRosterStore(agentDir: string, roster: StoredRoster): void {
+  prepareRosterStateForTest(agentDir);
+  writeProductionRosterStore(agentDir, roster);
+}
+
+function openHostState(
+  options: Parameters<typeof openProductionHostState>[0],
+): ReturnType<typeof openProductionHostState> {
+  prepareRosterStateForTest(options.agentDir);
+  return openProductionHostState(options);
+}
+
+/** On Windows, keep the real coordinator with light protection policies. */
+function createPeerCoordinatorForTest(coordinatorOptions: PeerCoordinatorOptions) {
+  if (process.platform !== "win32") return createProductionPeerCoordinator(coordinatorOptions);
+  return createProductionPeerCoordinator({
+    ...coordinatorOptions,
+    testHooks: {
+      ...coordinatorOptions.testHooks,
+      preferencesPermissions: createPeerCoordinatorTestPolicy(),
+      peerStatePermissions: createPeerCoordinatorTestPolicy(),
+    },
+  });
+}
+
 interface Harness {
   options: SessionHostOptions;
   terminal: FakeTerminal;
@@ -720,6 +782,9 @@ function createHarness(
   dependencyOverrides: MainTestDependencies = {},
   harnessOptions: { readonly seedViews?: readonly NativeInstanceView[] } = {},
 ): Harness {
+  // Main reads host shortcuts before it opens the roster state. Prepare the
+  // ordinary fixture directory before that first production reader as well.
+  prepareRosterStateForTest(agentDir);
   const stdin = new FakeInput();
   const stdout = new FakeOutput();
   const signals = new EventEmitter();
@@ -773,6 +838,8 @@ function createHarness(
     createWriter: (_output, _writerOptions?: SessionHostFrameWriterOptions) => writer,
     listSavedCatalog: listCatalog,
     reportError: (message) => reports.push(message),
+    openHostState,
+    createPeerCoordinator: createPeerCoordinatorForTest,
     ...dependencyOverrides,
   });
   harness = { options: options(overrides), terminal, observer, reports, events, manager, sidebar, result };
@@ -859,7 +926,9 @@ async function createThreeSessions(harness: Harness, workspaces: readonly string
   return manager;
 }
 
-test("a restart from a different launch configuration restores the remembered roster in order with the prior active entry", async () => {
+test("a restart from a different launch configuration restores the remembered roster in order with the prior active entry", async (t) => {
+  // Keep one end-to-end Main restart on the genuine Windows protection policy.
+  useNativeRosterProtection(t);
   const root = makeRoot("restore");
   const agentDir = join(root, "agent");
   mkdirSync(agentDir);

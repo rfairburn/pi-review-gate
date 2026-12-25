@@ -41,6 +41,9 @@ import {
   ready,
 } from "./helpers/session-host-main-harness";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const DOWN = "\x1b[B";
 const SGR = /\x1b\[([0-9;]*)m/g;

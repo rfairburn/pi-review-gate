@@ -45,6 +45,9 @@ import {
   FakePeerCoordinator, closeWithSignal, nextTurn, peerMainHarness, plain,
   type FakeManager, type Harness,
 } from "./helpers/session-host-main-harness";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const ENTER = "\r";
 const DOWN = "\x1b[B";

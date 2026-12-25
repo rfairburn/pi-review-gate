@@ -17,6 +17,9 @@ import {
 	startCoordinator,
 	type StartedCoordinator,
 } from "./session-host-network-peer-coordinator-helpers";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 function hooks(): PeerCoordinatorTestHooks {
 	return { preferencesPermissions: createPeerCoordinatorTestPolicy(), peerStatePermissions: createPeerCoordinatorTestPolicy() };

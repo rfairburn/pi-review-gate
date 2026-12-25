@@ -523,7 +523,8 @@ test("an ordinary wave bounds concurrency, refills slots, integrates in declared
     });
     // Both workers are held inside their executors, so the third task can only
     // have started if the bound were broken. Freeing one slot lets it in.
-    await waitForFiles([gate("ready-task-0"), gate("ready-task-1")], TEST_EXECUTOR_TIMEOUT_MS, "both workers to reach their gates");
+    // This first wait also covers repository setup, before any executor starts.
+    await waitForFiles([gate("ready-task-0"), gate("ready-task-1")], 2 * TEST_EXECUTOR_TIMEOUT_MS, "both workers to reach their gates");
     assert.equal(started.size, 2, "the third task waits for a slot");
     await writeFile(gate("release-task-0"), "", "utf8");
     await waitForFiles([gate("ready-task-2")], TEST_EXECUTOR_TIMEOUT_MS, "the third task to take over the freed slot");

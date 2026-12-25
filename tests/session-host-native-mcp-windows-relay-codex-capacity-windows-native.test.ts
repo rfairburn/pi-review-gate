@@ -19,6 +19,9 @@ import {
   BROKER_TOOLS, CodexEndpoint, EXIT_DEADLINE_MS, NOT_SENT, PROOF_DEADLINE_MS, RAN, RECOVERY, REPLY_DEADLINE_MS, STARTUP_TOOLS,
   THREAD_A, bounded, native, variantHello, waitFor, withNativeCodexFixture, type RawPipeClient,
 } from "./session-host-native-mcp-windows-relay-native-support";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 async function settle(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));

@@ -114,6 +114,9 @@ import {
   MAX_STATUS_FRAME_BYTES,
 } from "../src/session-host/protocol";
 import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const WINDOWS_PIPE_ADDRESS = /^\\\\\.\\pipe\\prg-st-[0-9a-f]{32}$/;
 const WINDOWS_PIPE_PATH = "\\\\.\\pipe\\prg-st-0123456789abcdef0123456789abcdef";

@@ -10,6 +10,9 @@ import { createPeerStatePermissionPolicy } from "../src/session-host/network/pee
 import { DEFAULT_PEER_PREFERENCES, isPeerPreferencesError, openPeerPreferencesStoreWithPermissions } from "../src/session-host/network/peer-preferences-store";
 import { createAgentDirFixture } from "./session-host-network-peer-state-fixtures";
 import { startClient, startHost } from "./session-host-network-helpers";
+import { shareWindowsAclHelper, useOneShotAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 function trackStore(t: TestContext, agentDir: string): PeerStateStore {
 	const store = openPeerStateStore({ agentDir });
@@ -22,6 +25,7 @@ function fixedFailure(error: unknown): boolean {
 }
 
 test("real policy: opening fresh state is inert; initialization publishes a single private file", async (t) => {
+	useOneShotAclHelper(t); // production's one process per check
 	const fixture = createAgentDirFixture(t);
 	const store = trackStore(t, fixture.agentDir);
 	const initialIdentity = store.identity;

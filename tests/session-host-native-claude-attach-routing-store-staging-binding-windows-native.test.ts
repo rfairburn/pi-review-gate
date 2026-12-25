@@ -8,6 +8,8 @@
  * support module tests/helpers/session-host-native-claude-attach-routing-store-windows-fixture.ts,
  * which documents the fixture contract.
  */
+// First: it must see the launch functions before the store's imports do.
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
 import assert from "node:assert/strict";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -39,6 +41,8 @@ import {
   snapshot,
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 import { trackedNativeTest as test } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
+
+shareWindowsAclHelper();
 
 test("real Windows: an artifact DACL operation named with another object's identity refuses and mutates nothing", native, async (t) => {
   const root = await ownedRoot(t);

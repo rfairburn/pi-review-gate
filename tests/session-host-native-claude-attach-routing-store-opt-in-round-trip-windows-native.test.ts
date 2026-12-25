@@ -8,6 +8,8 @@
  * support module tests/helpers/session-host-native-claude-attach-routing-store-windows-fixture.ts,
  * which documents the fixture contract.
  */
+// First: it must see the launch functions before the store's imports do.
+import { shareWindowsAclHelper, useOneShotAclHelper } from "./helpers/shared-windows-acl-helper";
 import assert from "node:assert/strict";
 import { lstatSync } from "node:fs";
 
@@ -43,6 +45,8 @@ import {
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 import { trackedNativeTest as test } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 
+shareWindowsAclHelper();
+
 test("real Windows: production opt-in stays off and the store refuses without an explicit policy", native, async (t) => {
   const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
@@ -66,6 +70,7 @@ test("real Windows: pre-spawn rollback is unavailable and leaves protected recor
 });
 
 test("real Windows: a separately protected state root publishes, reloads, and rearms seed and route", native, async (t) => {
+  useOneShotAclHelper(t); // production's one process per check
   const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   // The unmodified production policy, end to end.

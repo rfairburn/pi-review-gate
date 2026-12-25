@@ -18,6 +18,9 @@ import {
   CodexEndpoint, EXIT_DEADLINE_MS, NOT_SENT, PROOF_DEADLINE_MS, REPLY_DEADLINE_MS, bounded, native, waitFor,
   withNativeCodexFixture,
 } from "./session-host-native-mcp-windows-relay-native-support";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 test("#911 real Windows: bad credentials, a first-open protocol violation, and a withdrawn startup catalog fail closed with nothing dispatched", native, async () => {
   await withNativeCodexFixture(async (context) => {

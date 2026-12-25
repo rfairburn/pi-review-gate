@@ -140,6 +140,15 @@ turns off automatic maintenance, which disposable repositories never need. If
 alone. On Windows it also puts the real `git.exe` ahead of the `cmd\git.exe`
 launcher on `PATH`, which saves one process per call.
 
+On Windows, production starts a new PowerShell process for every permission check
+on a private file or folder. A test file that makes many of them can call
+`shareWindowsAclHelper()` from `tests/helpers/shared-windows-acl-helper.ts` to send
+the same scripts and requests to one PowerShell process instead. The checks stay
+real. The permission helper's own tests keep the production route, and
+`useOneShotAclHelper(t)` returns a single case to it. Each protected area keeps at
+least one case or file on that route.
+`tests/shared-windows-acl-helper.test.ts` checks that both routes answer the same.
+
 `npm run test:scratch:preserve` is the same run with the filesystem root retained
 and its path reported. The runner also passes its preservation choice to fixtures
 that dispose of their own scratch. Preservation skips deletion, not refusal

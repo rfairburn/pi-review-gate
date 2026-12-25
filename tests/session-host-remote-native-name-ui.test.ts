@@ -21,6 +21,9 @@ import {
   type Harness,
 } from "./helpers/session-host-main-harness";
 import { NATIVE_PANE_START } from "./helpers/session-host-native-roster-witness";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const NATIVE_ROW_ID = "native-1";
 const PI_ROW_ID = "pi-1";

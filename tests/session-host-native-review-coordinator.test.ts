@@ -78,6 +78,9 @@ import {
   NATIVE_REVIEW_DEADLINE_MS,
   NATIVE_UNRESOLVED_FEEDBACK_NOTICE,
 } from "../src/session-host/native-review-coordinator";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 // ---------------------------------------------------------------------------
 // Harness

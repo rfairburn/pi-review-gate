@@ -47,6 +47,9 @@ import {
   remoteStartupInputHarness,
   remoteViewport,
 } from "./helpers/session-host-main-remote";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 test("production Main wires native IO by default and only the explicit-false bridge seam keeps it inert", async (t) => {
   const hosts = [

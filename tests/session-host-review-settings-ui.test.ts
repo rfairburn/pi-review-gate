@@ -55,6 +55,9 @@ import { FakePeerCoordinator } from "./helpers/session-host-main-harness";
 import { remotePeerHost, remoteRosterRow } from "./helpers/session-host-main-remote";
 import type { PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
 import type { SidebarAction } from "../src/session-host/sidebar";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const DOWN = "\x1b[B";
 const CTRL_S = "\x13";

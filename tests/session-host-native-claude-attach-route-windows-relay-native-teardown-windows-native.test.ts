@@ -29,6 +29,8 @@
  * Fixture contract and the acceptance command live in
  * ./session-host-native-claude-attach-route-windows-relay-native-support.
  */
+// First: it must see the launch functions before the store's imports do.
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync } from "node:fs";
@@ -43,6 +45,8 @@ import {
 } from "./session-host-native-claude-attach-route-windows-relay-native-support";
 import { killProcessAndWait, waitForProcessClose } from "./helpers/owned-fixture-root";
 import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
+
+shareWindowsAclHelper();
 
 const { REFUSAL_DIR, signalCleanupRefusal } = createRequire(__filename)(
   resolve(__dirname, "../../scripts/test-scratch-refusal.cjs"),

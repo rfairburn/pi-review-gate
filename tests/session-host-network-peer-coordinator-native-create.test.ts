@@ -56,6 +56,9 @@ import {
 	type FakeInventory,
 	type SnapshotLog,
 } from "./session-host-network-peer-coordinator-helpers";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 function hooks(): PeerCoordinatorTestHooks {
 	return {

@@ -47,6 +47,9 @@ import {
 	type AgentDirFixture,
 	type PeerStateTestPolicy,
 } from "./session-host-network-peer-state-fixtures";
+import { shareWindowsAclHelper, useOneShotAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 function preferencesDir(fixture: AgentDirFixture): string {
 	return join(fixture.sessionHostDir, "peer-preferences");
@@ -148,6 +151,7 @@ test("defaults are frozen: hosting and Auto off; bell, remote input/copy, and hi
 });
 
 test("a saved document is protected before the first byte and survives a fresh handle", (t) => {
+	useOneShotAclHelper(t); // production's one process per check
 	const fixture = createAgentDirFixture(t);
 	const policy = createPeerProtectionTestPolicy();
 	const store = openStore(fixture, policy);

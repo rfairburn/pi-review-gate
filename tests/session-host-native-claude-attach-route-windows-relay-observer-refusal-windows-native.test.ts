@@ -4,6 +4,8 @@
  * back (#911/#912). Fixture contract, ownership, and the acceptance command
  * live in ./session-host-native-claude-attach-route-windows-relay-native-support.
  */
+// First: it must see the launch functions before the store's imports do.
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import test from "node:test";
@@ -15,6 +17,8 @@ import {
   ACK, NativeRelayCase, OBSOLETE_GENERATION, SECRET_CANARY, SESSION_START, STATUS_INSTANCE,
   assertQuiet, compiled, credentials, ms, native, pipeName, relayEnvironment, seedFile, token,
 } from "./session-host-native-claude-attach-route-windows-relay-native-support";
+
+shareWindowsAclHelper();
 
 test("real Windows observer CLI: missing, invalid, conflicted, or stale-only routes send nothing and never fall back", native, async (t) => {
   const relayCase = new NativeRelayCase(t);

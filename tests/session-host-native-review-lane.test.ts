@@ -54,6 +54,9 @@ import {
 import type { NativeHookBootstrap, NativeHookEvent } from "../src/session-host/native-hook-protocol";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
 import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
+import { shareWindowsAclHelper, useOneShotAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 /**
  * Focused coverage of the OPTIONAL automatic review lane of `InstanceManager`
@@ -487,7 +490,8 @@ test("construction refuses a review lane without the status pair, without a fact
 // Arming
 // ---------------------------------------------------------------------------
 
-test("a Claude row with a toggle-on factory arms one lane, registers it, and hands the provider its bootstrap", async () => {
+test("a Claude row with a toggle-on factory arms one lane, registers it, and hands the provider its bootstrap", async (t) => {
+  useOneShotAclHelper(t); // production's one process per check
   await withHarness("arm", async (harness) => {
     const id = await createClaude(harness);
     assert.equal(harness.creates.length, 1, "the factory is consulted once for the row");

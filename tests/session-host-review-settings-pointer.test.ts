@@ -58,6 +58,9 @@ import {
   ready,
   type Harness,
 } from "./helpers/session-host-main-harness";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const DOWN = "\x1b[B";
 const UP = "\x1b[A";

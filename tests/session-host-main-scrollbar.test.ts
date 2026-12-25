@@ -56,6 +56,9 @@ import {
   ready,
 } from "./helpers/session-host-main-harness";
 import { parseRosterFrame, sidebarPaneLines } from "./helpers/session-host-native-roster-witness";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const SGR = /\x1b\[[0-9;]*m/g;
 const SIDEBAR_COLS = 35;

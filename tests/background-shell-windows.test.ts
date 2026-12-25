@@ -120,7 +120,9 @@ async function untilLog(
   call: (name: string, params: any) => Promise<any>,
   id: string,
   pred: (text: string) => boolean,
-  ms = 20_000,
+  // Only a hang guard: the first PowerShell start on a fresh CI runner has
+  // taken more than 20 seconds.
+  ms = 60_000,
 ): Promise<{ ok: boolean; log: string }> {
   let log = "";
   const ok = await until(async () => {
@@ -2132,10 +2134,11 @@ function expectNoError(result: any): void {
 //
 // Fixture hygiene: every process a fixture creates has a bounded lifetime
 // (Start-Sleep / PING -n with fixed counts), the job's own stop path or the
-// parent-death watchdog ends it. The suite terminates directly only its own
-// observer, through the ChildProcess it spawned, and one escaped PING, after
-// that case's assertions and while the observer holds its exact handle. Identity is checked through exact handles verified by
-// creation time, never by pid or image name alone.
+// parent-death watchdog ends it. The suite terminates directly only processes it
+// spawned itself (its observer, and a launcher that misses its bound) and one
+// escaped PING, always as its case finishes and while the observer holds its
+// exact handle. Identity is checked through exact handles verified by creation
+// time, never by pid or image name alone.
 
 interface StorePowerShell {
   packageFullName: string;
@@ -2521,8 +2524,9 @@ describe("Store (MSIX) PowerShell 7 route: native launch, membership, and stop (
       expect(observer.opened, "exact handles with matching creation times").toEqual({ root: "ok", child: "ok", grandchild: "ok" });
 
       writeFileSync(run.stopPath, "stop\n");
-      // The fixtures live ~90 s from a shared start. The terminated record and the
-      // root's exit code below prove that the stop ended them.
+      // The fixtures live ~90 s from a shared start, far longer than the case needs
+      // to get here. Below, the root's exit code shows that the stop ended it, and
+      // the terminated record that the job was then empty.
       expect(await observer.waitForExit(20_000), "each exact process exited after stop").toEqual({
         root: "exited", child: "exited", grandchild: "exited",
       });

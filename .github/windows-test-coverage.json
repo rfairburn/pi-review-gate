@@ -3451,7 +3451,7 @@
     },
     "tests/session-host-roster-main.test.ts": {
       "triage": "a",
-      "reason": "Main restores, resumes and retries saved rows over native Windows paths, roster and session files (#922). Two Claude cases that need a POSIX launch descriptor and a Unix socket still skip there, a gap from before #922.",
+      "reason": "Main restores, resumes and retries saved rows over native Windows paths, roster and session files (#922). Two Claude cases that need a POSIX launch descriptor and a Unix socket still skip there, a gap from before #922. Only the first restart case uses the genuine Windows protection; the others check object types.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -3672,6 +3672,77 @@
     "tests/session-state-atomic-write-cleanup.test.ts": {
       "triage": "b",
       "reason": "On win32 the directory fsync handle is mocked (\"tests call ordering ... with a mock, not native fsync\"); POSIX mode cases skip."
+    },
+    "tests/session-host-main-network-saved.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-main-pointer.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-main-remote-input.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-main-scrollbar.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-native-review-lane-main.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-remote-native-create-main.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-remote-native-name-ui.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-review-settings-pointer.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-review-settings-ui.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-sidebar-wheel.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-spawn-routing-main.test.ts": {
+      "triage": "a",
+      "reason": "Main-level sidebar case over real protected state folders, which production creates through its Windows permission script. Selected through the shared permission helper; no platform gate of its own.",
+      "via": "tests/helpers/shared-windows-acl-helper.ts",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/shared-windows-acl-helper.test.ts": {
+      "triage": "a",
+      "reason": "Compares the test suite's reusable permission helper with production's one PowerShell process per check, on real directories and descriptors.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
     "tests/session-state.test.ts": {
       "triage": "c",

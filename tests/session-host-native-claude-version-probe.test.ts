@@ -37,6 +37,9 @@ import {
   type DarwinClaudeVersionRefusal,
 } from "../src/session-host/native-darwin-claude-version-probe";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 /**
  * #682: explicitly requested Claude inbox compatibility evidence.

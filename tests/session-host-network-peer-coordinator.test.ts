@@ -106,6 +106,9 @@ import {
 	type SnapshotLog,
 	type StartedCoordinator,
 } from "./session-host-network-peer-coordinator-helpers";
+import { shareWindowsAclHelper, useOneShotAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const APPROVE_BOTH = Object.freeze({ approveServerKey: true, decideIncoming: "approve" as const });
 
@@ -463,6 +466,7 @@ test("a fresh sidebar reads honest defaults, creates nothing, and saves settings
 });
 
 test("the product default platform policy supports saved settings and an explicit identity", async (t) => {
+	useOneShotAclHelper(t); // production's one process per check
 	// No injected policy: this uses the real `openPeerStateStore` entry point and
 	// the real platform permission policy for both protected stores.
 	const fixture = createOwnedAgentDir(t);

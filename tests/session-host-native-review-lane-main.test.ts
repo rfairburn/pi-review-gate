@@ -35,6 +35,9 @@ import {
   type Harness,
   type MainTestDependencies,
 } from "./helpers/session-host-main-harness";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const TARGETS: readonly SidebarNativeCliTarget[] = [
   { id: "claude", backend: "claude", label: "Claude Code (default)" },

@@ -54,6 +54,9 @@ import {
   harnessManager,
   remotePeerHost,
 } from "./helpers/session-host-main-remote";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 // ---------------------------------------------------------------------------
 // Remote Saved history (Main's `saved-remote-*` wiring and owner provider).

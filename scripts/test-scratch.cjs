@@ -24,6 +24,9 @@
  *
  * --preserve keeps the invocation's filesystem artifacts for evidence and
  * reports the retained path.
+ *
+ * A `--test-concurrency=auto` argument in the command becomes a number of test
+ * files that suits this machine; see testConcurrency below.
  */
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
@@ -118,6 +121,18 @@ function parseArgs(argv) {
   };
 }
 
+/**
+ * Test files to run at once: three quarters of the logical CPUs, at least 4 and at
+ * most 12. PI_TEST_CONCURRENCY sets another positive whole number.
+ */
+function testConcurrency(override = process.env.PI_TEST_CONCURRENCY, cpus = os.availableParallelism()) {
+  if (override) {
+    if (!/^[1-9]\d{0,2}$/.test(override)) throw new Error("PI_TEST_CONCURRENCY must be a positive whole number");
+    return Number(override);
+  }
+  return Math.min(12, Math.max(4, Math.floor(cpus * 3 / 4)));
+}
+
 function main(argv) {
   for (const [name, stream] of [["stdout", process.stdout], ["stderr", process.stderr]]) {
     stream.on("error", (error) => {
@@ -127,16 +142,28 @@ function main(argv) {
       report(`could not write ${name}: ${error.message}`);
     });
   }
-  const { preserve, unknown, command } = parseArgs(argv);
+  const { preserve, unknown, command: requested } = parseArgs(argv);
   if (unknown.length > 0) {
     report(`unknown option: ${unknown[0]}`);
     process.exitCode = 2;
     return;
   }
-  if (command.length === 0) {
+  if (requested.length === 0) {
     report(USAGE);
     process.exitCode = 2;
     return;
+  }
+  let command = requested;
+  if (requested.includes("--test-concurrency=auto")) {
+    try {
+      const files = testConcurrency();
+      report(`running up to ${files} test files at once`);
+      command = requested.map((arg) => arg === "--test-concurrency=auto" ? `--test-concurrency=${files}` : arg);
+    } catch (error) {
+      report(error.message);
+      process.exitCode = 2;
+      return;
+    }
   }
 
   const checkout = fs.realpathSync(path.resolve(__dirname, ".."));
@@ -276,4 +303,4 @@ function main(argv) {
 }
 
 if (require.main === module) main(process.argv.slice(2));
-module.exports = { runInTestScratch: main };
+module.exports = { runInTestScratch: main, testConcurrency };

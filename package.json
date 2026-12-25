@@ -40,11 +40,11 @@
     "test:integration": "npm test",
     "test:package": "node scripts/package-smoke.cjs",
     "check:static": "tsc -p tsconfig.json --noEmit && node scripts/check-shell.cjs && node scripts/check-docs.cjs",
-    "test:run": "node scripts/test-scratch.cjs -- node --test --test-concurrency=4 dist-test/tests/*.test.js",
+    "test:run": "node scripts/test-scratch.cjs -- node --test --test-concurrency=auto dist-test/tests/*.test.js",
     "test:serial": "npm run build && npm run build:test && npm run test:run:serial",
     "test:run:serial": "node scripts/test-scratch.cjs -- node --test --test-concurrency=1 dist-test/tests/*.test.js",
     "test:scratch": "npm run test:run",
-    "test:scratch:preserve": "node scripts/test-scratch.cjs --preserve -- node --test --test-concurrency=4 dist-test/tests/*.test.js",
+    "test:scratch:preserve": "node scripts/test-scratch.cjs --preserve -- node --test --test-concurrency=auto dist-test/tests/*.test.js",
     "postinstall": "node scripts/ensure-playwright-chromium.cjs",
     "prepack": "npm run build"
   },

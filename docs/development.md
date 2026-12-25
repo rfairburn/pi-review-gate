@@ -102,7 +102,7 @@ become **a**, and neither class can be added.
 ```bash
 npm install              # install dependencies (downloads Chromium unless skipped)
 npm run build:test       # compile tests to dist-test/ without touching the live dist/
-npm run test:run         # full compiled test suite (up to four test files concurrently)
+npm run test:run         # full compiled test suite, several test files at once
 npm run test:scratch     # alias for test:run
 npm run test:scratch:preserve # same full suite, retaining that scratch root for evidence
 npm run test:run:serial  # full serial fallback after npm run build:test, for resource- or ordering-sensitive diagnosis
@@ -115,7 +115,10 @@ npm run check:static     # tsc --noEmit, shellcheck, and docs validation
 npm run test:package     # stage+build in scratch, npm pack, install-into-consumer smoke
 ```
 
-The complete suite (`npm run test:run`) executes up to four test files concurrently.
+The complete suite (`npm run test:run`) runs several test files at once: three
+quarters of the logical CPUs, at least 4 and at most 12. Set
+`PI_TEST_CONCURRENCY` to another number for a smaller or larger load, such as 4
+to compare with an earlier timing. CI sets its own fixed number.
 
 ### Disposable test scratch root
 

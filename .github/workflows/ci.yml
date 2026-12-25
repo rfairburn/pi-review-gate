@@ -310,8 +310,8 @@ jobs:
         # Step-level cap inside the 40-minute job cap above: a hung suite step
         # fails here at 25 minutes instead of consuming the whole job budget.
         # The suite coverage is exactly the local `npm run test:run` command —
-        # same dist-test/tests/*.test.js glob, same four-file concurrency — with
-        # two additive, CI-only diagnostics and nothing else:
+        # same dist-test/tests/*.test.js glob — with a fixed four-file concurrency
+        # and two additive, CI-only diagnostics and nothing else:
         # - --test-timeout=300000 bounds any single hung test at 5 minutes so it
         #   fails the run instead of stalling; module-load hangs, parent-runner
         #   stalls, and leaked exit handles still need the 25-minute step cap.

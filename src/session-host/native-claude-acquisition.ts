@@ -1579,6 +1579,7 @@ export class NativeClaudeAcquisitionController {
       this.#ledger.noteCoverageGap(this.#ledgerScope, ["task"]);
       this.#snapshotCounts = null;
       this.#syncWatcher();
+      if (this.#shouldRead()) void this.#readTail();
       this.#emit();
       return;
     }
@@ -3920,7 +3921,7 @@ export class NativeClaudeAcquisitionController {
     // conversation's title.
     let freshCustomTitle: { value: string; offset: number } | null = null;
     let freshAiTitle: { value: string; offset: number } | null = null;
-    let localCommand: LocalCommandRun | null = null;
+    let records: readonly string[] = [];
     if (!probe.absent) {
       try {
         const result = await readNativeJsonlTail({
@@ -3941,7 +3942,7 @@ export class NativeClaudeAcquisitionController {
           && result.oversizedLines === 0) {
           const seen = scanForPrerecordedWork(result.records);
           corroborated = seen.malformed === 0 && seen.conversationRows === 0;
-          localCommand = seen.localCommand;
+          records = result.records;
           // This is the ONE read of this file that sees its very first records, so
           // it is also where a title the provider wrote at the start of a brand-new
           // conversation is picked up. Only the provider's own two title fields are
@@ -4009,13 +4010,19 @@ export class NativeClaudeAcquisitionController {
       });
     }
     // This read consumed the entire file, so the monitor's floor starts here and
-    // the first row of any later turn is still seen.
+    // the first row of any later turn is still seen. A monitor already waiting at an
+    // earlier position in this file keeps it: this read applies no membership row, so
+    // skipping ahead would lose a completion recorded since the boundary. It also
+    // learns of a local command that began before its position, or the command's
+    // remaining rows would read as a new prompt.
     if (scannedTo !== null && readIdentity !== null) {
-      this.#cursor = scannedTo;
-      this.#identity = readIdentity;
-      this.#localCommandTail = localCommand === null
-        ? null
-        : { run: localCommand, offset: scannedTo, identity: readIdentity };
+      if (this.#cursor === null || this.#cursor >= scannedTo
+        || this.#identity?.dev !== readIdentity.dev || this.#identity.ino !== readIdentity.ino) {
+        this.#cursor = scannedTo;
+        this.#identity = readIdentity;
+      }
+      const tail = localCommandAt(records, this.#cursor);
+      this.#localCommandTail = tail.run === null ? null : { run: tail.run, offset: tail.offset, identity: readIdentity };
       this.#noteCompactionSize(readIdentity, scannedTo);
       this.#transcriptSeenPath = this.#transcriptPath;
     }
@@ -4761,7 +4768,11 @@ export class NativeClaudeAcquisitionController {
     // bounded read per existing lane, on a read that already happened.
     this.#readOwnedChildLanes();
     this.#syncTitle();
+    const awaited = this.#cursor === null && this.#awaitedTranscriptPath === this.#transcriptPath;
     this.#syncWatcher();
+    // The file this run waited for appeared after this read missed it. Its rows may
+    // all be written already, and then no later change would report them.
+    if (awaited && this.#cursor !== null) void this.#readTail();
     this.#emit();
   }
 
@@ -6050,6 +6061,17 @@ function scanForPrerecordedWork(records: readonly string[]): {
     if (localCommand === null) conversationRows += 1;
   }
   return { conversationRows, malformed, localCommand };
+}
+
+/**
+ * The local command still running at the first whole record at or after an offset,
+ * where a read from that offset begins. The records were read from byte 0.
+ */
+function localCommandAt(records: readonly string[], offset: number): { readonly run: LocalCommandRun | null; readonly offset: number } {
+  let end = 0;
+  let count = 0;
+  while (count < records.length && end < offset) end += Buffer.byteLength(records[count++]!, "utf8") + 1;
+  return { run: scanForPrerecordedWork(records.slice(0, count)).localCommand, offset: end };
 }
 
 /** A length-only array: `Array.isArray` and `.length` are all the reducer may read. */

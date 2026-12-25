@@ -2245,7 +2245,17 @@ test("replacement of the bound file after Ready withdraws published state", asyn
 
   const replacement = path.join(h.dir, "replacement.jsonl");
   await fs.writeFile(replacement, priorHistory(), "utf8");
-  await fs.rename(replacement, h.transcript);
+  // Windows refuses to replace a file while a read still has it open.
+  let replaced = false;
+  for (let attempt = 0; !replaced; attempt += 1) {
+    try {
+      await fs.rename(replacement, h.transcript);
+      replaced = true;
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM" || attempt === 200) throw error;
+      await settle(10);
+    }
+  }
   // The run's own next event is a bounded second chance after a lost watch callback.
   h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
 
@@ -3426,6 +3436,7 @@ test("running work survives /clear, /resume, compaction, and a new transcript", 
       readNow(received);
       // The new file's first read can be queued behind one still running on the old file.
       await drainObservedReads(() => [...opens.of(h.transcript), ...opens.of(next(h))]);
+      assert.ok(opens.of(next(h)).length > 0, "the new transcript was read");
       assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
       hook("UserPromptSubmit", { prompt_id: "prompt-2" });
       hook("Stop", { prompt_id: "prompt-2", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
@@ -3436,6 +3447,37 @@ test("running work survives /clear, /resume, compaction, and a new transcript", 
       opens.restore();
     }
   });
+});
+
+test("a completion recorded while a new conversation is checked still settles its job", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  let opens = observeOpens();
+  let h: Harness | undefined;
+  try {
+    h = await launchedTaskAndShell(received);
+    const { transcript } = h;
+    const next = path.join(h.dir, "next.jsonl");
+    await fs.writeFile(next, "");
+    await drainObservedReads(() => opens.of(transcript));
+    opens.restore();
+    // A read of the old file stays open, so the new file's own read waits behind it.
+    opens = observeOpens([transcript]);
+    readNow(received);
+    h.hook("SessionEnd", { reason: "clear" });
+    h.hook("SessionStart", { source: "clear", session_id: OTHER_SESSION, transcript_path: next });
+    // The check of the new conversation has started; the shell ends before it reads.
+    appendFileSync(next, queueOperationRow("enqueue", { sessionId: OTHER_SESSION,
+      content: taskNotificationEnvelope(SHELL_1, "completed", "tool") }));
+    assert.equal(opens.of(next).length, 1, "only the check has opened the new file");
+    await committed(opens.of(next));
+    readNow(received);
+    opens.of(transcript)[0]!.release();
+    await drainObservedReads(() => [...opens.of(transcript), ...opens.of(next)]);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+  } finally {
+    opens.restore();
+    h?.controller.dispose();
+  }
 });
 
 test("a hook-lane loss withdraws membership that a later census recovers", async () => {
@@ -4463,6 +4505,61 @@ test("#720 a fresh project directory appearing with its transcript preserves mem
   } finally { h.controller.dispose(); }
 });
 
+test("a transcript written just after a read missed it is read without another change", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ createEmpty: true, watchFile: manualWatch(received) });
+  let opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "p" });
+    h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "b", prompt_id: "p",
+      background_started: { id: SHELL_1, kind: "shell" } });
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+
+    // One more read finds no file, and stays open while the provider writes all of it.
+    opens = observeOpens([h.transcript]);
+    readNow(received);
+    const missed = opens.of(h.transcript)[0]!;
+    await missed.closing;
+    await fs.writeFile(h.transcript,
+      queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "b") }));
+    missed.release();
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "no watch event was needed");
+    assert.deepEqual(h.gaps, []);
+  } finally {
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("an agent start with no usable id still reads a transcript that just appeared", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ createEmpty: true, watchFile: manualWatch(received) });
+  const opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "p" });
+    h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "b", prompt_id: "p",
+      background_started: { id: SHELL_1, kind: "shell" } });
+    await drainObservedReads(() => opens.of(h.transcript));
+    await fs.writeFile(h.transcript,
+      queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "b") }));
+    // This hook sees the new file before the folder watch reports it.
+    h.hook("SubagentStart", { agent_id: "" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.equal(h.latest().activeShells, 0);
+    assert.equal(h.latest().activeTasks, null, "the agent itself still leaves the task count unknown");
+  } finally {
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
 test("a transcript the provider has not created yet is not a coverage hole", async () => {
   const h = await createHarness({ createEmpty: true });
   h.controller.observeOwnedStartup();
@@ -4613,7 +4710,8 @@ for (const [label, firstBytes] of [
       // the provider's root JSONL still does not exist, so no position can fence it.
       liveOrderHooks(h);
       liveLaunch(h);
-      await committed(opens.of(h.transcript));
+      // A read still under way would look for the file again once it appears.
+      await drainObservedReads(() => opens.of(h.transcript));
       assert.equal(h.latest().busy, false, "stopped on the standing request");
       assert.equal(h.latest().activeShells, 1, "the launch counts on the hook lane");
 
@@ -7303,8 +7401,8 @@ test("a child-lane request queued behind a read never resurrects a lane replaced
       background_members: [{ id: AGENT_A, kind: "task" }, { id: SHELL_1, kind: "shell" }],
       agent_transcript_path: reboundFile,
     });
-    await committed([...opens.of(h.transcript), ...opens.of(reboundFile)]);
-    await committed(opens.of(reboundFile));
+    // Each root read can start another read of the replacement lane; wait for the last.
+    await drainObservedReads(() => [...opens.of(h.transcript), ...opens.of(reboundFile)]);
     const reboundReads = opens.of(reboundFile).length;
     assert.ok(reboundReads > 0, "the replacement lane is read on its own binding");
 
@@ -8649,9 +8747,11 @@ test("local command: changing /effort at the prompt keeps idle, input, and count
   // Every way the three rows can be split across reads.
   for (const split of [[3], [1, 2], [2, 1], [1, 1, 1]]) {
     const received: NativeClaudeWatchHandlers[] = [];
-    const h = await idleAfterTurn(received);
+    // Observed from the start, so reads the setup began are finished before counting.
     const opens = observeOpens();
     t.after(() => opens.restore());
+    const h = await idleAfterTurn(received);
+    await drainObservedReads(() => opens.of(h.transcript));
     const before = h.snapshots.length;
     for (const command of ["command-1", "command-2"]) {
       const rows = localCommandRows(command);
@@ -8705,6 +8805,41 @@ test("local command: /clear after a turn is idle whenever its own rows arrive (#
     }
     assert.equal(isIdle(h), true, `${early} early rows`);
     h.controller.dispose();
+  }
+
+  // The rest arrives while a read of the old file holds up the new file's own read,
+  // also when the hook sees only part of a row.
+  for (const early of [0, 0.5, 1, 1.5, 2, 3]) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    let opens = observeOpens();
+    let h: Harness | undefined;
+    try {
+      h = await idleAfterTurn(received);
+      const { transcript } = h;
+      await drainObservedReads(() => opens.of(transcript));
+      opens.restore();
+      opens = observeOpens([transcript]);
+      readNow(received);
+      const cleared = path.join(h.dir, "cleared.jsonl");
+      const rows = localCommandRows().map((row) => row.replace(SESSION, OTHER_SESSION));
+      const whole = rows.slice(0, Math.floor(early)).join("");
+      const written = early % 1 === 0 ? whole : whole + rows[Math.floor(early)]!.slice(0, 20);
+      await fs.writeFile(cleared, written, "utf8");
+      h.hook("SessionEnd", { reason: "clear" });
+      h.hook("SessionStart", { source: "clear", session_id: OTHER_SESSION, transcript_path: cleared });
+      appendFileSync(cleared, rows.join("").slice(written.length), "utf8");
+      await committed(opens.of(cleared));
+      assert.equal(isIdle(h), true, `${early} early rows: the check finds a new conversation`);
+      const before = h.snapshots.length;
+      readNow(received);
+      opens.of(transcript)[0]!.release();
+      await drainObservedReads(() => [...opens.of(transcript), ...opens.of(cleared)]);
+      assert.ok(opens.of(cleared).length > 1, "the held-up read ran");
+      assert.ok(h.snapshots.slice(before).every((snapshot) => snapshot.busy === false), `${early} early rows: idle throughout`);
+    } finally {
+      opens.restore();
+      h?.controller.dispose();
+    }
   }
 
   // Recorded work in that file still refuses the idle claim.
@@ -10406,6 +10541,8 @@ test("title: a bounded recovery read that closes the skipped gap still lets a ge
     await f.h.append(summaryRow());
     readNow(f.received);
     await waitFor(() => titles.calls.length > 0, "the generated title is not suppressed by the skipped gap");
+    // An earlier read can deliver the title before the summary is written.
+    await drainObservedReads(() => opens.of(f.h.transcript));
 
     assert.deepEqual(titles.calls, [{ conversationId: SESSION, title: "A generated title above the barrier" }]);
     assert.ok(f.h.latest().busy === false, "the barrier's own summary still closes the turn");

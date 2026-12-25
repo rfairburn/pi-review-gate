@@ -457,8 +457,8 @@ jobs:
       # representative per file is the bounded native proof that both
       # coordinator sides' protected settings and peer state run under real
       # Windows ACLs. The rest of each file stays in the Linux full suite.
-      # Anchors keep each title exact, and \x23 spells the number sign in
-      # the routing-toggle title so no filter here carries a bare '#'.
+      # Anchors keep each title exact. The routing-toggle representative runs
+      # with that file's other native cases in the session host alpha matrix.
       - name: Peer coordinator native create under native protection policy (one case)
         timeout-minutes: 8
         run: >-
@@ -483,12 +483,6 @@ jobs:
           node --test --test-concurrency=1 --test-timeout=120000
           --test-name-pattern="^the content controller is inert until selected and never reopens a stream on a repeated selection$"
           dist-test/tests/session-host-network-selected-content-coordinator.test.js
-      - name: Peer routing toggles under native protection policy (one case)
-        timeout-minutes: 8
-        run: >-
-          node --test --test-concurrency=1 --test-timeout=120000
-          --test-name-pattern="^the three \x23788 routing toggles default Off, round-trip through their commands, and persist across a reopen$"
-          dist-test/tests/session-host-peer-routing.test.js
       # Issue #833: these twenty preference store cases inject the same shared
       # recording policy, so every protection operation runs the genuine Windows
       # platform policy, and the first-byte case also proves the saved file and

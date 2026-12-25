@@ -3234,17 +3234,12 @@
     "tests/session-host-peer-routing.test.ts": {
       "triage": "a",
       "via": "tests/session-host-network-peer-state-fixtures.ts",
-      "reason": "Six bounded cases run natively. The first (#833) is possible because this file now injects the shared recording protection policy, which on Windows performs every mandatory protection operation through the genuine createPeerStatePermissionPolicy() before recording a call or injecting the test's refusal, and stays the existing real POSIX policy elsewhere. Its old class (c) entry described the POSIX fixture policy this file no longer imports, which throws at construction wherever no POSIX owner exists, so no case here that injects it could have run natively before. The scheduled case proves the three #788 routing toggles default Off, round-trip independently through their commands, and persist across coordinator reopens, including the mixed state after one toggle turns Off, reading back through the real protected settings document under genuine native protection. Its workflow filter spells the number sign as \\x23, which the anchored pattern resolves back to the literal number sign in the title. Five more anchored titles (#1284) run in the session host alpha matrix, which has room for their native protection work: they use real loopback TLS coordinators to prove that a roster which goes stale on an open stream recovers, and that withdrawal or a refused grant ends the retries. Exactly these six anchored titles are scheduled; the rest of this file stays in the Linux full suite.",
+      "reason": "Six bounded cases run natively in the session host alpha matrix, which has room for their native protection work. The first (#833) is possible because this file now injects the shared recording protection policy, which on Windows performs every mandatory protection operation through the genuine createPeerStatePermissionPolicy() before recording a call or injecting the test's refusal, and stays the existing real POSIX policy elsewhere. Its old class (c) entry described the POSIX fixture policy this file no longer imports, which throws at construction wherever no POSIX owner exists, so no case here that injects it could have run natively before. The scheduled case proves the three #788 routing toggles default Off, round-trip independently through their commands, and persist across coordinator reopens, including the mixed state after one toggle turns Off, reading back through the real protected settings document under genuine native protection. Its workflow filter spells the number sign as \\x23, which the anchored pattern resolves back to the literal number sign in the title. Five more anchored titles (#1284) use real loopback TLS coordinators to prove that a roster which goes stale on an open stream recovers, and that withdrawal or a refused grant ends the retries. Exactly these six anchored titles are scheduled; the rest of this file stays in the Linux full suite.",
       "invocations": [
-        {
-          "job": "ci.yml#windows-launcher",
-          "filter": [
-            "^the three \\x23788 routing toggles default Off, round-trip through their commands, and persist across a reopen$"
-          ]
-        },
         {
           "job": "session-host-alpha.yml#windows-acceptance",
           "filter": [
+            "^the three \\x23788 routing toggles default Off, round-trip through their commands, and persist across a reopen$",
             "^relayed rosters that go stale after the origin reconnects recover on both spokes$",
             "^relayed rosters recover when only the unadvertised link of the relay reconnects$",
             "^a relayed roster replacement with no hello answer is retried and then recovers$",

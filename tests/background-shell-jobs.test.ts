@@ -649,7 +649,7 @@ describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
     expect(wrapped).toContain("function __pi_active()");
     expect(wrapped).toContain("if ($a -eq 0) { return $true }; if ($a -lt 0) { return $false }");
     expect(wrapped).toContain("if ($__pi_live -lt 0) { exit 1 }");
-    expect(wrapped).toContain('Set-Content -LiteralPath $mk -Value "$PID released"');
+    expect(wrapped).toContain('if ($__pi_live -eq 0) { __pi_final "$PID released"; exit 0 }');
     // The root check uses pid AND creation time (a reused pid cannot release it).
     expect(wrapped).toContain("$rt.StartTime.Ticks -eq __PI_ROOT_TICKS__");
     expect(wrapped).toContain(".Replace('__PI_ROOT_TICKS__', [string]$__pi_review_root_ticks)");
@@ -666,7 +666,7 @@ describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
     // claims termination; an unverified request keeps the watchdog (and the
     // job's kill-on-close backstop) alive instead.
     expect(wrapped).toContain("$__pi_term = [PiReviewBgJobApi]::TerminateJobObject($job, 1)");
-    expect(wrapped).toContain('if ($__pi_term -and (__pi_empty 2000)) { try { Set-Content -LiteralPath $mk -Value "$PID terminated"');
+    expect(wrapped).toContain('if ($__pi_term -and (__pi_empty 2000)) { __pi_final "$PID terminated"; exit 0 }');
     // An unconfirmed stop keeps the watchdog retrying and keeps the ordinary
     // release branch out of the picture, so a later empty job cannot publish
     // `released` on top of a pending stop request.
@@ -1287,8 +1287,8 @@ describe("wrapWithMsixPowerShellLauncher (#800, generated text)", () => {
     // Atomic records with the route tag; the stop latch and accounting stay.
     expect(watchdog).toContain("[System.IO.File]::Move($t, $mk, $true)");
     expect(watchdog).not.toContain("Set-Content");
-    expect(watchdog).toContain('__pi_mark "$PID terminated msix"');
-    expect(watchdog).toContain('__pi_mark "$PID released msix"');
+    expect(watchdog).toContain('__pi_final "$PID terminated msix"');
+    expect(watchdog).toContain('__pi_final "$PID released msix"');
     expect(watchdog).toContain("if ($__pi_term -and (__pi_empty 2000))");
     expect(watchdog).toContain("if ($__pi_stopPending) { continue };");
     expect(watchdog).toContain("if ($__pi_live -lt 0) { exit 1 }");

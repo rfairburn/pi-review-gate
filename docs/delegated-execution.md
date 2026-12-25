@@ -1550,7 +1550,9 @@ its descendants. `ShellStop` asks it to terminate that job, not to kill a PID
 that Windows may have reused. Explicit stop settlement requires a successful
 termination call and an empty job; missing or unreadable ownership evidence
 is not proof of completion. Host disappearance uses the kill-on-close
-backstop, not the explicit stop acknowledgement.
+backstop, not the explicit stop acknowledgement. If another program has the
+ownership record open when the job ends, the watchdog keeps trying to write the
+final record for about ten seconds.
 
 The command is handed to the shell as data and parsed only after that
 ownership is established, so a command PowerShell cannot parse is reported as

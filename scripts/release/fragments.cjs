@@ -159,20 +159,40 @@ function assertOid(ctx, label, oid) {
   }
 }
 
-function objectType(ctx, oid) {
-  return gitText(ctx, ["cat-file", "-t", oid]);
+// Reads any number of objects in one Git launch, in request order, as
+// { type, bytes }; a missing object is null. Type, size, and content come from
+// the same read, and output that does not match the request exactly is refused.
+function readObjects(ctx, oids) {
+  if (oids.length === 0) return [];
+  for (const oid of oids) assertOid(ctx, "object", oid);
+  const output = gitRaw(ctx, ["cat-file", "--batch"], `${oids.join("\n")}\n`);
+  let offset = 0;
+  const objects = oids.map((oid) => {
+    const lineEnd = output.indexOf(0x0a, offset);
+    const line = lineEnd === -1 ? "" : output.toString("latin1", offset, lineEnd);
+    if (line === `${oid} missing`) {
+      offset = lineEnd + 1;
+      return null;
+    }
+    const match = line.match(/^([0-9a-f]+) (commit|tree|blob|tag) ([0-9]+)$/);
+    const start = lineEnd + 1;
+    const end = match ? start + Number(match[3]) : -1;
+    if (!match || match[1] !== oid || end >= output.length || output[end] !== 0x0a) {
+      throw new ReleaseError(`git cat-file returned malformed output for ${oid}`);
+    }
+    offset = end + 1;
+    return { type: match[2], bytes: output.subarray(start, end) };
+  });
+  if (offset !== output.length) throw new ReleaseError("git cat-file returned more output than requested");
+  return objects;
 }
 
 function readCommit(ctx, label, sha) {
   assertOid(ctx, label, sha);
-  let type;
-  try {
-    type = objectType(ctx, sha);
-  } catch {
-    throw new ReleaseError(`${label} ${sha} is missing from the repository; fetch it before validating`);
-  }
-  if (type !== "commit") throw new ReleaseError(`${label} ${sha} is a ${bounded(type, 20)}, not a commit`);
-  const raw = gitRaw(ctx, ["cat-file", "commit", sha]).toString("utf8");
+  const [object] = readObjects(ctx, [sha]);
+  if (object === null) throw new ReleaseError(`${label} ${sha} is missing from the repository; fetch it before validating`);
+  if (object.type !== "commit") throw new ReleaseError(`${label} ${sha} is a ${object.type}, not a commit`);
+  const raw = object.bytes.toString("utf8");
   const headerEnd = raw.indexOf("\n\n");
   const header = (headerEnd === -1 ? raw : raw.slice(0, headerEnd)).split("\n");
   const trees = [];
@@ -195,9 +215,10 @@ function readCommit(ctx, label, sha) {
 // Raw tree parsing keeps the exact bytes of every entry so rewritten trees
 // preserve untouched entries (mode spelling, order, names) byte-for-byte.
 function readTree(ctx, oid) {
-  const type = objectType(ctx, oid);
-  if (type !== "tree") throw new ReleaseError(`object ${oid} is a ${bounded(type, 20)}, not a tree`);
-  const raw = gitRaw(ctx, ["cat-file", "tree", oid]);
+  const [object] = readObjects(ctx, [oid]);
+  if (object === null) throw new ReleaseError(`tree ${oid} is missing from the repository`);
+  if (object.type !== "tree") throw new ReleaseError(`object ${oid} is a ${object.type}, not a tree`);
+  const raw = object.bytes;
   const entries = [];
   const seen = new Set();
   let offset = 0;
@@ -246,8 +267,16 @@ function writeTree(ctx, tree, edits) {
   return gitText(ctx, ["hash-object", "-t", "tree", "-w", "--stdin"], raw);
 }
 
+function readBlobs(ctx, oids) {
+  return readObjects(ctx, oids).map((object, index) => {
+    if (object === null) throw new ReleaseError(`blob ${oids[index]} is missing from the repository`);
+    if (object.type !== "blob") throw new ReleaseError(`object ${oids[index]} is a ${object.type}, not a blob`);
+    return object.bytes;
+  });
+}
+
 function readBlob(ctx, oid) {
-  return gitRaw(ctx, ["cat-file", "blob", oid]);
+  return readBlobs(ctx, [oid])[0];
 }
 
 function writeBlob(ctx, bytes) {
@@ -649,13 +678,15 @@ function collectFragments(ctx, base) {
   }
   const problems = [];
   const fragments = [];
+  const readable = [];
   for (const entry of fragmentEntries) {
     const entryProblems = fragmentEntryProblems(entry);
-    if (entryProblems.length > 0) {
-      problems.push(...entryProblems);
-      continue;
-    }
-    const bytes = readBlob(ctx, entry.oid);
+    if (entryProblems.length > 0) problems.push(...entryProblems);
+    else readable.push(entry);
+  }
+  const contents = readBlobs(ctx, readable.map((entry) => entry.oid));
+  for (const [index, entry] of readable.entries()) {
+    const bytes = contents[index];
     for (const problem of validateFragmentBytes(bytes)) problems.push(`${FRAGMENT_DIR}/${entry.name}: ${problem}`);
     fragments.push({ name: entry.name, path: `${FRAGMENT_DIR}/${entry.name}`, mode: entry.mode, oid: entry.oid, bytes });
   }

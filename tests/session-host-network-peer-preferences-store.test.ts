@@ -896,7 +896,7 @@ test("the inter-session communication opt-in mirrors allowHostRelay: Off by defa
 		if (process.platform === "win32") writeFileSync(badPath, text);
 		else badPath = writeRawDocument(bad, text);
 		const before = readFileSync(badPath);
-		const badPolicy = createPeerCoordinatorTestPolicy();
+		const badPolicy = createPeerProtectionTestPolicy();
 		assert.throws(() => openStore(bad, badPolicy).close(), unavailableRefusal, JSON.stringify(value));
 		assertChecksPassedBeforeDataRefusal(badPolicy, bad, badPath);
 		assert.deepEqual(readFileSync(badPath), before);

@@ -28,7 +28,7 @@ import type {
 	PeerUiSnapshot,
 	PeerUiTrustedPeer,
 } from "../src/session-host/peer-ui-protocol";
-import { createPeerCoordinatorTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -428,6 +428,7 @@ async function openRelayReviewOn(fixture: RelayFixture): Promise<PeerUiHost> {
 // ---------------------------------------------------------------------------
 
 test("the three #788 routing toggles default Off, round-trip through their commands, and persist across a reopen", async (t) => {
+	useNativePeerProtection(t);
 	const side = await startSide(t, {});
 
 	const initial = side.log.latest().settings;

@@ -32,7 +32,7 @@ import type {
 	PeerSavedListTarget,
 } from "../src/session-host/network/peer-saved";
 import type { PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
-import { createPeerCoordinatorTestPolicy, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -483,6 +483,7 @@ test("the coordinator checks current owner exposure at the actual queued Delete 
 });
 
 test("owner protected settings that become unavailable after publication fail delete exposure closed, live", async (t) => {
+	useNativePeerProtection(t);
 	const provider = savedProvider();
 	const ownerPreferencesPolicy = createPeerCoordinatorTestPolicy();
 	const pair = await savedPair(t, { factory: provider.factory, savedViewer: true, ownerPreferencesPolicy });

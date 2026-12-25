@@ -6,8 +6,9 @@
   native Claude and Codex session cases, peer hosts and their settings, both
   launchers, and the release scripts. Cases that repeated each other were merged,
   and tables that ran every combination now run each setting and each harness at
-  least once. Files that prove Windows file protection still use the real
-  protection; coordinator cases that are not about it use a light stand-in.
+  least once. Cases about Windows file protection still use the real protection,
+  including every coordinator case Windows CI runs to prove it. Other coordinator,
+  preference and route-store cases check only object types and identities.
 
   The test runner now gives Git a private system configuration that includes the
   installed one and turns off background maintenance. On Windows it also starts

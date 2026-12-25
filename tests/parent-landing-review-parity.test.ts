@@ -291,9 +291,10 @@ test("landed work follows one parent review policy in every harness", CASES, asy
   const cases = HARNESSES.flatMap((harness) => [true, false].flatMap((reviewed) => [true, false].map((reviewLandedChanges) => ({ harness, reviewed, reviewLandedChanges }))));
   await Promise.all(cases.map(({ harness, reviewed, reviewLandedChanges }) => {
     // Every harness runs the one combination whose landing stays in the review,
-    // plus one of the three that take it out, so all four combinations are covered.
+    // plus one of the three that take it out. Codex also runs the one where only the
+    // subtask's own review does so.
     const kept = !reviewed && reviewLandedChanges;
-    const other = harness === "pi" ? reviewed && reviewLandedChanges : harness === "claude" ? reviewed && !reviewLandedChanges : !reviewed && !reviewLandedChanges;
+    const other = harness === "pi" ? reviewed && reviewLandedChanges : harness === "claude" ? reviewed && !reviewLandedChanges : reviewed === reviewLandedChanges;
     if (!kept && !other) return undefined;
     return t.test(`${harness}: subtask review ${reviewed ? "passed" : "absent"}, landed review ${reviewLandedChanges ? "On" : "Off"}`, async (child) => {
       const parent = await openParent(child, harness, { reviewed, reviewLandedChanges });
@@ -339,8 +340,9 @@ each("the setting in force when work lands decides, not the one at start", HARNE
 
 test("an unresolved landing conflict holds the parent review only while landed review is On", CASES, async (t) => {
   await Promise.all(HARNESSES.flatMap((harness) => [true, false].map((on) => {
-    // Pi runs both settings; the hosted harnesses share one gate and run one each.
-    if (harness !== "pi" && on !== (harness === "claude")) return undefined;
+    // Every harness runs On, the side that holds the review. Claude and Codex share
+    // one gate, so only one of them repeats Off.
+    if (harness === "claude" && !on) return undefined;
     return t.test(`${harness}: ${on ? "On" : "Off"}`, async (child) => {
     const parent = await openParent(child, harness, { reviewed: false, reviewLandedChanges: on, change: "conflict", held: true });
     await parent.start();

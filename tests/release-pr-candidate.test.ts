@@ -156,6 +156,8 @@ function runCliProcess(cwd: string, opts: { eventName?: string; event?: unknown;
     // Retain real CLI process-boundary checks for skip, thrown-refusal, and
     // returned-refusal paths; remaining cases use the in-process asynchronous
     // entry point to avoid repeated Node startup costs.
+    // A real GitHub Actions runner already carries GITHUB_SHA and GITHUB_REF.
+    // Drop them, so the values a case leaves out are really absent.
     const inherited = cleanEnv();
     delete inherited.GITHUB_SHA;
     delete inherited.GITHUB_REF;

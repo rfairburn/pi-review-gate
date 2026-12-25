@@ -88,7 +88,7 @@ import { generatePeerIdentity, type PeerKey } from "../src/session-host/network/
 import { openPeerStateStoreWithPermissions } from "../src/session-host/network/peer-state-store";
 import type { PeerCoordinator } from "../src/session-host/peer-ui-protocol";
 import { assertRefused } from "./session-host-network-helpers";
-import { createPeerCoordinatorTestPolicy, createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, createPeerProtectionTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
 import {
 	SECRET_WORKSPACE,
 	consentsOf,
@@ -417,6 +417,7 @@ test("sidebar consent windows keep the real human window plus finite reply overh
 });
 
 test("a fresh sidebar reads honest defaults, creates nothing, and saves settings without an identity", async (t) => {
+	useNativePeerProtection(t);
 	const fixture = createOwnedAgentDir(t);
 	const side = await startCoordinator(t, { agentDir: fixture.agentDir, testHooks: hooks() });
 	const snapshot = side.coordinator.read();
@@ -503,6 +504,7 @@ test("explicit Enable creates one identity and a fresh listener on the same stor
 });
 
 test("saved hosting never regenerates a missing identity at startup", async (t) => {
+	useNativePeerProtection(t);
 	const fixture = createOwnedAgentDir(t);
 	const port = await reserveLoopbackPort(t);
 	const store = openPeerPreferencesStoreWithPermissions({
@@ -2431,6 +2433,7 @@ test("failed preference writes are reported, keep pre-write protection, and stop
 });
 
 test("a first-save protection failure leaves no document and creates no trust", async (t) => {
+	useNativePeerProtection(t);
 	const fixture = createOwnedAgentDir(t);
 	const policy = createPeerCoordinatorTestPolicy();
 	policy.fail = (call) => call.operation === "protectCreatedFile";
@@ -4413,6 +4416,7 @@ function createLateSwapAfterProtectedTempClose(t: TestContext): {
 }
 
 test("a trust-side late state-directory receipt refusal closes the remote review opt-in before publishing", async (t) => {
+	useNativePeerProtection(t);
 	const fixture = createOwnedAgentDir(t);
 	const trustPolicy = createPeerCoordinatorTestPolicy();
 	const side = await startCoordinator(t, {
@@ -4489,6 +4493,7 @@ test("a trust-side late state-directory receipt refusal closes the remote review
 });
 
 test("a late state-directory receipt refusal closes the remote review opt-in without publishing", async (t) => {
+	useNativePeerProtection(t);
 	const fixture = createOwnedAgentDir(t);
 	const policy = createPeerCoordinatorTestPolicy();
 	const side = await startCoordinator(t, {

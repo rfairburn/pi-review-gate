@@ -16,8 +16,8 @@
  * policy with recording (and, in the awaited forms, delayed) wrappers around
  * exactly the three artifact members. Most cases are about when and in what
  * order those members run, so their bodies check only that the path still names
- * the identity the store passed. The sync-then-awaited and mid-proof
- * change cases keep the real DACL helper for every proof: a change right after an
+ * the identity the store passed. The awaited half of the first case, the event
+ * loop case, and the sync-then-awaited and mid-proof change cases keep the real DACL helper for every proof: a change right after an
  * instant proof can share its file-time tick and go unseen.
  */
 import assert from "node:assert/strict";
@@ -247,7 +247,7 @@ test("real Windows: awaited artifact proofs publish, read, and rearm with the sy
   const asyncStateRoot = protectedDirectory(asyncRoot);
   const asyncRec = recorder();
   const asyncOutcomes = await exerciseSequence(asyncStateRoot,
-    storage(recordingPolicy(asyncRec, { form: "async", delayMs: 180 })));
+    storage(recordingPolicy(asyncRec, { form: "async", delayMs: 180, realDacl: true })));
 
   const partialRoot = await ownedRoot(t);
   const partialStateRoot = protectedDirectory(partialRoot);
@@ -286,7 +286,7 @@ test("real Windows: the awaited proofs keep the host event loop running during t
   const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   const rec = recorder();
-  const options = storage(recordingPolicy(rec, { form: "async", delayMs: 250 }));
+  const options = storage(recordingPolicy(rec, { form: "async", delayMs: 250, realDacl: true }));
   let ticks = 0;
   const ticker = setInterval(() => { ticks += 1; }, 10);
   let unrelatedFired = 0;

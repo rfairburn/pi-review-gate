@@ -76,7 +76,7 @@ import {
 	rowView,
 	type SnapshotLog,
 } from "./session-host-network-peer-coordinator-helpers";
-import { createPeerCoordinatorTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
 
 const OWNER_COLS = 80;
 const OWNER_ROWS = 24;
@@ -685,6 +685,7 @@ function ownerResourcePeaks(calls: readonly string[]): {
  * ------------------------------------------------------------------------- */
 
 test("the content controller is inert until selected and never reopens a stream on a repeated selection", async (t) => {
+	useNativePeerProtection(t);
 	const { viewer, owner, ownerHostId } = await connectViewerToOwner(t, ["one"]);
 	const source = owner.source;
 	const runId = ownerRunOf(viewer, ownerHostId);

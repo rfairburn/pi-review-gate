@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
 import type { PeerCoordinatorOptions, PeerCoordinatorTestHooks } from "../src/session-host/network/peer-coordinator";
-import { createPeerCoordinatorTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -81,6 +81,7 @@ for (const savedViewer of [undefined, true] as const) {
 }
 
 test("#922 an owner without a recovery provider is never asked", async (t) => {
+	useNativePeerProtection(t);
 	const { requester, hostId, hostRunId } = await recoverPair(t, { savedViewer: true });
 	assert.deepEqual(await requester.coordinator.ownerRecover.recoverSession({ hostId, hostRunId, rowId: "row-1" }),
 		{ kind: "not-sent", reason: "capability-unsupported" });

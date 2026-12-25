@@ -34,7 +34,7 @@ import {
 	type OwnerReviewSettingsRequest,
 } from "../src/session-host/network/peer-review-settings";
 import type { PeerUiHostReviewSettings, PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
-import { createPeerCoordinatorTestPolicy, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -387,6 +387,7 @@ test("an opted-in owner is described on the current run, and its opt-out reaches
 });
 
 test("an owner whose protected settings lose authority fails the description closed, live", async (t) => {
+	useNativePeerProtection(t);
 	const provider = reviewProvider();
 	const ownerPreferencesPolicy = createPeerCoordinatorTestPolicy();
 	const pair = await reviewPair(t, { provider: provider.handler, ownerPreferencesPolicy });

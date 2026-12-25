@@ -463,7 +463,10 @@ test("disposal drops every viewer fact and refuses further viewer work", async (
     const viewer = owner.service.openViewer();
     assert.ok(viewer);
     owner.service.updateViewer(viewer.viewerId, { sessionId: row, cols: 88, rows: 28 });
-    await disposeInstanceManager(owner.manager);
+    // The row's fake child is stopped first; the disposal under test follows.
+    await owner.manager.shutdown({ graceMs: 25, killMs: 25 });
+    assert.ok(owner.service.readViewer(viewer.viewerId), "stopping the rows alone keeps the viewer");
+    await owner.manager.dispose();
     assert.equal(owner.service.readViewer(viewer.viewerId), undefined);
     assert.deepEqual(owner.service.updateViewer(viewer.viewerId, { sessionId: row }), { applied: false, reason: "disposed" });
     assert.equal(owner.service.openViewer(), undefined);

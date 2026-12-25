@@ -204,8 +204,6 @@ test("wave landing supports SHA-256 object-format repositories", async (t) => {
   }
 });
 
-// ── Test: modify action (current == base) ────────────────────────────────────
-
 /**
  * One captured and integrated one-file wave for the planner cases that only read
  * it. Planning never writes (the first case proves it), so each case changes the
@@ -224,6 +222,8 @@ after(async () => {
   await rm(artifactDir, { recursive: true, force: true });
   await rm(sourceDir, { recursive: true, force: true });
 });
+
+// ── Test: modify action (current == base) ────────────────────────────────────
 
 test("wave-landing — modify action when current equals base", async () => {
   const { sourceDir, capture, integration } = await sharedPlannerLanding();

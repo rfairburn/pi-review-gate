@@ -483,6 +483,7 @@ test("rejects empty tasks", async () => {
 test("an ordinary wave bounds concurrency, refills slots, integrates in declared order, and leaves the source alone", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
+  const gateDir = await mkTmp("pi-wc-ordinary-gate-");
   await git(["init", "--quiet"], sourceDir);
   await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
   await git(["add", "."], sourceDir);
@@ -495,12 +496,14 @@ test("an ordinary wave bounds concurrency, refills slots, integrates in declared
   const started = new Set<string>();
   const active = new Set<string>();
   let maxActive = 0;
+  const gate = (name: string) => join(gateDir, name);
+  let wave: ReturnType<typeof executeWave> | undefined;
 
   try {
-    const result = await executeWave({
+    wave = executeWave({
       cwd: sourceDir,
       tasks: titles.map((title) => ({ title, instructions: "noop", acceptanceCriteria: [] })),
-      config: makeConfigWithWritingExecutor(),
+      config: makeConfigWithGatedExecutor(gateDir),
       scopedModels: ["openai/gpt-4", "anthropic/claude-3.5"],
       maxWorkers: 2,
       artifactDir,
@@ -518,6 +521,16 @@ test("an ordinary wave bounds concurrency, refills slots, integrates in declared
         }
       },
     });
+    // Both workers are held inside their executors, so the third task can only
+    // have started if the bound were broken. Freeing one slot lets it in.
+    await waitForFiles([gate("ready-task-0"), gate("ready-task-1")], 60_000, "both workers to reach their gates");
+    assert.equal(started.size, 2, "the third task waits for a slot");
+    await writeFile(gate("release-task-0"), "", "utf8");
+    await waitForFiles([gate("ready-task-2")], 60_000, "the third task to take over the freed slot");
+    await writeFile(gate("release-task-1"), "", "utf8");
+    await writeFile(gate("release-task-2"), "", "utf8");
+    const result = await wave;
+
     // Read before any awaited diagnostics, so late progress cannot change it.
     const startedCount = started.size;
     const failures = await describeTaskFailures(result);
@@ -538,7 +551,7 @@ test("an ordinary wave bounds concurrency, refills slots, integrates in declared
 
     // Scheduling: the third task had to take over a settled worker's slot.
     assert.equal(startedCount, 3, `every task started executing${failures}`);
-    assert.ok(maxActive <= 2, `observed concurrency ${maxActive} exceeded maxWorkers 2`);
+    assert.equal(maxActive, 2, "maxWorkers 2 was reached and never exceeded");
 
     // Integration follows the declared order (git log prints newest first).
     assert.equal(result.integration?.status, "integrated");
@@ -588,6 +601,9 @@ test("an ordinary wave bounds concurrency, refills slots, integrates in declared
     assert.equal(await git(["rev-parse", "HEAD"], sourceDir), originalHead);
     assert.equal(await git(["ls-files", "--stage"], sourceDir), originalIndex);
   } finally {
+    for (const id of ["task-0", "task-1", "task-2"]) await writeFile(gate(`release-${id}`), "", "utf8").catch(() => undefined);
+    await wave?.catch(() => undefined);
+    await rm(gateDir, { recursive: true, force: true });
     await rm(artifactDir, { recursive: true, force: true });
     await rm(sourceDir, { recursive: true, force: true });
   }
@@ -887,7 +903,7 @@ test("fresh workers overflow through the ordered executor pool by per-model capa
   }
 });
 
-// ── integration order ────────────────────────────────────────────────────────
+// ── nothing to integrate ─────────────────────────────────────────────────────
 
 test("no_changes contributes no commit and integration is no_changes", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
@@ -1360,4 +1376,3 @@ test("in-flight manifest shows truthful statuses: queued/starting, not cancelled
     await rm(gateDir, { recursive: true, force: true });
   }
 });
-

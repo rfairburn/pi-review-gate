@@ -1118,9 +1118,9 @@ test("an Add card identifies its own task by exact assigned id among more than e
     assert.match(startCard, /9 execution task\(s\)/);
     assert.match(startCard, /1 additional inline task\(s\) omitted/);
 
-    // Release the slot; tasks dispatch in queue order — the added task last. The
-    // nine queued duplicates only have to exist, so they are cancelled first
-    // instead of each running a whole worker turn.
+    // The nine queued duplicates only have to exist, so they are cancelled
+    // instead of each running a whole worker turn. Releasing the slot then
+    // dispatches the added task.
     for (const existingId of existingIds) {
       const cancelled = await (interrupt.execute as ExecuteTool)(`add-cancel-${existingId}`, {
         executionId,
@@ -1138,7 +1138,7 @@ test("an Add card identifies its own task by exact assigned id among more than e
     await waitFor(
       () => Boolean(taskDispatchEntry(controller.liveDispatchView(executionId), addedTaskId).dispatch),
       60_000,
-      "added task dispatch record (behind nine queued duplicates)",
+      "added task dispatch record (after its queued duplicates were cancelled)",
     );
 
     // The Add row received the dispatch event (its native invalidate fired) and

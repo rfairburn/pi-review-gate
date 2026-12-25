@@ -179,6 +179,18 @@ export function createPeerProtectionTestPolicy(): PeerStateTestPolicy {
 	return wrapper;
 }
 
+let nativePeerProtection = false;
+
+/**
+ * Run one case with the genuine Windows protection policy behind every
+ * {@link createPeerCoordinatorTestPolicy}. Call it first in the case. The
+ * top-level cases of a file run one after another, so it reaches no other case.
+ */
+export function useNativePeerProtection(t: { after(fn: () => void): void }): void {
+	nativePeerProtection = true;
+	t.after(() => { nativePeerProtection = false; });
+}
+
 /**
  * Permission seam for tests above the stores: pairing, consent, routing, and
  * roster behaviour of whole coordinators.
@@ -186,16 +198,19 @@ export function createPeerProtectionTestPolicy(): PeerStateTestPolicy {
  * Each native check starts a PowerShell child, and one coordinator pair makes
  * about fifty of them, so on Windows this policy checks the real object type and
  * records or refuses exactly like {@link createPeerProtectionTestPolicy}, but
- * does not prove its ACL, and it replaces documents with an ordinary rename. It says nothing about Windows protection. That is
- * proved on real NTFS objects by the store and permission suites
+ * does not prove its ACL, and it replaces documents with an ordinary rename. It
+ * says nothing about Windows protection. That is proved on real NTFS objects by the store and permission suites
  * (`session-host-peer-state-permissions-windows-native`,
  * `session-host-network-peer-state-default`,
  * `session-host-network-peer-preferences-store`,
  * `session-host-network-peer-stores-windows-live-replacement`) and, for two
  * complete coordinators, by the paired remote New case in `session-host-main`.
+ * A case that calls {@link useNativePeerProtection} gets the native policy here
+ * too; every coordinator case Windows CI schedules for that proof does.
  */
 export function createPeerCoordinatorTestPolicy(): PeerStateTestPolicy {
 	if (process.platform !== "win32") return createPosixTestPolicy();
+	if (nativePeerProtection) return createPeerProtectionTestPolicy();
 	const calls: RecordedPolicyCall[] = [];
 	const check = (operation: PeerStatePolicyOperation, kind: "directory" | "file") => (path: string): void => {
 		const stats = lstatSync(path);

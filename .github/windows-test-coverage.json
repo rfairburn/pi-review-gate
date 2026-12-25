@@ -1075,7 +1075,7 @@
     },
     "tests/native-powershell-support.test.ts": {
       "triage": "a",
-      "reason": "Native Windows case L299 (skip !== win32) runs the real pwsh.exe/powershell.exe host probe; the rest is injected.",
+      "reason": "The native Windows case (skip !== win32) runs the default host-support check through the real platform; the rest is injected.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -1257,7 +1257,7 @@
             },
             {
               "id": "live_authority_host_support",
-              "run": "node -e 'const { probeNativePowerShellHostSupport } = require(\"./dist-test/src/native-powershell-support.js\"); if (probeNativePowerShellHostSupport() !== true) { console.error(\"native PowerShell host support is required for live-authority Windows evidence\"); process.exit(1); } console.log(\"native PowerShell host support: true\");'"
+              "run": "node -e 'const { findWindowsPowerShell } = require(\"./dist-test/src/background-shell/shell.js\"); if (process.platform !== \"win32\" || findWindowsPowerShell() === null) { console.error(\"an installed PowerShell is required for live-authority Windows evidence\"); process.exit(1); } console.log(\"PowerShell found: true\");'"
             }
           ]
         }

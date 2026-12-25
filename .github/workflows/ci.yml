@@ -1930,8 +1930,8 @@ jobs:
           # Diagnosis only: this step reports and never fails the job.
           exit 0
       - name: Run Windows shell tests (native)
-        # native-powershell-support runs the real pwsh.exe/powershell.exe host
-        # probe behind Pi's builtin powershell parity natively (#421).
+        # native-powershell-support runs the default host-support check behind
+        # Pi's builtin powershell parity natively (#421).
         # #405: this runner image provides PowerShell 7, so the pwsh-specific
         # ShellStart coverage must fail rather than skip when it is missing.
         env:

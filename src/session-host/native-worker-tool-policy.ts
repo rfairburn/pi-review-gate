@@ -463,7 +463,7 @@ function parsedNameList(value: unknown, flag: string): string[] | undefined {
  * settings snapshot (`web.enabled` off for the Web/browser registrations,
  * mirroring `WebToolManager.register()` with the same default), or Pi's native
  * `powershell` builtin (`native-builtin` provenance only) on a
- * host the canonical probe reports unsupported. Names never come from the
+ * host the canonical platform check reports unsupported. Names never come from the
  * restrictions or settings: a restriction or deny entry naming a non-candidate
  * adds nothing to the ceiling. The accompanying launch tool rule covers those
  * names (see {@link composeLaunchToolRule}).
@@ -487,16 +487,12 @@ export function composeNativeWorkerToolCeiling(
     );
   }
   const webEnabled = (settings?.web ?? DEFAULT_CONFIG.web!).enabled !== false;
-  let powerShellSupported: boolean | undefined;
   const powerShellHostSupported = (): boolean => {
-    if (powerShellSupported === undefined) {
-      try {
-        powerShellSupported = nativePowerShellSupported() === true;
-      } catch {
-        powerShellSupported = false;
-      }
+    try {
+      return nativePowerShellSupported() === true;
+    } catch {
+      return false;
     }
-    return powerShellSupported;
   };
 
   const parentCeiling: string[] = [];

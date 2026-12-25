@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { probeNativePowerShellHostSupport } from "../src/native-powershell-support";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -344,6 +345,26 @@ test("platform gate: Pi's native powershell builtin needs host support; the prob
   assert.equal(probes, 0, "no powershell candidate: no probe");
   resolveWith({ launchArgs: ["-xt", "powershell"] }, withPowerShell, { nativePowerShellSupported: () => { probes += 1; return true; } });
   assert.equal(probes, 0, "a host-excluded powershell needs no probe");
+});
+
+test("#811 the ceiling starts no synchronous process on a Windows host, so admission cannot stall sidebar input on a lookup", () => {
+  const childProcess = require("node:child_process") as Record<"spawnSync" | "execFileSync" | "execSync", unknown>;
+  const original = { ...childProcess };
+  const started: string[] = [];
+  const names = ["spawnSync", "execFileSync", "execSync"] as const;
+  for (const name of names) childProcess[name] = (command: unknown) => { started.push(String(command)); return { status: 1, stdout: "" }; };
+  let ceiling: NativeWorkerToolCeiling;
+  try {
+    ceiling = resolveWith(
+      {},
+      { createPowershellToolDefinition: () => ({ name: "powershell", description: "Run PowerShell." }) },
+      { nativePowerShellSupported: () => probeNativePowerShellHostSupport("win32") },
+    );
+  } finally {
+    for (const name of names) childProcess[name] = original[name];
+  }
+  assert.deepEqual(started, []);
+  assert.ok(ceiling.parentCeiling.includes("powershell"));
 });
 
 test("no restriction combination widens the unrestricted ceiling", () => {

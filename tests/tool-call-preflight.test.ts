@@ -2114,3 +2114,93 @@ test("#1194: a refused call whose arguments have no comparable identity still se
   await announce(4, "foo", "a");
   assert.equal(await consider(4), true);
 });
+
+/** One concurrent script call: its arguments as submitted, and as Pi validates them (absent when Pi refuses it). */
+interface ConcurrentCall { name?: string; submitted: unknown; validated?: Record<string, unknown> }
+
+/** Announces every call in issue order, preflights them in `order`, and returns each call's blocked state by issue order. */
+async function preflightConcurrently(calls: ConcurrentCall[], order: number[]): Promise<Array<boolean | undefined>> {
+  const runtime = nativePiHarness();
+  await startScript(runtime, "cm-1197");
+  for (const [index, { name = "foo", submitted }] of calls.entries()) {
+    await runtime.emit("tool_execution_start", {
+      toolCallId: `cm-1197/${index + 1}`, toolName: name, args: submitted, parentToolCallId: "cm-1197",
+    });
+  }
+  const blocked = calls.map((): boolean | undefined => undefined);
+  for (const index of order) {
+    const { name = "foo", validated } = calls[index]!;
+    if (!validated) continue;
+    const nested = call(`cm-1197/${index + 1}`, name, validated);
+    blocked[index] = (await runtime.emitNestedCall("cm-1197", nested, { skipStart: true })).block;
+  }
+  return blocked;
+}
+
+test("#1197: identical concurrent script calls run once when another handler delays one", async () => {
+  const value = (submitted: unknown, validated: unknown): ConcurrentCall => ({ submitted, validated: { value: validated } });
+  const cases: Array<[string, ConcurrentCall[]]> = [
+    ["a bare string the tool converts", [value("a", "a"), value("a", "a"), value("a", "a")]],
+    ["an array the tool converts", [value(["a"], "a"), value(["a"], "a"), value(["a"], "a")]],
+    ["bare numbers and numeric strings", [value(5, 5), value("5", 5), value(5, 5)]],
+    ["bare numeric strings and numbers", [value("5", "5"), value(5, "5"), value("5", "5")]],
+    ["the converted form in the middle", [value("a", "a"), value({ value: "a" }, "a"), value("a", "a")]],
+    ["the converted form last", [value("a", "a"), value("a", "a"), value({ value: "a" }, "a")]],
+    ["a numeric string field", [value({ value: 5 }, 5), value({ value: "5" }, 5), value({ value: 5 }, 5)]],
+    ["a number for a string field", [value({ value: "5" }, "5"), value({ value: 5 }, "5"), value({ value: "5" }, "5")]],
+    ["a boolean string field", [value({ value: true }, true), value({ value: "true" }, true), value({ value: true }, true)]],
+    ["a single value for an array", [value({ value: ["a"] }, ["a"]), value({ value: "a" }, ["a"]), value({ value: ["a"] }, ["a"])]],
+    ["a dropped optional null", [value({ value: 5 }, 5), value({ value: 5, limit: null }, 5), value({ value: 5 }, 5)]],
+  ];
+  for (const [label, calls] of cases) {
+    for (const order of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+      const expected = calls.map((_, index) => index !== order[0]);
+      assert.deepEqual(await preflightConcurrently(calls, order), expected, `${label}, preflighted ${order.join()}`);
+    }
+  }
+});
+
+test("#1197: a delayed or refused distinct call still separates identical concurrent script calls", async () => {
+  const same = (submitted: unknown, validated: Record<string, unknown>): ConcurrentCall => ({ submitted, validated });
+  const a = same("a", { value: "a" });
+  const cases: Array<[string, ConcurrentCall, ConcurrentCall]> = [
+    ["another bare string", a, same("b", { value: "b" })],
+    ["another tool", a, { name: "bar", ...a }],
+    ["another number", same({ limit: 5 }, { limit: 5 }), same({ limit: "6" }, { limit: 6 })],
+    ["text that is only numerically equal", same({ path: "1" }, { path: "1" }), same({ path: "01" }, { path: "01" })],
+    ["a longer array", same({ paths: ["a"] }, { paths: ["a"] }), same({ paths: ["a", "b"] }, { paths: ["a", "b"] })],
+    ["an extra argument", same({ path: "a" }, { path: "a" }), same({ path: "a", limit: 1 }, { path: "a", limit: 1 })],
+    ["a missing argument", same({ path: "a", limit: 1 }, { path: "a", limit: 1 }), same({ path: "a" }, { path: "a" })],
+  ];
+  for (const [label, outer, middle] of cases) {
+    for (const order of [[0, 1, 2], [0, 2, 1], [2, 0, 1]]) {
+      assert.deepEqual(await preflightConcurrently([outer, middle, outer], order), [false, false, false], `${label}, preflighted ${order.join()}`);
+      const refused = { ...middle, validated: undefined };
+      assert.deepEqual(await preflightConcurrently([outer, refused, outer], order), [false, undefined, false], `${label}, refused`);
+    }
+  }
+});
+
+test("#1197: a blocked call made by another nested call is described relative to that caller", async () => {
+  const runtime = nativePiHarness();
+  await startScript(runtime, "cm-caller");
+  const read = { path: "a.txt" };
+  assert.equal((await runtime.emitNestedCall("cm-caller", call("cm-caller/1", "ls", { path: "." }))).block, false);
+  assert.equal((await runtime.emitNestedCall("cm-caller", call("cm-caller/2", "wrap", {}))).block, false);
+  const first = call("cm-caller/2/1", "read", read);
+  assert.equal((await runtime.emitNestedCall("cm-caller/2", first)).block, false);
+  await runtime.emitNestedToolResult("cm-caller/2", first, "success");
+  assert.equal(
+    (await runtime.emitNestedCall("cm-caller/2", call("cm-caller/2/2", "read", read))).reason,
+    "Duplicate read blocked: nested call 2 (read) made by the nested wrap call matches an earlier identical request in this sequence; this call did not run. Use the returned result.",
+  );
+
+  // The script's own calls keep their wording and their own positions.
+  const own = call("cm-caller/3", "read", read);
+  assert.equal((await runtime.emitNestedCall("cm-caller", own)).block, false);
+  await runtime.emitNestedToolResult("cm-caller", own, "success");
+  assert.equal(
+    (await runtime.emitNestedCall("cm-caller", call("cm-caller/4", "read", read))).reason,
+    "Duplicate read blocked: nested call 4 (read) in this codemode script matches an earlier identical request in this script; this call did not run. Use the returned result.",
+  );
+});

@@ -24,10 +24,12 @@ a file, backing it up, and reading it again all run. The intervening call does
 not have to change anything, or even succeed. The calls inside one `codemode`
 script follow the same rule in the order the script issues them; calls that one
 of those tools makes itself form their own sequence. Script calls are compared
-by their arguments after Pi validates them. Order here is submission order: Pi
-can run the members of one group in parallel, so a check that must observe an
-earlier call's effect belongs in a later group, or after an `await` in a script.
-If a batch cannot be safely correlated, every member is blocked before
+by their arguments after Pi validates them. If a concurrent call has not been
+validated yet, its submitted arguments are used instead: it counts as identical
+when Pi's usual conversions could give the same result, such as `"5"` for the
+number `5`. Order here is submission order: Pi can run the members of one group
+in parallel, so a check that must observe an earlier call's effect belongs in a
+later group, or after an `await` in a script. If a batch cannot be safely correlated, every member is blocked before
 execution; feedback identifies the member without repeating its arguments.
 
 One identical retry is allowed only when Pi observed the earlier operation start and

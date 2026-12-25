@@ -701,6 +701,8 @@ jobs:
         run: |
           node --test dist-test/tests/tool-protection-override.test.js dist-test/tests/tool-protection-override-admission.test.js dist-test/tests/tool-protection-override-pi-host.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test dist-test/tests/tool-call-preflight.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test --test-name-pattern="^#1129:" dist-test/tests/entrypoint-native-tools.test.js
       - name: Installed Pi command RPC and registration smoke (native Windows)
         # Resolve `pi` through src/pi-invocation, run npm's actual installed

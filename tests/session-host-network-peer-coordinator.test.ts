@@ -88,7 +88,7 @@ import { generatePeerIdentity, type PeerKey } from "../src/session-host/network/
 import { openPeerStateStoreWithPermissions } from "../src/session-host/network/peer-state-store";
 import type { PeerCoordinator } from "../src/session-host/peer-ui-protocol";
 import { assertRefused } from "./session-host-network-helpers";
-import { createPeerCoordinatorTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	SECRET_WORKSPACE,
 	consentsOf,
@@ -4257,8 +4257,8 @@ test("a detected parent protection refusal closes the remote review opt-in befor
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
 		testHooks: {
-			preferencesPermissions: createPeerCoordinatorTestPolicy(),
-			peerStatePermissions: createPeerCoordinatorTestPolicy(),
+			preferencesPermissions: createPeerProtectionTestPolicy(),
+			peerStatePermissions: createPeerProtectionTestPolicy(),
 		},
 	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
@@ -4296,8 +4296,8 @@ test("a trust-side session-host refusal closes the remote review opt-in before C
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
 		testHooks: {
-			preferencesPermissions: createPeerCoordinatorTestPolicy(),
-			peerStatePermissions: createPeerCoordinatorTestPolicy(),
+			preferencesPermissions: createPeerProtectionTestPolicy(),
+			peerStatePermissions: createPeerProtectionTestPolicy(),
 		},
 	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });

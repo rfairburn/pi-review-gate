@@ -10,7 +10,7 @@
  * platform policy on Windows and is this same POSIX policy everywhere else.
  */
 
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, type Stats } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -186,7 +186,7 @@ export function createPeerProtectionTestPolicy(): PeerStateTestPolicy {
  * Each native check starts a PowerShell child, and one coordinator pair makes
  * about fifty of them, so on Windows this policy checks the real object type and
  * records or refuses exactly like {@link createPeerProtectionTestPolicy}, but
- * does not prove its ACL. It says nothing about Windows protection. That is
+ * does not prove its ACL, and it replaces documents with an ordinary rename. It says nothing about Windows protection. That is
  * proved on real NTFS objects by the store and permission suites
  * (`session-host-peer-state-permissions-windows-native`,
  * `session-host-network-peer-state-default`,
@@ -212,6 +212,10 @@ export function createPeerCoordinatorTestPolicy(): PeerStateTestPolicy {
 		protectCreatedDirectory: check("protectCreatedDirectory", "directory"),
 		assertPrivateFile: check("assertPrivateFile", "file"),
 		protectCreatedFile: check("protectCreatedFile", "file"),
+		replaceExistingFile(request) {
+			renameSync(join(request.directory, request.sourceName), join(request.directory, request.destinationName));
+			return true;
+		},
 	};
 	return policy;
 }

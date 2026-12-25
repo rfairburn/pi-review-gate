@@ -116,6 +116,9 @@ function executionConfig(
       routes: { execute: [{ resourceId: "default" }], research: [] },
     },
     retainBundles: "always",
+    // An advance needs dozens of Git launches. Its five-second default has its
+    // own tests; on a busy machine it would only skip the advances asserted here.
+    reviewCaptureTimeoutMs: 60_000,
   });
 }
 

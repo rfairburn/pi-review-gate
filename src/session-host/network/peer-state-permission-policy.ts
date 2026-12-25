@@ -1,3 +1,5 @@
+import type { WindowsNativeFileReplacement } from "./windows-native-peer-replacement";
+
 /**
  * Synchronous protection seam for explicitly opened peer state.
  *
@@ -88,4 +90,11 @@ export interface PeerStatePermissionPolicy {
 	assertPrivateFile(path: string): void;
 	/** Establish and verify privacy on a positively owned empty new file. */
 	protectCreatedFile(path: string): void;
+	/**
+	 * Test seam only: stands in for the native Windows replacement of an existing
+	 * document. The production policy never defines it, so the stores always use
+	 * {@link windowsNativeReplaceExistingFile} there. They run their own receipt
+	 * and protection checks after either one.
+	 */
+	replaceExistingFile?(request: WindowsNativeFileReplacement): boolean;
 }

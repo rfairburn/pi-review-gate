@@ -764,31 +764,32 @@ review: { activeReviewers: [
 });
 
 test("lifecycle: correction cap reached", async () => {
-  const root = await mkTmp("pi-wwl-cap-");
+  const root = await mkTmp("pi-wwl-numeric-cap-");
   try {
     const { capture } = await setupCapture(root);
-    const worker = await createWorkerWorktree(capture, "task-cap");
-    const artifactDir = join(capture.waveRoot, "artifacts", "task-cap");
+    const worker = await createWorkerWorktree(capture, "task-numeric-cap");
+    const artifactDir = join(capture.waveRoot, "artifacts", "task-numeric-cap");
     await mkdir(artifactDir, { recursive: true });
 
-    // Executor that always writes a new file (different each time).
-    const command = join(root, "cap-executor.cjs");
+    // Every turn contributes a distinct file and a distinct report, so no
+    // reviewed contribution repeats: only the numeric budget can stop it.
+    const command = join(root, "numeric-cap-executor.cjs");
     await writeFile(command, [
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "const turn = process.env.PI_REVIEW_EXECUTOR_TURN || '1';",
-      "fs.writeFileSync(path.join(process.cwd(), `file-${turn}.txt`), `content-${turn}` + String.fromCharCode(10));",
-      "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'cap-session' }));",
-      "console.log(JSON.stringify({ type: 'assistant', text: 'Changes applied.' }));",
+      "fs.writeFileSync(path.join(process.cwd(), `distinct-${turn}.txt`), `content-${turn}` + String.fromCharCode(10));",
+      "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'numeric-cap-session' }));",
+      "console.log(JSON.stringify({ type: 'assistant', text: `Distinct turn ${turn} report.` }));",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
 
     const config = buildNeedsChangesReviewerConfig(command);
-    config.maxCorrectionCycles = 1;
+    config.maxCorrectionCycles = 3; // Not the default of 1.
 
     const result = await runWaveWorkerLifecycle({
       sourceRoot: capture.discovery.captureRoot,
-      taskId: "task-cap",
+      taskId: "task-numeric-cap",
       task: testTask(),
       capture,
       worktree: worker,
@@ -796,8 +797,20 @@ test("lifecycle: correction cap reached", async () => {
       config,
     });
 
-    assert.equal(result.status, "correction_cap", `expected correction_cap, got ${result.status}`);
-    assert.ok(result.error?.includes("cap") || result.error?.includes("1"), `error should mention cap: ${result.error}`);
+    // Initial review plus the configured 3 correction cycles.
+    assert.equal(result.status, "correction_cap", `expected correction_cap, got ${result.status}: ${result.error}`);
+    assert.equal(result.error, "Correction cap reached: 3");
+    assert.match(result.summary, /Correction cap reached after 3 cycle\(s\)/);
+    assert.doesNotMatch(result.summary, /No progress/);
+    assert.doesNotMatch(result.summary, /not exhausted/);
+    assert.equal(result.reviewCycles.length, 4, "initial review plus 3 numeric corrections");
+    assert.ok(result.reviewCycles.every((cycle) => cycle.verdict === "needs_changes"));
+    assert.equal(new Set(result.reviewCycles.map((cycle) => cycle.candidateCommit)).size, 4,
+      "every reviewed contribution must be distinct from the previous one");
+    assert.equal(result.acceptedRef, undefined, "an exhausted result accepts no ref");
+    assert.equal(result.acceptedCommitSha, undefined);
+    const operation = JSON.parse(await readFile(join(artifactDir, "operation.json"), "utf8"));
+    assert.equal(operation.state, "paused_recoverable", "numeric exhaustion stays recoverable");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {
@@ -1195,61 +1208,6 @@ test("lifecycle: failed workers are not pinned", async () => {
       capture.repositoryPath,
     ).catch(() => null);
     assert.equal(refExists, null, "no worker ref should exist for failed lifecycle");
-
-    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("lifecycle: a numeric maxCorrectionCycles of 30 is enforced and is the only correction_cap cause", async () => {
-  const root = await mkTmp("pi-wwl-numeric-cap-");
-  try {
-    const { capture } = await setupCapture(root);
-    const worker = await createWorkerWorktree(capture, "task-numeric-cap");
-    const artifactDir = join(capture.waveRoot, "artifacts", "task-numeric-cap");
-    await mkdir(artifactDir, { recursive: true });
-
-    // Every turn contributes a distinct file and a distinct report, so no
-    // reviewed contribution repeats: only the numeric budget can stop it.
-    const command = join(root, "numeric-cap-executor.cjs");
-    await writeFile(command, [
-      "const fs = require('node:fs');",
-      "const path = require('node:path');",
-      "const turn = process.env.PI_REVIEW_EXECUTOR_TURN || '1';",
-      "fs.writeFileSync(path.join(process.cwd(), `distinct-${turn}.txt`), `content-${turn}` + String.fromCharCode(10));",
-      "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'numeric-cap-session' }));",
-      "console.log(JSON.stringify({ type: 'assistant', text: `Distinct turn ${turn} report.` }));",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
-
-    const config = buildNeedsChangesReviewerConfig(command);
-    config.maxCorrectionCycles = 30;
-
-    const result = await runWaveWorkerLifecycle({
-      sourceRoot: capture.discovery.captureRoot,
-      taskId: "task-numeric-cap",
-      task: testTask(),
-      capture,
-      worktree: worker,
-      artifactDir,
-      config,
-    });
-
-    // Initial review plus the configured 30 correction cycles.
-    assert.equal(result.status, "correction_cap", `expected correction_cap, got ${result.status}: ${result.error}`);
-    assert.equal(result.error, "Correction cap reached: 30");
-    assert.match(result.summary, /Correction cap reached after 30 cycle\(s\)/);
-    assert.doesNotMatch(result.summary, /No progress/);
-    assert.doesNotMatch(result.summary, /not exhausted/);
-    assert.equal(result.reviewCycles.length, 31, "initial review plus 30 numeric corrections");
-    assert.ok(result.reviewCycles.every((cycle) => cycle.verdict === "needs_changes"));
-    assert.equal(new Set(result.reviewCycles.map((cycle) => cycle.candidateCommit)).size, 31,
-      "every reviewed contribution must be distinct from the previous one");
-    assert.equal(result.acceptedRef, undefined, "an exhausted result accepts no ref");
-    assert.equal(result.acceptedCommitSha, undefined);
-    const operation = JSON.parse(await readFile(join(artifactDir, "operation.json"), "utf8"));
-    assert.equal(operation.state, "paused_recoverable", "numeric exhaustion stays recoverable");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {

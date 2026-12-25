@@ -2174,6 +2174,12 @@
       ],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
+    "tests/session-host-native-claude-eligibility.test.ts": {
+      "triage": "a",
+      "reason": "The merged outside-only operation cases drive the real hosted hook relay, native file writes, a shell redirect and git diff --output in both review modes. The file's other cases stay in the Linux full suite.",
+      "nativeCases": ["#754 workspace: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not","#754 Tools only: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^#754 workspace: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not$","^#754 Tools only: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not$"] }]
+    },
     "tests/session-host-native-claude-inbox-instances.test.ts": {
       "triage": "c",
       "reason": "Unix domain sockets and POSIX ownership; skips on win32."
@@ -3794,6 +3800,12 @@
       "reason": "The case proves the worker base-snapshot git ls-files -co --exclude-standard -z capture child is genuinely in flight when the abort lands. On POSIX the real git is held behind a PATH shim. On native Windows an extensionless shebang git script cannot execute and PATH is ';' joined, so the test instead performs a test-scoped interception of Node's internal ChildProcess.prototype.spawn that recognizes only that exact argv in a cwd whose path carries a workers/ component and whose ../../wave-repo.git exists, delegating that one spawn to the original method with the host Node executable plus a blocker fixture script and every other invocation untouched, preserving the native execFile stdio, abort-signal kill, and exit semantics with no mocked result and no environment or production seam. The real child reaches the handshake, exits through the existing cancellation/release mechanism, and the durable-manifest hold, rejection window, quiescence assertions, cleanup, and every original 20s deadline are unchanged, so the lifecycle-ownership proof runs natively.",
       "nativeCases": ["worker lifecycle rejection while the task-start manifest write is held is owned before the intervening await"],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^worker lifecycle rejection while the task-start manifest write is held is owned before the intervening await$"] }]
+    },
+    "tests/wave-controller.test.ts": {
+      "triage": "a",
+      "reason": "One ordinary three-task wave runs the real capture, workers, integration, manifest and worktree cleanup with native Git and filesystem behavior. The file's other cases stay in the Linux full suite.",
+      "nativeCases": ["an ordinary wave bounds concurrency, refills slots, integrates in declared order, and leaves the source alone"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^an ordinary wave bounds concurrency, refills slots, integrates in declared order, and leaves the source alone$"] }]
     },
     "tests/wave-enumeration.test.ts": {
       "triage": "a",

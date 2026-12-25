@@ -855,7 +855,7 @@ class PreferencesManager implements PeerPreferencesStore {
 			} else if (process.platform === "win32") {
 				const destinationIdentity = this.#fileReceipt;
 				if (destinationIdentity === undefined
-					|| !windowsNativeReplaceExistingFile({
+					|| !(this.#permissions.replaceExistingFile ?? windowsNativeReplaceExistingFile)({
 						directory: this.#directory,
 						directoryIdentity: directoryReceipt,
 						sourceName: temporaryName,

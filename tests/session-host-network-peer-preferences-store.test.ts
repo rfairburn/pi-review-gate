@@ -4,7 +4,7 @@
  * The default permission policy is the real POSIX test-only implementation shared
  * with the peer state tests: it inspects actual file types, owner and mode bits of
  * the synthetic fixture, and can inject a refusal. It proves nothing about native
- * Windows ACL enforcement. The twenty cases that pass
+ * Windows ACL enforcement. The cases that pass
  * `createPeerProtectionTestPolicy()` (issue #833) run that same policy on POSIX
  * and the genuine platform policy, with real ACL checks, on Windows. The three
  * data-refusal cases seed genuinely protected private bytes on Windows, so the
@@ -41,6 +41,7 @@ import { peerStorageDiagnostic, type PeerStorageDiagnostic } from "../src/sessio
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import {
 	createAgentDirFixture,
+	createPeerCoordinatorTestPolicy,
 	createPeerProtectionTestPolicy,
 	createPosixTestPolicy,
 	type AgentDirFixture,
@@ -200,7 +201,7 @@ test("a saved document is protected before the first byte and survives a fresh h
 
 test("saving settings is independent of identity and the key/trust directory", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture, createPeerProtectionTestPolicy());
+	const store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	store.write({
 		...DEFAULT_PEER_PREFERENCES,
 		bellEnabled: false,
@@ -298,9 +299,10 @@ test("unknown, malformed, or unsafe documents are refused untouched and never de
 	// recording native policy, the preferences directory and the file are
 	// proven private once from their real security descriptors, and then
 	// every scenario replaces only its bytes in place on the same inode.
-	// Each refusing open re-runs the native private-directory and
-	// private-file checks itself, so the per-scenario receipts below still
-	// prove the refusal boundary is the data. POSIX keeps its raw
+	// Each refusing open still passes the private-directory and private-file
+	// steps first, so the per-scenario receipts below show that the data is what
+	// was refused. Repeating the native proof on the same object for every
+	// scenario would only add a PowerShell launch per step. POSIX keeps its raw
 	// mode-bit fixture per scenario, unchanged.
 	const shared = process.platform === "win32" ? createAgentDirFixture(t) : undefined;
 	if (shared !== undefined) seedProtectedRefusalFixture(shared, cases[0]?.text ?? "");
@@ -310,12 +312,12 @@ test("unknown, malformed, or unsafe documents are refused untouched and never de
 		if (shared !== undefined) writeFileSync(path, testCase.text);
 		else path = writeRawDocument(fixture, testCase.text);
 		const before = readFileSync(path);
-		const policy = createPeerProtectionTestPolicy();
+		const policy = createPeerCoordinatorTestPolicy();
 		assert.throws(() => {
 			const store = openStore(fixture, policy);
 			store.close();
 		}, unavailableRefusal, testCase.name);
-		assertNativeChecksPassedBeforeDataRefusal(policy, fixture, path);
+		assertChecksPassedBeforeDataRefusal(policy, fixture, path);
 		assert.deepEqual(readFileSync(path), before, `${testCase.name}: the refused document is untouched`);
 		assert.deepEqual(readdirSync(preferencesDir(fixture)), ["preferences.json"], testCase.name);
 	}
@@ -539,7 +541,7 @@ test("a failed replacement keeps the committed document and the handle usable", 
 
 test("caller-built values are validated and bounded before any publication", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture, createPeerProtectionTestPolicy());
+	const store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	assert.throws(() => validatePeerPreferences(null), TypeError);
 	assert.throws(() => validatePeerPreferences({ ...samplePreferences(), bellEnabled: "yes" }), TypeError);
 	assert.throws(() => validatePeerPreferences({
@@ -606,14 +608,13 @@ function seedProtectedRefusalFixture(fixture: AgentDirFixture, text: string): st
 /**
  * Windows only: positive proof that the refusal under test came from the
  * document's own bytes rather than a missing privacy check. The recording
- * policy performs each genuine native check first and records only a call
- * whose check passed — a native refusal records nothing — so these three
- * receipts show the state directory, the preferences directory, and this
- * exact document passed the real platform policy before the parse refused.
+ * policy records only a step that passed, so these three receipts show the
+ * state directory, the preferences directory, and this exact document passed
+ * the injected policy before the parse refused.
  * The policy must be one no earlier open used, so every receipt here belongs
  * to the refusing open itself.
  */
-function assertNativeChecksPassedBeforeDataRefusal(
+function assertChecksPassedBeforeDataRefusal(
 	policy: PeerStateTestPolicy,
 	fixture: AgentDirFixture,
 	path: string,
@@ -626,16 +627,16 @@ function assertNativeChecksPassedBeforeDataRefusal(
 	] as const) {
 		assert.ok(
 			policy.calls.some((call) => call.operation === operation && call.path === target),
-			`the native ${operation} check passed before the intended data refusal`,
+			`the ${operation} check passed before the intended data refusal`,
 		);
 	}
 }
 
 test("an otherwise valid legacy document without the optional flags reads them as their defaults, untouched", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText(), createPeerProtectionTestPolicy());
+	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText(), createPeerCoordinatorTestPolicy());
 	const before = readFileSync(path);
-	const store = openStore(fixture, createPeerProtectionTestPolicy());
+	const store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	const read = store.read();
 	assert.ok(read);
 	assert.equal(read.viewerNativeInputEnabled, true, "absent viewer input/copy is the default-on value");
@@ -661,7 +662,7 @@ test("an otherwise valid legacy document without the optional flags reads them a
 
 test("an explicit Off for each flag is written, independent, and survives a fresh handle", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture, createPeerProtectionTestPolicy());
+	const store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	store.write({ ...samplePreferences(), viewerNativeInputEnabled: false });
 	let raw = JSON.parse(readFileSync(preferencesPath(fixture), "utf8")) as Record<string, unknown>;
 	assert.equal(raw.viewerNativeInputEnabled, false, "only an explicit Off is persisted");
@@ -669,7 +670,7 @@ test("an explicit Off for each flag is written, independent, and survives a fres
 		"the independent owner policy stays at its absent default-on shape");
 	store.close();
 
-	const reopened = openStore(fixture, createPeerProtectionTestPolicy());
+	const reopened = openStore(fixture, createPeerCoordinatorTestPolicy());
 	const restarted = reopened.read();
 	assert.equal(restarted?.viewerNativeInputEnabled, false, "explicit viewer Off is remembered across restarts");
 	assert.equal(restarted?.remoteHistoryDeleteEnabled, true);
@@ -680,7 +681,7 @@ test("an explicit Off for each flag is written, independent, and survives a fres
 	assert.equal(raw.remoteHistoryDeleteEnabled, false);
 	reopened.close();
 
-	const third = openStore(fixture, createPeerProtectionTestPolicy());
+	const third = openStore(fixture, createPeerCoordinatorTestPolicy());
 	assert.equal(third.read()?.viewerNativeInputEnabled, false);
 	assert.equal(third.read()?.remoteHistoryDeleteEnabled, false, "explicit owner Off is remembered across restarts");
 	// Turning both back on returns to the sparse shape, still a valid document.
@@ -701,8 +702,8 @@ test("an explicitly written true flag is also valid and on", (t) => {
 		viewerNativeInputEnabled: true,
 		remoteHistoryDeleteEnabled: true,
 		remoteReviewSettingsEnabled: true,
-	}), createPeerProtectionTestPolicy());
-	const store = openStore(fixture, createPeerProtectionTestPolicy());
+	}), createPeerCoordinatorTestPolicy());
+	const store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	assert.equal(store.read()?.viewerNativeInputEnabled, true);
 	assert.equal(store.read()?.remoteHistoryDeleteEnabled, true);
 	assert.equal(store.read()?.remoteReviewSettingsEnabled, true);
@@ -711,7 +712,7 @@ test("an explicitly written true flag is also valid and on", (t) => {
 
 test("the remote review opt-in is Off when absent, writes only an explicit On, and returns to sparse form", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture, createPeerProtectionTestPolicy());
+	const store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	store.write(samplePreferences());
 	let raw = JSON.parse(readFileSync(preferencesPath(fixture), "utf8")) as Record<string, unknown>;
 	assert.equal(Object.prototype.hasOwnProperty.call(raw, "remoteReviewSettingsEnabled"), false,
@@ -728,7 +729,7 @@ test("the remote review opt-in is Off when absent, writes only an explicit On, a
 	assert.equal(store.read()?.remoteReviewSettingsEnabled, true);
 	store.close();
 
-	const reopened = openStore(fixture, createPeerProtectionTestPolicy());
+	const reopened = openStore(fixture, createPeerCoordinatorTestPolicy());
 	assert.equal(reopened.read()?.remoteReviewSettingsEnabled, true, "the explicit On survives a fresh handle");
 	const restarted = reopened.read();
 	assert.ok(restarted);
@@ -742,7 +743,7 @@ test("the remote review opt-in is Off when absent, writes only an explicit On, a
 
 test("a failed replacement never claims an unsaved flag change in memory", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const policy = createPeerProtectionTestPolicy();
+	const policy = createPeerCoordinatorTestPolicy();
 	const store = openStore(fixture, policy);
 	store.write(samplePreferences());
 	const committed = readFileSync(preferencesPath(fixture));
@@ -759,7 +760,7 @@ test("a failed replacement never claims an unsaved flag change in memory", (t) =
 
 test("caller-built values must carry every flag as a real boolean", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture, createPeerProtectionTestPolicy());
+	const store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	const withoutViewer: Record<string, unknown> = { ...samplePreferences() };
 	delete withoutViewer.viewerNativeInputEnabled;
 	const withoutHistory: Record<string, unknown> = { ...samplePreferences() };
@@ -788,9 +789,9 @@ const NETWORK_OPT_INS = [
 test("the Network opt-ins default Off and are absent from defaults-only documents (#788)", (t) => {
 	for (const key of NETWORK_OPT_INS) assert.equal(DEFAULT_PEER_PREFERENCES[key], false, key);
 	const fixture = createAgentDirFixture(t);
-	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText(), createPeerProtectionTestPolicy());
+	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText(), createPeerCoordinatorTestPolicy());
 	const before = readFileSync(path);
-	const store = openStore(fixture, createPeerProtectionTestPolicy());
+	const store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	const read = store.read();
 	assert.ok(read);
 	for (const key of NETWORK_OPT_INS) assert.equal(read[key], false, `absent ${key} reads Off`);
@@ -804,7 +805,7 @@ test("the Network opt-ins default Off and are absent from defaults-only document
 
 test("each Network opt-in round trips independently as a sparse explicit On (#788)", (t) => {
 	const fixture = createAgentDirFixture(t);
-	let store = openStore(fixture, createPeerProtectionTestPolicy());
+	let store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	store.write(samplePreferences());
 	const baseline = readFileSync(preferencesPath(fixture));
 	for (const key of NETWORK_OPT_INS) {
@@ -818,7 +819,7 @@ test("each Network opt-in round trips independently as a sparse explicit On (#78
 		}
 		assert.equal(Object.prototype.hasOwnProperty.call(raw, "remoteReviewSettingsEnabled"), false);
 		store.close();
-		const reopened = openStore(fixture, createPeerProtectionTestPolicy());
+		const reopened = openStore(fixture, createPeerCoordinatorTestPolicy());
 		const restarted = reopened.read();
 		assert.ok(restarted);
 		assert.equal(restarted[key], true, `${key} On survives a fresh handle`);
@@ -828,17 +829,17 @@ test("each Network opt-in round trips independently as a sparse explicit On (#78
 		assert.equal(Object.prototype.hasOwnProperty.call(raw, key), false, `${key} Off returns to the sparse shape`);
 		assert.deepEqual(readFileSync(preferencesPath(fixture)), baseline, "all Off is byte-identical to before");
 		reopened.close();
-		store = openStore(fixture, createPeerProtectionTestPolicy());
+		store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	}
 	store.close();
 });
 
 test("all three Network opt-ins On round trip together (#788)", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture, createPeerProtectionTestPolicy());
+	const store = openStore(fixture, createPeerCoordinatorTestPolicy());
 	store.write({ ...samplePreferences(), bidirectionalSyncEnabled: true, relayHostsEnabled: true, allowHostRelay: true });
 	store.close();
-	const reopened = openStore(fixture, createPeerProtectionTestPolicy());
+	const reopened = openStore(fixture, createPeerCoordinatorTestPolicy());
 	const read = reopened.read();
 	assert.ok(read);
 	assert.deepEqual([read.bidirectionalSyncEnabled, read.relayHostsEnabled, read.allowHostRelay], [true, true, true]);
@@ -895,9 +896,9 @@ test("the inter-session communication opt-in mirrors allowHostRelay: Off by defa
 		if (process.platform === "win32") writeFileSync(badPath, text);
 		else badPath = writeRawDocument(bad, text);
 		const before = readFileSync(badPath);
-		const badPolicy = createPeerProtectionTestPolicy();
+		const badPolicy = createPeerCoordinatorTestPolicy();
 		assert.throws(() => openStore(bad, badPolicy).close(), unavailableRefusal, JSON.stringify(value));
-		assertNativeChecksPassedBeforeDataRefusal(badPolicy, bad, badPath);
+		assertChecksPassedBeforeDataRefusal(badPolicy, bad, badPath);
 		assert.deepEqual(readFileSync(badPath), before);
 	}
 });
@@ -930,12 +931,12 @@ test("a document with a malformed Network opt-in is refused untouched (#788)", (
 			if (shared !== undefined) writeFileSync(path, text);
 			else path = writeRawDocument(fixture, text);
 			const before = readFileSync(path);
-			const policy = createPeerProtectionTestPolicy();
+			const policy = createPeerCoordinatorTestPolicy();
 			assert.throws(() => {
 				const store = openStore(fixture, policy);
 				store.close();
 			}, unavailableRefusal, `${key} ${JSON.stringify(value)}`);
-			assertNativeChecksPassedBeforeDataRefusal(policy, fixture, path);
+			assertChecksPassedBeforeDataRefusal(policy, fixture, path);
 			assert.deepEqual(readFileSync(path), before);
 		}
 	}

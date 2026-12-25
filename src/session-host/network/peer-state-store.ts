@@ -877,7 +877,7 @@ class PeerStateManager implements PeerStateStore {
 				const directoryIdentity = this.peersReceipt;
 				const destinationIdentity = this.stateReceipt;
 				if (directoryIdentity === undefined || destinationIdentity === undefined
-					|| !windowsNativeReplaceExistingFile({
+					|| !(this.permissions.replaceExistingFile ?? windowsNativeReplaceExistingFile)({
 						directory: this.peersDir,
 						directoryIdentity,
 						sourceName: temporaryName,

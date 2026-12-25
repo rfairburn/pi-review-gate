@@ -18,6 +18,7 @@ import {
 } from "../src/session-host/instances";
 import type { PreparedProfile, ProfilePreparer } from "../src/session-host/profiles";
 import { createLocalOwningHostService, type OwningHostManager } from "../src/session-host/owning-host-service";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Per-session viewer geometry for the owning session host (issue #474).
@@ -241,7 +242,7 @@ async function fixture(options: { cols?: number; rows?: number } = {}): Promise<
       return { cols: frame.cols, rows: frame.rows };
     },
     close: async () => {
-      await manager.dispose();
+      await disposeInstanceManager(manager);
       rmSync(root, { recursive: true, force: true });
     },
   };
@@ -462,7 +463,7 @@ test("disposal drops every viewer fact and refuses further viewer work", async (
     const viewer = owner.service.openViewer();
     assert.ok(viewer);
     owner.service.updateViewer(viewer.viewerId, { sessionId: row, cols: 88, rows: 28 });
-    await owner.manager.dispose();
+    await disposeInstanceManager(owner.manager);
     assert.equal(owner.service.readViewer(viewer.viewerId), undefined);
     assert.deepEqual(owner.service.updateViewer(viewer.viewerId, { sessionId: row }), { applied: false, reason: "disposed" });
     assert.equal(owner.service.openViewer(), undefined);

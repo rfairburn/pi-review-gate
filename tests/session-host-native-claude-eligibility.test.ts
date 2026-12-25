@@ -582,68 +582,64 @@ function assertOperationEvidence(payload: string, op: (typeof OPERATIONS)[number
   assert.ok(call.includes(target), `${label}: the reviewer sees the target/effect path ${target}`);
 }
 
-for (const mode of MODES) {
-  for (const op of OPERATIONS) {
-    const slug = `${mode.toolsOnly ? "t" : "w"}-${op.name.split(" ")[0]}`;
+// One row per mode carries all three operations: opening a row costs far more
+// than the calls inside it, and each operation still has its own turn, targets,
+// and exact review counts, first as initial work and then after that pass.
+async function outsideOperationsAreReviewed(mode: (typeof MODES)[number]): Promise<void> {
+  const row = await openRow(mode.toolsOnly ? "ops-t" : "ops-w", { toolsOnly: mode.toolsOnly });
+  try {
+    const notes = path.join(row.workspace, "notes.txt");
+    let reviews = 0;
+    // Reads alone never trigger.
+    assert.deepEqual(await row.prompt("prompt_reads-1", "Look around only."), {});
+    await row.tool("prompt_reads-1", read("toolu_read_only", notes, "before\n"));
+    await row.tool("prompt_reads-1", { id: "toolu_grep_only", name: "Grep", input: { pattern: "before", path: row.workspace },
+      response: { mode: "files_with_matches", filenames: [notes], numFiles: 1 } });
+    assertNoReview(await row.stop("prompt_reads-1", "Only looked.", false), "reads alone");
+    assert.equal(row.payloads().length, reviews, "reads alone earned no review");
 
-    test(`#754 ${mode.name}: an initial ${op.name} is reviewed with its operation and target; reads alone are not`, { timeout: 180_000 }, async () => {
-      const row = await openRow(`${slug}-init`, { toolsOnly: mode.toolsOnly });
-      try {
-        const notes = path.join(row.workspace, "notes.txt");
-        // Reads alone never trigger.
-        assert.deepEqual(await row.prompt("prompt_reads-1", "Look around only."), {});
-        await row.tool("prompt_reads-1", read("toolu_read_only", notes, "before\n"));
-        await row.tool("prompt_reads-1", { id: "toolu_grep_only", name: "Grep", input: { pattern: "before", path: row.workspace },
-          response: { mode: "files_with_matches", filenames: [notes], numFiles: 1 } });
-        assertNoReview(await row.stop("prompt_reads-1", "Only looked.", false), "reads alone");
-        assert.equal(row.payloads().length, 0, "reads alone earned no review");
+    for (const [index, op] of OPERATIONS.entries()) {
+      const prompt = `prompt_op${index}-1`;
+      const review = async (phase: string, active: boolean): Promise<void> => {
+        const id = `toolu_op${index}_${phase}`;
+        const target = path.join(row.outside, `op${index}-${phase}-target.log`);
+        await row.tool(prompt, op.perform(row, id, target));
+        assertPassed(await row.stop(prompt, "Recorded the status.", active), `${phase} ${op.name}`);
+        reviews += 1;
+        assert.equal(row.payloads().length, reviews, `${phase} ${op.name} earned exactly one review`);
+        assertOperationEvidence(row.payloads().at(-1)!, op, id, target, `${phase} ${op.name}`);
+      };
+      // Initial: the only effect is outside the reviewed workspace.
+      assert.deepEqual(await row.prompt(prompt, "Record the status outside the workspace."), {});
+      await review("initial", false);
+      // The response turn after that pass: a read, then the same kind of effect.
+      await row.tool(prompt, read(`toolu_op${index}_read`, notes, "before\n"));
+      await review("after-pass", true);
+      // A read-only confirmation adds nothing.
+      await row.tool(prompt, read(`toolu_op${index}_final`, notes, "before\n"));
+      assertNoReview(await row.stop(prompt, "Confirmed.", true), `a read-only confirmation after ${op.name}`);
+      assert.equal(row.payloads().length, reviews, "reads after the pass earned nothing");
+    }
 
-        // Initial: the only effect is outside the reviewed workspace.
-        const target = path.join(row.outside, "initial-target.log");
-        assert.deepEqual(await row.prompt("prompt_op-1", "Record the status outside the workspace."), {});
-        await row.tool("prompt_op-1", op.perform(row, "toolu_initial_op", target));
-        assertPassed(await row.stop("prompt_op-1", "Done.", false), `initial ${op.name}`);
-        assert.equal(row.payloads().length, 1, `initial ${op.name} earned exactly one review`);
-        assertOperationEvidence(row.payloads()[0]!, op, "toolu_initial_op", target, `initial ${op.name}`);
-
-        // A read-only confirmation after that pass adds nothing.
-        await row.tool("prompt_op-1", read("toolu_read_final", notes, "before\n"));
-        assertNoReview(await row.stop("prompt_op-1", "Confirmed.", true), "a read-only confirmation");
-        assert.equal(row.payloads().length, 1, "reads after the pass earned nothing");
-      } finally {
-        await row.dispose();
-      }
-    });
-
-    test(`#754 ${mode.name}: after a pass, ${op.name} is reviewed with its operation and target`, { timeout: 180_000 }, async () => {
-      const row = await openRow(`${slug}-after`, { toolsOnly: mode.toolsOnly });
-      try {
-        const notes = path.join(row.workspace, "notes.txt");
-        // The pass comes from an ordinary in-workspace edit, so this phase is
-        // measured independently of the initial outside-only case.
-        assert.deepEqual(await row.prompt("prompt_after-1", "Change notes.txt, then record the status."), {});
-        fs.writeFileSync(notes, "after\n");
-        await row.tool("prompt_after-1", edit("toolu_after_edit", notes, "before", "after"));
-        assertPassed(await row.stop("prompt_after-1", "Changed notes.txt.", false), "the in-workspace edit");
-        assert.equal(row.payloads().length, 1, "the edit earned exactly one review");
-
-        // The response turn after that pass: reads, then the outside-only effect.
-        const target = path.join(row.outside, "after-pass-target.log");
-        await row.tool("prompt_after-1", read("toolu_read_after", notes, "after\n"));
-        await row.tool("prompt_after-1", op.perform(row, "toolu_after_pass_op", target));
-        assertPassed(await row.stop("prompt_after-1", "Also recorded the status.", true), `after-pass ${op.name}`);
-        assert.equal(row.payloads().length, 2, `after-pass ${op.name} earned exactly one new review`);
-        assertOperationEvidence(row.payloads()[1]!, op, "toolu_after_pass_op", target, `after-pass ${op.name}`);
-
-        await row.tool("prompt_after-1", read("toolu_read_final", notes, "after\n"));
-        assertNoReview(await row.stop("prompt_after-1", "Confirmed.", true), "a read-only confirmation");
-        assert.equal(row.payloads().length, 2, "reads after the second pass earned nothing");
-      } finally {
-        await row.dispose();
-      }
-    });
+    // An outside-only effect also counts after a pass earned by an ordinary
+    // in-workspace edit.
+    const op = OPERATIONS[0];
+    const target = path.join(row.outside, "after-edit-target.log");
+    assert.deepEqual(await row.prompt("prompt_edit-1", "Change notes.txt, then record the status."), {});
+    fs.writeFileSync(notes, "after\n");
+    await row.tool("prompt_edit-1", edit("toolu_edit", notes, "before", "after"));
+    assertPassed(await row.stop("prompt_edit-1", "Changed notes.txt.", false), "the in-workspace edit");
+    await row.tool("prompt_edit-1", op.perform(row, "toolu_after_edit", target));
+    assertPassed(await row.stop("prompt_edit-1", "Also recorded the status.", true), "an outside effect after the edit's pass");
+    assert.equal(row.payloads().length, reviews + 2, "the edit and the outside effect each earned one review");
+    assertOperationEvidence(row.payloads().at(-1)!, op, "toolu_after_edit", target, "after the edit's pass");
+  } finally {
+    await row.dispose();
   }
 }
+
+test("#754 workspace: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not", { timeout: 180_000 }, () => outsideOperationsAreReviewed(MODES[0]));
+test("#754 Tools only: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not", { timeout: 180_000 }, () => outsideOperationsAreReviewed(MODES[1]));
 
 // ---------------------------------------------------------------------------
 // #754: unknown commands with and without a delta, missing observations, and

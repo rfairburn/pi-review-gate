@@ -1374,6 +1374,21 @@ jobs:
           node --test
           --test-name-pattern="^worker lifecycle rejection while the task-start manifest write is held is owned before the intervening await$"
           dist-test/tests/wave-controller-early-rejection.test.js
+      # #1182: one ordinary wave with native Git, worktrees and cleanup.
+      - name: Windows ordinary wave (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^an ordinary wave bounds concurrency, refills slots, integrates in declared order, and leaves the source alone$"
+          dist-test/tests/wave-controller.test.js
+      # #1182: outside-only operations through the real hosted hook relay.
+      - name: Windows Claude outside-only operation eligibility (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^#754 workspace: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not$"
+          --test-name-pattern="^#754 Tools only: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not$"
+          dist-test/tests/session-host-native-claude-eligibility.test.js
       # #833: the web-network DDGS fixture compares process.platform, and on
       # win32 it admits its POSIX fake Python through the host Node executable
       # at the CommonJS spawn seam, so the real child's packaged-bridge argv,

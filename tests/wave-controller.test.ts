@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -317,54 +317,6 @@ externalAgents: {
 }
 
 /**
- * Build a ReviewGateConfig with a slow executor (5s delay) for abort testing.
- */
-function makeConfigWithSlowExecutor(): ReviewGateConfig {
-  return {
-enabled: false,
-modeCycleShortcut: "alt+m",
-operatingMode: "orchestrate",
-reviewerTimeoutMs: 600_000,
-executorTimeoutMs: 1_800_000,
-maxCorrectionCycles: 0,
-implementationGuidanceAfterCorrectionAttempts: 1,
-maxPatchBytes: 200_000,
-maxFileBytes: 1_048_576,
-maxSnapshotBytes: 52_428_800,
-retainBundles: "never",
-execution: {
-      workerResources: { "default": { selection: { source: "external", id: "fake-slow" }, maxConcurrent: 4 } },
-        routes: { execute: [{ resourceId: "default" }], research: [] },
-    },
-externalAgents: {
-  "fake-slow": {
-    adapter: "run-as-binary",
-    command: process.execPath,
-    args: [],
-    execution: {
-      args: [
-        "-e",
-        [
-          "process.stdin.resume();",
-          "process.stdin.on('data',()=>{});",
-          "process.stdin.on('end',()=>{",
-          "  setTimeout(()=>{",
-          '    process.stdout.write(JSON.stringify({type:"session",sessionId:"fake"})+"\\n");',
-          '    process.stdout.write(JSON.stringify({type:"assistant",text:"Done."})+"\\n");',
-          "    process.exit(0);",
-          "  }, 5000);",
-          "});",
-        ].join(""),
-      ],
-      timeoutMs: TEST_EXECUTOR_TIMEOUT_MS,
-      protocol: "pi-review-executor-jsonl-v1",
-    }
-  }
-},
-  };
-}
-
-/**
  * Build a ReviewGateConfig with a file-gated fake executor for deterministic
  * in-flight synchronization. Each spawned executor signals readiness by
  * writing <gateDir>/ready-<taskId> (taskId derived from the worktree directory
@@ -476,29 +428,6 @@ externalAgents: {
 
 // ── maxWorkers validation ────────────────────────────────────────────────────
 
-test("maxWorkers defaults to 4", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-default",
-    });
-    assert.equal(result.waveId, "wc-default");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
 test("maxWorkers rejects 0", async () => {
   await assert.rejects(
     async () => executeWave({
@@ -535,54 +464,6 @@ test("maxWorkers rejects non-integer", async () => {
   );
 });
 
-test("maxWorkers accepts 1", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      maxWorkers: 1,
-      artifactDir,
-      waveId: "wc-1",
-    });
-    assert.equal(result.waveId, "wc-1");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
-test("maxWorkers accepts 128", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      maxWorkers: 128,
-      artifactDir,
-      waveId: "wc-128",
-    });
-    assert.equal(result.waveId, "wc-128");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
 test("rejects empty tasks", async () => {
   await assert.rejects(
     async () => executeWave({
@@ -594,67 +475,84 @@ test("rejects empty tasks", async () => {
   );
 });
 
-// ── deterministic task IDs ───────────────────────────────────────────────────
-
-test("generates deterministic task IDs in declared order", async () => {
+/**
+ * One ordinary successful wave, observed from every side. Each fact below used
+ * to build its own repository and run its own wave. Three tasks over two
+ * workers is the smallest wave that has to refill a slot.
+ */
+test("an ordinary wave bounds concurrency, refills slots, integrates in declared order, and leaves the source alone", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
   await git(["init", "--quiet"], sourceDir);
   await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
   await git(["add", "."], sourceDir);
   await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  const originalHead = await git(["rev-parse", "HEAD"], sourceDir);
+  const originalIndex = await git(["ls-files", "--stage"], sourceDir);
+
+  const titles = ["First", "Second", "Third"];
+  const updates: WaveProgressUpdate[] = [];
+  const started = new Set<string>();
+  const active = new Set<string>();
+  let maxActive = 0;
 
   try {
     const result = await executeWave({
       cwd: sourceDir,
-      tasks: [
-        { title: "First", instructions: "noop", acceptanceCriteria: [] },
-        { title: "Second", instructions: "noop", acceptanceCriteria: [] },
-        { title: "Third", instructions: "noop", acceptanceCriteria: [] },
-      ],
+      tasks: titles.map((title) => ({ title, instructions: "noop", acceptanceCriteria: [] })),
       config: makeConfigWithWritingExecutor(),
+      scopedModels: ["openai/gpt-4", "anthropic/claude-3.5"],
+      maxWorkers: 2,
       artifactDir,
-      waveId: "wc-ids",
+      waveId: "wc-ordinary",
+      onProgress: (update) => {
+        updates.push(update);
+        const id = update.subtask?.subtaskId;
+        if (!id) return;
+        if (update.subtask?.phase === "executing") {
+          started.add(id);
+          active.add(id);
+          maxActive = Math.max(maxActive, active.size);
+        } else if (update.subtask?.phase === "completing") {
+          active.delete(id);
+        }
+      },
     });
+    // Read before any awaited diagnostics, so late progress cannot change it.
+    const startedCount = started.size;
+    const failures = await describeTaskFailures(result);
 
-    assert.equal(result.taskResults.length, 3);
-    assert.equal(result.taskResults[0].taskId, "task-0");
-    assert.equal(result.taskResults[0].title, "First");
-    assert.equal(result.taskResults[1].taskId, "task-1");
-    assert.equal(result.taskResults[1].title, "Second");
-    assert.equal(result.taskResults[2].taskId, "task-2");
-    assert.equal(result.taskResults[2].title, "Third");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
+    // Results: structured, with deterministic ids in declared order.
+    assert.equal(result.waveId, "wc-ordinary");
+    assert.ok(result.waveRoot);
+    assert.equal(typeof result.phase, "string");
+    assert.deepEqual(result.taskResults.map((task) => [task.taskId, task.title]),
+      titles.map((title, index) => [`task-${index}`, title]), `ordered results${failures}`);
+    for (const task of result.taskResults) {
+      assert.ok(task.status === "completed_unreviewed" || task.status === "accepted",
+        `Expected eligible status, got ${task.status}${failures}`);
+      assert.ok(task.acceptedCommitSha, `Expected acceptedCommitSha for ${task.taskId}`);
+      assert.ok((await stat(join(result.waveRoot, "artifacts", task.taskId))).isDirectory(),
+        `${task.taskId} has its own artifact root`);
+    }
 
-// ── wave manifest ────────────────────────────────────────────────────────────
+    // Scheduling: the third task had to take over a settled worker's slot.
+    assert.equal(startedCount, 3, `every task started executing${failures}`);
+    assert.ok(maxActive <= 2, `observed concurrency ${maxActive} exceeded maxWorkers 2`);
 
-test("writes atomic wave manifest with provenance and phase", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    // Integration follows the declared order (git log prints newest first).
+    assert.equal(result.integration?.status, "integrated");
+    const log = await gitInRepo(
+      ["log", "--format=%s", "refs/pi-review-gate/waves/wc-ordinary/integrated"],
+      join(result.waveRoot, "wave-repo.git"),
+    );
+    assert.deepEqual(log.split("\n").filter((subject) => titles.includes(subject)).reverse(), titles);
 
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-manifest",
-    });
-
-    const manifestPath = join(result.waveRoot, "wave-manifest.json");
-    const manifestData = JSON.parse(await readFile(manifestPath, "utf8"));
-
+    // Manifest: provenance of the one shared capture, and no temporaries left.
+    const manifestData = JSON.parse(await readFile(join(result.waveRoot, "wave-manifest.json"), "utf8"));
     assert.equal(manifestData.version, 1);
     assert.ok(Number.isInteger(manifestData.revision) && manifestData.revision > 0);
-    assert.equal(manifestData.waveId, "wc-manifest");
+    assert.equal(manifestData.waveId, "wc-ordinary");
     assert.ok(["completed", "aborted"].includes(manifestData.phase));
     assert.ok(manifestData.baseCommit);
     assert.ok(manifestData.baseRef);
@@ -664,14 +562,31 @@ test("writes atomic wave manifest with provenance and phase", async () => {
     assert.equal(manifestData.includesUntracked, true);
     assert.equal(manifestData.excludesIgnored, true);
     assert.ok(typeof manifestData.totalBytes === "number");
-    assert.equal(manifestData.tasks.length, 1);
-    assert.equal(manifestData.tasks[0].taskId, "task-0");
-    assert.deepEqual(manifestData.tasks[0].task, {
-      title: "Test",
-      instructions: "noop",
-      acceptanceCriteria: [],
-    });
+    assert.deepEqual(manifestData.tasks.map((task: { taskId: string; task: unknown }) => [task.taskId, task.task]),
+      titles.map((title, index) => [`task-${index}`, { title, instructions: "noop", acceptanceCriteria: [] }]));
     assert.ok(manifestData.updatedAt);
+    assert.deepEqual((await readdir(result.waveRoot)).filter((entry) => entry.startsWith("wave-manifest.json.tmp")), []);
+
+    // Progress: phases, the full set of counts, and executor details.
+    const phases = updates.map((update) => update.phase);
+    assert.ok(phases.includes("capturing"), "Should emit capturing phase");
+    assert.ok(phases.includes("working"), "Should emit working phase");
+    const counts = updates.find((update) => update.counts)?.counts;
+    assert.ok(counts, "Should have at least one update with counts");
+    for (const field of ["queued", "running", "reviewing", "correcting", "completed", "accepted", "failed"]) {
+      assert.ok(field in counts, `Counts should include ${field} field`);
+    }
+    assert.ok(updates.some((update) => update.taskStatuses?.some((task) =>
+      task.executorAdapter || task.executorModel || task.reviewCycle !== undefined)),
+      "Task statuses should include executor info");
+
+    // Clean worktrees are gone, and the source index and HEAD are untouched.
+    assert.deepEqual(await readdir(join(result.waveRoot, "workers")).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }), []);
+    assert.equal(await git(["rev-parse", "HEAD"], sourceDir), originalHead);
+    assert.equal(await git(["ls-files", "--stage"], sourceDir), originalIndex);
   } finally {
     await rm(artifactDir, { recursive: true, force: true });
     await rm(sourceDir, { recursive: true, force: true });
@@ -809,38 +724,6 @@ test("abort signal passed to workers prevents integration/landing", async () => 
   await rm(sourceDir, { recursive: true, force: true });
 });
 
-// ── progress callback ────────────────────────────────────────────────────────
-
-test("emits progress updates via callback", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  const updates: WaveProgressUpdate[] = [];
-
-  try {
-    await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-progress",
-      onProgress: (update) => updates.push(update),
-    });
-
-    assert.ok(updates.length > 0, "Should emit at least one progress update");
-    const phases = updates.map((u) => u.phase);
-    assert.ok(phases.includes("capturing"), "Should emit capturing phase");
-    assert.ok(phases.includes("working"), "Should emit working phase");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
 // ── integration policy: all-or-nothing default ───────────────────────────────
 
 test("reviewer milestones reach execution activity updates", async () => {
@@ -908,6 +791,7 @@ test("default all-or-nothing: failed worker blocks integration", async () => {
         { title: "T2", instructions: "noop", acceptanceCriteria: [] },
       ],
       config: makeConfigWithFailingExecutor(),
+      maxWorkers: 128, // The highest accepted value.
       artifactDir,
       waveId: "wc-aon",
     });
@@ -931,89 +815,7 @@ test("default all-or-nothing: failed worker blocks integration", async () => {
   }
 });
 
-// ── worker eligibility ───────────────────────────────────────────────────────
-
-test("accepted and completed_unreviewed workers are eligible for integration", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [
-        { title: "T1", instructions: "noop", acceptanceCriteria: [] },
-        { title: "T2", instructions: "noop", acceptanceCriteria: [] },
-      ],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-eligible",
-    });
-
-    assert.equal(result.taskResults.length, 2);
-    // With review disabled and changes made, workers should be completed_unreviewed.
-    const eligibleFailures = await describeTaskFailures(result);
-    for (const tr of result.taskResults) {
-      assert.ok(
-        tr.status === "completed_unreviewed" || tr.status === "accepted",
-        `Expected eligible status, got ${tr.status}${eligibleFailures}`,
-      );
-      assert.ok(tr.acceptedCommitSha, `Expected acceptedCommitSha for ${tr.taskId}`);
-    }
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
 // ── concurrency bound ────────────────────────────────────────────────────────
-
-test("observed concurrency never exceeds maxWorkers", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  const activeTasks = new Set<string>();
-  let maxActive = 0;
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [
-        { title: "T1", instructions: "noop", acceptanceCriteria: [] },
-        { title: "T2", instructions: "noop", acceptanceCriteria: [] },
-        { title: "T3", instructions: "noop", acceptanceCriteria: [] },
-        { title: "T4", instructions: "noop", acceptanceCriteria: [] },
-      ],
-      config: makeConfigWithSlowExecutor(),
-      maxWorkers: 2,
-      artifactDir,
-      waveId: "wc-concurrency",
-      onProgress: (update) => {
-        const subtaskId = update.subtask?.subtaskId;
-        if (!subtaskId) return;
-        if (update.subtask?.phase === "executing") {
-          activeTasks.add(subtaskId);
-          maxActive = Math.max(maxActive, activeTasks.size);
-        } else if (update.subtask?.phase === "completing") {
-          activeTasks.delete(subtaskId);
-        }
-      },
-    });
-
-    assert.equal(result.taskResults.length, 4);
-    assert.ok(maxActive <= 2, `observed concurrency ${maxActive} exceeded maxWorkers 2`);
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
 
 test("fresh workers overflow through the ordered executor pool by per-model capacity", async () => {
   const artifactDir = await mkTmp("pi-wc-pool-art-");
@@ -1085,255 +887,7 @@ test("fresh workers overflow through the ordered executor pool by per-model capa
   }
 });
 
-// ── shared capture ───────────────────────────────────────────────────────────
-
-test("all workers share one immutable capture", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [
-        { title: "T1", instructions: "noop", acceptanceCriteria: [] },
-        { title: "T2", instructions: "noop", acceptanceCriteria: [] },
-      ],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-shared",
-    });
-
-    // All workers should have the same base commit.
-    const manifestPath = join(result.waveRoot, "wave-manifest.json");
-    const manifestData = JSON.parse(await readFile(manifestPath, "utf8"));
-    assert.ok(manifestData.baseCommit);
-    assert.ok(manifestData.baseRef);
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
-// ── isolated worktrees ───────────────────────────────────────────────────────
-
-test("workers have isolated worktrees and artifact roots", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [
-        { title: "T1", instructions: "noop", acceptanceCriteria: [] },
-        { title: "T2", instructions: "noop", acceptanceCriteria: [] },
-      ],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-isolated",
-    });
-
-    // Each worker should have its own artifact directory.
-    for (const tr of result.taskResults) {
-      const artifactPath = join(result.waveRoot, "artifacts", tr.taskId);
-      // The artifact directory should exist.
-      const stat = await import("node:fs/promises").then((m) => m.stat(artifactPath));
-      assert.ok(stat.isDirectory());
-    }
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
-// ── source never mutated ─────────────────────────────────────────────────────
-
-test("source index and HEAD are never altered by Git operations", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  const originalHead = await git(["rev-parse", "HEAD"], sourceDir);
-
-  try {
-    await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-source",
-    });
-
-    // Source HEAD should be unchanged.
-    const currentHead = await git(["rev-parse", "HEAD"], sourceDir);
-    assert.equal(currentHead, originalHead);
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
-// ── clean worktree cleanup ───────────────────────────────────────────────────
-
-test("clean worktrees are removed conservatively", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-cleanup",
-    });
-
-    // After the wave completes, worker worktrees should be cleaned up.
-    // The workers directory should be empty or removed.
-    const workersDir = join(result.waveRoot, "workers");
-    try {
-      const entries = await import("node:fs/promises").then((m) => m.readdir(workersDir));
-      // Clean worktrees should have been removed.
-      assert.ok(entries.length === 0, "Clean worktrees should be removed");
-    } catch {
-      // Directory doesn't exist — that's fine, it was cleaned up.
-    }
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
-// ── structured results ───────────────────────────────────────────────────────
-
-test("returns structured results with waveId, waveRoot, phase, and taskResults", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  let waveRoot = "";
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-structured",
-    });
-
-    waveRoot = result.waveRoot;
-    assert.ok(result.waveId);
-    assert.ok(result.waveRoot);
-    assert.ok(typeof result.phase === "string");
-    assert.ok(Array.isArray(result.taskResults));
-    assert.ok(result.taskResults.length >= 1);
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
-// ── manifest collision safety ────────────────────────────────────────────────
-
-test("manifest uses collision-safe temp files", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-collision",
-    });
-
-    // Verify no temp files remain.
-    const entries = await import("node:fs/promises").then((m) => m.readdir(result.waveRoot));
-    const tempFiles = entries.filter((e) => e.startsWith("wave-manifest.json.tmp"));
-    assert.equal(tempFiles.length, 0, "No temp manifest files should remain");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
 // ── integration order ────────────────────────────────────────────────────────
-
-test("eligible workers integrate in original declared order", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [
-        { title: "First", instructions: "noop", acceptanceCriteria: [] },
-        { title: "Second", instructions: "noop", acceptanceCriteria: [] },
-        { title: "Third", instructions: "noop", acceptanceCriteria: [] },
-      ],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-order",
-    });
-
-    // Task results should be in declared order.
-    assert.equal(result.taskResults[0].taskId, "task-0");
-    assert.equal(result.taskResults[0].title, "First");
-    assert.equal(result.taskResults[1].taskId, "task-1");
-    assert.equal(result.taskResults[1].title, "Second");
-    assert.equal(result.taskResults[2].taskId, "task-2");
-    assert.equal(result.taskResults[2].title, "Third");
-
-    // Verify integration was attempted and check commit order in integrated history.
-    assert.ok(result.integration, "Integration should have been attempted");
-    assert.equal(result.integration.status, "integrated");
-
-    // Check the integrated ref history order.
-    // git log outputs newest first, so reverse to get chronological order.
-    const repoPath = join(result.waveRoot, "wave-repo.git");
-    const log = await gitInRepo(
-      ["log", "--format=%s", "refs/pi-review-gate/waves/wc-order/integrated"],
-      repoPath,
-    );
-    const subjects = log.split("\n").filter(Boolean).reverse();
-    const firstIdx = subjects.indexOf("First");
-    const secondIdx = subjects.indexOf("Second");
-    const thirdIdx = subjects.indexOf("Third");
-    assert.ok(
-      firstIdx >= 0 && secondIdx > firstIdx && thirdIdx > secondIdx,
-      `integrated history order wrong: ${subjects.join(" -> ")}`,
-    );
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
 
 test("no_changes contributes no commit and integration is no_changes", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
@@ -1348,6 +902,7 @@ test("no_changes contributes no commit and integration is no_changes", async () 
       cwd: sourceDir,
       tasks: [{ title: "Noop", instructions: "noop", acceptanceCriteria: [] }],
       config: makeConfigWithNoopExecutor(),
+      maxWorkers: 1, // The lowest accepted value.
       artifactDir,
       waveId: "wc-nochange",
     });
@@ -1431,96 +986,6 @@ test("unstarted tasks are reported as cancelled, not no_changes", async () => {
 
   await rm(artifactDir, { recursive: true, force: true });
   await rm(sourceDir, { recursive: true, force: true });
-});
-
-// ── scheduler refill ─────────────────────────────────────────────────────────
-
-test("scheduler refills slots immediately as workers settle", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  // Track which unique workers started executing.
-  const startedTasks = new Set<string>();
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [
-        { title: "T1", instructions: "noop", acceptanceCriteria: [] },
-        { title: "T2", instructions: "noop", acceptanceCriteria: [] },
-        { title: "T3", instructions: "noop", acceptanceCriteria: [] },
-        { title: "T4", instructions: "noop", acceptanceCriteria: [] },
-      ],
-      config: makeConfigWithWritingExecutor(),
-      maxWorkers: 2,
-      artifactDir,
-      waveId: "wc-refill",
-      onProgress: (update) => {
-        if (update.subtask?.phase === "executing" && update.subtask.subtaskId) {
-          startedTasks.add(update.subtask.subtaskId);
-        }
-      },
-    });
-
-    // Capture both observed counts synchronously, immediately after the wave
-    // settled and before any awaiting diagnostic I/O. Late scheduler progress
-    // delivered while diagnostics read operation records must never be able to
-    // turn an observed 3 into a passing 4.
-    const refillResultCount = result.taskResults.length;
-    const refillStartedCount = startedTasks.size;
-    const refillCountsHold = refillResultCount === 4 && refillStartedCount === 4;
-
-    // Only the failing path pays for diagnostics, and it reports against the
-    // counts captured above: the assertion still fails on the originally
-    // observed numbers even if more progress arrives during the reads. When all
-    // tasks settled to an eligible status the helper has nothing to add, so the
-    // captured counts are always included.
-    const refillFailures = refillCountsHold
-      ? ""
-      : ` (observed results=${refillResultCount}, started=${refillStartedCount})` +
-        (await describeTaskFailures(result));
-
-    assert.equal(refillResultCount, 4, `Expected 4 task results${refillFailures}`);
-    // With maxWorkers: 2 and 4 tasks, the first 2 should start, then as they
-    // settle the remaining 2 should start. The key is that all 4 complete.
-    assert.equal(refillStartedCount, 4, `All 4 tasks should have started executing${refillFailures}`);
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
-// ── scopedModels forwarding ──────────────────────────────────────────────────
-
-test("scopedModels are forwarded to WaveControllerInput", async () => {
-  const artifactDir = await mkTmp("pi-wc-art-");
-  const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  try {
-    const result = await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      scopedModels: ["openai/gpt-4", "anthropic/claude-3.5"],
-      artifactDir,
-      waveId: "wc-scoped",
-    });
-
-    // The wave should complete successfully with scopedModels passed through.
-    assert.ok(result.waveId);
-    assert.equal(result.taskResults.length, 1);
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
 });
 
 // ── SEMANTICS FIX: abort after integration/planning ─────────────────────────
@@ -1896,84 +1361,3 @@ test("in-flight manifest shows truthful statuses: queued/starting, not cancelled
   }
 });
 
-// ── Progress counts include correcting/completed ─────────────────────────────
-
-test("progress counts include correcting and completed fields", async () => {
-  const artifactDir = await mkTmp("pi-wc-progress-counts-");
-  const sourceDir = await mkTmp("pi-wc-progress-counts-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  const updates: Array<{ counts?: Record<string, number> }> = [];
-
-  try {
-    await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-progress-counts",
-      onProgress: (update) => {
-        if (update.counts) {
-          updates.push({ counts: update.counts });
-        }
-      },
-    });
-
-    // Find an update with counts.
-    const countUpdate = updates.find((u) => u.counts);
-    assert.ok(countUpdate, "Should have at least one update with counts");
-    const counts = countUpdate.counts!;
-    // Verify the new fields exist.
-    assert.ok("correcting" in counts, "Counts should include correcting field");
-    assert.ok("completed" in counts, "Counts should include completed field");
-    assert.ok("queued" in counts, "Counts should include queued field");
-    assert.ok("running" in counts, "Counts should include running field");
-    assert.ok("reviewing" in counts, "Counts should include reviewing field");
-    assert.ok("accepted" in counts, "Counts should include accepted field");
-    assert.ok("failed" in counts, "Counts should include failed field");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});
-
-// ── Per-task status includes executor/model info ─────────────────────────────
-
-test("per-task status includes executor adapter and model when available", async () => {
-  const artifactDir = await mkTmp("pi-wc-task-status-");
-  const sourceDir = await mkTmp("pi-wc-task-status-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
-
-  let hasTaskStatusesWithExecutor = false;
-
-  try {
-    await executeWave({
-      cwd: sourceDir,
-      tasks: [{ title: "Test", instructions: "noop", acceptanceCriteria: [] }],
-      config: makeConfigWithWritingExecutor(),
-      artifactDir,
-      waveId: "wc-task-status",
-      onProgress: (update) => {
-        if (update.taskStatuses?.length) {
-          for (const ts of update.taskStatuses) {
-            if (ts.executorAdapter || ts.executorModel || ts.reviewCycle !== undefined) {
-              hasTaskStatusesWithExecutor = true;
-            }
-          }
-        }
-      },
-    });
-
-    // The task statuses should include executor info when available.
-    assert.ok(hasTaskStatusesWithExecutor, "Task statuses should include executor info");
-  } finally {
-    await rm(artifactDir, { recursive: true, force: true });
-    await rm(sourceDir, { recursive: true, force: true });
-  }
-});

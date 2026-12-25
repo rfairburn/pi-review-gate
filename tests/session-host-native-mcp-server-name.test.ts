@@ -47,6 +47,9 @@ import {
   readOrCreateNativeMcpServerName,
   type NativeMcpServerNameResult,
 } from "../src/session-host/native-mcp-server-name";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const POSIX = typeof process.getuid === "function";
 const ROOT_USER = POSIX && process.getuid?.() === 0;

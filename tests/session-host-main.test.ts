@@ -86,6 +86,9 @@ import {
   remoteRosterRow,
   remoteViewport,
 } from "./helpers/session-host-main-remote";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const DELETE = "\x1b[3~";
 const REMOVE_REFUSED_NOTICE = "Session not removed; it may be live, unconfirmed, or no longer available.";

@@ -38,6 +38,9 @@ import type {
 	TerminalDiagnosticsLogStatus,
 } from "../src/session-host/terminal-diagnostics";
 import { TerminalSurface } from "../src/session-host/terminal-surface";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const SCRATCH = join(process.cwd(), "node_modules", ".cache", "session-host-terminal-diagnostics-tests");
 const POSIX = process.platform !== "win32";

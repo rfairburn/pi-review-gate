@@ -8,6 +8,8 @@
  * support module tests/helpers/session-host-native-claude-attach-routing-store-windows-fixture.ts,
  * which documents the fixture contract.
  */
+// First: it must see the launch functions before the store's imports do.
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
 import assert from "node:assert/strict";
 import { closeSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 
@@ -39,6 +41,8 @@ import {
   daemonInbox,
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 import { trackedNativeTest as test } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
+
+shareWindowsAclHelper();
 
 test("real Windows: malformed, POSIX-shaped, foreign, tampered, or unprotected daemon inbox candidates refuse without writes", native, async (t) => {
   const root = await ownedRoot(t);

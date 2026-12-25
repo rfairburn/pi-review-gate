@@ -6,6 +6,9 @@ import { delimiter, dirname, isAbsolute, join } from "node:path";
 import nodeTest, { type TestContext } from "node:test";
 import { NODE_SECURITY_FLOOR_CASES, stableNodeMeetsSecurityFloor } from "./helpers/node-security-floor";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 interface ParsedArguments {
   help: boolean;

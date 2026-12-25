@@ -94,6 +94,9 @@ import { hostOwnershipPath, ROSTER_STORE_VERSION, sessionHostStateDir, writeRost
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { queuedTask } from "./managed-tool-fixtures";
 import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
+import { shareWindowsAclHelper, useOneShotAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const CONVERSATION = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const OTHER_CONVERSATION = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
@@ -663,6 +666,7 @@ function laneInput(root: Root, overrides: Partial<NativeManagedHostLaneInput> = 
 }
 
 test("the armed lane uses the broker, the persisted name, and the canonical early catalog; one hold per run dispatches Start and Inspect", async (t) => {
+  useOneShotAclHelper(t); // production's one process per check
   let drain: (() => Promise<unknown>) | undefined;
   let releasePrepare: (() => void) | undefined;
   // Cleanup opens the synthetic restore gate before draining, so a failed

@@ -178,6 +178,9 @@ import {
   type RosterCardEntry,
 } from "./helpers/session-host-native-roster-witness";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const PROVIDER_FIXTURE = join(process.cwd(), "tests", "fixtures", "session-host-native-provider.cjs");
 const JOB_FIXTURE = join(process.cwd(), "tests", "fixtures", "session-host-background-count-job.cjs");

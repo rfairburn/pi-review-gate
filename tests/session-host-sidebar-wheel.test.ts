@@ -57,6 +57,9 @@ import {
   parseRosterFrame,
   sidebarPaneLines,
 } from "./helpers/session-host-native-roster-witness";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const DOWN = "\x1b[B";
 const UP = "\x1b[A";

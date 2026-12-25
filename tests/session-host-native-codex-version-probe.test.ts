@@ -33,6 +33,9 @@ import {
 import type { NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
 import { NATIVE_MCP_SERVER_NAME_PREFIX } from "../src/session-host/native-mcp-server-name";
 import { NATIVE_MCP_STARTUP_CATALOG_FILE_NAME, readNativeMcpStartupCatalogFile } from "../src/session-host/native-mcp-relay";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 /**
  * #682: explicitly requested owned Codex callback compatibility evidence.

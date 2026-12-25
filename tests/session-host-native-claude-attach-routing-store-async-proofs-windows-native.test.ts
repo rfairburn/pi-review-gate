@@ -23,6 +23,8 @@
  * proof instead of repeating it. The partial run waits in every directory proof,
  * which keeps its directory changes on separate ticks.
  */
+// First: it must see the launch functions before the store's imports do.
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, utimesSync, type PathLike } from "node:fs";
@@ -53,6 +55,8 @@ import {
   storeDir,
   trackedNativeTest as test,
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
+
+shareWindowsAclHelper();
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
 

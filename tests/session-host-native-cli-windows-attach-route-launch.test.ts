@@ -83,6 +83,9 @@ import type {
   WindowsExactImageVersionRunner,
 } from "../src/session-host/native-windows-claude-version-probe";
 import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const ROW = "11111111-1111-4111-8111-111111111111";
 const GENERATION = "22222222-2222-4222-8222-222222222222";

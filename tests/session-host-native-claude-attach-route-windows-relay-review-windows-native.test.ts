@@ -5,6 +5,8 @@
  * the acceptance command live in
  * ./session-host-native-claude-attach-route-windows-relay-native-support.
  */
+// First: it must see the launch functions before the store's imports do.
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -13,6 +15,8 @@ import {
   ALLOW, GENERATION, NativeRelayCase, REVIEW_INSTANCE, SECRET_CANARY, STOP_INPUT,
   compiled, credentials, ms, native, relayEnvironment, seedFile,
 } from "./session-host-native-claude-attach-route-windows-relay-native-support";
+
+shareWindowsAclHelper();
 
 test("real Windows review CLI: an argv-marked Stop authenticates from the current route's review credential", native, async (t) => {
   const relayCase = new NativeRelayCase(t);

@@ -40,6 +40,9 @@ import {
   type NativeReviewHookLaunchOutcome,
   type NativeReviewHookLaunchPreparationInput,
 } from "../src/session-host/native-review-hook-launch-prep";
+import { shareWindowsAclHelper, useOneShotAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 /**
  * Per-launch preparation of the BLOCKING native review hook (#736 slice 3b).
@@ -1233,7 +1236,8 @@ function assertTempNamespace(namespace: string): void {
   assert.equal(tmpdir(), namespace, "os.tmpdir() resolves to this fixture's own temp namespace");
 }
 
-test("a staged Windows review root carries a real private DACL, not a synthesized mode bit", { skip: WINDOWS_ACL_SKIP }, async () => {
+test("a staged Windows review root carries a real private DACL, not a synthesized mode bit", { skip: WINDOWS_ACL_SKIP }, async (t) => {
+  useOneShotAclHelper(t); // production's one process per check
   // `os.tmpdir()` on Windows consults USERPROFILE before TMP, so the namespace is
   // moved by way of USERPROFILE here; otherwise the fixture would measure the real
   // user temp directory and prove nothing about this launch.

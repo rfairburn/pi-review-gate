@@ -51,6 +51,9 @@ import { createNativeCliLauncher } from "../src/session-host/native-cli-launch";
 import { createNativeReviewCoordinator } from "../src/session-host/native-review-coordinator";
 import { createNativeReviewLaneOwner } from "../src/session-host/native-review-lane-owner";
 import type { NativeReviewToolObservation } from "../src/session-host/native-review-hook-protocol";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 // ---------------------------------------------------------------------------
 // Socket-path shortening (same approach as the review-hook suite): roots live

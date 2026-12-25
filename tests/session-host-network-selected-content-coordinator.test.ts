@@ -77,6 +77,9 @@ import {
 	type SnapshotLog,
 } from "./session-host-network-peer-coordinator-helpers";
 import { createPeerCoordinatorTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const OWNER_COLS = 80;
 const OWNER_ROWS = 24;

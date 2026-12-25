@@ -416,7 +416,24 @@ jobs:
         run: node --test dist-test/tests/wave-source-identity.test.js
       - name: Protected peer state and native ACL storage (not terminal UI readiness)
         timeout-minutes: 8
-        run: node --test --test-concurrency=1 --test-timeout=120000 dist-test/tests/session-host-peer-state-permissions-windows-native.test.js dist-test/tests/session-host-network-peer-state-default.test.js dist-test/tests/session-host-storage-protection-windows-native.test.js
+        run: node --test --test-concurrency=1 --test-timeout=120000 dist-test/tests/session-host-peer-state-permissions-windows-native.test.js dist-test/tests/session-host-network-peer-state-default.test.js dist-test/tests/session-host-storage-protection-windows-native.test.js dist-test/tests/shared-windows-acl-helper.test.js
+      - name: Sidebar cases over protected Windows state folders (native)
+        # #1182: these create real private state folders through production's
+        # permission script, sent to one PowerShell process per file.
+        timeout-minutes: 6
+        run: >-
+          node --test --test-concurrency=2
+          dist-test/tests/session-host-main-network-saved.test.js
+          dist-test/tests/session-host-main-pointer.test.js
+          dist-test/tests/session-host-main-remote-input.test.js
+          dist-test/tests/session-host-main-scrollbar.test.js
+          dist-test/tests/session-host-native-review-lane-main.test.js
+          dist-test/tests/session-host-remote-native-create-main.test.js
+          dist-test/tests/session-host-remote-native-name-ui.test.js
+          dist-test/tests/session-host-review-settings-pointer.test.js
+          dist-test/tests/session-host-review-settings-ui.test.js
+          dist-test/tests/session-host-sidebar-wheel.test.js
+          dist-test/tests/session-host-spawn-routing-main.test.js
       # Issue #833: these anchored cases run the coordinator under the genuine
       # Windows platform policy, through the injected recording wrapper or, in the
       # product-default case, with nothing injected. The file's other cases check

@@ -41,6 +41,9 @@ import {
   BROKER_DISPOSE_DEADLINE_MS, EXIT_DEADLINE_MS, REPLY_DEADLINE_MS, RelayChild, allocateFixtureRoot, bootstrapFileOf, bounded,
   native, parseScreenedJson, refusalReason, relayEnvironment, waitFor, type FixtureRootReceipt, type Json,
 } from "./session-host-native-mcp-windows-relay-native-support";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 /** The relay runs the real helper's artifact proofs before it may dial. */
 const RELAY_STARTUP_DEADLINE_MS = 2 * 60_000;

@@ -66,6 +66,9 @@ import type {
   OwnedCodexBackendStatus,
 } from "../src/session-host/native-codex-backend";
 import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 /**
  * Focused coverage of the OPTIONAL native MCP lane of `InstanceManager` (#682).

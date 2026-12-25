@@ -40,6 +40,9 @@ import { inspectPeerStateAcl, type WindowsAclAceEvidence } from "../src/session-
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
 import { WindowsArtifactCreatedButUnverifiedError } from "../src/session-host/network/peer-state-permission-policy";
 import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
+import { shareWindowsAclHelper, useOneShotAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 /**
  * #682 native MCP relay launch preparation. Everything here is synthetic: no
@@ -57,13 +60,15 @@ import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
  * Windows policy map — which cases pay the real trusted DACL helper, and which
  * do not. Proving a Windows DACL costs a trusted PowerShell round trip per
  * checked entry, so the `permissions` seam `prepareNativeMcpLaunch` already
- * exposes is used in the cases whose assertion is not the DACL. Every case runs
- * the same production code on the same real filesystem, with the same title and
+ * exposes is used by default for ordinary cases. nativeInput passes no policy, so
+ * the product picks its own default, and nativeFixture protects the case root for
+ * real; the DACL cases use both. Every case
+ * runs the same production code on the same real filesystem, with the same title and
  * the same assertions on both platforms; POSIX never consults a Windows policy,
  * so the seam is inert there.
  *
- * PRODUCTION policy — the native Windows ACL evidence, and the only cases whose
- * staged artifacts really carry a private DACL:
+ * PRODUCTION policy — native Windows ACL evidence and the refusal/rollback
+ * cases that must use it:
  *   - "Claude preparation stages one private bootstrap ..." (positive private
  *     staging and the per-entry DACL assertions for the Claude route);
  *   - "owned Codex preparation emits one -c mcp_servers override ..." (the same
@@ -73,10 +78,10 @@ import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
  *     the unseamed production relay reader, junction parent included);
  *   - "the launcher arms Claude and owned Codex with the same host name ..."
  *     (the real launcher through real staging for both providers);
- *   - "Windows staging refuses missing entry points or an unusable parent
- *     ..." and "a Windows launch whose artifact parent is not a usable
- *     directory ..."
- *     (a missing or non-directory parent, and a missing entry point), and
+ *   - "#911: a withdrawal whose removal fails ..." (the real catalog and
+ *     bootstrap must be private for the unseamed relay reader);
+ *   - "Windows staging refuses missing entry points or an unusable parent ..."
+ *     (the native refusal case anchored by the Windows coverage manifest), and
  *   - "a Windows artifact parent that grants Modify to other principals still
  *     stages ..." (#921: a real sandbox-style Modify grant above and on the
  *     artifact parent, which the production policy itself refuses as unsafe,
@@ -99,7 +104,10 @@ import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
  *   `config-protected` one), "an unlinked-then-recreated bootstrap ...", "a
  *   cleanup lookup that fails ...", "a staging failure whose rollback
  *   cannot remove ...", and "an artifact whose identity could never be read
- *   ...". Those cases still run the real launcher, the real staging, rollback,
+ *   ...". The unusable-artifact-parent launch is also synthetic: it asserts a
+ *   missing-parent refusal, not a DACL. The ordinary #912 route cases and
+ *   otherwise unmarked input/fixture staging use the same default.
+ *   Those cases still run the real launcher, the real staging, rollback,
  *   and cleanup code against the real filesystem; they claim no ACL fact, and a
  *   synthetic-staged artifact can never pass the production reader or
  *   `assertWindowsPrivate`.
@@ -579,14 +587,16 @@ async function fixture(
   run: (root: string, bin: string) => Promise<void>,
   mode = 0o700,
   syntheticAcl?: SyntheticWindowsPolicy,
+  nativeWindows = false,
 ): Promise<void> {
   // The unprotected-parent checks deliberately need no private ancestor. The
   // runner's private invocation root would correctly shield those paths, and so
   // would macOS's per-user temporary directory (see unshieldedFixtureBase).
-  // On Windows every case root is a protected directory inside the owned tree,
-  // so it (and any protected directory beneath it) is a provable parent — except
-  // for a case that runs entirely on the synthetic policy: it claims no DACL
-  // evidence anywhere, so its own root gets no real protection either.
+  // On Windows every case root is inside the owned tree. Synthetic cases use
+  // the recording policy for their root too; nativeFixture alone asks for the
+  // genuine policy so the production DACL cases retain their real protected
+  // parent and artifact ancestry.
+  const fixturePolicy = syntheticAcl ?? (WINDOWS && !nativeWindows ? syntheticWindowsPolicy("fixture root") : undefined);
   const base = WINDOWS
     ? windowsTree!.path
     : mode === 0o755 ? unshieldedFixtureBase(retainedFixtureBase(process.env.PI_TEST_SCRATCH_ROOT ? undefined : hostTemp)) : tmpdir();
@@ -594,7 +604,8 @@ async function fixture(
   try {
     const root = await realpath(allocatedRoot);
     if (WINDOWS) {
-      if (syntheticAcl === undefined) protectFixture(requireWindowsPolicy(), root);
+      if (fixturePolicy === undefined) protectFixture(requireWindowsPolicy(), root);
+      else protectFixture(fixturePolicy, root);
     } else await chmod(root, mode);
     const bin = join(root, "bin");
     await mkdir(bin, { recursive: true });
@@ -603,6 +614,11 @@ async function fixture(
     if (!WINDOWS) await chmod(allocatedRoot, 0o700).catch(() => undefined);
     await rm(allocatedRoot, { recursive: true, force: true });
   }
+}
+
+/** A fixture root on the genuine Windows policy, for a production DACL case. */
+async function nativeFixture(run: (root: string, bin: string) => Promise<void>): Promise<void> {
+  return fixture(run, 0o700, undefined, true);
 }
 
 /**
@@ -709,11 +725,29 @@ function input(
     env: { PATH: "/usr/bin" },
     ownedCodexBackend: backend === "codex",
     serverName: HOST_SERVER_NAME,
-    // Windows: the real policy, an explicit proven parent (never a fallback),
-    // and a deterministic trusted host environment.
-    ...(WINDOWS ? { artifactParent: windowsDefaultParent!, hostEnvironment: WINDOWS_HOST_ENVIRONMENT } : {}),
+    // Windows: synthetic protection by default for argv/staging assertions,
+    // an explicit proven parent (never a fallback), and a deterministic trusted
+    // host environment. nativeInput opts a DACL case back into the real policy.
+    ...(WINDOWS ? {
+      artifactParent: windowsDefaultParent!,
+      hostEnvironment: WINDOWS_HOST_ENVIRONMENT,
+      permissions: syntheticWindowsPolicy("input staging"),
+    } : {}),
     ...overrides,
   };
+}
+
+/**
+ * The same input for a DACL evidence case. It passes no policy at all, so the
+ * product selects its own Windows default, exactly as a real launch does.
+ */
+function nativeInput(
+  backend: "claude" | "codex",
+  args: readonly string[],
+  overrides: Partial<NativeMcpLaunchPreparationInput> = {},
+): NativeMcpLaunchPreparationInput {
+  const { permissions: _synthetic, ...native } = input(backend, args, overrides);
+  return native;
 }
 
 /**
@@ -796,7 +830,7 @@ test("Claude preparation stages one private bootstrap and one single-server --mc
   // PRODUCTION Windows policy: this is the native private-staging evidence, so
   // the per-entry DACL assertions below are real ones.
   const before = artifactRootCount();
-  const outcome = prepared(await prepareNativeMcpLaunch(input("claude", ["--model", "opus"])));
+  const outcome = prepared(await prepareNativeMcpLaunch(nativeInput("claude", ["--model", "opus"])));
   try {
     assert.equal(outcome.route, "claude-mcp-config");
     assert.equal(outcome.placement, "claude-tui");
@@ -953,7 +987,7 @@ test("the staged bootstrap satisfies the landed relay reader contract, and its c
   // PRODUCTION Windows policy on both sides: the artifacts must be really
   // private, because the unseamed production relay reader is what proves so.
   for (const backend of ["claude", "codex"] as const) {
-    const outcome = prepared(await prepareNativeMcpLaunch(input(backend, [])));
+    const outcome = prepared(await prepareNativeMcpLaunch(nativeInput(backend, [])));
     const read = readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease));
     assert.deepEqual(read, { ok: true, bootstrap: mcpBootstrapFor(backend) }, `${backend} bootstrap is accepted by the relay reader`);
     // Read once: a second read finds nothing.
@@ -969,7 +1003,7 @@ test("owned Codex preparation emits one -c mcp_servers override for the backend 
   // PRODUCTION Windows policy: this is the native private-staging evidence for
   // the owned Codex route (the decline below never reaches a policy).
   const before = artifactRootCount();
-  const outcome = prepared(await prepareNativeMcpLaunch(input("codex", ["-c", "model=\"o3\""])));
+  const outcome = prepared(await prepareNativeMcpLaunch(nativeInput("codex", ["-c", "model=\"o3\""])));
   try {
     assert.equal(outcome.route, "codex-owned-backend-config");
     assert.equal(outcome.placement, "codex-owned-backend");
@@ -1045,12 +1079,12 @@ test("Windows staging refuses missing entry points or an unusable parent without
   // them (#921; the counterpart positive case follows).
   // Use the same missing path in this host's spelling on every platform. An
   // omitted parent selects the default and tests helper failure, not this guard.
-  await fixture(async (root) => {
+  await nativeFixture(async (root) => {
     const before = artifactRootCount();
     const entriesBefore = readdirSync(root).sort();
     const missingParent = join(root, "missing-parent");
     for (const backend of ["claude", "codex"] as const) {
-      unavailable(await prepareNativeMcpLaunch(input(backend, [], {
+      unavailable(await prepareNativeMcpLaunch(nativeInput(backend, [], {
         platform: "win32",
         entrypoints: WINDOWS
           ? { nodeExecutable: join(root, "missing-node.exe"), relayEntry }
@@ -1058,7 +1092,7 @@ test("Windows staging refuses missing entry points or an unusable parent without
         artifactParent: WINDOWS ? root : "C:\\nowhere",
       })), "relay-entry-unavailable");
       const seen: NativeMcpStagingStage[] = [];
-      unavailable(await prepareNativeMcpLaunch(input(backend, [], {
+      unavailable(await prepareNativeMcpLaunch(nativeInput(backend, [], {
         platform: "win32",
         artifactParent: missingParent,
         stagingProbe: (stage) => { seen.push(stage); },
@@ -1200,7 +1234,7 @@ test("a Windows artifact parent that grants Modify to other principals still sta
   // and consumes the bootstrap; and the two existing descriptors are
   // byte-identical before and after, because this product surface neither
   // repairs nor rewrites an operator directory.
-  await fixture(async (root) => {
+  await nativeFixture(async (root) => {
     const ancestor = join(root, "sandbox-ancestor");
     await mkdir(ancestor, { mode: 0o700 });
     const parent = join(ancestor, "artifact-parent");
@@ -1240,7 +1274,7 @@ test("a Windows artifact parent that grants Modify to other principals still sta
     const descriptorsBefore = [aclSnapshot(ancestor, "granted ancestor"), aclSnapshot(parent, "granted artifact parent")];
 
     for (const backend of ["claude", "codex"] as const) {
-      const staged = prepared(await prepareNativeMcpLaunch(input(backend, [], { artifactParent: parent })));
+      const staged = prepared(await prepareNativeMcpLaunch(nativeInput(backend, [], { artifactParent: parent })));
       try {
         const bootstrapFile = bootstrapFileOf(staged.lease);
         // The created artifact is private by its OWN descriptor.
@@ -1291,7 +1325,7 @@ test("contract violations are refusals that stage nothing", async () => {
 test("missing or relative relay entry points and unusable or unprotected artifact parents are declined with nothing left behind", async () => {
   // PRODUCTION Windows policy: the linked-parent case stages a real private root
   // under a real junction and reads it back through the unseamed reader.
-  await fixture(async (root, bin) => {
+  await nativeFixture(async (root, bin) => {
     const relay = join(bin, "native-mcp-relay.js");
     await writeFile(relay, "// never invoked\n");
     for (const entrypoints of [
@@ -1299,17 +1333,17 @@ test("missing or relative relay entry points and unusable or unprotected artifac
       { nodeExecutable: "node", relayEntry: relay },
       { nodeExecutable: process.execPath, relayEntry: bin },
     ]) {
-      unavailable(await prepareNativeMcpLaunch(input("claude", [], { entrypoints, artifactParent: root })), "relay-entry-unavailable");
+      unavailable(await prepareNativeMcpLaunch(nativeInput("claude", [], { entrypoints, artifactParent: root })), "relay-entry-unavailable");
     }
-    unavailable(await prepareNativeMcpLaunch(input("claude", [], { artifactParent: "relative/dir" })), "artifact-path-unprotected");
+    unavailable(await prepareNativeMcpLaunch(nativeInput("claude", [], { artifactParent: "relative/dir" })), "artifact-path-unprotected");
     // A parent that cannot be canonicalized is rejected before anything is created.
-    unavailable(await prepareNativeMcpLaunch(input("claude", [], { artifactParent: join(root, "missing") })), "artifact-path-unprotected");
+    unavailable(await prepareNativeMcpLaunch(nativeInput("claude", [], { artifactParent: join(root, "missing") })), "artifact-path-unprotected");
 
     // A linked parent is canonicalized: the paths handed to the provider are real.
     // Windows uses a directory junction, which needs no symbolic-link privilege.
     const real = await protectedDirectory(join(root, "real"));
     await symlink(real, join(root, "link"), WINDOWS ? "junction" : undefined);
-    const viaLink = prepared(await prepareNativeMcpLaunch(input("claude", [], { artifactParent: join(root, "link") })));
+    const viaLink = prepared(await prepareNativeMcpLaunch(nativeInput("claude", [], { artifactParent: join(root, "link") })));
     try {
       assert.ok(viaLink.lease.root.startsWith(`${real}${sep}`));
       assert.equal(readNativeMcpBootstrapFile(bootstrapFileOf(viaLink.lease)).ok, true);
@@ -1831,7 +1865,9 @@ test("a malformed or cross-backend MCP option is refused before environment, dis
 
 test("a Windows launch whose artifact parent is not a usable directory stages nothing and changes nothing", async () => {
   // The parent cannot be canonicalized, so nothing is staged and the fixture's
-  // descriptors are unchanged because no write ever happened.
+  // descriptors are unchanged because no write ever happened. This refusal does
+  // not assert a DACL; use the recording policy for its fixture and preparation.
+  const acl = syntheticWindowsPolicy("unusable artifact parent");
   await fixture(async (root, bin) => {
     const exe = await fakeExecutable(join(bin, WINDOWS ? "claude" : "claude.exe"));
     const workspace = join(root, "workspace");
@@ -1847,7 +1883,7 @@ test("a Windows launch whose artifact parent is not a usable directory stages no
       nativeMcpPreparation: (request: NativeMcpLaunchPreparationInput) => prepareNativeMcpLaunch({
         ...request,
         artifactParent: join(root, "missing-parent"),
-        ...(WINDOWS ? { hostEnvironment: WINDOWS_HOST_ENVIRONMENT } : {}),
+        ...(WINDOWS ? { hostEnvironment: WINDOWS_HOST_ENVIRONMENT, permissions: acl } : {}),
       }),
     });
     const request = { workspace, env: { PATH: bin }, targetId: "external:op" };
@@ -1994,10 +2030,11 @@ test("an operator argv entry that names the selected host server declines; unrel
   assert.equal(artifactRootCount(), before);
 });
 
-test("the launcher arms Claude and owned Codex with the same host name and no provider proof, declines an observed selected-name conflict, and refuses an absent or invalid name before discovery", async () => {
+test("the launcher arms Claude and owned Codex with the same host name and no provider proof, declines an observed selected-name conflict, and refuses an absent or invalid name before discovery", async (t) => {
+  useOneShotAclHelper(t); // production's one process per check
   // PRODUCTION Windows policy: this is the native launcher evidence — the real
   // launcher through real staging for both providers, with a real private config.
-  await fixture(async (root, bin) => {
+  await nativeFixture(async (root, bin) => {
     await fakeExecutable(join(bin, "claude"));
     const codexCommand = await fakeExecutable(join(bin, "codex"));
     const workspace = join(root, "workspace");
@@ -2094,7 +2131,7 @@ test("a failure at any staging point rolls back every created entry, and an unpr
       // this parent, the artifact root, and both files before the fault is injected.
       const protectedParent = await protectedDirectory(join(root, "production-parent"));
       const seen: NativeMcpStagingStage[] = [];
-      const outcome = await prepareNativeMcpLaunch(input("claude", [], {
+      const outcome = await prepareNativeMcpLaunch(nativeInput("claude", [], {
         artifactParent: protectedParent,
         stagingProbe: (stage) => {
           seen.push(stage);
@@ -2587,7 +2624,7 @@ test("#911: a withdrawal that cannot unlink the catalog name still invalidates t
 test("#911: a withdrawal whose removal fails still empties the staged catalog, on Windows through its retained handle, so the relay refuses it", async () => {
   // PRODUCTION Windows policy: the relay reader must prove the real catalog private before it refuses on content.
   const bootstrap = codexContinuityBootstrap();
-  const outcome = prepared(await prepareNativeMcpLaunch(input("codex", [], { bootstrap })));
+  const outcome = prepared(await prepareNativeMcpLaunch(nativeInput("codex", [], { bootstrap })));
   const catalogPath = join(outcome.lease.root, NATIVE_MCP_STARTUP_CATALOG_FILE_NAME);
   let cleaned = false;
   try {

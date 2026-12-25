@@ -42,6 +42,9 @@ import {
   closeWithSignal, fillForm, nextTurn, peerMainHarness,
   type FakeManager, type Harness, type MainTestDependencies,
 } from "./helpers/session-host-main-harness";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 const ALT_LEFT = "\x1b[1;3D";
 

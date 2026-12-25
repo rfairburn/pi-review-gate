@@ -6,11 +6,16 @@
 import { afterEach, describe, it } from "node:test";
 import { expect } from "./helpers/expect";
 import { execFileSync, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtemp, open, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import registerBackgroundShell, { reapAll } from "../src/background-shell";
+import registerBackgroundShell, { __test as backgroundShellTest, reapAll } from "../src/background-shell";
 import {
+  LineBuffer,
+  PendingLineBuffer,
+  compileMatchers,
+  normalizeRules,
   MAX_ERROR_DISPLAY_CHARS,
   MAX_LOG_RESULT_CHARS,
   MAX_WAKE_PAYLOAD_CHARS,
@@ -49,7 +54,7 @@ function wire(options: {
   const ctx = { hasUI: false, ui: {} };
   const call = (name: string, params: any, toolCallId = "id") =>
     tools[name].execute(toolCallId, params, undefined, undefined, ctx);
-  return { sent, tools, handlers, call, controller };
+  return { sent, tools, handlers, call, controller, pi, startInert: (params: any) => startInert(pi, params) };
 }
 
 const textOf = (r: any) => r.content[0].text as string;
@@ -119,7 +124,79 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+interface InertJob {
+  proc: any;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+// Registry, stream-framing, and wake-delivery cases use inert
+// ChildProcess-shaped jobs so they do not pay for a PowerShell cold start per
+// case. Real spawn, pipe, Job Object, and process-tree behavior remains in the
+// real-process cases.
+const inertJobs = new Set<InertJob>();
+let inertSequence = 0;
+
+/**
+ * Register a controllable ChildProcess-shaped job with the real controller.
+ * This is for registry, stream-framing, and wake-delivery assertions that do
+ * not need an OS process; the real-process cases below retain the actual
+ * spawn, pipe, Job Object, and process-tree coverage.
+ */
+function startInert(pi: any, params: any) {
+  const id = `job${7000 + inertSequence++}`;
+  const label = String(params.label ?? "inert");
+  const command = String(params.command ?? "");
+  const proc: any = Object.assign(new EventEmitter(), {
+    stdin: Object.assign(new EventEmitter(), { write: () => true, end: () => {}, writable: true, destroyed: false }),
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    exitCode: null,
+    signalCode: null,
+  });
+  const entry: InertJob = { proc };
+  inertJobs.add(entry);
+  const rules = normalizeRules(params.wake_on);
+  const job = {
+    id,
+    startCallFingerprint: params.startCallFingerprint,
+    label,
+    command,
+    proc,
+    buffer: new LineBuffer(),
+    pending: new PendingLineBuffer(),
+    matchers: compileMatchers(rules.match),
+    rules,
+    wake: { matchCount: 0, lastWakeAt: 0, stallNotified: false },
+    startedAt: Date.now(),
+    lastOutputAt: null,
+    exited: false,
+  } as any;
+  backgroundShellTest.registerJobForTests(pi, job);
+  let finished = false;
+  const finish = (code = 0) => {
+    if (finished) return;
+    finished = true;
+    inertJobs.delete(entry);
+    proc.emit("close", code);
+  };
+  return {
+    id,
+    proc,
+    finish,
+    result: {
+      isError: false,
+      content: [{ type: "text", text: `Started "${label}" as ${id}; currently running.` }],
+      details: { id, label, command },
+    },
+  };
+}
+
 afterEach(() => {
+  for (const entry of [...inertJobs]) {
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.proc.emit("close", 0);
+  }
+  inertJobs.clear();
   reapAll();
 });
 
@@ -129,7 +206,7 @@ describe("bg-shell against real processes", () => {
     const { sent, call, tools } = wire();
     const readiness = new BackgroundProcessReadiness();
     const result = await call("ShellStart", {
-      command: "echo first; echo second; sleep 0.5; exit 0",
+      command: "echo first; echo second; sleep 0.2; exit 0",
       label: "quick",
     });
     const started = textOf(result);
@@ -161,40 +238,30 @@ describe("bg-shell against real processes", () => {
   });
 
   it("tracks exact ShellStart call liveness until the job settles", async () => {
-    const { call, controller } = wire();
-    const params = {
-      command: process.platform === "win32" ? "Start-Sleep -Seconds 30" : "sleep 30",
-      label: "duplicate-preflight",
+    const submitted = {
+      command: process.platform === "win32" ? "Start-Sleep -Seconds 2" : "sleep 2",
+      label: null,
     };
-    const fingerprint = toolCallFingerprint("ShellStart", params)!;
-    const different = toolCallFingerprint("ShellStart", { ...params, label: "other" })!;
-    const started = await call("ShellStart", params);
-    const id = textOf(started).match(/as (job\d+)/)![1]!;
-    expect(controller.startLiveness(fingerprint)).toEqual({ state: "active", identity: id });
-    expect(controller.startLiveness(different)).toEqual({ state: "inactive" });
-
-    await call("ShellStop", { id });
-    expect(await until(() => controller.snapshot().running.length === 0)).toBe(true);
-    expect(controller.startLiveness(fingerprint)).toEqual({ state: "inactive" });
-  });
-
-  it("persists the admitted raw ShellStart identity after null normalization and refuses missing identity", async () => {
-    const submitted = { command: "sleep 30", label: null };
     const submittedFingerprint = toolCallFingerprint("ShellStart", submitted)!;
-    const validated = { command: "sleep 30" };
+    const validated = { command: submitted.command };
+    const different = toolCallFingerprint("ShellStart", { ...submitted, label: "other" })!;
+    const observedErrors: Array<[string, string]> = [];
     const { call, controller } = wire({
       submittedFingerprintFor: (toolCallId, toolName) =>
         toolCallId === "native-shell" && toolName === "ShellStart" ? submittedFingerprint : undefined,
+      onNativeToolError: (toolCallId, toolName) => observedErrors.push([toolCallId, toolName]),
     });
     const started = await call("ShellStart", validated, "native-shell");
     expect(started.isError).toBe(false);
     const id = textOf(started).match(/as (job\d+)/)![1]!;
     expect(controller.startLiveness(submittedFingerprint)).toEqual({ state: "active", identity: id });
     expect(controller.startLiveness(toolCallFingerprint("ShellStart", validated)!)).toEqual({ state: "inactive" });
+    expect(controller.startLiveness(different)).toEqual({ state: "inactive" });
+
     await call("ShellStop", { id });
     expect(await until(() => controller.snapshot().running.length === 0)).toBe(true);
+    expect(controller.startLiveness(submittedFingerprint)).toEqual({ state: "inactive" });
 
-    const observedErrors: Array<[string, string]> = [];
     const missing = wire({
       submittedFingerprintFor: () => undefined,
       onNativeToolError: (toolCallId, toolName) => observedErrors.push([toolCallId, toolName]),
@@ -266,7 +333,7 @@ describe("bg-shell against real processes", () => {
   });
 
   it("reports an idle transition without an exit wake when exit notification is disabled", async () => {
-    const { call, controller, sent } = wire();
+    const { controller, sent, startInert } = wire();
     const events: Array<{ type: string; running: number; exitWakeScheduled: boolean }> = [];
     const unsubscribe = controller.subscribe((event) => {
       events.push({
@@ -276,11 +343,12 @@ describe("bg-shell against real processes", () => {
       });
     });
     try {
-      await call("ShellStart", {
+      const job = startInert({
         command: "sleep 0.2",
         label: "silent-lifecycle",
         wake_on: { exit: false },
       });
+      job.finish(0);
       expect(await until(() => controller.snapshot().running.length === 0)).toBe(true);
       expect(sent).toEqual([]);
       expect(events.at(-1)).toEqual({ type: "settled", running: 0, exitWakeScheduled: false });
@@ -302,29 +370,35 @@ describe("bg-shell against real processes", () => {
     expect(sent[0].delivery).toEqual({ deliverAs: "steer", triggerTurn: true });
   });
 
-  it("stays silent for a job whose rules match nothing", async () => {
-    const { sent, call } = wire();
-    await call("ShellStart", {
-      command: "echo tick; echo tock; sleep 0.2",
-      label: "quiet",
-      wake_on: { exit: false, match: ["Traceback"] },
-    });
-    await new Promise((r) => setTimeout(r, 900));
-    // The core promise: routine output costs zero turns.
-    expect(sent).toEqual([]);
-  });
-
   it("wakes on a matched pattern while the job is still running", async () => {
-    const { sent, call } = wire();
-    await call("ShellStart", {
-      command: "echo warming; echo 'Traceback (most recent call last)'; sleep 2",
+    const { sent, call, handlers, startInert } = wire();
+    const job = startInert({
+      command: "trainer",
       label: "trainer",
       wake_on: { exit: false, match: ["Traceback"] },
     });
+    const id = job.id;
+    job.proc.stdout.emit("data", Buffer.from("tick\ntock\n"));
+    // Routine output is observed before the matching line, with stdin as an
+    // explicit gate rather than a timing sleep: it costs zero turns.
+    expect(await until(async () => textOf(await call("ShellLog", { id })).includes("tock"))).toBe(true);
+    expect(sent).toEqual([]);
+    job.proc.stdin.write = (_text: string, callback?: (error?: Error | null) => void) => {
+      job.proc.stdout.emit("data", Buffer.from("Traceback (most recent call last)\n"));
+      callback?.(null);
+      return true;
+    };
+    expect((await call("ShellSend", { id, text: "go" })).isError).toBe(false);
     expect(await until(() => sent.length > 0)).toBe(true);
     expect(sent[0].content).toContain("matched");
     expect(sent[0].content).toContain("still running");
     expect(sent[0].delivery.deliverAs).toBe("steer"); // Traceback is error-ish
+    // Routine status wakes are not tracked or re-sent at later boundaries.
+    handlers.agent_settled?.();
+    handlers.agent_start?.();
+    handlers.agent_settled?.();
+    expect(sent.length).toBe(1);
+    job.finish(0);
   });
 
   it("reads back a slice of the log on demand", async () => {
@@ -336,13 +410,9 @@ describe("bg-shell against real processes", () => {
       label: "counter",
     })).match(/as (job\d+)/)![1];
 
-    if (process.platform === "win32") {
-      expect(await until(async () =>
-        /\nline1\r?\nline2\r?\nline3\r?\nline4\r?\nline5\r?\n/.test(textOf(await call("ShellLog", { id }))),
-      )).toBe(true);
-    } else {
-      await new Promise((r) => setTimeout(r, 600));
-    }
+    expect(await until(async () =>
+      /\nline1\r?\nline2\r?\nline3\r?\nline4\r?\nline5\r?\n/.test(textOf(await call("ShellLog", { id }))),
+    )).toBe(true);
 
     const log = textOf(await call("ShellLog", { id, lines: 3 }));
     expect(log).toContain("line5");
@@ -355,26 +425,17 @@ describe("bg-shell against real processes", () => {
       command: process.platform === "win32"
         ? "[Console]::WriteLine('shell-send-reader-ready'); $x = [Console]::In.ReadLine(); " +
           "[Console]::WriteLine('got:' + $x); exit 0"
-        : "read x; echo got:$x; exit 0",
+        : "echo shell-send-reader-ready; read x; echo got:$x; exit 0",
       label: "reader",
     })).match(/as (job\d+)/)![1];
 
-    if (process.platform === "win32") {
-      expect(await until(async () =>
-        /\nshell-send-reader-ready\r?\n/.test(textOf(await call("ShellLog", { id }))),
-      )).toBe(true);
-    } else {
-      await new Promise((r) => setTimeout(r, 300));
-    }
+    expect(await until(async () =>
+      /\nshell-send-reader-ready\r?\n/.test(textOf(await call("ShellLog", { id }))),
+    )).toBe(true);
     await call("ShellSend", { id, text: "hello" });
-    if (process.platform === "win32") {
-      expect(await until(async () =>
-        /\ngot:hello\r?\n/.test(textOf(await call("ShellLog", { id }))),
-      )).toBe(true);
-    } else {
-      await new Promise((r) => setTimeout(r, 500));
-      expect(textOf(await call("ShellLog", { id }))).toContain("got:hello");
-    }
+    expect(await until(async () =>
+      /\ngot:hello\r?\n/.test(textOf(await call("ShellLog", { id }))),
+    )).toBe(true);
   });
 
   // Finding 3: a child that exits mid-write must not take the host down. The
@@ -517,19 +578,6 @@ describe("bg-shell against real processes", () => {
     expect(pidAlive(process.pid)).toBe(true);
   });
 
-  // An exited job's stdin is destroyed by Node itself; that must NOT be
-  // reported as a stdin failure. The definitive answer is "already exited",
-  // and the log must stay free of [stdin error] notes.
-  it("ShellSend against a cleanly exited job says so without a stdin note", async () => {
-    const { sent, call } = wire();
-    const id = textOf(await call("ShellStart", { command: "exit 0", label: "done" })).match(/as (job\d+)/)![1];
-    expect(await until(() => sent.length > 0)).toBe(true); // exit wake = child gone
-    const result = await call("ShellSend", { id, text: "hello" });
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain("has already exited");
-    expect(textOf(await call("ShellLog", { id }))).not.toContain("[stdin error]");
-  });
-
   // The one that matters most. `python train.py` runs as a GRANDCHILD under the
   // bash we spawn — killing only the shell would orphan the process actually
   // holding the GPU. Spawning detached and signalling the group is what makes
@@ -553,20 +601,13 @@ describe("bg-shell against real processes", () => {
     expect(await until(() => !pidAlive(grandchild), 8000)).toBe(true);
   });
 
-  it("ShellStop accepts a unique label", async () => {
-    const { call } = wire();
-    const started = textOf(await call("ShellStart", { command: "sleep 300", label: "unique-stop" }));
-    const id = started.match(/as (job\d+)/)![1];
-
-    const stopped = await call("ShellStop", { id: "unique-stop" });
-    expect(stopped.isError).toBe(false);
-    expect(textOf(stopped)).toContain(`Stopping ${id}`);
-  });
-
   it("ShellStop lists every matching job ID when a label is ambiguous", async () => {
-    const { call } = wire();
-    const first = textOf(await call("ShellStart", { command: "sleep 300", label: "duplicate-stop" })).match(/as (job\d+)/)![1];
-    const second = textOf(await call("ShellStart", { command: "sleep 300", label: "duplicate-stop" })).match(/as (job\d+)/)![1];
+    const { call, controller, startInert } = wire();
+    const firstJob = startInert({ command: "inert", label: "duplicate-stop" });
+    const secondJob = startInert({ command: "inert", label: "duplicate-stop" });
+    const first = firstJob.id;
+    const second = secondJob.id;
+    expect(await until(() => controller.snapshot().running.length === 2)).toBe(true);
 
     const ambiguous = await call("ShellStop", { id: "duplicate-stop" });
     expect(ambiguous.isError).toBe(true);
@@ -578,7 +619,19 @@ describe("bg-shell against real processes", () => {
     const retry = await call("ShellStop", { id: first });
     expect(retry.isError).toBe(false);
     expect(textOf(retry)).toContain(`Stopping ${first}`);
-    await call("ShellStop", { id: second });
+    firstJob.finish(0);
+    const secondStop = await call("ShellStop", { id: second });
+    expect(secondStop.isError).toBe(false);
+    secondJob.finish(0);
+    // A distinct label resolves even while earlier exited records remain in
+    // the registry; this covers unique-label lookup without assuming that a
+    // stop request has already removed the other duplicate record.
+    const thirdJob = startInert({ command: "inert", label: "unique-stop" });
+    const third = thirdJob.id;
+    const unique = await call("ShellStop", { id: "unique-stop" });
+    expect(unique.isError).toBe(false);
+    expect(textOf(unique)).toContain(`Stopping ${third}`);
+    thirdJob.finish(0);
   });
 
   it("reapAll leaves nothing running", async () => {
@@ -599,11 +652,45 @@ describe("bg-shell against real processes", () => {
   });
 
   it("refuses to start more than the job cap", async () => {
-    const { call } = wire();
-    for (let i = 0; i < 8; i++) await call("ShellStart", { command: "sleep 30", label: `j${i}` });
-    const over = await call("ShellStart", { command: "sleep 30", label: "over" });
-    expect(over.isError).toBe(true);
-    expect(textOf(over)).toContain("max 8");
+    const { call, controller } = wire();
+    const fixtures: EventEmitter[] = [];
+    try {
+      // The cap is registry logic, not an OS process behavior. Register eight
+      // real job records with inert streams so this case does not pay for eight
+      // PowerShell cold starts; the real process cases above still cover the
+      // production spawn and tree cleanup paths.
+      for (let i = 0; i < 8; i++) {
+        const proc = Object.assign(new EventEmitter(), {
+          stdin: new EventEmitter(),
+          stdout: new EventEmitter(),
+          stderr: new EventEmitter(),
+        });
+        fixtures.push(proc);
+        const job = {
+          id: `cap-fixture-${i}`,
+          label: `j${i}`,
+          command: "fixture",
+          proc,
+          buffer: new LineBuffer(),
+          pending: new PendingLineBuffer(),
+          matchers: compileMatchers([]),
+          rules: { exit: false, match: [] },
+          wake: { matchCount: 0, lastWakeAt: 0, stallNotified: false },
+          startedAt: Date.now(),
+          lastOutputAt: null,
+          exited: false,
+        } as any;
+        backgroundShellTest.registerJobForTests({ sendMessage: () => {} } as never, job);
+      }
+      const over = await call("ShellStart", { command: "sleep 2", label: "over" });
+      expect(over.isError).toBe(true);
+      expect(textOf(over)).toContain("max 8");
+    } finally {
+      // Close the inert records through the real stream handler. They have no
+      // pid or ownership, so this cannot signal an unrelated process.
+      for (const proc of fixtures) proc.emit("close", 0);
+      expect(await until(() => controller.snapshot().running.length === 0)).toBe(true);
+    }
   });
 
   it("reports unknown job ids rather than throwing", async () => {
@@ -846,28 +933,46 @@ describe("wake coalescing", () => {
   // steers immediately at the next supported boundary, and a later failed exit
   // steers too; settlement adds nothing and no wake is lost or duplicated.
   it("delivers routine matches immediately while the agent is busy; a later failed exit still steers", async () => {
-    const { sent, call, handlers } = wire();
+    const { sent, call, handlers, startInert } = wire();
     handlers.agent_start?.(); // the agent stays busy for the whole window
-    const started = await call("ShellStart", {
-      command:
-        "echo checkpoint one; sleep 1.7; echo checkpoint two; sleep 1.7; " +
-        "echo checkpoint three; sleep 0.6; exit 7",
+    const job = startInert({
+      command: "busy-matches",
       label: "busy-matches",
       wake_on: { match: ["checkpoint"] },
     });
-    // The first match survives its 1.5s exit-coalesce window while the agent is
-    // still busy, so it reaches Pi at once (steer) instead of waiting for
-    // settlement; the throttled later matches produce no further wake.
-    expect(await until(() => sent.length === 2 && sent[1].content.includes("exited 7"), 8000)).toBe(true);
+    const busyMatchesId = job.id;
+    const log = async () => textOf(await call("ShellLog", { id: busyMatchesId }));
+    const checkpoints = ["checkpoint two", "checkpoint three"];
+    let releases = 0;
+    job.proc.stdout.emit("data", Buffer.from("checkpoint one\n"));
+    job.proc.stdin.write = (_text: string, callback?: (error?: Error | null) => void) => {
+      const next = checkpoints[releases++];
+      if (next) job.proc.stdout.emit("data", Buffer.from(`${next}\n`));
+      else queueMicrotask(() => job.finish(7));
+      callback?.(null);
+      return true;
+    };
+    const release = async () => {
+      expect((await call("ShellSend", { id: busyMatchesId, text: "go" })).isError).toBe(false);
+    };
+    // Gate each later checkpoint on actual input rather than sleeping. The
+    // first routine match is delivered while the job is still alive; later
+    // matches are throttled, and the gated failed exit remains a separate steer.
+    expect(await until(async () => (await log()).includes("checkpoint one"))).toBe(true);
+    expect(await until(() => sent.length === 1 && sent[0].content.includes("checkpoint one"))).toBe(true);
     expect(sent[0].content).toContain("matched");
-    expect(sent[0].content).toContain("checkpoint one");
     expect(sent[0].delivery).toEqual({ deliverAs: "steer", triggerTurn: true });
+    await release();
+    expect(await until(async () => (await log()).includes("checkpoint two"))).toBe(true);
+    await release();
+    expect(await until(async () => (await log()).includes("checkpoint three"))).toBe(true);
+    await release();
+    expect(await until(() => sent.length === 2 && sent[1].content.includes("exited 7"), 8000)).toBe(true);
     expect(sent[1].content).toContain("exited 7");
     expect(sent[1].delivery).toEqual({ deliverAs: "steer", triggerTurn: true });
     // The run drains its queued exit wake before settling (natural end): its
     // injection is observed and a completed assistant response consumes it, so
     // settlement re-sends nothing.
-    const busyMatchesId = textOf(started).match(/as (job\d+)/)![1]!;
     handlers.message_start?.(injectionEvent(busyMatchesId));
     handlers.message_end?.(assistantResponseEvent("toolUse"));
     handlers.agent_settled?.();
@@ -875,12 +980,10 @@ describe("wake coalescing", () => {
   });
 
   it("sends a clean exit before settlement so Pi can drain its continuation first", async () => {
-    const { sent, call, handlers } = wire();
+    const { sent, handlers, startInert } = wire();
     handlers.agent_start?.();
-    const started = await call("ShellStart", {
-      command: "echo complete; exit 0",
-      label: "clean-exit-before-settlement",
-    });
+    const job = startInert({ command: "complete", label: "clean-exit-before-settlement" });
+    job.finish(0);
 
     expect(await until(() => sent.length === 1)).toBe(true);
     expect(sent[0].content).toContain("exited 0");
@@ -891,7 +994,7 @@ describe("wake coalescing", () => {
     // agent_settled, where triggerTurn would start a competing turn alongside
     // the gate's automatic review). The run drains it and completes a response
     // that consumes it, so settlement adds nothing.
-    const cleanExitId = textOf(started).match(/as (job\d+)/)![1]!;
+    const cleanExitId = job.id;
     handlers.message_start?.(injectionEvent(cleanExitId));
     handlers.message_end?.(assistantResponseEvent("stop"));
     handlers.agent_settled?.();
@@ -899,7 +1002,7 @@ describe("wake coalescing", () => {
   });
 
   it("delivers the first routine match immediately while the agent is busy (no settlement hold)", async () => {
-    const { sent, call, handlers } = wire();
+    const { sent, call, handlers, controller } = wire();
     handlers.agent_start?.();
     const started = await call("ShellStart", {
       command: process.platform === "win32"
@@ -921,19 +1024,20 @@ describe("wake coalescing", () => {
     expect(await until(async () => textOf(await call("ShellLog", { id })).includes("checkpoint 4"), 8000)).toBe(true);
     expect(sent.length).toBe(1);
     handlers.agent_settled?.();
-    await new Promise((r) => setTimeout(r, 1200));
+    expect(await until(() => controller.snapshot().running.length === 0, 8000)).toBe(true);
     expect(sent.length).toBe(1);
     await call("ShellStop", { id });
   });
 
   it("steers errorish matches immediately while the agent is busy", async () => {
-    const { sent, call, handlers } = wire();
+    const { sent, handlers, startInert } = wire();
     handlers.agent_start?.();
-    await call("ShellStart", {
-      command: "echo 'Traceback (most recent call last)'; sleep 0.2; echo checkpoint; sleep 1.5",
+    const job = startInert({
+      command: "busy-errorish",
       label: "busy-errorish",
       wake_on: { exit: false, match: ["checkpoint", "Traceback"] },
     });
+    job.proc.stdout.emit("data", Buffer.from("Traceback (most recent call last)\ncheckpoint\n"));
     expect(await until(() => sent.length > 0)).toBe(true);
     expect(sent[0].content).toContain("Traceback");
     expect(sent[0].delivery).toEqual({ deliverAs: "steer", triggerTurn: true });
@@ -941,6 +1045,7 @@ describe("wake coalescing", () => {
     // delivery boundary.
     handlers.agent_settled?.();
     expect(sent.length).toBe(1);
+    job.finish(0);
   });
 });
 
@@ -977,8 +1082,61 @@ describe("exit-wake delivery failure (#281)", () => {
     };
     const controller = registerBackgroundShell(pi);
     const ctx = { hasUI: false, ui: {} };
-    const call = (name: string, params: any, toolCallId = "id") =>
-      tools[name].execute(toolCallId, params, undefined, undefined, ctx);
+    let syntheticSequence = 0;
+    const startSynthetic = (params: any) => {
+      const id = `job${9000 + syntheticSequence++}`;
+      const label = String(params.label ?? "synthetic");
+      const command = String(params.command ?? "");
+      const proc: any = Object.assign(new EventEmitter(), {
+        stdin: Object.assign(new EventEmitter(), { write: () => true, end: () => {} }),
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+      });
+      const entry: InertJob = { proc };
+      inertJobs.add(entry);
+      const rules = normalizeRules(params.wake_on);
+      const job = {
+        id,
+        label,
+        command,
+        proc,
+        buffer: new LineBuffer(),
+        pending: new PendingLineBuffer(),
+        matchers: compileMatchers(rules.match),
+        rules,
+        wake: { matchCount: 0, lastWakeAt: 0, stallNotified: false },
+        startedAt: Date.now(),
+        lastOutputAt: null,
+        exited: false,
+      } as any;
+      backgroundShellTest.registerJobForTests(pi, job);
+      const finish = (code: number) => {
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+          entry.timer = undefined;
+        }
+        inertJobs.delete(entry);
+        proc.emit("close", code);
+      };
+      if (command.includes("fatal")) {
+        // Let the urgent match be delivered before the separate exit wake;
+        // the production coalescing window is 1.5 seconds.
+        proc.stdout.emit("data", Buffer.from("fatal\n"));
+        entry.timer = setTimeout(() => finish(0), 1700);
+      } else {
+        const exit = /exit\s+(\d+)/.exec(command);
+        queueMicrotask(() => finish(exit ? Number(exit[1]) : 0));
+      }
+      return {
+        isError: false,
+        content: [{ type: "text", text: `Started "${label}" as ${id}; currently running.` }],
+        details: { id, label, command },
+      };
+    };
+    const call = async (name: string, params: any, toolCallId = "id") => {
+      if (name === "ShellStart") return startSynthetic(params);
+      return tools[name].execute(toolCallId, params, undefined, undefined, ctx);
+    };
     return { sent, handlers, call, controller };
   }
 
@@ -1025,7 +1183,7 @@ describe("exit-wake delivery failure (#281)", () => {
     const { sent, handlers, call } = wireHost(() => undefined);
     handlers.agent_start?.();
     const started = await call("ShellStart", {
-      command: "echo fatal; sleep 2.5; exit 0",
+      command: "echo fatal; sleep 0.2; exit 0",
       label: "match-before-exit",
       wake_on: { exit: true, match: ["fatal"] },
     });
@@ -1127,23 +1285,6 @@ describe("exit-wake delivery failure (#281)", () => {
     expect(sent[1].content).not.toBe(sent[0].content);
   });
 
-  it("does not track or re-send routine match wakes", async () => {
-    const { sent, handlers, call } = wireHost(() => undefined);
-    handlers.agent_start?.();
-    await call("ShellStart", {
-      command: "echo boom; sleep 30",
-      label: "match-only",
-      wake_on: { exit: false, match: ["boom"] },
-    });
-    expect(await until(() => sent.length === 1)).toBe(true);
-    expect(sent[0].content).toContain("matched");
-    // Losing a routine status wake is survivable by design — never re-sent.
-    handlers.agent_settled?.();
-    handlers.agent_start?.();
-    handlers.agent_settled?.();
-    expect(sent.length).toBe(1);
-  });
-
   it("reports a synchronously refused exit delivery as unscheduled and never re-sends it", async () => {
     let attempts = 0;
     const { sent, handlers, call, controller } = wireHost(() => {
@@ -1221,10 +1362,17 @@ describe("exit-wake delivery failure (#281)", () => {
 
 describe("ShellStop races", () => {
   it("ShellStop on an already-exited job is an idempotent no-op", async () => {
-    const { sent, call } = wire();
-    const started = textOf(await call("ShellStart", { command: "exit 0", label: "stop-after-exit" }));
-    const id = started.match(/as (job\d+)/)![1];
+    const { sent, call, startInert } = wire();
+    const job = startInert({ command: "exit 0", label: "stop-after-exit" });
+    const id = job.id;
+    job.finish(0);
     expect(await until(() => sent.length > 0)).toBe(true); // natural exit observed
+    // An exited job's stdin is destroyed by Node itself; this is an
+    // "already exited" answer, not a stdin failure or a log note.
+    const sentResult = await call("ShellSend", { id, text: "hello" });
+    expect(sentResult.isError).toBe(true);
+    expect(textOf(sentResult)).toContain("has already exited");
+    expect(textOf(await call("ShellLog", { id }))).not.toContain("[stdin error]");
     const first = await call("ShellStop", { id });
     expect(first.isError).toBe(false);
     expect(textOf(first)).toContain("had already exited");

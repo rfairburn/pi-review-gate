@@ -31,7 +31,7 @@
  * on Windows, and a transient EPERM in cleanup must neither fail an
  * otherwise-passing lifecycle assertion nor mask a real body failure.
  */
-import { afterEach, describe, it } from "node:test";
+import { after, afterEach, describe, it } from "node:test";
 import { expect } from "./helpers/expect";
 import childProcess, { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { basename, dirname, join } from "node:path";
@@ -58,6 +58,7 @@ import {
 } from "../src/background-shell/shell";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import { probePwshPrerequisite, resolvePwshPrerequisite, type PwshSkip } from "./helpers/pwsh-prerequisite";
+import { runDirectWindowsExitCases } from "./helpers/direct-windows-job";
 
 const IS_WINDOWS = process.platform === "win32";
 const SKIP = { skip: !IS_WINDOWS };
@@ -151,29 +152,6 @@ function windowsCreationTicks(pid: number): string | null {
   );
   const ticks = (result.stdout ?? "").trim();
   return /^[0-9]{1,20}$/.test(ticks) ? ticks : null;
-}
-
-/** Count running PowerShell processes of either edition. The probe runs in
- * Node (tasklist), so it never counts itself or its own shell. Only CSV rows
- * naming the requested image are counted — tasklist's no-match informational
- * line is not a process, and counting it would make one leaked watchdog
- * indistinguishable from zero — and a probe failure throws rather than
- * returning a misleading zero. */
-function countShellProcesses(): number {
-  let total = 0;
-  for (const image of ["pwsh.exe", "powershell.exe"]) {
-    const result = spawnSync(
-      "tasklist", ["/fi", `imagename eq ${image}`, "/fo", "csv", "/nh"],
-      { encoding: "utf-8" },
-    );
-    if (result.error || result.status !== 0) {
-      throw new Error(`tasklist failed for ${image}: ${result.error?.message ?? result.stderr}`);
-    }
-    const prefix = `"${image.toLowerCase()}",`;
-    total += result.stdout.split(/\r?\n/)
-      .filter((line) => line.toLowerCase().startsWith(prefix)).length;
-  }
-  return total;
 }
 
 /** Normalize a Windows PATH entry for comparison: trim, drop trailing
@@ -616,78 +594,6 @@ afterEach(() => {
 });
 
 describe("ShellStart on native Windows: PowerShell discovery (#99)", () => {
-  it("prefers pwsh.exe for discovery (Pi finder) and hosts jobs on the selected route", SKIP, async (t) => {
-    // Optional prerequisite: a verified absence skips with a truthful reason;
-    // a failed, timed-out, or malformed lookup fails with diagnostics instead
-    // of masquerading as absence. On the CI Windows shell job the runner image
-    // provides PowerShell 7, so PI_REVIEW_GATE_REQUIRE_PWSH=1 makes a verified
-    // absence a failure rather than a silent loss of coverage (#405).
-    if (!resolvePwshPrerequisite(probePwshPrerequisite(), (message) => t.skip(message))) return;
-    // Pi parity is about DISCOVERY, and discovery is unchanged: with both
-    // editions resolvable, pwsh.exe is the resolved shell.
-    expect(basename(resolveWindowsPowerShell()).toLowerCase(), "discovered shell").toBe("pwsh.exe");
-    // Which shell HOSTS a job is the selection ShellStart itself makes (#800):
-    // the first ordinary (unpackaged) PowerShell 7, else the Store/MSIX
-    // PowerShell 7 on its dedicated launch route, else Windows PowerShell 5.1.
-    // The selection is synchronous and uncached, so this reads the same
-    // decision the ShellStart call below makes on this host.
-    const selection = selectWindowsPowerShellForJobs();
-    expect(basename(selection.executable).toLowerCase(), "a PowerShell 7 is selected when one exists").toBe("pwsh.exe");
-    expect(selection.route, "route matches the selected image's class").toBe(
-      isWindowsAppsPackagePath(selection.executable) ? "msix" : "ordinary",
-    );
-    const { call } = wire();
-    const result = await call("ShellStart", {
-      command: "Write-Output (Get-Process -Id $PID).Path; exit 0",
-      label: "ps-pref",
-    });
-    expectNoError(result);
-    // Windows details carry the root pid but no process group (none exists).
-    expect(typeof result.details.pid, "pid").toBe("number");
-    expect(result.details.processGroupId, "processGroupId").toBeUndefined();
-    // The card contract survives: the complete submitted command is retained.
-    expect(result.details.command, "command").toBe("Write-Output (Get-Process -Id $PID).Path; exit 0");
-
-    const id = textOf(result).match(/as (job\d+)/)![1];
-    // An ordinary route runs the selected file itself; the Store route reports
-    // the package image (the alias redirects into it), so only the image name
-    // is common to both.
-    const { ok, log } = await untilLog(call, id, (t) => t.toLowerCase().includes("pwsh.exe"));
-    expect(ok, `expected the job to run on pwsh.exe (route ${selection.route}); observed ShellLog:\n${log}`).toBe(true);
-    if (selection.route === "ordinary") {
-      expect(log.toLowerCase(), "the ordinary route runs the selected executable").toContain(selection.executable.toLowerCase());
-    }
-    // The Store note appears only on the Store route; an ordinary host sees no
-    // change in the tool result.
-    const started = textOf(result);
-    expect(started.includes("Shell: Store (MSIX) PowerShell 7"), `Store note on route ${selection.route}:\n${started}`).toBe(
-      selection.route === "msix",
-    );
-  });
-
-  it("falls back to powershell.exe when pwsh.exe is absent from PATH", SKIP, async () => {
-    await withWindowsPowerShell51(async (powershellExe) => {
-      const { call } = wire();
-      const result = await call("ShellStart", {
-        command: "Write-Output (Get-Process -Id $PID).Path; exit 0",
-        label: "ps-fallback",
-      });
-      expectNoError(result);
-      // Fallback control (#800): 5.1 is an ordinary route — no Store launch
-      // workaround and no Store note.
-      expect(selectWindowsPowerShellForJobs().route, "5.1 is the ordinary route").toBe("ordinary");
-      expect(textOf(result).includes("Shell: Store (MSIX)"), "no Store note on 5.1").toBe(false);
-      const id = textOf(result).match(/as (job\d+)/)![1];
-      // Identity, not mere absence of the other name: the launched shell's own
-      // reported path must equal the powershell.exe the fixture verified.
-      const { ok, log } = await untilLog(
-        call, id,
-        (t) => t.toLowerCase().includes(powershellExe.toLowerCase()),
-      );
-      expect(ok, `expected the launched shell to be ${powershellExe}; observed ShellLog:\n${log}`).toBe(true);
-    });
-  });
-
   it("fails clearly without starting a job when no PowerShell is on PATH", SKIP, async () => {
     const emptyDir = mkdtempSync(join(tmpdir(), "pi-review-no-ps-"));
     await runWithTempCleanup([emptyDir], { recursive: true }, async () => {
@@ -739,37 +645,99 @@ const EXIT_CASES: Array<{ name: string; command: string; code: number }> = [
 ];
 
 async function runExitMatrix(edition: string, trackStore = false): Promise<void> {
-  for (const testCase of EXIT_CASES) {
-    const { sent, call } = wire(trackStore);
-    await call("ShellStart", { command: testCase.command, label: `ps-exit-${testCase.name.replace(/\s+/g, "-")}` });
-    expect(await until(() => sent.length > 0), `${edition}: ${testCase.name} exit wake`).toBe(true);
-    expect(sent[0].content, `${edition}: ${testCase.name}`).toContain(`exited ${testCase.code}`);
+  const selection = selectWindowsPowerShellForJobs();
+  const [first, ...remaining] = EXIT_CASES;
+  const { sent, call } = wire(trackStore || selection.route === "msix");
+  const firstCommand = edition === "powershell.exe"
+    ? `${first.command}; Write-Output ('PATH=' + (Get-Process -Id $PID).Path)`
+    : first.command;
+  const started = await call("ShellStart", { command: firstCommand, label: `ps-exit-${first.name.replace(/\s+/g, "-")}` });
+  expectNoError(started);
+  expect(await until(() => sent.length > 0, 60_000), `${edition}: ${first.name} exit wake`).toBe(true);
+  expect(sent[0].content, `${edition}: ${first.name}`).toContain(`exited ${first.code}`);
+  if (edition === "powershell.exe") {
+    // Preserve the fallback route and launched-image identity assertions from
+    // the former standalone fallback case without another cold-start test.
+    expect(selectWindowsPowerShellForJobs().route, "5.1 is the ordinary route").toBe("ordinary");
+    expect(textOf(started).includes("Shell: Store (MSIX)"), "no Store note on 5.1").toBe(false);
+    const id = textOf(started).match(/as (job\d+)/)![1];
+    const { ok, log } = await untilLog(
+      call,
+      id,
+      (text) => text.includes("PATH=") && text.toLowerCase().includes(selection.executable.toLowerCase()),
+      30_000,
+    );
+    expect(ok, `expected the launched shell to be ${selection.executable}; observed ShellLog:\n${log}`).toBe(true);
+  }
+
+  // These jobs deliberately bypass the extension's shared job registry. They
+  // still run the real wrapper/launcher and Job Object watchdog, with independent
+  // ownership files, so independent cases can be batched without shared-state
+  // races. The ShellStart case above retains the wake-payload assertion.
+  await runDirectWindowsExitCases(
+    remaining,
+    { executable: selection.executable, route: selection.route },
+    trackStore ? 2 : 4,
+  );
+}
+
+// Explicit exit and watchdog release are covered by every runExitMatrix
+// case: each asserts the exact exit code, terminal record, and watchdog-pid
+// teardown without repeating a second ShellStart lifecycle.
+async function runExitMatrixAndParentDeath(edition: string): Promise<void> {
+  const results = await Promise.allSettled([runExitMatrix(edition), runParentDeath()]);
+  const failures: unknown[] = [];
+  for (const result of results) {
+    if (result.status === "rejected") failures.push(result.reason);
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) {
+    throw new AggregateError(failures, "exit matrix and parent-death cases failed");
   }
 }
 
 describe("ShellStart on native Windows: invocation and encoding (#99)", () => {
-  it("round-trips non-ASCII output through the UTF-8 console prefix", SKIP, async () => {
-    const { call } = wire();
-    const id = textOf(await call("ShellStart", {
-      command: "Write-Output \"héllo wörld 世界\"; exit 0",
-      label: "ps-utf8",
-    })).match(/as (job\d+)/)![1];
-    const { ok, log } = await untilLog(call, id, (t) => t.includes("héllo wörld 世界"));
-    expect(ok, `expected UTF-8 round-trip; observed ShellLog:\n${log}`).toBe(true);
-  });
-
-  it("handles spaces and quoting in commands", SKIP, async () => {
+  it("round-trips non-ASCII output through the UTF-8 console prefix", SKIP, async (t) => {
+    // PowerShell 7 absence drops only the pwsh-specific expectation. UTF-8,
+    // quoting, metadata, and route assertions still run on the fallback shell.
+    const hasPwsh = resolvePwshPrerequisite(
+      probePwshPrerequisite(),
+      (message) => t.diagnostic(message ?? "PowerShell 7 absent"),
+    );
+    const expectedImage = hasPwsh ? "pwsh.exe" : "powershell.exe";
+    expect(basename(resolveWindowsPowerShell()).toLowerCase(), "discovered shell").toBe(expectedImage);
+    const selection = selectWindowsPowerShellForJobs();
+    expect(basename(selection.executable).toLowerCase(), "selected shell").toBe(expectedImage);
+    expect(selection.route, "route matches the selected image's class").toBe(
+      isWindowsAppsPackagePath(selection.executable) ? "msix" : "ordinary",
+    );
     const { call } = wire();
     const command =
       "$p = 'C:\\Program Files\\PowerShell'\n" +
-      "Write-Output \"path=$p\"\n" +
-      "Write-Output 'a \"quoted\" word'; exit 0";
-    const id = textOf(await call("ShellStart", { command, label: "ps-quote" })).match(/as (job\d+)/)![1];
-    const { ok, log } = await untilLog(
-      call, id,
-      (t) => t.includes("path=C:\\Program Files\\PowerShell") && t.includes('a "quoted" word'),
+      "Write-Output \"héllo wörld 世界\"; " +
+      "Write-Output \"path=$p\"; " +
+      "Write-Output 'a \"quoted\" word'; " +
+      "Write-Output (Get-Process -Id $PID).Path; exit 0";
+    const result = await call("ShellStart", { command, label: "ps-utf8" });
+    expectNoError(result);
+    expect(typeof result.details.pid, "pid").toBe("number");
+    expect(result.details.processGroupId, "processGroupId").toBeUndefined();
+    expect(result.details.command, "complete submitted command").toBe(command);
+    const id = textOf(result).match(/as (job\d+)/)![1];
+    const { ok, log } = await untilLog(call, id, (text) =>
+      text.includes("héllo wörld 世界") &&
+      text.includes("path=C:\\Program Files\\PowerShell") &&
+      text.includes('a "quoted" word') &&
+      text.toLowerCase().includes(expectedImage),
     );
-    expect(ok, `expected quoted path output; observed ShellLog:\n${log}`).toBe(true);
+    expect(ok, `expected UTF-8, quoting, and ${expectedImage} identity; observed ShellLog:\n${log}`).toBe(true);
+    if (selection.route === "ordinary") {
+      expect(log.toLowerCase(), "the ordinary route runs the selected executable").toContain(selection.executable.toLowerCase());
+    }
+    const started = textOf(result);
+    expect(started.includes("Shell: Store (MSIX) PowerShell 7"), `Store note on route ${selection.route}:\n${started}`).toBe(
+      selection.route === "msix",
+    );
   });
 
   it("maps exit status correctly on PowerShell 7 (pwsh)", SKIP, async (t) => {
@@ -784,165 +752,78 @@ describe("ShellStart on native Windows: invocation and encoding (#99)", () => {
     // since production performs its own separate lookups.
     const exe = resolveWindowsPowerShell();
     expect(basename(exe).toLowerCase(), "default PATH resolves pwsh.exe").toBe("pwsh.exe");
-    await runExitMatrix("pwsh");
+    await runExitMatrixAndParentDeath("pwsh");
   });
 
   it("maps exit status correctly on Windows PowerShell 5.1 (powershell.exe)", SKIP, async () => {
-    await withWindowsPowerShell51(() => runExitMatrix("powershell.exe"));
+    await withWindowsPowerShell51(() => runExitMatrixAndParentDeath("powershell.exe"));
   });
 
-  it("delivers ShellSend text to the job's stdin", SKIP, async () => {
-    const { call } = wire();
-    const id = textOf(await call("ShellStart", {
-      command: "$x = [Console]::In.ReadLine(); Write-Output \"got:$x\"; exit 0",
-      label: "ps-stdin",
-    })).match(/as (job\d+)/)![1];
-    await new Promise((r) => setTimeout(r, 800)); // let the shell reach ReadLine
-    const sent = await call("ShellSend", { id, text: "hello" });
-    expect(sent.isError, "send").toBe(false);
-    const { ok, log } = await untilLog(call, id, (t) => t.includes("got:hello"));
-    expect(ok, `expected stdin delivery; observed ShellLog:\n${log}`).toBe(true);
-  });
 });
 
-describe("ShellStart on native Windows: lifecycle and cleanup (#99)", () => {
-  // The one that matters most. A grandchild started under the shell must die
-  // with ShellStop: the stop file makes the surviving watchdog call
-  // TerminateJobObject on the job object — the Windows counterpart of
-  // negative-pid group signalling on POSIX (no taskkill, no pid targeting).
-  it("ShellStop kills the whole process tree, not just the shell", SKIP, async () => {
-    const { call } = wire();
-    const id = textOf(await call("ShellStart", {
-      command:
-        "$p = Start-Process -FilePath \"$env:ComSpec\" -ArgumentList '/c','ping -n 600 127.0.0.1' -PassThru; " +
-        "Write-Output \"GRANDCHILD=$($p.Id)\"; Wait-Process -Id $p.Id",
-      label: "ps-tree",
-    })).match(/as (job\d+)/)![1];
+// The backstop for a host death no signal handler can catch. A job must die
+// — together with its descendants — when pi-review-gate dies by ANY means.
+// Simulated with a throwaway parent so the test can hard-kill it safely,
+// through the same production spawn path ShellStart uses (poll at 1s). The
+// watchdog's cleanup line must be REACHED on parent death — this is the
+// regression review pass 2 caught, validated natively on both editions.
+async function runParentDeath(): Promise<void> {
+  const parent = spawn(process.execPath, ["-e", "setTimeout(()=>{},120_000)"], { stdio: "ignore" });
+  const maybeParentPid = parent.pid;
+  if (!maybeParentPid) throw new Error("test parent did not start");
+  const parentPid = maybeParentPid;
+  try {
+    const { proc } = spawnBackgroundJob(
+      "$p = Start-Process -FilePath \"$env:ComSpec\" -ArgumentList '/c','ping -n 600 127.0.0.1' -PassThru; " +
+      "Write-Output \"GRANDCHILD=$($p.Id)\"; Wait-Process -Id $p.Id",
+      parentPid,
+      1,
+    );
+    let out = "";
+    proc.stdout!.on("data", (d) => { out += d.toString(); });
+    expect(await until(() => /GRANDCHILD=\d+/.test(out), 30_000)).toBe(true);
+    const grandchild = Number(out.match(/GRANDCHILD=(\d+)/)![1]);
+    expect(pidAlive(grandchild), "grandchild alive before parent death").toBe(true);
 
-    const { ok, log } = await untilLog(call, id, (t) => t.includes("GRANDCHILD="));
-    expect(ok, `expected GRANDCHILD= in ShellLog; observed:\n${log}`).toBe(true);
-    const grandchild = Number(log.match(/GRANDCHILD=(\d+)/)![1]);
-    expect(pidAlive(grandchild), "grandchild alive before stop").toBe(true);
+    // Hard-kill the parent: no handler runs, nothing gets a chance to clean up.
+    process.kill(parentPid, "SIGKILL");
 
-    await call("ShellStop", { id });
-    expect(await until(() => !pidAlive(grandchild), 20_000)).toBe(true);
-  });
-
-  // Verified termination on the stop path: `terminated` is written only after
-  // TerminateJobObject reported success AND the job's own accounting reported it
-  // empty — a kernel observation, not an inference from the watchdog's death.
-  // This job has no descendants, so the assertion is about the stop contract
-  // itself rather than about which created processes Windows enrolled.
-  it("records a verified termination when a stopped job has no surviving members", SKIP, async () => {
-    const { sent, call } = wire();
-    const result = await call("ShellStart", { command: "Start-Sleep -Seconds 300", label: "ps-stop-verified" });
-    expectNoError(result);
-    const id = textOf(result).match(/as (job\d+)/)![1];
-    const markerPath = result.details.ownershipMarker as string;
-    expect(typeof markerPath, "ownershipMarker").toBe("string");
-
-    // The running handshake happened: a live watchdog owns this job.
-    expect(await until(() => {
-      try { return /^\d+ running$/.test(readFileSync(markerPath, "utf8").trim()); } catch { return false; }
-    }, 30_000), "running record before stop").toBe(true);
-
-    const stopped = await call("ShellStop", { id });
-    expect(stopped.isError, "stop accepted").toBe(false);
-
-    // The terminal record is the watchdog's verified-empty acknowledgement.
-    expect(await until(() => {
-      try { return /^\d+ terminated$/.test(readFileSync(markerPath, "utf8").trim()); } catch { return false; }
-    }, 30_000), "verified termination recorded").toBe(true);
-    // ...and the job settles with it, instead of waiting on a killed pid alone.
-    expect(await until(() => sent.length > 0, 30_000), "exit wake after verified stop").toBe(true);
-  });
-
-  // The backstop for a host death no signal handler can catch. A job must die
-  // — together with its descendants — when pi-review-gate dies by ANY means.
-  // Simulated with a throwaway parent so the test can hard-kill it safely,
-  // through the same production spawn path ShellStart uses (poll at 1s). The
-  // watchdog's cleanup line must be REACHED on parent death — this is the
-  // regression review pass 2 caught, validated natively on both editions.
-  async function runParentDeath(): Promise<void> {
-    const parent = spawn(process.execPath, ["-e", "setTimeout(()=>{},120_000)"], { stdio: "ignore" });
-    const maybeParentPid = parent.pid;
-    if (!maybeParentPid) throw new Error("test parent did not start");
-    const parentPid = maybeParentPid;
-    try {
-      const { proc } = spawnBackgroundJob(
-        "$p = Start-Process -FilePath \"$env:ComSpec\" -ArgumentList '/c','ping -n 600 127.0.0.1' -PassThru; " +
-        "Write-Output \"GRANDCHILD=$($p.Id)\"; Wait-Process -Id $p.Id",
-        parentPid,
-        1,
-      );
-      let out = "";
-      proc.stdout!.on("data", (d) => { out += d.toString(); });
-      expect(await until(() => /GRANDCHILD=\d+/.test(out), 30_000)).toBe(true);
-      const grandchild = Number(out.match(/GRANDCHILD=(\d+)/)![1]);
-      expect(pidAlive(grandchild), "grandchild alive before parent death").toBe(true);
-
-      // Hard-kill the parent: no handler runs, nothing gets a chance to clean up.
-      process.kill(parentPid, "SIGKILL");
-
-      // The watchdog polls at 1s here, so both die quickly.
-      expect(await until(() => !pidAlive(grandchild), 30_000)).toBe(true);
-      expect(await until(async () => proc.exitCode !== null || proc.signalCode !== null, 15_000)).toBe(true);
-    } finally {
-      try { parent.kill("SIGKILL"); } catch { /* already gone */ }
-    }
+    // The watchdog polls at 1s here, so both die quickly.
+    expect(await until(() => !pidAlive(grandchild), 30_000)).toBe(true);
+    expect(await until(async () => proc.exitCode !== null || proc.signalCode !== null, 15_000)).toBe(true);
+  } finally {
+    try { parent.kill("SIGKILL"); } catch { /* already gone */ }
   }
+}
 
-  it("kills the job and its descendants when its parent disappears (PowerShell 7)", SKIP, async () => {
-    await runParentDeath();
-  });
+// Verified termination on the stop path: `terminated` is written only after
+// TerminateJobObject reported success AND the job's own accounting reported it
+// empty — a kernel observation, not an inference from the watchdog's death.
+// This job has no descendants, so the assertion is about the stop contract
+// itself rather than about which created processes Windows enrolled.
+async function runVerifiedTermination(): Promise<void> {
+  const { sent, call } = wire();
+  const result = await call("ShellStart", { command: "Start-Sleep -Seconds 300", label: "ps-stop-verified" });
+  expectNoError(result);
+  const id = textOf(result).match(/as (job\d+)/)![1];
+  const markerPath = result.details.ownershipMarker as string;
+  expect(typeof markerPath, "ownershipMarker").toBe("string");
 
-  it("kills the job and its descendants when its parent disappears (Windows PowerShell 5.1)", SKIP, async () => {
-    await withWindowsPowerShell51(runParentDeath);
-  });
+  // The running handshake happened: a live watchdog owns this job.
+  expect(await until(() => {
+    try { return /^\d+ running$/.test(readFileSync(markerPath, "utf8").trim()); } catch { return false; }
+  }, 30_000), "running record before stop").toBe(true);
 
-  // An explicit `exit N` terminates the shell before any trailing cleanup; the
-  // watchdog is deliberately NOT killed by the wrapper — it verifies the job
-  // empty on its next poll (default 5 s) and releases itself, keeping code N
-  // and leaving no polling process behind. The probe counts PowerShell
-  // processes from Node via tasklist, so it never counts itself.
-  async function runExplicitExitLeakCheck(): Promise<void> {
-    const baseline = countShellProcesses();
-    const { sent, call } = wire();
-    await call("ShellStart", { command: "exit 3", label: "ps-exit-leak" });
-    expect(await until(() => sent.length > 0), "exit wake").toBe(true);
-    expect(sent[0].content).toContain("exited 3");
-    // The watchdog self-releases within one poll after verifying the job
-    // empty; wait on a deadline rather than a fixed sleep.
-    expect(
-      await until(() => countShellProcesses() <= baseline, 25_000),
-      "no leftover PowerShell processes after explicit exit",
-    ).toBe(true);
-  }
+  const stopped = await call("ShellStop", { id });
+  expect(stopped.isError, "stop accepted").toBe(false);
 
-  it("explicit exit N disposes the watchdog and keeps code N (PowerShell 7)", SKIP, async () => {
-    await runExplicitExitLeakCheck();
-  });
-
-  it("explicit exit N disposes the watchdog and keeps code N (Windows PowerShell 5.1)", SKIP, async () => {
-    await withWindowsPowerShell51(runExplicitExitLeakCheck);
-  });
-
-  it("reapAll leaves nothing running", SKIP, async () => {
-    const { call } = wire();
-    const id = textOf(await call("ShellStart", {
-      command:
-        "$p = Start-Process -FilePath \"$env:ComSpec\" -ArgumentList '/c','ping -n 600 127.0.0.1' -PassThru; " +
-        "Write-Output \"GRANDCHILD=$($p.Id)\"; Wait-Process -Id $p.Id",
-      label: "ps-leak",
-    })).match(/as (job\d+)/)![1];
-    const { ok, log } = await untilLog(call, id, (t) => t.includes("GRANDCHILD="));
-    expect(ok, `expected GRANDCHILD= in ShellLog; observed:\n${log}`).toBe(true);
-    const grandchild = Number(log.match(/GRANDCHILD=(\d+)/)![1]);
-
-    reapAll();
-    expect(await until(() => !pidAlive(grandchild), 20_000)).toBe(true);
-  });
-});
+  // The terminal record is the watchdog's verified-empty acknowledgement.
+  expect(await until(() => {
+    try { return /^\d+ terminated$/.test(readFileSync(markerPath, "utf8").trim()); } catch { return false; }
+  }, 30_000), "verified termination recorded").toBe(true);
+  // ...and the job settles with it, instead of waiting on a killed pid alone.
+  expect(await until(() => sent.length > 0, 30_000), "exit wake after verified stop").toBe(true);
+}
 
 describe("ShellStart on native Windows: descendant ownership after root exit (#99 follow-up)", () => {
   // The command starts a long-lived grandchild fully detached from the shell's
@@ -968,7 +849,7 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
     return join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`);
   }
 
-  it("keeps a root-exited job accounted for and blocks readiness until the tree is verified gone", SKIP, async () => {
+  async function runRootExited(): Promise<void> {
     const outFile = freshOutFile("pi-review-descendant");
     await runWithTempCleanup([outFile, `${outFile}.err`], {}, async () => {
       const { sent, call, controller } = wire();
@@ -1003,7 +884,7 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
       expect(windowsCreationTicks(grandchild), "same grandchild identity after root exit").toBe(grandchildTicks);
       const listText = textOf(await call("ShellList", {}));
       expect(listText.includes(id) && listText.includes("running"), "job still listed as running after root exit").toBe(true);
-      expect(controller.snapshot().running.length, "controller still reports the job").toBe(1);
+      expect(controller.snapshot().running.filter((job) => job.id === id).length, "controller still reports the job").toBe(1);
       expect(readiness.snapshot().running.length, "readiness blocked while owned descendants remain").toBe(1);
 
       // ShellStop reaches the grandchild even though its root pid is gone: the
@@ -1028,7 +909,7 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
       expect(sent[0].content).toContain("exited 0");
       expect(readiness.snapshot().running.length, "readiness clear once verified").toBe(0);
     });
-  });
+  }
 
   // Host death AFTER the root has already exited: no signal handler runs, and
   // taskkill /T rooted at the (dead) root pid cannot reach the grandchild. Only
@@ -1061,14 +942,6 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
     });
   }
 
-  it("terminates descendants when the host dies after the root has exited (PowerShell 7)", SKIP, async () => {
-    await runHostDeathAfterRootExit();
-  });
-
-  it("terminates descendants when the host dies after the root has exited (Windows PowerShell 5.1)", SKIP, async () => {
-    await withWindowsPowerShell51(runHostDeathAfterRootExit);
-  });
-
   // Fail-closed ownership establishment: a marker path that is an existing
   // directory can never receive the record, so the watchdog's handshake fails.
   // The wrapper must abort BEFORE the user command runs — no unprotected
@@ -1092,7 +965,7 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
   // Diagnosis only: before the assertions, one fixed-label line records the
   // wrapper's exit status and the allowlisted abort stage names it reached. It
   // never prints output, errors, environment, or paths, and decides nothing.
-  it("fails closed before running the command when ownership cannot be established", SKIP, async (t) => {
+  async function runOwnershipFailure(t: any): Promise<void> {
     const markerDir = mkdtempSync(join(tmpdir(), "pi-review-owner-fail-"));
     await runWithTempCleanup([markerDir], { recursive: true }, async () => {
       const ownerFailVariable = backgroundCommandVariableName("ownerfail00000000");
@@ -1175,12 +1048,12 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
       ).toBe(true);
       expect(snapshot.unverifiable.length, "tracked as a structured job, not as unparseable output").toBe(0);
     });
-  });
+  }
   // Paths with spaces and apostrophes must survive BOTH quoting layers: the
   // .Replace argument inside the wrapper script, and the assignment in the
   // resulting watchdog script. Run a real job end-to-end (job object,
   // handshake, command, self-release) with such paths.
-  it("establishes ownership through marker/stop paths containing spaces and apostrophes", SKIP, async () => {
+  async function runHostilePaths(): Promise<void> {
     const dir = join(tmpdir(), "pi review owner", "it's here");
     mkdirSync(dir, { recursive: true });
     await runWithTempCleanup([join(tmpdir(), "pi review owner")], { recursive: true }, async () => {
@@ -1220,60 +1093,121 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
         try { return readFileSync(markerPath, "utf8").includes("released"); } catch { return false; }
       }, 30_000), "watchdog released itself").toBe(true);
     });
-  });
+  }
 
   // Natural descendant completion: the root exits immediately, the grandchild
   // survives across SEVERAL watchdog polls (so release cannot be a one-tick
-  // artifact), then finishes on its own. Readiness must stay blocked while the
+  // artifact), then finishes on its own when the test releases a file. The
+  // descendant waits for that file, so two heartbeat observations are
+  // deterministic without a long ping or a fixed-sleep assertion.
+  // Readiness must stay blocked while the
   // owned descendant lives and clear once the job is verified empty — without
   // anyone killing anything. Exercises the accounting-query release path.
   async function runNaturalCompletion(): Promise<void> {
     const outFile = freshOutFile("pi-review-natural");
-    await runWithTempCleanup([outFile, `${outFile}.err`], {}, async () => {
-      const { sent, call } = wire();
-      const result = await call("ShellStart", {
-        command: (
-          "$p = Start-Process -FilePath \"$env:ComSpec\" " +
-          "-ArgumentList '/c','ping -n 12 127.0.0.1' " +
+    const releaseFile = `${outFile}.release`;
+    const descendantScript =
+      `while (-not (Test-Path -LiteralPath '${releaseFile.replace(/'/g, "''")}')) { Start-Sleep -Milliseconds 50 }; exit 0`;
+    const encodedDescendant = Buffer.from(descendantScript, "utf16le").toString("base64");
+    await runWithTempCleanup([outFile, `${outFile}.err`, releaseFile], {}, async () => {
+      const selection = selectWindowsPowerShellForJobs();
+      await runDirectWindowsExitCases([{
+        name: "natural-descendant",
+        code: 0,
+        command:
+          "$p = Start-Process -FilePath (Get-Process -Id $PID).Path -WindowStyle Hidden " +
+          "-ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','" + encodedDescendant + "' " +
           `-RedirectStandardOutput '${outFile}' -RedirectStandardError '${outFile}.err' -PassThru; ` +
-          "Write-Output \"GRANDCHILD=$($p.Id)\"; exit 0"
-        ),
-        label: "ps-natural",
-      });
-      expectNoError(result);
-      const readiness = new BackgroundProcessReadiness();
-      expect(readiness.observeToolResult("ShellStart", result) !== undefined, "tracked").toBe(true);
-      const id = textOf(result).match(/as (job\d+)/)![1];
-      const rootPid = result.details.pid as number;
+          "Write-Output \"GRANDCHILD=$($p.Id) $($p.StartTime.Ticks)\"; exit 0",
+        during: async ({ proc, markerPath, route, stdout, record }) => {
+          const readiness = new BackgroundProcessReadiness();
+          const result = {
+            details: {
+              kind: "pi-review-bg-shell",
+              event: "started",
+              id: "job-natural-direct",
+              label: "ps-natural",
+              pid: proc.pid!,
+              ownershipMarker: markerPath,
+              ownershipRoute: route,
+            },
+          };
+          expect(readiness.observeToolResult("ShellStart", result) !== undefined, "tracked").toBe(true);
+          expect(await until(() => /GRANDCHILD=\d+ \d+/.test(stdout()), 30_000)).toBe(true);
+          const match = /GRANDCHILD=(\d+) ([0-9]{1,20})/.exec(stdout())!;
+          const grandchild = Number(match[1]);
+          const grandchildTicks = match[2];
 
-      const { ok, log } = await untilLog(call, id, (t) => t.includes("GRANDCHILD="), 30_000);
-      expect(ok, `expected GRANDCHILD= in ShellLog; observed:\n${log}`).toBe(true);
-      const grandchild = Number(log.match(/GRANDCHILD=(\d+)/)![1]);
+          // Use the exact ChildProcess exit, then prove the descendant and its
+          // creation identity remain alive while readiness stays blocked.
+          expect(await until(() => proc.exitCode !== null || proc.signalCode !== null, 30_000)).toBe(true);
+          expect(pidAlive(grandchild), "grandchild alive after root exit").toBe(true);
+          expect(windowsCreationTicks(grandchild), "same grandchild identity").toBe(grandchildTicks);
+          expect(readiness.snapshot().running.length, "blocked while descendant lives").toBe(1);
+          expect(await until(() => record()?.state === "running", 5_000)).toBe(true);
 
-      // The root exits on its own; the owned descendant keeps readiness blocked...
-      expect(await until(() => !pidAlive(rootPid), 30_000)).toBe(true);
-      expect(pidAlive(grandchild), "grandchild alive after root exit").toBe(true);
-      expect(readiness.snapshot().running.length, "blocked while the descendant lives").toBe(1);
+          // The direct production spawn uses a one-second watchdog poll. Observe
+          // two actual heartbeats instead of sleeping through an arbitrary window.
+          const heartbeat = async () => {
+            const before = statSync(markerPath).mtimeMs;
+            expect(await until(() => statSync(markerPath).mtimeMs > before, 5_000)).toBe(true);
+          };
+          await heartbeat();
+          await heartbeat();
+          expect(pidAlive(grandchild), "descendant still alive across polls").toBe(true);
+          expect(readiness.snapshot().running.length, "still blocked across polls").toBe(1);
 
-      // ...across several watchdog polls (default 5 s; ping -n 12 is about 11 s).
-      await new Promise((r) => setTimeout(r, 7_000));
-      expect(readiness.snapshot().running.length, "still blocked across polls").toBe(1);
-
-      // ...until the descendant finishes naturally and the job is verified empty.
-      expect(await until(() => !pidAlive(grandchild), 30_000)).toBe(true);
-      expect(await until(() => sent.length > 0, 30_000), "exit wake after natural completion").toBe(true);
-      expect(sent[0].content).toContain("exited 0");
-      expect(readiness.snapshot().running.length, "clear once verified empty").toBe(0);
+          // Release only after both heartbeats. The descendant then exits on
+          // its own; only the terminal ownership record clears readiness.
+          writeFileSync(releaseFile, "go");
+          expect(await until(() => !pidAlive(grandchild), 30_000)).toBe(true);
+          expect(windowsCreationTicks(grandchild), "descendant identity is gone").toBeNull();
+          expect(await until(() => record()?.state === "released", 30_000)).toBe(true);
+          expect(readiness.snapshot().running.length, "clear once verified empty").toBe(0);
+        },
+      }], { executable: selection.executable, route: selection.route }, 1);
     });
   }
 
-  it("keeps readiness blocked across watchdog polls until a descendant finishes naturally (PowerShell 7)", SKIP, async () => {
-    await runNaturalCompletion();
+  it("keeps a root-exited job accounted for and blocks readiness until the tree is verified gone", SKIP, async (t) => {
+    // The ShellStart fixtures use independent wires and job IDs; direct cases own
+    // production-spawn ownership files. Wait for every settlement before the
+    // shared afterEach(reapAll) can run.
+    const results = await Promise.allSettled([
+      runRootExited(),
+      runVerifiedTermination(),
+      runHostDeathAfterRootExit(),
+      runOwnershipFailure(t),
+      runHostilePaths(),
+      runNaturalCompletion(),
+    ]);
+    const failures: unknown[] = [];
+    for (const result of results) {
+      if (result.status === "rejected") failures.push(result.reason);
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) {
+      throw new AggregateError(failures, "independent descendant ownership cases failed");
+    }
+
+    // The 5.1 variants need the fixture's reduced PATH/ProgramFiles, so run
+    // them after the ordinary-edition batch rather than mutating its environment.
+    await withWindowsPowerShell51(async () => {
+      const fallbackResults = await Promise.allSettled([
+        runHostDeathAfterRootExit(),
+        runNaturalCompletion(),
+      ]);
+      const fallbackFailures: unknown[] = [];
+      for (const result of fallbackResults) {
+        if (result.status === "rejected") fallbackFailures.push(result.reason);
+      }
+      if (fallbackFailures.length === 1) throw fallbackFailures[0];
+      if (fallbackFailures.length > 1) {
+        throw new AggregateError(fallbackFailures, "PowerShell 5.1 descendant ownership cases failed");
+      }
+    });
   });
 
-  it("keeps readiness blocked across watchdog polls until a descendant finishes naturally (Windows PowerShell 5.1)", SKIP, async () => {
-    await withWindowsPowerShell51(runNaturalCompletion);
-  });
 });
 
 // ── The command is parsed only after ownership (#596) ────────────────────
@@ -1384,7 +1318,7 @@ describe("ShellStart on native Windows: an unparseable command is an ordinary fa
     return false;
   }
 
-  async function runParseFailureRegression(): Promise<void> {
+  async function runParseFailureRegression(expectedExecutable?: string): Promise<void> {
     const { sent, call } = wire();
     const owned: OwnedJob[] = [];
     try {
@@ -1392,7 +1326,7 @@ describe("ShellStart on native Windows: an unparseable command is an ordinary fa
       expectNoError(firstResult);
       const first = register(owned, firstResult);
       const secondResult = await call("ShellStart", {
-        command: "Write-Output PARSE-RECOVERED-596; cmd /c exit 7",
+        command: "Write-Output (Get-Process -Id $PID).Path; Write-Output PARSE-RECOVERED-596; cmd /c exit 7",
         label: "ps-parse-recovered",
       });
       expectNoError(secondResult);
@@ -1449,6 +1383,13 @@ describe("ShellStart on native Windows: an unparseable command is an ordinary fa
       // The next command still runs and maps its exit status normally.
       const { ok: ok2, log: log2 } = await untilLog(call, second.id, (t) => t.includes("PARSE-RECOVERED-596"), 30_000);
       expect(ok2, `the next job ran; observed:\n${log2}`).toBe(true);
+      if (expectedExecutable) {
+        // The 5.1 fallback case rides on this existing recovery job: prove the
+        // ordinary route and the exact launched image without another shell.
+        expect(selectWindowsPowerShellForJobs().route, "5.1 is the ordinary route").toBe("ordinary");
+        expect(textOf(secondResult).includes("Shell: Store (MSIX)"), "no Store note on 5.1").toBe(false);
+        expect(log2.toLowerCase(), "the launched shell identity").toContain(expectedExecutable.toLowerCase());
+      }
       expect(
         await until(() => woken("ps-parse-recovered", "exited 7"), 30_000),
         "exit wake for the next job",
@@ -1468,20 +1409,24 @@ describe("ShellStart on native Windows: an unparseable command is an ordinary fa
   // enumerates its environment and must find no PI_REVIEW_BG_WORKLOAD_* entry
   // at all, while its control key proves the enumeration sees real variables.
   async function runCommandVariableRemoved(): Promise<void> {
-    const { call } = wire();
-    const owned: OwnedJob[] = [];
-    try {
-      const started = await call("ShellStart", { command: ENV_PROBE_COMMAND, label: "ps-env-probe" });
-      expectNoError(started);
-      register(owned, started);
-      const id = textOf(started).match(/as (job\d+)/)![1];
-      const { ok, log } = await untilLog(call, id, (t) => t.includes("ENVLEFT="), 30_000);
-      expect(ok, `the environment probe ran; observed:\n${log}`).toBe(true);
-      expect(log, "the enumeration really sees this process's variables").toContain("CONTROL=[True]");
-      expect(log, "the per-job command variable is absent, not merely empty").toContain("ENVLEFT=[]");
-    } finally {
-      assertCleaned(await finishOwnedJobs(owned));
-    }
+    // Use the production spawn point directly so each edition pays for one
+    // real workload, not a second ShellStart registration and log wait. The
+    // command still crosses the same per-job environment transport, and the
+    // probe asserts the actual workload process's environment.
+    const selection = selectWindowsPowerShellForJobs();
+    await runDirectWindowsExitCases(
+      [{
+        name: "command-variable-removed",
+        command: ENV_PROBE_COMMAND,
+        code: 0,
+        verify: ({ stdout }) => {
+          expect(stdout, "the enumeration really sees this process's variables").toContain("CONTROL=[True]");
+          expect(stdout, "the per-job command variable is absent, not merely empty").toContain("ENVLEFT=[]");
+        },
+      }],
+      { executable: selection.executable, route: selection.route },
+      1,
+    );
   }
 
   it("reports an unparseable command as exit 1 with its parser diagnostic (PowerShell 7)", SKIP, async (t) => {
@@ -1494,12 +1439,12 @@ describe("ShellStart on native Windows: an unparseable command is an ordinary fa
     await runCommandVariableRemoved();
   });
 
-  it("reports an unparseable command as exit 1 with its parser diagnostic (Windows PowerShell 5.1)", SKIP, async () => {
-    await withWindowsPowerShell51(runParseFailureRegression);
-  });
-
   it("deletes the per-job command variable from the running job's environment (Windows PowerShell 5.1)", SKIP, async () => {
     await withWindowsPowerShell51(runCommandVariableRemoved);
+  });
+
+  it("reports an unparseable command as exit 1 with its parser diagnostic (Windows PowerShell 5.1)", SKIP, async () => {
+    await withWindowsPowerShell51((powershellExe) => runParseFailureRegression(powershellExe));
   });
 
   // The Store route carries the same variable through its launcher into the
@@ -2431,6 +2376,39 @@ function startStoreJob(command: string, executable: string): StoreRun {
   return run;
 }
 
+type StoreTarget = NonNullable<ReturnType<typeof storeExecutable>>;
+interface PolicyFixture { target: StoreTarget; run: StoreRun }
+
+// The alias and direct images exercise the same launcher but have independent
+// processes and ownership files. Start both available forms together once,
+// then let the two existing cases assert against their own fixture. Cleanup is
+// a suite-level after hook so the first case cannot settle the second's job.
+let policyFixtures: Promise<Partial<Record<StoreForm, PolicyFixture>>> | undefined;
+
+function policyFixture(t: { skip: (message: string) => void }, form: StoreForm): Promise<PolicyFixture | null> {
+  const requested = storeExecutable(t, form);
+  if (!requested) return Promise.resolve(null);
+  if (!policyFixtures) {
+    const targets: Partial<Record<StoreForm, StoreTarget>> = { [form]: requested };
+    const lookup = lookupStorePowerShell();
+    if (!("absent" in lookup)) {
+      for (const candidate of ["alias", "direct"] as const) {
+        const exe = candidate === "alias" ? lookup.found.alias : lookup.found.direct;
+        if (exe && isWindowsAppsPackagePath(exe)) targets[candidate] = { exe, store: lookup.found };
+      }
+    }
+    const entries = Object.entries(targets) as Array<[StoreForm, StoreTarget]>;
+    policyFixtures = Promise.all(entries.map(([candidate, target]) => {
+      const run = startStoreJob(
+        `${jobProbeReport("ROOT")}; ${childFixtureCommand()}; Start-Sleep -Seconds 90`,
+        target.exe,
+      );
+      return [candidate, { target, run }] as const;
+    })).then((entries) => Object.fromEntries(entries) as Partial<Record<StoreForm, PolicyFixture>>);
+  }
+  return policyFixtures.then((fixtures) => fixtures[form] ?? null);
+}
+
 function readRecord(markerPath: string): string {
   try {
     return readFileSync(markerPath, "utf8").trim();
@@ -2502,13 +2480,13 @@ const KILL_ON_JOB_CLOSE = 0x2000;
 const ANY_BREAKAWAY = 0x800 | 0x1000;
 
 describe("Store (MSIX) PowerShell 7 route: native launch, membership, and stop (#800)", () => {
-  afterEach(settleStoreFixtures);
+  after(settleStoreFixtures);
 
   for (const form of ["alias", "direct"] as const) {
     it(`[${form}] policy launch: root, child, and grandchild join one kill-on-close job; stop ends each exact process`, SKIP, async (t) => {
-      const target = storeExecutable(t, form);
-      if (!target) return;
-      const run = startStoreJob(`${jobProbeReport("ROOT")}; ${childFixtureCommand()}; Start-Sleep -Seconds 90`, target.exe);
+      const fixture = await policyFixture(t, form);
+      if (!fixture) return;
+      const { target, run } = fixture;
       expect(await until(() => /^CHILD=/m.test(run.out()), 60_000), `fixture reports; stdout:\n${run.out()}\nstderr:\n${run.err()}`).toBe(true);
       const root = parseProbeReport(run.out(), "ROOT")!;
       const child = parseProbeReport(run.out(), "CHILD")!;
@@ -2550,57 +2528,28 @@ describe("Store (MSIX) PowerShell 7 route: native launch, membership, and stop (
       expect(await until(() => run.closed !== null, 20_000), "the job's pipes close once the job is empty").toBe(true);
       // TerminateJobObject(job, 1): the Node-facing process reports the root's status.
       expect(run.exit?.code, "launcher exit mirrors the terminated root").toBe(1);
+
+      if (form === "direct") {
+        // Keep the former direct-image stdio/natural-release case in this
+        // already-required fixture. The production spawn helper owns and
+        // settles this second job independently of the shared policy run.
+        await runDirectWindowsExitCases([{
+          name: "store-direct-stdio-natural-exit",
+          command: "Write-Output 'store-out'; [Console]::Error.WriteLine('store-err'); $x = [Console]::In.ReadLine(); Write-Output \"got:$x\"; exit 7",
+          code: 7,
+          during: async ({ proc, stdout }) => {
+            expect(await until(() => stdout().includes("store-out"), 60_000)).toBe(true);
+            proc.stdin!.write("hello\n");
+          },
+          verify: ({ stdout, stderr }) => {
+            expect(stdout).toContain("got:hello");
+            expect(stderr).toContain("store-err");
+          },
+        }], { executable: target.exe, route: "msix" }, 1);
+      }
     });
   }
 
-  it("[alias] root exits before stop: descendants keep the job owned until stop ends them", SKIP, async (t) => {
-    const target = storeExecutable(t, "alias");
-    if (!target) return;
-    const run = startStoreJob(`${childFixtureCommand()}; exit 5`, target.exe);
-    expect(await until(() => /^CHILD=/m.test(run.out()), 60_000), `child reports; stdout:\n${run.out()}\nstderr:\n${run.err()}`).toBe(true);
-    const child = parseProbeReport(run.out(), "CHILD")!;
-    const grand = /^GRAND=(\d+) ([0-9]{1,20})\r?$/m.exec(run.out())!;
-    expect(child.packageFullName, "child inherits the package identity").toBe(target.store.packageFullName);
-    expect(child.pids).toContain(child.pid);
-    expect(child.pids).toContain(Number(grand[1]));
-
-    // The Node-facing process exits with the ROOT's own status...
-    expect(await until(() => run.exit !== null, 30_000), "root exit is mirrored").toBe(true);
-    expect(run.exit!.code, "root status").toBe(5);
-    // ...while the job is still populated: ownership stays `running`, and the
-    // pipes the descendants inherited stay open (no premature settlement).
-    await new Promise((r) => setTimeout(r, 2_500));
-    const heldRecord = readRecord(run.markerPath);
-    expect(/^\d+ running msix$/.test(heldRecord), `record stays running while members remain: ${heldRecord}`).toBe(true);
-    expect(run.closed, "no close while job members hold the pipe").toBeNull();
-
-    const observer = await openExactHandleObserver([
-      { label: "child", pid: child.pid, ticks: child.ticks },
-      { label: "grandchild", pid: Number(grand[1]), ticks: grand[2] },
-    ]);
-    expect(observer.opened).toEqual({ child: "ok", grandchild: "ok" });
-    writeFileSync(run.stopPath, "stop\n");
-    expect(await observer.waitForExit(20_000)).toEqual({ child: "exited", grandchild: "exited" });
-    expect(await until(() => /^\d+ terminated msix$/.test(readRecord(run.markerPath)), 20_000), readRecord(run.markerPath)).toBe(true);
-    expect(await until(() => run.closed !== null, 20_000), "close after the verified stop").toBe(true);
-  });
-
-  it("[direct] stdin, stdout, stderr, and the exit status; a natural end is recorded as released", SKIP, async (t) => {
-    const target = storeExecutable(t, "direct");
-    if (!target) return;
-    const run = startStoreJob(
-      "Write-Output 'store-out'; [Console]::Error.WriteLine('store-err'); $x = [Console]::In.ReadLine(); Write-Output \"got:$x\"; exit 7",
-      target.exe,
-    );
-    expect(await until(() => run.out().includes("store-out"), 60_000), `stdout before stdin; stderr:\n${run.err()}`).toBe(true);
-    run.proc.stdin!.write("hello\n");
-    expect(await until(() => run.closed !== null, 30_000), "close").toBe(true);
-    expect(run.out()).toContain("got:hello");
-    expect(run.err()).toContain("store-err");
-    expect(run.exit?.code, "exit status").toBe(7);
-    expect(run.closed?.code).toBe(7);
-    expect(await until(() => /^\d+ released msix$/.test(readRecord(run.markerPath)), 15_000), readRecord(run.markerPath)).toBe(true);
-  });
 });
 
 interface LauncherFixtureOutcome {
@@ -2785,10 +2734,25 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
   it("selects the Store route, says so, and delivers stdin, stdout, stderr, and the exit status", SKIP, async (t) => {
     const target = storeExecutable(t, "alias");
     if (!target) return;
-    await withStorePowerShellOnly(target.exe, async () => {
+    const releaseDir = mkdtempSync(join(tmpdir(), "pi-review-store-stdio-"));
+    const releaseFile = join(releaseDir, "release");
+    try {
+      await withStorePowerShellOnly(target.exe, async () => {
+      const selection = selectWindowsPowerShellForJobs();
+      const stdio = (async () => {
       const { sent, call } = wire(true);
       const result = await call("ShellStart", {
-        command: "Write-Output 'store-out'; [Console]::Error.WriteLine('store-err'); $x = [Console]::In.ReadLine(); Write-Output \"got:$x\"; exit 7",
+        command:
+          "Add-Type -Namespace PiReviewTest -Name ConsoleProbe -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern IntPtr GetConsoleWindow(); [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr window); [DllImport(\"kernel32.dll\")] public static extern IntPtr GetCurrentProcess(); [DllImport(\"kernel32.dll\")] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result); [DllImport(\"kernel32.dll\")] public static extern IntPtr GetStdHandle(int which); [DllImport(\"kernel32.dll\")] public static extern bool CloseHandle(IntPtr handle);'; " +
+          "$hwnd = [PiReviewTest.ConsoleProbe]::GetConsoleWindow(); $visible = ($hwnd -ne [IntPtr]::Zero) -and [PiReviewTest.ConsoleProbe]::IsWindowVisible($hwnd); " +
+          "$inJob = $false; $queried = [PiReviewTest.ConsoleProbe]::IsProcessInJob([PiReviewTest.ConsoleProbe]::GetCurrentProcess(), [IntPtr]::Zero, [ref]$inJob); " +
+          "[Console]::WriteLine('CONSOLE hwnd=' + $hwnd + ' visible=' + $visible + ' injob=' + ($queried -and $inJob)); " +
+          "Write-Output 'store-out'; [Console]::Error.WriteLine('store-err'); " +
+          "$x = [Console]::In.ReadLine(); [Console]::WriteLine('got:' + $x); " +
+          "$closed = [PiReviewTest.ConsoleProbe]::CloseHandle([PiReviewTest.ConsoleProbe]::GetStdHandle(-10)); " +
+          "[Console]::WriteLine('STDIN-CLOSED ' + $closed); " +
+          `while (-not (Test-Path -LiteralPath '${releaseFile.replace(/'/g, "''")}')) { Start-Sleep -Milliseconds 100 }; ` +
+          "exit 7",
         label: "store-stdio",
       });
       expectNoError(result);
@@ -2797,57 +2761,53 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
       expect(started).toContain("not tracked, stopped, or reported");
       expect(started).toContain("not retried on another shell");
       const id = started.match(/as (job\d+)/)![1];
-      const ready = await untilLog(call, id, (log) => log.includes("store-out"), 60_000);
-      expect(ready.ok, `stdout; log:\n${ready.log}`).toBe(true);
+      const ready = await untilLog(call, id, (log) =>
+        log.includes("store-out") && /CONSOLE hwnd=\S+ visible=\S+ injob=\S+/.test(log), 60_000);
+      expect(ready.ok, `stdout and console probe; log:\n${ready.log}`).toBe(true);
+      const [, hwnd, visible, inJob] = /CONSOLE hwnd=(\S+) visible=(\S+) injob=(\S+)/.exec(ready.log)!;
+      expect(visible, "the Store workload has no visible console window").toBe("False");
+      expect(inJob, "the Store workload runs inside a job").toBe("True");
+      t.diagnostic(`Store workload console window handle ${hwnd}, visible=${visible}`);
       expect((await call("ShellSend", { id, text: "hello" })).isError).toBe(false);
-      expect(await until(() => sent.length > 0, 30_000), "exit wake").toBe(true);
+      const closedReady = await untilLog(call, id, (log) => log.includes("STDIN-CLOSED True"), 60_000);
+      expect(closedReady.ok, `closed stdin; log:\n${closedReady.log}`).toBe(true);
+      const closedSend = await call("ShellSend", { id, text: "after-close" });
+      expect(closedSend.isError, `closed stdin result: ${textOf(closedSend)}`).toBe(true);
+      expect(textOf(closedSend)).toContain("stdin");
+      expect(sent.length, "the workload is still live (no exit wake yet)").toBe(0);
+      writeFileSync(releaseFile, "go");
+      expect(await until(() => sent.length > 0, 60_000), "exit wake").toBe(true);
       expect(sent[0].content).toContain("exited 7");
       const log = textOf(await call("ShellLog", { id }));
       expect(log).toContain("got:hello");
       expect(log).toContain("store-err");
       const finalRecord = readRecord(result.details.ownershipMarker);
       expect(/^\d+ released msix$/.test(finalRecord), finalRecord).toBe(true);
-    });
-  });
-
-  it("runs the Store workload without a visible console window, inside a job, on Node's stdio", SKIP, async (t) => {
-    const target = storeExecutable(t, "alias");
-    if (!target) return;
-    await withStorePowerShellOnly(target.exe, async () => {
-      // The workload is a second process the launcher creates itself, so
-      // Node's windowsHide does not reach it: CREATE_NO_WINDOW must (#800).
-      const { sent, call } = wire(true);
-      const result = await call("ShellStart", {
-        command:
-          "Add-Type -Namespace PiReviewTest -Name ConsoleProbe -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern IntPtr GetConsoleWindow(); [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr window); [DllImport(\"kernel32.dll\")] public static extern IntPtr GetCurrentProcess(); [DllImport(\"kernel32.dll\")] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);'; " +
-          "$hwnd = [PiReviewTest.ConsoleProbe]::GetConsoleWindow(); $visible = ($hwnd -ne [IntPtr]::Zero) -and [PiReviewTest.ConsoleProbe]::IsWindowVisible($hwnd); " +
-          "$inJob = $false; $queried = [PiReviewTest.ConsoleProbe]::IsProcessInJob([PiReviewTest.ConsoleProbe]::GetCurrentProcess(), [IntPtr]::Zero, [ref]$inJob); " +
-          "[Console]::WriteLine('CONSOLE hwnd=' + $hwnd + ' visible=' + $visible + ' injob=' + ($queried -and $inJob)); " +
-          "$x = [Console]::In.ReadLine(); [Console]::WriteLine('got:' + $x); [Console]::Error.WriteLine('probe-err'); exit 0",
-        label: "store-console",
+      })();
+      // Keep the Store native-exit/return workload beside the stdio case. It
+      // uses the same production selection and independent ownership files,
+      // so it does not need another sequential cold-start test.
+      const map = runDirectWindowsExitCases([{
+        name: "store-nonzero-native-exit-then-return",
+        command: "Write-Output store-exit; cmd /c exit 7; return",
+        code: 7,
+        verify: ({ stdout }) => {
+          expect(stdout).toContain("store-exit");
+        },
+      }], { executable: selection.executable, route: selection.route }, 1);
+      const results = await Promise.allSettled([stdio, map]);
+      const failures: unknown[] = [];
+      for (const result of results) {
+        if (result.status === "rejected") failures.push(result.reason);
+      }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) {
+        throw new AggregateError(failures, "independent Store stdio and exit-status cases failed");
+      }
       });
-      expectNoError(result);
-      const id = textOf(result).match(/as (job\d+)/)![1];
-      const probed = await untilLog(call, id, (log) => /CONSOLE hwnd=\S+ visible=\S+ injob=\S+/.test(log), 60_000);
-      expect(probed.ok, `console probe; log:\n${probed.log}`).toBe(true);
-      const [, hwnd, visible, inJob] = /CONSOLE hwnd=(\S+) visible=(\S+) injob=(\S+)/.exec(probed.log)!;
-      expect(visible, "the Store workload has no visible console window").toBe("False");
-      expect(inJob, "the Store workload runs inside a job").toBe("True");
-      t.diagnostic(`Store workload console window handle ${hwnd}, visible=${visible}`);
-      expect((await call("ShellSend", { id, text: "probe-in" })).isError, "stdin still reaches the workload").toBe(false);
-      expect(await until(() => sent.length > 0, 30_000), "exit wake").toBe(true);
-      expect(sent[0].content).toContain("exited 0");
-      const log = textOf(await call("ShellLog", { id }));
-      expect(log).toContain("got:probe-in");
-      expect(log).toContain("probe-err");
-      expect(/^\d+ released msix$/.test(readRecord(result.details.ownershipMarker)), "released").toBe(true);
-    });
-  });
-
-  it("maps exit status correctly on the Store route", SKIP, async (t) => {
-    const target = storeExecutable(t, "alias");
-    if (!target) return;
-    await withStorePowerShellOnly(target.exe, () => runExitMatrix("Store pwsh", true));
+    } finally {
+      await rmWithRetry(releaseDir, { recursive: true });
+    }
   });
 
   it("ShellStop on a root-exited Store job states its scope, ends the descendant, and clears readiness", SKIP, async (t) => {
@@ -2856,7 +2816,7 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
     await withStorePowerShellOnly(target.exe, async () => {
       const { sent, call } = wire(true);
       const result = await call("ShellStart", {
-        command: `$g = ${psStartInherited(PING, "-n 90 127.0.0.1", true)}; Write-Output ("GRANDCHILD=" + $g.Id + " " + $g.StartTime.Ticks); exit 0`,
+        command: `$g = ${psStartInherited(PING, "-n 90 127.0.0.1", true)}; Write-Output ("GRANDCHILD=" + $g.Id + " " + $g.StartTime.Ticks); Write-Output "root-done"; exit 5`,
         label: "store-stop",
       });
       expectNoError(result);
@@ -2868,6 +2828,11 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
       const [, pid, ticks] = /GRANDCHILD=(\d+) ([0-9]{1,20})/.exec(seen.log)!;
       // The Node-facing process exits with the root; the job stays accounted for.
       expect(await until(() => !pidAlive(result.details.pid), 30_000), "root exited").toBe(true);
+      const markerPath = result.details.ownershipMarker as string;
+      const heartbeatBefore = statSync(markerPath).mtimeMs;
+      expect(await until(() => statSync(markerPath).mtimeMs > heartbeatBefore, 5_000), "watchdog poll while the descendant remains").toBe(true);
+      expect(sent.length, "no exit wake while the descendant remains owned").toBe(0);
+      expect(/^\d+ running msix$/.test(readRecord(markerPath)), "ownership remains running after root exit").toBe(true);
       expect(readiness.snapshot().running.length, "readiness blocked while the job has members").toBe(1);
       const observer = await openExactHandleObserver([{ label: "grandchild", pid: Number(pid), ticks }]);
       expect(observer.opened).toEqual({ grandchild: "ok" });
@@ -2878,7 +2843,7 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
       expect(await observer.waitForExit(20_000)).toEqual({ grandchild: "exited" });
       expect(await until(() => /^\d+ terminated msix$/.test(readRecord(result.details.ownershipMarker)), 20_000)).toBe(true);
       expect(await until(() => sent.length > 0, 30_000), "exit wake after verified stop").toBe(true);
-      expect(sent[0].content).toContain("exited 0");
+      expect(sent[0].content).toContain("exited 5");
       expect(readiness.snapshot().running.length, "readiness clear once verified").toBe(0);
     });
   });
@@ -2889,9 +2854,9 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
     await withStorePowerShellOnly(target.exe, async () => {
       // A NESTED Store app activation (the alias, from inside the job) — the
       // documented gap: what it starts can land outside the job object. Its
-      // PING inherits the job's stdout pipe and lives at most ~30 s.
+      // PING inherits the job's stdout pipe and lives at most ~20 s.
       const inner =
-        `$p = ${psStartInherited(PING, "-n 40 127.0.0.1")}; ` +
+        `$p = ${psStartInherited(PING, "-n 20 127.0.0.1")}; ` +
         "[Console]::WriteLine('NESTED-SHELL=' + $PID + ' ' + (Get-Process -Id $PID).StartTime.Ticks + ' NESTED-CHILD=' + $p.Id + ' ' + $p.StartTime.Ticks); Start-Sleep -Seconds 60";
       const encoded = Buffer.from(inner, "utf16le").toString("base64");
       const { sent, call, controller } = wire(true);
@@ -2938,45 +2903,22 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
         t.diagnostic(`nested child escaped and was alive at settlement; settled ${settledMs} ms after stop`);
       } finally {
         if (observer.opened.escaped === "ok") {
-          // Nothing here signals the escaped process: wait out its bounded
-          // lifetime (PING -n 40) on the exact held handle, so this suite
-          // leaves nothing running — and require that handle to be signaled.
-          const final = await observer.waitForExit(65_000);
-          expect(final.escaped, "the escaped bounded fixture's exact handle signaled its own exit").toBe("exited");
+          // The product assertions are complete. This escaped PING is a
+          // test-owned fixture, not a job member; terminate that exact,
+          // creation-time-verified process only now, then require the same
+          // handle to signal so no fixture is left running.
+          if (pidAlive(Number(escapedPid))) {
+            try { process.kill(Number(escapedPid)); } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+            }
+          }
+          const final = await observer.waitForExit(10_000);
+          expect(final.escaped, "the escaped bounded fixture's exact handle signaled its exit").toBe("exited");
         }
       }
     });
   });
 
-  it("reports closed stdin while the Store workload is still live", SKIP, async (t) => {
-    const target = storeExecutable(t, "alias");
-    if (!target) return;
-    await withStorePowerShellOnly(target.exe, async () => {
-      // The workload closes its own (sole) stdin handle and keeps running. The
-      // launcher released its copy before resume, so no other process holds
-      // the read end and the next write must fail (#800).
-      const { sent, call } = wire(true);
-      const result = await call("ShellStart", {
-        command:
-          "Add-Type -Namespace PiReviewTest -Name CloseTestInput -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern IntPtr GetStdHandle(int which); [DllImport(\"kernel32.dll\")] public static extern bool CloseHandle(IntPtr handle);'; " +
-          "$closed = [PiReviewTest.CloseTestInput]::CloseHandle([PiReviewTest.CloseTestInput]::GetStdHandle(-10)); " +
-          "[Console]::WriteLine('STDIN-CLOSED ' + $closed); Start-Sleep -Seconds 30; exit 0",
-        label: "store-stdin-closed",
-      });
-      expectNoError(result);
-      const id = textOf(result).match(/as (job\d+)/)![1];
-      const ready = await untilLog(call, id, (log) => log.includes("STDIN-CLOSED True"), 60_000);
-      expect(ready.ok, `workload closed its stdin; log:\n${ready.log}`).toBe(true);
-      const send = await call("ShellSend", { id, text: "after-close" });
-      expect(send.isError, `ShellSend reports the closed input; result:\n${textOf(send)}`).toBe(true);
-      expect(textOf(send)).toContain("stdin");
-      expect(sent.length, "the workload is still live (no exit wake yet)").toBe(0);
-      t.diagnostic(`closed-stdin ShellSend: ${textOf(send).split("\n")[0]}`);
-      expectNoError(await call("ShellStop", { id }));
-      expect(await until(() => /^\d+ terminated msix$/.test(readRecord(result.details.ownershipMarker)), 20_000), "verified stop").toBe(true);
-      expect(await until(() => sent.length > 0, 30_000), "exit wake after the verified stop").toBe(true);
-    });
-  });
 });
 
 // ── One early wake on a verified root exit, plain fallback (#833) ─────

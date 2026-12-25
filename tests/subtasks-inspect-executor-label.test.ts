@@ -159,3 +159,17 @@ test("a failed call to another subtask tool keeps its snapshot without the execu
     assert.doesNotMatch(failed.content[0].text, /^  executor: /m);
   });
 });
+
+test("a failed SubtasksInspect names the executor of every task in its snapshot", async () => {
+  await withQueuedTask(async (fixture, task) => {
+    const { executionId } = (await inspect(fixture, task.taskId)).inspection;
+    const added = await fixture.piExecute("SubtasksAdd")("add", { executionId, tasks: [queuedTask("second")] }, undefined, undefined, {});
+    assert.equal(added.isError, false, added.content[0].text);
+    setIdentity(task, { executorModel: "actual-model" });
+    const failed = await fixture.piExecute("SubtasksInspect")("inspect", { executionId, taskId: "task-missing" }, undefined, undefined, {});
+    assert.equal(failed.isError, true);
+    const lines = (failed.content[0].text as string).split("\n");
+    const labels = lines.flatMap((line, index) => line.startsWith("- task-") ? [[line.split(" · ")[1], lines[index + 1]]] : []);
+    assert.deepEqual(labels.sort(), [["label", "  executor: actual-model"], ["second", "  executor: executor pending"]]);
+  });
+});

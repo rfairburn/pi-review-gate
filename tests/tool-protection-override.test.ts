@@ -11,7 +11,7 @@ const ESCAPE = "\x1b";
 const UP = "\x1b[A";
 const DOWN = "\x1b[B";
 const ENTER = "\r";
-/** Long enough on screen for a press to be meant for the displayed call. */
+/** The default per-call override deadline: 30 seconds. */
 const TIMEOUT_MS = 30_000;
 
 interface Modal {

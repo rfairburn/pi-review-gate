@@ -3026,3 +3026,64 @@ describe("ordinary Windows route: one early wake on a verified root exit (#833)"
     expect(msix2).toContain("while ($true) { Start-Sleep -Seconds 2;");
   });
 });
+
+// ── The final record outlasts a reader that holds the file (#1289) ─────
+
+describe("the watchdog's final record while another process has the file open (#1289)", () => {
+  const ownership = {
+    markerPath: "C:\\pi-review-bg\\final.job",
+    stopPath: "C:\\pi-review-bg\\final.stop",
+    commandVariable: backgroundCommandVariableName("0123456789abcdef"),
+  };
+  /** One function exactly as the generated watchdog defines it. */
+  const functionFrom = (script: string, name: string): string => {
+    const start = script.indexOf(`function ${name}(`);
+    expect(start !== -1, `the watchdog defines ${name}`).toBe(true);
+    let depth = 0;
+    for (let i = script.indexOf("{", start); i < script.length; i++) {
+      if (script[i] === "{") depth++;
+      else if (script[i] === "}" && --depth === 0) return script.slice(start, i + 1);
+    }
+    throw new Error(`${name} is not closed`);
+  };
+
+  it("retries on both routes and editions until the reader lets go, and gives up after a bounded time", SKIP, async (t) => {
+    if (!resolvePwshPrerequisite(probePwshPrerequisite(), (message) => t.skip(message))) return;
+    const ordinary = wrapWithPowerShellWatchdog(4242, 5, ownership);
+    const store = wrapWithMsixPowerShellLauncher(4242, 5, ownership);
+    const dir = mkdtempSync(join(tmpdir(), "pi-review-bg-final-"));
+    try {
+      const routes = [
+        { mark: join(dir, "ordinary.job"), functions: functionFrom(ordinary, "__pi_final"), before: "7 running", after: "7 released" },
+        {
+          mark: join(dir, "store.job"),
+          functions: `${functionFrom(store, "__pi_mark")}; ${functionFrom(store, "__pi_final")}`,
+          before: "7 running msix",
+          after: "7 released msix",
+        },
+      ];
+      // The reader shares only reading, as a scanner or backup tool may. It is
+      // closed by the second wait, so two refused writes are certain
+      // and nothing depends on timing. A reader that never lets go ends the retries.
+      const attempt = ({ mark, functions, before, after }: typeof routes[number], releaseAt: number) => [
+        `& { $mk = '${mark.replaceAll("'", "''")}'; [System.IO.File]::WriteAllText($mk, '${before}')`,
+        "$script:reader = [System.IO.File]::Open($mk, 'Open', 'Read', 'Read'); $script:waits = 0",
+        "function Start-Sleep { $script:waits++; if ($script:waits -eq " + releaseAt + ") { $script:reader.Dispose() } }",
+        functions,
+        `__pi_final '${after}'; $script:reader.Dispose()`,
+        "Write-Output ('' + $script:waits + ' ' + [System.IO.File]::ReadAllText($mk).Trim()) }",
+      ].join("; ");
+      // The Store route needs PowerShell 7; the ordinary one also runs on 5.1.
+      for (const [shell, used] of [["pwsh.exe", routes], ["powershell.exe", routes.slice(0, 1)]] as const) {
+        const script = used.flatMap((route) => [attempt(route, 2), attempt(route, -1)]).join("\n");
+        const result = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+          Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", windowsHide: true, timeout: 60_000 });
+        expect(result.stdout.trim().split(/\r?\n/), `${shell} stderr: ${result.stderr}`)
+          .toEqual(used.flatMap(({ before, after }) => [`2 ${after}`, `100 ${before}`]));
+      }
+      expect(readdirSync(dir).sort(), "no temporary record is left").toEqual(["ordinary.job", "store.job"]);
+    } finally {
+      await rmWithRetry(dir, { recursive: true });
+    }
+  });
+});

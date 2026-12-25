@@ -610,8 +610,14 @@ function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route:
   // writes; the MSIX route replaces the record atomically.
   const record = (value: string): string =>
     msix ? `__pi_mark "${value}"` : `Set-Content -LiteralPath $mk -Value "${value}"`;
-  const terminalRecord = (value: string): string =>
-    msix ? `__pi_mark "${value}"` : `Set-Content -LiteralPath $mk -Value "${value}" -ErrorAction Stop`;
+  // The final record is written once the job is verified empty, and nothing
+  // corrects it after this watchdog exits. Windows can refuse the write while
+  // another process has the file open, so it is retried for about ten seconds
+  // (#1289). Waiting keeps no work alive. If every try fails, a Store job stays
+  // unconfirmed; an ordinary job is read as clear once this watchdog is gone.
+  const finalWrite = msix ? "__pi_mark $v" : "Set-Content -LiteralPath $mk -Value $v -ErrorAction Stop";
+  const finalRecord =
+    `function __pi_final($v) { for ($n = 0; $n -lt 100; $n++) { try { ${finalWrite}; return } catch { Start-Sleep -Milliseconds 100 } } }; `;
   return (
     `[Console]::SetOut([System.IO.StreamWriter]::Null); [Console]::SetError([System.IO.StreamWriter]::Null); ` +
     `$mk = __PI_MARKER__; $st = __PI_STOP__; ` +
@@ -702,6 +708,7 @@ function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route:
         `$lim = [Runtime.InteropServices.GCHandle]::Alloc((New-Object byte[] $size), [Runtime.InteropServices.GCHandleType]::Pinned); ` +
         `[Runtime.InteropServices.Marshal]::WriteInt32($lim.AddrOfPinnedObject(), 16, 0x2000); ` +
         `$configured = [PiReviewBgJobApi]::SetInformationJobObject($job, 9, $lim.AddrOfPinnedObject(), $size); $lim.Free(); if (-not $configured) { exit 1 }; `) +
+    finalRecord +
     // Job-accounting query used to verify the job is EMPTY before release.
     `try { Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class PiReviewBgJobQuery { [DllImport("kernel32.dll",SetLastError=true)] public static extern bool QueryInformationJobObject(IntPtr j,int c,IntPtr b,uint n,IntPtr r); }' -ErrorAction Stop } catch { exit 1 }; ` +
     // Bounded member accounting, shared by the release and stop paths:
@@ -768,7 +775,7 @@ function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route:
     // backstop — leaves the record "running" (honest: unconfirmed) and retries
     // on the next poll. Exiting on a request that was not verified would trade
     // a true termination for an assumed one.
-    `if ($__pi_stopPending -or (Test-Path -LiteralPath $st)) { $__pi_stopPending = $true; $__pi_term = $false; try { $__pi_term = [PiReviewBgJobApi]::TerminateJobObject($job, 1) } catch {}; if ($__pi_term -and (__pi_empty 2000)) { try { ${terminalRecord(`$PID terminated${tag}`)} } catch {}; exit 0 } }; ` +
+    `if ($__pi_stopPending -or (Test-Path -LiteralPath $st)) { $__pi_stopPending = $true; $__pi_term = $false; try { $__pi_term = [PiReviewBgJobApi]::TerminateJobObject($job, 1) } catch {}; if ($__pi_term -and (__pi_empty 2000)) { __pi_final "$PID terminated${tag}"; exit 0 } }; ` +
     // Host death: pid AND creation-time identity, so a reused pid cannot keep
     // the job alive. TerminateJobObject reaches descendants that outlived the
     // root — and again only through the job handle, never by (possibly reused)
@@ -787,7 +794,7 @@ function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route:
     (msix
       ? `$rootAlive = ([PiReviewBgMsixWatch]::RootState($rh) -ne 0); `
       : `$rootAlive = $false; try { $rt = [System.Diagnostics.Process]::GetProcessById(__PI_ROOT__); if ($rt.StartTime.Ticks -eq __PI_ROOT_TICKS__) { $rootAlive = $true }; $rt.Dispose() } catch {}; `) +
-    `if (-not $rootAlive) { $__pi_live = __pi_active; if ($__pi_live -lt 0) { exit 1 }; if ($__pi_live -eq 0) { try { ${terminalRecord(`$PID released${tag}`)} } catch {}; exit 0 } } }`
+    `if (-not $rootAlive) { $__pi_live = __pi_active; if ($__pi_live -lt 0) { exit 1 }; if ($__pi_live -eq 0) { __pi_final "$PID released${tag}"; exit 0 } } }`
   );
 }
 

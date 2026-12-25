@@ -1430,10 +1430,19 @@ travel over the same channel.
 
 Two different keys with the same display name remain separate. A usable direct
 route wins over a relay for the same key. If it drops, a remaining route can
-supply a new view. If a working reverse or relayed roster stream closes while
-its route remains available, the viewer requests a fresh roster once. Previous
-rows stay stale until a complete snapshot arrives. If the new stream closes
-before then, the viewer stops trying on that route.
+supply a new view.
+
+**Stale rosters recover on their own.** A roster can go stale while its
+connection stays open, for example when a busy owner misses a deadline. The
+viewer then requests a fresh roster after 1 second. Further attempts wait
+longer, up to 30 seconds apart. This applies to direct, reverse and relayed
+hosts, and does not depend on **Auto reconnect** because it opens no connection.
+
+If a working reverse or relayed roster stream closes while its route remains
+available, the viewer opens another at once. If that one ends before a complete
+snapshot, or its owner never answers, the viewer retries the route on the same
+delays. Previous rows stay stale until a complete snapshot arrives. Retries end
+when the route is withdrawn or access is refused.
 
 An interrupted action with an unknown result is never
 replayed automatically. Check the owner's state before trying again.

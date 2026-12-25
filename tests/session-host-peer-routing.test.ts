@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import * as rosterBridge from "../src/session-host/network/roster-bridge-client";
-import { decodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
+import { decodeRosterBridgeFrame, encodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
 import { SessionPeerDirectory } from "../src/session-host/session-peer-directory";
 import type { SessionPeerEnvelope } from "../src/session-host/session-peer";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -164,6 +164,8 @@ async function startSide(
 		readonly reuse?: SideStorage;
 		/** Owner-create providers and declarations, passed through unchanged. */
 		readonly ownerCreate?: Partial<PeerCoordinatorOptions>;
+		/** Retry clock or delays, added to the shared protection hooks. */
+		readonly retryHooks?: PeerCoordinatorTestHooks;
 	},
 ): Promise<Side & { readonly storage: SideStorage }> {
 	const storage: SideStorage = options.reuse ?? {
@@ -208,7 +210,7 @@ async function startSide(
 		inventory,
 		onChange: log.onChange,
 		onIncomingConsentArrival: log.onArrival,
-		testHooks: hooks(),
+		testHooks: { ...hooks(), ...options.retryHooks },
 		...(options.reviewSettingsProvider === undefined
 			? {}
 			: { reviewSettingsProvider: options.reviewSettingsProvider }),
@@ -362,9 +364,14 @@ async function relayFixture(
 		readonly reviewProvider?: OwnerReviewSettingsHandler;
 		readonly renameProvider?: OwnerRenameHandler;
 		readonly ownerCreate?: Partial<PeerCoordinatorOptions>;
+		/** Retry hooks for A, the viewer. */
+		readonly retryHooks?: PeerCoordinatorTestHooks;
 	} = {},
 ): Promise<RelayFixture> {
-	const a = await startSide(t, { inventory: createFakeInventory([]) });
+	const a = await startSide(t, {
+		inventory: createFakeInventory([]),
+		...(options.retryHooks === undefined ? {} : { retryHooks: options.retryHooks }),
+	});
 	const b = await startSide(t, { inventory: createFakeInventory([]) });
 	const c = await startSide(t, {
 		inventory: createFakeInventory([rowView("c1")]),
@@ -1098,12 +1105,208 @@ test("a lost relayed roster during SessionSpawn recovers on the same offer witho
 	assert.equal(viewsOfC.length, 2);
 	assert.equal(calls, 2);
 
-	// Lose the replacement before it receives any snapshot. No open/refuse loop.
+	// Lose the replacement before it receives any snapshot. No open/refuse loop:
+	// the last rows stay stale and only the backoff opens the next stream.
 	await viewsOfA[1].close();
 	assert.equal(viewsOfA.length, 3);
 	await viewsOfA[2].close();
-	await waitForNoHost(c, "failed subscription retired", host => host.fingerprint === identity(a));
+	await waitForHost(c, "last rows kept as stale", host => host.id === origin.id && host.roster.state === "stale");
 	b.inventory.setRows([rowView("unrelated")]);
 	await waitForHost(c, "unrelated update", host => host.roster.rows?.[0]?.id === "unrelated");
 	assert.equal(viewsOfA.length, 3);
+	await waitForHost(c, "A recovers after the backoff", host => host.id === origin.id
+		&& host.roster.state === "current" && host.roster.rows?.[0]?.id === "after");
+	assert.equal(viewsOfA.length, 4);
+	assert.equal(calls, 2);
+});
+
+// ---------------------------------------------------------------------------
+// #1284: a roster that stops being current while its channel stays open
+// ---------------------------------------------------------------------------
+
+interface CatalogProbe {
+	readonly ownerCreate: Partial<PeerCoordinatorOptions>;
+	/** Reads so far: the owner makes exactly one for each viewer and snapshot. */
+	reads: number;
+	/** Fail each read, by its number, for which this answers true. */
+	fails: (read: number) => boolean;
+}
+
+/** A failed catalog read ends that one subscription and leaves its channel open. */
+function catalogProbe(): CatalogProbe {
+	const probe: CatalogProbe = {
+		reads: 0,
+		fails: () => false,
+		ownerCreate: {
+			nativeCreateOwnedSession: async () => ({ kind: "unknown" }),
+			nativeCliAvailability: true,
+			nativeCliTargets: async () => {
+				probe.reads++;
+				if (probe.fails(probe.reads)) throw new Error("synthetic catalog failure");
+				return [];
+			},
+		},
+	};
+	return probe;
+}
+
+/** The A–B–C relay with C's catalog under test control and a second viewer D. */
+async function twoSpokes(t: TestContext, probe: CatalogProbe, retryHooks: PeerCoordinatorTestHooks = {}) {
+	const fixture = await relayFixture(t, { ownerCreate: probe.ownerCreate, retryHooks });
+	const d = await startSide(t, { inventory: createFakeInventory([]), retryHooks });
+	await pair(d, fixture.b, "Hub B");
+	await completeReverse(fixture);
+	await openRelay(fixture);
+	const spokes = [fixture.a, d];
+	for (const spoke of spokes) await waitForHost(spoke, "a current relayed C", relayedRow(fixture.c, "c1"));
+	return { ...fixture, spokes };
+}
+
+const relayedRow = (c: Side, row: string) => (host: PeerUiHost): boolean => host.fingerprint === identity(c)
+	&& host.relayLabel === "Hub B" && host.roster.state === "current" && host.roster.rows?.[0]?.id === row;
+const relayedStale = (c: Side) => (host: PeerUiHost): boolean => host.fingerprint === identity(c)
+	&& host.relayLabel === "Hub B" && host.state === "connected" && host.roster.state === "stale";
+
+test("relayed rosters that go stale after the origin reconnects recover on both spokes", async t => {
+	const probe = catalogProbe();
+	const { b, c, cToBHostId, spokes } = await twoSpokes(t, probe);
+	await c.coordinator.perform({ type: "peer-disconnect", hostId: cToBHostId });
+	for (const spoke of spokes) await waitForNoHost(spoke, "C withdrawn", host => host.fingerprint === identity(c));
+	await c.coordinator.perform({ type: "peer-connect", hostId: cToBHostId });
+	for (const spoke of spokes) await waitForHost(spoke, "C back through B", relayedRow(c, "c1"));
+
+	// The hub subscribed first, so the next two reads after its own are the spokes'.
+	const before = probe.reads;
+	probe.fails = read => read > before + 1 && read <= before + 3;
+	c.inventory.setRows([rowView("later")]);
+	await waitForHost(b, "the relay is current", host => host.roster.hostRunId === c.runId
+		&& host.roster.state === "current" && host.roster.rows?.[0]?.id === "later");
+	for (const spoke of spokes) await waitForHost(spoke, "stale on an open stream", relayedStale(c));
+	// Nothing else changes: no new row, link, grant, or advertisement.
+	for (const spoke of spokes) await waitForHost(spoke, "recovered by itself", relayedRow(c, "later"));
+});
+
+test("relayed rosters recover when only the unadvertised link of the relay reconnects", async t => {
+	const probe = catalogProbe();
+	// A slow relink must not leave the spokes waiting out a long retry delay.
+	const { b, c, spokes } = await twoSpokes(t, probe, { autoReconnectDelaysMs: [500] });
+	await listen(c);
+	await b.coordinator.perform({
+		type: "peer-add", label: "Direct C", host: "127.0.0.1", port: String(c.coordinator.read().listener.port),
+	});
+	const known = b.coordinator.read();
+	const direct = (known.savedHosts ?? known.hosts)?.find(host => host.label === "Direct C");
+	assert.ok(direct);
+	const connecting = b.coordinator.perform({ type: "peer-connect", hostId: direct.id });
+	const prompt = await b.log.waitFor(snapshot => consentsOf(snapshot, "server-key").length > 0, "B verifies C");
+	assert.ok(b.coordinator.decideConsent(consentsOf(prompt, "server-key")[0].id, "approve"));
+	await connecting;
+	await waitForHost(b, "B views C directly", host => host.id === direct.id && host.roster.state === "current");
+
+	// Hold every catalog read down until the relay's own link has been replaced.
+	probe.fails = () => true;
+	c.inventory.setRows([rowView("later")]);
+	for (const spoke of spokes) await waitForHost(spoke, "stale on an open stream", relayedStale(c));
+	await b.coordinator.perform({ type: "peer-disconnect", hostId: direct.id });
+	probe.fails = () => false;
+	await b.coordinator.perform({ type: "peer-connect", hostId: direct.id });
+	await waitForHost(b, "the relay is current", host => host.id === direct.id
+		&& host.roster.state === "current" && host.roster.rows?.[0]?.id === "later");
+	for (const spoke of spokes) await waitForHost(spoke, "recovered by itself", relayedRow(c, "later"));
+});
+
+test("a relayed roster replacement with no hello answer is retried and then recovers", async t => {
+	const fixture = await relayFixture(t);
+	const { a, c } = fixture;
+	await completeReverse(fixture);
+	const attach = rosterBridge.attachRosterBridgeViewer;
+	const channels: rosterBridge.RosterBridgeViewerOptions["channel"][] = [];
+	t.mock.method(rosterBridge, "attachRosterBridgeViewer", (options: rosterBridge.RosterBridgeViewerOptions) => {
+		const { channel } = options;
+		if (channel.peerKey.fingerprint !== identity(c)) return attach(options);
+		channels.push(channel);
+		if (channels.length !== 2) return attach(options);
+		return attach({
+			...options,
+			bounds: { ...options.bounds, handshakeTimeoutMs: 200 },
+			channel: { ...channel, onMessage: () => () => undefined },
+		});
+	});
+	const origin = await openRelay(fixture);
+	const start = a.log.snapshots.length;
+	await channels[0].close();
+	await waitForHost(a, "C recovers on the same offer", host => host.id === origin.id && relayedRow(c, "c1")(host)
+		&& channels.length === 3);
+	const seen = a.log.snapshots.slice(start).map(snapshot => hostByRun(snapshot, c.runId));
+	assert.ok(seen.every(host => host?.id === origin.id && host.roster.rows?.[0]?.id === "c1"), "the rows never disappear");
+	assert.ok(seen.some(host => host?.state === "disconnected" && host.roster.state === "stale"));
+});
+
+test("a waiting relayed roster retry ends when the relay withdraws the host", async t => {
+	// A retry fires only if the test runs it, however long the withdrawal takes.
+	const scheduled: number[] = [];
+	const waiting = new Set<() => void>();
+	const fixture = await relayFixture(t, { retryHooks: { autoRetryScheduler: (operation, delayMs) => {
+		scheduled.push(delayMs);
+		waiting.add(operation);
+		return { cancel: () => { waiting.delete(operation); } };
+	} } });
+	const { a, b, c } = fixture;
+	await completeReverse(fixture);
+	const attach = rosterBridge.attachRosterBridgeViewer;
+	const channels: rosterBridge.RosterBridgeViewerOptions["channel"][] = [];
+	t.mock.method(rosterBridge, "attachRosterBridgeViewer", (options: rosterBridge.RosterBridgeViewerOptions) => {
+		if (options.channel.peerKey.fingerprint === identity(c)) channels.push(options.channel);
+		return attach(options);
+	});
+	const origin = await openRelay(fixture);
+	await channels[0].close();
+	assert.equal(channels.length, 2);
+	await channels[1].close();
+	await waitForHost(a, "a retry is waiting", host => host.id === origin.id && host.state === "disconnected"
+		&& host.roster.state === "stale");
+	assert.deepEqual(scheduled, [1000]);
+	assert.equal(waiting.size, 1);
+	await setRouting(b, "relayHostsEnabled", false);
+	await waitForNoHost(a, "C withdrawn", host => host.fingerprint === identity(c));
+	assert.equal(waiting.size, 0, "the withdrawal cancelled the retry");
+	assert.equal(channels.length, 2, "the retry never opened a stream");
+});
+
+test("a direct roster that goes stale on an open connection recovers unless access was refused", async t => {
+	const probe = catalogProbe();
+	const c = await startSide(t, { inventory: createFakeInventory([rowView("c1")]), ownerCreate: probe.ownerCreate });
+	const a = await startSide(t, {});
+	await listen(c);
+	const attach = rosterBridge.attachRosterBridgeViewer;
+	let viewer: rosterBridge.RosterBridgeViewer | undefined;
+	let inject: ((bytes: Buffer) => void) | undefined;
+	let attached = 0;
+	t.mock.method(rosterBridge, "attachRosterBridgeViewer", (options: rosterBridge.RosterBridgeViewerOptions) => {
+		attached++;
+		const { channel } = options;
+		viewer = attach({ ...options, channel: { ...channel, onMessage: handler => {
+			inject = handler;
+			return channel.onMessage(handler);
+		} } });
+		return viewer;
+	});
+	const { hostId } = await pair(a, c, "Direct C");
+
+	// Two failures in a row: the second attempt waits longer and still succeeds.
+	const before = probe.reads;
+	probe.fails = read => read <= before + 2;
+	c.inventory.setRows([rowView("later")]);
+	await waitForHost(a, "stale while connected", host => host.id === hostId && host.state === "connected" && host.roster.state === "stale");
+	await waitForHost(a, "recovered on the same connection", host => host.id === hostId && host.roster.state === "current"
+		&& host.roster.rows?.[0]?.id === "later" && host.message === null);
+	assert.equal(probe.reads, before + 3);
+	assert.equal(attached, 1);
+
+	assert.ok(viewer?.subscriptionId && inject);
+	inject(encodeRosterBridgeFrame({ type: "error", code: "not_authorized", subscriptionId: viewer.subscriptionId }));
+	await waitForHost(a, "refused", host => host.id === hostId && host.roster.state === "stale");
+	await delay(1500);
+	assert.equal(viewer.subscriptionId, null, "a refused grant is not asked for again");
+	assert.equal(probe.reads, before + 3);
 });

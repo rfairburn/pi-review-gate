@@ -486,11 +486,19 @@ jobs:
           node --test --test-concurrency=1 --test-timeout=120000
           --test-name-pattern="^the content controller is inert until selected and never reopens a stream on a repeated selection$"
           dist-test/tests/session-host-network-selected-content-coordinator.test.js
-      - name: Peer routing toggles under native protection policy (one case)
+      # Only the routing-toggle case proves native protection. The five stale
+      # roster cases (issue 1284) check recovery over real loopback TLS and
+      # use the policy that starts no process.
+      - name: Peer routing toggles under native protection policy, and stale roster recovery (six cases)
         timeout-minutes: 8
         run: >-
           node --test --test-concurrency=1 --test-timeout=120000
           --test-name-pattern="^the three \x23788 routing toggles default Off, round-trip through their commands, and persist across a reopen$"
+          --test-name-pattern="^relayed rosters that go stale after the origin reconnects recover on both spokes$"
+          --test-name-pattern="^relayed rosters recover when only the unadvertised link of the relay reconnects$"
+          --test-name-pattern="^a relayed roster replacement with no hello answer is retried and then recovers$"
+          --test-name-pattern="^a waiting relayed roster retry ends when the relay withdraws the host$"
+          --test-name-pattern="^a direct roster that goes stale on an open connection recovers unless access was refused$"
           dist-test/tests/session-host-peer-routing.test.js
       # Issue #833: these twenty preference store cases run natively. The
       # absent-document, first-byte, dedicated-directory, failed-first-write,

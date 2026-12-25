@@ -39,16 +39,21 @@ import { isNativeDisplayName } from "../src/session-host/session-backend";
 import type { SessionHostNativeSession } from "../src/session-host/protocol";
 import type { TerminalFrame, TerminalInputModes } from "../src/session-host/terminal-surface";
 import {
+  MAX_ROSTER_ENTRIES,
   ROSTER_STORE_VERSION,
+  fitRosterToLimits,
   hostOwnershipPath,
   isLocalRosterEntry,
   openHostState,
   readRosterStore,
   rosterStorePath,
+  sessionHostStateDir,
   writeRosterStore,
   type RosterEntry,
   type StoredRoster,
 } from "../src/session-host/roster-store";
+import { nativeManagedAssociationPath, writeNativeManagedAssociations } from "../src/session-host/native-managed-association-store";
+import { routedPeerHostId } from "../src/session-host/peer-destination-id";
 import { __test, type SessionHostOptions } from "../src/session-host/main";
 import {
   createLocalOwningHostService,
@@ -1361,6 +1366,41 @@ test("a failed exited-row restart keeps both the placeholder and the replacement
   }
 });
 
+test("#1292 a replacement whose old row refuses to close leaves both saved entries as they were", async () => {
+  const root = makeRoot("restart-refused-close");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const workspace = join(root, "ws-a");
+  mkdirSync(workspace);
+  let service: OwningHostService | undefined;
+  try {
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
+      createOwningHostService: (dependencies) => {
+        service = createLocalOwningHostService(dependencies);
+        return service;
+      },
+    }, { seedViews: [exitedView("old", realpathSync(workspace), "conv-old", "unsaved")] });
+    const manager = await ready(harness);
+    manager.closeExited = () => false;
+    harness.terminal.emitInput(UP); // New session -> Saved conversations
+    harness.terminal.emitInput(UP); // -> the exited placeholder
+    assert.equal(harness.sidebar?.selectedId, "old");
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    await nextTurn();
+    manager.onChange?.("row-1");
+    await nextTurn();
+    const stored = readRosterStore(agentDir);
+    assert.equal(stored.status, "loaded");
+    assert.deepEqual(stored.status === "loaded" ? rememberedSlots(stored.roster).map((entry) => [entry.slotId, entry.sessionId]) : undefined,
+      [["old", "conv-old"], ["row-1", "conv-ws-a"]]);
+    assert.deepEqual(service?.readInventorySnapshot()?.rows.map((row) => [row.id, row.rosterSlotId]), [["old", "old"], ["row-1", "row-1"]]);
+    assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a successful exited-row restart keeps the replaced row's roster slot and order", async () => {
   const root = makeRoot("restart-order");
   const agentDir = join(root, "agent");
@@ -1369,13 +1409,24 @@ test("a successful exited-row restart keeps the replaced row's roster slot and o
   const workspaceB = join(root, "ws-b");
   for (const workspace of [workspaceA, workspaceB]) mkdirSync(workspace);
   try {
-    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {}, {
+    const peer = new FakePeerCoordinator();
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
+      createPeerCoordinator: (coordinatorOptions) => {
+        peer.options = coordinatorOptions;
+        return peer as never;
+      },
+    }, {
       seedViews: [
         exitedView("old", realpathSync(workspaceA), "conv-old", "unsaved"),
         aliveView("other", realpathSync(workspaceB), "conv-ws-other"),
       ],
     });
     const manager = await ready(harness);
+    const publishedSlots: (string | undefined)[][] = [];
+    const watch = peer.options?.inventory.watchInventory((inventory) => {
+      if (inventory !== undefined) publishedSlots.push(inventory.rows.map((row) => row.rosterSlotId));
+    });
+    assert.ok(watch);
     harness.terminal.emitInput(UP); // New session -> Saved conversations
     harness.terminal.emitInput(UP); // -> the live sibling
     harness.terminal.emitInput(UP); // -> the exited placeholder
@@ -1383,6 +1434,10 @@ test("a successful exited-row restart keeps the replaced row's roster slot and o
     harness.terminal.emitInput(ENTER); // a successful restart of the first row
     await nextTurn();
     await nextTurn();
+    watch.unsubscribe();
+    assert.deepEqual(publishedSlots.at(-1), ["other", "old"]);
+    assert.deepEqual(publishedSlots.filter((slots) => !slots.includes("old")), [],
+      "a paired viewer never sees the session disappear, which would drop its place (#1292)");
     assert.deepEqual(manager.views.map((view) => view.id), ["other", "row-1"], "the manager appends the replacement");
     assert.deepEqual(
       harness.sidebar?.items.map((item) => item.id),
@@ -1667,10 +1722,11 @@ test("a live inventory watch is re-observed when Main transfers the durable slot
     assert.ok(latest);
     assert.deepEqual(latest.pairs, ["other=other", "row-1=old"],
       "the live watcher receives the transferred durable slot with no later manager change");
-    assert.equal(latest.changes, stale.changes,
-      "the correction came from the host's re-observation, not from a later manager change");
-    assert.equal(managerChanges.length, stale.changes,
-      "nothing else happened to the manager after that change");
+    assert.deepEqual(deliveries.filter((delivery) => !delivery.pairs.some((pair) => pair.endsWith("=old"))), [],
+      "the removal's own publication already carries the transferred slot, so the session never disappears (#1292)");
+    assert.equal(managerChanges.length, latest.changes, "nothing else happened to the manager afterwards");
+    assert.ok(deliveries.filter((delivery) => delivery.changes === latest.changes).length >= 2,
+      "the host's re-observation follows the manager's own publication");
     assert.ok(latest.revision > stale.revision, "one owner run, a strictly newer revision");
     assert.deepEqual(
       deliveries.filter((delivery) => delivery.revision >= created.revision).map((delivery) => delivery.revision),
@@ -2010,7 +2066,7 @@ test("a refused network rebuild does not spend a new remote identity's first obs
   }
 });
 
-test("a remote card that disappears keeps its remembered position and returns to it without a duplicate card", async () => {
+test("a remote card its owner no longer reports is forgotten, and a returning one is placed last without a duplicate", async () => {
   const root = makeRoot("mixed-absence");
   const agentDir = join(root, "agent");
   mkdirSync(agentDir);
@@ -2060,14 +2116,20 @@ test("a remote card that disappears keeps its remembered position and returns to
       "the local cards keep their own relative order through the owner's absence",
     );
 
-    // Reconnect over the SAME durable slots: each card reclaims its position.
+    // The saved roster names only what the list still holds (#1292).
+    assert.deepEqual(persistedSequence(agentDir), ["local:row-1", "local:row-2"],
+      "a card that left the list takes no space in the saved roster");
+
+    // The SAME durable slots return: their old positions are gone, so they append.
     peer.publish([
       peerHost({ id: "h1", hostRunId: "run-9", rows: [remoteCard({ rowId: "rb2", workspace: "/remote/ws/b", conversation: "conv-b", rosterSlotId: "slot-b" })] }),
       peerHost({ id: "h2", hostRunId: "run-9", rows: [remoteCard({ rowId: "rd2", workspace: "/remote/ws/d", conversation: "conv-d", rosterSlotId: "slot-d" })] }),
     ]);
     await nextTurn();
-    assert.deepEqual(drawnOrder(sidebar, interleaved), interleaved,
-      "a matching durable identity reclaims its remembered position instead of appending");
+    const returned = ["Name conv-ws-a", "Name conv-ws-c", "Name conv-b", "Name conv-d"];
+    assert.deepEqual(drawnOrder(sidebar, returned), returned, "a returning card is placed like a first observation");
+    assert.deepEqual(persistedSequence(agentDir),
+      ["local:row-1", "local:row-2", "remote:h1:slot:slot-b", "remote:h2:slot:slot-d"]);
     assert.equal(await quit(harness), 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -2161,14 +2223,6 @@ test("first-observed remote positions are saved with no reorder and no local cha
     assert.deepEqual(persistedSequence(agentDir), remembered,
       "a first observation is published at once, with no reorder and no later local roster change");
 
-    // Positive loss changes nothing in the saved sequence: the positions are
-    // retained, not dropped, and an empty-roster observation rewrites nothing.
-    peer.publish([
-      peerHost({ id: "h1", hostRunId: "run-1", rows: [] }),
-      peerHost({ id: "h2", hostRunId: "run-1", rows: [] }),
-    ]);
-    await nextTurn();
-    assert.deepEqual(persistedSequence(agentDir), remembered, "absence never prunes a remembered position");
     assert.equal(await quit(first), 0);
 
     // Viewer restart: the same durable slots arrive in the OPPOSITE host order.
@@ -2196,6 +2250,476 @@ test("first-observed remote positions are saved with no reorder and no local cha
     );
     assert.deepEqual(persistedSequence(agentDir), remembered, "the restarted host republishes the same sequence");
     assert.equal(await quit(second), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#1292 losing a host or restarting it keeps every saved position; a card its owner removes is dropped at once", async () => {
+  const root = makeRoot("mixed-outage");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const workspaceA = join(root, "ws-a");
+  mkdirSync(workspaceA);
+  const card = (name: string) => remoteCard({ rowId: `r-${name}`, workspace: `/remote/ws/${name}`, conversation: `conv-${name}`, rosterSlotId: `slot-${name}` });
+  const direct = (hostRunId: string | null, names: readonly string[] | null, rosterState: "never" | "current" | "stale" = "current") =>
+    peerHost({ id: "direct", hostRunId, rows: names === null ? null : names.map(card), rosterState });
+  const relayId = routedPeerHostId("key-of-c");
+  const relayed = (hostRunId: string): PeerUiHost => ({ ...peerHost({ id: relayId, hostRunId, rows: [card("relayed")] }), relayLabel: "relay" });
+  const saved = (...names: string[]) => names.map((name) => name === "local" ? "local:row-1"
+    : `remote:${name === "relayed" ? relayId : "direct"}:slot:slot-${name}`);
+  const peer = new FakePeerCoordinator();
+  try {
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
+      createPeerCoordinator: (coordinatorOptions) => {
+        peer.options = coordinatorOptions;
+        return peer as never;
+      },
+    });
+    const manager = await ready(harness);
+    // The remote cards arrive first, so they stand above the local session.
+    peer.publish([direct("run-1", ["one", "two"]), relayed("run-1")]);
+    await nextTurn();
+    submitFirstNew(harness, workspaceA);
+    await nextTurn();
+    const everything = saved("one", "two", "relayed", "local");
+    assert.deepEqual(persistedSequence(agentDir), everything);
+
+    // An outage and recovery, step by step: the direct host goes stale and the
+    // relayed one disappears; the reconnect has no roster at first; and both owners
+    // restarted, so they list their sessions one by one as they restore them.
+    for (const [step, hosts] of Object.entries({
+      "stale": [direct("run-1", ["one", "two"], "stale")],
+      "reconnected without a roster": [direct(null, null, "never")],
+      "nothing restored yet": [direct("run-2", [])],
+      "one restored": [direct("run-2", ["two"])],
+      "relay back": [direct("run-2", ["two"]), relayed("run-2")],
+      "all restored": [direct("run-2", ["two", "one"]), relayed("run-2")],
+    })) {
+      peer.publish(hosts);
+      await nextTurn();
+      assert.deepEqual(persistedSequence(agentDir), everything, step);
+    }
+    assert.ok(harness.sidebar);
+    const drawn = ["Name conv-one", "Name conv-two", "Name conv-relayed", "Name conv-ws-a"];
+    assert.deepEqual(drawnOrder(harness.sidebar, drawn), drawn, "every card is back in its place");
+
+    // The owner removes one session while connected.
+    peer.publish([direct("run-2", ["two"]), relayed("run-2")]);
+    await nextTurn();
+    assert.deepEqual(persistedSequence(agentDir), saved("two", "relayed", "local"));
+
+    // The saved destination itself is removed.
+    peer.publish([relayed("run-2")]);
+    await nextTurn();
+    assert.deepEqual(persistedSequence(agentDir), saved("relayed", "local"));
+
+    assert.deepEqual(manager.views.map((view) => [view.id, view.lifecycle]), [["row-1", "alive"]], "the local session is untouched");
+    assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#1292 a viewer restart clears defunct placements at once and drops missing sessions only after their host has settled", async (t) => {
+  const root = makeRoot("mixed-cleanup");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const workspaceA = join(root, "ws-a");
+  mkdirSync(workspaceA);
+  const cwd = realpathSync(workspaceA);
+  writeSavedConversation(agentDir, "conv-ws-a", cwd);
+  const card = (name: string) => remoteCard({ rowId: `r-${name}`, workspace: `/remote/ws/${name}`, conversation: `conv-${name}`, rosterSlotId: `slot-${name}` });
+  const remote = (hostId: string, id: string, kind: "slot" | "runtime" = "slot") => ({ kind: "remote" as const, hostId, owner: { kind, id } });
+  const local = { slotId: "slot-a", sessionId: "conv-ws-a", workspace: cwd };
+  const relayId = routedPeerHostId("key-of-c");
+  let skippedMs = 0;
+  const realNow = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => realNow() + skippedMs);
+  const minutes = (count: number): void => { skippedMs += count * 60_000; };
+  try {
+    writeRosterStore(agentDir, {
+      version: ROSTER_STORE_VERSION,
+      entries: [
+        remote("saved", "slot-b"),
+        // What every earlier route to a relayed host left behind: ids nothing can match again.
+        ...Array.from({ length: 320 }, (_unused, index) => remote(`gone-${index}`, "slot-gone")),
+        remote(relayId, "slot-relayed"),
+        local,
+        remote("saved", "slot-c"),
+        remote("saved", JSON.stringify(["old-run", "r-1"]), "runtime"),
+        remote("saved", "slot-ended"),
+        remote("twin", "slot-twin"),
+      ],
+      activeSlotId: "slot-a",
+    });
+    const before = persistedSequence(agentDir);
+    const peer = new FakePeerCoordinator();
+    // Until the coordinator loads the saved destinations it lists no hosts at all.
+    // Later it lists one of two destinations that reach the same host.
+    peer.snapshot = { ...peer.snapshot, status: "loading", hosts: null,
+      savedHosts: ["saved", "twin"].map((id) => peerHost({ id, hostRunId: null, rows: null, rosterState: "never" })) };
+    const harness = createHarness(agentDir, () => catalogFor(agentDir, [{ id: "conv-ws-a", cwd }]), {}, {
+      createPeerCoordinator: (coordinatorOptions) => {
+        peer.options = coordinatorOptions;
+        return peer as never;
+      },
+    });
+    const manager = await ready(harness);
+    assert.deepEqual(manager.views.map((view) => view.nativeSession?.sessionId), ["conv-ws-a"], "the local session is restored");
+    assert.deepEqual(persistedSequence(agentDir), before, "nothing is dropped before the destinations are known");
+
+    const publish = async (hostRunId: string | null, names: readonly string[] | null): Promise<void> => {
+      peer.publish([peerHost({ id: "saved", hostRunId, rows: names === null ? null : names.map(card), rosterState: names === null ? "never" : "current" })]);
+      await nextTurn();
+    };
+    const [b, relayed, mine, c, runtime, ended, twin] = ["remote:saved:slot:slot-b", `remote:${relayId}:slot:slot-relayed`, "local:slot-a",
+      "remote:saved:slot:slot-c", `remote:saved:runtime:${JSON.stringify(["old-run", "r-1"])}`, "remote:saved:slot:slot-ended", "remote:twin:slot:slot-twin"];
+    await publish(null, null);
+    assert.deepEqual(persistedSequence(agentDir), [b, relayed, mine, c, runtime, ended, twin], "no owner has to answer before the cleanup");
+
+    // The owner answers in another order. A row of its earlier run cannot return,
+    // but the missing session might still be on its way.
+    await publish("run-2", ["c", "b"]);
+    assert.deepEqual(persistedSequence(agentDir), [b, relayed, mine, c, ended, twin]);
+    assert.ok(harness.sidebar);
+    const order = ["Name conv-b", "Name conv-ws-a", "Name conv-c"];
+    assert.deepEqual(drawnOrder(harness.sidebar, order), order, "a restart keeps the order whatever order the cards arrive in");
+
+    // A lost connection starts the wait again.
+    minutes(14);
+    await publish(null, null);
+    await publish("run-2", ["c", "b"]);
+    minutes(14);
+    await publish("run-2", ["c", "b"]);
+    assert.deepEqual(persistedSequence(agentDir), [b, relayed, mine, c, ended, twin]);
+    minutes(2);
+    await publish("run-2", ["c", "b"]);
+    assert.deepEqual(persistedSequence(agentDir), [b, relayed, mine, c, twin]);
+    assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#1292 the position of a card not seen for 30 days expires, but only after its host had time to reconnect", async (t) => {
+  const root = makeRoot("mixed-expiry");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const workspaceA = join(root, "ws-a");
+  mkdirSync(workspaceA);
+  const cwd = realpathSync(workspaceA);
+  writeSavedConversation(agentDir, "conv-ws-a", cwd);
+  const dayMs = 86_400_000;
+  let skippedMs = 0;
+  let skippedDays = 0;
+  const realNow = performance.now.bind(performance);
+  const realDate = Date.now.bind(Date);
+  const start = realDate();
+  t.mock.method(performance, "now", () => realNow() + skippedMs);
+  // Noon, so a run that crosses midnight cannot change the day under the test.
+  const noon = Math.floor(start / dayMs) * dayMs + dayMs / 2;
+  t.mock.method(Date, "now", () => noon + (realDate() - start) + skippedDays * dayMs);
+  const today = () => Math.floor(Date.now() / dayMs);
+  const remote = (id: string, lastSeenDay?: number, hostId = "saved") =>
+    ({ kind: "remote" as const, hostId, owner: { kind: "slot" as const, id }, ...(lastSeenDay === undefined ? {} : { lastSeenDay }) });
+  const relayId = routedPeerHostId("key-of-c");
+  const days = (): Record<string, number | undefined> => {
+    const read = readRosterStore(agentDir);
+    assert.equal(read.status, "loaded");
+    return read.status !== "loaded" ? {} : Object.fromEntries(read.roster.entries.flatMap((entry) =>
+      entry.kind === "remote" ? [[entry.owner.id, entry.lastSeenDay]] : []));
+  };
+  try {
+    writeRosterStore(agentDir, {
+      version: ROSTER_STORE_VERSION,
+      entries: [
+        remote("returns", today() - 90, relayId),
+        remote("lost", today() - 31, relayId),
+        remote("offline", today() - 31),
+        { slotId: "slot-a", sessionId: "conv-ws-a", workspace: cwd },
+        remote("recent", today() - 30),
+        remote("undated"),
+        remote("future", today() + 500),
+      ],
+    });
+    const peer = new FakePeerCoordinator();
+    peer.snapshot = { ...peer.snapshot, hosts: [peerHost({ id: "saved", hostRunId: null, rows: null, rosterState: "never" })] };
+    const harness = createHarness(agentDir, () => catalogFor(agentDir, [{ id: "conv-ws-a", cwd }]), {}, {
+      createPeerCoordinator: (coordinatorOptions) => {
+        peer.options = coordinatorOptions;
+        return peer as never;
+      },
+    });
+    const manager = await ready(harness);
+    const first = today();
+    assert.deepEqual(days(), { returns: first - 90, lost: first - 31, offline: first - 31, recent: first - 30, undated: first, future: first + 500 },
+      "a viewer opened after a long time drops nothing before its hosts can reconnect");
+
+    const relay = (rosterState: "current" | "stale") => ({ ...peerHost({ id: relayId, hostRunId: "run-1", rosterState, rows: [
+      remoteCard({ rowId: "r1", workspace: "/remote/ws/r", conversation: "conv-r", rosterSlotId: "returns" })] }), relayLabel: "relay" });
+    const saved = peer.snapshot.hosts!;
+    peer.publish([...saved, relay("current")]);
+    skippedMs += 16 * 60_000;
+    // Any later session event is enough; no paired host has to answer.
+    manager.newConversation("row-1", "conv-next");
+    await nextTurn();
+    assert.deepEqual(days(), { returns: first, recent: first - 30, undated: first, future: first + 500 });
+    assert.ok(persistedSequence(agentDir).includes("local:slot-a"));
+
+    // After a long sleep, hosts again get time to reconnect. A card still in the
+    // list never expires, and one seen again counts from that day.
+    skippedDays = 40;
+    peer.publish([...saved, relay("stale")]);
+    manager.newConversation("row-1", "conv-later");
+    await nextTurn();
+    assert.deepEqual(days(), { returns: first, recent: first - 30, undated: first, future: first + 500 });
+    skippedMs += 16 * 60_000;
+    manager.newConversation("row-1", "conv-last");
+    await nextTurn();
+    assert.deepEqual(days(), { returns: first, future: first + 500 });
+    peer.publish([...saved, relay("current")]);
+    await nextTurn();
+    assert.deepEqual(days(), { returns: first + 40, future: first + 500 });
+
+    // A clock that is briefly wrong never makes a card look older.
+    skippedDays = -10_000;
+    peer.publish([...saved, relay("current")]);
+    manager.newConversation("row-1", "conv-wrong-clock");
+    await nextTurn();
+    assert.deepEqual(days(), { returns: first + 40, future: first + 500 });
+    assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#1292 a viewer that only watches remote sessions still expires a card whose host never returns", async (t) => {
+  const root = makeRoot("mixed-expiry-idle");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  let skippedMs = 0;
+  let skippedDays = 0;
+  const realNow = performance.now.bind(performance);
+  const start = Date.now();
+  // A fixed noon, so a run that crosses midnight cannot change the day under the test.
+  const noon = Math.floor(start / 86_400_000) * 86_400_000 + 43_200_000;
+  t.mock.method(performance, "now", () => realNow() + skippedMs);
+  t.mock.method(Date, "now", () => noon + skippedDays * 86_400_000);
+  const peer = new FakePeerCoordinator();
+  try {
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
+      createPeerCoordinator: (coordinatorOptions) => {
+        peer.options = coordinatorOptions;
+        return peer as never;
+      },
+    });
+    await ready(harness);
+    const listing = (id: string) => peerHost({ id, hostRunId: "run-1", rows: [
+      remoteCard({ rowId: "r1", workspace: `/remote/ws/${id}`, conversation: `conv-${id}`, rosterSlotId: `slot-${id}` })] });
+    const lost = peerHost({ id: "lost", hostRunId: null, rows: null, rosterState: "never" });
+    peer.publish([listing("lost"), listing("here")]);
+    // Two updates a day from the host that stays, and no local event at all.
+    const nextDay = async (): Promise<void> => {
+      skippedDays += 1;
+      for (let update = 0; update < 2; update += 1) {
+        skippedMs += 16 * 60_000;
+        peer.publish([lost, listing("here")]);
+        await nextTurn();
+      }
+    };
+    for (let day = 0; day < 30; day += 1) await nextDay();
+    assert.deepEqual(persistedSequence(agentDir), ["remote:lost:slot:slot-lost", "remote:here:slot:slot-here"], "30 days are not over");
+    await nextDay();
+    assert.deepEqual(persistedSequence(agentDir), ["remote:here:slot:slot-here"]);
+    assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#1292 a full roster is announced and leaves out inactive entries before active ones", async () => {
+  const root = makeRoot("roster-full");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const workspace = join(root, "ws");
+  mkdirSync(workspace);
+  const cwd = realpathSync(workspace);
+  const alive = Array.from({ length: MAX_ROSTER_ENTRIES - 1 }, (_unused, index) => aliveView(`live-${index}`, cwd, `conv-live-${index}`));
+  const ended = ["ended-0", "ended-1", "ended-2"].map((id) => exitedView(id, cwd, `conv-${id}`, "saved"));
+  const written: string[] = [];
+  const writer = new FakeWriter();
+  const header = () => writer.frames.at(-1)?.frame.lines[0]?.replace(SGR_PATTERN, "") ?? "";
+  const bells = () => written.filter((data) => data === "\x07").length;
+  const peer = new FakePeerCoordinator();
+  try {
+    // The ended sessions stand first, so list position alone would keep them.
+    const association = { slotId: "ended-2", backend: "claude" as const, conversationId: "11111111-2222-4333-8444-555555555555", workspace: cwd };
+    mkdirSync(sessionHostStateDir(agentDir), { recursive: true });
+    assert.equal((await writeNativeManagedAssociations(sessionHostStateDir(agentDir), association, { waveRoots: [], bundles: [] })).status, "published");
+    const associationExists = () => existsSync(nativeManagedAssociationPath(sessionHostStateDir(agentDir), association));
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
+      createPeerCoordinator: (coordinatorOptions) => {
+        peer.options = coordinatorOptions;
+        return peer as never;
+      },
+      createWriter: () => writer,
+    }, { seedViews: [...ended, ...alive] });
+    harness.terminal.write = (data?: string) => { if (data !== undefined) written.push(data); };
+    const manager = await ready(harness);
+    const savedSlots = () => persistedSequence(agentDir).filter((entry) => entry.startsWith("local:")).map((entry) => entry.slice("local:".length));
+    const liveIds = alive.map((view) => view.id);
+    assert.deepEqual(savedSlots(), ["ended-0", ...liveIds], "every running session is saved, then ended ones while they fit");
+    assert.equal(bells(), 1);
+    await delay(50);
+    assert.match(header(), /! Session roster full: 2 not saved/);
+    assert.ok(harness.sidebar);
+    assert.match(drawnRoster(harness.sidebar).join(" ").replace(/\s+/g, " "), /saved session roster is full: 2 inactive entries/);
+
+    // A remote card needs no local slot, so it is saved, and nothing new is announced.
+    peer.publish([peerHost({ id: "h1", hostRunId: "run-1", rows: [remoteCard({ rowId: "rb", workspace: "/remote/ws/b", conversation: "conv-b", rosterSlotId: "slot-b" })] })]);
+    assert.ok(persistedSequence(agentDir).includes("remote:h1:slot:slot-b"));
+    assert.equal(bells(), 1);
+
+    // Two more running sessions displace the last ended one, then exceed the limit alone.
+    for (const id of ["late-0", "late-1"]) {
+      manager.views.push(aliveView(id, cwd, `conv-${id}`));
+      manager.onChange?.(id);
+      await nextTurn();
+    }
+    assert.deepEqual(savedSlots(), [...liveIds, "late-0"]);
+    assert.equal(bells(), 3, "each further loss is announced again");
+    assert.match(drawnRoster(harness.sidebar).join(" ").replace(/\s+/g, " "), /1 active entry and 3 inactive entries/);
+
+    // Leaving entries out of the file removes no card and none of its own files,
+    // and the notices end with the cause.
+    assert.equal(manager.views.length, MAX_ROSTER_ENTRIES + 4);
+    await delay(50);
+    assert.ok(associationExists(), "a session that is only left out keeps its association");
+    for (const id of ["ended-0", "ended-1", "ended-2", "late-0"]) {
+      if (id === "late-0") manager.exitRow(id);
+      assert.equal(manager.closeExited(id), true);
+      await nextTurn();
+    }
+    assert.deepEqual(savedSlots(), [...liveIds, "late-1"]);
+    await delay(50);
+    assert.doesNotMatch(header(), /Session roster full/);
+    assert.doesNotMatch(drawnRoster(harness.sidebar).join(" "), /roster is full/);
+    assert.equal(bells(), 3);
+    assert.equal(associationExists(), false, "removing the session releases it");
+    assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#1292 a full roster makes room for a remote card that becomes active, and the bell setting silences it", async () => {
+  const root = makeRoot("roster-full-activity");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const workspaceA = join(root, "ws-a");
+  mkdirSync(workspaceA);
+  const relayId = routedPeerHostId("key-of-c");
+  const lastSeenDay = Math.floor(Date.now() / 86_400_000);
+  // As many placements as fit. One new local session is then one too many.
+  const { roster: full, omitted } = fitRosterToLimits({
+    version: ROSTER_STORE_VERSION,
+    entries: Array.from({ length: 12_000 }, (_unused, index) =>
+      ({ kind: "remote" as const, hostId: relayId, owner: { kind: "slot" as const, id: `slot-${index}` }, lastSeenDay })),
+  }, new Set());
+  assert.ok(omitted.active > 0);
+  const lastSlot = `slot-${full.entries.length - 1}`;
+  const written: string[] = [];
+  const peer = new FakePeerCoordinator();
+  peer.snapshot = { ...peer.snapshot, settings: { ...peer.snapshot.settings!, bellEnabled: false } };
+  try {
+    writeRosterStore(agentDir, full);
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
+      createPeerCoordinator: (coordinatorOptions) => {
+        peer.options = coordinatorOptions;
+        return peer as never;
+      },
+    });
+    harness.terminal.write = (data?: string) => { if (data !== undefined) written.push(data); };
+    await ready(harness);
+    const publish = async (rosterState: "current" | "stale"): Promise<boolean> => {
+      peer.publish([{ ...peerHost({ id: relayId, hostRunId: "run-1", rosterState, rows: [
+        remoteCard({ rowId: "r1", workspace: "/remote/ws/r", conversation: "conv-r", rosterSlotId: lastSlot })] }), relayLabel: "relay" }]);
+      await nextTurn();
+      return persistedSequence(agentDir).includes(`remote:${relayId}:slot:${lastSlot}`);
+    };
+    assert.equal(await publish("stale"), true);
+    submitFirstNew(harness, workspaceA);
+    await nextTurn();
+    assert.ok(persistedSequence(agentDir).includes("local:row-1"));
+    assert.equal(await publish("stale"), false, "the lowest inactive card is left out");
+    assert.equal(await publish("current"), true, "an active card displaces an inactive one");
+    assert.equal(await publish("stale"), false);
+    assert.ok(harness.sidebar);
+    assert.match(drawnRoster(harness.sidebar).join(" ").replace(/\s+/g, " "), /saved session roster is full/);
+    assert.equal(written.includes("\x07"), false, "Incoming bell is off");
+    assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#1292 a missing roster never authorizes removing a session's own files", async () => {
+  const root = makeRoot("roster-missing");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const association = { slotId: "slot-a", backend: "claude" as const, conversationId: "11111111-2222-4333-8444-555555555555", workspace: realpathSync(root) };
+  const peer = new FakePeerCoordinator();
+  try {
+    mkdirSync(sessionHostStateDir(agentDir), { recursive: true });
+    assert.equal((await writeNativeManagedAssociations(sessionHostStateDir(agentDir), association, { waveRoots: [], bundles: [] })).status, "published");
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
+      createPeerCoordinator: (coordinatorOptions) => {
+        peer.options = coordinatorOptions;
+        return peer as never;
+      },
+    });
+    const manager = await ready(harness);
+    manager.onChange?.("none");
+    await delay(50);
+    assert.ok(existsSync(nativeManagedAssociationPath(sessionHostStateDir(agentDir), association)));
+    assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#1292 resuming an ended session in a full roster never leaves its saved entry out", async () => {
+  const root = makeRoot("roster-full-resume");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const workspace = join(root, "ws");
+  mkdirSync(workspace);
+  const cwd = realpathSync(workspace);
+  const alive = Array.from({ length: MAX_ROSTER_ENTRIES - 1 }, (_unused, index) => aliveView(`live-${index}`, cwd, `conv-live-${index}`));
+  try {
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {}, {
+      seedViews: [...alive, exitedView("ended", cwd, "conv-ended", "unsaved")],
+    });
+    const manager = await ready(harness);
+    let releaseCreate!: () => void;
+    manager.gateCreateCall = 1;
+    manager.createGate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+    harness.terminal.emitInput(UP); // New session -> Saved conversations
+    harness.terminal.emitInput(UP); // -> the ended session
+    assert.equal(harness.sidebar?.selectedId, "ended");
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    await nextTurn();
+    assert.equal(manager.views.length, MAX_ROSTER_ENTRIES + 1, "the replacement starts beside the ended row");
+    const expected = [...alive.map((view) => `local:${view.id}`), "local:ended"];
+    assert.deepEqual(persistedSequence(agentDir), expected, "a crash now would still restore the ended session");
+    releaseCreate();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(manager.views.length, MAX_ROSTER_ENTRIES);
+    assert.deepEqual(persistedSequence(agentDir), expected);
+    assert.equal(await quit(harness), 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -3128,7 +3652,7 @@ test("a restart resumes native conversations exactly without their legacy captio
 
     const persisted = loadedRoster(agentDir);
     assert.deepEqual(persisted.entries.map((entry) => (isLocalRosterEntry(entry) ? entry.slotId : `remote:${entry.hostId}`)),
-      ["slot-pi", "remote:host-one", "slot-claude", "slot-codex"], "the mixed remembered order is unchanged");
+      ["slot-pi", "slot-claude", "slot-codex"], "the local order is unchanged, and a host that is not listed keeps no placement");
     assert.equal(persisted.activeSlotId, "slot-claude");
     const slots = rememberedSlots(persisted);
     assert.deepEqual(slots[1], claudeEntry, "the still-unproved admitted id and target are kept for a later retry");

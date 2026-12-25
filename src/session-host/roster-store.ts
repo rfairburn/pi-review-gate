@@ -139,8 +139,12 @@ const MAX_COORDINATION_BYTES = 192;
  */
 export const MAX_ROSTER_ENTRIES = 64;
 
-/** Upper bound for roster data other than validated Claude title fields. */
-export const MAX_ROSTER_FILE_BYTES = 64 * 1024;
+/**
+ * Upper bound for roster data other than validated Claude title fields. All
+ * {@link MAX_ROSTER_ENTRIES} local slots fit with the longest supported workspace
+ * at three UTF-8 bytes per character, or several thousand remote placements.
+ */
+export const MAX_ROSTER_FILE_BYTES = 1024 * 1024;
 
 /**
  * The separate, finite allowance for optional Claude titles: only local slots can
@@ -260,6 +264,11 @@ export interface RemoteRosterEntry {
   /** This viewer's local saved-destination handle for the owning host. */
   readonly hostId: string;
   readonly owner: StoredRosterOwner;
+  /**
+   * Whole days since the Unix epoch when its owner last listed the card (#1292),
+   * so one that never returns can expire. Absent in rosters written before that.
+   */
+  readonly lastSeenDay?: number;
 }
 
 /** One entry of the single ordered roster sequence, local or remote. */
@@ -352,7 +361,14 @@ function parseRemoteRosterEntry(entry: Record<string, unknown>): RemoteRosterEnt
   const owner = ownerValue as Record<string, unknown>;
   if (owner.kind !== "slot" && owner.kind !== "runtime") return undefined;
   if (!isValidRosterRemoteOwnerId(owner.id)) return undefined;
-  return { kind: "remote", hostId: entry.hostId, owner: { kind: owner.kind, id: owner.id } };
+  const lastSeenDay = entry.lastSeenDay;
+  if (lastSeenDay !== undefined && !(typeof lastSeenDay === "number" && Number.isSafeInteger(lastSeenDay) && lastSeenDay >= 0)) return undefined;
+  return {
+    kind: "remote",
+    hostId: entry.hostId,
+    owner: { kind: owner.kind, id: owner.id },
+    ...(lastSeenDay === undefined ? {} : { lastSeenDay }),
+  };
 }
 
 /**
@@ -638,10 +654,10 @@ function syncDirectoryBestEffort(directory: string): void {
 }
 
 /**
- * Whether one roster document of `bytes` raw bytes exceeds its budget: the
- * unchanged {@link MAX_ROSTER_FILE_BYTES} for everything except validated Claude
- * title fields, whose canonical encoded size alone is credited against the
- * separate bounded title allowance. A titleless document keeps exactly the old rule.
+ * Whether one roster document of `bytes` raw bytes exceeds its budget:
+ * {@link MAX_ROSTER_FILE_BYTES} for everything except validated Claude title
+ * fields, whose canonical encoded size alone is credited against the separate
+ * bounded title allowance.
  */
 function rosterExceedsBudget(roster: StoredRoster, bytes: number): boolean {
   if (bytes <= MAX_ROSTER_FILE_BYTES) return false;
@@ -653,6 +669,59 @@ function rosterExceedsBudget(roster: StoredRoster, bytes: number): boolean {
     }
   }
   return remaining > MAX_ROSTER_FILE_BYTES;
+}
+
+/** How many entries of one roster the store's limits left out. */
+export interface RosterOmissions {
+  readonly inactive: number;
+  readonly active: number;
+}
+
+/**
+ * Fit one roster to the local-slot and byte limits (#1292). Entries named by
+ * `inactive` are left out before any active one. To save bytes, remote placements
+ * go before local sessions in each group. Entries lower in the list go first, and
+ * the remaining order is unchanged.
+ */
+export function fitRosterToLimits(roster: StoredRoster, inactive: ReadonlySet<StoredRosterEntry>): {
+  readonly roster: StoredRoster;
+  readonly omitted: RosterOmissions;
+} {
+  let localSlots = roster.entries.filter(isLocalRosterEntry).length;
+  const whole = Buffer.byteLength(`${JSON.stringify(roster)}\n`, "utf8");
+  if (localSlots <= MAX_ROSTER_ENTRIES && !rosterExceedsBudget(roster, whole)) {
+    return { roster, omitted: { inactive: 0, active: 0 } };
+  }
+  // Titles have their own allowance, so only the other data is counted here.
+  const cost = (entry: StoredRosterEntry): number => Buffer.byteLength(JSON.stringify(
+    isLocalRosterEntry(entry) ? { ...entry, claudeTitle: undefined } : entry), "utf8") + 1;
+  let bytes = Buffer.byteLength(`${JSON.stringify({ ...roster, entries: [] })}\n`, "utf8") - 1
+    + roster.entries.reduce((total, entry) => total + cost(entry), 0);
+  const omitted = new Set<StoredRosterEntry>();
+  let omittedInactive = 0;
+  const bottomUp = [...roster.entries].reverse();
+  const drop = (dropInactive: boolean, dropLocal: boolean, over: () => boolean): void => {
+    for (const entry of bottomUp) {
+      if (!over()) return;
+      if (omitted.has(entry) || inactive.has(entry) !== dropInactive || isLocalRosterEntry(entry) !== dropLocal) continue;
+      omitted.add(entry);
+      bytes -= cost(entry);
+      if (dropLocal) localSlots -= 1;
+      if (dropInactive) omittedInactive += 1;
+    }
+  };
+  // Slots first: a local session that has to go anyway also frees its bytes.
+  for (const dropInactive of [true, false]) drop(dropInactive, true, () => localSlots > MAX_ROSTER_ENTRIES);
+  for (const dropInactive of [true, false]) {
+    for (const dropLocal of [false, true]) drop(dropInactive, dropLocal, () => bytes > MAX_ROSTER_FILE_BYTES);
+  }
+  const entries = roster.entries.filter((entry) => !omitted.has(entry));
+  const { activeSlotId, ...rest } = roster;
+  const activeKept = entries.some((entry) => isLocalRosterEntry(entry) && entry.slotId === activeSlotId);
+  return {
+    roster: { ...rest, entries, ...(activeSlotId !== undefined && activeKept ? { activeSlotId } : {}) },
+    omitted: { inactive: omittedInactive, active: omitted.size - omittedInactive },
+  };
 }
 
 /** Durable atomic publication of one roster document inside its owned state directory. */

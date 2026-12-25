@@ -324,7 +324,7 @@ host owns, asked to resume exactly one conversation:
   changes. It cannot recover a
   title that was never verified. Claude gives no distinct deletion signal, so a
   missing or nameless title sample does not erase it. Bounded Claude titles have
-  their own byte allowance and do not count against the 64 KiB roster budget.
+  their own byte allowance and do not count against the 1 MiB roster budget.
 - **Which target restores it.** A row restores with its backend's built-in default
   target — the same normal native setup a New session uses. A row remembered with
   that default restores with it unchanged. A row remembered with a legacy configured

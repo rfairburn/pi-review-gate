@@ -31,6 +31,23 @@ export const MAX_PEER_DESTINATION_ID_CHARS = 128;
  */
 export const MAX_PEER_DESTINATION_ID_UTF8_BYTES = MAX_PEER_DESTINATION_ID_CHARS * 3;
 
+/** Prefix of the id a host reached without a saved destination is listed under. */
+const ROUTED_PEER_HOST_ID_PREFIX = "routed-";
+
+/**
+ * Id of a host reached through a reverse or relayed route, from an opaque handle
+ * of its key. The same host keeps the same id each time a route to it opens, so
+ * its cards keep their places (#1292). Like a saved id, it grants nothing.
+ */
+export function routedPeerHostId(keyHandle: string): string {
+  return `${ROUTED_PEER_HOST_ID_PREFIX}${keyHandle}`;
+}
+
+/** Whether an id came from {@link routedPeerHostId}. */
+export function isRoutedPeerHostId(id: string): boolean {
+  return id.startsWith(ROUTED_PEER_HOST_ID_PREFIX);
+}
+
 /**
  * Admits exactly the ids the preferences store accepts: a nonempty string of at
  * most {@link MAX_PEER_DESTINATION_ID_CHARS} UTF-16 code units without C0/C1

@@ -3429,6 +3429,26 @@
       "triage": "b",
       "reason": "The Windows branch only skips a POSIX mode-bit assertion or a symlink case; the rest is portable."
     },
+    "tests/session-host-presentation-roster.test.ts": {
+      "triage": "a",
+      "reason": "The order of local and remote sidebar cards, including removal (#1292).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
+    },
+    "tests/session-host-roster-limits.test.ts": {
+      "triage": "a",
+      "reason": "The saved roster's size limits and what is left out when it is full, with real files on native Windows (#1292).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
+    },
     "tests/session-host-roster-main.test.ts": {
       "triage": "a",
       "reason": "Main restores, resumes and retries saved rows over native Windows paths, roster and session files (#922). Two Claude cases that need a POSIX launch descriptor and a Unix socket still skip there, a gap from before #922.",

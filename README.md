@@ -428,7 +428,7 @@ paths. Start with the guide for your task:
 
 ```bash
 npm run build:test    # compile tests without touching the live dist/
-npm run test:run      # full compiled suite (up to four test files concurrently)
+npm run test:run      # full compiled suite, several test files at once
 npm run check:static  # types, shell lint, docs links/anchors/JSON/privacy
 npm run test:package  # scratch build, install, docs/example byte-fidelity smoke
 ```

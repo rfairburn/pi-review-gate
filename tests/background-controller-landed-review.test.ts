@@ -892,7 +892,9 @@ for (const strategy of ["git", "raw"] as const) {
     });
   }
 
-  for (const failure of ["unavailable", "refused", "throws"] as const) {
+  // The save happens after the advance and never looks at the strategy, so Git
+  // repeats one failure; raw covers all three.
+  for (const failure of strategy === "git" ? ["refused"] as const : ["unavailable", "refused", "throws"] as const) {
     test(`${strategy} parent replacement retains both generations when durable acknowledgement ${failure}`, async () => {
       const root = await mkdtemp(join(tmpdir(), `pi-review-parent-unsaved-${strategy}-`));
       let controller: BackgroundExecutionController | undefined;

@@ -86,7 +86,7 @@ import {
 } from "../src/session-host/native-managed-host-lane";
 import type { NativeManagedOwnerCustodyDrainResult } from "../src/session-host/native-managed-owner-custody";
 import { nativeManagedAssociationPath, readNativeManagedAssociations, writeNativeManagedAssociations } from "../src/session-host/native-managed-association-store";
-import { nativeMcpServerNamePath, readNativeMcpServerName } from "../src/session-host/native-mcp-server-name";
+import { nativeMcpServerNamePath, readNativeMcpServerName, type NativeMcpServerName } from "../src/session-host/native-mcp-server-name";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
 import type { ProfilePreparer } from "../src/session-host/profiles";
@@ -643,6 +643,13 @@ function broker(): StatusBroker & { registerNativeHookSource(): never; registerN
   } as unknown as StatusBroker & { registerNativeHookSource(): never; registerNativeMcpSource(): never };
 }
 
+/**
+ * A fixed lane name for cases that never examine it. Publishing the real one
+ * takes several native protection proofs on Windows; the cases that compare the
+ * lane's name with the stored one keep the real store.
+ */
+const fixedServerName = () => ({ status: "loaded" as const, serverName: "pi_review_gate_00000000000000000000000000000000" as NativeMcpServerName });
+
 function laneInput(root: Root, overrides: Partial<NativeManagedHostLaneInput> = {}): NativeManagedHostLaneInput {
   return {
     platform: "linux",
@@ -1185,10 +1192,10 @@ test("session tools: canonical early metadata, the original proved context, and 
 });
 
 test("session tools: absent or invalid wiring keeps the lane exactly Start/Inspect; facts shape only the early metadata", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   root.writeSettings(savedSettings());
   for (const sessionTools of [undefined, { resolveScope: "nope", startup: SESSION_FACTS }, { resolveScope: () => undefined }]) {
-    const armed = createNativeManagedHostLane(laneInput(root, { sessionTools: sessionTools as never, testHooks: { ceiling: CEILING } }));
+    const armed = createNativeManagedHostLane(laneInput(root, { sessionTools: sessionTools as never, testHooks: { ceiling: CEILING, readOrCreateServerName: fixedServerName } }));
     assert.equal(armed.status, "armed");
     if (armed.status !== "armed") continue;
     assert.deepEqual(armed.host.lane.preProofTools, canonicalCatalog());
@@ -1216,6 +1223,7 @@ test("session tools: a failed managed restore still settles the listing with the
     sessionTools: { resolveScope: (context) => scopeFor(context, spy.capability), startup: SESSION_FACTS },
     testHooks: {
       ceiling: CEILING,
+      readOrCreateServerName: fixedServerName,
       createOwner: (options) => Object.freeze({
         delegate: createNativeManagedConversationOwner(options).delegate,
         prepare: async () => { prepared += 1; throw new Error("synthetic restore failure"); },
@@ -1609,7 +1617,11 @@ function startMain(root: Root, options: {
         ...input,
         // This fixture calls the delegate directly without creating a provider row.
         resolveSlotId: (rowId) => (rowId === "row-main" ? "slot-main" : input.resolveSlotId(rowId)),
-        testHooks: { ceiling: CEILING, createOwner: owners.createOwner },
+        testHooks: {
+          ceiling: CEILING, createOwner: owners.createOwner,
+          // A substituted drain verdict tests only Main's report and ownership.
+          ...(options.failDrain === true || Object.hasOwn(options, "drainResult") ? { readOrCreateServerName: fixedServerName } : {}),
+        },
       });
       if (armed.status !== "armed") return armed;
       return {
@@ -1790,7 +1802,7 @@ test("Main hands the real manager the native lane from host facts and drains its
 });
 
 test("a drain that does not hand off cleanly keeps agent-directory ownership", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   root.writeSettings(savedSettings());
   const run = startMain(root, { failDrain: true });
   const options = await mainReady(run);
@@ -1884,7 +1896,7 @@ async function shutdownWithDrainResult(root: Root, drainResult: NativeManagedOwn
 }
 
 test("a failed native managed handoff is reported by stage, reason, backend, and roster row", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   const row = randomUUID();
   const other = randomUUID();
   const reports = await shutdownWithDrainResult(root, {
@@ -1904,7 +1916,7 @@ test("a failed native managed handoff is reported by stage, reason, backend, and
 });
 
 test("the shutdown report names a bounded number of tuples and says how many more failed", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   const rows = [0, 1, 2, 3, 4].map(() => randomUUID());
   const reports = await shutdownWithDrainResult(root, {
     status: "failed",
@@ -1919,7 +1931,7 @@ test("the shutdown report names a bounded number of tuples and says how many mor
 });
 
 test("an unrecognized stage, reason, backend, or roster row is never echoed back", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   const reports = await shutdownWithDrainResult(root, {
     status: "failed",
     failures: [{
@@ -1935,7 +1947,7 @@ test("an unrecognized stage, reason, backend, or roster row is never echoed back
 });
 
 test("shutdown diagnostics print the checked values without using verdict array methods", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   let stageReads = 0;
   let sliceReads = 0;
   const failures = [{
@@ -1956,13 +1968,13 @@ test("shutdown diagnostics print the checked values without using verdict array 
 });
 
 test("an unsettled native managed drain says nothing was forced and still retains ownership", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   const reports = await shutdownWithDrainResult(root, { status: "unsettled" });
   assert.ok(reports.some((report) => /had not settled when the host stopped waiting; nothing was forced/.test(report)), reports.join("\n"));
 });
 
 test("a non-string roster row is never coerced into the printed form", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   // Coercion alone would satisfy the generated-id pattern, so a non-string that
   // stringifies to a valid id must still be refused rather than printed. The
   // counter proves the formatter never coerced it, not merely that a later
@@ -1981,7 +1993,7 @@ test("a non-string roster row is never coerced into the printed form", async (t)
 });
 
 test("a malformed native managed verdict is reported with fixed text and cleanup still completes", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   root.writeSettings(savedSettings());
   const hostile = {
     status: "failed",
@@ -2003,13 +2015,13 @@ test("a malformed native managed verdict is reported with fixed text and cleanup
 });
 
 test("a native managed drain that returns nothing at all still retains ownership", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   const reports = await shutdownWithDrainResult(root, undefined as unknown as NativeManagedOwnerCustodyDrainResult);
   assert.ok(reports.some((report) => /could not be observed; agent-directory ownership is retained\./.test(report)), reports.join("\n"));
 });
 
 test("a clean native managed drain releases ownership and reports no diagnostic", async (t) => {
-  const root = ownedRoot(t);
+  const root = ownedRoot(t, undefined, "no-protected-state");
   root.writeSettings(savedSettings());
   const run = startMain(root, { drainResult: { status: "clean" } });
   const options = await mainReady(run);

@@ -206,6 +206,51 @@ class SessionsOpenTerminalControllerComponentTest {
         assertEquals("(no messages)", terminal.terminal.sessionTitle)
     }
 
+    /**
+     * A Retry row (#922) through the real card and controller. This harness attaches no
+     * host lane, so the controller's own runtime check refuses the tap before any request:
+     * it says nothing was sent, and leaves the row, the route, and every dialog alone.
+     */
+    @Test fun retryTapWithoutALiveLaneSendsNothingAndOnlySaysSo() {
+        val h = start()
+        harness = h
+        h.setRoster(ObservedState.REVISION + 1L, offersRecovery = true)
+        compose.setContent { h.Content() }
+        val row = awaitRow()
+        assertNull("a row with no process has no terminal to prove", row.selectProof)
+        openTerminal().assertIsNotEnabled()
+
+        compose.onNodeWithText("Retry").assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
+        compose.waitUntil(10_000) { h.controller.ui.value.recovery.notice != null }
+        compose.waitForIdle()
+
+        assertEquals(listOf(SessionActionTarget.of(row)),
+            h.intents.filterIsInstance<ClientIntent.RecoverSession>().map { it.target })
+        val after = h.controller.ui.value
+        assertEquals(SessionRecoveryUiState(notice = SessionRecoveryNotice(ObservedState.TITLE,
+            SessionRecoveryOutcome.STALE)), after.recovery)
+        assertEquals(ClientRoute.Sessions, after.route)
+        assertEquals(ClientDialogs.NONE, after.dialogs)
+        assertEquals(listOf("churn-row"), after.sessions.map { it.rowId })
+        assertTrue(h.enterTerminals().isEmpty())
+    }
+
+    @Test fun recoverTapWhoseOfferWasWithdrawnSendsNothingAndSaysSo() {
+        val h = start()
+        harness = h
+        h.setRoster(ObservedState.REVISION + 1L, offersRecovery = true)
+        val drawn = SessionActionTarget.of(awaitRow())
+        h.setRoster(ObservedState.REVISION + 2L, offersRecovery = false)
+
+        compose.runOnIdle { h.controller.intent(ClientIntent.RecoverSession(drawn)) }
+
+        assertEquals(SessionRecoveryUiState(notice = SessionRecoveryNotice(ObservedState.TITLE,
+            SessionRecoveryOutcome.STALE)), h.controller.ui.value.recovery)
+        assertEquals(ClientRoute.Sessions, h.controller.ui.value.route)
+        compose.runOnIdle { h.controller.intent(ClientIntent.DismissRecoveryNotice) }
+        assertEquals(SessionRecoveryUiState.NONE, h.controller.ui.value.recovery)
+    }
+
     private fun openTerminal() = compose.onAllNodesWithText("Open terminal").onFirst()
 
     private fun start(): ControllerHarness {
@@ -302,8 +347,9 @@ class SessionsOpenTerminalControllerComponentTest {
             )
         }
 
-        fun setRoster(revision: Long, title: String = ObservedState.TITLE, reportsBackend: Boolean = false) {
-            setRuntimeState(controller.runtime, ObservedState.runtime(revision, title, reportsBackend))
+        fun setRoster(revision: Long, title: String = ObservedState.TITLE, reportsBackend: Boolean = false,
+                      offersRecovery: Boolean? = null) {
+            setRuntimeState(controller.runtime, ObservedState.runtime(revision, title, reportsBackend, offersRecovery))
             compose.runOnIdle { refreshController(controller) }
         }
 
@@ -347,8 +393,11 @@ class SessionsOpenTerminalControllerComponentTest {
             notice = null,
         )
 
-        fun runtime(revision: Long, title: String, reportsBackend: Boolean = false) = ClientRuntimeState(
-            hosts = listOf(HostRuntimeState(hostId, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(revision, title, reportsBackend))),
+        /** [offersRecovery] null is an owner without the recover capability; otherwise whether its errored row offers Retry. */
+        fun runtime(revision: Long, title: String, reportsBackend: Boolean = false,
+                    offersRecovery: Boolean? = null) = ClientRuntimeState(
+            hosts = listOf(HostRuntimeState(hostId, DIRECT_GENERATION, HostLanePhase.ATTACHED,
+                roster(revision, title, reportsBackend, offersRecovery))),
             selection = null,
             pendingSelection = null,
             rememberedTarget = null,
@@ -360,7 +409,8 @@ class SessionsOpenTerminalControllerComponentTest {
             closed = false,
         )
 
-        private fun roster(revision: Long, title: String, reportsBackend: Boolean) = RosterClientState(
+        private fun roster(revision: Long, title: String, reportsBackend: Boolean,
+                           offersRecovery: Boolean?) = RosterClientState(
             hostId = hostId.value,
             generation = 1,
             phase = RosterClientPhase.SUBSCRIBED,
@@ -370,8 +420,8 @@ class SessionsOpenTerminalControllerComponentTest {
                     id = "churn-row",
                     label = title,
                     workspace = "/synthetic/churn",
-                    lifecycle = RosterLifecycle.ALIVE,
-                    hasLiveProcess = true,
+                    lifecycle = if (offersRecovery == null) RosterLifecycle.ALIVE else RosterLifecycle.ERROR,
+                    hasLiveProcess = offersRecovery == null,
                     inputSurface = false,
                     rosterSlotId = "slot-churn",
                     busy = false,
@@ -379,7 +429,8 @@ class SessionsOpenTerminalControllerComponentTest {
                     activity = listOf("Synthetic roster revision $revision"),
                     nativeSession = RemoteNativeSession(
                         "native-churn", 3, title, RemoteNativePersistence.SAVED,
-                    ),
+                    ).takeIf { offersRecovery == null },
+                    recovery = RemoteRecovery.RETRY.takeIf { offersRecovery == true },
                     backgroundTasks = 0,
                     backgroundShells = 2,
                     activeTasks = null,
@@ -394,6 +445,7 @@ class SessionsOpenTerminalControllerComponentTest {
             subscriptionRunId = run,
             capabilities = listOfNotNull(
                 RosterWire.NATIVE_CAPABILITY.takeIf { reportsBackend },
+                RosterWire.RECOVER_CAPABILITY.takeIf { offersRecovery != null },
                 RosterWire.CLOSE_CAPABILITY, RosterWire.CREATE_CAPABILITY,
                 RosterWire.RENAME_CAPABILITY, RosterWire.SAVED_CAPABILITY,
                 RosterWire.ROSTER_SLOT_CAPABILITY,

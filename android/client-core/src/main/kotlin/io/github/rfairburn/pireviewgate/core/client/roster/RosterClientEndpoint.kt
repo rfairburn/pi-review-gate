@@ -54,7 +54,7 @@ import java.util.IdentityHashMap
  *    (last-observed rows only). A lost channel, a refused request, a run change,
  *    or a stop keeps the rows and marks them not current; it never manufactures an
  *    empty, idle, or zero-count roster.
- *  - Every remote operation the lane carries — Close, Pi Create, native Create,
+ *  - Every remote operation the lane carries — Close, Recover, Pi Create, native Create,
  *    Pi Rename, the separate native host-caption Rename, and the full Saved
  *    list/search/window/resume/delete exchange — with one pending slot per
  *    operation family, per-channel monotonic attempt numbers that are never
@@ -77,7 +77,7 @@ public class RosterClientEndpoint(
     public val generation: Long,
     private val bounds: RosterBounds = RosterBounds.DEFAULT,
     /**
-     * Optional capabilities to offer beyond Close. Offering one grants nothing: it
+     * Optional capabilities to offer beyond Close and Recover. Offering one grants nothing: it
      * only makes an acknowledgement possible, and the owner narrows it further.
      */
     offeredCapabilities: List<String> = emptyList(),
@@ -96,6 +96,7 @@ public class RosterClientEndpoint(
     private val offered: List<String> = buildList {
         add(RosterWire.REQUIRED_CAPABILITY)
         add(RosterWire.CLOSE_CAPABILITY)
+        add(RosterWire.RECOVER_CAPABILITY)
         for (capability in offeredCapabilities) if (!contains(capability)) add(capability)
     }
 
@@ -116,6 +117,7 @@ public class RosterClientEndpoint(
 
     private val pendingCloses = LinkedHashMap<String, PendingClose>()
     private val pendingCloseRows = LinkedHashMap<String, String>()
+    private val pendingRecovers = LinkedHashMap<String, PendingRecover>()
     private var pendingCreate: PendingCreate? = null
     private var createSequence = 0L
     private var pendingRename: PendingRename? = null
@@ -210,6 +212,7 @@ public class RosterClientEndpoint(
         // the barrier settles so every waiting subscribe, resync, or stop settles too.
         settleRetirement()
         settleAllCloses()
+        settleAllRecovers()
         settleAllCreates()
         settleAllRenames()
         settleAllNativeRenames()
@@ -265,6 +268,8 @@ public class RosterClientEndpoint(
             // already be stopping, the child may already exist, and nothing is
             // re-sent, cancelled, or replayed on the owner's behalf.
             RosterDeadlineKind.CLOSE_RESULT -> settleClose(token.id, RosterRequestResult.Unknown)
+
+            RosterDeadlineKind.RECOVER_RESULT -> settleRecover(token.id, RosterRequestResult.Unknown)
 
             RosterDeadlineKind.CREATE_RESULT -> {
                 val pending = pendingCreate
@@ -346,6 +351,8 @@ public class RosterClientEndpoint(
             SendPurpose.ERROR_NOTICE -> Unit
 
             SendPurpose.CLOSE -> settleClose(sent.correlationId ?: return step(), result)
+
+            SendPurpose.RECOVER -> settleRecover(sent.correlationId ?: return step(), result)
 
             SendPurpose.CREATE -> {
                 val pending = pendingCreate
@@ -462,6 +469,18 @@ public class RosterClientEndpoint(
                 val pending = pendingCloses[id ?: return RosterSendRefusal.NOT_READY]
                     ?: return RosterSendRefusal.NOT_READY
                 if (clock() > pending.deadlineAt) return RosterSendRefusal.NOT_READY
+                null
+            }
+
+            SendPurpose.RECOVER -> {
+                val pending = pendingRecovers[id ?: return RosterSendRefusal.NOT_READY]
+                    ?: return RosterSendRefusal.NOT_READY
+                if (clock() > pending.deadlineAt) return RosterSendRefusal.NOT_READY
+                // A row that left, changed run, or stopped offering recovery while this
+                // write was queued is a stale tap, so nothing is sent.
+                if (!recoverTargetCurrent(pending.hostRunId, pending.rowId)) {
+                    return RosterSendRefusal.PROOF_UNAVAILABLE
+                }
                 null
             }
 
@@ -614,6 +633,7 @@ public class RosterClientEndpoint(
         // Recorded synchronously: nothing can start another subscription after this.
         stopRequested = true
         settleAllCloses()
+        settleAllRecovers()
         settleAllCreates()
         settleAllRenames()
         settleAllNativeRenames()
@@ -689,6 +709,66 @@ public class RosterClientEndpoint(
         if (!sent) settleClose(requestId, RosterRequestResult.NotSent(RosterNotSentReason.NOT_READY))
         return step()
     }
+
+    // ------------------------------------------------------------ recover
+
+    /**
+     * Ask this owner to reopen exactly one row it currently offers recovery on (#922).
+     *
+     * The row is re-proved against the CURRENT snapshot here and again at dispatch, so
+     * a row that is gone, belongs to another run, or no longer offers recovery is
+     * refused before any write. One recovery is in flight per row; a duplicate is
+     * refused locally. Nothing is retried, and no row changes until the owner's next
+     * complete snapshot.
+     */
+    @Synchronized
+    public fun recoverSession(command: RosterRecoverCommand): RosterClientStep {
+        controlRefusal()?.let { return refuse(RosterOperationKind.RECOVER, it) }
+        if (!snapshot().supportsRecover) {
+            return refuse(RosterOperationKind.RECOVER, RosterNotSentReason.CAPABILITY_UNSUPPORTED)
+        }
+        if (!isIdentifier(command.hostRunId) || !isIdentifier(command.rowId)) {
+            return refuse(RosterOperationKind.RECOVER, RosterNotSentReason.INVALID_REQUEST)
+        }
+        val proof = command.proof
+        if (proof == null ||
+            proof.channelGeneration != generation ||
+            proof.hostRunId != command.hostRunId ||
+            proof.rowId != command.rowId
+        ) {
+            return refuse(RosterOperationKind.RECOVER, RosterNotSentReason.INVALID_REQUEST)
+        }
+        if (pendingRecovers.values.any { it.rowId == command.rowId }) {
+            return refuse(RosterOperationKind.RECOVER, RosterNotSentReason.BUSY)
+        }
+        if (!recoverTargetCurrent(command.hostRunId, command.rowId) || !proofHolds(proof.ui)) {
+            return refuse(RosterOperationKind.RECOVER, RosterNotSentReason.TARGET_UNAVAILABLE)
+        }
+        if (pendingRecovers.size.toLong() >= bounds.maxSnapshotRows) {
+            return refuse(RosterOperationKind.RECOVER, RosterNotSentReason.ROW_LIMIT)
+        }
+        val requestId = idFactory()
+        pendingRecovers[requestId] = PendingRecover(
+            requestId = requestId,
+            hostRunId = command.hostRunId,
+            rowId = command.rowId,
+            deadlineAt = clock() + bounds.recoverResultTimeoutMs,
+        )
+        armDeadline(RosterDeadlineKind.RECOVER_RESULT, requestId, bounds.recoverResultTimeoutMs)
+        events += RosterClientEvent.OperationAccepted(RosterOperationKind.RECOVER, requestId, command.hostRunId)
+        val sent = send(
+            RosterFrame.RecoverRequest(requestId, command.hostRunId, command.rowId),
+            SendPurpose.RECOVER,
+            requestId,
+            proof.copy(confirmation = null),
+        )
+        if (!sent) settleRecover(requestId, RosterRequestResult.NotSent(RosterNotSentReason.NOT_READY))
+        return step()
+    }
+
+    /** True only while the CURRENT snapshot of this exact run offers recovery on this row. */
+    private fun recoverTargetCurrent(hostRunId: String, rowId: String): Boolean =
+        ownerRunCurrent(hostRunId) && projection.rows.any { it.id == rowId && it.recovery != null }
 
     // ------------------------------------------------------------- create
 
@@ -1173,6 +1253,8 @@ public class RosterClientEndpoint(
 
             is RosterFrame.Failure -> onOwnerError(frame.code, frame.subscriptionId)
             is RosterFrame.CloseResult -> onCloseResult(frame)
+            is RosterFrame.RecoverResult ->
+                if (!snapshot().supportsRecover) protocolFailure() else onRecoverResult(frame)
             is RosterFrame.CreateResult -> onCreateResult(frame)
             is RosterFrame.NativeCreateResult ->
                 if (!snapshot().supportsNative) protocolFailure() else onNativeCreateResult(frame)
@@ -1282,6 +1364,12 @@ public class RosterClientEndpoint(
             // Callback health on a channel that never negotiated it is the same
             // unagreed extension: the whole page fails closed before ANY row is
             // staged, so an unnegotiated owner cannot widen the legacy row shape.
+            protocolFailure()
+            return
+        }
+        if (!capabilities.contains(RosterWire.RECOVER_CAPABILITY) && frame.rows.any { it.recovery != null }) {
+            // An offered recovery on a channel that never negotiated it is the same
+            // unagreed extension: the whole page fails closed before ANY row is staged.
             protocolFailure()
             return
         }
@@ -1445,6 +1533,31 @@ public class RosterClientEndpoint(
 
     private fun settleAllCloses() {
         for (requestId in pendingCloses.keys.toList()) settleClose(requestId, RosterRequestResult.Unknown)
+    }
+
+    private fun onRecoverResult(frame: RosterFrame.RecoverResult) {
+        // Matched only by a request id THIS side generated. An unsolicited, duplicated,
+        // or already-timed-out reply resolves nothing and never fails the channel, and
+        // no outcome changes a row, a selection, or a subscription.
+        settleRecover(
+            frame.requestId,
+            RosterRequestResult.OwnerResult(RosterOwnerOutcome.Recover(frame.outcome)),
+        )
+    }
+
+    private fun settleRecover(requestId: String, result: RosterRequestResult) {
+        val pending = pendingRecovers.remove(requestId) ?: return
+        clearDeadline(RosterDeadlineKind.RECOVER_RESULT, requestId)
+        events += RosterClientEvent.OperationSettled(
+            RosterOperationKind.RECOVER,
+            pending.requestId,
+            pending.hostRunId,
+            result,
+        )
+    }
+
+    private fun settleAllRecovers() {
+        for (requestId in pendingRecovers.keys.toList()) settleRecover(requestId, RosterRequestResult.Unknown)
     }
 
     private fun onCreateResult(frame: RosterFrame.CreateResult) {
@@ -2380,6 +2493,14 @@ public class RosterClientEndpoint(
             if (phase == RosterClientPhase.READY || phase == RosterClientPhase.SUBSCRIBED) {
                 phase = RosterClientPhase.DETACHED
             }
+            // Detached, this endpoint hears neither an answer nor the coming channel
+            // loss, so whatever is still unanswered ends here as unknown.
+            settleAllCloses()
+            settleAllRecovers()
+            settleAllCreates()
+            settleAllRenames()
+            settleAllNativeRenames()
+            settleAllSaved()
             effects += RosterClientEffect.CloseChannel
         }
         if (detachAfterRetirement) {
@@ -2408,6 +2529,7 @@ public class RosterClientEndpoint(
         clearTransferDeadlines()
         clearDeadline(RosterDeadlineKind.HANDSHAKE, generation.toString())
         settleAllCloses()
+        settleAllRecovers()
         settleAllCreates()
         settleAllRenames()
         settleAllNativeRenames()
@@ -2633,6 +2755,15 @@ public class RosterClientEndpoint(
                 deadlineAtMs = close.deadlineAt,
             )
         }
+        for (recover in pendingRecovers.values) {
+            pending += RosterPendingOperation(
+                kind = RosterOperationKind.RECOVER,
+                requestId = recover.requestId,
+                hostRunId = recover.hostRunId,
+                rowId = recover.rowId,
+                deadlineAtMs = recover.deadlineAt,
+            )
+        }
         pendingCreate?.let {
             pending += RosterPendingOperation(
                 kind = RosterOperationKind.CREATE,
@@ -2713,7 +2844,7 @@ public class RosterClientEndpoint(
     // ------------------------------------------------------------- internals
 
     private enum class SendPurpose {
-        HELLO, SUBSCRIBE, UNSUBSCRIBE, ERROR_NOTICE, CLOSE, CREATE, RENAME, NATIVE_RENAME, SAVED,
+        HELLO, SUBSCRIBE, UNSUBSCRIBE, ERROR_NOTICE, CLOSE, RECOVER, CREATE, RENAME, NATIVE_RENAME, SAVED,
     }
 
     private class OutstandingSend(
@@ -2725,6 +2856,8 @@ public class RosterClientEndpoint(
     private class LastComplete(val hostRunId: String, val revision: Long, val subscriptionId: String)
 
     private class PendingClose(val requestId: String, val hostRunId: String, val rowId: String, val deadlineAt: Long)
+
+    private class PendingRecover(val requestId: String, val hostRunId: String, val rowId: String, val deadlineAt: Long)
 
     private class PendingCreate(
         val requestId: String,
@@ -2821,7 +2954,7 @@ public class RosterClientEndpoint(
     }
 
     private companion object {
-        /** Queued control sends: hello, subscribe, unsubscribe, close, create, rename, Saved, and errors. */
+        /** Queued control sends: hello, subscribe, unsubscribe, close, recover, create, rename, Saved, and errors. */
         const val MAX_QUEUED_CLIENT_SENDS = 4
     }
 }

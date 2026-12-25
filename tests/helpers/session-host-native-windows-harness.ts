@@ -232,6 +232,7 @@ export const WINDOWS_KEYS = {
   escape: "\x1b",
   f8: "\x1b[19~",
   ctrlC: "\x03",
+  ctrlD: "\x04",
 };
 
 export interface NativePtyExit {
@@ -1034,6 +1035,8 @@ export class WindowsMainPtyDriver {
     readonly fixtureState: string;
     readonly workspaceA: string;
     readonly workspaceB: string;
+    /** Select the offline fixture's scripted model, so a message gets an answer. */
+    readonly scriptedModel?: true;
   }): WindowsMainPtyDriver {
     const runnerFixture = realpathSync(WINDOWS_RUNNER_FIXTURE);
     const mainEntry = options.runtime.mainEntry;
@@ -1074,7 +1077,7 @@ export class WindowsMainPtyDriver {
       PRG_SESSION_HOST_NATIVE_MAIN_OBSERVER_FILE: observerFile,
       PRG_FIXTURE_AGENT_DIR: options.runtime.agentDir,
       PRG_FIXTURE_STATE_DIR: options.fixtureState,
-      PRG_FIXTURE_NO_AUTO_MODEL: "1",
+      ...(options.scriptedModel === undefined ? { PRG_FIXTURE_NO_AUTO_MODEL: "1" } : {}),
       PRG_SESSION_HOST_NATIVE_CENSUS_ROOT: options.root,
       NODE_OPTIONS: nativeCensusNodeOptions(),
     };
@@ -2185,16 +2188,17 @@ export class WindowsMainPtyDriver {
     return exit;
   }
 
-  async confirmQuit(): Promise<void> {
+  /** Quit with `live` native children; `exited` earlier ones already reported their exit. */
+  async confirmQuit(live = 2, exited = 0): Promise<void> {
     await this.ensureSidebarFocus();
     await this.moveRosterTo("Quit host");
     const before = this.frameRevision;
     this.pty.write(WINDOWS_KEYS.enter);
     await this.waitFrame((frame) => windowsQuitConfirmationFrameMatches(
-      frame, 2, SIDEBAR_COLUMNS, WINDOWS_OUTER_ROWS - 1, WINDOWS_OUTER_ROWS),
-      "Quit with both live native children requires the real public confirmation pane", before);
-    assert.equal(this.ptyRecords().filter((entry) => entry.type === "pty_exit").length, 0,
-      "confirmed Quit is requested while both actual native PTY handles are still live");
+      frame, live, SIDEBAR_COLUMNS, WINDOWS_OUTER_ROWS - 1, WINDOWS_OUTER_ROWS),
+      "Quit with every live native child requires the real public confirmation pane", before);
+    assert.equal(this.ptyRecords().filter((entry) => entry.type === "pty_exit").length, exited,
+      "confirmed Quit is requested while every remaining native PTY handle is still live");
     this.pty.write(WINDOWS_KEYS.enter);
     this.focus = "main";
     // Input submission is not exit evidence; the caller must independently

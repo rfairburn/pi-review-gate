@@ -16,7 +16,7 @@ import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
  * [SnapshotPage] frames carry the rows, and [SnapshotEnd] completes it. A revision
  * may jump; only a regression against the same run is invalid.
  *
- * The optional owner exchanges (Close, Create, Rename, Saved, and the two native
+ * The optional owner exchanges (Close, Recover, Create, Rename, Saved, and the two native
  * lanes) ride the same lane, direction, and authentication, and only when both
  * sides acknowledged their capability. Each is a closed frame set: no payload,
  * error, signal, path, native current file, or owner text can ride along beside
@@ -119,6 +119,24 @@ sealed interface RosterFrame {
     /** One fixed owner answer for exactly one request id. */
     data class CloseResult(val requestId: String, val outcome: OwnerCloseFacts) : RosterFrame {
         override val type: String get() = "close_result"
+    }
+
+    /**
+     * One owner-routed Resume/Retry of exactly one row of one run (#922). Every
+     * identifier is opaque and bounded and nothing else is expressible: no recovery
+     * word, conversation, slot, workspace, or path rides along.
+     */
+    data class RecoverRequest(
+        val requestId: String,
+        val hostRunId: String,
+        val rowId: String,
+    ) : RosterFrame {
+        override val type: String get() = "recover_request"
+    }
+
+    /** One fixed owner answer for exactly one request id. */
+    data class RecoverResult(val requestId: String, val outcome: OwnerRecoverFacts) : RosterFrame {
+        override val type: String get() = "recover_result"
     }
 
     /**

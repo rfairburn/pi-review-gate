@@ -15,6 +15,7 @@ import io.github.rfairburn.pireviewgate.core.client.roster.RosterNativeCreateCom
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterNativeRenameCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterNotSentReason
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterOperationKind
+import io.github.rfairburn.pireviewgate.core.client.roster.RosterRecoverCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterRenameCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterSavedDeleteCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterSavedListCommand
@@ -143,6 +144,9 @@ internal class RosterHostLane(
 
     suspend fun closeSession(command: RosterCloseCommand): RosterOperationAdmission =
         submit(RosterOperationKind.CLOSE) { it.closeSession(command) }
+
+    suspend fun recoverSession(command: RosterRecoverCommand): RosterOperationAdmission =
+        submit(RosterOperationKind.RECOVER) { it.recoverSession(command) }
 
     suspend fun createSession(command: RosterCreateCommand): RosterOperationAdmission =
         submit(RosterOperationKind.CREATE) { it.createSession(command) }

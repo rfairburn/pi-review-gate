@@ -1363,3 +1363,30 @@ test("a stale not-applicable row is never witnessed as a hidden sidebar", () => 
   assert.equal(sidebarRosterHidden("Codex\nnative content row"), true,
     "a divider-free frame with no such row is still hidden");
 });
+
+test("#922 a card's Resume or Retry row belongs to a row with no live process, and nothing else is one", () => {
+  const read = (status: string, ...rest: string[]) =>
+    parseRosterFrame(compose([HEADER(2), "Card", `  ${status}`, BACKGROUND, ...rest, "Next", IDLE_STATUS, BACKGROUND, ...ACTIONS]));
+  for (const [status, offer, recovery] of [
+    ["exited (code 0)", "  Resume (enter to resume)", "resume"],
+    ["error", "  Retry (enter to retry)", "retry"],
+  ] as const) {
+    for (const lines of [["", "    why it stopped"], []]) {
+      const parsed = read(status, ...lines, offer);
+      assert.equal(parsed.complete, true, `${status} with ${lines.length} activity rows`);
+      assert.deepEqual(parsed.cards.map((card) => [card.title, card.recovery, card.rows]),
+        [["Card", recovery, 4 + lines.length], ["Next", undefined, 3]]);
+    }
+  }
+  for (const [status, offer] of [
+    ["Pi idle | input none", "  Resume (enter to resume)"],
+    ["exited (code 0)", "  Resume"],
+    ["exited (code 0)", "  Resume (enter to resume) now"],
+    ["exited (code 0)", "    Resume (enter to resume)"],
+  ] as const) {
+    assert.equal(read(status, "", "", offer).complete, false, `${status} / ${JSON.stringify(offer)}`);
+  }
+  for (const offer of ["  Resume (enter to resume)", "  Retry (enter to retry)"]) {
+    assert.equal(sidebarRosterHidden(`header\n${offer}`), false, "a leftover offer row still shows a sidebar");
+  }
+});

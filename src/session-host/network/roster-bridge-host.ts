@@ -116,6 +116,7 @@ import {
   type OwnerCloseHandler,
   type OwnerCloseRequest,
 } from "./peer-close";
+import { isOwnerRecoverFacts, type OwnerRecoverFacts, type OwnerRecoverHandler } from "./peer-recover";
 import {
   copyOwnerCreateFacts,
   type OwnerCreateFacts,
@@ -177,6 +178,7 @@ import {
 } from "./peer-review-settings";
 import {
   ROSTER_BRIDGE_CLOSE_CAPABILITY,
+  ROSTER_BRIDGE_RECOVER_CAPABILITY,
   ROSTER_BRIDGE_CREATE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
@@ -193,6 +195,7 @@ import {
   ROSTER_BRIDGE_RENAME_CAPABILITY,
   ROSTER_BRIDGE_MAJOR,
   ROSTER_BRIDGE_MINOR,
+  ROSTER_BRIDGE_RECOVER_MINOR,
   ROSTER_BRIDGE_REQUIRED_CAPABILITY,
   ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
   ROSTER_BRIDGE_ROSTER_SLOT_CAPABILITY,
@@ -209,6 +212,7 @@ import {
   rosterBridgeWireCodeForFailure,
   type RosterBridgeBounds,
   type RosterBridgeCloseRequestFrame,
+  type RosterBridgeRecoverRequestFrame,
   type RosterBridgeCreateRequestFrame,
   type RosterBridgeNativeCreateRequestFrame,
   type RosterBridgeNativeRenameRequestFrame,
@@ -255,6 +259,9 @@ export type RosterBridgeOwnerDiagnosticCode =
   | "close_accepted"
   | "close_refused"
   | "close_reply_dropped"
+  | "recover_accepted"
+  | "recover_refused"
+  | "recover_reply_dropped"
   | "create_accepted"
   | "create_refused"
   | "create_reply_dropped"
@@ -293,6 +300,12 @@ export interface RosterBridgeHostOptions {
    * receiving grant before this handler can be reached.
    */
   readonly closeOwnedSession?: OwnerCloseHandler;
+  /**
+   * The owner's one exact-slot recovery provider (#922), under the same rules as
+   * Close: absent means the capability is never acknowledged, and every request is
+   * reauthorized before it is reached.
+   */
+  readonly recoverOwnedSession?: OwnerRecoverHandler;
   /**
    * The owner's ONE rowless create provider, supplied by Main, which already owns
    * the only manager, run identity, and launch path. Absent means this host never
@@ -609,6 +622,8 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    */
   readonly #inflightCloses = new Set<string>();
   readonly #closeRows = new Set<string>();
+  /** In-flight recoveries, request id to row id, bounded like the closes. */
+  readonly #inflightRecoveries = new Map<string, string>();
   /**
    * The ONE in-flight create on this channel, plus this channel's monotonic
    * anti-replay high-water. They are two scalars, not a request history, replay
@@ -840,6 +855,9 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       case "close_request":
         this.#onCloseRequest(frame);
         return;
+      case "recover_request":
+        this.#onRecoverRequest(frame);
+        return;
       case "spawn_begin":
       case "spawn_chunk":
       case "spawn_end":
@@ -911,6 +929,9 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       }
       if (capability === ROSTER_BRIDGE_CLOSE_CAPABILITY) {
         return typeof this.#options.closeOwnedSession === "function";
+      }
+      if (capability === ROSTER_BRIDGE_RECOVER_CAPABILITY) {
+        return typeof this.#options.recoverOwnedSession === "function";
       }
       if (capability === ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY) {
         return typeof this.#options.spawnOwnedSession === "function";
@@ -998,13 +1019,17 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       && acknowledged.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_LANES.includes(capability))) {
       acknowledged.push(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY);
     }
-    this.#capabilities = Object.freeze(acknowledged);
+    // Recovery offered by the hello's minor is acknowledged the same way (#922).
+    const recoverByMinor = frame.minor >= ROSTER_BRIDGE_RECOVER_MINOR
+      && !acknowledged.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY)
+      && typeof this.#options.recoverOwnedSession === "function";
+    this.#capabilities = Object.freeze(recoverByMinor ? [...acknowledged, ROSTER_BRIDGE_RECOVER_CAPABILITY] : acknowledged);
     this.#sendControl({
       type: "hello_ack",
       service: ROSTER_BRIDGE_SERVICE,
       major: ROSTER_BRIDGE_MAJOR,
-      minor: Math.min(frame.minor, ROSTER_BRIDGE_MINOR),
-      capabilities: Object.freeze([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...this.#capabilities]),
+      minor: recoverByMinor ? ROSTER_BRIDGE_RECOVER_MINOR : Math.min(frame.minor, ROSTER_BRIDGE_MINOR),
+      capabilities: Object.freeze([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...acknowledged]),
     });
   }
 
@@ -1199,6 +1224,66 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    */
   #writeCloseResult(requestId: string, facts: OwnerCloseFacts): void {
     this.#writeResult({ type: "close_result", requestId, outcome: facts }, "close_reply_dropped");
+  }
+
+  // ------------------------------------------------------------------ recover
+
+  /** One saved-row recovery (#922), admitted, fenced, and answered exactly like Close. */
+  #onRecoverRequest(frame: RosterBridgeRecoverRequestFrame): void {
+    const handler = this.#options.recoverOwnedSession;
+    if (handler === undefined || !this.#capabilities.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY)) {
+      this.#violation();
+      return;
+    }
+    if (this.#fenced) {
+      this.#refuse();
+      return;
+    }
+    if (this.#state === "awaiting_hello") {
+      this.#violation();
+      return;
+    }
+    if (!this.#authorized()) {
+      this.#diagnostic("recover_refused");
+      return;
+    }
+    if (this.#inflightRecoveries.has(frame.requestId)
+      || [...this.#inflightRecoveries.values()].includes(frame.rowId)) {
+      this.#writeRecoverResult(frame.requestId, { kind: "busy" });
+      return;
+    }
+    if (this.#inflightRecoveries.size >= this.#bounds.maxSnapshotRows) {
+      this.#writeRecoverResult(frame.requestId, { kind: "refused" });
+      return;
+    }
+    this.#inflightRecoveries.set(frame.requestId, frame.rowId);
+    this.#diagnostic("recover_accepted");
+    const request = Object.freeze({ hostRunId: frame.hostRunId, rowId: frame.rowId });
+    const stillAuthorized = (): boolean => this.#state !== "finished" && !this.#fenced && this.#authorized();
+    void Promise.resolve()
+      .then(() => handler(request, stillAuthorized))
+      .then(
+        (facts) => this.#completeRecover(frame.requestId, isOwnerRecoverFacts(facts) ? facts : { kind: "unknown" }),
+        () => this.#completeRecover(frame.requestId, { kind: "unknown" }),
+      );
+  }
+
+  /** A lost channel or grant drops the answer; the owner's own work is never undone. */
+  #completeRecover(requestId: string, facts: OwnerRecoverFacts): void {
+    if (!this.#inflightRecoveries.delete(requestId)) return;
+    if (this.#state === "finished" || this.#fenced) {
+      this.#diagnostic("recover_reply_dropped");
+      return;
+    }
+    if (!this.#authorized()) {
+      this.#diagnostic("recover_refused");
+      return;
+    }
+    this.#writeRecoverResult(requestId, facts);
+  }
+
+  #writeRecoverResult(requestId: string, facts: OwnerRecoverFacts): void {
+    this.#writeResult({ type: "recover_result", requestId, outcome: facts }, "recover_reply_dropped");
   }
 
   // ------------------------------------------------------------------- create
@@ -3604,7 +3689,11 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       const carryStatusSupport = this.#capabilities.includes(ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY);
       // #822: the degraded callback state rides only its own negotiated lane.
       const carryCallbackDelivery = this.#capabilities.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY);
-      return snapshot.rows.map((row) => toRemoteSessionMetadata(
+      const carryRecovery = this.#capabilities.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY);
+      // Remembered sessions with no process are listed only where a viewer can act
+      // on them; every other viewer keeps receiving real rows alone.
+      const rows = carryRecovery ? [...snapshot.rows, ...snapshot.unavailableRows ?? []] : snapshot.rows;
+      return rows.map((row) => toRemoteSessionMetadata(
         row,
         {
           rosterSlotId: carryRosterSlots,
@@ -3612,6 +3701,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
           nativeNameSelection: this.#nativeNameNegotiated(),
           statusSupport: carryStatusSupport,
           callbackDelivery: carryCallbackDelivery,
+          recovery: carryRecovery,
         },
       ));
     } catch (error) {
@@ -3884,6 +3974,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       // dropped rather than claimed after this binding is gone.
       this.#inflightCloses.clear();
       this.#closeRows.clear();
+      this.#inflightRecoveries.clear();
       // Create bookkeeping is network-delivery bookkeeping only, for the same
       // reason: an accepted create keeps running under Main's launch lifecycle, and
       // its result is dropped rather than claimed after this binding is gone.
@@ -4023,6 +4114,9 @@ export function createRosterBridgeHost(options: RosterBridgeHostOptions): Roster
   }
   if (options.spawnOwnedSession !== undefined && typeof options.spawnOwnedSession !== "function") {
     throw new TypeError("roster metadata host requires a callable prompted spawn provider");
+  }
+  if (options.recoverOwnedSession !== undefined && typeof options.recoverOwnedSession !== "function") {
+    throw new TypeError("roster metadata host requires a callable recovery provider");
   }
   if (options.renameOwnedSession !== undefined && typeof options.renameOwnedSession !== "function") {
     throw new TypeError("roster metadata host requires a callable rename provider");

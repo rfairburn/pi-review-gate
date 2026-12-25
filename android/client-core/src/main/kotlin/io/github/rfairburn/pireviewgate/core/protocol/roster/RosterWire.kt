@@ -136,6 +136,17 @@ object RosterWire {
     const val CALLBACK_HEALTH_CAPABILITY: String = "roster-callback-health-v1"
 
     /**
+     * Optional capability for the owner's per-row Resume/Retry (#922). Acknowledged,
+     * a row may carry the optional `recovery` word and the viewer may ask the owner to
+     * reopen exactly that row with `recover_request`, answered by one fixed
+     * `recover_result`. It has no dependency and is protocol support only, never
+     * authority: the owner decides what it offers and re-checks every request.
+     * Unacknowledged, a row carrying the field is a protocol violation, never a fact
+     * to silently drop.
+     */
+    const val RECOVER_CAPABILITY: String = "roster-recover-v1"
+
+    /**
      * Optional capabilities this implementation knows. An identifier offered by a
      * peer is recorded only when it appears here and is otherwise ignored; an
      * acknowledgement additionally narrows to what the owner can really honour.
@@ -153,6 +164,7 @@ object RosterWire {
         CREATE_WORKSPACE_RESULT_CAPABILITY,
         CLONE_WORKSPACE_CAPABILITY,
         CALLBACK_HEALTH_CAPABILITY,
+        RECOVER_CAPABILITY,
     )
 
     /**

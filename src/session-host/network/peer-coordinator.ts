@@ -235,6 +235,7 @@ import type {
 	PeerViewerNativeInputPolicy,
 } from "./peer-content";
 import type { OwnerCloseHandler, PeerCloseController, PeerCloseResult, PeerCloseTarget, PeerCoordinatorWithClose } from "./peer-close";
+import type { OwnerRecoverHandler, PeerRecoverController, PeerRecoverResult, PeerRecoverTarget } from "./peer-recover";
 import {
 	isOwnerCreateRunStillCurrent,
 	isOwnerCreateWorkspace,
@@ -349,6 +350,7 @@ import {
 	ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY,
 	ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY,
 	ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+	ROSTER_BRIDGE_RECOVER_CAPABILITY,
 	ROSTER_BRIDGE_RENAME_CAPABILITY,
 	ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
 	ROSTER_BRIDGE_ROSTER_SLOT_CAPABILITY,
@@ -666,6 +668,8 @@ export interface PeerCoordinatorOptions {
 	 * capability) behaves exactly as it does today.
 	 */
 	readonly closeOwnedSession?: OwnerCloseHandler;
+	/** The host's one exact-slot recovery provider (#922), supplied by Main like Close. */
+	readonly recoverOwnedSession?: OwnerRecoverHandler;
 	/**
 	 * The host's ONE rowless owner-create provider, supplied by Main, which already
 	 * owns the only manager, the only run identity, and the only launch path.
@@ -1919,6 +1923,10 @@ class OwnedPeerCoordinator implements
 	readonly #ownerCloseController: PeerCloseController = {
 		closeSession: (target: PeerCloseTarget): Promise<PeerCloseResult> => this.#closeSession(target),
 	};
+	/** The one saved-row recovery controller (#922); like Close, it needs no selection. */
+	readonly #ownerRecoverController: PeerRecoverController = {
+		recoverSession: (target: PeerRecoverTarget): Promise<PeerRecoverResult> => this.#recoverSession(target),
+	};
 	/**
 	 * The ONE rowless owner-create controller: a property of this coordinator rather
 	 * than a second manager, needing no selection, row, viewer, lease, or on-demand
@@ -2048,6 +2056,11 @@ class OwnedPeerCoordinator implements
 	 */
 	get ownerClose(): PeerCloseController {
 		return this.#ownerCloseController;
+	}
+
+	/** The one saved-row recovery controller (#922). */
+	get ownerRecover(): PeerRecoverController {
+		return this.#ownerRecoverController;
 	}
 
 	/**
@@ -2328,6 +2341,9 @@ class OwnedPeerCoordinator implements
 				...(this.#options.closeOwnedSession === undefined
 					? {}
 					: { closeOwnedSession: this.#options.closeOwnedSession }),
+				...(this.#options.recoverOwnedSession === undefined
+					? {}
+					: { recoverOwnedSession: this.#options.recoverOwnedSession }),
 				...(this.#options.spawnOwnedSession === undefined
 					? {} : { spawnOwnedSession: this.#options.spawnOwnedSession }),
 				...(this.#options.createOwnedSession === undefined
@@ -3957,8 +3973,10 @@ class OwnedPeerCoordinator implements
 					// The Git clone destination rides the same creation field; an owner
 					// acknowledges it only with its own clone declaration and beside
 					// workspace creation. This is the last identifier that fits the legacy
-					// 16-capability hello bound together with the required one and Close.
+					// 16-capability hello bound together with the required one and Close, so
+					// the viewer offers recovery (#922) in the hello's minor instead.
 					ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
+					ROSTER_BRIDGE_RECOVER_CAPABILITY,
 					// The Review-settings lane is offered on its own for the same reason Rename
 					// is: this implementation knows that exchange and holds the two coordinator
 					// methods. It is a statement about THIS side only — an owner acknowledges it
@@ -4165,6 +4183,42 @@ class OwnedPeerCoordinator implements
 			return { kind: "unknown" };
 		}
 		return result;
+	}
+
+	/**
+	 * Ask one connected owner to reopen one row's saved conversation (#922). The
+	 * destination, run, row, pin, identity, and epoch fences are Close's.
+	 */
+	async #recoverSession(target: PeerRecoverTarget): Promise<PeerRecoverResult> {
+		if (this.#closed || this.#tearingDown) return { kind: "not-sent", reason: "not-ready" };
+		if (!isRecord(target) || typeof target.hostId !== "string" || target.hostId.length === 0
+			|| !isRosterBridgeIdentifier(target.hostRunId) || !isRosterBridgeIdentifier(target.rowId)) {
+			return { kind: "not-sent", reason: "invalid-request" };
+		}
+		const { hostId, hostRunId, rowId } = target;
+		const runtime = this.#ownerRuntime(hostId);
+		const viewer = runtime?.viewer ?? null;
+		const metadata = runtime?.channel ?? null;
+		const client = runtime?.client ?? null;
+		if (runtime === undefined || runtime.state !== "connected"
+			|| viewer === null || metadata === null || client === null
+			|| runtime.roster.hostRunId !== hostRunId
+			|| runtime.roster.rows?.some((row) => row.id === rowId) !== true) {
+			return { kind: "not-sent", reason: "target-unavailable" };
+		}
+		const pin = this.#ownerKey(runtime);
+		const identity = this.#currentIdentity();
+		if (pin === null || !peerKeysEqual(pin, metadata.peerKey)
+			|| identity === null || !peerKeysEqual(identity.key, client.key)) {
+			return { kind: "not-sent", reason: "target-unavailable" };
+		}
+		if (viewer.supportsRecover !== true || viewer.recoverSession === undefined) {
+			return { kind: "not-sent", reason: "capability-unsupported" };
+		}
+		const epoch = runtime.epoch;
+		const holds = (): boolean => this.#protectedRequestFenceHolds(runtime, viewer, metadata, client, epoch);
+		const result = await viewer.recoverSession({ hostRunId, rowId }, { stillCurrent: holds });
+		return result.kind === "not-sent" || holds() ? result : { kind: "unknown" };
 	}
 
 	// ------------------------------------------------------- owner create (rowless)
@@ -7991,6 +8045,9 @@ function assertOptions(options: unknown): PeerCoordinatorOptions {
 		// support this host cannot honour.
 		throw new TypeError("peer coordinator close provider is invalid");
 	}
+	if (options.recoverOwnedSession !== undefined && typeof options.recoverOwnedSession !== "function") {
+		throw new TypeError("peer coordinator recovery provider is invalid");
+	}
 	if (options.spawnOwnedSession !== undefined && typeof options.spawnOwnedSession !== "function") {
 		throw new TypeError("peer coordinator requires a callable prompted spawn provider");
 	}
@@ -8171,6 +8228,7 @@ export function createPeerCoordinator(
 	options: PeerCoordinatorOptions,
 ): PeerCoordinatorWithContent
 	& PeerCoordinatorWithClose
+	& { readonly ownerRecover: PeerRecoverController }
 	& PeerCoordinatorWithCreate
 	& PeerCoordinatorWithRename
 	& PeerCoordinatorWithSaved

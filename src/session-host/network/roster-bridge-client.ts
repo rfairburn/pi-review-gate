@@ -128,6 +128,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PeerByteChannel } from "./channel";
 import type { PeerKey } from "./identity";
 import type { OwnerCloseRequest, PeerCloseResult } from "./peer-close";
+import type { OwnerRecoverRequest, PeerRecoverResult } from "./peer-recover";
 import {
   isOwnerCreateWorkspace,
   findRemoteNativeCliTarget,
@@ -182,6 +183,7 @@ import {
 } from "./peer-review-settings";
 import {
   ROSTER_BRIDGE_CLOSE_CAPABILITY,
+  ROSTER_BRIDGE_RECOVER_CAPABILITY,
   ROSTER_BRIDGE_CREATE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
@@ -196,7 +198,9 @@ import {
   ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY,
   ROSTER_BRIDGE_RENAME_CAPABILITY,
   ROSTER_BRIDGE_MAJOR,
+  ROSTER_BRIDGE_LEGACY_HELLO_CAPABILITIES,
   ROSTER_BRIDGE_MINOR,
+  ROSTER_BRIDGE_RECOVER_MINOR,
   ROSTER_BRIDGE_REQUIRED_CAPABILITY,
   ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
   ROSTER_BRIDGE_SAVED_CAPABILITY,
@@ -426,6 +430,8 @@ export interface RosterBridgeViewer {
   readonly capabilities: readonly string[];
   /** True only when this owner acknowledged the optional Close capability. */
   readonly supportsClose: boolean;
+  /** True only when this owner acknowledged saved-row recovery (#922). Optional for older fakes. */
+  readonly supportsRecover?: boolean;
   /** True only when this owner acknowledged the optional create capability. */
   readonly supportsCreate: boolean;
   /**
@@ -495,6 +501,14 @@ export interface RosterBridgeViewer {
     request: OwnerCloseRequest,
     options?: { readonly stillCurrent?: () => boolean },
   ): Promise<PeerCloseResult>;
+  /**
+   * Ask this owner to reopen one row's own saved conversation in its own slot
+   * (#922). Same guarantees and same last-instant fence as {@link closeSession}.
+   */
+  recoverSession?(
+    request: OwnerRecoverRequest,
+    options?: { readonly stillCurrent?: () => boolean },
+  ): Promise<PeerRecoverResult>;
   /**
    * Ask this owner to create one blank child in exactly one of its runs through
    * the shared owner provider. Never throws and never surfaces a raw error: the
@@ -584,6 +598,13 @@ interface PendingClose {
   readonly requestId: string;
   readonly rowId: string;
   readonly settle: (result: PeerCloseResult) => void;
+  timer: NodeJS.Timeout | null;
+}
+
+/** One outstanding recovery (#922), kept exactly like a close. */
+interface PendingRecover {
+  readonly rowId: string;
+  readonly settle: (result: PeerRecoverResult) => void;
   timer: NodeJS.Timeout | null;
 }
 
@@ -822,6 +843,8 @@ class ViewerBinding implements RosterBridgeViewer {
   readonly #channel: PeerByteChannel;
   readonly #bounds: RosterBridgeBounds;
   readonly #offeredCapabilities: readonly string[];
+  /** ROSTER_BRIDGE_RECOVER_MINOR exactly when recovery is offered but the hello has no room to name it. */
+  readonly #offeredMinor: number;
   readonly #listeners = new Set<(projection: RosterBridgeProjection) => void>();
   readonly #diagnostic: (code: RosterBridgeViewerDiagnosticCode, rowCount?: number) => void;
   readonly #helloDeferred = deferred<void>();
@@ -861,6 +884,7 @@ class ViewerBinding implements RosterBridgeViewer {
   /** Outstanding closes by this side's own request id, and the per-row fence. */
   readonly #pendingCloses = new Map<string, PendingClose>();
   readonly #pendingCloseRows = new Map<string, string>();
+  readonly #pendingRecoveries = new Map<string, PendingRecover>();
   /** The one outstanding create on this channel, if any. */
   #pendingCreate: PendingCreate | null = null;
   /**
@@ -956,9 +980,13 @@ class ViewerBinding implements RosterBridgeViewer {
     // The required baseline and every capability this implementation knows are
     // offered first, and the list is deduplicated: a caller that repeats one must
     // not produce a frame the encoder refuses.
-    this.#offeredCapabilities = Object.freeze([
-      ...new Set([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...DEFAULT_OFFERED_CAPABILITIES, ...extra]),
-    ]);
+    const offered = [...new Set([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...DEFAULT_OFFERED_CAPABILITIES, ...extra])];
+    // An earlier owner refuses a longer hello, so recovery then moves to the minor.
+    const recoverByMinor = offered.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY)
+      && offered.length > ROSTER_BRIDGE_LEGACY_HELLO_CAPABILITIES;
+    this.#offeredMinor = recoverByMinor ? ROSTER_BRIDGE_RECOVER_MINOR : ROSTER_BRIDGE_MINOR;
+    this.#offeredCapabilities = Object.freeze(recoverByMinor
+      ? offered.filter((capability) => capability !== ROSTER_BRIDGE_RECOVER_CAPABILITY) : offered);
     this.#projection = Object.freeze({
       state: "empty" as RosterBridgeProjectionState,
       rows: Object.freeze([]) as readonly RemoteSessionMetadata[],
@@ -990,7 +1018,7 @@ class ViewerBinding implements RosterBridgeViewer {
       type: "hello",
       service: ROSTER_BRIDGE_SERVICE,
       major: ROSTER_BRIDGE_MAJOR,
-      minor: ROSTER_BRIDGE_MINOR,
+      minor: this.#offeredMinor,
       capabilities: this.#offeredCapabilities,
     }).catch(() => {
       if (this.#state !== "awaiting_ack") return;
@@ -1014,6 +1042,10 @@ class ViewerBinding implements RosterBridgeViewer {
 
   get supportsClose(): boolean {
     return this.#capabilities.includes(ROSTER_BRIDGE_CLOSE_CAPABILITY);
+  }
+
+  get supportsRecover(): boolean {
+    return this.#capabilities.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY);
   }
 
   get supportsSessionSpawn(): boolean {
@@ -1065,6 +1097,7 @@ class ViewerBinding implements RosterBridgeViewer {
   get ownerRequestInFlight(): boolean {
     return this.#pendingCreate !== null
       || this.#pendingCloses.size > 0
+      || this.#pendingRecoveries.size > 0
       || this.#pendingRename !== null
       || this.#pendingNativeRename !== null
       || this.#pendingSaved !== null
@@ -1209,6 +1242,66 @@ class ViewerBinding implements RosterBridgeViewer {
     return outcome.promise;
   }
 
+  recoverSession(
+    request: OwnerRecoverRequest,
+    options: { readonly stillCurrent?: () => boolean } = {},
+  ): Promise<PeerRecoverResult> {
+    if (this.#controlRefusalReason() !== null) return Promise.resolve({ kind: "not-sent", reason: "not-ready" });
+    if (!this.supportsRecover) return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
+    if (!isRosterBridgeIdentifier(request?.hostRunId, this.#bounds)
+      || !isRosterBridgeIdentifier(request?.rowId, this.#bounds)) {
+      return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
+    }
+    if ([...this.#pendingRecoveries.values()].some((entry) => entry.rowId === request.rowId)) {
+      return Promise.resolve({ kind: "not-sent", reason: "busy" });
+    }
+    if (this.#pendingRecoveries.size >= this.#bounds.maxSnapshotRows) {
+      return Promise.resolve({ kind: "not-sent", reason: "row-limit" });
+    }
+    const requestId = randomUUID();
+    const outcome = deferred<PeerRecoverResult>();
+    const pending: PendingRecover = { rowId: request.rowId, settle: (result) => outcome.resolve(result), timer: null };
+    this.#pendingRecoveries.set(requestId, pending);
+    pending.timer = this.#arm(null, this.#bounds.recoverResultTimeoutMs, () => {
+      pending.timer = null;
+      // The owner may still finish reopening the row; nothing is sent again.
+      this.#settleRecover(requestId, { kind: "unknown" });
+    });
+    const gate: ViewerSendGate = () => {
+      if (this.#stopRequested || this.#state === "detached" || this.#state === "failed"
+        || this.#pendingRecoveries.get(requestId) !== pending) {
+        return { allow: false, reason: "not-ready" };
+      }
+      try {
+        if (options.stillCurrent !== undefined && options.stillCurrent() !== true) {
+          return { allow: false, reason: "target-unavailable" };
+        }
+      } catch {
+        return { allow: false, reason: "target-unavailable" };
+      }
+      return { allow: true };
+    };
+    void this.#queueSend({
+      type: "recover_request",
+      requestId,
+      hostRunId: request.hostRunId,
+      rowId: request.rowId,
+    }, gate).then((written) => {
+      if (written.ok) return;
+      this.#settleRecover(requestId, written.sent ? { kind: "unknown" } : { kind: "not-sent", reason: written.reason });
+    });
+    return outcome.promise;
+  }
+
+  #settleRecover(requestId: string, result: PeerRecoverResult): void {
+    const pending = this.#pendingRecoveries.get(requestId);
+    if (pending === undefined) return;
+    this.#pendingRecoveries.delete(requestId);
+    if (pending.timer !== null) clearTimeout(pending.timer);
+    pending.timer = null;
+    pending.settle(result);
+  }
+
   /** The single reason this viewer cannot submit a protected control request now, or null. */
   #controlRefusalReason(): "not-ready" | "awaiting-ack" | null {
     if (this.#stopRequested || this.#state === "detached") return "not-ready";
@@ -1252,10 +1345,13 @@ class ViewerBinding implements RosterBridgeViewer {
     pending.settle(result);
   }
 
-  /** Every outstanding close becomes unknown: lost channels are never replayed. */
+  /** Every outstanding close or recovery becomes unknown: lost channels are never replayed. */
   #settleAllCloses(): void {
     for (const requestId of [...this.#pendingCloses.keys()]) {
       this.#settleClose(requestId, { kind: "unknown" });
+    }
+    for (const requestId of [...this.#pendingRecoveries.keys()]) {
+      this.#settleRecover(requestId, { kind: "unknown" });
     }
   }
 
@@ -2877,6 +2973,9 @@ class ViewerBinding implements RosterBridgeViewer {
       case "close_result":
         this.#onCloseResult(frame);
         return;
+      case "recover_result":
+        this.#settleRecover(frame.requestId, { kind: "owner-result", facts: frame.outcome });
+        return;
       case "spawn_result":
         if (!this.supportsSessionSpawn) { this.#protocolFailure(); return; }
         this.#onCreateResult(frame);
@@ -2945,7 +3044,9 @@ class ViewerBinding implements RosterBridgeViewer {
       return;
     }
     this.#clearHandshakeTimer();
-    const verdict = reviewRosterBridgeHelloAck(frame, { capabilities: this.#offeredCapabilities });
+    const verdict = reviewRosterBridgeHelloAck(frame, {
+      capabilities: this.#offeredCapabilities, minor: this.#offeredMinor,
+    });
     if (!verdict.ok) {
       this.#diagnostic("hello_refused");
       this.#state = "failed";
@@ -2957,7 +3058,8 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#diagnostic("hello_accepted");
     // The acknowledgement's capability set is what this channel may ever assume.
     // Nothing is enabled by it beyond protocol support, and it is never widened.
-    this.#capabilities = Object.freeze([...verdict.capabilities]);
+    this.#capabilities = Object.freeze(verdict.minor === ROSTER_BRIDGE_RECOVER_MINOR
+      ? [...verdict.capabilities, ROSTER_BRIDGE_RECOVER_CAPABILITY] : [...verdict.capabilities]);
     this.#resolveHello();
   }
 
@@ -3018,6 +3120,10 @@ class ViewerBinding implements RosterBridgeViewer {
           return;
         }
       }
+    }
+    if (!this.supportsRecover && frame.rows.some((row) => row.recovery !== undefined)) {
+      this.#protocolFailure();
+      return;
     }
     if (!this.supportsCallbackHealth) {
       for (const row of frame.rows) {

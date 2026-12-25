@@ -24,6 +24,7 @@ import io.github.rfairburn.pireviewgate.core.client.roster.RosterProjection
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterProjectionState
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterNativeCreateCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterNativeRenameCommand
+import io.github.rfairburn.pireviewgate.core.client.roster.RosterRecoverCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterRenameCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterSavedDeleteCommand
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterSavedListCommand
@@ -236,6 +237,12 @@ class ClientRuntime(
         val lane = liveRosterLane(hostId)
             ?: return RosterOperationAdmission.NotReached(RosterOperationKind.CLOSE, intakeReason(hostId))
         return lane.closeSession(command)
+    }
+
+    suspend fun recoverSession(hostId: HostId, command: RosterRecoverCommand): RosterOperationAdmission {
+        val lane = liveRosterLane(hostId)
+            ?: return RosterOperationAdmission.NotReached(RosterOperationKind.RECOVER, intakeReason(hostId))
+        return lane.recoverSession(command)
     }
 
     suspend fun createSession(hostId: HostId, command: RosterCreateCommand): RosterOperationAdmission {

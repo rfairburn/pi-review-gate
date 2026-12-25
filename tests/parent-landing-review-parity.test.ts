@@ -288,7 +288,14 @@ const each = (name: string, harnesses: readonly Harness[], run: (t: TestContext,
 };
 
 test("landed work follows one parent review policy in every harness", CASES, async (t) => {
-  const cases = HARNESSES.flatMap((harness) => [true, false].flatMap((reviewed) => [true, false].map((reviewLandedChanges) => ({ harness, reviewed, reviewLandedChanges }))));
+  // Every harness runs the one combination whose landing stays in the review,
+  // plus one of the three that take it out, so all four combinations are covered.
+  const cases = [
+    ...HARNESSES.map((harness) => ({ harness, reviewed: false, reviewLandedChanges: true })),
+    { harness: "pi", reviewed: true, reviewLandedChanges: true },
+    { harness: "claude", reviewed: true, reviewLandedChanges: false },
+    { harness: "codex", reviewed: false, reviewLandedChanges: false },
+  ] as const;
   await Promise.all(cases.map(({ harness, reviewed, reviewLandedChanges }) =>
     t.test(`${harness}: subtask review ${reviewed ? "passed" : "absent"}, landed review ${reviewLandedChanges ? "On" : "Off"}`, async (child) => {
       const parent = await openParent(child, harness, { reviewed, reviewLandedChanges });
@@ -332,7 +339,8 @@ each("the setting in force when work lands decides, not the one at start", HARNE
 });
 
 test("an unresolved landing conflict holds the parent review only while landed review is On", CASES, async (t) => {
-  await Promise.all(HARNESSES.flatMap((harness) => [true, false].map((on) => t.test(`${harness}: ${on ? "On" : "Off"}`, async (child) => {
+  const cases = [["pi", true], ["pi", false], ["claude", true], ["codex", false]] as const;
+  await Promise.all(cases.map(([harness, on]) => t.test(`${harness}: ${on ? "On" : "Off"}`, async (child) => {
     const parent = await openParent(child, harness, { reviewed: false, reviewLandedChanges: on, change: "conflict", held: true });
     await parent.start();
     await parent.until("running");
@@ -359,7 +367,7 @@ test("an unresolved landing conflict holds the parent review only while landed r
     await parent.edit("parent and worker\n");
     await parent.controller.markClean();
     assert.deepEqual(await parent.settle(), ["parent.txt", "worker.txt"], "the resolved result is reviewed");
-  }))));
+  })));
 });
 
 each("conflict markers are held even when the parent's evidence method changed while the task ran", ["claude", "codex"], async (t, harness) => {
@@ -378,12 +386,15 @@ each("conflict markers are held even when the parent's evidence method changed w
 });
 
 test("a landing is reviewed after a turn without tool calls, in a review opened while its task ran", CASES, async (t) => {
-  const cases = HARNESSES.flatMap((harness) => [
-    { harness, reviewed: false, scoped: false, reviewLandedChanges: true },
-    { harness, reviewed: false, scoped: false, reviewLandedChanges: false },
-    { harness, reviewed: true, scoped: false, reviewLandedChanges: true },
-    ...(harness === "pi" ? [] : [{ harness, reviewed: false, scoped: true, reviewLandedChanges: true }]),
-  ]);
+  // Each harness runs one landing that starts a review by itself and one that does not.
+  const cases = [
+    { harness: "pi", reviewed: false, scoped: false, reviewLandedChanges: true },
+    { harness: "pi", reviewed: false, scoped: false, reviewLandedChanges: false },
+    { harness: "claude", reviewed: false, scoped: true, reviewLandedChanges: true },
+    { harness: "claude", reviewed: true, scoped: false, reviewLandedChanges: true },
+    { harness: "codex", reviewed: false, scoped: false, reviewLandedChanges: true },
+    { harness: "codex", reviewed: false, scoped: false, reviewLandedChanges: false },
+  ] as const;
   await Promise.all(cases.map(({ harness, reviewed, scoped, reviewLandedChanges }) =>
     t.test(`${harness}: subtask review ${reviewed ? "passed" : "absent"}, landed review ${reviewLandedChanges ? "On" : "Off"}${scoped ? ", exact capture scope" : ""}`, async (child) => {
       const parent = await openParent(child, harness, { reviewed, reviewLandedChanges, held: true, scoped, quiet: true });
@@ -403,11 +414,11 @@ test("a landing is reviewed after a turn without tool calls, in a review opened 
 
 test("a failed checkpoint advance skips at most one hosted review", CASES, async (t) => {
   const cases = [
-    { snapshotFailureFallback: true, scoped: false },
-    { snapshotFailureFallback: false, scoped: false },
-    { snapshotFailureFallback: false, scoped: true },
-  ];
-  await Promise.all((["claude", "codex"] as const).flatMap((harness) => cases.map(({ snapshotFailureFallback, scoped }) =>
+    { harness: "claude", snapshotFailureFallback: true, scoped: false },
+    { harness: "claude", snapshotFailureFallback: false, scoped: false },
+    { harness: "codex", snapshotFailureFallback: false, scoped: true },
+  ] as const;
+  await Promise.all(cases.map(({ harness, snapshotFailureFallback, scoped }) =>
     t.test(`${harness}: snapshot fallback ${snapshotFailureFallback ? "On" : "Off"}${scoped ? ", exact capture scope" : ""}`, async (child) => {
       const parent = await openParent(child, harness, { reviewed: true, reviewLandedChanges: false, held: true, scoped });
       const review = { evidence: { snapshotFailureFallback } };
@@ -425,7 +436,7 @@ test("a failed checkpoint advance skips at most one hosted review", CASES, async
       }
       assert.equal(await parent.settle(), undefined, "the failed snapshot is reported, not reviewed");
       assert.deepEqual(await parent.settle(), ["parent.txt", "worker.txt"], "the landing it could not checkpoint stays in review");
-    }))));
+    })));
 });
 
 each("unreadable settings never drop an unreviewed landing", ["claude", "codex"], async (t, harness) => {

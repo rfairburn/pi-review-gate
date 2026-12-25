@@ -135,7 +135,16 @@ function fakeDocsProjectRoot(scratch: string): string {
   return fakeRoot;
 }
 
+const tinyTarballCache = new Map<string, Buffer>();
+
 function packTinyStage(scratch: string, entryPointSource: string): string {
+  const cached = tinyTarballCache.get(entryPointSource);
+  const tarballName = `pi-review-gate-${DEV_VERSION}.tgz`;
+  if (cached) {
+    const tarball = join(scratch, tarballName);
+    writeFileSync(tarball, cached);
+    return tarball;
+  }
   const stage = join(scratch, "package");
   mkdirSync(join(stage, "dist", "src"), { recursive: true });
   mkdirSync(join(stage, "scripts"), { recursive: true });
@@ -159,7 +168,12 @@ function packTinyStage(scratch: string, entryPointSource: string): string {
   // The native Windows launcher pair ships with the package (issue 108).
   writeFileSync(join(stage, "scripts", "pi-review-gate.cmd"), "@echo off\r\nexit /b 0\r\n");
   writeFileSync(join(stage, "scripts", "pi-review-gate-launcher.cjs"), "process.exit(0);\n");
-  return packaging.packStage({ stage, packDestination: scratch });
+  const tarball = packaging.packStage({ stage, packDestination: scratch });
+  // The install-smoke cases intentionally use the real packer for each distinct
+  // entry-point fixture.  Reuse only the resulting immutable bytes for identical
+  // fixtures; every verification still performs its own install and child checks.
+  tinyTarballCache.set(entryPointSource, readFileSync(tarball));
+  return tarball;
 }
 
 test("install smoke rejects a tarball that does not match the expected name/version", () => {

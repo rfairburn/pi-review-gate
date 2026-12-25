@@ -133,6 +133,13 @@ are never followed during removal. The root prefix is deliberately short, and
 the POSIX native Main legs allocate their scratch beside the invocation root, so
 the 103-byte macOS broker-socket budget is unaffected.
 
+The runner also makes each Git launch cheaper. It sets `GIT_CONFIG_SYSTEM` to a
+file in the scratch root that includes the installed system configuration and
+turns off automatic maintenance, which disposable repositories never need. If
+`GIT_CONFIG_SYSTEM` or `GIT_CONFIG_NOSYSTEM` is already set, it leaves both
+alone. On Windows it also puts the real `git.exe` ahead of the `cmd\git.exe`
+launcher on `PATH`, which saves one process per call.
+
 `npm run test:scratch:preserve` is the same run with the filesystem root retained
 and its path reported. The runner also passes its preservation choice to fixtures
 that dispose of their own scratch. Preservation skips deletion, not refusal

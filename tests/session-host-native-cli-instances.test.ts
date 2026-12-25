@@ -39,6 +39,7 @@ import { createLocalOwningHostService, savedDeletionOwnedSessions, type OwningHo
 import { isWorkspaceDirectoryMissing } from "../src/session-host/profiles";
 import { admitSavedSession, listSavedSessions, type SavedSessionAdmission } from "../src/session-host/saved-sessions";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Focused component coverage for per-row native CLI hosting (issue 277 core
@@ -350,7 +351,7 @@ test("a native CLI row spawns the injected interactive descriptor verbatim with 
     assert.equal(view.agentDir, realpathSync(harness.agentDir));
     assert.deepEqual(readdirSync(harness.agentDir), [], "a native CLI row performs no Pi agent-directory setup");
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -424,7 +425,7 @@ test("Pi, Claude, and Codex rows in one manager keep separate PTYs, registration
     assert.deepEqual(codexPty.writes, ["echo hi\r"]);
     assert.deepEqual(claudePty.writes, []);
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -482,7 +483,7 @@ test("every owned row takes raw input: a native row and a Pi row in the SAME man
     assert.deepEqual(result, { status: "refused", reason: "stale-source" });
     assert.deepEqual(nativePty.writes.slice(2), [], "the refused viewer dispatch wrote nothing");
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -514,7 +515,7 @@ test("addressed resize and per-row geometry reach only the addressed native row"
     assert.equal(harness.manager.resizeInstance(idA, 90, 20), false);
     assert.deepEqual(ptyA.resizes, [{ cols: 132, rows: 43 }]);
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -612,7 +613,7 @@ test("native rows report unknown activity, always require explicit stop confirma
     }
     assert.equal(viewOf(harness.manager, idB).lifecycle, "exited");
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -633,7 +634,7 @@ test("a native row refuses Pi rename and Pi control truthfully and never enters 
       "the stable provider label is not replaced by a name that was never observed");
     assert.deepEqual(lastPty(harness).writes, [], "nothing was typed into the provider child");
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -656,7 +657,7 @@ test("native rows are excluded from the Pi saved-session census while unknown Pi
     assert.deepEqual(harness.manager.ownedLiveSessions(), [{ kind: "current" }]);
     assert.deepEqual(savedDeletionOwnedSessions(harness.manager), [{ kind: "current" }, {}]);
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -693,7 +694,7 @@ test("a configured native launch target is forwarded unchanged and is never appl
     assert.equal(harness.spawned.length, 1, "no refusal posted a child");
     assert.equal(harness.manager.list().length, 1, "no refusal posted a row");
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -733,7 +734,7 @@ test("the native target-id bound is the shared one: exactly 128 characters start
     assert.equal(harness.spawned.length, 1, "an optionless create spawns nothing");
     assert.equal(harness.providerCalls.length, 1, "an optionless create never reaches the provider");
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -804,7 +805,7 @@ test("unsupported Pi inputs, an unknown backend, and a host without a provider a
     assert.equal(viewOf(noProvider, piId).lifecycle, "alive");
     await noProvider.dispose();
 
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1028,7 +1029,7 @@ test("a native row accepts absolute, relative, and symlink workspace spellings a
       assert.equal(harness.spawned.at(-1)?.spawnDescriptor.cwd, canonical,
         `${label}: the child is anchored at the canonical directory`);
     }
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1064,7 +1065,7 @@ test("a tilde native workspace is expanded by the host's own resolver before the
     assert.equal(seen.length, 1, "an unresolvable workspace never reaches the provider");
     assert.equal(harness.spawned.length, 0, "no child exists for an unresolvable workspace");
     assert.equal(viewOf(harness.manager, missingId).lifecycle, "error");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1089,7 +1090,7 @@ test("a native workspace that is a file or does not exist is refused before the 
       assert.equal(viewOf(harness.manager, id).lifecycle, "error",
         `${label}: the row reports the bounded launch error and nothing else`);
     }
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1121,7 +1122,7 @@ test("createWorkspace creates nested missing directories and launches Pi, Claude
       assert.notEqual(viewOf(harness.manager, id).lifecycle, "error", `${label}: the launch proceeds normally`);
     }
     assert.equal(harness.spawned.length, 3);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1154,7 +1155,7 @@ test("createWorkspace reuses an existing directory unchanged and keeps relative/
       }), 5000, "relative create");
       assert.equal(harness.spawned.at(-1)?.spawnDescriptor.cwd, realpathSync(absolute));
     }
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1177,7 +1178,7 @@ test("without createWorkspace (absent or false) a missing workspace fails for ev
     }
     assert.equal(harness.spawned.length, 0, "no child for a missing workspace");
     assert.equal(harness.providerCalls.length, 0, "the native provider was never asked");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1201,7 +1202,7 @@ test("createWorkspace onto a regular file, or under one, is an ordinary launch f
     assert.equal(harness.spawned.length, 0);
     assert.equal(harness.providerCalls.length, 0);
     assert.equal(harness.registrar.requests.length, 0, "no status registration exists for a failed preparation");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1224,7 +1225,7 @@ test("createWorkspace must be an exact boolean and is refused beside a native re
     );
     assert.equal(existsSync(target), false);
     assert.deepEqual(harness.manager.list(), [], "no row was posted for a refused option");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1274,7 +1275,7 @@ test("#919 refuseMissingWorkspace refuses a positively missing workspace for Pi,
     assert.equal(harness.registrar.requests.length, 0, "no status registration exists");
     assert.equal(isMissingWorkspaceRefusal(new Error("session-host: the requested workspace does not exist; nothing was started")), false,
       "message text never qualifies an error as the refusal");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1300,7 +1301,7 @@ test("#919 refuseMissingWorkspace keeps a valid launch and a checked creation un
       assert.equal(harness.spawned.at(-1)?.spawnDescriptor.cwd, realpathSync(target));
     }
     assert.equal(harness.spawned.length, 6);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1373,7 +1374,7 @@ test("#919 refuseMissingWorkspace leaves a regular file, a path under one, and a
     assert.equal(readFileSync(file, "utf8"), "a file, never a workspace\n");
     assert.equal(harness.spawned.length, 0);
     assert.equal(harness.providerCalls.length, 0);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     if (existsSync(locked)) chmodSync(locked, 0o700);
     rmSync(harness.root, { recursive: true, force: true });
@@ -1410,7 +1411,7 @@ test("#919 the owning host's startNewSession seam reports missing-workspace with
     assert.deepEqual(ordinary, { status: "not-ready" }, "the general start seam keeps its error-row outcome");
     assert.equal(harness.manager.list().filter((row) => row.lifecycle === "error").length, 1);
     assert.equal(existsSync(join(harness.root, "absent")), false);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1452,7 +1453,7 @@ test("#919 a failure to resolve the workspace spelling is never a missing worksp
     assert.ok(rows.every((row) => row.lifecycle === "error"), "and each row reports the ordinary launch error");
     assert.equal(existsSync(join(harness.root, "absent-relative")), false, "nothing was created");
     assert.equal(harness.spawned.length + harness.providerCalls.length, 0, "and nothing was launched");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     process.cwd = realCwd;
     rmSync(harness.root, { recursive: true, force: true });
@@ -1468,7 +1469,7 @@ test("#919 without the control a missing workspace keeps its existing error row"
       assert.equal(viewOf(harness.manager, id).lifecycle, "error");
     }
     assert.equal(existsSync(join(harness.root, "absent")), false);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -1576,7 +1577,7 @@ test("clone refusal, revoked authority and Stop never reach provider launch", as
     assert.equal(harness.providerCalls.length, 0);
     assert.equal(harness.registrar.requests.length, 0);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -1605,7 +1606,7 @@ test("a lost authorization aborts an in-progress checkout without waiting for Gi
     assert.equal(viewOf(harness.manager, id).cloneFailure, "cancelled");
     assert.equal(harness.spawned.length, 0);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });

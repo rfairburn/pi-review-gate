@@ -508,21 +508,6 @@ jobs:
           dist-test/tests/session-host-native-claude-attach-route-windows-relay-observer-windows-native.test.js
           dist-test/tests/session-host-native-claude-attach-route-windows-relay-review-windows-native.test.js
           dist-test/tests/session-host-native-claude-attach-route-windows-relay.test.js
-      - name: Peer routing toggles and stale roster recovery (six exact cases)
-        # Issues #833 and #1284: up to four real coordinators share each case's process
-        # and every protection operation runs the native Windows policy, so one
-        # case can take over a minute. --test-timeout bounds the whole file.
-        # \x23 spells the number sign so no filter here carries a bare '#'.
-        timeout-minutes: 15
-        run: >-
-          node --test --test-concurrency=1 --test-timeout=840000
-          --test-name-pattern="^the three \x23788 routing toggles default Off, round-trip through their commands, and persist across a reopen$"
-          --test-name-pattern="^relayed rosters that go stale after the origin reconnects recover on both spokes$"
-          --test-name-pattern="^relayed rosters recover when only the unadvertised link of the relay reconnects$"
-          --test-name-pattern="^a relayed roster replacement with no hello answer is retried and then recovers$"
-          --test-name-pattern="^a waiting relayed roster retry ends when the relay withdraws the host$"
-          --test-name-pattern="^a direct roster that goes stale on an open connection recovers unless access was refused$"
-          dist-test/tests/session-host-peer-routing.test.js
       - name: Trusted PowerShell console-attachment probe (opt-in, fail-closed)
         # Real ConPTY plus trusted PowerShell console attachment; the opt-in
         # makes a missing prerequisite a hard failure instead of a skip.

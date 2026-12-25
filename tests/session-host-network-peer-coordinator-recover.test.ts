@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
 import type { PeerCoordinatorOptions, PeerCoordinatorTestHooks } from "../src/session-host/network/peer-coordinator";
-import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -19,7 +19,7 @@ import {
 } from "./session-host-network-peer-coordinator-helpers";
 
 function hooks(): PeerCoordinatorTestHooks {
-	return { preferencesPermissions: createPeerProtectionTestPolicy(), peerStatePermissions: createPeerProtectionTestPolicy() };
+	return { preferencesPermissions: createPeerCoordinatorTestPolicy(), peerStatePermissions: createPeerCoordinatorTestPolicy() };
 }
 
 /** A connected requester that sees the owner's two rows, and that owner's current run. */
@@ -61,6 +61,8 @@ async function recoverPair(t: TestContext, options: {
 
 for (const savedViewer of [undefined, true] as const) {
 	test(`#922 a recovery reaches the exact owner run and row over ${savedViewer ? "a full" : "a short"} hello`, async (t) => {
+		// One recovery that reaches its owner runs under the genuine Windows policy.
+		if (savedViewer) useNativePeerProtection(t);
 		const calls: unknown[] = [];
 		const { requester, hostId, hostRunId } = await recoverPair(t, {
 			...(savedViewer === undefined ? {} : { savedViewer }),

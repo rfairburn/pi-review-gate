@@ -36,7 +36,7 @@ import {
 } from "../src/session-host/network/peer-coordinator";
 import { decodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
 import type { PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
-import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -49,8 +49,8 @@ import {
 
 function hooks(): PeerCoordinatorTestHooks {
 	return {
-		preferencesPermissions: createPeerProtectionTestPolicy(),
-		peerStatePermissions: createPeerProtectionTestPolicy(),
+		preferencesPermissions: createPeerCoordinatorTestPolicy(),
+		peerStatePermissions: createPeerCoordinatorTestPolicy(),
 	};
 }
 
@@ -445,6 +445,7 @@ test("a request built from a previous owner run is refused after the owner run i
 });
 
 test("caller proof is re-proved at the queued write and reentry fails closed", async (t) => {
+	useNativePeerProtection(t);
 	const calls: RecordedRename[] = [];
 	const frames = countRenameFrames();
 	const owner = await startOwner(t, {

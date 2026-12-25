@@ -148,15 +148,16 @@ async function runCheck(root: string, event: unknown, options: { token?: string;
   }
 }
 
-function runCli(cwd: string, opts: { eventName?: string; event?: unknown; runner?: Runner }) {
+function runCliProcess(cwd: string, opts: { eventName?: string; event?: unknown; runner?: Runner }) {
   const dir = mkdtempSync(join(tmpdir(), "release-pr-candidate-run-"));
   try {
     const eventPath = join(dir, "event.json");
     if (opts.event !== undefined) writeFileSync(eventPath, JSON.stringify(opts.event));
-    // A real GitHub Actions runner environment already carries GITHUB_SHA and
-    // GITHUB_REF. Drop them from the inherited environment first, so a null
-    // override really leaves the key absent instead of inheriting the runner's
-    // own values and reporting a mismatch instead of missing provenance.
+    // Retain real CLI process-boundary checks for skip, thrown-refusal, and
+    // returned-refusal paths; remaining cases use the in-process asynchronous
+    // entry point to avoid repeated Node startup costs.
+    // A real GitHub Actions runner already carries GITHUB_SHA and GITHUB_REF.
+    // Drop them, so the values a case leaves out are really absent.
     const inherited = cleanEnv();
     delete inherited.GITHUB_SHA;
     delete inherited.GITHUB_REF;
@@ -171,94 +172,130 @@ function runCli(cwd: string, opts: { eventName?: string; event?: unknown; runner
   }
 }
 
+async function runCli(cwd: string, opts: { eventName?: string; event?: unknown; runner?: Runner }) {
+  const dir = mkdtempSync(join(tmpdir(), "release-pr-candidate-run-"));
+  try {
+    const eventPath = join(dir, "event.json");
+    if (opts.event !== undefined) writeFileSync(eventPath, JSON.stringify(opts.event));
+    const inherited = cleanEnv();
+    delete inherited.GITHUB_SHA;
+    delete inherited.GITHUB_REF;
+    const stdout = writer();
+    const stderr = writer();
+    let status: number;
+    try {
+      status = await prc.runPullRequestCheck({
+        env: {
+          ...inherited,
+          GITHUB_EVENT_NAME: opts.eventName ?? "pull_request",
+          GITHUB_EVENT_PATH: eventPath,
+          GITHUB_TOKEN: "",
+          ...runnerEnv(cwd, opts.runner),
+        },
+        repoRoot: cwd,
+        fetchImpl: () => { throw new Error("unexpected API call"); },
+        stdout,
+        stderr,
+      });
+    } catch (error) {
+      status = 1;
+      stderr.write(`pr-candidate: ${String((error as Error).message ?? error)}\n`);
+    }
+    return { status, stdout: stdout.text, stderr: stderr.text };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function seed(root: string): string {
   return commitFiles(root, { "CHANGELOG.md": BASE_CHANGELOG, "README.md": "readme\n", "changes/a.md": A }, "base");
 }
 
-// --- CLI event handling (spawned) -------------------------------------------
+// --- CLI event handling (spawned and in-process) -------------------------------------------
 
-test("non-pull-request events and non-main bases skip without failing", () => {
-  withRepo((root) => {
+test("non-pull-request events and non-main bases skip without failing", async () => {
+  await withRepoAsync(async (root) => {
     const base = seed(root);
-    const push = runCli(root, { eventName: "push", event: prEvent(base, base) });
+    const push = runCliProcess(root, { eventName: "push", event: prEvent(base, base) });
     assert.equal(push.status, 0);
     assert.match(push.stdout, /not a pull_request event/);
-    const develop = runCli(root, { event: prEvent(base, base, { baseRef: "develop" }) });
+    const develop = await runCli(root, { event: prEvent(base, base, { baseRef: "develop" }) });
     assert.equal(develop.status, 0);
     assert.match(develop.stdout, /not releasable/);
-    const other = runCli(root, { event: prEvent(base, base, { baseRepo: "someone/else" }) });
+    const other = await runCli(root, { event: prEvent(base, base, { baseRepo: "someone/else" }) });
     assert.equal(other.status, 0);
     assert.match(other.stdout, /not releasable/);
   });
 });
 
-test("malformed SHAs, a missing payload, or a non-merge checkout fail closed", () => {
-  withRepo((root) => {
+test("malformed SHAs, a missing payload, or a non-merge checkout fail closed", async () => {
+  await withRepoAsync(async (root) => {
     const base = seed(root);
     const head = commitFiles(root, { "changes/b.md": B }, "pr");
-    const badBase = runCli(root, { event: prEvent("nope", head) });
+    const badBase = await runCli(root, { event: prEvent("nope", head) });
     assert.equal(badBase.status, 1);
     assert.match(badBase.stderr, /base SHA is missing or malformed/);
-    const badHead = runCli(root, { event: prEvent(base, "nope") });
+    const badHead = await runCli(root, { event: prEvent(base, "nope") });
     assert.equal(badHead.status, 1);
     assert.match(badHead.stderr, /head SHA is missing or malformed/);
-    const missing = runCli(root, {});
+    const missing = await runCli(root, {});
     assert.equal(missing.status, 1);
     assert.match(missing.stderr, /unable to read the pull request event payload/);
     // A parseable payload without well-formed base metadata never skips.
     for (const event of [{}, { pull_request: { head: { sha: head } } }, { pull_request: { base: { sha: base, ref: "main" } } },
       { pull_request: { base: { sha: base, ref: "", repo: { full_name: REPO } } } }, { pull_request: { base: { sha: base, ref: ["main"], repo: { full_name: REPO } } } },
       { pull_request: { base: { sha: base, ref: "main", repo: { full_name: 7 } } } }]) {
-      const malformed = runCli(root, { event });
+      const malformed = await runCli(root, { event });
       assert.equal(malformed.status, 1, malformed.stdout);
       assert.match(malformed.stderr, /base ref or repository is missing or malformed/);
     }
-    // HEAD is the pull request head itself, not the tested merge.
-    const notMerge = runCli(root, { event: prEvent(base, head) });
+    // HEAD is the pull request head itself, not the tested merge. Exercise the
+    // real CLI's thrown-refusal path so main() must propagate a nonzero exit.
+    const notMerge = runCliProcess(root, { event: prEvent(base, head) });
     assert.equal(notMerge.status, 1);
-    assert.match(notMerge.stderr, /is not an exact two-parent merge/);
+    assert.match(notMerge.stderr, /^pr-candidate: .*is not an exact two-parent merge/m);
   });
 });
 
 // --- Ordinary pull requests ----------------------------------------------------
 
-test("an ordinary pull request behind main validates its new fragment without a rebase", () => {
-  withRepo((root) => {
+test("an ordinary pull request behind main validates its new fragment without a rebase", async () => {
+  await withRepoAsync(async (root) => {
     const oldMain = seed(root);
     const head = commitFiles(root, { "changes/898-feature-c.md": C, "src/feature.ts": "x\n" }, "pr C");
     git(root, "update-ref", "refs/heads/main", oldMain);
     git(root, "reset", "-q", "--hard", oldMain);
     const newMain = commitFiles(root, { "changes/b.md": B }, "other PR B");
     checkoutMerge(root, newMain, head);
-    const res = runCli(root, { event: prEvent(newMain, head) });
+    const res = await runCli(root, { event: prEvent(newMain, head) });
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /1 new changelog fragment\(s\) validated against the verified base \(changes\/898-feature-c\.md\)/);
   });
 });
 
-test("new ordinary fragments use the issue and description, without renaming existing fragments", () => {
-  withRepo((root) => {
+test("new ordinary fragments use the issue and description, without renaming existing fragments", async () => {
+  await withRepoAsync(async (root) => {
     const base = seed(root);
     const head = commitFiles(root, { "changes/pr-7-feature.md": B }, "incorrect name");
     checkoutMerge(root, base, head);
-    const res = runCli(root, { event: prEvent(base, head) });
+    const res = await runCli(root, { event: prEvent(base, head) });
     assert.equal(res.status, 1);
     assert.match(res.stderr, /use changes\/<issue>-<description>\.md/);
   });
 });
 
-test("ordinary PR CI accepts a distinct or reused fragment name after the exact backport", () => {
-  withRepo((root) => {
+test("ordinary PR CI accepts a distinct or reused fragment name after the exact backport", async () => {
+  await withRepoAsync(async (root) => {
     const base = seed(root);
     const consumed = "changes/898-first.md";
     const pending = "changes/898-second.md";
     const first = commitFiles(root, { [consumed]: B }, "first PR");
     checkoutMerge(root, base, first);
-    assert.equal(runCli(root, { event: prEvent(base, first) }).status, 0);
+    assert.equal((await runCli(root, { event: prEvent(base, first) })).status, 0);
     git(root, "reset", "-q", "--hard", base);
     const second = commitFiles(root, { [pending]: C }, "second PR");
     checkoutMerge(root, base, second);
-    assert.equal(runCli(root, { event: prEvent(base, second) }).status, 0);
+    assert.equal((await runCli(root, { event: prEvent(base, second) })).status, 0);
     git(root, "reset", "-q", "--hard", base);
     const collision = commitFiles(root, { [consumed]: C }, "PR reusing the first fragment's name");
 
@@ -271,39 +308,40 @@ test("ordinary PR CI accepts a distinct or reused fragment name after the exact 
     assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target, n, main: integrated }), true);
 
     const reused = checkoutMerge(root, backport, collision);
-    const checkedOnFreshBase = runCli(root, { event: prEvent(backport, collision) });
+    const checkedOnFreshBase = await runCli(root, { event: prEvent(backport, collision) });
     assert.equal(checkedOnFreshBase.status, 0, checkedOnFreshBase.stderr);
     assert.equal(git(root, "show", `${reused}:${consumed}`), C.trimEnd());
     assert.equal(git(root, "show", `${reused}:CHANGELOG.md`), git(root, "show", `${backport}:CHANGELOG.md`));
   });
 });
 
-test("an ordinary pull request without a fragment, or with an unsafe fragment, fails", () => {
-  withRepo((root) => {
+test("an ordinary pull request without a fragment, or with an unsafe fragment, fails", async () => {
+  await withRepoAsync(async (root) => {
     const base = seed(root);
     const head = commitFiles(root, { "src/feature.ts": "x\n" }, "no fragment");
     checkoutMerge(root, base, head);
-    const res = runCli(root, { event: prEvent(base, head) });
+    // A returned status 1 must also cross the real CLI's process boundary.
+    const res = runCliProcess(root, { event: prEvent(base, head) });
     assert.equal(res.status, 1);
     assert.match(res.stderr, /add a changelog fragment changes\/<name>\.md/);
 
     git(root, "reset", "-q", "--hard", base);
     const unsafe = commitFiles(root, { "changes/b.md": "- note <details>\n" }, "unsafe");
     checkoutMerge(root, base, unsafe);
-    const bad = runCli(root, { event: prEvent(base, unsafe) });
+    const bad = await runCli(root, { event: prEvent(base, unsafe) });
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /raw HTML/);
   });
 });
 
-test("the permanent changes/README.md never satisfies or breaks the fragment requirement", () => {
-  withRepo((root) => {
+test("the permanent changes/README.md never satisfies or breaks the fragment requirement", async () => {
+  await withRepoAsync(async (root) => {
     const base = seed(root);
     // A README-only PR is an ordinary docs change with no fragment: it fails
     // with the missing-fragment problem, never as a backport candidate.
     const readmeHead = commitFiles(root, { "changes/README.md": "# Fragments\n\nGuidance.\n" }, "README only");
     checkoutMerge(root, base, readmeHead);
-    const only = runCli(root, { event: prEvent(base, readmeHead) });
+    const only = await runCli(root, { event: prEvent(base, readmeHead) });
     assert.equal(only.status, 1);
     assert.match(only.stderr, /add a changelog fragment/);
     assert.doesNotMatch(only.stderr, /backport/);
@@ -312,7 +350,7 @@ test("the permanent changes/README.md never satisfies or breaks the fragment req
     git(root, "reset", "-q", "--hard", base);
     const bothHead = commitFiles(root, { "changes/README.md": "# Fragments\n\nGuidance.\n", "changes/898-readme-docs.md": C }, "README + fragment");
     checkoutMerge(root, base, bothHead);
-    const both = runCli(root, { event: prEvent(base, bothHead) });
+    const both = await runCli(root, { event: prEvent(base, bothHead) });
     assert.equal(both.status, 0, both.stderr);
     assert.match(both.stdout, /1 new changelog fragment\(s\) validated against the verified base \(changes\/898-readme-docs\.md\)/);
     // With the README already on the base, editing only it stays an ordinary
@@ -322,7 +360,7 @@ test("the permanent changes/README.md never satisfies or breaks the fragment req
     git(root, "reset", "-q", "--hard", readmeBase);
     const editHead = commitFiles(root, { "changes/README.md": "# Fragments\n\nGuidance, edited.\n" }, "README edited");
     checkoutMerge(root, readmeBase, editHead);
-    const edited = runCli(root, { event: prEvent(readmeBase, editHead) });
+    const edited = await runCli(root, { event: prEvent(readmeBase, editHead) });
     assert.equal(edited.status, 1);
     assert.match(edited.stderr, /add a changelog fragment/);
     assert.doesNotMatch(edited.stderr, /backport/);
@@ -376,7 +414,7 @@ function staleBaseFixture(root: string, headFiles: Record<string, FileSpec>): St
 test("an event base older than the merge's first parent validates the tree CI tested", async () => {
   await withRepoAsync(async (root) => {
     const f = staleBaseFixture(root, { "changes/981-stale-base.md": B, "src/feature.ts": "x\n" });
-    const res = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const res = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, new RegExp(`validating against the verified base ${f.base}, proven on the first-parent history of refs/remotes/origin/main \\(${f.tip}\\)`));
     assert.match(res.stdout, /1 new changelog fragment\(s\) validated against the verified base \(changes\/981-stale-base\.md\)/);
@@ -387,92 +425,92 @@ test("an event base older than the merge's first parent validates the tree CI te
   });
 });
 
-test("the verified base, not the stale event base, is what fragments are compared with", () => {
-  withRepo((root) => {
+test("the verified base, not the stale event base, is what fragments are compared with", async () => {
+  await withRepoAsync(async (root) => {
     // The head adds the very fragment B itself introduced, byte for byte.
     // Measured against the event base A that path is a brand-new fragment; measured
     // against the verified base B it is already there, so the candidate has no
     // fragment of its own and is refused. Only B being the base can tell these
     // apart, and the identical head against its own matching base passes.
     const f = staleBaseFixture(root, { "changes/970-late.md": B, "src/feature.ts": "x\n" });
-    const stale = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const stale = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(stale.status, 1, stale.stdout);
     assert.match(stale.stderr, /add a changelog fragment changes\/<name>\.md/);
     // Matching-base control: the same tested merge against A is an ordinary
     // addition of that same path.
     checkoutMerge(root, f.eventBase, f.head);
-    const matching = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const matching = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(matching.status, 0, matching.stderr);
     assert.match(matching.stdout, /1 new changelog fragment\(s\) validated/);
   });
 });
 
-test("an invalid ordinary candidate still fails in the stale event base scenario", () => {
-  withRepo((root) => {
+test("an invalid ordinary candidate still fails in the stale event base scenario", async () => {
+  await withRepoAsync(async (root) => {
     const missing = staleBaseFixture(root, { "src/feature.ts": "x\n" });
-    const noFragment = runCli(root, { event: prEvent(missing.eventBase, missing.head) });
+    const noFragment = await runCli(root, { event: prEvent(missing.eventBase, missing.head) });
     assert.equal(noFragment.status, 1, noFragment.stdout);
     assert.match(noFragment.stderr, /add a changelog fragment changes\/<name>\.md/);
   });
-  withRepo((root) => {
+  await withRepoAsync(async (root) => {
     const unsafe = staleBaseFixture(root, { "changes/981-unsafe.md": "- note <details>\n" });
-    const bad = runCli(root, { event: prEvent(unsafe.eventBase, unsafe.head) });
+    const bad = await runCli(root, { event: prEvent(unsafe.eventBase, unsafe.head) });
     assert.equal(bad.status, 1, bad.stdout);
     assert.match(bad.stderr, /raw HTML/);
   });
-  withRepo((root) => {
+  await withRepoAsync(async (root) => {
     const direct = staleBaseFixture(root, { "CHANGELOG.md": `${BASE_CHANGELOG}\n- direct edit\n`, "changes/981-note.md": C });
-    const edited = runCli(root, { event: prEvent(direct.eventBase, direct.head) });
+    const edited = await runCli(root, { event: prEvent(direct.eventBase, direct.head) });
     assert.equal(edited.status, 1, edited.stdout);
     assert.match(edited.stderr, /direct CHANGELOG\.md edits are not allowed/);
   });
 });
 
-test("missing or mismatched runner provenance fails closed", () => {
-  withRepo((root) => {
+test("missing or mismatched runner provenance fails closed", async () => {
+  await withRepoAsync(async (root) => {
     const f = staleBaseFixture(root, { "changes/981-runner.md": B });
     const event = prEvent(f.eventBase, f.head);
-    const expectFail = (runner: Runner, pattern: RegExp) => {
-      const res = runCli(root, { event, runner });
+    const expectFail = async (runner: Runner, pattern: RegExp) => {
+      const res = await runCli(root, { event, runner });
       assert.equal(res.status, 1, res.stdout);
       assert.match(res.stderr, pattern);
     };
-    expectFail({ sha: null }, /runner GITHUB_SHA is missing or malformed/);
-    expectFail({ sha: "" }, /runner GITHUB_SHA is missing or malformed/);
-    expectFail({ sha: "main" }, /runner GITHUB_SHA is missing or malformed/);
-    expectFail({ sha: f.base }, /is not the runner's exact commit/);
-    expectFail({ ref: null }, /not the exact pull request merge ref/);
-    expectFail({ ref: "" }, /not the exact pull request merge ref/);
-    expectFail({ ref: "refs/heads/main" }, /not the exact pull request merge ref/);
-    expectFail({ ref: `refs/pull/${PR_NUMBER}/head` }, /not the exact pull request merge ref/);
-    expectFail({ ref: `refs/pull/${PR_NUMBER + 1}/merge` }, /not the exact pull request merge ref/);
+    await expectFail({ sha: null }, /runner GITHUB_SHA is missing or malformed/);
+    await expectFail({ sha: "" }, /runner GITHUB_SHA is missing or malformed/);
+    await expectFail({ sha: "main" }, /runner GITHUB_SHA is missing or malformed/);
+    await expectFail({ sha: f.base }, /is not the runner's exact commit/);
+    await expectFail({ ref: null }, /not the exact pull request merge ref/);
+    await expectFail({ ref: "" }, /not the exact pull request merge ref/);
+    await expectFail({ ref: "refs/heads/main" }, /not the exact pull request merge ref/);
+    await expectFail({ ref: `refs/pull/${PR_NUMBER}/head` }, /not the exact pull request merge ref/);
+    await expectFail({ ref: `refs/pull/${PR_NUMBER + 1}/merge` }, /not the exact pull request merge ref/);
     // The merge ref is derived from the event's own pull request number, which
     // must be a real positive integer before any ref is compared.
     for (const number of [undefined, null, 0, -7, "7", 1.5]) {
-      const res = runCli(root, { event: prEvent(f.eventBase, f.head, { pr: { number } }) });
+      const res = await runCli(root, { event: prEvent(f.eventBase, f.head, { pr: { number } }) });
       assert.equal(res.status, 1, res.stdout);
       assert.match(res.stderr, /pull request number is missing or not a positive integer/);
     }
   });
 });
 
-test("a wrong head, merge shape, or missing fetched branch fails closed", () => {
-  withRepo((root) => {
+test("a wrong head, merge shape, or missing fetched branch fails closed", async () => {
+  await withRepoAsync(async (root) => {
     const f = staleBaseFixture(root, { "changes/981-shape.md": B });
-    const wrongHead = runCli(root, { event: prEvent(f.eventBase, f.base) });
+    const wrongHead = await runCli(root, { event: prEvent(f.eventBase, f.base) });
     assert.equal(wrongHead.status, 1, wrongHead.stdout);
     assert.match(wrongHead.stderr, /second parent .* is not the exact event head/);
 
     // The head itself, not a merge: one parent.
     git(root, "update-ref", "refs/heads/main", f.head);
-    const single = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const single = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(single.status, 1, single.stdout);
     assert.match(single.stderr, /is not an exact two-parent merge \(found 1\)/);
 
     // Three parents is not a pull request merge either.
     const triple = commitTree(root, treeOf(root, f.merge), [f.base, f.head, f.tip], "three-parent merge");
     git(root, "update-ref", "refs/heads/main", triple);
-    const three = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const three = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(three.status, 1, three.stdout);
     assert.match(three.stderr, /is not an exact two-parent merge \(found 3\)/);
 
@@ -481,14 +519,14 @@ test("a wrong head, merge shape, or missing fetched branch fails closed", () => 
     git(root, "update-ref", "refs/heads/main", f.merge);
     git(root, "update-ref", "-d", "refs/remotes/origin/main");
     assert.notEqual(git(root, "rev-parse", "--verify", "refs/heads/main"), "", "local main is still present");
-    const noRef = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const noRef = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(noRef.status, 1, noRef.stdout);
     assert.match(noRef.stderr, /refs\/remotes\/origin\/main is absent from the tested checkout/);
 
     // The exact name must be a direct fetched ref, not an alias for local main,
     // whose own first-parent chain already carries B and A.
     git(root, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main");
-    const symbolic = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const symbolic = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(symbolic.status, 1, symbolic.stdout);
     assert.match(symbolic.stderr, /refs\/remotes\/origin\/main is a symbolic ref/);
     git(root, "symbolic-ref", "--delete", "refs/remotes/origin/main");
@@ -498,7 +536,7 @@ test("a wrong head, merge shape, or missing fetched branch fails closed", () => 
     git(root, "update-ref", "refs/heads/origin/main", f.tip);
     git(root, "update-ref", "refs/tags/remotes/origin/main", f.tip);
     git(root, "update-ref", "refs/notes/remotes/origin/main", f.tip);
-    const substitute = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const substitute = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(substitute.status, 1, substitute.stdout);
     assert.match(substitute.stderr, /refs\/remotes\/origin\/main is absent from the tested checkout/);
 
@@ -506,31 +544,31 @@ test("a wrong head, merge shape, or missing fetched branch fails closed", () => 
     // commit: only a commit is base-branch evidence.
     git(root, "tag", "-a", "-m", "fixture tag", "origin-tip", f.tip);
     git(root, "update-ref", "refs/remotes/origin/main", git(root, "rev-parse", "refs/tags/origin-tip"));
-    const tagRef = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const tagRef = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(tagRef.status, 1, tagRef.stdout);
     assert.match(tagRef.stderr, /refs\/remotes\/origin\/main does not store a commit \(found "tag"\)/);
 
     // Control: the same ref storing the commit is accepted again.
     git(root, "update-ref", "refs/remotes/origin/main", f.tip);
-    const restored = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    const restored = await runCli(root, { event: prEvent(f.eventBase, f.head) });
     assert.equal(restored.status, 0, restored.stderr);
   });
 });
 
-test("the base relationship is proven on first-parent history, in the right direction", () => {
-  withRepo((root) => {
+test("the base relationship is proven on first-parent history, in the right direction", async () => {
+  await withRepoAsync(async (root) => {
     const f = staleBaseFixture(root, { "changes/981-chain.md": B });
     // Wrong direction: the event base is newer than the merge's first parent.
-    const newer = runCli(root, { event: prEvent(f.tip, f.head) });
+    const newer = await runCli(root, { event: prEvent(f.tip, f.head) });
     assert.equal(newer.status, 1, newer.stdout);
     assert.match(newer.stderr, /event base .* is newer than the tested merge's first parent/);
     // An event base that is not on the branch at all.
     const offChain = commitTree(root, treeOf(root, f.eventBase), [f.eventBase], "off-chain commit");
-    const unknownBase = runCli(root, { event: prEvent(offChain, f.head) });
+    const unknownBase = await runCli(root, { event: prEvent(offChain, f.head) });
     assert.equal(unknownBase.status, 1, unknownBase.stdout);
     assert.match(unknownBase.stderr, /event base .* is not on the first-parent history/);
   });
-  withRepo((root) => {
+  await withRepoAsync(async (root) => {
     // A candidate base that is reachable from the fetched tip but never a first
     // parent: main merged the side branch, so generic ancestry would accept it.
     const a = commitFiles(root, { "CHANGELOG.md": BASE_CHANGELOG, "README.md": "readme\n", "changes/a.md": A }, "A");
@@ -543,7 +581,7 @@ test("the base relationship is proven on first-parent history, in the right dire
     pinOriginMain(root, tip);
     const merge = commitTree(root, git(root, "merge-tree", "--write-tree", side, head), [side, head], "merge into a side branch commit");
     git(root, "update-ref", "refs/heads/main", merge);
-    const res = runCli(root, { event: prEvent(a, head) });
+    const res = await runCli(root, { event: prEvent(a, head) });
     assert.equal(res.status, 1, res.stdout);
     assert.match(res.stderr, /first parent .* is not on the first-parent history of refs\/remotes\/origin\/main/);
   });

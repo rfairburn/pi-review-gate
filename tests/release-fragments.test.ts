@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { loadReleaseModule, projectRoot } from "./helpers/release-scripts";
+import { copyReleaseFixtureTree, loadReleaseModule, projectRoot } from "./helpers/release-scripts";
 import type { ChangelogModule } from "./helpers/release-scripts";
 import {
   BASE_CHANGELOG,
@@ -55,13 +56,29 @@ function insertBefore(text: string, marker: string, insertion: string): string {
   return text.slice(0, index) + insertion + text.slice(index);
 }
 
+let baseTemplate: { dir: string; sha: string } | undefined;
+
+// Every caller passes a fresh repository and needs the same base commit. Build
+// it once, then give each repository its own physical copy of .git. The
+// worktree is restored by Git because it holds a symlink on hosts that support one.
 function baseRepo(root: string): string {
-  return commitFiles(root, {
+  if (baseTemplate) {
+    rmSync(join(root, ".git"), { recursive: true, force: true });
+    copyReleaseFixtureTree(join(baseTemplate.dir, ".git"), join(root, ".git"));
+    git(root, "reset", "-q", "--hard", baseTemplate.sha);
+    return baseTemplate.sha;
+  }
+  const sha = commitFiles(root, {
     "CHANGELOG.md": BASE_CHANGELOG,
     "README.md": "readme\n",
     "src/tool.sh": { exec: "#!/bin/sh\necho hi\n" },
     "docs/link.md": { symlink: "../README.md" },
   }, "base");
+  const dir = mkdtempSync(join(tmpdir(), "release-fragments-base-"));
+  process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+  copyReleaseFixtureTree(join(root, ".git"), join(dir, ".git"));
+  baseTemplate = { dir, sha };
+  return sha;
 }
 
 // ---------------------------------------------------------------------------

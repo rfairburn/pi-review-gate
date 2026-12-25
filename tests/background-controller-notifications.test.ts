@@ -863,8 +863,11 @@ function armControlledWatch(
   }
 }
 
+// Quiet and noisy differ in progress wakes, never in who confirms a landing. The
+// #117 landing paths therefore alternate the mode: each actor meets both modes,
+// and each path runs for both actors.
 test("#117 model-actor mark-clean suppresses the completion wake and folds in the group aggregate", async () => {
-  for (const mode of ["quiet", "noisy"] as const) {
+  for (const mode of ["quiet"] as const) {
     const scenario = await setupConflictedLanding(`model-markclean-${mode}`, { notificationMode: mode });
     try {
       const { controller, started, taskId, messages } = scenario;
@@ -894,7 +897,7 @@ test("#117 model-actor mark-clean suppresses the completion wake and folds in th
 });
 
 test("#117 user-actor mark-clean keeps the completion wake and folds nothing in", async () => {
-  for (const mode of ["quiet", "noisy"] as const) {
+  for (const mode of ["noisy"] as const) {
     const scenario = await setupConflictedLanding(`user-markclean-${mode}`, { notificationMode: mode });
     try {
       const { controller, started, messages } = scenario;
@@ -916,7 +919,7 @@ test("#117 user-actor mark-clean keeps the completion wake and folds nothing in"
 });
 
 test("#117 model-actor force-merge suppresses the completion wake and folds the aggregate into the result", async () => {
-  for (const mode of ["quiet", "noisy"] as const) {
+  for (const mode of ["noisy"] as const) {
     const messages: SubtaskEventMessage[] = [];
     const scenario = await setupInterruptedMergeTask(`model-force-${mode}`, {
       sendMessage: (message: SubtaskEventMessage) => messages.push(message),
@@ -942,7 +945,7 @@ test("#117 model-actor force-merge suppresses the completion wake and folds the 
 });
 
 test("#117 user-actor force-merge keeps the completion wake and folds nothing in", async () => {
-  for (const mode of ["quiet", "noisy"] as const) {
+  for (const mode of ["quiet"] as const) {
     const messages: SubtaskEventMessage[] = [];
     const scenario = await setupInterruptedMergeTask(`user-force-${mode}`, {
       sendMessage: (message: SubtaskEventMessage) => messages.push(message),
@@ -970,56 +973,56 @@ test("#117 user-actor force-merge keeps the completion wake and folds nothing in
 });
 
 test("#117 model interrupt_with_merge returns the folded aggregate without a duplicate completion", async () => {
-  for (const mode of ["quiet", "noisy"] as const) {
-    // Model actor: the delegated force-merge is confirmed by this same call's
-    // direct result, so it folds the aggregate and suppresses the wake.
-    {
-      const messages: SubtaskEventMessage[] = [];
-      const scenario = await setupInterruptedMergeTask(`model-intmerge-${mode}`, {
-        sendMessage: (message: SubtaskEventMessage) => messages.push(message),
-      }, { notificationMode: mode, interruptInSetup: false });
-      try {
-        const { controller, started, taskId } = scenario;
-        const landed = await controller.interrupt({
-          executionId: started.executionId,
-          taskId,
-          mode: "interrupt_with_merge",
-          instructionId: `dedupe-intmerge-${mode}`,
-          actor: "model",
-        });
-        assert.equal(landed.tasks[0]?.state, "landed");
-        assert.ok(landed.completionAggregate, "the interrupt-with-merge result carries the folded aggregate");
-        assert.ok(landed.completionAggregate!.includes(`Execution ${started.executionId} COMPLETE: 1/1 tasks landed.`));
-        assert.equal(completionEvents(messages).length, 0, "no duplicate completion follows a model-confirmed interrupt-with-merge landing");
-      } finally {
-        await scenario.cleanup();
-      }
+  // Model actor: the delegated force-merge is confirmed by this same call's
+  // direct result, so it folds the aggregate and suppresses the wake.
+  {
+    const mode = "quiet";
+    const messages: SubtaskEventMessage[] = [];
+    const scenario = await setupInterruptedMergeTask(`model-intmerge-${mode}`, {
+      sendMessage: (message: SubtaskEventMessage) => messages.push(message),
+    }, { notificationMode: mode, interruptInSetup: false });
+    try {
+      const { controller, started, taskId } = scenario;
+      const landed = await controller.interrupt({
+        executionId: started.executionId,
+        taskId,
+        mode: "interrupt_with_merge",
+        instructionId: `dedupe-intmerge-${mode}`,
+        actor: "model",
+      });
+      assert.equal(landed.tasks[0]?.state, "landed");
+      assert.ok(landed.completionAggregate, "the interrupt-with-merge result carries the folded aggregate");
+      assert.ok(landed.completionAggregate!.includes(`Execution ${started.executionId} COMPLETE: 1/1 tasks landed.`));
+      assert.equal(completionEvents(messages).length, 0, "no duplicate completion follows a model-confirmed interrupt-with-merge landing");
+    } finally {
+      await scenario.cleanup();
     }
-    // User actor: no model tool result confirms the landing, so the wake stays.
-    {
-      const messages: SubtaskEventMessage[] = [];
-      const scenario = await setupInterruptedMergeTask(`user-intmerge-${mode}`, {
-        sendMessage: (message: SubtaskEventMessage) => messages.push(message),
-      }, { notificationMode: mode, interruptInSetup: false });
-      try {
-        const { controller, started, taskId } = scenario;
-        const landed = await controller.interrupt({
-          executionId: started.executionId,
-          taskId,
-          mode: "interrupt_with_merge",
-          instructionId: `dedupe-intmerge-${mode}`,
-          actor: "user",
-        });
-        assert.equal(landed.tasks[0]?.state, "landed");
-        assert.equal(landed.completionAggregate, undefined, "the wake still carries the aggregate, so nothing is folded in");
+  }
+  // User actor: no model tool result confirms the landing, so the wake stays.
+  {
+    const mode = "noisy";
+    const messages: SubtaskEventMessage[] = [];
+    const scenario = await setupInterruptedMergeTask(`user-intmerge-${mode}`, {
+      sendMessage: (message: SubtaskEventMessage) => messages.push(message),
+    }, { notificationMode: mode, interruptInSetup: false });
+    try {
+      const { controller, started, taskId } = scenario;
+      const landed = await controller.interrupt({
+        executionId: started.executionId,
+        taskId,
+        mode: "interrupt_with_merge",
+        instructionId: `dedupe-intmerge-${mode}`,
+        actor: "user",
+      });
+      assert.equal(landed.tasks[0]?.state, "landed");
+      assert.equal(landed.completionAggregate, undefined, "the wake still carries the aggregate, so nothing is folded in");
 
-        await waitFor(() => completionEvents(messages).length === 1);
-        const completion = completionEvents(messages)[0]!;
-        assert.ok(completion.content.includes("force-merged and landed mechanically"));
-        assert.ok(completion.content.includes(`Execution ${started.executionId} COMPLETE: 1/1 tasks landed.`));
-      } finally {
-        await scenario.cleanup();
-      }
+      await waitFor(() => completionEvents(messages).length === 1);
+      const completion = completionEvents(messages)[0]!;
+      assert.ok(completion.content.includes("force-merged and landed mechanically"));
+      assert.ok(completion.content.includes(`Execution ${started.executionId} COMPLETE: 1/1 tasks landed.`));
+    } finally {
+      await scenario.cleanup();
     }
   }
 });

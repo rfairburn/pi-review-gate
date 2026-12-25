@@ -107,6 +107,7 @@ import {
   __test as reviewActivityTest,
 } from "../src/activation/review-activity";
 import { terminalInputModesAgree } from "./helpers/session-host-input-mode-precondition";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Focused component tests for the independent owned-PTY instance lifecycle.
@@ -892,7 +893,7 @@ test("default native setup shares one owned Pi root without copying resources or
 
     harness.spawned[1]!.exitsOnSignal = "SIGTERM";
     await manager.shutdown({ graceMs: 30, killMs: 30 });
-    await manager.dispose();
+    await disposeInstanceManager(manager);
   } finally {
     cleanup(harness);
   }
@@ -971,7 +972,7 @@ test("fresh SessionSpawn launch removes inherited messages and stores exact star
     assert.equal(child.env[SESSION_HOST_TITLE_COLUMNS_ENV], "47");
     assert.equal(JSON.parse(child.env[SESSION_HOST_BOOTSTRAP_ENV] as string).instanceId, childId);
     assert.deepEqual(managerEnv, originalEnv, "per-child startup metadata never mutates the caller environment");
-    await manager.dispose();
+    await disposeInstanceManager(manager);
   } finally {
     cleanup(harness);
   }
@@ -999,7 +1000,7 @@ test("an initial request without a host payload namespace fails before any child
     assert.equal(harness.spawned.length, 0, "no child is spawned and no inline prompt fallback exists");
     assert.equal(registrar.entries.length, 1, "the registration existed only for the refused launch");
     assert.equal(registrar.entries[0]!.released, true, "the refused registration is released");
-    await manager.dispose();
+    await disposeInstanceManager(manager);
   } finally {
     cleanup(harness);
   }
@@ -1038,7 +1039,7 @@ test("child exit before startup consumption discards the owned startup payload",
       "the manager discards its exact unconsumed payload at confirmed child settlement");
     assert.equal(lstatSync(payloadDir, { throwIfNoEntry: false }), undefined,
       "the now-empty private namespace is released");
-    await manager.dispose();
+    await disposeInstanceManager(manager);
   } finally {
     cleanup(harness);
   }
@@ -1088,7 +1089,7 @@ test("parent Stop fences authenticated spawn requests until a positive idle-only
     assert.equal(harness.spawned.length, 1, "the harness callback is admitted only after the rejection");
 
     harness.spawned[0]!.emitExit(0);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     cleanup(harness);
   }
@@ -2963,7 +2964,7 @@ test("one InstanceManager graphics budget is shared across every owned terminal 
     if (manager) {
       for (const pty of harness.spawned) pty.exitsOnSignal = "SIGTERM";
       await manager.shutdown({ graceMs: 30, killMs: 30 });
-      await manager.dispose();
+      await disposeInstanceManager(manager);
     }
     cleanup(harness);
   }
@@ -5169,7 +5170,7 @@ test("an unresolved stop closes the raw Pi input seam for both write sources whi
     await until(() => row.entry.released, "the confirmed exit released the registration");
     assert.equal(row.pty.writes.length, writesBefore, "the row received nothing after the stop began");
     assert.throws(() => harness.manager.write(row.id, "after-exit"), /not accepting input/);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -5257,7 +5258,7 @@ test("a captured OSC 52 copy needs a recipient: no input delivers nothing, and s
     row.pty.emitExit(0);
     await emitCopy(harness, row, "copy after exit");
     assert.equal(harness.ownerCopies.length, 2, "an exited row delivers nothing");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -5901,7 +5902,7 @@ test("a host-captured Pi copy reaches exactly the viewer whose input the row las
     await emitCopy(harness, row, "after exit");
     assert.equal(a.receipts.length, 2, "an exited row delivers nothing at all");
     assert.equal(routed.length, 1);
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }

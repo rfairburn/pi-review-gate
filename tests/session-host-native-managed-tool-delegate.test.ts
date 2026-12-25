@@ -71,6 +71,7 @@ import type { ExecutorPoolScheduler } from "../src/execution/executor-pool";
 import { createState } from "../src/state";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { EMPTY_ASSOCIATIONS, FixtureAdmission, SUBTASK_TOOL_NAMES, managedToolFixture, queuedTask } from "./managed-tool-fixtures";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 const UUID_B = "1d6f2b9e-3c4a-4e5f-9a0b-1c2d3e4f5a6b";
 const UUID_C = "8e7d6c5b-4a39-4281-b7c6-d5e4f3a2b1c0";
@@ -1265,7 +1266,7 @@ test("through the real InstanceManager lane, only the proved row's own manager i
     assert.equal(host.handlerCalls.length, handled + 2, "only the proved Start and Watch reached the handler");
     assert.equal(host.groupCount(), 2, "the revoked lane created no further work");
   } finally {
-    await manager.dispose();
+    await disposeInstanceManager(manager);
     await host.dispose();
     rmSync(root, { recursive: true, force: true });
   }

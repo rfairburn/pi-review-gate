@@ -22,6 +22,7 @@ import {
 import { isNativeConversationId } from "../src/session-host/native-conversation";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
 import type { NativeHookSourceHandlers } from "../src/session-host/broker";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Focused component coverage for the private native restart-restoration identity
@@ -211,7 +212,7 @@ async function withHarness(label: string, body: (harness: Harness) => Promise<vo
   try {
     await body(harness);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 }

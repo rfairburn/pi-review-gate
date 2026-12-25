@@ -39,6 +39,7 @@ test("real policy: opening fresh state is inert; initialization publishes a sing
 test("real policy: sidebar preferences publish privately and reopen without creating identity", (t) => {
 	const fixture = createAgentDirFixture(t);
 	const permissions = createPeerStatePermissionPolicy();
+	assert.equal(permissions.replaceExistingFile, undefined, "production never stands in for the native replacement");
 	const open = () => {
 		const store = openPeerPreferencesStoreWithPermissions({ agentDir: fixture.agentDir, permissions });
 		t.after(() => store.close());

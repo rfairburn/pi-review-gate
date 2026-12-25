@@ -745,13 +745,22 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
   /** The source object store and object format; the store is a read-only alternate. */
   function readSourceInfo(): Promise<SourceInfo> {
     return (sourceInfo ??= (async (): Promise<SourceInfo> => {
-      const [objects, format, info, index, dir] = await Promise.all([
-        sourceProbe(["rev-parse", "--git-path", "objects"]),
-        sourceProbe(["rev-parse", "--show-object-format"]),
-        sourceProbe(["rev-parse", "--git-path", "info/attributes"]),
-        sourceProbe(["rev-parse", "--git-path", "index"]),
-        sourceProbe(["rev-parse", "--absolute-git-dir"]),
-      ]);
+      // One process answers all five questions; a path that contains a line
+      // break, or a Git that cannot answer one of them, gets separate probes.
+      const combined = await sourceProbe(["rev-parse", "--git-path", "objects", "--show-object-format",
+        "--git-path", "info/attributes", "--git-path", "index", "--absolute-git-dir"]);
+      const lines = combined.ok ? combined.stdout.toString("utf8").replace(/\r?\n$/, "").split(/\r?\n/) : [];
+      const answers = lines.length === 5
+        ? lines.map((line): CommandResult => ({ ...combined, stdout: Buffer.from(line, "utf8") }))
+        : undefined;
+      const [objects, format, info, index, dir] = answers as [CommandResult, CommandResult, CommandResult, CommandResult, CommandResult] | undefined
+        ?? await Promise.all([
+          sourceProbe(["rev-parse", "--git-path", "objects"]),
+          sourceProbe(["rev-parse", "--show-object-format"]),
+          sourceProbe(["rev-parse", "--git-path", "info/attributes"]),
+          sourceProbe(["rev-parse", "--git-path", "index"]),
+          sourceProbe(["rev-parse", "--absolute-git-dir"]),
+        ]);
       const gitPath = (result: CommandResult): string | null => {
         const path = result.ok ? result.stdout.toString("utf8").replace(/\r?\n$/, "") : "";
         return path === "" ? null : isAbsolute(path) ? path : join(options.sourceRoot, path);

@@ -78,6 +78,7 @@ import {
   readNativeStatusSupport,
 } from "../src/session-host/native-status";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /* ------------------------------------------------------------------------- *
  * The shared applicability contract
@@ -383,7 +384,7 @@ test("only a live hosted run offers a status seam, and it is bound to that row's
     // the legacy unknown path, not an inferred not-applicable.
     assert.equal(Object.prototype.hasOwnProperty.call(viewOf(harness, rowId), "statusSupport"), false);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -430,7 +431,7 @@ test("an accepted observation reaches the row through the shared sink and never 
     assert.equal(idle.activeTasks, null, "no background zero is invented to force an idle reading");
     assert.equal(idle.activeShells, null);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -475,7 +476,7 @@ test("a malformed observation changes nothing, and a refused category never beco
     assert.deepEqual(held.statusSupport, { shells: "unsupported" });
     assert.equal(held.busy, true, "the rest of the snapshot still landed");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -509,7 +510,7 @@ test("an observer failure clears observed values to unknown and keeps the row's 
     // observation, so it survives.
     assert.deepEqual(cleared.statusSupport, { tasks: "supported", shells: "unsupported", input: "unsupported" });
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -577,7 +578,7 @@ test("an accepted invalidation retires its capture generation so late callbacks 
     assert.equal(clearedAgain.activeTasks, null);
     assert.ok(harness.manager.nativeStatusCapture(rowId), "the live row can still arm a fresh capture");
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -648,7 +649,7 @@ test("a stopping hosted row refuses observer data and keeps requiring an explici
     assert.equal(after.busy, false);
     assert.equal(after.backgroundTasks, null);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -688,7 +689,7 @@ test("the Pi status path is unchanged and never gains an applicability field", a
     assert.equal(disconnected.activeTasks, null);
     assert.equal(harness.manager.nativeStatusCapture(piId), undefined);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
@@ -1230,7 +1231,7 @@ test("a throwing fresh spawn retires its exact armed status, MCP, and review reg
     assert.deepEqual(failedLaunch.publishes, []);
     assert.equal(harness.manager.readNativeConversationIdentity(failedId)?.claudeAttachLaunchId, undefined);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     for (const fresh of freshBrokers) await fresh.dispose();
     await harness.broker.dispose();
     rmSync(harness.root, { recursive: true, force: true });

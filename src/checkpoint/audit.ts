@@ -29,6 +29,18 @@ export function isMalformedRootGitConfigDiagnostic(root: string, stderr: string)
   return match !== null && resolve(root, match[1]!) === join(root, ".git", "config");
 }
 
+/**
+ * The three locations one combined `rev-parse` printed, one per line. Undefined
+ * unless there are exactly three: a path that itself contains a line break, or a
+ * partial answer, is left to the separate probes.
+ */
+function combinedLocations(out: GitRunOutput): { toplevel: string; gitDir: string; index: string } | undefined {
+  if (out.code !== 0) return undefined;
+  const lines = out.stdout.toString("utf8").replace(/\r?\n$/u, "").split(/\r?\n/u);
+  const [toplevel, gitDir, index] = lines.map((line) => line.trim());
+  return lines.length === 3 && toplevel && gitDir && index ? { toplevel, gitDir, index } : undefined;
+}
+
 export async function resolveRepo(
   gitPath: string,
   root: string,
@@ -36,8 +48,16 @@ export async function resolveRepo(
 ): Promise<GitCheckpointResult<ResolvedRepo>> {
   const rootAbs = resolve(root);
   let out: GitRunOutput;
+  let combined: ReturnType<typeof combinedLocations>;
   try {
-    out = await runGit(gitPath, rootAbs, ["rev-parse", "--show-toplevel"], spec);
+    // One process answers all three questions. Every checkpoint operation
+    // resolves its repository several times, and on Windows each launch costs
+    // far more than the lookup.
+    out = await runGit(gitPath, rootAbs, ["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-path", "index"], spec);
+    combined = combinedLocations(out);
+    if (combined === undefined && out.stdout.length > 0) {
+      out = await runGit(gitPath, rootAbs, ["rev-parse", "--show-toplevel"], spec);
+    }
   } catch (error) {
     return resultFromError(error);
   }
@@ -55,7 +75,7 @@ export async function resolveRepo(
   // (e.g. /var → /private/var on macOS) while git reports resolved paths.
   const [rootReal, toplevelReal] = await Promise.all([
     realpath(rootAbs).catch(() => rootAbs),
-    realpath(resolve(out.stdout.toString("utf8").trim())).catch((error: unknown) => {
+    realpath(resolve(combined?.toplevel ?? out.stdout.toString("utf8").trim())).catch((error: unknown) => {
       throw new GitCheckpointError(`cannot resolve repository top level: ${messageOf(error)}`, "git_failed");
     }),
   ]);
@@ -64,6 +84,12 @@ export async function resolveRepo(
       status: "unsupported",
       reason: "not_repository_root",
       detail: `capture root ${rootAbs} is not the repository top level ${toplevelReal}`,
+    };
+  }
+  if (combined !== undefined) {
+    return {
+      status: "ok",
+      value: { root: rootAbs, gitDir: resolve(combined.gitDir), liveIndexPath: resolve(rootAbs, combined.index) },
     };
   }
   let gitDirOut: GitRunOutput;

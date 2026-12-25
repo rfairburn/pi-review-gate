@@ -417,9 +417,10 @@ jobs:
       - name: Protected peer state and native ACL storage (not terminal UI readiness)
         timeout-minutes: 8
         run: node --test --test-concurrency=1 --test-timeout=120000 dist-test/tests/session-host-peer-state-permissions-windows-native.test.js dist-test/tests/session-host-network-peer-state-default.test.js dist-test/tests/session-host-storage-protection-windows-native.test.js
-      # Issue #833: the coordinator's injected protection policies now delegate
-      # to the genuine Windows platform policy on native runs. These anchored
-      # representative cases are the bounded native proof for that delegation:
+      # Issue #833: these anchored cases run the coordinator under the genuine
+      # Windows platform policy, through the injected recording wrapper or, in the
+      # product-default case, with nothing injected. The file's other cases check
+      # only object types on Windows. The cases are the product default policy,
       # fresh-sidebar defaults with a settings save and no identity, saved
       # hosting whose identity is missing at startup, a first-save protection
       # refusal that publishes nothing, the two shared-parent refusals (the
@@ -438,6 +439,7 @@ jobs:
         run: >-
           node --test --test-concurrency=1 --test-timeout=120000
           --test-name-pattern="^a fresh sidebar reads honest defaults, creates nothing, and saves settings without an identity$"
+          --test-name-pattern="^the product default platform policy supports saved settings and an explicit identity$"
           --test-name-pattern="^saved hosting never regenerates a missing identity at startup$"
           --test-name-pattern="^a first-save protection failure leaves no document and creates no trust$"
           --test-name-pattern="^a detected parent protection refusal closes the remote review opt-in before publication$"
@@ -446,8 +448,9 @@ jobs:
           --test-name-pattern="^a late state-directory receipt refusal closes the remote review opt-in without publishing$"
           dist-test/tests/session-host-network-peer-coordinator.test.js
       # Issue #833 continued: five more coordinator fixtures now inject the
-      # same shared recording protection policy. On Windows every mandatory
-      # protection operation runs the genuine native platform policy first,
+      # same shared recording protection policy. In the one case scheduled here,
+      # and only there, every mandatory protection operation on Windows runs the
+      # genuine native platform policy first,
       # and only then does the wrapper record the call or inject the test's
       # refusal with the same error; off Windows the fixture stays the
       # existing real POSIX policy. Their old class (c) entries assumed the
@@ -457,8 +460,8 @@ jobs:
       # representative per file is the bounded native proof that both
       # coordinator sides' protected settings and peer state run under real
       # Windows ACLs. The rest of each file stays in the Linux full suite.
-      # Anchors keep each title exact. The routing-toggle representative runs
-      # with that file's other native cases in the session host alpha matrix.
+      # Anchors keep each title exact, and \x23 spells the number sign in
+      # the routing-toggle title so no filter here carries a bare '#'.
       - name: Peer coordinator native create under native protection policy (one case)
         timeout-minutes: 8
         run: >-
@@ -483,9 +486,26 @@ jobs:
           node --test --test-concurrency=1 --test-timeout=120000
           --test-name-pattern="^the content controller is inert until selected and never reopens a stream on a repeated selection$"
           dist-test/tests/session-host-network-selected-content-coordinator.test.js
-      # Issue #833: these twenty preference store cases inject the same shared
-      # recording policy, so every protection operation runs the genuine Windows
-      # platform policy, and the first-byte case also proves the saved file and
+      # Only the routing-toggle case proves native protection. The five stale
+      # roster cases (issue 1284) check recovery over real loopback TLS and
+      # use the policy that starts no process.
+      - name: Peer routing toggles under native protection policy, and stale roster recovery (six cases)
+        timeout-minutes: 8
+        run: >-
+          node --test --test-concurrency=1 --test-timeout=120000
+          --test-name-pattern="^the three \x23788 routing toggles default Off, round-trip through their commands, and persist across a reopen$"
+          --test-name-pattern="^relayed rosters that go stale after the origin reconnects recover on both spokes$"
+          --test-name-pattern="^relayed rosters recover when only the unadvertised link of the relay reconnects$"
+          --test-name-pattern="^a relayed roster replacement with no hello answer is retried and then recovers$"
+          --test-name-pattern="^a waiting relayed roster retry ends when the relay withdraws the host$"
+          --test-name-pattern="^a direct roster that goes stale on an open connection recovers unless access was refused$"
+          dist-test/tests/session-host-peer-routing.test.js
+      # Issue #833: these twenty preference store cases run natively. The
+      # absent-document, first-byte, dedicated-directory, failed-first-write,
+      # failed-replacement, symlinked-document and inter-session opt-in cases run
+      # the genuine Windows platform policy for every protection operation. The
+      # others are about the document's contents and check only object types there
+      # (issue 1182). The first-byte case also proves the saved file and
       # directory from their real security descriptors. The dedicated-directory
       # case proves its Windows refusals natively: a real protected store
       # missing only its document refuses with the document as the sole gap
@@ -494,11 +514,11 @@ jobs:
       # write-data grant through the fixed system icacls on the exact
       # preferences directory, classified as unsafe permissions by the real
       # native proof, removed and proven restored afterwards, because a chmod
-      # cannot change a Windows DACL. The three data-refusal cases seed one
-      # genuinely protected private fixture on Windows, replace only its bytes
-      # per scenario, and require the recorded native checks to pass before the
-      # parse refusal, so the refusal is proven to come from the document
-      # itself and not from missing privacy. The symlinked-document case
+      # cannot change a Windows DACL. The three data-refusal cases seed
+      # genuinely protected private fixtures on Windows and require the recorded
+      # checks to pass before the parse refusal, so the refusal comes from the
+      # document itself and not from missing privacy; the inter-session case makes
+      # those checks natively. The symlinked-document case
       # publishes through the real protected store, plants a real file link,
       # and requires the refusal's own diagnostic to name the linked document,
       # so an unrelated permission error cannot pass; only the exact local
@@ -1376,6 +1396,21 @@ jobs:
           node --test
           --test-name-pattern="^worker lifecycle rejection while the task-start manifest write is held is owned before the intervening await$"
           dist-test/tests/wave-controller-early-rejection.test.js
+      # #1182: one ordinary wave with native Git, worktrees and cleanup.
+      - name: Windows ordinary wave (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^an ordinary wave bounds concurrency, refills slots, integrates in declared order, and leaves the source alone$"
+          dist-test/tests/wave-controller.test.js
+      # #1182: outside-only operations through the real hosted hook relay.
+      - name: Windows Claude outside-only operation eligibility (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^#754 workspace: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not$"
+          --test-name-pattern="^#754 Tools only: outside-only operations are reviewed with operation and target, initially and after a pass; reads alone are not$"
+          dist-test/tests/session-host-native-claude-eligibility.test.js
       # #833: the web-network DDGS fixture compares process.platform, and on
       # win32 it admits its POSIX fake Python through the host Node executable
       # at the CommonJS spawn seam, so the real child's packaged-bridge argv,
@@ -3134,10 +3169,9 @@ jobs:
       # The case now loses the exact channel that attempt is riding (required to be
       # exactly one, proven open before the loss and genuinely closed after) while
       # the owner keeps listening, so the next automatic attempt reconnects on its
-      # own with no second re-enable, and it omits both injected recording
-      # policies on Windows only, so the coordinator runs its own uninjected
-      # production default policy, which enforces the genuine native Windows
-      # ACL policy over both sides' settings and trust stores. The endpoint,
+      # own with no second re-enable. Its injected policies check only object
+      # types on Windows (issue 1182); the product default policy has its own case
+      # in the peer coordinator step. The endpoint,
       # pin, owner run, TLS, both human consents, every original assertion, and
       # the POSIX listener-stop loss are unchanged. The second scheduled case
       # poisons the owner's protected settings after publication through the

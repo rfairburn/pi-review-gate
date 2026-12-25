@@ -3117,8 +3117,8 @@ for (const platform of ["linux", "win32"] as const) {
   test(`#790 ${platform}: a fork is a /branch only right after the bound conversation's own resume end`, async () => {
     const now = 1_000_000;
     instancesTest.setNativeMcpClearClockForTests(() => now);
-    const end = { reason: "resume", relayStartedAtMs: now - 10 };
-    const start = { session_id: UUID_D, relayStartedAtMs: now };
+    const end = { reason: "resume", prompt_id: "branch-command", relayStartedAtMs: now - 10 };
+    const start = { session_id: UUID_D, prompt_id: "branch-command", relayStartedAtMs: now };
     const cases: Array<[string, boolean, object | undefined, object]> = [
       ["the /branch pair", true, end, start],
       ["no end", false, undefined, start],
@@ -3130,8 +3130,14 @@ for (const platform of ["linux", "win32"] as const) {
       ["an unstamped start", false, end, { ...start, relayStartedAtMs: undefined }],
       ["a start older than the end", false, end, { ...start, relayStartedAtMs: now - 11 }],
       ["a start from the future", false, end, { ...start, relayStartedAtMs: now + 1 }],
+      // An end whose own start never came must not admit another conversation's fork.
+      ["another command's fork", false, end, { ...start, prompt_id: "other-command" }],
+      ["a fork naming no command", false, end, { ...start, prompt_id: undefined }],
+      ["an end and a fork both naming no command", false, { ...end, prompt_id: undefined }, { ...start, prompt_id: undefined }],
+      ["a fresh start long after the end", false, { ...end, relayStartedAtMs: now - 31_000 }, start],
       ["a stale start", false, { ...end, relayStartedAtMs: now - 60_000 }, { ...start, relayStartedAtMs: now - 40_000 }],
       ["the ended conversation itself", false, end, { ...start, session_id: UUID_B }],
+      ["the ended conversation in the other case", false, end, { ...start, session_id: UUID_B.toUpperCase() }],
       ["another workspace", false, end, { ...start, cwd: tmpdir() }],
     ];
     try {
@@ -3154,11 +3160,51 @@ for (const platform of ["linux", "win32"] as const) {
           else await assertRefused(callWith(source, "toolu_fork"), label);
         }, platform, false);
       }
+      // One end admits one branch: a background copy's fork neither uses it up nor follows it.
+      await withWitnessRow(`branch-competing-${platform}`, async (harness, row) => {
+        row.start(UUID_B, "startup");
+        const handlers = harness.hookHandlers.get(row.id)!;
+        const fork = (session_id: string, prompt_id: string): void => handlers.onEvent(hook({
+          hook_event_name: "SessionStart", source: "fork", session_id, prompt_id, relayStartedAtMs: now,
+          cwd: harness.workspace, transcript_path: pathOf(harness, session_id) }));
+        handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: UUID_B, ...end }));
+        fork(UUID_E, "fork-command");
+        assert.notEqual(row.current(), UUID_E, "the copy is not the row's conversation");
+        fork(UUID_D, "branch-command");
+        assert.equal(row.current(), UUID_D, "the branch still is");
+        fork(UUID_E, "branch-command");
+        await settle();
+        assert.equal(row.current(), UUID_D, "and the used end admits no second fork");
+      }, platform, false);
     } finally {
       instancesTest.setNativeMcpClearClockForTests(undefined);
     }
   });
 }
+
+test("#790 win32: a /branch keeps the replay veto on successors refused before the transcript was bound", async () => {
+  const now = 1_000_000;
+  instancesTest.setNativeMcpClearClockForTests(() => now);
+  try {
+    await withWitnessRow("branch-unpinned-seen", async (harness, row) => {
+      row.start(UUID_B, "startup", null);
+      row.start(UUID_D, "fork"); // No bound transcript yet: refused, and remembered.
+      const handlers = harness.hookHandlers.get(row.id)!;
+      const pair = (from: string, to: string): void => {
+        handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: from, reason: "resume", prompt_id: "p", relayStartedAtMs: now }));
+        handlers.onEvent(hook({ hook_event_name: "SessionStart", source: "fork", session_id: to, prompt_id: "p", relayStartedAtMs: now,
+          cwd: harness.workspace, transcript_path: pathOf(harness, to) }));
+      };
+      pair(UUID_B, UUID_D);
+      assert.notEqual(row.current(), UUID_D, "the remembered successor stays refused");
+      row.start(UUID_B, "resume");
+      pair(UUID_B, UUID_E);
+      assert.equal(row.current(), UUID_E, "positive control: a new successor is admitted");
+    });
+  } finally {
+    instancesTest.setNativeMcpClearClockForTests(undefined);
+  }
+});
 
 test("#839 the real Claude observer: hooks of an earlier activation, first seen after a quick /resume back, never reach the delegate", async () => {
   await withHarness("resume-back-real-observer", async (harness) => {

@@ -101,9 +101,9 @@
  *   start one. So that idle claim stands from the end through its paired start. It
  *   is never made over a running, unknown, or stopped-on-input foreground, and any
  *   root work or possible question before the start ends it, input none included.
- *   `/branch` sends that same end and then a `SessionStart(source: fork)`, and is
- *   treated the same. A `fork` with no such end is an Agents-view move, whose turn may
- *   still be running, so it carries nothing.
+ *   `/branch` sends that same end and then a `SessionStart(source: fork)` under the
+ *   same prompt id, and is treated the same. Any other `fork` is an Agents-view move or
+ *   a background copy, whose turn may still be running, so it carries nothing.
  * - A question request also terminates when the source shows its OWN persisted
  *   `tool_result` for that exact `tool_use_id` — the shape a declined or
  *   cancelled question leaves behind when no `Post*` hook ever arrived. That
@@ -507,6 +507,8 @@ export class NativeClaudeStatusReducer {
   #scopeClosed = false;
   /** True from an idle `/resume` or `/branch` end until its start, or until work shows that start was lost. */
   #resumeHeld = false;
+  /** The prompt id of the command that end belonged to, which a `/branch` start repeats. */
+  #resumeHeldPromptId: string | null = null;
   /**
    * Which lane last established the current foreground claim. `observed` means
    * this run's own lifecycle lane or the host's own launch of it (including a
@@ -661,9 +663,10 @@ export class NativeClaudeStatusReducer {
   /**
    * True only while the published `busy: false` is a genuine IDLE claim: a
    * source-read terminal record, a corroborated fresh start, the host's own launch
-   * baseline, or any of those carried across a `/resume` or `/branch`. A `false` published because a question request stands is a
-   * turn paused on a human, not a conversation at rest, and a caller watching for
-   * what can contradict an idle claim must not treat it as one.
+   * baseline, or any of those carried across a `/resume` or `/branch`. A `false`
+   * published because a question request stands is a turn paused on a human, not a
+   * conversation at rest, and a caller watching for what can contradict an idle claim
+   * must not treat it as one.
    */
   idleForegroundPublished(): boolean {
     return this.#busy === false;
@@ -1022,7 +1025,7 @@ export class NativeClaudeStatusReducer {
     const sessionId = readToken(event.session_id);
 
     if (hookEventName === "SessionStart") {
-      return this.#reduceSessionStart(sessionId, scope, event.source, compaction, predatesStart);
+      return this.#reduceSessionStart(sessionId, scope, event.source, readToken(event.prompt_id), compaction, predatesStart);
     }
     this.releaseResumeIdle(event);
 
@@ -1095,7 +1098,7 @@ export class NativeClaudeStatusReducer {
 
     switch (hookEventName) {
       case "SessionEnd":
-        return this.#reduceSessionEnd(scope, event.reason);
+        return this.#reduceSessionEnd(scope, event.reason, promptId);
       case "UserPromptSubmit":
         return this.#reduceUserPromptSubmit(scope, promptId);
       case "Stop":
@@ -1136,6 +1139,7 @@ export class NativeClaudeStatusReducer {
     sessionId: string | null,
     scope: ObservedScope,
     source: unknown,
+    promptId: string | null,
     compaction: CompactStartEvidence,
     predatesStart: boolean,
   ): NativeClaudeReduceResult {
@@ -1171,7 +1175,7 @@ export class NativeClaudeStatusReducer {
     // end's relay can lose the race to this start, which then finds the same idle claim
     // still standing on the conversation it replaces.
     const switched = readToken(source) === RESUME ? this.#scopeClosed || !sameScope
-      : readToken(source) === FORK && this.#resumeHeld;
+      : readToken(source) === FORK && this.#resumeHeld && promptId !== null && promptId === this.#resumeHeldPromptId;
     const resumedIdle = sessionId !== null && switched && !predatesStart && this.#idleWithNothingPending();
     const sameCompactScope = sameScope && readToken(source) === "compact" && compaction !== "none";
     const carryForeground = sameCompactScope && compaction === "proved-auto"
@@ -1237,7 +1241,7 @@ export class NativeClaudeStatusReducer {
    * its paired start arrives. The claim is about this process, not about either
    * conversation's transcript, so losing one of those files does not withdraw it.
    */
-  #reduceSessionEnd(scope: ObservedScope, reason: unknown): NativeClaudeReduceResult {
+  #reduceSessionEnd(scope: ObservedScope, reason: unknown, promptId: string | null): NativeClaudeReduceResult {
     if (scope === "subagent") return { outcome: "ignored", reason: "subagent-scope" };
     const idle = readToken(reason) === RESUME && this.#idleWithNothingPending();
     this.#clearObservations();
@@ -1248,6 +1252,7 @@ export class NativeClaudeStatusReducer {
       this.#foregroundOrigin = "observed";
       this.#scopeFullyObserved = true;
       this.#resumeHeld = true;
+      this.#resumeHeldPromptId = promptId;
     }
     return { outcome: "applied", reason: "scope-ended", snapshot: this.snapshot() };
   }
@@ -1764,6 +1769,7 @@ export class NativeClaudeStatusReducer {
     this.#freshStartPending = false;
     this.#startupVouched = false;
     this.#resumeHeld = false;
+    this.#resumeHeldPromptId = null;
     this.#clearTurnToolState();
     this.#openQuestions.clear();
     this.#closedRequests = [];

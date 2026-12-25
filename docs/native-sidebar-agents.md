@@ -792,13 +792,15 @@ Genuine holes in the ledger withdraw exactly as described below.
   to the finishing turn; newer work after that terminal boundary can withdraw
   its Ready claim.
 - **`/resume` or `/branch` typed in a live row** ends one conversation and starts
-  another in the same Claude process. If the agent was `idle` with input `none`, both stay that way
-  across the switch, before any new prompt. If it was running, waiting, or `unknown`,
-  the switch does not make it idle, and the agent stays `unknown` until the next
-  prompt or turn end proves otherwise. The resumed history is never read as current
-  activity. If Claude's start notice for the new conversation is lost, the next
-  prompt, root tool use, turn end, or question the host sees ends the claim. Agent
-  and input both become `unknown` and stay so until Claude reports another start.
+  another in the same Claude process. If the agent was `idle` with input `none`,
+  both stay that way across the switch, before any new prompt. If it was running,
+  waiting, or `unknown`, the switch does not make it idle, and the agent stays
+  `unknown` until the next prompt or turn end proves otherwise. The earlier history
+  is never read as current activity, and neither is the placeholder reply Claude
+  adds when it reopens a conversation that was interrupted. If Claude's start notice
+  for the new conversation is lost, the next prompt, root tool use, turn end, or
+  question the host sees ends the claim. Agent and input both become `unknown` and
+  stay so until Claude reports another start.
 - A transcript row belongs to the conversation its `sessionId` names. Claude also
   writes `session_id`, which keeps naming the session the process was launched with
   after `/resume`, `/clear`, or `/branch`. The host uses it only on a row that has no
@@ -1436,9 +1438,11 @@ change has no effect on existing work until the next of these three calls. An
 arrived. Recovery tools operate on work owned by that conversation;
 reusing a sidebar row does not transfer old handles. On a supported, proved
 Claude `/clear`, `/resume`, or `/branch`, the new conversation regains tool access
-without inheriting the old one's work. On Linux and macOS a fresh tool call needs its own matching
-hook from the current visit, including when you `/resume` back to a previous
-conversation. On other platforms the existing revisit window still applies:
+without inheriting the old one's work. If the host misses the hook that ends the old
+conversation, or gets it late, a `/branch` has no tools until the next `/resume` or
+`/clear`. On Linux and macOS a fresh tool call needs
+its own matching hook from the current visit, including when you `/resume` back to a
+previous conversation. On other platforms the existing revisit window still applies:
 after 15 seconds, a tool call needs a hook that started after both the window
 and the return, never a late-delivered one from the earlier visit.
 On an owned Codex row, an in-session `/new`, `/resume`, or `/fork` keeps tool

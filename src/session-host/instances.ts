@@ -3162,7 +3162,7 @@ interface ClaudeMcpContinuity {
 	readonly logicalIds: Map<string, string>;
 	promoting?: ClaudeMcpFork;
 	/** A real conversation end stops admission; transport stays available for a new start. */
-	end?: { readonly reason?: string; readonly relayAt?: number };
+	end?: { readonly reason?: string; readonly relayAt?: number; readonly promptId?: string };
 	startRelayAt?: number;
 	lastAttachInbox?: { readonly sessionId: string; readonly socketPath: string; readonly hookToken: string };
 	monitoringDaemon?: true;
@@ -9919,7 +9919,7 @@ async #ensureNativeReviewDirectoryAsync(
 			const stamp = event.relayStartedAtMs;
 			if (stamp !== undefined && state.startRelayAt !== undefined && stamp < state.startRelayAt) return false;
 			if (event.reason === "clear" && !lane.scope?.ended) this.#claudePeerClears.set(sessionId, randomUUID());
-			state.end = { reason: event.reason, relayAt: stamp };
+			state.end = { reason: event.reason, relayAt: stamp, promptId: event.prompt_id };
 			if (state.windows !== undefined) {
 				// #911 Windows: an end that keeps this owner for a later recovery still ends
 				// every pending continuation follow and its witness capture now, so a verdict
@@ -9941,20 +9941,30 @@ async #ensureNativeReviewDirectoryAsync(
 	}
 
 	/**
-	 * Claude reports two different things as a root `SessionStart(source=fork)`. An
-	 * Agents-view continuation moves the live conversation under a new id, with no
-	 * `SessionEnd`, and must prove that link before it takes over the owner. A `/branch`
-	 * (#790) first ends the bound conversation with `reason=resume`, exactly as
-	 * `/resume` does, and then starts a separate one, which gets the same fresh owner a
-	 * `/resume` gets. Only that recorded end tells them apart, so both relay stamps must
-	 * be present and show a recent start that followed it.
+	 * Claude reports several things as a root `SessionStart(source=fork)`. An Agents-view
+	 * continuation moves the live conversation under a new id, with no `SessionEnd`, and
+	 * must prove that link before it takes over the owner. A background copy is not this
+	 * row's conversation at all. A `/branch` (#790) first ends the bound conversation with
+	 * `reason=resume`, exactly as `/resume` does, and then starts a separate one, which
+	 * gets the same fresh owner a `/resume` gets.
+	 *
+	 * Both `/branch` hooks carry the prompt id of that one command, which ties the start
+	 * to this end: an end whose own start never came cannot admit another fork later.
+	 * Both relay stamps must also show a recent start soon after the end. Anything
+	 * missing leaves the fork an unproved continuation, so a `/branch` whose end is lost
+	 * or arrives late stays refused until the next `/resume` or `/clear`.
 	 */
 	#isClaudeBranchStart(state: ClaudeMcpContinuity, event: NativeHookEvent): boolean {
-		const endedAt = state.end?.reason === "resume" ? state.end.relayAt : undefined;
+		const end = state.end;
 		const startedAt = event.relayStartedAtMs;
+		if (end?.reason !== "resume" || end.relayAt === undefined || startedAt === undefined
+			|| end.promptId === undefined || event.prompt_id !== end.promptId
+			// A branch is always a new conversation, never one whose owner is remembered.
+			|| event.session_id === undefined || state.logicalIds.has(event.session_id)
+			|| event.session_id.toLowerCase() === state.providerId?.toLowerCase()) return false;
 		const now = nativeMcpClearNow();
-		return endedAt !== undefined && startedAt !== undefined
-			&& startedAt >= Math.max(endedAt, now - CLAUDE_MCP_MAX_HOOK_AGE_MS) && startedAt <= now;
+		return startedAt >= end.relayAt && startedAt - end.relayAt <= CLAUDE_MCP_MAX_HOOK_AGE_MS
+			&& startedAt >= now - CLAUDE_MCP_MAX_HOOK_AGE_MS && startedAt <= now;
 	}
 
 	async #followClaudeMcpContinuation(

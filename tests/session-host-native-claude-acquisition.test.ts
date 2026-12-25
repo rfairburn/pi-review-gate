@@ -218,7 +218,7 @@ function backgroundTasks(count: number): unknown[] {
 // root conversation. They carry the structural markers the controller is allowed
 // to judge (`type`, `isSidechain`, `agentId`, `sessionId`, and the presence of a
 // `message` object); their content is only there to prove nothing is read.
-function rootUserRow(): string {
+function rootUserRow(extra: Record<string, unknown> = {}): string {
   return jsonRow({
     type: "user",
     sessionId: SESSION,
@@ -226,6 +226,7 @@ function rootUserRow(): string {
     message: { role: "user", content: `next root prompt ${"n".repeat(64)}` },
     uuid: "root-user-row-1",
     timestamp: "2026-01-01T00:01:00.000Z",
+    ...extra,
   });
 }
 
@@ -877,6 +878,43 @@ test("#790 restoration: an in-pane /resume from a restored idle row stays idle, 
   assert.deepEqual(h.gaps, []);
   h.controller.dispose();
 });
+
+for (const [name, reply, idle] of [
+  // Observed in 2.1.358: reopening a conversation that ends in a user row appends this.
+  ["Claude's placeholder reply", { isApiErrorMessage: false, message: { role: "assistant", model: "<synthetic>" } }, true],
+  ["a synthetic API error", { isApiErrorMessage: true, message: { role: "assistant", model: "<synthetic>" } }, false],
+  ["an unmarked synthetic row", { message: { role: "assistant", model: "<synthetic>" } }, false],
+  ["a real model row", { isApiErrorMessage: false, message: { role: "assistant", model: "claude-opus-5-6" } }, false],
+] as const) {
+  test(`#790 ${name} after a /resume into an interrupted conversation ${idle ? "keeps" : "withdraws"} idle`, async () => {
+    const watches: NativeClaudeWatchHandlers[] = [];
+    const h = await createHarness({ watchFile: manualWatch(watches) });
+    const opens = observeOpens();
+    try {
+      h.controller.observeOwnedStartup();
+      h.hook("SessionStart", { source: "startup" });
+      const next = path.join(h.dir, "interrupted.jsonl");
+      const row = (extra: Record<string, unknown>) => jsonRow({ sessionId: OTHER_SESSION, isSidechain: false, ...extra });
+      await fs.writeFile(next, priorHistory() + row({ type: "user", promptId: "interrupted", rowSource: "harness",
+        message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } }), "utf8");
+      const other = { session_id: OTHER_SESSION, transcript_path: next, prompt_id: "resume-command" };
+      h.hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" });
+      h.hook("SessionStart", { ...other, source: "resume" });
+      await drainObservedReads(() => opens.of(next));
+      assert.equal(h.latest().busy, false);
+
+      const before = opens.of(next).length;
+      await fs.appendFile(next, row({ type: "assistant", ...reply }), "utf8");
+      readNow(watches);
+      assert.ok((await drainObservedReads(() => opens.of(next))) > before, "the new row was scanned");
+      assert.equal(h.latest().busy, idle ? false : null);
+      assert.equal(h.latest().pendingInput, false);
+    } finally {
+      opens.restore();
+      h.controller.dispose();
+    }
+  });
+}
 
 test("#790 relay order decides which /resume boundary is current", async () => {
   const workspace = await makeWorkspace();
@@ -10584,6 +10622,30 @@ test("#770 truncation at compact start cannot erase a scanned missed-prompt fenc
 test("#770 a reported truncation before compact start cannot erase a scanned missed-prompt fence", () =>
   assertMissedPromptFenceWithoutPreCompact("observed"),
 );
+
+for (const [promptId, carried] of [["opening", true], ["unreported", false]] as const) {
+  test(`#770 a prompt row scanned before PreCompact ${carried ? "is the running prompt's own, so compaction carries it" : "of another prompt still defeats the carry"}`, async () => {
+    const watches: NativeClaudeWatchHandlers[] = [];
+    const h = await createHarness({ watchFile: manualWatch(watches) });
+    const opens = observeOpens();
+    try {
+      h.controller.observeOwnedStartup();
+      h.hook("SessionStart", { source: "startup" });
+      h.hook("UserPromptSubmit", { prompt_id: "opening" });
+      await drainObservedReads(() => opens.of(h.transcript));
+      await h.append(rootUserRow({ promptId }));
+      const before = opens.of(h.transcript).length;
+      readNow(watches);
+      assert.ok((await drainObservedReads(() => opens.of(h.transcript))) > before, "the row was scanned first");
+      h.hook("PreCompact", { trigger: "auto", prompt_id: "opening" });
+      h.hook("SessionStart", { source: "compact", prompt_id: "opening" });
+      assert.equal(h.latest().busy, carried ? true : null);
+    } finally {
+      opens.restore();
+      h.controller.dispose();
+    }
+  });
+}
 
 async function assertMissedPromptFenceWithoutPreCompact(truncation: "none" | "unobserved" | "observed"): Promise<void> {
   const watches: NativeClaudeWatchHandlers[] = [];

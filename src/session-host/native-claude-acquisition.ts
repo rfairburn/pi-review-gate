@@ -631,6 +631,8 @@ interface WindowScan {
    * terminal pass and outranks any published claim wherever that row sits.
    */
   readonly newRootPromptWork: boolean;
+  /** A root prompt row other than the running prompt's own: one no hook reported here. */
+  readonly unreportedPromptWork: boolean;
   /** The queued prompt this window shows running after an interrupted turn, if any. */
   readonly queuedPromptId: string | null;
   /** The local command whose rows this window ended in, if any. */
@@ -4654,7 +4656,7 @@ export class NativeClaudeAcquisitionController {
           const decided = this.#applyWitness(armedFor, sessionId, [anchor]);
           if (decided !== null && decided.index === 0 && decided.verdict !== "ended") contradicts = false;
         }
-        if (scan.newRootPromptWork) this.#compactionPromptSeen = true;
+        if (scan.unreportedPromptWork) this.#compactionPromptSeen = true;
         if (contradicts && this.#interruptedTurn !== null && scan.queuedPromptId !== null
           && this.#reducer.noteInterruptSuperseded(this.#interruptedTurn.promptId, scan.queuedPromptId).outcome === "applied") {
           // Positively the queued prompt, not unexplained work: the row keeps running.
@@ -4804,6 +4806,7 @@ export class NativeClaudeAcquisitionController {
     const changes: PositionedMembershipChange[] = [];
     let foregroundWork = false;
     let newRootPromptWork = false;
+    let unreportedPromptWork = false;
     const interruptedTurn = this.#interruptedTurn;
     let localCommandSeen = interruptedTurn?.localCommandSeen === true;
     let newerPrompt: { readonly queuedId: string | null } | null = null;
@@ -4927,12 +4930,16 @@ export class NativeClaudeAcquisitionController {
         && recordStart >= this.#foregroundFloor;
       if (rootRow !== "none") {
         if (foreground) foregroundWork = true;
-        // Claude writes a prompt's row after its hook. When a compaction opens the turn,
-        // the matched scan reaches that row above the floor, though it is the very prompt
-        // already running (#770).
-        const runningPromptId = compaction === null ? null : this.#reducer.runningPromptId();
-        if (foreground && rootRow === "prompt"
-          && (runningPromptId === null || readToken(parsed.promptId) !== runningPromptId)) newRootPromptWork = true;
+        if (foreground && rootRow === "prompt") {
+          // Claude writes a prompt's row after its hook, so a scan can reach that row
+          // above the floor although it is the very prompt already running. Read as a
+          // newer one, before or after `PreCompact`, it would defeat the compaction
+          // match (#770). An armed terminal pass keeps its stricter rule.
+          const runningPromptId = this.#reducer.runningPromptId();
+          const reported = runningPromptId !== null && readToken(parsed.promptId) === runningPromptId;
+          if (!reported) unreportedPromptWork = true;
+          if (!reported || compaction === null) newRootPromptWork = true;
+        }
         // Append order is the only ordering fact a JSONL window carries: a row
         // that starts after the closing turn's own summary is newer work, a row
         // that starts before it belongs to the turn that summary closed.
@@ -4964,6 +4971,7 @@ export class NativeClaudeAcquisitionController {
       changes,
       foregroundWork,
       newRootPromptWork,
+      unreportedPromptWork,
       queuedPromptId: newerPrompt?.queuedId ?? null,
       localCommand,
       localCommandSeen,
@@ -5694,7 +5702,8 @@ function isExactCompactionRoot(row: Record<string, unknown>, sessionId: string |
  * row: the model produced something new. A `"prompt"` and a `"model"` row are the
  * two kinds of newer FOREGROUND work. `"signal"` is a row the conversation
  * carries forward without starting a turn of its own — the result of a tool call
- * already made, or a provider task notification or meta injection.
+ * already made, a provider task notification or meta injection, or the placeholder
+ * reply Claude writes when it reopens a conversation that ends in a user row.
  * A real tool-result row does not always carry the top-level `toolUseResult`
  * object, so the structured block inside `message.content` is what settles it:
  * without that check a completed tool call would be misread as a human typing a
@@ -5732,7 +5741,12 @@ function classifyRootTurnRow(
   const rowSession = readToken(parsed.sessionId) ?? readToken(parsed.session_id);
   if (rowSession !== null && sessionId !== null && rowSession !== sessionId) return "none";
   if (!isRecord(parsed.message)) return "none";
-  if (rowType === "assistant") return "model";
+  if (rowType === "assistant") {
+    // Reopening a conversation that ends in a user row, such as an interrupted one,
+    // makes Claude itself append a placeholder reply (#790). No model ran and no turn
+    // started. An API error is synthetic too, but it is a real turn's output.
+    return parsed.message.model === "<synthetic>" && parsed.isApiErrorMessage === false ? "signal" : "model";
+  }
   if (isRecord(parsed.toolUseResult)) return "signal";
   // The result of a call this conversation already made, in the shape that omits
   // the top-level `toolUseResult` object but keeps the structured `tool_result`

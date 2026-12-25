@@ -1400,8 +1400,8 @@ test("#790 a /resume or /branch never idles a row that was running, waiting, or 
       reducer.observeOwnedStartup();
       reducer.reduce(hook("SessionStart", { source: "startup" }));
       arrange(reducer);
-      if (!lostEnd) assert.equal(snapshotOf(reducer.reduce(hook("SessionEnd", { reason: "resume" }))).busy, null, name);
-      const start = snapshotOf(reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source })));
+      if (!lostEnd) assert.equal(snapshotOf(reducer.reduce(hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" }))).busy, null, name);
+      const start = snapshotOf(reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source, prompt_id: "resume-command" })));
       assert.deepEqual(start, { busy: null, pendingInput: false, activity: [] }, name);
     }
   }
@@ -1429,7 +1429,7 @@ test("#790 the idle claim held for a /resume start ends with any other boundary 
     const reducer = new NativeClaudeStatusReducer();
     reducer.observeOwnedStartup();
     reducer.reduce(hook("SessionStart", { source: "startup" }));
-    reducer.reduce(hook("SessionEnd", { reason: "resume" }));
+    reducer.reduce(hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" }));
     assert.deepEqual(reducer.snapshot(), IDLE);
     return reducer;
   };
@@ -1450,7 +1450,9 @@ test("#790 the idle claim held for a /resume start ends with any other boundary 
   for (const start of [
     { session_id: OTHER_SESSION, source: "startup" },
     { session_id: undefined, source: "resume" },
-    { session_id: undefined, source: "fork" },
+    { session_id: undefined, source: "fork", prompt_id: "resume-command" },
+    { session_id: OTHER_SESSION, source: "fork", prompt_id: "another-command" },
+    { session_id: OTHER_SESSION, source: "fork" },
   ]) {
     const reducer = held();
     reducer.reduce(hook("SessionStart", start));

@@ -988,8 +988,8 @@ const compactBoundary = compactRow({ type: "system", subtype: "compact_boundary"
  * order, the `/resume` command's own prompt id on both boundary hooks, and rows whose
  * `sessionId` is the resumed conversation while `session_id` stays the launch session.
  */
-for (const warm of [false, true]) {
-  test(`#790 an in-pane /resume ${warm ? "after a finished turn" : "before any prompt"} stays idle, and the next turn runs and settles`, async () => {
+function inPaneResumeCase(title: string, warm: boolean): void {
+  test(title, async () => {
     const harness = await makeHarness();
     try {
       const id = await harness.create("claude");
@@ -1074,6 +1074,8 @@ for (const warm of [false, true]) {
     }
   });
 }
+inPaneResumeCase("#790 an in-pane /resume before any prompt stays idle, and the next turn runs and settles", false);
+inPaneResumeCase("#790 an in-pane /resume after a finished turn stays idle, and the next turn runs and settles", true);
 
 async function claudeCompactionTurn(harness: Harness, idle: boolean, keyFirstPrompt = true) {
   const id = await harness.create("claude");
@@ -1114,12 +1116,10 @@ async function claudeCompactionTurn(harness: Harness, idle: boolean, keyFirstPro
   return { id, transcript, bootstrap, hook, start, pre, stop, finish, prompt };
 }
 
-// After an in-pane /resume the provider's rows keep the launch session in `session_id` (#790).
-for (const [idle, launchSession] of [[false, {}], [true, {}], [true, { session_id: OTHER_COMPACT_SESSION }]] as const) {
+function autoCompactionCase(title: string, idle: boolean, launchSession: Record<string, unknown> = {}): void {
   const summaryRow = compactRow({ ...compactSummary, ...launchSession });
   const boundaryRow = compactRow({ ...JSON.parse(compactBoundary) as object, ...launchSession });
-  test(`#770 auto-compaction preserves the observed ${idle ? "transcript-confirmed idle" : "running Read"} foreground${
-    "session_id" in launchSession ? " with an in-pane resumed conversation's row fields" : ""}`, async () => {
+  test(title, async () => {
     const harness = await makeHarness();
     try {
       const turn = await claudeCompactionTurn(harness, idle);
@@ -1176,14 +1176,16 @@ for (const [idle, launchSession] of [[false, {}], [true, {}], [true, { session_i
     }
   });
 }
+autoCompactionCase("#770 auto-compaction preserves the observed running Read foreground", false);
+autoCompactionCase("#770 auto-compaction preserves the observed transcript-confirmed idle foreground", true);
+// After an in-pane /resume the provider's rows keep the launch session in `session_id` (#790).
+autoCompactionCase("#770 auto-compaction preserves the observed transcript-confirmed idle foreground with an in-pane resumed conversation's row fields",
+  true, { session_id: OTHER_COMPACT_SESSION });
 
 // Claude writes the prompt's own row after its hook, so a compaction that opens the
 // turn finds that row above the position the hook recorded.
-for (const [label, rowPromptId, early] of [
-  ["before PreCompact", "opening", true], ["after PreCompact", "opening", false], ["of another prompt", "unreported", false],
-] as const) {
-  test(`#770 auto-compaction at the start of a turn, with a prompt row written ${label}, ${
-    rowPromptId === "opening" ? "keeps it running until it settles" : "still withdraws the turn"}`, async () => {
+function openingCompactionCase(title: string, rowPromptId: string, early: boolean): void {
+  test(title, async () => {
     const harness = await makeHarness();
     try {
       const turn = await claudeCompactionTurn(harness, true);
@@ -1212,6 +1214,9 @@ for (const [label, rowPromptId, early] of [
     }
   });
 }
+openingCompactionCase("#770 auto-compaction at the start of a turn, with a prompt row written before PreCompact, keeps it running until it settles", "opening", true);
+openingCompactionCase("#770 auto-compaction at the start of a turn, with a prompt row written after PreCompact, keeps it running until it settles", "opening", false);
+openingCompactionCase("#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn", "unreported", false);
 
 test("#770 a persisted Stop summary cannot finish an uncorroborated compact carry", async (t) => {
   for (const journal of ["", compactBoundary]) {

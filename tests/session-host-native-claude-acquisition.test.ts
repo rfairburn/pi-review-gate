@@ -431,18 +431,6 @@ async function replaceTranscript(h: Harness, contents: string): Promise<void> {
   }
 }
 
-/** Windows refuses to rename over a file while a reader briefly holds it open. */
-async function renameOver(from: string, to: string): Promise<void> {
-  for (const deadline = Date.now() + 2_000; ;) {
-    try {
-      return await fs.rename(from, to);
-    } catch (error) {
-      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM" || Date.now() > deadline) throw error;
-      await settle(5);
-    }
-  }
-}
-
 /** Start one owned turn: root SessionStart then the accepted root prompt. */
 async function beginTurn(h: Harness, promptId = "prompt-1"): Promise<void> {
   h.hook("SessionStart");
@@ -891,14 +879,8 @@ test("#790 restoration: an in-pane /resume from a restored idle row stays idle, 
   h.controller.dispose();
 });
 
-for (const [name, reply, idle] of [
-  // Observed in 2.1.358: reopening a conversation that ends in a user row appends this.
-  ["Claude's placeholder reply", { isApiErrorMessage: false, message: { role: "assistant", model: "<synthetic>" } }, true],
-  ["a synthetic API error", { isApiErrorMessage: true, message: { role: "assistant", model: "<synthetic>" } }, false],
-  ["an unmarked synthetic row", { message: { role: "assistant", model: "<synthetic>" } }, false],
-  ["a real model row", { isApiErrorMessage: false, message: { role: "assistant", model: "claude-opus-5-6" } }, false],
-] as const) {
-  test(`#790 ${name} after a /resume into an interrupted conversation ${idle ? "keeps" : "withdraws"} idle`, async () => {
+function placeholderReplyCase(title: string, reply: Record<string, unknown>, idle: boolean): void {
+  test(title, async () => {
     const watches: NativeClaudeWatchHandlers[] = [];
     const h = await createHarness({ watchFile: manualWatch(watches) });
     const opens = observeOpens();
@@ -927,6 +909,15 @@ for (const [name, reply, idle] of [
     }
   });
 }
+// Observed in 2.1.358: reopening a conversation that ends in a user row appends this.
+placeholderReplyCase("#790 Claude's placeholder reply after a /resume into an interrupted conversation keeps idle",
+  { isApiErrorMessage: false, message: { role: "assistant", model: "<synthetic>" } }, true);
+placeholderReplyCase("#790 a synthetic API error after a /resume into an interrupted conversation withdraws idle",
+  { isApiErrorMessage: true, message: { role: "assistant", model: "<synthetic>" } }, false);
+placeholderReplyCase("#790 an unmarked synthetic row after a /resume into an interrupted conversation withdraws idle",
+  { message: { role: "assistant", model: "<synthetic>" } }, false);
+placeholderReplyCase("#790 a real model row after a /resume into an interrupted conversation withdraws idle",
+  { isApiErrorMessage: false, message: { role: "assistant", model: "claude-opus-5-6" } }, false);
 
 test("#790 relay order decides which /resume boundary is current", async () => {
   const workspace = await makeWorkspace();
@@ -2253,7 +2244,7 @@ test("replacement of the bound file after Ready withdraws published state", asyn
 
   const replacement = path.join(h.dir, "replacement.jsonl");
   await fs.writeFile(replacement, priorHistory(), "utf8");
-  await renameOver(replacement, h.transcript);
+  await fs.rename(replacement, h.transcript);
   // The run's own next event is a bounded second chance after a lost watch callback.
   h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
 
@@ -10672,8 +10663,8 @@ test("#770 a reported truncation before compact start cannot erase a scanned mis
   assertMissedPromptFenceWithoutPreCompact("observed"),
 );
 
-for (const [promptId, carried] of [["opening", true], ["unreported", false]] as const) {
-  test(`#770 a prompt row scanned before PreCompact ${carried ? "is the running prompt's own, so compaction carries it" : "of another prompt still defeats the carry"}`, async () => {
+function promptRowBeforePreCompactCase(title: string, promptId: string, carried: boolean): void {
+  test(title, async () => {
     const watches: NativeClaudeWatchHandlers[] = [];
     const h = await createHarness({ watchFile: manualWatch(watches) });
     const opens = observeOpens();
@@ -10695,6 +10686,8 @@ for (const [promptId, carried] of [["opening", true], ["unreported", false]] as 
     }
   });
 }
+promptRowBeforePreCompactCase("#770 a prompt row scanned before PreCompact is the running prompt's own, so compaction carries it", "opening", true);
+promptRowBeforePreCompactCase("#770 a prompt row scanned before PreCompact of another prompt still defeats the carry", "unreported", false);
 
 async function assertMissedPromptFenceWithoutPreCompact(truncation: "none" | "unobserved" | "observed"): Promise<void> {
   const watches: NativeClaudeWatchHandlers[] = [];

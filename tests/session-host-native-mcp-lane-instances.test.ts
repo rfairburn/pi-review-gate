@@ -3044,8 +3044,8 @@ test("#790 a managed Claude row keeps idle across /resume, and a refused hook en
   }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
 });
 
-for (const platform of ["linux", "win32"] as const) {
-  test(`#790 ${platform}: a /branch keeps idle, settles its turns, and gets fresh tools without the old conversation's work`, async () => {
+function branchTurnsCase(title: string, platform: NodeJS.Platform): void {
+  test(title, async () => {
     const now = 1_000_000;
     const { cleanup } = installWitnessIo(platform);
     instancesTest.setNativeMcpClearClockForTests(() => now);
@@ -3113,8 +3113,12 @@ for (const platform of ["linux", "win32"] as const) {
       cleanup();
     }
   });
+}
+branchTurnsCase("#790 linux: a /branch keeps idle, settles its turns, and gets fresh tools without the old conversation's work", "linux");
+branchTurnsCase("#790 win32: a /branch keeps idle, settles its turns, and gets fresh tools without the old conversation's work", "win32");
 
-  test(`#790 ${platform}: a fork is a /branch only right after the bound conversation's own resume end`, async () => {
+function branchAdmissionCase(title: string, platform: NodeJS.Platform): void {
+  test(title, async () => {
     const now = 1_000_000;
     instancesTest.setNativeMcpClearClockForTests(() => now);
     const end = { reason: "resume", prompt_id: "branch-command", relayStartedAtMs: now - 10 };
@@ -3181,6 +3185,8 @@ for (const platform of ["linux", "win32"] as const) {
     }
   });
 }
+branchAdmissionCase("#790 linux: a fork is a /branch only right after the bound conversation's own resume end", "linux");
+branchAdmissionCase("#790 win32: a fork is a /branch only right after the bound conversation's own resume end", "win32");
 
 test("#790 win32: a /branch keeps the replay veto on successors refused before the transcript was bound", async () => {
   const now = 1_000_000;

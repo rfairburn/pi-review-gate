@@ -872,7 +872,7 @@ function subtaskStateLabel(state: string): { label: string; color: "success" | "
 
 /**
  * Collapsed subtask lifecycle event: task title + actual outcome state + the
- * available aggregate count; a separate full report-reference line when present
+ * available aggregate count and final runtime; a separate full report-reference line when present
  * (no path shortening); and, for failures/conflicts/recovery, the immediate
  * actionable detail from the curated diagnostic — whether it arrived as
  * structured details or only as the producer's retained preamble + JSON text.
@@ -911,7 +911,13 @@ export function renderSubtaskEventCollapsed(
   // title and, without details, a false LANDED state).
   let title: string | undefined;
   let taskLineState: string | undefined;
-  const taskLine = content.split(/\r?\n/).reverse().find((line) => /^Task:\s/.test(line));
+  const contentLines = content.split(/\r?\n/);
+  let taskLineIndex = contentLines.length - 1;
+  while (taskLineIndex >= 0 && !/^Task:\s/.test(contentLines[taskLineIndex]!)) taskLineIndex -= 1;
+  const taskLine = contentLines[taskLineIndex];
+  // #228: only the line directly after that Task line is the producer's own
+  // runtime; the same text inside an inlined report is not.
+  const runtime = taskLine ? contentLines[taskLineIndex + 1]?.match(/^Runtime: (\S+)$/)?.[1] : undefined;
   if (taskLine) {
     const parts = taskLine.replace(/^Task:\s*/, "").split(" · ");
     if (parts.length >= 3) {
@@ -968,6 +974,7 @@ export function renderSubtaskEventCollapsed(
         ? `· ${rendererTheme.fg(stateInfo.color, stateInfo.label)}`
         : (rawState ? `· ${rendererTheme.fg("muted", visibleTerminalText(rawState.toUpperCase()))}` : ""),
       count ? `· ${rendererTheme.fg("customMessageText", count)}` : "",
+      runtime ? `· ${rendererTheme.fg("customMessageText", `runtime ${visibleTerminalText(runtime)}`)}` : "",
     ].filter((part) => part.length > 0);
     const lines = [headerParts.join(" ")];
 

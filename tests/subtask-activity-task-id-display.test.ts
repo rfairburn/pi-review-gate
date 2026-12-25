@@ -72,7 +72,7 @@ function activityEvent(sequence: number, message: string, phase = "working"): Ba
 
 /** Render one expanded widget and return its lines. */
 function expandedLines(recent: Array<{ taskId: string; title: string; event: BackgroundActivityEvent }>, config: ReviewGateConfig, tasks: SubtaskWidgetTaskSnapshot[] = [widgetTask()]): string[] {
-  return createSubtaskLiveView(renderSubtaskWidget({ expanded: true, tasks, recent }, config).lines).render(400);
+  return createSubtaskLiveView(renderSubtaskWidget({ expanded: true, tasks, recent }, config, Date.parse("2024-01-01T00:12:34.000Z")).lines).render(400);
 }
 
 function activityLines(lines: string[]): string[] {
@@ -99,7 +99,7 @@ test("#229 default hides the owning-task prefix and the toggle restores then hid
   // and the active-task row (state and actual executor model) never changes.
   for (const lines of [off, on, offAgain]) {
     assert.ok(lines.some((line) => line.includes(`${EXAMPLE_TITLE} · working ·`)));
-    assert.equal(lines[1], `  execute · ${EXAMPLE_TITLE} [running] · gpt-x`);
+    assert.equal(lines[1], `  execute · ${EXAMPLE_TITLE} [running] · gpt-x · runtime 12m34s`);
   }
 });
 
@@ -177,8 +177,8 @@ test("#229 each activity line is judged against its own task, across mixed tasks
   const off = expandedLines(recent, defaultConfig, tasks);
   const on = expandedLines(recent, showIdsConfig, tasks);
   for (const lines of [off, on]) {
-    assert.equal(lines[1], "  execute · Diagnose full-suite hang [running] · gpt-x");
-    assert.equal(lines[2], "  execute · Audit search exclusions [reviewing] · claude-external · reviewers reviewer-a (reviewing) · steer queued");
+    assert.equal(lines[1], "  execute · Diagnose full-suite hang [running] · gpt-x · runtime 12m34s");
+    assert.equal(lines[2], "  execute · Audit search exclusions [reviewing] · claude-external · runtime 12m34s · reviewers reviewer-a (reviewing) · steer queued");
   }
 });
 
@@ -244,7 +244,8 @@ test("#229 the live panel toggles against the live config while the durable reco
 
   // The task row keeps the durable state and the actual invocation's model.
   for (const lines of [first, second, third]) {
-    assert.equal(lines[1], `  execute · ${EXAMPLE_TITLE} [reviewing] · gpt-x · reviewers reviewer-a (reviewing)`);
+    // The live panel uses the real clock, so only the seconds are normalized.
+    assert.equal(lines[1]!.replace(/ · runtime \d+s · /, " · runtime 0s · "), `  execute · ${EXAMPLE_TITLE} [reviewing] · gpt-x · runtime 0s · reviewers reviewer-a (reviewing)`);
   }
 
   // Canonical record data and identity are untouched by any render.

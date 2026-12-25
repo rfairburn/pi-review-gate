@@ -79,7 +79,9 @@ function widgetLabel(inspection: BackgroundInspection, config: ReviewGateConfig)
   }, config);
   const line = createSubtaskLiveView(rendered.lines).render(400).find((candidate) => candidate.startsWith(`  ${inspection.kind} · `));
   assert.ok(line);
-  return line.trimEnd().split(" · ").at(-1)!;
+  const [label, runtime] = line.trimEnd().split(" · ").slice(-2);
+  assert.match(runtime!, /^runtime /);
+  return label!;
 }
 
 test("SubtasksInspect names the recorded executor with the watch and widget precedence", async () => {

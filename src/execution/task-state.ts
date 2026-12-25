@@ -332,6 +332,29 @@ export function taskTiming(task: BackgroundTaskRecord, now = Date.now()): Backgr
   };
 }
 
+/**
+ * #228: the one elapsed runtime the live row and the completion notification
+ * share. It counts from the task's first appearance and stops when the task
+ * leaves the active set, so worker turns and reviews never restart it, and
+ * moving between two settled states (a cleared conflict gate) adds nothing.
+ */
+export function taskRuntimeMs(
+  task: Pick<BackgroundTaskRecord, "createdAt" | "updatedAt" | "state" | "stateHistory" | "timingAccumulator">,
+  now = Date.now(),
+): number {
+  let endedAt = now;
+  if (!isActiveTaskState(task.state)) {
+    let stoppedAt = task.timingAccumulator?.terminalAt ?? task.updatedAt;
+    for (const transition of [...(task.stateHistory ?? [])].reverse()) {
+      if (isActiveTaskState(transition.state)) break;
+      stoppedAt = transition.at;
+    }
+    endedAt = Date.parse(stoppedAt);
+  }
+  const elapsed = endedAt - Date.parse(task.createdAt);
+  return Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
+}
+
 function emptyTimingAccumulator(stateEnteredAt: string): BackgroundTaskTimingAccumulator {
   return { queueMs: 0, captureMs: 0, executionMs: 0, reviewMs: 0, landingMs: 0, stateEnteredAt };
 }

@@ -19,6 +19,10 @@ import {
 
 const SUBTASK_WIDGET_KEY = "review-gate-subtasks";
 
+/** How often mounted expanded rows repaint their elapsed runtime without any
+ *  task event (#228); the same cadence as the background shell line. */
+const RUNTIME_REPAINT_MS = 5_000;
+
 /** The TUI handle Pi passes to the widget component factory. */
 type WidgetTuiHandle = { requestRender?(force?: boolean): void };
 
@@ -53,6 +57,9 @@ export class SubtaskIndicator {
    * to the pre-#1064 per-render delivery below.
    */
   private mounted: { mode: SubtaskWidgetMode; view: SubtaskLiveView; tui: WidgetTuiHandle } | undefined;
+
+  /** Runs only while the expanded view is mounted with active tasks (#228). */
+  private runtimeTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(source: SubtaskIndicatorSource, initialExpanded: boolean) {
     this.source = source;
@@ -91,8 +98,46 @@ export class SubtaskIndicator {
    * groups — and never traverses settled history or detached groups.
    */
   render(): void {
+    // Any path that does not leave live expanded rows mounted, including a
+    // throw, ends with the runtime repaint stopped.
+    let ticking = false;
+    try {
+      ticking = this.renderWidget() > 0 && this.mounted?.mode === "expanded";
+    } finally {
+      if (!ticking) this.stopRuntimeTimer();
+      else if (!this.runtimeTimer) {
+        this.runtimeTimer = setInterval(() => this.repaintRuntime(), RUNTIME_REPAINT_MS);
+        this.runtimeTimer.unref?.();
+      }
+    }
+  }
+
+  private stopRuntimeTimer(): void {
+    clearInterval(this.runtimeTimer);
+    this.runtimeTimer = undefined;
+  }
+
+  /**
+   * Repaint the mounted rows. A view the host removed is left for the next
+   * task event to re-mount, and a replaced session's context throws when read,
+   * so neither may escape this timer callback.
+   */
+  private repaintRuntime(): void {
+    if (!this.mounted) {
+      this.stopRuntimeTimer();
+      return;
+    }
+    try {
+      this.render();
+    } catch {
+      // render() already stopped the timer.
+    }
+  }
+
+  /** Render once; returns how many active tasks the snapshot held. */
+  private renderWidget(): number {
     const ctx = this.uiContext;
-    if (!isRecord(ctx) || !isRecord(ctx.ui) || typeof ctx.ui.setWidget !== "function") return;
+    if (!isRecord(ctx) || !isRecord(ctx.ui) || typeof ctx.ui.setWidget !== "function") return 0;
     // Component mounting with in-place updates is TUI-only (#1064
     // follow-up): Pi's RPC-mode setWidget forwards only string arrays (or
     // undefined) and silently drops component factories, so a component-
@@ -149,21 +194,21 @@ export class SubtaskIndicator {
         } else {
           ctx.ui.setWidget(SUBTASK_WIDGET_KEY, () => createSubtaskLiveView(rendered.lines), { placement: "belowEditor" });
         }
-        return;
+        return tasks.length;
       }
       if (this.mounted && this.mounted.mode === rendered.mode) {
         // Same mode: repaint the mounted component in place. The widget key
         // stays where it is in the below-editor stack.
         this.mounted.view.setLines(rendered.lines);
         this.mounted.tui.requestRender?.();
-        return;
+        return tasks.length;
       }
       if (!rendered.mode) {
         // Cleared: unmount (a remove without re-insert never moves the other
         // widgets, so clearing repeatedly is stack-neutral).
         ctx.ui.setWidget(SUBTASK_WIDGET_KEY, undefined, { placement: "belowEditor" });
         this.mounted = undefined;
-        return;
+        return tasks.length;
       }
       const mode = rendered.mode;
       let created: SubtaskLiveView | undefined;
@@ -189,6 +234,7 @@ export class SubtaskIndicator {
     } catch {
       // UI surfaces are optional in print/headless harnesses.
     }
+    return tasks.length;
   }
 }
 

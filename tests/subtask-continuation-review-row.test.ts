@@ -103,11 +103,13 @@ function liveSeam(kind: BackgroundTaskKind, title: string) {
     live: { runtime: () => undefined },
     artifactDir: () => "/synthetic/artifacts",
   } as unknown as InPlaceLifecycleDeps;
-  /** Force a fresh frame and return the task's row (or the empty-panel line). */
+  /** Force a fresh frame and return the task's row (or the empty-panel line).
+   *  The real clock drives the runtime (#228), so its seconds are normalized. */
   const row = () => {
     indicator.render();
     const frame = frames.at(-1) ?? [];
-    return frame.find((line) => line.startsWith(`  ${kind} · `)) ?? frame[1] ?? "";
+    const line = frame.find((candidate) => candidate.startsWith(`  ${kind} · `)) ?? frame[1] ?? "";
+    return line.replace(/ · runtime \d+s(?= · |$)/, " · runtime 0s");
   };
   return { task, group, waveDeps, inPlaceDeps, row };
 }
@@ -155,7 +157,7 @@ test("a real continuation lifecycle keeps phase, reviewers, and command receipt 
     phase: "reviewing", message: "review cycle 1", reviewers: ["earlier-reviewer"], reviewCycle: 1,
   }), waveDeps);
   assert.equal(task.state, "reviewing");
-  assert.equal(row(), "  execute · Continue review [reviewing] · executor-model · reviewers earlier-reviewer (reviewing)");
+  assert.equal(row(), "  execute · Continue review [reviewing] · executor-model · runtime 0s · reviewers earlier-reviewer (reviewing)");
 
   waveProgress(group, task, waveWorker(task.taskId, { phase: "correcting", message: "correcting findings" }), waveDeps);
   assert.equal(task.state, "running");
@@ -180,7 +182,7 @@ test("a real continuation lifecycle keeps phase, reviewers, and command receipt 
   startContinuation(task, "continue-1");
   waveContinuationProgress(group, task, { phase: "executing", message: "continuation turn 1", subtaskId: task.taskId }, waveDeps);
   assert.equal(task.state, "running");
-  assert.equal(row(), "  execute · Continue review [running] · executor-model · continue delivered");
+  assert.equal(row(), "  execute · Continue review [running] · executor-model · runtime 0s · continue delivered");
 
   // A renewed review with its own reviewers reaches the row through the real
   // continuation handler: the acceptance line.
@@ -188,7 +190,7 @@ test("a real continuation lifecycle keeps phase, reviewers, and command receipt 
     phase: "reviewing", message: "review cycle 1", reviewers: ["current-reviewer"], reviewCycle: 1, subtaskId: task.taskId,
   }, waveDeps);
   assert.equal(task.state, "reviewing");
-  assert.equal(row(), "  execute · Continue review [reviewing] · executor-model · reviewers current-reviewer (reviewing) · continue delivered");
+  assert.equal(row(), "  execute · Continue review [reviewing] · executor-model · runtime 0s · reviewers current-reviewer (reviewing) · continue delivered");
   assert.equal(task.reviewStatus?.generation, task.generation);
   assert.equal(task.reviewStatus?.reviewCycle, 1);
   assert.deepEqual(task.reviewStatus?.reviewers, ["current-reviewer"]);

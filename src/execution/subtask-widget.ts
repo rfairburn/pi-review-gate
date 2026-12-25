@@ -8,8 +8,10 @@
  * policy lives here.
  */
 import { resolvedExternalAgent, resolvedWorkerResource, resolvedWorkerRoute, type ExecutorSelection, type ReviewGateConfig } from "../config";
+import { formatElapsed } from "../background-shell/jobs";
 import {
   clipActivity,
+  taskRuntimeMs,
   type BackgroundActivityEvent,
   type BackgroundTaskKind,
   type BackgroundTaskState,
@@ -65,7 +67,8 @@ export interface SubtaskWidgetTaskSnapshot {
   title: string;
   state: BackgroundTaskState;
   updatedAt: string;
-  /** Immutable creation time. Fixed-row ordering keys on this, never on
+  /** Immutable creation time, and the start of the row's elapsed runtime
+   *  (#228). Fixed-row ordering keys on this, never on
    *  `updatedAt` (which every progress, command-receipt, and phase change
    *  bumps) — see the fixed-row ordering rule on `compareSubtaskRows`. */
   createdAt: string;
@@ -146,11 +149,16 @@ export function createSubtaskLiveView(
  * line, or no mode when nothing is active and no conflict gate exists. Both
  * modes mount as one live component that later renders update in place, so
  * neither the expanded rows nor the compact line re-enters Pi's below-editor
- * widget stack on every progress update.
+ * widget stack on every progress update. `now` is the instant the expanded
+ * rows' elapsed runtimes are measured at (#228).
  */
-export function renderSubtaskWidget(snapshot: SubtaskWidgetSnapshot, config: ReviewGateConfig): SubtaskWidgetRender {
+export function renderSubtaskWidget(
+  snapshot: SubtaskWidgetSnapshot,
+  config: ReviewGateConfig,
+  now = Date.now(),
+): SubtaskWidgetRender {
   if (snapshot.expanded) {
-    return { mode: "expanded", lines: buildExpandedWidgetLines(snapshot, config) };
+    return { mode: "expanded", lines: buildExpandedWidgetLines(snapshot, config, now) };
   }
   if (snapshot.tasks.length === 0 && !snapshot.conflictPaths) {
     return { lines: [] };
@@ -172,7 +180,7 @@ function compareSubtaskRows(left: SubtaskWidgetTaskSnapshot, right: SubtaskWidge
   return byCreatedAt !== 0 ? byCreatedAt : left.taskId.localeCompare(right.taskId);
 }
 
-function buildExpandedWidgetLines(snapshot: SubtaskWidgetSnapshot, config: ReviewGateConfig): string[] {
+function buildExpandedWidgetLines(snapshot: SubtaskWidgetSnapshot, config: ReviewGateConfig, now: number): string[] {
   const liveCount = snapshot.tasks.length;
   const activeTasks = [...snapshot.tasks].sort(compareSubtaskRows);
   const shown = activeTasks.slice(0, SHORT_LINE_EXPANDED_LIMIT);
@@ -184,7 +192,7 @@ function buildExpandedWidgetLines(snapshot: SubtaskWidgetSnapshot, config: Revie
   for (const task of shown) {
     const reviewers = reviewSegment(task);
     const latestCommand = task.latestCommand ? ` · ${task.latestCommand.action} ${task.latestCommand.status}` : "";
-    lines.push(`  ${task.kind} · ${task.title} [${task.state}] · ${executorDisplayLabel(task, config, task.kind)}${reviewers}${latestCommand}`);
+    lines.push(`  ${task.kind} · ${task.title} [${task.state}] · ${executorDisplayLabel(task, config, task.kind)} · runtime ${formatElapsed(taskRuntimeMs(task, now))}${reviewers}${latestCommand}`);
   }
   if (activeTasks.length > shown.length) lines.push(`  … ${activeTasks.length - shown.length} additional active task${activeTasks.length - shown.length === 1 ? "" : "s"} omitted`);
   const recent = snapshot.recent;

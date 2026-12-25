@@ -3845,6 +3845,11 @@
         }
       ]
     },
+    "tests/subtask-runtime.test.ts": {
+      "triage": "a",
+      "reason": "The live row runtime, its repaint timer, and the completion notification total run natively.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/subtasks-inspect-executor-label.test.ts": {
       "triage": "a",
       "reason": "The SubtasksInspect executor label cases run natively through Pi's registered tool and the shared managed tool the native MCP lane uses.",

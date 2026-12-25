@@ -30,6 +30,7 @@ import {
   clipActivity,
   isActiveTaskState,
   isInterruptibleTaskState,
+  taskRuntimeMs,
   type BackgroundActivityEvent,
   type BackgroundCaptureRejection,
   type BackgroundTaskKind,
@@ -37,6 +38,7 @@ import {
   type BackgroundTaskState,
 } from "./task-state";
 import { executorDisplayLabel } from "./subtask-widget";
+import { formatElapsed as formatRuntime } from "../background-shell/jobs";
 import { movedModelStatus } from "./model-selection";
 import { isWorkerReviewEvidenceWarning } from "./review-evidence-warning";
 
@@ -375,6 +377,9 @@ export function formatExecutionEvent(
     "",
     `Task: ${task.taskId} · ${title} · ${task.state}`,
   ];
+  // #228: the live row's final total. It directly follows the Task line, where
+  // the collapsed card looks for it.
+  if (kind === "completion") lines.push(`Runtime: ${formatRuntime(taskRuntimeMs(task))}`);
   const movedModel = movedModelStatus(task);
   if (movedModel) lines.push(`Model: ${movedModel}`);
   // Method/fallback warnings are durable outcome content, not optional

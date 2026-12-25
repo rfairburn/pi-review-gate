@@ -4,6 +4,7 @@ import { setCatalogKey } from "./catalog-key";
 import { guardExternalAgentReferenceBaseline, guardExternalAgentReferences, type ExternalAgentOperation, type ExternalAgentReferenceBaseline } from "./external-agent-catalog";
 import { open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   cloneScheduledTaskCatalog,
   cloneExternalAgentCatalog,
@@ -208,7 +209,7 @@ export interface UpdateReviewGateConfigOptions {
   /**
    * Optional synchronous destination-publication guard (issue #716), re-read
    * after this update has waited for its per-config predecessors and again
-   * immediately before the publishing rename. A refusal (false or throw) is
+   * immediately before every attempt at the publishing rename. A refusal (false or throw) is
    * reported as {@link ConfigWriteNotAuthorizedError}, leaves the previous
    * config bytes untouched, and removes only this update's own staged temp.
    */
@@ -703,6 +704,33 @@ function mergeScheduledTaskEntries(
   return merged;
 }
 
+/**
+ * Publish the staged config with the destination guard as the last step before
+ * every rename attempt (issue #716). Windows refuses to replace a file that
+ * another process has open, so a sharing error there is retried on the same
+ * bounds as durable execution records (src/execution/durable-write.ts): five
+ * attempts, 50 ms apart (issue #1288). POSIX makes one attempt.
+ */
+async function publishStagedConfig(
+  tempPath: string,
+  configPath: string,
+  stillAuthorized: ConfigWriteStillAuthorized | undefined,
+): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    assertConfigWriteStillAuthorized(stillAuthorized);
+    try {
+      await rename(tempPath, configPath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (process.platform !== "win32"
+        || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")
+        || attempt >= 5) throw error;
+      await delay(50);
+    }
+  }
+}
+
 async function writeConfigAtomically(
   configPath: string,
   parsed: Record<string, unknown>,
@@ -724,13 +752,12 @@ async function writeConfigAtomically(
     await handle.close();
     handle = undefined;
     // Issue #716: the final synchronous re-read of destination authorization,
-    // immediately before the rename that publishes the staged settings. The
-    // guard runs with this invocation's own temp already staged; a refusal
-    // (false or throw) must not rename, and the failure path below removes
-    // exactly that owned temp. Nothing is left in the caller's control
+    // immediately before each attempt at the rename that publishes the staged
+    // settings. The guard runs with this invocation's own temp already staged;
+    // a refusal (false or throw) must not rename, and the failure path below
+    // removes exactly that owned temp. Nothing is left in the caller's control
     // between this check and the rename.
-    assertConfigWriteStillAuthorized(stillAuthorized);
-    await rename(tempPath, configPath);
+    await publishStagedConfig(tempPath, configPath, stillAuthorized);
 
     // Make the rename durable where directory fsync is supported.
     const directory = await open(dirname(configPath), "r").catch(() => undefined);

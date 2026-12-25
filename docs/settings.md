@@ -673,6 +673,8 @@ protections. The **Scheduler runtime** switch stays out: it is live, process-onl
   `/review-settings` rules. An overlapping scheduled task can be replaced as a whole entry;
   a stale external-worker edit can be refused if its definition or references changed.
   Another editor's save does not refresh the current draft.
+  On Windows, a save that meets another program reading the file retries its final rename up
+  to four times, 50 ms apart. If it still fails, the error is reported and the file is unchanged.
 - **First use creates nothing.** With no configuration file present the menu shows the ordinary
   zero-model defaults, and opening or cancelling leaves no file behind; that first explicit
   **Save** creates the canonical implicit file through the existing guarded initializer. An

@@ -2057,6 +2057,10 @@ jobs:
       - name: Windows atomic replacement and steering persistence
         timeout-minutes: 5
         run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^#823 " dist-test/tests/durable-write.test.js dist-test/tests/background-controller-steering.test.js
+      - name: Windows settings save while the config file is being read
+        # #1288: a real open read handle makes Windows refuse the rename.
+        timeout-minutes: 3
+        run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^#1288 " dist-test/tests/settings-config-write-publication.test.js
       - name: Controller interrupted force-merge ownership handoff (native)
         # The manifest parser strips quotes, so match the title's apostrophe with \x27.
         timeout-minutes: 5

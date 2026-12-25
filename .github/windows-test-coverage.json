@@ -3662,8 +3662,13 @@
       "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
     },
     "tests/settings-config-write-publication.test.ts": {
-      "triage": "b",
-      "reason": "On win32 the directory fsync handle is mocked (\"tests call ordering ... with a mock, not native fsync\"); POSIX mode cases skip."
+      "triage": "a",
+      "reason": "The #1288 cases run natively: a real open read handle makes Windows refuse the config rename until it closes, and injected errors prove the retry bounds and the guard check before each attempt. POSIX proves single attempts. The remaining cases stay in the Linux full suite: on win32 their directory fsync handle is mocked and POSIX mode cases skip.",
+      "nativeCases": [
+        "#1288 a config save outlasts a reader that briefly holds the file open",
+        "#1288 config rename retries are bounded, limited to Windows sharing errors, and stop when the guard refuses"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^#1288 "] }]
     },
     "tests/settings-external-agent-integration.test.ts": {
       "triage": "c",

@@ -9385,7 +9385,9 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       assert.equal(await reviewerCount(), before + 1);
     }
     for (const [point, fallback, armFallback = fallback] of [
-      ["configured", true], ["arm", true], ["arm", false], ["settlement", true], ["settlement", false],
+      ["configured", true], ["arm", true], ["arm", false],
+      // The setting changes after the prompt, so each row also proves that
+      // settlement reads the current value and not the one the prompt armed with.
       ["settlement", false, true], ["settlement", true, false],
     ] as const) {
       const label = armFallback === fallback ? `${point}-${fallback}` : `${point}-${armFallback}-to-${fallback}`;
@@ -10135,7 +10137,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const row = await launch(mode);
       assert.equal(bootstraps.has(row.id), mode !== "opted-out");
     }
-    assert.deepEqual(sinkOffered, [...Array(32).fill(true), false, false, false]);
+    assert.deepEqual(sinkOffered, [...Array(30).fill(true), false, false, false]);
   } finally {
     try {
       await manager?.dispose();

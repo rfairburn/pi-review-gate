@@ -34,7 +34,7 @@ import {
 	type OwnerReviewSettingsRequest,
 } from "../src/session-host/network/peer-review-settings";
 import type { PeerUiHostReviewSettings, PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
-import { createPeerProtectionTestPolicy, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -47,10 +47,10 @@ import {
 } from "./session-host-network-peer-coordinator-helpers";
 
 function hooks(
-	preferencesPermissions: PeerStateTestPolicy = createPeerProtectionTestPolicy(),
+	preferencesPermissions: PeerStateTestPolicy = createPeerCoordinatorTestPolicy(),
 	extra: PeerCoordinatorTestHooks = {},
 ): PeerCoordinatorTestHooks {
-	return { preferencesPermissions, peerStatePermissions: createPeerProtectionTestPolicy(), ...extra };
+	return { preferencesPermissions, peerStatePermissions: createPeerCoordinatorTestPolicy(), ...extra };
 }
 
 /** One synthetic owner Review configuration envelope. Nothing here reads its fields. */
@@ -181,15 +181,6 @@ async function reviewPair(
 	options: {
 		readonly provider?: OwnerReviewSettingsHandler;
 		readonly ownerPreferencesPolicy?: PeerStateTestPolicy;
-		/**
-		 * Opt ONE case out of the injected recording protection policies on Windows
-		 * only: with the flag set and no policy supplied, both injected policies are
-		 * omitted there so the coordinator runs its own production default policy. Both
-		 * paths enforce genuine native ACLs; only the recording wrapper is absent here.
-		 * POSIX is unchanged, every other hook is preserved, and a policy a caller
-		 * actually supplies is never bypassed.
-		 */
-		readonly nativePermissionsOnWindows?: boolean;
 		readonly wrapRequesterChannel?: PeerCoordinatorTestHooks["wrapClientChannel"];
 		/**
 		 * Hold one requester frame inside `channel.send`, AFTER the coordinator's
@@ -206,16 +197,10 @@ async function reviewPair(
 ): Promise<ReviewPair> {
 	const ownerFixture = createOwnedAgentDir(t);
 	const requesterFixture = createOwnedAgentDir(t);
-	// The injected recording policy already enforces the real platform policy on
-	// Windows. Only this opt-in, only on Windows, and only where the caller supplied
-	// no policy of its own, runs the coordinator's uninjected production default.
-	const productionPolicy = options.nativePermissionsOnWindows === true && process.platform === "win32";
 	const owner = await startSide(t, {
 		agentDir: ownerFixture.agentDir,
 		inventory: createFakeInventory([]),
-		testHooks: productionPolicy && options.ownerPreferencesPolicy === undefined
-			? undefined
-			: hooks(options.ownerPreferencesPolicy),
+		testHooks: hooks(options.ownerPreferencesPolicy),
 		...(options.provider === undefined ? {} : { reviewSettingsProvider: options.provider }),
 	});
 	await owner.coordinator.perform({
@@ -242,9 +227,7 @@ async function reviewPair(
 	const requester = await startSide(t, {
 		agentDir: requesterFixture.agentDir,
 		inventory: createFakeInventory(),
-		testHooks: productionPolicy
-			? requesterHooks
-			: hooks(createPeerProtectionTestPolicy(), requesterHooks),
+		testHooks: hooks(createPeerCoordinatorTestPolicy(), requesterHooks),
 	});
 	await requester.coordinator.perform({ type: "peer-add", label: "Owner host", host: "127.0.0.1", port: String(port) });
 	const hostId = requester.coordinator.read().hosts?.[0]?.id;
@@ -404,8 +387,9 @@ test("an opted-in owner is described on the current run, and its opt-out reaches
 });
 
 test("an owner whose protected settings lose authority fails the description closed, live", async (t) => {
+	useNativePeerProtection(t);
 	const provider = reviewProvider();
-	const ownerPreferencesPolicy = createPeerProtectionTestPolicy();
+	const ownerPreferencesPolicy = createPeerCoordinatorTestPolicy();
 	const pair = await reviewPair(t, { provider: provider.handler, ownerPreferencesPolicy });
 	await waitReview(pair.requester, true, "the owner's initial On description");
 	assert.deepEqual(await pair.requester.coordinator.loadRemoteReviewSettings(
@@ -859,11 +843,6 @@ test("a wait is bound to its own Auto attempt and is never adopted by the next s
 		port,
 		autoReconnect: true,
 		autoReconnectDelaysMs: [400, 400, 400],
-		// This one case runs on the coordinator's production default protection policy
-		// natively, because its bound depends on how fast one real loss is noticed and
-		// not on how fast a protected preference save finishes; every other case in
-		// this file keeps the injected recording policy, which is native on Windows too.
-		nativePermissionsOnWindows: true,
 		// Withholding is fixed per channel when the attempt opens it: the waited-for
 		// attempt's channel never delivers a policy for its whole life, however late
 		// the owner publishes one, while channels of later attempts deliver normally.

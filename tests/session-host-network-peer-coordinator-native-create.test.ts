@@ -46,7 +46,7 @@ import type { PeerUiHost, PeerUiSnapshot } from "../src/session-host/peer-ui-pro
 import { SidebarController, type SidebarNativeRefreshResult } from "../src/session-host/sidebar";
 import type { PeerByteChannel } from "../src/session-host/network/channel";
 import { decodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
-import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -59,8 +59,8 @@ import {
 
 function hooks(): PeerCoordinatorTestHooks {
 	return {
-		preferencesPermissions: createPeerProtectionTestPolicy(),
-		peerStatePermissions: createPeerProtectionTestPolicy(),
+		preferencesPermissions: createPeerCoordinatorTestPolicy(),
+		peerStatePermissions: createPeerCoordinatorTestPolicy(),
 	};
 }
 
@@ -467,6 +467,7 @@ test("a relayed roster keeps its own answer about backends across a lost and rep
 });
 
 test("a native create invokes the injected provider once with the exact fields and final re-proof", async (t) => {
+	useNativePeerProtection(t);
 	const p = await pair(t, [], { native: true });
 	const before = p.requester.coordinator.read();
 	assert.equal(hostOf(before, p.hostId).roster.rows?.length, 0);

@@ -47,6 +47,7 @@ import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio
 import { createSessionHostStateDirectory, sessionHostStateDir } from "../src/session-host/roster-store";
 import { initGitRepo } from "./helpers/background-controller-fixtures";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 const CONVERSATION_A = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const CONVERSATION_B = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
@@ -462,7 +463,7 @@ test("the owning native row shows native + managed census (2+1=3); unknown on ei
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -542,7 +543,7 @@ test("a settling census keeps the row's last known count, also before the first 
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -611,7 +612,7 @@ test("exact-run isolation: each row projects only its own current run's census; 
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -654,7 +655,7 @@ test("handoff: a revoked run is unknown until its handoff settles; clean removes
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -706,7 +707,7 @@ test("a declared not-applicable tasks category keeps its N/A reading whatever th
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -734,7 +735,7 @@ test("real owner: the native owner's manager drives its own host census, project
   let manager: InstanceManager | undefined;
   let drain: (() => Promise<unknown>) | undefined;
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     await drain?.();
   });
   const managers: ExecutionToolManager[] = [];
@@ -780,7 +781,7 @@ test("a preparation that is not ready stays unknown while the run is current, ev
     (retained) => ({ status: "failed", reason: "restore-incomplete", retainedManager: retained }),
   ]);
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -817,7 +818,7 @@ test("host drain: a current row with a known zero becomes unknown as soon as ret
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -852,7 +853,7 @@ test("exact-run isolation on one durable slot and conversation: a successor neve
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -959,7 +960,7 @@ test("#824 the review lane's managed census is a fresh exact-run, exact-conversa
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -1037,7 +1038,7 @@ test("#1209 a run's managed owner shares its own review lane's parent, and confl
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -1076,7 +1077,7 @@ test("#824 a failed handoff or a not-ready preparation stays unknown for the rev
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners([READY, (manager) => ({ status: "failed", reason: "restore-incomplete", retainedManager: manager })]);
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });
@@ -1111,7 +1112,7 @@ test("#824 real owner: a review lane counts real Start and Add work fresh, then 
   let drain: (() => Promise<unknown>) | undefined;
   const managers: ExecutionToolManager[] = [];
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     await drain?.();
     for (const owned of managers) {
       await owned.shutdown().catch(() => undefined);
@@ -1174,7 +1175,7 @@ test("#1214 a review lane's managed version moves when managed work starts or st
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
   const root = ownedRoot(t, async () => {
-    await manager?.dispose();
+    if (manager) await disposeInstanceManager(manager);
     fakes.releaseAll();
     await drain?.();
   });

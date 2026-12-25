@@ -548,6 +548,8 @@ test("a cancelled fallback-On gap invocation leaves its write pending for later 
   // cancelled, so no review-history entry is ever recorded for the gap.
   await f.rt.commands.get("review-cancel")?.("", f.rt.pi);
   await settle;
+  // Only the cancelled invocation is held; the later ones answer at once.
+  await writeFile(f.release, "");
   const afterCancel = await f.restore();
   assert.ok(afterCancel?.reviewWindow?.exchanges.some((entry) => entry.activityCutoff === true),
     "the committed gap stays the activity cutoff even though its invocation was cancelled");

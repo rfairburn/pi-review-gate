@@ -82,6 +82,7 @@ import type {
   WindowsClaudeVersionProbeRequest,
   WindowsExactImageVersionRunner,
 } from "../src/session-host/native-windows-claude-version-probe";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 const ROW = "11111111-1111-4111-8111-111111111111";
 const GENERATION = "22222222-2222-4222-8222-222222222222";
@@ -1664,7 +1665,7 @@ function fenceManagerHarness(root: string, bin: string, workspace: string, platf
     async dispose(): Promise<void> {
       try {
         await manager.shutdown({ graceMs: 10, killMs: 10 }).catch(() => undefined);
-        await manager.dispose();
+        await disposeInstanceManager(manager);
       } finally {
         instanceManagerTest.setShutdownPlatform(undefined);
       }

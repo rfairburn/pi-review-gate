@@ -10,7 +10,7 @@
  * platform policy on Windows and is this same POSIX policy everywhere else.
  */
 
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, type Stats } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -177,6 +177,62 @@ export function createPeerProtectionTestPolicy(): PeerStateTestPolicy {
 			(method as (...rest: unknown[]) => unknown).call(native, ...args);
 	}
 	return wrapper;
+}
+
+let nativePeerProtection = false;
+
+/**
+ * Run one case with the genuine Windows protection policy behind every
+ * {@link createPeerCoordinatorTestPolicy}. Call it first in the case. The
+ * top-level cases of a file run one after another, so it reaches no other case.
+ */
+export function useNativePeerProtection(t: { after(fn: () => void): void }): void {
+	nativePeerProtection = true;
+	t.after(() => { nativePeerProtection = false; });
+}
+
+/**
+ * Permission seam for tests above the stores: pairing, consent, routing, and
+ * roster behaviour of whole coordinators.
+ *
+ * Each native check starts a PowerShell child, and one coordinator pair makes
+ * about fifty of them, so on Windows this policy checks the real object type and
+ * records or refuses exactly like {@link createPeerProtectionTestPolicy}, but
+ * does not prove its ACL, and it replaces documents with an ordinary rename. It
+ * says nothing about Windows protection. That is proved on real NTFS objects by the store and permission suites
+ * (`session-host-peer-state-permissions-windows-native`,
+ * `session-host-network-peer-state-default`,
+ * `session-host-network-peer-preferences-store`,
+ * `session-host-network-peer-stores-windows-live-replacement`) and, for two
+ * complete coordinators, by the paired remote New case in `session-host-main`.
+ * A case that calls {@link useNativePeerProtection} gets the native policy here
+ * too; every coordinator case Windows CI schedules for that proof does.
+ */
+export function createPeerCoordinatorTestPolicy(): PeerStateTestPolicy {
+	if (process.platform !== "win32") return createPosixTestPolicy();
+	if (nativePeerProtection) return createPeerProtectionTestPolicy();
+	const calls: RecordedPolicyCall[] = [];
+	const check = (operation: PeerStatePolicyOperation, kind: "directory" | "file") => (path: string): void => {
+		const stats = lstatSync(path);
+		if (stats.isSymbolicLink() || !(kind === "directory" ? stats.isDirectory() : stats.isFile())) refuse();
+		const call = { operation, path, size: kind === "file" ? stats.size : undefined };
+		calls.push(call);
+		if (policy.fail !== null && policy.fail(call)) refuse();
+	};
+	const policy: PeerStateTestPolicy = {
+		calls,
+		fail: null,
+		assertOwnerControlledDirectory: check("assertOwnerControlledDirectory", "directory"),
+		assertPrivateDirectory: check("assertPrivateDirectory", "directory"),
+		protectCreatedDirectory: check("protectCreatedDirectory", "directory"),
+		assertPrivateFile: check("assertPrivateFile", "file"),
+		protectCreatedFile: check("protectCreatedFile", "file"),
+		replaceExistingFile(request) {
+			renameSync(join(request.directory, request.sourceName), join(request.directory, request.destinationName));
+			return true;
+		},
+	};
+	return policy;
 }
 
 export interface AgentDirFixture {

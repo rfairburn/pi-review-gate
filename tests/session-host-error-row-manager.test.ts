@@ -18,6 +18,7 @@ import {
 import type { StatusShutdownResult } from "../src/session-host/broker";
 import type { PreparedProfile, PrepareProfileOptions, ProfilePreparer } from "../src/session-host/profiles";
 import { createOwnedFixtureRoot, disposeOwnedFixtures } from "./helpers/owned-fixture-root";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Focused component tests for the deliberate error-row cleanup API
@@ -396,7 +397,7 @@ async function settle(harness: Harness): Promise<void> {
       pty.emitExit(0);
     }
   }
-  await harness.manager.dispose();
+  await disposeInstanceManager(harness.manager);
 }
 
 test("error-row verification refuses original role/catalog aliases rather than stripping them", () => {

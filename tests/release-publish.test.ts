@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
-import { loadReleaseModule, projectRoot } from "./helpers/release-scripts";
+import { copyReleaseFixtureTree, loadReleaseModule } from "./helpers/release-scripts";
 import { withLoopbackServer } from "./helpers/release-loopback";
 import type { LoopbackHandler, LoopbackStats } from "./helpers/release-loopback";
 import type { ChangelogModule, Eligibility, FetchLike, PackagingModule, PublishModule, PublishSummary } from "./helpers/release-scripts";
@@ -114,7 +114,7 @@ function newFormatChangelog(n: number, body: string): string {
   ].join("\n");
 }
 
-function makeRepo(opts: {
+function buildPublishRepo(opts: {
   baselineChangelog?: string;
   c1Changelog?: string;
   sideChangelog?: string;
@@ -163,6 +163,32 @@ function makeRepo(opts: {
   // changes no Git system/global config and no GIT_CONFIG environment.
   git(root, "-c", "core.autocrlf=false", "reset", "--hard", "main");
   return { root, baseline, mainChild: c1, side, mergeCommit };
+}
+
+let publishRepoTemplate: SyntheticRepo | undefined;
+
+function makeRepo(opts: {
+  baselineChangelog?: string;
+  c1Changelog?: string;
+  sideChangelog?: string;
+  mergeChangelog?: string;
+  producerSource?: string;
+} = {}): SyntheticRepo {
+  // Almost all orchestration cases use the same four-commit graph.  Build that
+  // graph once, then physically copy it so each case still owns its refs,
+  // objects, index, and checkout.  Custom changelog/producer fixtures retain
+  // their independent construction path.
+  if (Object.values(opts).some((value) => value !== undefined)) return buildPublishRepo(opts);
+  let template = publishRepoTemplate;
+  if (!template) {
+    template = buildPublishRepo();
+    publishRepoTemplate = template;
+    const templateRoot = template.root;
+    process.on("exit", () => rmSync(templateRoot, { recursive: true, force: true }));
+  }
+  const root = mkdtempSync(join(tmpdir(), "release-publish-"));
+  copyReleaseFixtureTree(template.root, root);
+  return { ...template, root };
 }
 
 function git(root: string, ...args: string[]): string {
@@ -1688,8 +1714,6 @@ test("Android verification failure blocks publication and published plans cannot
 // the build (and therefore any publication). The helper's success path on a
 // real artifact is covered end to end in release-package.test.ts.
 
-const REAL_ROOT = projectRoot();
-
 function buildEligibility(version: string): Eligibility {
   return {
     n: 1,
@@ -1720,12 +1744,13 @@ test("the production artifact build smoke-verifies the exact tarball before retu
     return { installed: "", packageName: String(options.packageName), version: String(options.version) };
   });
   try {
-    const build = await publish.buildReleaseArtifacts({ eligibility, projectRoot: REAL_ROOT, scratch });
+    const projectRoot = fixtureProjectRoot(scratch);
+    const build = await publish.buildReleaseArtifacts({ eligibility, projectRoot, scratch });
     assert.equal(calls.length, 1, "the install smoke must run exactly once per artifact build");
     assert.equal(calls[0].packageName, "pi-review-gate");
     assert.equal(calls[0].version, eligibility.version);
     assert.equal(calls[0].scratchRoot, scratch);
-    assert.equal(calls[0].projectRoot, REAL_ROOT);
+    assert.equal(calls[0].projectRoot, projectRoot);
     const tarballPath = String(calls[0].tarballPath);
     assert.equal(basename(tarballPath), publish.tarballFilenameFor(eligibility.version));
     assert.ok(statSync(tarballPath).isFile(), "the smoke must be pointed at the actual generated tarball");
@@ -1738,8 +1763,8 @@ test("the production artifact build smoke-verifies the exact tarball before retu
   }
 });
 
-// A small but genuinely valid package project used ONLY as the source checkout
-// of the failing-install-smoke case below. It carries the same identity fields,
+// A small but genuinely valid package project used by the production
+// artifact-build cases below. It carries the same identity fields,
 // `files` allowlist shape, lockfile layout, and TypeScript project the real
 // checkout provides, so the real staging build still runs every step it runs
 // in production on this input: copy the packaged inputs, compile TypeScript
@@ -1747,7 +1772,8 @@ test("the production artifact build smoke-verifies the exact tarball before retu
 // verify it against the derived allowlist plus the fixed required-entry list.
 // Only the size of the repository input differs; nothing before the install
 // gate is stubbed, cached, or injected, and the gate itself stays the untouched
-// throwing `verifyInstalledTarball` stub. `types: []` keeps the compile
+// throwing `verifyInstalledTarball` stub in the failure case. The full-checkout
+// success path remains covered end to end by release-package.test.ts. `types: []` keeps the compile
 // independent of any `@types` package near the scratch directory.
 const FIXTURE_PROJECT_FILES: Record<string, string> = {
   "package.json": `${JSON.stringify({

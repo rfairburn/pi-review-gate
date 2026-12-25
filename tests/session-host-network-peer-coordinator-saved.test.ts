@@ -32,7 +32,7 @@ import type {
 	PeerSavedListTarget,
 } from "../src/session-host/network/peer-saved";
 import type { PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
-import { createPeerProtectionTestPolicy, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection, type PeerStateTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -41,10 +41,10 @@ import {
 	type StartedCoordinator,
 } from "./session-host-network-peer-coordinator-helpers";
 
-function hooks(preferencesPermissions: PeerStateTestPolicy = createPeerProtectionTestPolicy()): PeerCoordinatorTestHooks {
+function hooks(preferencesPermissions: PeerStateTestPolicy = createPeerCoordinatorTestPolicy()): PeerCoordinatorTestHooks {
 	return {
 		preferencesPermissions,
-		peerStatePermissions: createPeerProtectionTestPolicy(),
+		peerStatePermissions: createPeerCoordinatorTestPolicy(),
 	};
 }
 
@@ -483,8 +483,9 @@ test("the coordinator checks current owner exposure at the actual queued Delete 
 });
 
 test("owner protected settings that become unavailable after publication fail delete exposure closed, live", async (t) => {
+	useNativePeerProtection(t);
 	const provider = savedProvider();
-	const ownerPreferencesPolicy = createPeerProtectionTestPolicy();
+	const ownerPreferencesPolicy = createPeerCoordinatorTestPolicy();
 	const pair = await savedPair(t, { factory: provider.factory, savedViewer: true, ownerPreferencesPolicy });
 	await waitSaved(pair.requester, true, "the owner's initial delete exposure");
 	await pair.requester.coordinator.ownerSaved.list(

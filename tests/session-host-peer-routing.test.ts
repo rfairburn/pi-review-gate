@@ -28,7 +28,7 @@ import type {
 	PeerUiSnapshot,
 	PeerUiTrustedPeer,
 } from "../src/session-host/peer-ui-protocol";
-import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerCoordinatorTestPolicy, useNativePeerProtection } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -58,7 +58,7 @@ function routingCommand(toggle: RoutingToggle, enabled: boolean): PeerUiCommand 
 }
 
 function hooks(): PeerCoordinatorTestHooks {
-	return { preferencesPermissions: createPeerProtectionTestPolicy(), peerStatePermissions: createPeerProtectionTestPolicy() };
+	return { preferencesPermissions: createPeerCoordinatorTestPolicy(), peerStatePermissions: createPeerCoordinatorTestPolicy() };
 }
 
 /** One synthetic owner Review configuration envelope, opaque on the owner side. */
@@ -428,6 +428,7 @@ async function openRelayReviewOn(fixture: RelayFixture): Promise<PeerUiHost> {
 // ---------------------------------------------------------------------------
 
 test("the three #788 routing toggles default Off, round-trip through their commands, and persist across a reopen", async (t) => {
+	useNativePeerProtection(t);
 	const side = await startSide(t, {});
 
 	const initial = side.log.latest().settings;

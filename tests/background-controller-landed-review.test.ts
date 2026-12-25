@@ -116,6 +116,9 @@ function executionConfig(
       routes: { execute: [{ resourceId: "default" }], research: [] },
     },
     retainBundles: "always",
+    // An advance needs dozens of Git launches. Its five-second default has its
+    // own tests; on a busy machine it would only skip the advances asserted here.
+    reviewCaptureTimeoutMs: 60_000,
   });
 }
 
@@ -889,7 +892,10 @@ for (const strategy of ["git", "raw"] as const) {
     });
   }
 
+  // The save happens after the advance and never looks at the strategy, so Git
+  // repeats one failure; raw covers all three.
   for (const failure of ["unavailable", "refused", "throws"] as const) {
+    if (strategy === "git" && failure !== "refused") continue;
     test(`${strategy} parent replacement retains both generations when durable acknowledgement ${failure}`, async () => {
       const root = await mkdtemp(join(tmpdir(), `pi-review-parent-unsaved-${strategy}-`));
       let controller: BackgroundExecutionController | undefined;

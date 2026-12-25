@@ -6,8 +6,10 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { after, before, test } from "node:test";
+import { after, afterEach, before, test } from "node:test";
 import { extensionFromArgs, isCompiledExtension, writeFakeNpm, writeRequiredOutputs } from "./launcher-prepare-fixtures";
+import { capturePreparedLauncherState, seedPreparedLauncherState } from "./helpers/prepared-launcher-state";
+import type { PreparedLauncherState, PreparedLauncherStateMode } from "./helpers/prepared-launcher-state";
 import { piAgentConfigPath, reviewGateConfigCandidates } from "../src/config-path";
 
 const execFileAsync = promisify(execFile);
@@ -22,6 +24,10 @@ const execFileAsync = promisify(execFile);
 const helperPath = resolve("scripts/pi-review-gate-launcher.cjs");
 const cmdPath = resolve("scripts/pi-review-gate.cmd");
 const isWindows = process.platform === "win32";
+
+let preparedTemplate: Promise<PreparedLauncherState> | undefined;
+let preparedTemplateRoot: string | undefined;
+let bootstrapFixture: { agentDir: string; root: string; home: string } | undefined;
 
 // The helper is CommonJS on purpose (the launcher must resolve paths before a
 // build exists); requiring it provides unit seams without running its main().
@@ -155,7 +161,7 @@ interface Fixture {
   removedConfigPath: string;
 }
 
-async function makeFixture(prefix: string, options: { skipNpmShim?: boolean; emptyDdgsVenv?: boolean } = {}): Promise<Fixture> {
+async function makeFixture(prefix: string, options: { skipNpmShim?: boolean; emptyDdgsVenv?: boolean; warm?: PreparedLauncherStateMode; bootstrap?: boolean; skills?: boolean } = {}): Promise<Fixture> {
   // The home directory deliberately contains spaces: paths-with-spaces must
   // survive every launcher seam (resolution, publication, export, pi spawn).
   const root = await mkdtemp(join(tmpdir(), prefix));
@@ -217,7 +223,7 @@ async function makeFixture(prefix: string, options: { skipNpmShim?: boolean; emp
     await writePosixDdgsPythonStub(ddgsVenv);
   }
 
-  return {
+  const fixture = {
     root,
     home,
     bin,
@@ -228,6 +234,11 @@ async function makeFixture(prefix: string, options: { skipNpmShim?: boolean; emp
     fallbackConfigPath: join(home, ".config", "pi-review-gate", "config.json"),
     removedConfigPath: join(home, ".config", "pi", "review-gate.json"),
   };
+  if (options.bootstrap) bootstrapFixture = fixture;
+  if (isWindows && options.warm !== undefined) {
+    await seedPreparedLauncherState(fixture, await ensurePreparedTemplate(), options.warm, { skills: options.skills });
+  }
+  return fixture;
 }
 
 /** An npm-generated Windows batch shim shape, as npm's cmd-shim writes it. */
@@ -321,6 +332,18 @@ function fixtureEnv(fixture: Fixture, overrides: NodeJS.ProcessEnv = {}): NodeJS
 
 async function runHelper(args: string[], env: NodeJS.ProcessEnv, cwd?: string) {
   return execFileAsync(process.execPath, [helperPath, ...args], { env, ...(cwd ? { cwd } : {}) });
+}
+
+function ensurePreparedTemplate(): Promise<PreparedLauncherState> {
+  if (preparedTemplate === undefined) {
+    preparedTemplate = (async () => {
+      const fixture = await makeFixture("pi-review-cmd-template-");
+      preparedTemplateRoot = fixture.root;
+      await runHelper(["--model", "template"], fixtureEnv(fixture));
+      return capturePreparedLauncherState(fixture);
+    })();
+  }
+  return preparedTemplate;
 }
 
 function runHelperExpectingFailure(args: string[], env: NodeJS.ProcessEnv, cwd?: string) {
@@ -538,7 +561,22 @@ before(async () => {
   assert.equal(install.status, 0, `pip install ddgs must succeed on native Windows: ${String(install.stderr)}`);
 });
 
+afterEach(async () => {
+  if (!isWindows || preparedTemplate !== undefined || bootstrapFixture === undefined) return;
+  const fixture = bootstrapFixture;
+  bootstrapFixture = undefined;
+  try {
+    const state = await capturePreparedLauncherState(fixture);
+    preparedTemplate = Promise.resolve(state);
+    preparedTemplateRoot = fixture.root;
+  } catch {
+    // A filtered or failed bootstrap can use the lazy template instead.
+  }
+});
+
 after(async () => {
+  if (preparedTemplate) await preparedTemplate.catch(() => undefined);
+  if (preparedTemplateRoot) await rm(preparedTemplateRoot, { recursive: true, force: true });
   if (windowsDdgsBase) await rm(windowsDdgsBase, { recursive: true, force: true });
 });
 
@@ -548,8 +586,29 @@ after(async () => {
 // shell exactly as production resolution does).
 // ---------------------------------------------------------------------------
 
+if (isWindows) {
+  test("native .cmd entry point performs first launch from cmd.exe", async () => {
+    const fixture = await makeFixture("pi-review-cmd-native-first-", { bootstrap: true });
+    const result = runCmd("scripts\\pi-review-gate.cmd --model example", fixtureEnv(fixture));
+
+    assert.equal(result.status, 0, `stderr: ${result.stderr}`);
+    const launch = JSON.parse(await readFile(join(fixture.capture, "pi.json"), "utf8"));
+    assertExtensionLaunch(launch.args, ["--model", "example"]);
+    assert.equal(launch.configEnv, fixture.defaultConfigPath);
+    assert.equal(launch.codemodeEnv, "1", "the native launch must export the codemode default");
+    assert.equal(launch.ddgsEnv, join(sharedWindowsVenv ?? "", "Scripts", "python.exe"),
+      "the native launch must export the provisioned DDGS python for web search");
+    assert.deepEqual(JSON.parse(await readFile(fixture.defaultConfigPath, "utf8")), zeroModelDefaultConfig);
+    assert.match(String(result.stdout), /pi-review-gate config:/);
+    assert.match(String(result.stderr), /created default zero-model config at/);
+    await assertNoTempLitter(fixture.agentDir);
+  });
+}
+
 test("launcher helper first launch creates a private zero-model default config in the Pi agent directory", async () => {
-  const fixture = await makeFixture("pi-review-cmd-first-");
+  const fixture = await makeFixture("pi-review-cmd-first-", isWindows
+    ? { warm: "all", skills: true }
+    : { bootstrap: true });
 
   // Pi's own agent-directory contents must stay untouched by initialization.
   const piSettings = join(fixture.home, ".pi", "settings.json");
@@ -588,7 +647,7 @@ test("launcher helper first launch creates a private zero-model default config i
 });
 
 test("launcher helper resolves, exports and forwards on a normal launch", async () => {
-  const fixture = await makeFixture("pi-review-cmd-forward-");
+  const fixture = await makeFixture("pi-review-cmd-forward-", { warm: "all", skills: true });
   await mkdir(fixture.agentDir, { recursive: true });
   const prior = '{"enabled":true,"marker":"default"}\n';
   await writeFile(fixture.defaultConfigPath, prior, "utf8");
@@ -633,7 +692,7 @@ test("launcher helper resolves, exports and forwards on a normal launch", async 
 });
 
 test("launcher helper keeps the compatibility fallback and never initializes beside it", async () => {
-  const fixture = await makeFixture("pi-review-cmd-fallback-");
+  const fixture = await makeFixture("pi-review-cmd-fallback-", { warm: "all", skills: true });
   const prior = '{"enabled":true,"marker":"fallback"}\n';
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, prior, "utf8");
@@ -652,7 +711,7 @@ test("launcher helper keeps the compatibility fallback and never initializes bes
 });
 
 test("launcher helper prefers the default config over the compatibility fallback", async () => {
-  const fixture = await makeFixture("pi-review-cmd-precedence-");
+  const fixture = await makeFixture("pi-review-cmd-precedence-", { warm: "all", skills: true });
   await mkdir(fixture.agentDir, { recursive: true });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.defaultConfigPath, '{"enabled":true,"marker":"default"}\n', "utf8");
@@ -666,7 +725,7 @@ test("launcher helper prefers the default config over the compatibility fallback
 });
 
 test("the removed ~/.config/pi/review-gate.json location is never discovered or initialized", async () => {
-  const fixture = await makeFixture("pi-review-cmd-removed-");
+  const fixture = await makeFixture("pi-review-cmd-removed-", { warm: "all", skills: true });
   await mkdir(join(fixture.removedConfigPath, ".."), { recursive: true });
   const prior = '{"enabled":true,"marker":"removed"}\n';
   await writeFile(fixture.removedConfigPath, prior, "utf8");
@@ -700,7 +759,7 @@ test("launcher helper honors PI_CODING_AGENT_DIR with native tilde semantics", a
 });
 
 test("launcher helper never replaces a malformed existing config", async () => {
-  const fixture = await makeFixture("pi-review-cmd-malformed-");
+  const fixture = await makeFixture("pi-review-cmd-malformed-", { warm: "all", skills: true });
   const malformed = "{not json";
   await mkdir(fixture.agentDir, { recursive: true });
   await writeFile(fixture.defaultConfigPath, malformed, "utf8");
@@ -751,7 +810,7 @@ test("launcher helper fails closed over an invalid fallback and never initialize
 });
 
 test("launcher helper prepares once for a source checkout and is current on the next launch", async () => {
-  const fixture = await makeFixture("pi-review-cmd-prepare-");
+  const fixture = await makeFixture("pi-review-cmd-prepare-", { warm: "ddgs" });
   await mkdir(fixture.agentDir, { recursive: true });
   await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
 
@@ -813,7 +872,7 @@ test("launcher helper packaged mode uses the packaged artifact and fails closed 
 
     // With the packaged artifact present the helper uses it and never builds.
     writeRequiredOutputs(stage);
-    const fixture = await makeFixture("pi-review-cmd-package-");
+    const fixture = await makeFixture("pi-review-cmd-package-", { warm: "ddgs" });
     const result = await runStagedHelperExpectingFailure(join(stage, "scripts", "pi-review-gate-launcher.cjs"), ["--model", "example"], fixtureEnv(fixture), scratch).then((outcome) => {
       assert.equal(outcome.status, 0, `stderr: ${outcome.stderr}`);
       return outcome;
@@ -850,7 +909,7 @@ test("launcher helper packaged mode uses the packaged artifact and fails closed 
 });
 
 test("launcher helper quotes spaces, empty arguments and metacharacters for pi", async () => {
-  const fixture = await makeFixture("pi-review-cmd-args-");
+  const fixture = await makeFixture("pi-review-cmd-args-", { warm: "all", skills: true });
   await mkdir(fixture.agentDir, { recursive: true });
   await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
 
@@ -875,7 +934,7 @@ test("launcher helper quotes spaces, empty arguments and metacharacters for pi",
 });
 
 test("launcher helper propagates the launched pi exit status", async () => {
-  const fixture = await makeFixture("pi-review-cmd-exit-");
+  const fixture = await makeFixture("pi-review-cmd-exit-", { warm: "all", skills: true });
   await mkdir(fixture.agentDir, { recursive: true });
   await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
 
@@ -887,7 +946,7 @@ test("launcher helper propagates the launched pi exit status", async () => {
 });
 
 test("launcher helper forwards the kill switch and warns loudly", async () => {
-  const fixture = await makeFixture("pi-review-cmd-disabled-");
+  const fixture = await makeFixture("pi-review-cmd-disabled-", { warm: "all", skills: true });
   await mkdir(fixture.agentDir, { recursive: true });
   await writeFile(fixture.defaultConfigPath, "{}\n", "utf8");
 
@@ -902,7 +961,7 @@ test("launcher helper forwards the kill switch and warns loudly", async () => {
 });
 
 test("launcher helper clears an inherited scheduler flag and honors --scheduler", async () => {
-  const fixture = await makeFixture("pi-review-cmd-scheduler-");
+  const fixture = await makeFixture("pi-review-cmd-scheduler-", { warm: "all", skills: true });
   await mkdir(fixture.agentDir, { recursive: true });
   await writeFile(fixture.defaultConfigPath, "{}\n", "utf8");
 
@@ -973,7 +1032,7 @@ test("launcher helper management verbs pass straight through to pi without setup
 });
 
 test("launcher helper refreshes stale installed orchestrator and completion skills", async () => {
-  const fixture = await makeFixture("pi-review-cmd-skill-");
+  const fixture = await makeFixture("pi-review-cmd-skill-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
   const skillDir = join(fixture.home, ".agents", "skills", "pi-review-gate-orchestrator");
@@ -1027,7 +1086,7 @@ test("launcher helper refreshes stale installed orchestrator and completion skil
 });
 
 test("launcher helper preserves unrelated custom skills under ~/.agents/skills", async () => {
-  const fixture = await makeFixture("pi-review-cmd-custom-skill-");
+  const fixture = await makeFixture("pi-review-cmd-custom-skill-", { warm: "all" });
   const customSkill = join(fixture.home, ".agents", "skills", "my-custom-skill", "SKILL.md");
   const customContent = "---\nname: my-custom-skill\ndescription: user-owned skill\n---\nuser-owned\n";
   await Promise.all([
@@ -1066,7 +1125,7 @@ test("launcher helper preserves unrelated custom skills under ~/.agents/skills",
 });
 
 test("launcher helper migrates proven pre-#151 generic skill copies and preserves modified or unrelated files (#151)", async () => {
-  const fixture = await makeFixture("pi-review-cmd-skill-migration-");
+  const fixture = await makeFixture("pi-review-cmd-skill-migration-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
 
@@ -1114,7 +1173,7 @@ test("launcher helper migrates proven pre-#151 generic skill copies and preserve
 });
 
 test("launcher helper preserves customized generic copies that normalize to shipped content and keeps recovery.md for a customized orchestrator (#154)", async () => {
-  const fixture = await makeFixture("pi-review-cmd-skill-ownership-");
+  const fixture = await makeFixture("pi-review-cmd-skill-ownership-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
 
@@ -1158,7 +1217,7 @@ test("launcher helper preserves customized generic copies that normalize to ship
 });
 
 test("launcher helper removes recovery.md together with a proven generic orchestrator SKILL.md (#154)", async () => {
-  const fixture = await makeFixture("pi-review-cmd-skill-paired-");
+  const fixture = await makeFixture("pi-review-cmd-skill-paired-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
 
@@ -1194,7 +1253,7 @@ test("launcher helper preserves generic copies whose bytes differ from the shipp
   // non-injective and could classify customized bytes as unmodified; the
   // checkout itself is pinned LF instead (.gitattributes: skills/**/*.md and
   // the fixture pin).
-  const fixture = await makeFixture("pi-review-cmd-skill-crlf-");
+  const fixture = await makeFixture("pi-review-cmd-skill-crlf-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
 
@@ -1263,7 +1322,7 @@ test("shipped skill and migration-fixture markdown are pinned LF in every checko
 });
 
 test("launcher helper never deletes through a symlinked legacy skill path (#151)", async () => {
-  const fixture = await makeFixture("pi-review-cmd-skill-alias-");
+  const fixture = await makeFixture("pi-review-cmd-skill-alias-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
 
@@ -1302,7 +1361,7 @@ test("launcher helper fails closed when a directory appears at a skill path befo
   // A directory occupying the exact skill destination (as a concurrent launch
   // or interference would leave behind) must be rejected by the atomic
   // rename instead of being published into, and no pi launch may follow.
-  const fixture = await makeFixture("pi-review-cmd-skill-dir-");
+  const fixture = await makeFixture("pi-review-cmd-skill-dir-", { warm: "all" });
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
   const skillDir = join(fixture.home, ".agents", "skills", "pi-review-gate-orchestrator");
@@ -2225,7 +2284,7 @@ test("helper propagates a failing venv creation", { skip: isWindows ? posixDdgsS
 // ---------------------------------------------------------------------------
 
 async function ddgsCacheFixture(prefix: string): Promise<Fixture> {
-  const fixture = await makeFixture(prefix);
+  const fixture = await makeFixture(prefix, { warm: "application", skills: true });
   await mkdir(fixture.agentDir, { recursive: true });
   await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
   return fixture;
@@ -2657,7 +2716,7 @@ async function recordedPythonSpawns(fixture: Fixture, python: string): Promise<D
 
 if (isWindows) {
   test("native launcher invokes both simple and npm pi.cmd implementations", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-shapes-");
+    const fixture = await makeFixture("pi-review-cmd-native-shapes-", { warm: "all", skills: true });
     for (const shim of [
       '@ECHO off\r\nnode "%~dp0pi-launcher.js" %*\r\n',
       npmCmdShim("pi-launcher.js"),
@@ -2672,25 +2731,8 @@ if (isWindows) {
     }
   });
 
-  test("native .cmd entry point performs first launch from cmd.exe", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-first-");
-    const result = runCmd("scripts\\pi-review-gate.cmd --model example", fixtureEnv(fixture));
-
-    assert.equal(result.status, 0, `stderr: ${result.stderr}`);
-    const launch = JSON.parse(await readFile(join(fixture.capture, "pi.json"), "utf8"));
-    assertExtensionLaunch(launch.args, ["--model", "example"]);
-    assert.equal(launch.configEnv, fixture.defaultConfigPath);
-    assert.equal(launch.codemodeEnv, "1", "the native launch must export the codemode default");
-    assert.equal(launch.ddgsEnv, join(sharedWindowsVenv ?? "", "Scripts", "python.exe"),
-      "the native launch must export the provisioned DDGS python for web search");
-    assert.deepEqual(JSON.parse(await readFile(fixture.defaultConfigPath, "utf8")), zeroModelDefaultConfig);
-    assert.match(String(result.stdout), /pi-review-gate config:/);
-    assert.match(String(result.stderr), /created default zero-model config at/);
-    await assertNoTempLitter(fixture.agentDir);
-  });
-
   test("native .cmd repeat launch preserves the existing config and passes paths with spaces", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-repeat-");
+    const fixture = await makeFixture("pi-review-cmd-native-repeat-", { warm: "all", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     const prior = '{"enabled":true,"marker":"native-repeat"}\n';
     await writeFile(fixture.defaultConfigPath, prior, "utf8");
@@ -2754,7 +2796,7 @@ if (isWindows) {
   });
 
   test("native .cmd propagates pi exit codes and stops on build failure", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-exit-");
+    const fixture = await makeFixture("pi-review-cmd-native-exit-", { warm: "all", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
     const exited = runCmd("scripts\\pi-review-gate.cmd --model example", fixtureEnv(fixture, { PI_EXIT_CODE: "9" }));
@@ -2773,7 +2815,7 @@ if (isWindows) {
   });
 
   test("native .cmd works from PowerShell", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-ps-");
+    const fixture = await makeFixture("pi-review-cmd-native-ps-", { warm: "all", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
 
@@ -2790,7 +2832,7 @@ if (isWindows) {
   });
 
   test("native .cmd forwards embedded quotes combined with metacharacters literally from cmd.exe", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-combo-");
+    const fixture = await makeFixture("pi-review-cmd-native-combo-", { warm: "all", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
 
@@ -2811,7 +2853,7 @@ if (isWindows) {
   });
 
   test("native .cmd preserves literal percent text received from PowerShell", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-percent-");
+    const fixture = await makeFixture("pi-review-cmd-native-percent-", { warm: "all", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
 
@@ -2835,7 +2877,7 @@ if (isWindows) {
   });
 
   test("native helper validates a real cached DDGS venv exactly once without provisioning", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-ddgs-warm-");
+    const fixture = await makeFixture("pi-review-cmd-native-ddgs-warm-", { warm: "application", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
     // The shared venv really contains the pinned wheel, so this is a warm
@@ -2862,7 +2904,7 @@ if (isWindows) {
   });
 
   test("native helper provisions DDGS from scratch without Bash", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-ddgs-");
+    const fixture = await makeFixture("pi-review-cmd-native-ddgs-", { warm: "application", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
     // Point the venv override at the fixture's empty directory: the helper
@@ -2900,7 +2942,7 @@ if (isWindows) {
       assert.equal(await launchStarted(missingFixture), false);
 
       writeRequiredOutputs(stage);
-      const fixture = await makeFixture("pi-review-cmd-native-packaged-");
+      const fixture = await makeFixture("pi-review-cmd-native-packaged-", { warm: "ddgs" });
       const result = runCmd(`"${join(stage, "scripts", "pi-review-gate.cmd")}" --model example`, fixtureEnv(fixture));
       assert.equal(result.status, 0, `stderr: ${result.stderr}`);
       assert.equal(await pathExists(join(fixture.capture, "npm-args")), false,
@@ -2922,7 +2964,7 @@ if (isWindows) {
   });
 
   test("native helper repairs an invalid cached venv by installing the pinned wheel", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-repair-");
+    const fixture = await makeFixture("pi-review-cmd-native-repair-", { warm: "application", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
     // A really created venv without ddgs installed: a valid python at the
@@ -2960,7 +3002,7 @@ if (isWindows) {
   });
 
   test("native helper fails closed when the broken venv cannot be repaired", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-refuse-");
+    const fixture = await makeFixture("pi-review-cmd-native-refuse-", { warm: "application", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
     // A venv-shaped directory whose interpreter is not Python (the Node binary
@@ -3030,7 +3072,7 @@ if (isWindows) {
   });
 
   test("native helper propagates a failing venv creation", async () => {
-    const fixture = await makeFixture("pi-review-cmd-native-venvfail-");
+    const fixture = await makeFixture("pi-review-cmd-native-venvfail-", { warm: "application", skills: true });
     await mkdir(fixture.agentDir, { recursive: true });
     await writeFile(fixture.defaultConfigPath, '{"enabled":true}\n', "utf8");
     // An existing regular file at the venv target makes the real toolchain's

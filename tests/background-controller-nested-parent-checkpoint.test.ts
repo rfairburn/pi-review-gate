@@ -394,8 +394,10 @@ function landingConfig(script: string, policy: "off" | "reviewed" | "unreviewed"
   });
 }
 
+// The root row is the control for path prefixes; policy does not depend on the prefix.
 for (const where of ["nested", "root"] as const) {
   for (const policy of ["off", "reviewed", "unreviewed"] as const) {
+    if (where === "root" && policy !== "reviewed") continue;
     test(`${where} Git parent checkpoint: ${policy} landing advances only eligible repository-relative paths`, async () => {
       const { repo, nested } = await nestedRepository(`pi-review-nested-land-${where}-${policy}-`, { pinsCheckoutEol: true });
       const scripts = await realpath(await mkdtemp(join(tmpdir(), "pi-review-nested-land-script-")));

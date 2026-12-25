@@ -243,3 +243,22 @@ export function loadReleaseModule<T>(name: string): T {
 export function projectRoot(): string {
   return findProjectRoot();
 }
+
+// Copy a fixture tree without aliases.  In particular, do not use Git's
+// shared-object/alternates mechanisms: each test owns its refs, index, objects,
+// and worktree and must be able to mutate them independently.
+export function copyReleaseFixtureTree(from: string, to: string): void {
+  fs.mkdirSync(to, { recursive: true });
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const source = path.join(from, entry.name);
+    const destination = path.join(to, entry.name);
+    if (entry.isDirectory()) {
+      copyReleaseFixtureTree(source, destination);
+    } else if (entry.isFile()) {
+      fs.writeFileSync(destination, fs.readFileSync(source));
+      fs.chmodSync(destination, (fs.statSync(source).mode & 0o777) | 0o600);
+    } else {
+      throw new Error(`release fixture template contains a non-plain entry: ${source}`);
+    }
+  }
+}

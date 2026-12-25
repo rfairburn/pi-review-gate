@@ -155,10 +155,11 @@ function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2", l
   copyTree(templateSeed, seed);
   copyTree(templateWork, work);
   // The copy's origin names only this fixture's own bare remote, before the
-  // fetch below and before any product write through origin.
+  // later fetches and before any product write through origin.
   git(work, "remote", "set-url", "origin", remote);
   const fetchMain = () => git(work, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main");
-  fetchMain();
+  // The physical copy already has the same fetched origin/main ref as the
+  // copied bare remote, so repeating this setup fetch would only add a process.
   // Another ordinary pull request merged to remote main after the job fetched it.
   const advanceMain = (path: string, content: string) => {
     writeFileSync(join(seed, path), content);

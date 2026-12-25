@@ -12,10 +12,13 @@
  * shared fixture, production policy, and ownership teardown live in the
  * canonical support module
  * tests/helpers/session-host-native-claude-attach-routing-store-windows-fixture.ts,
- * which documents the fixture contract. Every policy here is the REAL
- * production policy with recording (and, in the awaited forms, delayed)
- * wrappers around exactly the three artifact members, so every acceptance and
- * refusal is the production verdict.
+ * which documents the fixture contract. Every policy here is the production
+ * policy with recording (and, in the awaited forms, delayed) wrappers around
+ * exactly the three artifact members. Most cases are about when and in what
+ * order those members run, so their bodies check only that the path still names
+ * the identity the store passed. The awaited half of the first case, the event
+ * loop case, and the sync-then-awaited and mid-proof change cases keep the real DACL helper for every proof: a change right after an
+ * instant proof can share its file-time tick and go unseen.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -105,6 +108,8 @@ function recordingPolicy(
     readonly reject?: boolean;
     readonly mutateAfterProof?: "directory" | "file";
     readonly bindCheck?: boolean;
+    /** Run the production DACL helper for every proof instead of the identity check. */
+    readonly realDacl?: boolean;
     /** Refuse only the store directory's own proof, so earlier proofs succeed. */
     readonly rejectStoreDirectory?: boolean;
     /** Called (at proof start and after the delay) around every awaited proof of this exact path. */
@@ -113,9 +118,17 @@ function recordingPolicy(
   },
 ): PeerStatePermissionPolicy {
   const base = production();
-  const baseDir = requiredArtifactMethod(base, "assertPrivateArtifactDirectory");
-  const baseFile = requiredArtifactMethod(base, "assertPrivateArtifactFile");
-  const baseProtect = requiredArtifactMethod(base, "protectCreatedArtifactFile");
+  const identityOnly = (path: string, expected: WindowsPrivateArtifactIdentity): void => {
+    const named = lstatSync(path, { bigint: true });
+    if (named.dev !== expected.dev || named.ino !== expected.ino) throw new Error("the proof names another object");
+  };
+  const body = (member: "assertPrivateArtifactDirectory" | "assertPrivateArtifactFile" | "protectCreatedArtifactFile") => {
+    const real = requiredArtifactMethod(base, member);
+    return options.realDacl === true ? real : identityOnly;
+  };
+  const baseDir = body("assertPrivateArtifactDirectory");
+  const baseFile = body("assertPrivateArtifactFile");
+  const baseProtect = body("protectCreatedArtifactFile");
   const delay = options.delayMs ?? 0;
   const note = (member: string, path: string, awaited: boolean): void => {
     rec.calls.push(`${member} ${proofName(path)}`);
@@ -234,7 +247,7 @@ test("real Windows: awaited artifact proofs publish, read, and rearm with the sy
   const asyncStateRoot = protectedDirectory(asyncRoot);
   const asyncRec = recorder();
   const asyncOutcomes = await exerciseSequence(asyncStateRoot,
-    storage(recordingPolicy(asyncRec, { form: "async", delayMs: 180 })));
+    storage(recordingPolicy(asyncRec, { form: "async", delayMs: 180, realDacl: true })));
 
   const partialRoot = await ownedRoot(t);
   const partialStateRoot = protectedDirectory(partialRoot);
@@ -273,7 +286,7 @@ test("real Windows: the awaited proofs keep the host event loop running during t
   const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   const rec = recorder();
-  const options = storage(recordingPolicy(rec, { form: "async", delayMs: 250 }));
+  const options = storage(recordingPolicy(rec, { form: "async", delayMs: 250, realDacl: true }));
   let ticks = 0;
   const ticker = setInterval(() => { ticks += 1; }, 10);
   let unrelatedFired = 0;
@@ -422,12 +435,12 @@ test("real Windows: a refusal or a mid-proof change during an awaited proof refu
     const syncStateRoot = protectedDirectory(syncRoot);
     const syncRec = recorder();
     const syncCreated = await createNativeClaudeAttachSeed(syncStateRoot, {},
-      storage(recordingPolicy(syncRec, { form: "sync", ...extra })));
+      storage(recordingPolicy(syncRec, { form: "sync", realDacl: true, ...extra })));
     const asyncRoot = await ownedRoot(t);
     const asyncStateRoot = protectedDirectory(asyncRoot);
     const asyncRec = recorder();
     const asyncCreated = await createNativeClaudeAttachSeed(asyncStateRoot, {},
-      storage(recordingPolicy(asyncRec, { form: "async", delayMs: 180, ...extra })));
+      storage(recordingPolicy(asyncRec, { form: "async", delayMs: 180, realDacl: true, ...extra })));
     assert.deepEqual(asyncCreated, syncCreated, `${label}: the awaited refusal is the sync refusal`);
     assert.notEqual(syncCreated.status, "created", `${label}: the case really refuses`);
     assert.deepEqual(asyncRec.calls, syncRec.calls, `${label}: identical proof sequence up to the refusal`);
@@ -444,7 +457,7 @@ test("real Windows: records published through sync members read back through awa
   // returns the same record; the awaited republication leaves one route entry.
   const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
-  const syncOnly = storage(recordingPolicy(recorder(), { form: "sync" }));
+  const syncOnly = storage(recordingPolicy(recorder(), { form: "sync", realDacl: true }));
   const created = await createNativeClaudeAttachSeed(stateRoot, {}, syncOnly);
   assert.equal(created.status, "created", JSON.stringify(created));
   if (created.status !== "created") return;
@@ -452,7 +465,7 @@ test("real Windows: records published through sync members read back through awa
   assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput(), {}, syncOnly),
     { status: "published", revision: 1 });
   const rec = recorder();
-  const awaited = storage(recordingPolicy(rec, { form: "async", delayMs: 180 }));
+  const awaited = storage(recordingPolicy(rec, { form: "async", delayMs: 180, realDacl: true }));
   const loaded = await readNativeClaudeAttachRouteForLaunch(stateRoot, seed.launchId, {}, awaited);
   assert.equal(loaded.status, "loaded");
   if (loaded.status !== "loaded") return;

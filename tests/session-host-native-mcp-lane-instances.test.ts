@@ -65,6 +65,7 @@ import type {
   OwnedCodexBackendSettlement,
   OwnedCodexBackendStatus,
 } from "../src/session-host/native-codex-backend";
+import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 /**
  * Focused coverage of the OPTIONAL native MCP lane of `InstanceManager` (#682).
@@ -494,7 +495,7 @@ async function withHarness(
     if (process.platform === "win32") {
       for (const pty of harness.spawned) if (!pty.exited) pty.emitExit(0);
     }
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     rmSync(harness.root, { recursive: true, force: true });
   }
 }
@@ -1192,7 +1193,7 @@ test("the child's exit releases the registration, then the owned MCP artifact le
     assert.equal(source.releaseCount, 1);
     assert.equal(harness.leases[0]!.cleanupCount, 1);
     await assertRefused(call(source), "an exited row's endpoint is dead");
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     assert.equal(source.releaseCount, 1);
     assert.equal(harness.leases[0]!.cleanupCount, 1, "disposal never releases twice");
   });
@@ -1318,7 +1319,7 @@ test("the real broker accepts the manager's lane endpoint and the source is gone
     assert.equal(counts.call(broker).sources, 0, "the broker source is released with the run");
     assert.equal(harness.leases[0]!.cleanupCount, 1);
   } finally {
-    await harness.manager.dispose();
+    await disposeInstanceManager(harness.manager);
     await broker.dispose();
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -2812,7 +2813,7 @@ test("a real broker: retaining the authenticated connection recovers; authentica
       assert.equal(delegate.calls.length, 1);
     } finally {
       for (const socket of sockets) socket.destroy();
-      await harness.manager.dispose();
+      await disposeInstanceManager(harness.manager);
       await broker.dispose();
       rmSync(harness.root, { recursive: true, force: true });
     }

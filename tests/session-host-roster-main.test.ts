@@ -87,6 +87,12 @@ const TAB = "\t";
 const SCRATCH_ROOT = join(realpathSync(tmpdir()), "prg-session-host-roster-main-tests");
 const SESSION_TIMESTAMP = "2025-01-01T00:00:00.000Z";
 
+/** Wait for work Main does not await, such as a frame or a file removal, up to a generous limit. */
+async function eventually(condition: () => boolean): Promise<void> {
+  const deadline = performance.now() + 10_000;
+  while (!condition() && performance.now() < deadline) await delay(10);
+}
+
 function makeRoot(prefix: string): string {
   mkdirSync(SCRATCH_ROOT, { recursive: true });
   return realpathSync(mkdtempSync(join(SCRATCH_ROOT, `${prefix}-`)));
@@ -2572,7 +2578,7 @@ test("#1292 a full roster is announced and leaves out inactive entries before ac
     const liveIds = alive.map((view) => view.id);
     assert.deepEqual(savedSlots(), ["ended-0", ...liveIds], "every running session is saved, then ended ones while they fit");
     assert.equal(bells(), 1);
-    await delay(50);
+    await eventually(() => /! Session roster full/.test(header()));
     assert.match(header(), /! Session roster full: 2 not saved/);
     assert.ok(harness.sidebar);
     assert.match(drawnRoster(harness.sidebar).join(" ").replace(/\s+/g, " "), /saved session roster is full: 2 inactive entries/);
@@ -2603,7 +2609,7 @@ test("#1292 a full roster is announced and leaves out inactive entries before ac
       await nextTurn();
     }
     assert.deepEqual(savedSlots(), [...liveIds, "late-1"]);
-    await delay(50);
+    await eventually(() => !/Session roster full/.test(header()) && !associationExists());
     assert.doesNotMatch(header(), /Session roster full/);
     assert.doesNotMatch(drawnRoster(harness.sidebar).join(" "), /roster is full/);
     assert.equal(bells(), 3);

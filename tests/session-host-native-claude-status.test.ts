@@ -1325,6 +1325,152 @@ test("a launch baseline survives its own SessionStart but never crosses observed
   assert.deepEqual(worked.snapshot(), { busy: null, pendingInput: false, activity: [] });
 });
 
+const IDLE: NativeClaudeForegroundObservation = { busy: false, pendingInput: false, activity: ["Ready"] };
+
+/** The two hooks Claude Code 2.1.358 sends for an in-pane `/resume`, or for `/branch` with source `fork`. */
+function inPaneResume(reducer: NativeClaudeStatusReducer, source = "resume"): NativeClaudeForegroundObservation[] {
+  const end = reducer.reduce(hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" }));
+  const start = reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source, prompt_id: "resume-command" }));
+  expectOutcome(end, "applied", "scope-ended");
+  expectOutcome(start, "applied", "scope-rebound");
+  return [snapshotOf(end), snapshotOf(start)];
+}
+
+test("#790 a /resume or /branch at an idle prompt keeps the row idle through both halves of the boundary", () => {
+  const idleBefore: Record<string, (reducer: NativeClaudeStatusReducer) => void> = {
+    "no prompt yet": () => {},
+    "a finished turn": (reducer) => {
+      reducer.reduce(hook("UserPromptSubmit", { prompt_id: "p1" }));
+      reducer.reduce(hook("Stop", { prompt_id: "p1" }));
+      reducer.confirmTurnEnd({ promptId: "p1" });
+    },
+    "an interrupted turn": (reducer) => {
+      reducer.reduce(hook("UserPromptSubmit", { prompt_id: "p1" }));
+      reducer.reduce(hook("Interrupt", { prompt_id: "p1" }));
+      reducer.confirmInterrupted("p1");
+    },
+  };
+  for (const [name, arrange] of Object.entries(idleBefore)) for (const source of ["resume", "fork"]) {
+    const reducer = new NativeClaudeStatusReducer();
+    reducer.observeOwnedStartup();
+    reducer.reduce(hook("SessionStart", { source: "startup" }));
+    arrange(reducer);
+    assert.deepEqual(reducer.snapshot(), IDLE, name);
+    assert.deepEqual(inPaneResume(reducer, source), [IDLE, IDLE], `${name}, ${source}`);
+    // The claim no longer rests on the outgoing conversation's transcript.
+    assert.deepEqual(reducer.withdrawTranscriptForeground(), IDLE, name);
+
+    // The new conversation's own turn takes over and ends on its own evidence.
+    reducer.reduce(hook("UserPromptSubmit", { session_id: OTHER_SESSION, prompt_id: "p2" }));
+    assert.equal(reducer.snapshot().busy, true, name);
+    reducer.reduce(hook("Stop", { session_id: OTHER_SESSION, prompt_id: "p2" }));
+    expectOutcome(reducer.confirmTurnEnd({ sessionId: OTHER_SESSION, promptId: "p2" }), "applied", "turn-ended-confirmed");
+
+    // The end hook can lose the race to the start: the same idle row, the same answer.
+    const startOnly = snapshotOf(reducer.reduce(hook("SessionStart", { source: "resume" })));
+    assert.deepEqual(startOnly, IDLE, name);
+    // A fork with no end before it is an Agents-view move: it carries nothing.
+    assert.equal(snapshotOf(reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source: "fork" }))).busy, null, name);
+  }
+});
+
+test("#790 a /resume or /branch never idles a row that was running, waiting, or unknown", () => {
+  const notAtRest: Record<string, (reducer: NativeClaudeStatusReducer) => void> = {
+    "running": (reducer) => { reducer.reduce(hook("UserPromptSubmit", { prompt_id: "p1" })); },
+    "stopped but not confirmed ended": (reducer) => {
+      reducer.reduce(hook("UserPromptSubmit", { prompt_id: "p1" }));
+      reducer.reduce(hook("Stop", { prompt_id: "p1" }));
+    },
+    "waiting on a root question": (reducer) => {
+      reducer.reduce(hook("UserPromptSubmit", { prompt_id: "p1" }));
+      reducer.reduce(questionOpen("q1", { prompt_id: "p1" }));
+    },
+    "idle with a subagent's question open": (reducer) => {
+      reducer.reduce(questionOpen("q1", { agent_id: "agent-1" }));
+    },
+    "a failed turn": (reducer) => {
+      reducer.reduce(hook("UserPromptSubmit", { prompt_id: "p1" }));
+      reducer.reduce(hook("StopFailure", { prompt_id: "p1" }));
+    },
+    "a lost hook lane": (reducer) => { reducer.invalidate(); reducer.reduce(hook("Stop")); },
+  };
+  for (const [name, arrange] of Object.entries(notAtRest)) {
+    for (const [lostEnd, source] of [[false, "resume"], [true, "resume"], [false, "fork"], [true, "fork"]] as const) {
+      const reducer = new NativeClaudeStatusReducer();
+      reducer.observeOwnedStartup();
+      reducer.reduce(hook("SessionStart", { source: "startup" }));
+      arrange(reducer);
+      if (!lostEnd) assert.equal(snapshotOf(reducer.reduce(hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" }))).busy, null, name);
+      const start = snapshotOf(reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source, prompt_id: "resume-command" })));
+      assert.deepEqual(start, { busy: null, pendingInput: false, activity: [] }, name);
+    }
+  }
+});
+
+test("#790 a boundary hook older than the newest root start neither carries idle nor ends the live turn", () => {
+  const late = (reducer: NativeClaudeStatusReducer, event: ReturnType<typeof hook>) => reducer.reduce(event, true, "none", true);
+  const idle = new NativeClaudeStatusReducer();
+  idle.observeOwnedStartup();
+  idle.reduce(hook("SessionStart", { source: "startup" }));
+  inPaneResume(idle);
+  // The start of a conversation the process already left, delivered last.
+  assert.equal(snapshotOf(late(idle, hook("SessionStart", { session_id: "session-between", source: "resume" }))).busy, null);
+
+  const running = new NativeClaudeStatusReducer();
+  running.reduce(hook("SessionStart", { source: "resume" }));
+  running.reduce(hook("UserPromptSubmit", { prompt_id: "p1" }));
+  // The end of an earlier visit to this same conversation.
+  expectOutcome(late(running, hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" })), "ignored", "stale-prompt");
+  assert.equal(running.snapshot().busy, true);
+});
+
+test("#790 the idle claim held for a /resume start ends with any other boundary or root work", () => {
+  const held = (): NativeClaudeStatusReducer => {
+    const reducer = new NativeClaudeStatusReducer();
+    reducer.observeOwnedStartup();
+    reducer.reduce(hook("SessionStart", { source: "startup" }));
+    reducer.reduce(hook("SessionEnd", { reason: "resume", prompt_id: "resume-command" }));
+    assert.deepEqual(reducer.snapshot(), IDLE);
+    return reducer;
+  };
+  for (const event of [
+    hook("UserPromptSubmit", { session_id: OTHER_SESSION, prompt_id: "p2" }),
+    hook("PreToolUse", { tool_name: "Bash", tool_use_id: "t1" }),
+    hook("UserPromptSubmit", { session_id: undefined }),
+    questionOpen("q1", { agent_id: "agent-1" }),
+    questionOpen("q1", { agent_id: "agent-1", session_id: OTHER_SESSION }),
+    hook("PreToolUse", { agent_id: "agent-1", tool_name: undefined, tool_use_id: "t1" }),
+  ]) {
+    const reducer = held();
+    reducer.reduce(event);
+    expectUnknown(reducer.snapshot());
+    const late = snapshotOf(reducer.reduce(hook("SessionStart", { session_id: OTHER_SESSION, source: "resume" })));
+    assert.equal(late.busy, null, "and a later start cannot restore the claim");
+  }
+  for (const start of [
+    { session_id: OTHER_SESSION, source: "startup" },
+    { session_id: undefined, source: "resume" },
+    { session_id: undefined, source: "fork", prompt_id: "resume-command" },
+    { session_id: OTHER_SESSION, source: "fork", prompt_id: "another-command" },
+    { session_id: OTHER_SESSION, source: "fork" },
+  ]) {
+    const reducer = held();
+    reducer.reduce(hook("SessionStart", start));
+    assert.equal(reducer.snapshot().busy, null, `${start.source} is not the paired start`);
+  }
+  // A child's hook says nothing about the root, and only a /resume end holds a claim.
+  const child = held();
+  child.reduce(subagentHook("PreToolUse", { tool_name: "Bash", tool_use_id: "t1" }));
+  assert.deepEqual(child.snapshot(), IDLE);
+  for (const reason of ["clear", "prompt_input_exit", "other", undefined]) {
+    const reducer = new NativeClaudeStatusReducer();
+    reducer.observeOwnedStartup();
+    reducer.reduce(hook("SessionStart", { source: "startup" }));
+    reducer.reduce(hook("SessionEnd", { reason }));
+    expectUnknown(reducer.snapshot());
+  }
+});
+
 test("a fresh root SessionStart idles only once the caller's read found no prerecorded work", () => {
   const fresh = new NativeClaudeStatusReducer();
   // The boundary alone still claims no foreground: the provider's `source` says

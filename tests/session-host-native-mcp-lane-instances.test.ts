@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import {
   __test as instancesTest,
@@ -2993,6 +2993,260 @@ test("the real Claude observer: a same-session transcript rebind retires the old
     ...CLEARABLE,
     extra: { ...CLEARABLE.extra, nativeStatusObserverFactory: createNativeStatusObserverFactory() },
   });
+});
+
+test("#790 a managed Claude row keeps idle across /resume, and a refused hook ends an idle claim whose start never came", async () => {
+  await withHarness("resume-idle-continuity", async (harness) => {
+    const id = await createClaude(harness);
+    sourceFor(harness, id).connection = Object.freeze({ connection: "authenticated" });
+    const handlers = harness.hookHandlers.get(id)!;
+    const send = (hook_event_name: "SessionStart" | "SessionEnd" | "UserPromptSubmit" | "Stop", session_id: string, extra: object): void => {
+      const transcript_path = join(harness.root, `${session_id}.jsonl`);
+      writeFileSync(transcript_path, "", { flag: "a" });
+      handlers.onEvent(hook({ hook_event_name, session_id, transcript_path, cwd: harness.workspace, ...extra }));
+    };
+    const status = () => {
+      const view = harness.manager.list().find((candidate) => candidate.id === id);
+      return [view?.busy, view?.pendingInput];
+    };
+    send("SessionStart", UUID_B, { source: "startup" });
+    assert.deepEqual(status(), [false, false]);
+    send("SessionEnd", UUID_B, { reason: "resume" });
+    assert.deepEqual(status(), [false, false]);
+    send("SessionStart", UUID_C, { source: "resume" });
+    assert.deepEqual(status(), [false, false]);
+
+    // This start is lost, so the manager refuses the new conversation's prompt before
+    // the observer sees it. The row cannot go on claiming idle over that turn.
+    send("SessionEnd", UUID_C, { reason: "resume" });
+    assert.deepEqual(status(), [false, false]);
+    send("UserPromptSubmit", UUID_D, { prompt_id: "p-d" });
+    assert.deepEqual(status(), [null, null]);
+
+    // A start the manager refuses ends the claim as well: this one cannot be placed
+    // after the end, so it is not known to be a /branch.
+    const settle = async (session: string, prompt_id: string): Promise<void> => {
+      send("UserPromptSubmit", session, { prompt_id });
+      assert.deepEqual(status(), [true, false]);
+      send("Stop", session, { prompt_id });
+      appendFileSync(join(harness.root, `${session}.jsonl`), `${JSON.stringify({ type: "system", subtype: "stop_hook_summary",
+        sessionId: session, session_id: UUID_B, isSidechain: false, preventedContinuation: false, hookErrors: [],
+        failedHookErrorIndexes: [], uuid: `end-${prompt_id}` })}\n`);
+      await until(() => status()[0] === false, "the turn settles");
+      assert.deepEqual(status(), [false, false]);
+    };
+    send("SessionStart", UUID_B, { source: "resume" });
+    await settle(UUID_B, "p-b");
+    send("SessionEnd", UUID_B, { reason: "resume" });
+    assert.deepEqual(status(), [false, false]);
+    send("SessionStart", UUID_D, { source: "fork" });
+    assert.deepEqual(status(), [null, null]);
+  }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+});
+
+/** A refused call waits on timers that do not keep Node alive, and Node 22 cancels a test whose event loop runs dry. */
+function holdEventLoop(t: TestContext): void {
+  const timer = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(timer));
+}
+
+function branchTurnsCase(title: string, platform: NodeJS.Platform): void {
+  test(title, async (t) => {
+    holdEventLoop(t);
+    const now = 1_000_000;
+    const { cleanup } = installWitnessIo(platform);
+    instancesTest.setNativeMcpClearClockForTests(() => now);
+    try {
+      await withHarness(`branch-${platform}`, async (harness) => {
+        const id = await createClaude(harness);
+        const source = sourceFor(harness, id);
+        source.connection = Object.freeze({ connection: "authenticated" });
+        const handlers = harness.hookHandlers.get(id)!;
+        const send = (hook_event_name: NativeHookEvent["hook_event_name"], session_id: string, extra: object): void => {
+          const transcript_path = join(harness.root, `${session_id}.jsonl`);
+          writeFileSync(transcript_path, "", { flag: "a" });
+          handlers.onEvent(hook({ hook_event_name, session_id, transcript_path, cwd: harness.workspace, relayStartedAtMs: now, ...extra }));
+        };
+        const status = () => {
+          const view = harness.manager.list().find((candidate) => candidate.id === id);
+          return [view?.busy, view?.pendingInput];
+        };
+        const pre = (session: string, tool_use_id: string): void =>
+          send("PreToolUse", session, { tool_name: `mcp__${SERVER_NAME}__Echo`, tool_use_id });
+        send("SessionStart", UUID_B, { source: "startup" });
+        send("UserPromptSubmit", UUID_B, { prompt_id: "p-b" });
+        pre(UUID_B, "toolu_b");
+        await callWith(source, "toolu_b");
+        const original = harness.delegate.calls.at(-1)?.context.run;
+        assert.ok(original);
+        send("Stop", UUID_B, { prompt_id: "p-b" });
+        const summary = (session: string): void => appendFileSync(join(harness.root, `${session}.jsonl`), `${JSON.stringify({
+          type: "system", subtype: "stop_hook_summary", sessionId: session, session_id: UUID_B, isSidechain: false,
+          preventedContinuation: false, hookErrors: [], failedHookErrorIndexes: [], uuid: `end-${session}` })}\n`);
+        summary(UUID_B);
+        await until(() => status()[0] === false, "the first turn settles");
+
+        send("SessionEnd", UUID_B, { reason: "resume", prompt_id: "branch-command" });
+        assert.deepEqual(status(), [false, false]);
+        send("SessionStart", UUID_D, { source: "fork", prompt_id: "branch-command" });
+        assert.deepEqual(status(), [false, false], "idle carries onto the branch");
+        assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_D);
+        assert.equal(original.signal.aborted, true, "the old conversation's scope ended, as for /resume");
+
+        send("UserPromptSubmit", UUID_D, { prompt_id: "p-d" });
+        assert.deepEqual(status(), [true, false]);
+        pre(UUID_D, "toolu_d");
+        await callWith(source, "toolu_d");
+        const branch = harness.delegate.calls.at(-1)?.context;
+        assert.equal(branch?.conversationId, UUID_D, "the branch owns its own work");
+        assert.notEqual(branch?.run, original);
+        pre(UUID_B, "toolu_b_late");
+        await assertRefused(callWith(source, "toolu_b_late"), "the conversation that was left keeps no access");
+        assert.equal(source.releaseCount, 0, "the transport was not spent");
+        send("Stop", UUID_D, { prompt_id: "p-d" });
+        summary(UUID_D);
+        await until(() => status()[0] === false, "the branch's turn settles");
+        assert.deepEqual(status(), [false, false]);
+
+        // The end was used up: another fork is a continuation again, and needs its proof.
+        send("SessionStart", UUID_E, { source: "fork" });
+        pre(UUID_E, "toolu_e");
+        await assertRefused(callWith(source, "toolu_e"), "an unproved fork gets nothing");
+        assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_D);
+        harness.spawned[0]!.emitExit(0);
+      }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+    } finally {
+      instancesTest.setNativeMcpClearClockForTests(undefined);
+      cleanup();
+    }
+  });
+}
+branchTurnsCase("#790 linux: a /branch keeps idle, settles its turns, and gets fresh tools without the old conversation's work", "linux");
+branchTurnsCase("#790 win32: a /branch keeps idle, settles its turns, and gets fresh tools without the old conversation's work", "win32");
+
+function branchAdmissionCase(title: string, platform: NodeJS.Platform): void {
+  test(title, async (t) => {
+    holdEventLoop(t);
+    const now = 1_000_000;
+    instancesTest.setNativeMcpClearClockForTests(() => now);
+    const end = { reason: "resume", prompt_id: "branch-command", relayStartedAtMs: now - 10 };
+    const start = { session_id: UUID_D, prompt_id: "branch-command", relayStartedAtMs: now };
+    const cases: Array<[string, boolean, object | undefined, object]> = [
+      ["the /branch pair", true, end, start],
+      ["no end", false, undefined, start],
+      ["an end of another kind", false, { ...end, reason: "other" }, start],
+      ["a /clear end", false, { ...end, reason: "clear" }, start],
+      ["another conversation's end", false, { ...end, session_id: UUID_E }, start],
+      ["a subagent's end", false, { ...end, agent_id: "agent-1" }, start],
+      ["an unstamped end", false, { ...end, relayStartedAtMs: undefined }, start],
+      ["an unstamped start", false, end, { ...start, relayStartedAtMs: undefined }],
+      ["a start older than the end", false, end, { ...start, relayStartedAtMs: now - 11 }],
+      ["a start from the future", false, end, { ...start, relayStartedAtMs: now + 1 }],
+      // An end whose own start never came must not admit another conversation's fork.
+      ["another command's fork", false, end, { ...start, prompt_id: "other-command" }],
+      ["a fork naming no command", false, end, { ...start, prompt_id: undefined }],
+      ["an end and a fork both naming no command", false, { ...end, prompt_id: undefined }, { ...start, prompt_id: undefined }],
+      ["a fresh start long after the end", false, { ...end, relayStartedAtMs: now - 31_000 }, start],
+      ["a stale start", false, { ...end, relayStartedAtMs: now - 60_000 }, { ...start, relayStartedAtMs: now - 40_000 }],
+      ["the ended conversation itself", false, end, { ...start, session_id: UUID_B }],
+      ["the ended conversation in the other case", false, end, { ...start, session_id: UUID_B.toUpperCase() }],
+      ["another workspace", false, end, { ...start, cwd: tmpdir() }],
+    ];
+    try {
+      for (const [label, admitted, endFields, startFields] of cases) {
+        // A Windows row without the managed route: /branch needs none, as /resume needs none.
+        await withWitnessRow(`branch-only-${platform}`, async (harness, row) => {
+          row.start(UUID_B, "startup");
+          assert.equal(row.current(), UUID_B);
+          const handlers = harness.hookHandlers.get(row.id)!;
+          if (endFields !== undefined) handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: UUID_B, ...endFields }));
+          const before = row.seen.length;
+          handlers.onEvent(hook({ hook_event_name: "SessionStart", source: "fork", cwd: harness.workspace,
+            transcript_path: pathOf(harness, UUID_D), ...startFields }));
+          await settle();
+          assert.equal(row.seen.length - before, admitted ? 1 : 0, label);
+          assert.equal(row.current() === UUID_D, admitted, label);
+          const source = sourceFor(harness, row.id);
+          row.pre(UUID_D, "toolu_fork", now);
+          if (admitted) await callWith(source, "toolu_fork");
+          else await assertRefused(callWith(source, "toolu_fork"), label);
+        }, platform, false);
+      }
+      // One end admits one branch: a background copy's fork neither uses it up nor follows it.
+      await withWitnessRow(`branch-competing-${platform}`, async (harness, row) => {
+        row.start(UUID_B, "startup");
+        const handlers = harness.hookHandlers.get(row.id)!;
+        const fork = (session_id: string, prompt_id: string): void => handlers.onEvent(hook({
+          hook_event_name: "SessionStart", source: "fork", session_id, prompt_id, relayStartedAtMs: now,
+          cwd: harness.workspace, transcript_path: pathOf(harness, session_id) }));
+        handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: UUID_B, ...end }));
+        fork(UUID_E, "fork-command");
+        assert.notEqual(row.current(), UUID_E, "the copy is not the row's conversation");
+        fork(UUID_D, "branch-command");
+        assert.equal(row.current(), UUID_D, "the branch still is");
+        fork(UUID_E, "branch-command");
+        await settle();
+        assert.equal(row.current(), UUID_D, "and the used end admits no second fork");
+      }, platform, false);
+    } finally {
+      instancesTest.setNativeMcpClearClockForTests(undefined);
+    }
+  });
+}
+branchAdmissionCase("#790 linux: a fork is a /branch only right after the bound conversation's own resume end", "linux");
+branchAdmissionCase("#790 win32: a fork is a /branch only right after the bound conversation's own resume end", "win32");
+
+test("#790 win32: a /branch keeps the replay veto on successors refused before the transcript was bound", async (t) => {
+  holdEventLoop(t);
+  const now = 1_000_000;
+  instancesTest.setNativeMcpClearClockForTests(() => now);
+  try {
+    await withWitnessRow("branch-unpinned-seen", async (harness, row) => {
+      row.start(UUID_B, "startup", null);
+      row.start(UUID_D, "fork"); // No bound transcript yet: refused, and remembered.
+      const handlers = harness.hookHandlers.get(row.id)!;
+      const pair = (from: string, to: string): void => {
+        handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: from, reason: "resume", prompt_id: "p", relayStartedAtMs: now }));
+        handlers.onEvent(hook({ hook_event_name: "SessionStart", source: "fork", session_id: to, prompt_id: "p", relayStartedAtMs: now,
+          cwd: harness.workspace, transcript_path: pathOf(harness, to) }));
+      };
+      pair(UUID_B, UUID_D);
+      assert.notEqual(row.current(), UUID_D, "the remembered successor stays refused");
+      row.start(UUID_B, "resume");
+      pair(UUID_B, UUID_D.toUpperCase());
+      assert.notEqual(row.current(), UUID_D.toUpperCase(), "in either case");
+      row.start(UUID_B, "resume");
+      pair(UUID_B, UUID_E);
+      assert.equal(row.current(), UUID_E, "positive control: a new successor is admitted");
+    });
+  } finally {
+    instancesTest.setNativeMcpClearClockForTests(undefined);
+  }
+});
+
+test("#790 a /branch never takes the owner remembered for a proved continuation", async (t) => {
+  holdEventLoop(t);
+  const now = 1_000_000;
+  instancesTest.setNativeMcpClearClockForTests(() => now);
+  try {
+    await withWitnessRow("branch-remembered-owner", async (harness, row) => {
+      await pinnedStartup(row);
+      await assertForkPromoted(row, UUID_D, "the continuation keeps the first conversation's owner");
+      row.start(UUID_E, "resume");
+      assert.equal(row.current(), UUID_E);
+      const handlers = harness.hookHandlers.get(row.id)!;
+      handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: UUID_E, reason: "resume", prompt_id: "p", relayStartedAtMs: now }));
+      handlers.onEvent(hook({ hook_event_name: "SessionStart", source: "fork", session_id: UUID_D, prompt_id: "p", relayStartedAtMs: now,
+        cwd: harness.workspace, transcript_path: pathOf(harness, UUID_D) }));
+      await settle();
+      assert.notEqual(row.current(), UUID_D);
+      const source = sourceFor(harness, row.id);
+      row.pre(UUID_D, "toolu_remembered", now);
+      await assertRefused(callWith(source, "toolu_remembered"), "no access to the remembered owner");
+    });
+  } finally {
+    instancesTest.setNativeMcpClearClockForTests(undefined);
+  }
 });
 
 test("#839 the real Claude observer: hooks of an earlier activation, first seen after a quick /resume back, never reach the delegate", async () => {

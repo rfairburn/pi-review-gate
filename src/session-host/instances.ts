@@ -1899,6 +1899,11 @@ export interface NativeStatusObserver {
 	acceptHook(event: NativeHookEvent, reconfirmRootStartIdentity?: boolean): void;
 	/** One closed failure report from this run's own authenticated relay. */
 	acceptFailure(failure: NativeHookFailure): void;
+	/**
+	 * Optional: an authenticated hook the manager refused before this observer could
+	 * see it. It can only withdraw a claim that was waiting for another hook.
+	 */
+	noteRefusedHook?(event: NativeHookEvent): void;
 	/** Display-only Claude metadata using this observer's independently proved root. */
 	acceptClaudeStatusLine?(observation: ClaudeStatusLineObservation): void;
 	/** Current Claude statusLine model for this exact proved provider visit. */
@@ -3159,7 +3164,7 @@ interface ClaudeMcpContinuity {
 	readonly logicalIds: Map<string, string>;
 	promoting?: ClaudeMcpFork;
 	/** A real conversation end stops admission; transport stays available for a new start. */
-	end?: { readonly reason?: string; readonly relayAt?: number };
+	end?: { readonly reason?: string; readonly relayAt?: number; readonly promptId?: string };
 	startRelayAt?: number;
 	lastAttachInbox?: { readonly sessionId: string; readonly socketPath: string; readonly hookToken: string };
 	monitoringDaemon?: true;
@@ -7184,6 +7189,11 @@ export class InstanceManager {
 			&& event.session_id !== record.claudeAttachRouting.conversationId) return;
 		if (lane !== undefined && continuity !== undefined
 			&& !this.#screenClaudeMcpHook(record, run, lane, continuity, event)) {
+			try {
+				observer.noteRefusedHook?.(event);
+			} catch {
+				this.#retireNativeStatusObserver(record, run);
+			}
 			return;
 		}
 		if (lane !== undefined && continuity === undefined && this.#nativeMcpStaleRevisitEnd(record, run, lane, event)) {
@@ -9829,6 +9839,7 @@ async #ensureNativeReviewDirectoryAsync(
 			if (!isNativeConversationId(sessionId) || !nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)) return false;
 			const windows = state.windows;
 			if (state.promoting?.event === event) return true;
+			const branched = event.source === "fork" && this.#isClaudeBranchStart(state, event);
 			if (windows !== undefined && event.source === "fork") {
 				// #911 Windows: every fork candidate is screened before the unbound and
 				// same-UUID shortcuts, and fences any capture begun before it. A fork never
@@ -9847,13 +9858,19 @@ async #ensureNativeReviewDirectoryAsync(
 				// accept either hex case); the live-predecessor check and the proof keep the
 				// exact provider strings.
 				windows.forkEpoch += 1;
+				const successorKey = sessionId.toLowerCase();
+				// A `/branch` (#790) reads no continuation and takes over no owner, so of
+				// these fences only the replay vetoes concern it.
+				if (branched) {
+					return successorKey !== state.providerId?.toLowerCase() && !windows.unpinnedSeen.has(successorKey)
+						&& windows.unpinnedSeen.size < CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS;
+				}
 				// #911/#912 Windows: Agents-view successor continuity is a privilege of the
 				// protected managed route alone. A row without it keeps its ordinary launch
 				// and its current conversation's tools (and /clear or /resume still give a
 				// fresh owner below), but a fork never starts a continuation proof, so the
 				// predecessor's logical owner can never transfer.
 				if (record.claudeAttachRouting?.windowsManaged !== true) return false;
-				const successorKey = sessionId.toLowerCase();
 				if (successorKey === state.providerId?.toLowerCase()) return false;
 				if (windows.unpinnedSeen.has(successorKey)
 					|| windows.unpinnedSeen.size >= CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS) return false;
@@ -9889,7 +9906,7 @@ async #ensureNativeReviewDirectoryAsync(
 					|| (state.end.reason === "clear" && event.source === "clear"
 						&& (state.end.relayAt === undefined || event.relayStartedAtMs === undefined || event.relayStartedAtMs >= state.end.relayAt));
 			}
-			if (event.source === "fork") {
+			if (event.source === "fork" && !branched) {
 				const transcript = state.transcript;
 				const scope = lane.scope;
 				const stamp = event.relayStartedAtMs;
@@ -9903,9 +9920,9 @@ async #ensureNativeReviewDirectoryAsync(
 				}
 				return false;
 			}
-			// /clear and /resume create a new logical owner; they never inherit the
+			// /clear, /resume and /branch create a new logical owner; they never inherit the
 			// predecessor's work. A resume/clear whose end hook was lost still recovers.
-			return event.source === "resume" || event.source === "clear";
+			return branched || event.source === "resume" || event.source === "clear";
 		}
 		if (state.providerId === undefined) return true;
 		if (sessionId !== state.providerId) {
@@ -9921,7 +9938,7 @@ async #ensureNativeReviewDirectoryAsync(
 			const stamp = event.relayStartedAtMs;
 			if (stamp !== undefined && state.startRelayAt !== undefined && stamp < state.startRelayAt) return false;
 			if (event.reason === "clear" && !lane.scope?.ended) this.#claudePeerClears.set(sessionId, randomUUID());
-			state.end = { reason: event.reason, relayAt: stamp };
+			state.end = { reason: event.reason, relayAt: stamp, promptId: event.prompt_id };
 			if (state.windows !== undefined) {
 				// #911 Windows: an end that keeps this owner for a later recovery still ends
 				// every pending continuation follow and its witness capture now, so a verdict
@@ -9940,6 +9957,33 @@ async #ensureNativeReviewDirectoryAsync(
 		// An ambiguous end can race a provider restart. Keep the owner, but do not
 		// let a delayed turn or tool hook reopen it in place of a fresh root start.
 		return state.end === undefined;
+	}
+
+	/**
+	 * Claude reports several things as a root `SessionStart(source=fork)`. An Agents-view
+	 * continuation moves the live conversation under a new id, with no `SessionEnd`, and
+	 * must prove that link before it takes over the owner. A background copy is not this
+	 * row's conversation at all. A `/branch` (#790) first ends the bound conversation with
+	 * `reason=resume`, exactly as `/resume` does, and then starts a separate one, which
+	 * gets the same fresh owner a `/resume` gets.
+	 *
+	 * Both `/branch` hooks carry the prompt id of that one command, which ties the start
+	 * to this end: an end whose own start never came cannot admit another fork later.
+	 * Both relay stamps must also show a recent start soon after the end. Anything
+	 * missing leaves the fork an unproved continuation, so a `/branch` whose end is lost
+	 * or arrives late stays refused until the next `/resume` or `/clear`.
+	 */
+	#isClaudeBranchStart(state: ClaudeMcpContinuity, event: NativeHookEvent): boolean {
+		const end = state.end;
+		const startedAt = event.relayStartedAtMs;
+		if (end?.reason !== "resume" || end.relayAt === undefined || startedAt === undefined
+			|| end.promptId === undefined || event.prompt_id !== end.promptId
+			// A branch is always a new conversation, never one whose owner is remembered.
+			|| event.session_id === undefined || state.logicalIds.has(event.session_id)
+			|| event.session_id.toLowerCase() === state.providerId?.toLowerCase()) return false;
+		const now = nativeMcpClearNow();
+		return startedAt >= end.relayAt && startedAt - end.relayAt <= CLAUDE_MCP_MAX_HOOK_AGE_MS
+			&& startedAt >= now - CLAUDE_MCP_MAX_HOOK_AGE_MS && startedAt <= now;
 	}
 
 	async #followClaudeMcpContinuation(

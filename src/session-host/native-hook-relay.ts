@@ -1017,7 +1017,8 @@ async function deliver(
       && frame.source !== "resume" && frame.relayStartedAtMs !== undefined) {
       // The display-only stamp must not cost a lifecycle edge or an inbox
       // attachment that would have fit without it. Resume already carried a
-      // stamp for its lifecycle consumers; leave it alone.
+      // stamp for its lifecycle consumers; leave it alone. A fork gives its stamp
+      // up too: without it, it is only ever an unproved continuation.
       const { relayStartedAtMs: _stamp, ...unstamped } = frame;
       return deliver(bootstrap, unstamped, delivered, failure, options, withoutAttachment);
     }
@@ -1134,7 +1135,10 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
     // last so no selected value can overwrite them.
     const metadata = projectSelectedMetadata(selected.metadata, bootstrap.backend);
     const base = eventFrame(bootstrap, metadata);
-    const needsTitleOrdering = metadata.hook_event_name === "SessionStart" && metadata.source !== "resume";
+    // A resume's stamp also orders conversations, and so does a fork's: the host places
+    // it after the end a `/branch` sends first (#790). Other starts only order titles.
+    const needsTitleOrdering = metadata.hook_event_name === "SessionStart"
+      && metadata.source !== "resume" && metadata.source !== "fork";
     const frame: NativeHookEventFrame = (!needsTitleOrdering || bootstrap.claudeStatusLineOrdering === true)
       && nativeHookRelayStampApplies(bootstrap.backend, metadata)
       ? { ...base, relayStartedAtMs }

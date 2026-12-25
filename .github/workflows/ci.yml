@@ -1116,14 +1116,21 @@ jobs:
       # That call's own exit event is what settles the row, releases the
       # staged lease exactly once, and keeps a late file or hook from
       # reviving the retired capture; POSIX keeps its unchanged SIGTERM grace
-      # signal and exit code. The filter selects exactly the one title
-      # declared for this file in .github/windows-test-coverage.json; the
-      # rest of the file stays in the Linux full suite.
-      - name: Windows native status run retirement and owned PTY force (Node 24)
+      # signal and exit code. The cases #790 added or changed run with it.
+      # The filter matches .github/windows-test-coverage.json; the rest of
+      # the file stays in the Linux full suite.
+      - name: Windows native status run retirement and conversation switches (Node 24)
         timeout-minutes: 5
         run: >-
           node --test
           --test-name-pattern="^retiring the run releases the registration, invalidates the capture, and a late file or hook restores nothing$"
+          --test-name-pattern="^#790 "
+          --test-name-pattern="^#770 auto-compaction preserves the observed running Read foreground$"
+          --test-name-pattern="^#770 auto-compaction preserves the observed transcript-confirmed idle foreground$"
+          --test-name-pattern="^#770 auto-compaction preserves the observed transcript-confirmed idle foreground with an in-pane resumed conversation\x27s row fields$"
+          --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written before PreCompact, keeps it running until it settles$"
+          --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written after PreCompact, keeps it running until it settles$"
+          --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn$"
           dist-test/tests/session-host-native-status-integration.test.js
       # #833: the error-row manager's owned-unexited-child refusal case runs
       # natively on this Windows runner. A throwing data-subscription wiring on
@@ -1249,16 +1256,17 @@ jobs:
       # drain the held slots during the probes, so each holder binds a
       # bounded one-byte onread read that never continues: the holder
       # reads one ACK byte and the rest stays pending, so the eight
-      # deliveries and connections survive every probe. The filter
-      # selects exactly the two titles declared for this file in
-      # .github/windows-test-coverage.json; the rest of the file stays
-      # in the Linux full suite.
-      - name: Windows native hook admission loss under held deliveries (Node 24)
+      # deliveries and connections survive every probe. The case #790
+      # changed, the /branch start stamp, runs with them. The filter
+      # matches .github/windows-test-coverage.json; the rest of the file
+      # stays in the Linux full suite.
+      - name: Windows native hook admission loss and start stamps (Node 24)
         timeout-minutes: 3
         run: >-
           node --test
           --test-name-pattern="^authenticated matching native admission loss reports one closed host-local failure to that source only$"
           --test-name-pattern="^wrong, stale, cross-family, and unauthenticated traffic under admission loss cannot reach a valid source$"
+          --test-name-pattern="^an optional title-order stamp cannot overflow an otherwise valid Claude SessionStart$"
           dist-test/tests/session-host-native-hook.test.js
       # #833: the raw parent checkpoint's mode-only delta is proven natively
       # here. chmod 0755 leaves a Windows file's mode unchanged, so the case
@@ -3552,6 +3560,28 @@ jobs:
           dist-test/tests/session-host-network-peer-coordinator-recover.test.js
           dist-test/tests/session-host-network-roster-bridge.test.js
           dist-test/tests/session-host-native-roster-witness.test.js
+      - name: Claude conversation switches and early compaction
+        # The cases #790 added or changed. Windows runs the same ones.
+        timeout-minutes: 5
+        run: >-
+          node --test --test-concurrency=2
+          --test-name-pattern="^#790 "
+          --test-name-pattern="^#770 a prompt row scanned before PreCompact is the running prompt\x27s own, so compaction carries it$"
+          --test-name-pattern="^#770 a prompt row scanned before PreCompact of another prompt still defeats the carry$"
+          --test-name-pattern="^#770 interrupt: a queued prompt that compacts before its first tool stays running, then ends normally$"
+          --test-name-pattern="^foreign: a summary naming another session or another prompt is inert, and this run\x27s own summary after it still decides$"
+          --test-name-pattern="^#770 auto-compaction preserves the observed running Read foreground$"
+          --test-name-pattern="^#770 auto-compaction preserves the observed transcript-confirmed idle foreground$"
+          --test-name-pattern="^#770 auto-compaction preserves the observed transcript-confirmed idle foreground with an in-pane resumed conversation\x27s row fields$"
+          --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written before PreCompact, keeps it running until it settles$"
+          --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written after PreCompact, keeps it running until it settles$"
+          --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn$"
+          --test-name-pattern="^an optional title-order stamp cannot overflow an otherwise valid Claude SessionStart$"
+          dist-test/tests/session-host-native-claude-status.test.js
+          dist-test/tests/session-host-native-claude-acquisition.test.js
+          dist-test/tests/session-host-native-status-integration.test.js
+          dist-test/tests/session-host-native-mcp-lane-instances.test.js
+          dist-test/tests/session-host-native-hook.test.js
       # The existing macOS-only real-Main/PTY legs, in three bounded serial
       # steps over whole compiled files. Each step sets
       # PI_REVIEW_GATE_REQUIRE_PI_HOST=1, so a missing pin, Node floor, or PTY

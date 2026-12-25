@@ -2540,8 +2540,9 @@ test("#1292 a viewer that only watches remote sessions still expires a card whos
 
 test("#1292 a full roster is announced and leaves out inactive entries before active ones", async () => {
   const root = makeRoot("roster-full");
-  const agentDir = join(root, "agent");
-  mkdirSync(agentDir);
+  mkdirSync(join(root, "agent"));
+  // The association store accepts only the full spelling of a Windows short (8.3) path.
+  const agentDir = realpathSync.native(join(root, "agent"));
   const workspace = join(root, "ws");
   mkdirSync(workspace);
   const cwd = realpathSync(workspace);
@@ -2556,7 +2557,7 @@ test("#1292 a full roster is announced and leaves out inactive entries before ac
     // The ended sessions stand first, so list position alone would keep them.
     const association = { slotId: "ended-2", backend: "claude" as const, conversationId: "11111111-2222-4333-8444-555555555555", workspace: cwd };
     mkdirSync(sessionHostStateDir(agentDir), { recursive: true });
-    assert.equal((await writeNativeManagedAssociations(sessionHostStateDir(agentDir), association, { waveRoots: [], bundles: [] })).status, "published");
+    assert.deepEqual(await writeNativeManagedAssociations(sessionHostStateDir(agentDir), association, { waveRoots: [], bundles: [] }), { status: "published", revision: 1 });
     const associationExists = () => existsSync(nativeManagedAssociationPath(sessionHostStateDir(agentDir), association));
     const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
       createPeerCoordinator: (coordinatorOptions) => {
@@ -2666,13 +2667,14 @@ test("#1292 a full roster makes room for a remote card that becomes active, and 
 
 test("#1292 a missing roster never authorizes removing a session's own files", async () => {
   const root = makeRoot("roster-missing");
-  const agentDir = join(root, "agent");
-  mkdirSync(agentDir);
+  mkdirSync(join(root, "agent"));
+  // The association store accepts only the full spelling of a Windows short (8.3) path.
+  const agentDir = realpathSync.native(join(root, "agent"));
   const association = { slotId: "slot-a", backend: "claude" as const, conversationId: "11111111-2222-4333-8444-555555555555", workspace: realpathSync(root) };
   const peer = new FakePeerCoordinator();
   try {
     mkdirSync(sessionHostStateDir(agentDir), { recursive: true });
-    assert.equal((await writeNativeManagedAssociations(sessionHostStateDir(agentDir), association, { waveRoots: [], bundles: [] })).status, "published");
+    assert.deepEqual(await writeNativeManagedAssociations(sessionHostStateDir(agentDir), association, { waveRoots: [], bundles: [] }), { status: "published", revision: 1 });
     const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
       createPeerCoordinator: (coordinatorOptions) => {
         peer.options = coordinatorOptions;

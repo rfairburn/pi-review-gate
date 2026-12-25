@@ -16,9 +16,12 @@
  * policy with recording (and, in the awaited forms, delayed) wrappers around
  * exactly the three artifact members. Most cases are about when and in what
  * order those members run, so their bodies check only that the path still names
- * the identity the store passed. The awaited half of the first case, the event
- * loop case, and the sync-then-awaited and mid-proof change cases keep the real DACL helper for every proof: a change right after an
- * instant proof can share its file-time tick and go unseen.
+ * the identity the store passed. The sync and fully awaited runs of the first
+ * case, the event loop case, and the sync-then-awaited and mid-proof change
+ * cases keep the real DACL helper for every proof: a change right after an
+ * instant proof can share its file-time tick, and the store then reuses that
+ * proof instead of repeating it. The partial run waits in every directory proof,
+ * which keeps its directory changes on separate ticks.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -241,7 +244,7 @@ test("real Windows: awaited artifact proofs publish, read, and rearm with the sy
   const syncRoot = await ownedRoot(t);
   const syncStateRoot = protectedDirectory(syncRoot);
   const syncRec = recorder();
-  const syncOutcomes = await exerciseSequence(syncStateRoot, storage(recordingPolicy(syncRec, { form: "sync" })));
+  const syncOutcomes = await exerciseSequence(syncStateRoot, storage(recordingPolicy(syncRec, { form: "sync", realDacl: true })));
 
   const asyncRoot = await ownedRoot(t);
   const asyncStateRoot = protectedDirectory(asyncRoot);

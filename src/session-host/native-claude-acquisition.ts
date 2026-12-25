@@ -4081,7 +4081,12 @@ export class NativeClaudeAcquisitionController {
       : this.#reducer.noteInterruptSuperseded(probe.promptId, typeof outcome === "object" ? outcome?.newerPromptId ?? null : null);
     // A newer root edge was accepted meanwhile: it owns the foreground now.
     if (decided.outcome !== "applied") return;
-    if (outcome !== null && typeof outcome === "object") this.#noteQueuedPromptStarted(outcome.newerPromptId);
+    if (outcome !== null && typeof outcome === "object") {
+      this.#noteQueuedPromptStarted(outcome.newerPromptId);
+      // An earlier scan may have read the queued prompt's row as unreported work. It is
+      // the running prompt now, so its own compaction must still match (#770).
+      if (outcome.newerPromptId !== null) this.#compactionPromptSeen = false;
+    }
     if (idle) {
       this.#interruptedTurn = outcome === "idle" ? probe : { ...probe, localCommandSeen: true };
       this.#compactionPromptSeen = false;

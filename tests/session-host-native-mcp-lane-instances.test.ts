@@ -3198,8 +3198,35 @@ test("#790 win32: a /branch keeps the replay veto on successors refused before t
       pair(UUID_B, UUID_D);
       assert.notEqual(row.current(), UUID_D, "the remembered successor stays refused");
       row.start(UUID_B, "resume");
+      pair(UUID_B, UUID_D.toUpperCase());
+      assert.notEqual(row.current(), UUID_D.toUpperCase(), "in either case");
+      row.start(UUID_B, "resume");
       pair(UUID_B, UUID_E);
       assert.equal(row.current(), UUID_E, "positive control: a new successor is admitted");
+    });
+  } finally {
+    instancesTest.setNativeMcpClearClockForTests(undefined);
+  }
+});
+
+test("#790 a /branch never takes the owner remembered for a proved continuation", async () => {
+  const now = 1_000_000;
+  instancesTest.setNativeMcpClearClockForTests(() => now);
+  try {
+    await withWitnessRow("branch-remembered-owner", async (harness, row) => {
+      await pinnedStartup(row);
+      await assertForkPromoted(row, UUID_D, "the continuation keeps the first conversation's owner");
+      row.start(UUID_E, "resume");
+      assert.equal(row.current(), UUID_E);
+      const handlers = harness.hookHandlers.get(row.id)!;
+      handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: UUID_E, reason: "resume", prompt_id: "p", relayStartedAtMs: now }));
+      handlers.onEvent(hook({ hook_event_name: "SessionStart", source: "fork", session_id: UUID_D, prompt_id: "p", relayStartedAtMs: now,
+        cwd: harness.workspace, transcript_path: pathOf(harness, UUID_D) }));
+      await settle();
+      assert.notEqual(row.current(), UUID_D);
+      const source = sourceFor(harness, row.id);
+      row.pre(UUID_D, "toolu_remembered", now);
+      await assertRefused(callWith(source, "toolu_remembered"), "no access to the remembered owner");
     });
   } finally {
     instancesTest.setNativeMcpClearClockForTests(undefined);

@@ -882,8 +882,8 @@ Genuine holes in the ledger withdraw exactly as described below.
   kind of record. The host takes a last line in the exact form of Claude's notice as
   the end, and anything else as output. A command that prints such a line itself makes
   the task count one too low until a later list.
-- Work belongs to the process, not to one conversation. `/clear`, `/resume`, and
-  compaction leave it running, so the counts carry over. They end with the process.
+- Work belongs to the process, not to one conversation. `/clear`, `/resume`, `/branch`,
+  and compaction leave it running, so the counts carry over. They end with the process.
 - A count shows `unknown` only when work may have been missed and no complete list has
   arrived since. This happens:
   - in a session the host did not start, until its first list;

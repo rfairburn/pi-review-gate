@@ -8953,6 +8953,43 @@ test("interrupt: a queued prompt that started without its own prompt hook stays 
   h.controller.dispose();
 });
 
+test("#770 interrupt: a queued prompt that compacts before its first tool stays running, then ends normally", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    await h.append(promptRow("prompt-1"));
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    await h.append(interruptRow("prompt-2") + promptRow("prompt-2"));
+    const before = opens.of(h.transcript).length;
+    readNow(watches);
+    assert.ok((await drainObservedReads(() => opens.of(h.transcript))) > before, "the queued row was scanned before the hook");
+    interrupt(h, "prompt-1");
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.equal(h.latest().busy, true);
+    h.hook("PreCompact", { trigger: "auto", prompt_id: "prompt-2" });
+    h.hook("SessionStart", { source: "compact", prompt_id: "prompt-2" });
+    assert.equal(h.latest().busy, true, "the queued prompt is still running");
+    // Without the compaction's own rows, a Stop summary cannot finish the carried turn.
+    await h.append(jsonRow({ type: "system", subtype: "compact_boundary", sessionId: SESSION, isSidechain: false,
+      compactMetadata: { trigger: "auto" } }) + jsonRow({ type: "user", sessionId: SESSION, isSidechain: false,
+      isCompactSummary: true, isVisibleInTranscriptOnly: true, message: { role: "user", content: "summary" } }));
+    readNow(watches);
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.equal(h.latest().busy, true);
+    h.hook("Stop", { prompt_id: "prompt-2" });
+    await h.append(summaryRow({ preventedContinuation: false }));
+    readNow(watches);
+    await waitFor(() => isIdle(h), "the queued turn's own Stop pass ends it");
+  } finally {
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
 test("interrupt: a message queued on an already queued prompt also stays running", async () => {
   // The second prompt's rows arrive before the hook, then after it.
   for (const late of [false, true]) {

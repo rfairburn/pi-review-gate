@@ -14,7 +14,8 @@
 
   A session with Review Gate's managed tools no longer loses them after
   `/branch`. As with `/resume`, the new conversation gets its own access and
-  does not take over the old one's subtasks.
+  does not take over the old one's subtasks. If the host misses the event that
+  ends the old conversation, tools return at the next `/resume` or `/clear`.
 
   A session also stays `running` when Claude compacts right after a prompt. It
   used to show `unknown` until a later turn.

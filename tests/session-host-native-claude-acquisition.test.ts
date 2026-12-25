@@ -3424,7 +3424,8 @@ test("running work survives /clear, /resume, compaction, and a new transcript", 
         content: taskNotificationEnvelope(AGENT_A, "completed", "agent") })
         + queueOperationRow("enqueue", { sessionId: session, content: taskNotificationEnvelope(SHELL_1, "completed", "tool") }));
       readNow(received);
-      await drainObservedReads(() => opens.of(next(h)));
+      // The new file's first read can be queued behind one still running on the old file.
+      await drainObservedReads(() => [...opens.of(h.transcript), ...opens.of(next(h))]);
       assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
       hook("UserPromptSubmit", { prompt_id: "prompt-2" });
       hook("Stop", { prompt_id: "prompt-2", background_counts: { tasks: 0, shells: 0 }, background_members: [] });

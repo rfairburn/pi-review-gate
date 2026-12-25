@@ -1432,6 +1432,18 @@ async function until(condition: () => boolean, message: string, timeoutMs = 4_00
   }
 }
 
+/**
+ * Wait until the TUI holds the WHOLE frame naming this item. The capture can hold
+ * or publish an item before its bytes reach the TUI, so a capture fact alone does
+ * not make the received byte count a valid offset for the next frame.
+ */
+async function untilItemForwarded(tui: FakeTui, itemId: string): Promise<void> {
+  await until(
+    () => tui.received.some((frame) => (frame.params as { item?: { id?: unknown } } | undefined)?.item?.id === itemId),
+    `${itemId} to reach the TUI`,
+  );
+}
+
 async function bounded<T>(promise: Promise<T>, message: string, ms = 6_000): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -2819,6 +2831,7 @@ test("real relay: a terminal retires the turn, so a fresh item id after it is no
       params: { threadId: ROOT, turnId: TURN, item: { id: "live-1", type: "commandExecution", command: "sleep 5", source: "agent", status: "inProgress" } },
     });
     await until(() => h.observations.length >= 1, "the open call");
+    await untilItemForwarded(tui, "live-1");
 
     const tuiBytesBefore = Buffer.concat(tui.receivedRaw).length;
     const terminal = serverFrame({
@@ -3058,6 +3071,7 @@ test("real relay: a turn/start reply with an invalid envelope binds the binder b
       params: { threadId: ROOT, turnId: TURN, item: { id: "held-bad-env", type: "commandExecution", command: SENTINEL_COMMAND, source: "agent", status: "inProgress" } },
     });
     await until(() => h.captureStats().heldNow === 1, "the item is held for the window");
+    await untilItemForwarded(tui, "held-bad-env");
 
     const tuiBytesBefore = Buffer.concat(tui.receivedRaw).length;
     // The reply names the EXPECTED turn but is not a valid success envelope.
@@ -3436,6 +3450,7 @@ test("real relay: an unreadable potentially-root terminal discards pending evide
       params: { threadId: ROOT, turnId: TURN, item: { id: "pending-at-terminal", type: "commandExecution", command: SENTINEL_COMMAND, source: "agent", status: "inProgress" } },
     });
     await until(() => h.captureStats().heldNow === 1, "material is pending for the outstanding window");
+    await untilItemForwarded(tui, "pending-at-terminal");
 
     // A `turn/completed` this edge cannot attribute to any thread or turn.
     const bytes = serverFrame({ jsonrpc: "2.0", method: "turn/completed", params: "unreadable" });
@@ -3710,6 +3725,7 @@ test("real relay: an id-bearing frame cannot bypass the private classifier", asy
       params: { threadId: ROOT, turnId: TURN, item: { id: "held-a", type: "commandExecution", command: SENTINEL_COMMAND, source: "agent", status: "inProgress" } },
     });
     await until(() => h.captureStats().heldNow === 1, "a batch is held for the outstanding window");
+    await untilItemForwarded(tui, "held-a");
 
     const forward = async (frame: Record<string, unknown>): Promise<void> => {
       const bytes = serverFrame(frame);

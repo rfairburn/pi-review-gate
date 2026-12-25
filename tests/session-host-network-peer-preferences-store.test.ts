@@ -594,9 +594,8 @@ function writeProtectedDocumentBytes(
  * then replaces per scenario. A valid document is published through the
  * real store under the recording native policy, only its bytes are then
  * replaced in place, and the preferences directory and the file are proven
- * private from their real security descriptors. Every later refusing open
- * re-runs those native checks itself against the same private object, so a
- * refusal can only come from the bytes the scenario wrote.
+ * private from their real security descriptors. Only those bytes change between
+ * scenarios, so a refusal can only come from what the scenario wrote.
  */
 function seedProtectedRefusalFixture(fixture: AgentDirFixture, text: string): string {
 	const path = writeProtectedDocumentBytes(fixture, text, createPeerProtectionTestPolicy());
@@ -919,8 +918,8 @@ test("an older caller-built value without the Network opt-ins stays valid and Of
 test("a document with a malformed Network opt-in is refused untouched (#788)", (t) => {
 	// Windows shares one genuinely protected fixture across all twelve
 	// scenarios, proven private once and then replaced only in its bytes
-	// in place per scenario; each refusing open re-runs the recorded
-	// native checks. POSIX keeps its raw fixture per scenario, unchanged.
+	// in place per scenario; each refusing open passes the recorded
+	// type checks first. POSIX keeps its raw fixture per scenario, unchanged.
 	const shared = process.platform === "win32" ? createAgentDirFixture(t) : undefined;
 	if (shared !== undefined) seedProtectedRefusalFixture(shared, legacyDocumentText());
 	for (const key of NETWORK_OPT_INS) {

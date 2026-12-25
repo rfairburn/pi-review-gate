@@ -61,6 +61,8 @@ async function recoverPair(t: TestContext, options: {
 
 for (const savedViewer of [undefined, true] as const) {
 	test(`#922 a recovery reaches the exact owner run and row over ${savedViewer ? "a full" : "a short"} hello`, async (t) => {
+		// One recovery that reaches its owner runs under the genuine Windows policy.
+		if (savedViewer) useNativePeerProtection(t);
 		const calls: unknown[] = [];
 		const { requester, hostId, hostRunId } = await recoverPair(t, {
 			...(savedViewer === undefined ? {} : { savedViewer }),
@@ -81,7 +83,6 @@ for (const savedViewer of [undefined, true] as const) {
 }
 
 test("#922 an owner without a recovery provider is never asked", async (t) => {
-	useNativePeerProtection(t);
 	const { requester, hostId, hostRunId } = await recoverPair(t, { savedViewer: true });
 	assert.deepEqual(await requester.coordinator.ownerRecover.recoverSession({ hostId, hostRunId, rowId: "row-1" }),
 		{ kind: "not-sent", reason: "capability-unsupported" });

@@ -200,6 +200,8 @@ afterEach(() => {
   reapAll();
 });
 
+// Real processes, except where a case is only about the job list or wake-ups and
+// starts an inert job.
 describe("bg-shell against real processes", () => {
   const T = 20_000;
   it("starts a job, buffers its output, and wakes on clean exit", async () => {
@@ -261,6 +263,14 @@ describe("bg-shell against real processes", () => {
     await call("ShellStop", { id });
     expect(await until(() => controller.snapshot().running.length === 0)).toBe(true);
     expect(controller.startLiveness(submittedFingerprint)).toEqual({ state: "inactive" });
+
+    // Without a host that maps call ids, the call's own parameters identify it.
+    const unmapped = wire();
+    const params = { command: submitted.command, label: "duplicate-preflight" };
+    const own = textOf(await unmapped.call("ShellStart", params)).match(/as (job\d+)/)![1]!;
+    expect(unmapped.controller.startLiveness(toolCallFingerprint("ShellStart", params)!)).toEqual({ state: "active", identity: own });
+    await unmapped.call("ShellStop", { id: own });
+    expect(await until(() => unmapped.controller.snapshot().running.length === 0)).toBe(true);
 
     const missing = wire({
       submittedFingerprintFor: () => undefined,
@@ -1367,8 +1377,10 @@ describe("ShellStop races", () => {
     const id = job.id;
     job.finish(0);
     expect(await until(() => sent.length > 0)).toBe(true); // natural exit observed
-    // An exited job's stdin is destroyed by Node itself; this is an
-    // "already exited" answer, not a stdin failure or a log note.
+    // Node destroys an exited child's stdin. The answer is still "already
+    // exited", not a stdin failure or a log note.
+    job.proc.exitCode = 0;
+    Object.assign(job.proc.stdin, { destroyed: true, writable: false });
     const sentResult = await call("ShellSend", { id, text: "hello" });
     expect(sentResult.isError).toBe(true);
     expect(textOf(sentResult)).toContain("has already exited");

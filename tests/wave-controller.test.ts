@@ -523,10 +523,10 @@ test("an ordinary wave bounds concurrency, refills slots, integrates in declared
     });
     // Both workers are held inside their executors, so the third task can only
     // have started if the bound were broken. Freeing one slot lets it in.
-    await waitForFiles([gate("ready-task-0"), gate("ready-task-1")], 60_000, "both workers to reach their gates");
+    await waitForFiles([gate("ready-task-0"), gate("ready-task-1")], TEST_EXECUTOR_TIMEOUT_MS, "both workers to reach their gates");
     assert.equal(started.size, 2, "the third task waits for a slot");
     await writeFile(gate("release-task-0"), "", "utf8");
-    await waitForFiles([gate("ready-task-2")], 60_000, "the third task to take over the freed slot");
+    await waitForFiles([gate("ready-task-2")], TEST_EXECUTOR_TIMEOUT_MS, "the third task to take over the freed slot");
     await writeFile(gate("release-task-1"), "", "utf8");
     await writeFile(gate("release-task-2"), "", "utf8");
     const result = await wave;

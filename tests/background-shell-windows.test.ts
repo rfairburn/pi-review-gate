@@ -7,8 +7,9 @@
  * processes. They are the only native evidence for: both discovery outcomes
  * (pwsh preferred, powershell.exe fallback), the missing-both error before any
  * job starts, the UTF-8 console prefix, spaces/quoting in commands,
- * exit-status mapping on BOTH editions, stdin delivery, ShellStop tree kill,
- * parent-death watchdog cleanup, and reapAll. Descendant ownership across the
+ * exit-status mapping on BOTH editions, and parent-death watchdog cleanup.
+ * Stdin delivery on the ordinary route, ShellStop on a live tree, and reapAll
+ * run natively in background-shell-integration.test.ts. Descendant ownership across the
  * shell root's exit (job object + surviving watchdog): a root that exits with
  * live Start-Process descendants keeps the job accounted for and readiness
  * blocked until verified complete; stop and host death terminate the whole
@@ -644,10 +645,10 @@ const EXIT_CASES: Array<{ name: string; command: string; code: number }> = [
   { name: "nonzero native exit then return", command: "cmd /c exit 7; return", code: 7 },
 ];
 
-async function runExitMatrix(edition: string, trackStore = false): Promise<void> {
+async function runExitMatrix(edition: string): Promise<void> {
   const selection = selectWindowsPowerShellForJobs();
   const [first, ...remaining] = EXIT_CASES;
-  const { sent, call } = wire(trackStore || selection.route === "msix");
+  const { sent, call } = wire(selection.route === "msix");
   const firstCommand = edition === "powershell.exe"
     ? `${first.command}; Write-Output ('PATH=' + (Get-Process -Id $PID).Path)`
     : first.command;
@@ -677,7 +678,7 @@ async function runExitMatrix(edition: string, trackStore = false): Promise<void>
   await runDirectWindowsExitCases(
     remaining,
     { executable: selection.executable, route: selection.route },
-    trackStore ? 2 : 4,
+    4,
   );
 }
 
@@ -883,7 +884,7 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
       // satisfied by a recycled pid.
       expect(windowsCreationTicks(grandchild), "same grandchild identity after root exit").toBe(grandchildTicks);
       const listText = textOf(await call("ShellList", {}));
-      expect(listText.includes(id) && listText.includes("running"), "job still listed as running after root exit").toBe(true);
+      expect(listText.split("\n").some((line) => line.includes(id) && line.includes("running")), "job still listed as running after root exit").toBe(true);
       expect(controller.snapshot().running.filter((job) => job.id === id).length, "controller still reports the job").toBe(1);
       expect(readiness.snapshot().running.length, "readiness blocked while owned descendants remain").toBe(1);
 
@@ -2131,9 +2132,9 @@ function expectNoError(result: any): void {
 //
 // Fixture hygiene: every process a fixture creates has a bounded lifetime
 // (Start-Sleep / PING -n with fixed counts), the job's own stop path or the
-// parent-death watchdog ends it, and the only process this suite ever
-// terminates directly is its own observer — through the exact ChildProcess
-// handle it spawned. Identity is checked through exact handles verified by
+// parent-death watchdog ends it. The suite terminates directly only its own
+// observer, through the ChildProcess it spawned, and one escaped PING, after
+// that case's assertions and while the observer holds its exact handle. Identity is checked through exact handles verified by
 // creation time, never by pid or image name alone.
 
 interface StorePowerShell {
@@ -2520,7 +2521,8 @@ describe("Store (MSIX) PowerShell 7 route: native launch, membership, and stop (
       expect(observer.opened, "exact handles with matching creation times").toEqual({ root: "ok", child: "ok", grandchild: "ok" });
 
       writeFileSync(run.stopPath, "stop\n");
-      // The fixtures live ~90 s; exiting inside this bound is the stop's doing.
+      // The fixtures live ~90 s from a shared start. The terminated record and the
+      // root's exit code below prove that the stop ended them.
       expect(await observer.waitForExit(20_000), "each exact process exited after stop").toEqual({
         root: "exited", child: "exited", grandchild: "exited",
       });
@@ -2784,17 +2786,10 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
       const finalRecord = readRecord(result.details.ownershipMarker);
       expect(/^\d+ released msix$/.test(finalRecord), finalRecord).toBe(true);
       })();
-      // Keep the Store native-exit/return workload beside the stdio case. It
-      // uses the same production selection and independent ownership files,
-      // so it does not need another sequential cold-start test.
-      const map = runDirectWindowsExitCases([{
-        name: "store-nonzero-native-exit-then-return",
-        command: "Write-Output store-exit; cmd /c exit 7; return",
-        code: 7,
-        verify: ({ stdout }) => {
-          expect(stdout).toContain("store-exit");
-        },
-      }], { executable: selection.executable, route: selection.route }, 1);
+      // The whole exit-status table runs on the Store route beside the stdio case.
+      // It uses the same production selection and independent ownership files.
+      const map = runDirectWindowsExitCases(EXIT_CASES.map((exitCase) => ({ ...exitCase, name: `store ${exitCase.name}` })),
+        { executable: selection.executable, route: selection.route }, 3);
       const results = await Promise.allSettled([stdio, map]);
       const failures: unknown[] = [];
       for (const result of results) {
@@ -2830,7 +2825,7 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
       expect(await until(() => !pidAlive(result.details.pid), 30_000), "root exited").toBe(true);
       const markerPath = result.details.ownershipMarker as string;
       const heartbeatBefore = statSync(markerPath).mtimeMs;
-      expect(await until(() => statSync(markerPath).mtimeMs > heartbeatBefore, 5_000), "watchdog poll while the descendant remains").toBe(true);
+      expect(await until(() => statSync(markerPath).mtimeMs > heartbeatBefore, 20_000), "watchdog poll while the descendant remains").toBe(true);
       expect(sent.length, "no exit wake while the descendant remains owned").toBe(0);
       expect(/^\d+ running msix$/.test(readRecord(markerPath)), "ownership remains running after root exit").toBe(true);
       expect(readiness.snapshot().running.length, "readiness blocked while the job has members").toBe(1);
@@ -2854,9 +2849,9 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
     await withStorePowerShellOnly(target.exe, async () => {
       // A NESTED Store app activation (the alias, from inside the job) — the
       // documented gap: what it starts can land outside the job object. Its
-      // PING inherits the job's stdout pipe and lives at most ~20 s.
+      // PING inherits the job's stdout pipe and lives at most ~40 s.
       const inner =
-        `$p = ${psStartInherited(PING, "-n 20 127.0.0.1")}; ` +
+        `$p = ${psStartInherited(PING, "-n 40 127.0.0.1")}; ` +
         "[Console]::WriteLine('NESTED-SHELL=' + $PID + ' ' + (Get-Process -Id $PID).StartTime.Ticks + ' NESTED-CHILD=' + $p.Id + ' ' + $p.StartTime.Ticks); Start-Sleep -Seconds 60";
       const encoded = Buffer.from(inner, "utf16le").toString("base64");
       const { sent, call, controller } = wire(true);

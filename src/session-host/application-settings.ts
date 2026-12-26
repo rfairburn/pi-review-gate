@@ -6,6 +6,8 @@ export interface LoggingSettings {
   readonly files: number;
 }
 
+export const LOGGING_LEVELS: readonly LoggingSettings["level"][] = ["off", "error", "warn", "info", "debug"];
+
 export const DEFAULT_LOGGING: LoggingSettings = Object.freeze({ level: "info", fileMiB: 10, files: 5 });
 export const LOG_ENV = {
   level: "PI_REVIEW_GATE_SESSION_HOST_LOG_LEVEL",
@@ -18,7 +20,7 @@ export function validateLogging(value: unknown): LoggingSettings {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("logging must be an object");
   if (Object.keys(value).some(key => !Object.hasOwn(LOG_ENV, key))) throw new Error("logging contains an unknown property");
   const { level, fileMiB, files } = { ...DEFAULT_LOGGING, ...value };
-  if (!["off", "error", "warn", "info", "debug"].includes(level)) throw new Error("logging.level must be off, error, warn, info or debug");
+  if (!LOGGING_LEVELS.includes(level)) throw new Error("logging.level must be off, error, warn, info or debug");
   if (!Number.isSafeInteger(fileMiB) || fileMiB <= 0 || !Number.isSafeInteger(fileMiB * 1024 * 1024)) {
     throw new Error("logging.fileMiB must be a positive whole number of MiB representable in bytes");
   }

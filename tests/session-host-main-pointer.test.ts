@@ -11,7 +11,7 @@
  * performs for given bytes and which frames actually reached the sink.
  */
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 import test from "node:test";
@@ -198,6 +198,53 @@ function visibleOrder(frame: TerminalFrame, titles: readonly string[]): string[]
   assert.equal(placed.length, titles.length,
     `every named card is drawn on screen: ${JSON.stringify(frame.lines.slice(0, 24))}`);
   return placed.map((entry) => entry.title);
+}
+
+function withoutSgr(line: string): string {
+  return line.replace(SGR, "");
+}
+
+/** Locate a control on the screen actually written by the production writer. */
+async function loggingControlCell(
+  output: QueuedFrameOutput,
+  harness: Harness,
+  text: string,
+): Promise<{ row: number; column: number }> {
+  const screen = await emittedScreen(output, harness);
+  const row = screen.lines.findIndex((line) => withoutSgr(line).includes(text));
+  assert.ok(row >= 0, `the written screen does not draw ${JSON.stringify(text)}: ${JSON.stringify(screen.lines)}`);
+  return { row, column: withoutSgr(screen.lines[row]!).indexOf(text) };
+}
+
+async function clickLoggingControl(output: QueuedFrameOutput, harness: Harness, text: string): Promise<void> {
+  const at = await loggingControlCell(output, harness, text);
+  emitMouse(harness.terminal, at.column, at.row);
+  emitMouse(harness.terminal, at.column, at.row, 0, "m");
+  await nextTurn();
+}
+
+async function clickLoggingValue(
+  output: QueuedFrameOutput,
+  harness: Harness,
+  prefix: string,
+  offset: number,
+): Promise<void> {
+  const at = await loggingControlCell(output, harness, prefix);
+  const column = at.column + prefix.length + offset;
+  emitMouse(harness.terminal, column, at.row);
+  emitMouse(harness.terminal, column, at.row, 0, "m");
+  await nextTurn();
+}
+
+async function openLoggingByMouse(output: QueuedFrameOutput, harness: Harness): Promise<void> {
+  await clickLoggingControl(output, harness, "Settings");
+  await clickLoggingControl(output, harness, "Logging");
+  assert.equal(harness.sidebar?.focus, "form");
+}
+
+async function writtenLoggingText(output: QueuedFrameOutput, harness: Harness): Promise<string> {
+  const screen = await emittedScreen(output, harness);
+  return screen.lines.map((line) => withoutSgr(line)).join("\n");
 }
 
 /** The roster pane row of one drawn text in the last frame handed to the writer. */
@@ -1294,6 +1341,70 @@ test("a canceled capture's release is fenced exactly once and leaves no held but
     assert.equal(persisted.length, savesBefore + 1, "and its release commits exactly one reorder");
     assert.deepEqual(persistedSequence(persisted.at(-1)), movedSequence(saved, saved[0]!, saved[1]!, "after"),
       "which is the dragged card after the other");
+    closed = true;
+    assert.equal(await closeWithSignal(harness), 0);
+  } finally {
+    await ensureShutdown(harness, closed);
+  }
+});
+
+test("Logging mouse-only Level select and Save persist debug and reopen it", async () => {
+  let closed = false;
+  const { harness, output } = realWriterHarness();
+  try {
+    await ready(harness);
+    await openLoggingByMouse(output, harness);
+    assert.match(await writtenLoggingText(output, harness), /> Level: info/);
+    await clickLoggingControl(output, harness, "[>]");
+    assert.match(await writtenLoggingText(output, harness), /> Level: debug/);
+    await clickLoggingControl(output, harness, "[Save]");
+
+    const settingsPath = join(harness.agentDir, "session-host", "settings.json");
+    const saved = JSON.parse(readFileSync(settingsPath, "utf8")) as { logging?: unknown };
+    assert.deepEqual(saved.logging, { level: "debug", fileMiB: 10, files: 5 });
+
+    // Save returns to the roster; reopen through the same real pointer route.
+    await clickLoggingControl(output, harness, "Settings");
+    await clickLoggingControl(output, harness, "Logging");
+    const reopened = await writtenLoggingText(output, harness);
+    assert.match(reopened, /> Level: debug/);
+    assert.match(reopened, /MiB per file: 10/);
+    assert.match(reopened, /Files: 5/);
+    closed = true;
+    assert.equal(await closeWithSignal(harness), 0);
+  } finally {
+    await ensureShutdown(harness, closed);
+  }
+});
+
+test("Logging mouse numeric carets, Level change, and Cancel preserve saved values", async () => {
+  let closed = false;
+  const { harness, output } = realWriterHarness();
+  try {
+    await ready(harness);
+    await openLoggingByMouse(output, harness);
+    await clickLoggingValue(output, harness, "  MiB per file: ", 1);
+    harness.terminal.emitInput("9");
+    await nextTurn();
+    await clickLoggingValue(output, harness, "  Files: ", 0);
+    harness.terminal.emitInput("3");
+    await nextTurn();
+    assert.match(await writtenLoggingText(output, harness), /MiB per file: 190/);
+    assert.match(await writtenLoggingText(output, harness), /Files: 35/);
+
+    // Changing Level from another field keeps both numeric drafts, then Cancel
+    // discards all three rather than saving a partial or mirrored state.
+    await clickLoggingControl(output, harness, "[>]");
+    assert.match(await writtenLoggingText(output, harness), /> Level: debug/);
+    await clickLoggingControl(output, harness, "[Cancel]");
+    const settingsPath = join(harness.agentDir, "session-host", "settings.json");
+    assert.equal(existsSync(settingsPath), false, "Cancel did not write logging settings");
+
+    await clickLoggingControl(output, harness, "Logging");
+    const reopened = await writtenLoggingText(output, harness);
+    assert.match(reopened, /> Level: info/);
+    assert.match(reopened, /MiB per file: 10/);
+    assert.match(reopened, /Files: 5/);
     closed = true;
     assert.equal(await closeWithSignal(harness), 0);
   } finally {

@@ -253,7 +253,7 @@ import {
   normalizeHostShortcutKey,
   type HostShortcutBindings,
 } from "./host-shortcuts";
-import { validateLogging, type LoggingSettings } from "./application-settings";
+import { LOGGING_LEVELS, validateLogging, type LoggingSettings } from "./application-settings";
 import {
   terminalDiagnosticsFailurePhrase,
   type TerminalDiagnosticsWarningView,
@@ -2487,6 +2487,45 @@ const LOGGING_FIELDS: readonly { readonly key: keyof LoggingSettings; readonly l
   { key: "files", label: "Files" },
 ];
 
+/** One fully drawn Logging control row. Coordinates are pane-local cells. */
+interface LoggingRowTarget {
+  readonly key: keyof LoggingSettings;
+  readonly fieldIndex: number;
+  readonly valueStart: number;
+  readonly valueEnd: number;
+  /** Zero-based value line, used when an inactive numeric value wraps. */
+  readonly valueLine: number;
+  readonly previousStart?: number;
+  readonly previousEnd?: number;
+  readonly nextStart?: number;
+  readonly nextEnd?: number;
+}
+
+interface DisplayedLoggingRow extends LoggingRowTarget {
+  readonly paneRow: number;
+}
+
+interface DisplayedLoggingButton {
+  readonly row: number;
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * The exact Logging frame and its draw-derived pointer targets. `state` and
+ * `signature` are authorization evidence only; loggingDraft remains the sole
+ * mutable representation of the editor's values.
+ */
+interface DisplayedLoggingPane {
+  readonly cols: number;
+  readonly rows: number;
+  readonly signature: string;
+  readonly state: string;
+  readonly controls: readonly DisplayedLoggingRow[];
+  readonly save?: DisplayedLoggingButton;
+  readonly cancel?: DisplayedLoggingButton;
+}
+
 /** The form-slot panes. */
 type SidebarFormKind =
   | "new"
@@ -2861,6 +2900,7 @@ function mouseAuthorizationKey(
   reviewSettingsScreen?: DisplayedReviewSettingsScreen,
   formCreate?: DisplayedFormCreateRow,
   formHostPicker?: DisplayedFormHostPicker,
+  loggingPane?: DisplayedLoggingPane,
 ): string {
   return JSON.stringify({
     formCreate,
@@ -2938,6 +2978,9 @@ function mouseAuthorizationKey(
       // for the pointer than one that does not (#723).
       reviewSettingsScreen.disclosed,
       regionIdentity(reviewSettingsScreen.region),
+    ],
+    loggingPane: loggingPane === undefined ? null : [
+      loggingPane.cols, loggingPane.rows, loggingPane.signature, loggingPane.state,
     ],
   });
 }
@@ -3085,6 +3128,27 @@ const DEFAULT_FORM_HINTS = {
   clear: "ctrl+c",
   externalEditor: "ctrl+g",
 };
+
+/** The same effective key hint rules used by Main's native field factory. */
+function loggingKeyHint(
+  manager: SidebarMenuKeybindings["manager"],
+  action: string,
+  fallback: string,
+  excludedActions: readonly string[] = [],
+): string {
+  try {
+    const source = manager as SidebarMenuKeybindings["manager"] & {
+      getKeys?: (keybinding: string) => readonly string[];
+    };
+    const keys = source.getKeys?.(action);
+    if (!Array.isArray(keys)) return fallback;
+    const excluded = new Set(excludedActions.flatMap((binding) => [...(source.getKeys?.(binding) ?? [])]));
+    const effective = keys.filter((key) => !excluded.has(key));
+    return effective.length === 0 ? "unbound" : effective.join("/");
+  } catch {
+    return fallback;
+  }
+}
 /**
  * Fixed, bounded notices for a remote New submission this side refuses BEFORE
  * anything is sent. They describe only what is known locally: the form that was
@@ -5209,6 +5273,8 @@ export class SidebarController {
   private readonly loggingOverrides: Partial<LoggingSettings>;
   private loggingDraft: Record<keyof LoggingSettings, string> = { level: "", fileMiB: "", files: "" };
   private loggingFieldIndex = 0;
+  /** Draw-derived Logging pointer targets; never a second settings draft. */
+  private loggingDisplay: DisplayedLoggingPane | undefined;
   /**
    * The one write Main has not answered yet. It outlives a cancelled editor, so
    * a save that still succeeds is what the next open shows.
@@ -7422,6 +7488,7 @@ export class SidebarController {
     const displayedReviewSettingsScreen = this.reviewSettingsScreenDisplay;
     const displayedFormCreate = this.formCreateDisplay;
     const displayedFormHostPicker = this.formHostPickerDisplay;
+    const displayedLogging = this.loggingDisplay;
     return Object.freeze({
       authorizationKey: mouseAuthorizationKey(
         displayedRoster,
@@ -7439,6 +7506,7 @@ export class SidebarController {
         displayedReviewSettingsScreen,
         displayedFormCreate,
         displayedFormHostPicker,
+        displayedLogging,
       ),
       remoteClose: this.remoteCloseRowFrom(displayedRoster),
       remoteEdit: this.remoteEditRowFrom(displayedRoster),
@@ -7493,6 +7561,7 @@ export class SidebarController {
             : this.activatePeerAtFrom(displayedPeerRows, column, row, cols, rows, peerOptInPointerEpoch))
           || this.activateSettingsAtFrom(displayedSettingsRows, column, row, cols, rows)
           || this.activateThemeAtFrom(displayedThemeRows, column, row, cols, rows)
+          || this.activateLoggingPaneAtFrom(displayedLogging, column, row, cols, rows)
           // A press on the drawn editable text places the native caret (#714)
           // through the same written-frame press route; it activates nothing.
           || displayedFormTextFields.some((field) => this.placeFormFieldCaretFrom(field, column, row, cols, rows))
@@ -10877,6 +10946,28 @@ export class SidebarController {
         && (this.formKind !== "edit" || !isKeyRepeat(data))) this.escapeFromForm();
       return;
     }
+    if (this.formKind === "logging" && this.loggingFieldIndex === 0) {
+      // As in a numeric field, configured Cancel and Submit bindings take
+      // precedence over navigation, even when bound to an arrow.
+      if (this.formMatchesCancel(data)) {
+        if (!isKeyRepeat(data)) this.escapeFromForm();
+        return;
+      }
+      if (this.formMatchesSubmit(data)) {
+        if (!isKeyRepeat(data)) {
+          this.formInputSubmitKey = parseKey(data) as KeyId | undefined;
+          try { this.submitLoggingForm(); } finally { this.formInputSubmitKey = undefined; }
+        }
+        return;
+      }
+      if (!isKeyRepeat(data)) {
+        if (matchesKey(data, "left")) this.cycleLoggingLevel(-1);
+        else if (matchesKey(data, "right")) this.cycleLoggingLevel(1);
+      }
+      // Like the numeric editors, honor a remapped Cancel rather than also
+      // accepting the no-field Escape fallback below.
+      return;
+    }
     // Claim every fresh, non-pasted form Escape BEFORE the field sees it: the
     // field may consume this press to dismiss its own native completion list
     // without cancelling, and the still-held key's repeat/release can arrive
@@ -13140,6 +13231,7 @@ export class SidebarController {
   /** Retire the New form's written receipt and every pointer target it drew. */
   private forgetDrawnCreateForm(): void {
     this.createFormCandidate = undefined;
+    this.loggingDisplay = undefined;
     this.formTextFieldDisplays = [];
     this.formHostDisplay = undefined;
     this.formProviderDisplay = undefined;
@@ -15861,23 +15953,201 @@ export class SidebarController {
     this.formError = undefined;
     this.noticeError = undefined;
     this._focus = "form";
+    this.configureLoggingKeybindings();
     this.createLoggingField();
+  }
+
+  /** Read the same native chords without constructing a hidden level editor. */
+  private configureLoggingKeybindings(): void {
+    this.formHints = DEFAULT_FORM_HINTS;
+    this.formMatchesCancel = (data) => matchesKey(data, "escape");
+    this.formMatchesSubmit = (data) => matchesKey(data, "enter");
+    try {
+      const manager = this.reviewSettingsHost?.loadKeybindings?.().manager;
+      if (manager === undefined) return;
+      this.formMatchesCancel = (data) => !manager.matches(data, "app.clear")
+        && !manager.matches(data, "app.editor.external") && manager.matches(data, "app.interrupt");
+      this.formMatchesSubmit = (data) => {
+        try {
+          const defined = typeof manager.getDefinition === "function"
+            ? manager.getDefinition("tui.input.submit") !== undefined
+            : true;
+          return defined ? manager.matches(data, "tui.input.submit") : matchesKey(data, "enter");
+        } catch {
+          return matchesKey(data, "enter");
+        }
+      };
+      this.formHints = {
+        submit: loggingKeyHint(manager, "tui.input.submit", "enter", ["app.clear", "app.editor.external", "app.interrupt"]),
+        cancel: loggingKeyHint(manager, "app.interrupt", "esc", ["app.clear", "app.editor.external"]),
+        complete: loggingKeyHint(manager, "tui.input.tab", "tab", ["app.clear", "app.editor.external", "app.interrupt", "tui.input.submit"]),
+        clear: loggingKeyHint(manager, "app.clear", "ctrl+c"),
+        externalEditor: loggingKeyHint(manager, "app.editor.external", "ctrl+g", ["app.clear"]),
+      };
+    } catch {
+      // The defaults above keep Escape/Enter available if native keybindings
+      // cannot be read; no settings value is involved in this fallback.
+    }
   }
 
   private createLoggingField(): void {
-    this.createFormField(this.loggingDraft[LOGGING_FIELDS[this.loggingFieldIndex].key]);
+    const field = LOGGING_FIELDS[this.loggingFieldIndex];
+    if (field === undefined) return;
+    // Level is a fixed selector, not a second editable copy of its value.
+    if (field.key === "level") {
+      const hints = this.formHints;
+      const matchesCancel = this.formMatchesCancel;
+      const matchesSubmit = this.formMatchesSubmit;
+      this.disposeFormField();
+      this.formHints = hints;
+      this.formMatchesCancel = matchesCancel;
+      this.formMatchesSubmit = matchesSubmit;
+      return;
+    }
+    this.createFormField(this.loggingDraft[field.key]);
   }
 
   private keepLoggingField(): void {
-    if (this.formField) this.loggingDraft[LOGGING_FIELDS[this.loggingFieldIndex].key] = this.formField.getValue();
+    const field = LOGGING_FIELDS[this.loggingFieldIndex];
+    if (this.formField !== undefined && field !== undefined && field.key !== "level") {
+      this.loggingDraft[field.key] = this.formField.getValue();
+    }
+  }
+
+  private focusLoggingField(index: number): void {
+    if (this.pendingLoggingSave !== undefined || index < 0 || index >= LOGGING_FIELDS.length
+      || index === this.loggingFieldIndex) return;
+    this.keepLoggingField();
+    this.loggingFieldIndex = index;
+    this.formError = undefined;
+    this.createLoggingField();
+    this.onInvalidate?.();
   }
 
   private switchLoggingField(): void {
-    if (this.pendingLoggingSave !== undefined) return;
-    this.keepLoggingField();
-    this.loggingFieldIndex = (this.loggingFieldIndex + 1) % LOGGING_FIELDS.length;
+    this.focusLoggingField((this.loggingFieldIndex + 1) % LOGGING_FIELDS.length);
+  }
+
+  private cycleLoggingLevel(direction: -1 | 1): void {
+    if (this.pendingLoggingSave !== undefined || this.loggingFieldIndex !== 0) return;
+    const current = LOGGING_LEVELS.indexOf(this.loggingDraft.level as LoggingSettings["level"]);
+    const next = current < 0
+      ? direction > 0 ? 0 : LOGGING_LEVELS.length - 1
+      : (current + direction + LOGGING_LEVELS.length) % LOGGING_LEVELS.length;
+    const level = LOGGING_LEVELS[next];
+    if (level === undefined) return;
+    // loggingDraft.level is the canonical value for drawing, keys, clicks,
+    // validation, and submission; there is no mirrored level index or editor.
+    this.loggingDraft.level = level;
     this.formError = undefined;
-    this.createLoggingField();
+    this.onInvalidate?.();
+  }
+
+  /** Live identity of the values and native frame behind a drawn Logging pane. */
+  private loggingStateIdentity(): string {
+    const activeKey = LOGGING_FIELDS[this.loggingFieldIndex]?.key;
+    const values = LOGGING_FIELDS.map(({ key }) => [
+      key,
+      key === activeKey && key !== "level" && this.formField !== undefined
+        ? this.formField.getValue()
+        : this.loggingDraft[key],
+    ]);
+    return JSON.stringify([
+      this.formGeneration, this.loggingFieldIndex, values,
+      this.formField?.mouseFrameKey() ?? null,
+      this.pendingLoggingSave?.requestId ?? null,
+      this.formError ?? null, this.loggingWarning ?? null,
+      this.formPasteActive, this.formPasteCarry,
+    ]);
+  }
+
+  /** Activate only controls drawn by the captured, still-current Logging frame. */
+  private activateLoggingPaneAtFrom(
+    shown: DisplayedLoggingPane | undefined,
+    column: number,
+    row: number,
+    cols: number,
+    rows: number,
+  ): boolean {
+    if (shown === undefined || !this._visible || this._focus !== "form" || this.formKind !== "logging"
+      || !validHitGeometry(column, row, cols, rows) || shown.cols !== cols || shown.rows !== rows) return false;
+    const live = this.loggingDisplay;
+    if (live === undefined || live.signature !== shown.signature || live.state !== shown.state
+      || shown.state !== this.loggingStateIdentity() || this.formPasteActive || this.formPasteCarry.length > 0) return false;
+    const hit = (button: DisplayedLoggingButton | undefined): boolean =>
+      button !== undefined && button.row === row && column >= button.start && column < button.end;
+    const saveHit = hit(shown.save);
+    const cancelHit = hit(shown.cancel);
+    if (saveHit || cancelHit) {
+      if (cancelHit) {
+        // Mouse Cancel has the same draft-discard semantics as Escape, including
+        // while an earlier save is still outstanding.
+        this.escapeFromForm();
+        this.onInvalidate?.();
+        return true;
+      }
+      if (this.pendingLoggingSave !== undefined) return false;
+      this.submitLoggingForm();
+      this.onInvalidate?.();
+      return true;
+    }
+    const target = shown.controls.find((candidate) => candidate.paneRow === row);
+    if (target === undefined || this.pendingLoggingSave !== undefined) return false;
+    if (target.key === "level") {
+      const previous = target.previousStart !== undefined && target.previousEnd !== undefined
+        && column >= target.previousStart && column < target.previousEnd;
+      const next = target.nextStart !== undefined && target.nextEnd !== undefined
+        && column >= target.nextStart && column < target.nextEnd;
+      if (this.loggingFieldIndex !== 0) this.focusLoggingField(0);
+      if (previous) this.cycleLoggingLevel(-1);
+      else if (next) this.cycleLoggingLevel(1);
+      this.onInvalidate?.();
+      return true;
+    }
+    // The active numeric editor keeps its existing native-frame route below.
+    // An inactive numeric row takes focus first, then sends the same completed
+    // click through the newly created native field instead of inventing a caret.
+    if (target.fieldIndex === this.loggingFieldIndex) return false;
+    const caretColumn = column <= target.valueStart ? target.valueStart
+      : column >= target.valueEnd ? target.valueEnd : column;
+    this.focusLoggingField(target.fieldIndex);
+    if (this.loggingFieldIndex === target.fieldIndex) {
+      this.placeLoggingCaretAfterFocus(target, caretColumn, cols, rows);
+    }
+    this.onInvalidate?.();
+    return true;
+  }
+
+  /** Place the native caret after an inactive numeric row took focus. */
+  private placeLoggingCaretAfterFocus(
+    target: DisplayedLoggingRow,
+    column: number,
+    cols: number,
+    rows: number,
+  ): void {
+    const field = this.formField;
+    const definition = LOGGING_FIELDS[target.fieldIndex];
+    if (field === undefined || definition === undefined || definition.key === "level"
+      || this.formKind !== "logging" || this.loggingFieldIndex !== target.fieldIndex) return;
+    const prefixWidth = Math.min(visibleWidth(`> ${definition.label}: `), cols - 1);
+    const fieldWidth = Math.max(1, cols - prefixWidth);
+    try {
+      const frame = field.render(fieldWidth, rows);
+      const nativeRow = frame.contentRow + target.valueLine;
+      if (frame.lines.length === 0 || nativeRow < 0 || nativeRow >= frame.lines.length) return;
+      const region: NativeTextFieldRegion = {
+        left: prefixWidth, top: 0, width: fieldWidth,
+        rows: frame.lines.length, firstRow: 0, height: frame.lines.length,
+      };
+      routeNativeTextFieldMouse(
+        field,
+        hostCaretEvent("editor", column, nativeRow, cols, rows),
+        region,
+      );
+    } catch {
+      // The focus action remains valid; a malformed native frame never escapes
+      // into Main's input path or fabricates a caret position.
+    }
   }
 
   private submitLoggingForm(): void {
@@ -16062,6 +16332,7 @@ export class SidebarController {
     try { this.formField?.dispose(); } catch { /* independent field cleanup */ }
     this.formField = undefined;
     this.formTextFieldDisplays = [];
+    this.loggingDisplay = undefined;
     this.formMatchesCancel = (data) => matchesKey(data, "escape");
     this.formMatchesSubmit = (data) => matchesKey(data, "enter");
     // Disposing a field revokes delivery, not ownership of the remaining
@@ -19988,20 +20259,159 @@ export class SidebarController {
     cols: number,
     rows: number,
   ): { lines: string[]; cursor?: { column: number; row: number } } {
+    this.loggingDisplay = undefined;
     const overrides = LOGGING_FIELDS.flatMap(({ key, label }) =>
       this.loggingOverrides[key] === undefined ? [] : [`${label} ${this.loggingOverrides[key]}`]);
-    return this.renderTabbedFieldPane({
-      header: " Logging ",
-      context: [
-        "Level: off, error, warn, info or debug.",
-        "Files includes the active one.",
-        ...(overrides.length === 0 ? [] : [`Environment overrides in effect (not saved): ${overrides.join(", ")}`]),
-      ],
-      fields: LOGGING_FIELDS.map(({ key, label }) => ({ label, value: this.loggingDraft[key] })),
-      active: this.loggingFieldIndex,
-      errors: [this.loggingWarning, this.formError].filter((text) => text !== undefined),
-      saving: this.pendingLoggingSave === undefined ? undefined : " Saving logging settings... ",
-    }, cols, rows);
+    const contextLines = wrapHintLines([
+      "Level: off, error, warn, info or debug.",
+      "Files includes the active one.",
+      ...(overrides.length === 0 ? [] : [`Environment overrides in effect (not saved): ${overrides.join(", ")}`]),
+    ], cols);
+    const errorLines = this.pendingLoggingSave !== undefined || (this.loggingWarning === undefined && this.formError === undefined)
+      ? []
+      : wrapHintLines([this.loggingWarning, this.formError].filter((text) => text !== undefined).map((error) => `! ${error}`), cols);
+    const footerLines = wrapHintLines([
+      `${this.formHints.submit} [Save]`,
+      `${this.formHints.cancel} [Cancel]`,
+      "tab switch field",
+    ], cols);
+    const header = " Logging ";
+    if (contextLines === undefined || errorLines === undefined || footerLines === undefined
+      || visibleWidth(header) > cols) return this.renderTooSmall(cols, rows);
+
+    const activeIndex = this.loggingFieldIndex;
+    const activeDefinition = LOGGING_FIELDS[activeIndex];
+    if (activeDefinition === undefined) return this.renderTooSmall(cols, rows);
+    const activeIsSelector = activeDefinition.key === "level";
+    const fieldRows: { lines: string[]; targets: LoggingRowTarget[] }[] = [];
+    for (const [index, { key, label }] of LOGGING_FIELDS.entries()) {
+      const selected = index === activeIndex;
+      if (selected && !activeIsSelector) {
+        // The active numeric editor is rendered below with its native frame.
+        fieldRows.push({ lines: [], targets: [] });
+        continue;
+      }
+      const prefix = `${selected ? "> " : "  "}${label}: `;
+      const prefixWidth = Math.min(visibleWidth(prefix), cols - 1);
+      const targets: LoggingRowTarget[] = [];
+      let drawnLines: string[];
+      if (key === "level") {
+        const value = this.loggingDraft.level;
+        const raw = `${prefix}${value}  [<] [>]`;
+        drawnLines = [raw];
+        if (visibleWidth(prefix) === prefixWidth && visibleWidth(raw) <= cols) {
+          const valueEnd = prefixWidth + visibleWidth(value);
+          const previousStart = valueEnd + 2;
+          const nextStart = previousStart + 4;
+          targets.push({
+            key, fieldIndex: index, valueStart: prefixWidth, valueEnd, valueLine: 0,
+            previousStart, previousEnd: previousStart + 3,
+            nextStart, nextEnd: nextStart + 3,
+          });
+        }
+      } else {
+        const wrapped = wrapHintLines([this.loggingDraft[key]], Math.max(1, cols - prefixWidth));
+        if (wrapped === undefined) return this.renderTooSmall(cols, rows);
+        drawnLines = wrapped.map((line, lineIndex) =>
+          `${lineIndex === 0 ? prefix : " ".repeat(prefixWidth)}${line}`);
+        if (visibleWidth(prefix) === prefixWidth) {
+          for (const [lineIndex, line] of wrapped.entries()) {
+            targets.push({
+              key, fieldIndex: index, valueStart: prefixWidth,
+              valueEnd: prefixWidth + visibleWidth(line), valueLine: lineIndex,
+            });
+          }
+        }
+      }
+      fieldRows.push({ lines: drawnLines.map((line) => wrapRow(line, cols)), targets });
+    }
+
+    const fixedRows = 1 + contextLines.length
+      + fieldRows.reduce((total, field) => total + field.lines.length, 0)
+      + 1 + 1 + errorLines.length + footerLines.length;
+    const activeRows = rows - fixedRows;
+    if (activeRows < 1) return this.renderTooSmall(cols, rows);
+    let activeFrame: SessionHostFieldRender | undefined;
+    let activePrefix = "";
+    let activePrefixWidth = 0;
+    if (!activeIsSelector) {
+      const field = this.formField;
+      if (field === undefined) return this.renderTooSmall(cols, rows);
+      activePrefix = `> ${activeDefinition.label}: `;
+      activePrefixWidth = Math.min(visibleWidth(activePrefix), cols - 1);
+      const fieldWidth = Math.max(1, cols - activePrefixWidth);
+      activeFrame = field.render(fieldWidth, activeRows);
+      if (!activeFrame.cursor.visible || activeFrame.lines.length === 0) return this.renderTooSmall(cols, rows);
+      const activeRow = fieldRows[activeIndex];
+      const labeled = labeledFieldRows(
+        activeFrame, Math.min(activeRows, activeFrame.lines.length), activePrefix, activePrefixWidth, cols,
+      );
+      if (activeRow === undefined || labeled === undefined) return this.renderTooSmall(cols, rows);
+      activeRow.lines = labeled;
+    }
+
+    const lines = [wrapRow(header, cols, this.paint("header"))];
+    for (const line of contextLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
+    const absoluteTops = fieldRows.map((field) => {
+      const top = lines.length;
+      lines.push(...field.lines);
+      return top;
+    });
+    if (!activeIsSelector) {
+      const field = this.formField;
+      const activeRow = fieldRows[activeIndex];
+      const top = absoluteTops[activeIndex];
+      if (field === undefined || activeFrame === undefined || activeRow === undefined || top === undefined) {
+        return this.renderTooSmall(cols, rows);
+      }
+      this.captureFormTextFieldDisplay(
+        field, activeFrame, activePrefix, activePrefixWidth, top, activeRow.lines.length, cols, rows,
+      );
+    }
+    const status = this.pendingLoggingSave !== undefined
+      ? " Saving logging settings... "
+      : errorLines[0] ?? "";
+    lines.push(wrapRow(status, cols,
+      this.pendingLoggingSave !== undefined ? this.paint("secondary") : errorLines.length > 0 ? this.paint("error") : undefined));
+    for (const errorLine of errorLines.slice(1)) lines.push(wrapRow(errorLine, cols, this.paint("error")));
+    lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
+    const footerStart = lines.length;
+    for (const line of footerLines) lines.push(wrapRow(line, cols, this.paint("hint")));
+
+    const controls: DisplayedLoggingRow[] = [];
+    for (const [index, field] of fieldRows.entries()) {
+      const top = absoluteTops[index];
+      if (top === undefined) continue;
+      for (const [lineIndex, target] of field.targets.entries()) {
+        controls.push({ ...target, paneRow: top + lineIndex });
+      }
+    }
+    let save: DisplayedLoggingButton | undefined;
+    let cancel: DisplayedLoggingButton | undefined;
+    for (const [index, line] of footerLines.entries()) {
+      for (const [text, action] of [["[Save]", "save"], ["[Cancel]", "cancel"]] as const) {
+        const at = line.indexOf(text);
+        if (at < 0) continue;
+        const start = visibleWidth(line.slice(0, at));
+        const end = start + visibleWidth(text);
+        if (end > cols || footerStart + index >= rows) continue;
+        const button = { row: footerStart + index, start, end };
+        if (action === "save") save = button;
+        else cancel = button;
+      }
+    }
+    this.loggingDisplay = Object.freeze({
+      cols, rows, signature: JSON.stringify(lines), state: this.loggingStateIdentity(),
+      controls: Object.freeze(controls),
+      ...(save === undefined ? {} : { save }), ...(cancel === undefined ? {} : { cancel }),
+    });
+    const cursor = !activeIsSelector && activeFrame !== undefined
+      ? {
+        column: Math.min(activePrefixWidth + activeFrame.cursor.column, cols - 1),
+        row: (absoluteTops[activeIndex] ?? 0) + activeFrame.cursor.row,
+      }
+      : undefined;
+    return { lines, ...(cursor === undefined ? {} : { cursor }) };
   }
 
   /** Labeled values with one live editor; Tab moves it, and the other rows show their drafts. */

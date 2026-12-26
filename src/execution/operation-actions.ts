@@ -25,7 +25,7 @@ import { executeWaveLanding, inspectLandingRecoveryManifests, planWaveLanding, r
 import { readWaveCaptureRecord, type WaveCaptureResult } from "./wave-repository";
 import { runWaveWorkerLifecycle, type WaveWorkerLifecycleResult } from "./wave-worker-lifecycle";
 import { createTaskInstructionEvidenceRecorder, persistTaskDefinition, resumeWaveWorker, synchronizeTaskAndOperationToolCatalog, type WaveWorkerResult, type WaveWorkerTask } from "./wave-worker";
-import { createWorkerWorktree, discardIncompleteWorktree, pinCommit, removeWorktree, worktreeCleanupWarning, type WorkerWorktree } from "./wave-worktrees";
+import { createWorkerWorktree, discardIncompleteWorktree, pinCommit, removeTaskWorktree, worktreeCleanupWarning, type WorkerWorktree } from "./wave-worktrees";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import {
   incompleteWorktreeRefusal,
@@ -786,7 +786,7 @@ export async function continueOperation(input: {
     .catch(error => saveFailure("wave manifest", error));
   let worktreeWarning: string | undefined;
   if (landing.status === "landed") {
-    await removeWorktree(recoveryWorktree.worktreeRoot, capture.repositoryPath).catch((error: unknown) => {
+    await removeTaskWorktree(record, capture.repositoryPath).catch((error: unknown) => {
       if (isCleanupUnconfirmed(error)) worktreeWarning = worktreeCleanupWarning(error);
     });
   }
@@ -902,7 +902,7 @@ async function ensureRecoveryWorktree(
   });
   const incomplete = record.incompleteWorktree !== undefined;
   // A retained worktree may hold uncommitted executor work, so it is used as it
-  // is, unless an earlier recreation of it never finished (#1332).
+  // is, unless recreating or removing it never finished (#1332, #1349).
   if (!incomplete && existing?.isDirectory() && !existing.isSymbolicLink()) {
     return { worktreeRoot: record.worktreeRoot, effectiveCwd: record.effectiveCwd };
   }
@@ -1138,7 +1138,7 @@ export async function verifyInPlaceContinuation(input: {
   // ── Exact retained managed worktree ──
   const worktreeRoot = record.worktreeRoot;
   if (record.incompleteWorktree) {
-    throw new Error(`${IN_PLACE_REFUSED} recreating the worktree ${worktreeRoot} never finished, so it may lack checkpointed work.`);
+    throw new Error(`${IN_PLACE_REFUSED} recreating or removing the worktree ${worktreeRoot} never finished, so it may lack checkpointed work.`);
   }
   const entry = await fs.lstat(worktreeRoot).catch(() => undefined);
   if (!entry) {
@@ -1258,7 +1258,7 @@ export async function reconcileAbandonedOperation(record: OperationRecord, waveR
       generation: record.generation,
       cause: "interruption",
       stage: "application_restart",
-      message: "The prior writer ended without releasing the operation; its worktree was already cleaned, so recovery will recreate it from the last verified checkpoint.",
+      message: "The prior writer ended without releasing the operation; its worktree is missing or unfinished, so recovery will recreate it from the last verified checkpoint.",
       retryable: true,
     }));
     releaseOperationOwner(record);

@@ -17,6 +17,7 @@ import {
   createWorkerWorktree,
   pinCommit,
   ignoreConfirmedFailure,
+  removeTaskWorktree,
   removeWorktree,
   worktreeCleanupWarning,
   isWorktreeClean,
@@ -42,7 +43,7 @@ import { planWaveLanding, executeWaveLanding } from "./wave-landing";
 import type { ExecutorLiveControl, SubtaskProgressUpdate } from "./types";
 import type { SubtaskReviewReport } from "../review-report";
 import { SerialWriter } from "./serial-writer";
-import type { ExecutionIncident, OperationDiagnostics, ReattachmentBundle, RecoveryCheckpoint } from "./operation-record";
+import { operationRecordPath, readOperationRecord, type ExecutionIncident, type OperationDiagnostics, type ReattachmentBundle, type RecoveryCheckpoint } from "./operation-record";
 import { ExecutorPoolScheduler, type ExecutorPoolLease } from "./executor-pool";
 import { acquireWaveOwner, heartbeatWaveOwner, releaseWaveOwner } from "./wave-owner";
 import { sourceMutationCoordinator } from "./source-mutation-lease";
@@ -630,11 +631,18 @@ function buildTaskStatuses(
 async function cleanupWorktree(
   worktreeRoot: string,
   repoPath: string,
+  artifactDir?: string,
 ): Promise<Error | undefined> {
   try {
     const clean = await isWorktreeClean(worktreeRoot);
     if (clean) {
-      await removeWorktree(worktreeRoot, repoPath);
+      // A task that never saved its record cannot be continued.
+      const record = artifactDir === undefined ? undefined
+        : await readOperationRecord(operationRecordPath(artifactDir)).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return undefined;
+        });
+      await (record ? removeTaskWorktree(record, repoPath) : removeWorktree(worktreeRoot, repoPath));
     }
     // If not clean, preserve for diagnosis.
   } catch (error) {
@@ -1844,8 +1852,8 @@ async function cleanupWorktrees(
   integrationWorktree?: string,
 ): Promise<Error | undefined> {
   // Clean integration worktree last, if provided and clean.
-  for (const root of [...handles.map((handle) => handle.worktreeRoot), ...(integrationWorktree ? [integrationWorktree] : [])]) {
-    const unconfirmed = await cleanupWorktree(root, capture.repositoryPath);
+  for (const { worktreeRoot, artifactDir } of [...handles, ...(integrationWorktree ? [{ worktreeRoot: integrationWorktree, artifactDir: undefined }] : [])]) {
+    const unconfirmed = await cleanupWorktree(worktreeRoot, capture.repositoryPath, artifactDir);
     if (unconfirmed) return unconfirmed;
   }
   return undefined;

@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { settleWritingChild } from "../capture";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { type OperationRecord, worktreeGitMarkerPath, writeOperationRecord } from "./operation-record";
 import { WaveCaptureResult } from "./wave-repository";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 
@@ -528,11 +529,13 @@ export async function isWorktreeClean(worktreePath: string): Promise<boolean> {
  * Conservatively remove a managed worktree.
  *
  * Only removes if the worktree is clean. Refuses dirty or untracked worktrees
- * and leaves recovery data intact. No force-remove option.
+ * and leaves recovery data intact. No force-remove option. `beforeRemove` runs
+ * once the worktree is known to be clean and before anything is deleted.
  */
 export async function removeWorktree(
   worktreePath: string,
   repoPath: string,
+  beforeRemove?: () => Promise<void>,
 ): Promise<void> {
   // Removal deregisters the worktree in the repository's shared
   // administration, so it is serialized with concurrent registration and
@@ -550,9 +553,33 @@ export async function removeWorktree(
       );
     }
 
+    await beforeRemove?.();
     // No --force: git itself refuses worktrees with untracked/modified files.
     await gitCmd(["worktree", "remove", worktreePath], repoPath);
   });
+}
+
+/**
+ * #1349: remove a task's worktree so that a removal that stops partway is never
+ * mistaken for a retained worktree. The record keeps its revision, because
+ * bundles for it were already handed out.
+ */
+export async function removeTaskWorktree(record: OperationRecord, repoPath: string): Promise<void> {
+  const gitMarker = worktreeGitMarkerPath(record);
+  try {
+    await removeWorktree(record.worktreeRoot, repoPath, async () => {
+      record.incompleteWorktree = { startedAt: new Date().toISOString() };
+      await writeOperationRecord(record, { keepRevision: true });
+      await fs.writeFile(gitMarker, `Git may still be using ${record.worktreeRoot}. Delete this file only when no Git process uses that folder.\n`);
+    });
+  } catch (error) {
+    // If the marker stays, the folder stays refused, which is safe.
+    if (!isCleanupUnconfirmed(error)) await fs.rm(gitMarker, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await fs.rm(gitMarker, { force: true });
+  delete record.incompleteWorktree;
+  await writeOperationRecord(record, { keepRevision: true });
 }
 
 // ── ref pinning ──────────────────────────────────────────────────────────────

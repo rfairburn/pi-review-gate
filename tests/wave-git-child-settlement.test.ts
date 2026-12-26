@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, type ChildProcessByStdio, type PromiseWithChild } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { access, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,8 +21,8 @@ import { normalizeConfig } from "../src/config";
 import { isCleanupUnconfirmed, killedChildUnconfirmed } from "../src/checkpoint/errors";
 import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
 import { identifyWorkBeyondCheckpoint } from "../src/execution/force-merge-salvage";
-import { continueOperation, inspectOperation } from "../src/execution/operation-actions";
-import { buildOperationDiagnostics, createReattachmentBundle, readOperationRecord } from "../src/execution/operation-record";
+import { continueOperation, inspectOperation, reconcileAbandonedOperation } from "../src/execution/operation-actions";
+import { buildOperationDiagnostics, createReattachmentBundle, readOperationRecord, writeOperationRecord } from "../src/execution/operation-record";
 import { sourceMutationCoordinator } from "../src/execution/source-mutation-lease";
 import { executeWave } from "../src/execution/wave-controller";
 import { executeWaveLanding, gitCatFileBlob, planWaveLanding } from "../src/execution/wave-landing";
@@ -272,8 +272,8 @@ async function landedWave(t: TestContext) {
   const wave = await executeWave({ cwd, artifactDir, maxWorkers: 1, config, tasks: [{ title: "adds", instructions: "add a file", acceptanceCriteria: [] }] });
   assert.equal(wave.landing?.status, "landed");
   const record = () => readOperationRecord(wave.taskResults[0]!.operationRecord!);
-  const next = async (instructionId: string, signal?: AbortSignal) => continueOperation({
-    bundle: createReattachmentBundle(await record(), wave.waveRoot), instructions: "add another file", instructionId, config, signal,
+  const next = async (instructionId: string, signal?: AbortSignal, inPlace?: boolean) => continueOperation({
+    bundle: createReattachmentBundle(await record(), wave.waveRoot), instructions: "add another file", instructionId, config, signal, inPlace,
   });
   return { cwd, wave, record, next };
 }
@@ -380,6 +380,85 @@ test("#1332 a host stop before Git's exit was known refuses the folder until the
   await rm(gitMarker(stopped));
   assert.equal((await next("again")).landing?.status, "landed");
   assert.equal((await landedFiles(cwd)).length, 2);
+});
+
+test("#1349 an unfinished worktree is neither continued in place nor turned into a checkpoint", async (t) => {
+  const { cwd, wave, record, next } = await landedWave(t);
+  const abort = new AbortController();
+  abortWhenStarted(t, "reset --hard", abort);
+  await assert.rejects(next("interrupted", abort.signal));
+  await assert.rejects(next("in place", undefined, true), /never finished/);
+  const abandoned = await record();
+  const checkpoint = structuredClone(abandoned.checkpoint);
+  abandoned.state = "running";
+  await writeOperationRecord(abandoned);
+  const reconciled = await reconcileAbandonedOperation(abandoned, wave.waveRoot);
+  assert.equal(reconciled.state, "paused_recoverable");
+  assert.deepEqual(reconciled.checkpoint, checkpoint, "the files missing from the folder are not recorded as deleted");
+  assert.match(reconciled.incidents.at(-1)!.message, /missing or unfinished/);
+  assert.equal((await next("again")).landing?.status, "landed");
+  assert.equal((await landedFiles(cwd)).length, 2);
+});
+
+/** Make the `nth` worktree removal fail after it has deleted some of the folder, as a killed Git or a busy Windows folder does. */
+function failRemovalPartway(t: TestContext, nth: number, isDeleted: (name: string) => boolean): () => void {
+  let seen = 0;
+  const prototype = ChildProcess.prototype as unknown as { spawn(options: { args?: string[] }): unknown };
+  const spawn = prototype.spawn;
+  t.mock.method(prototype, "spawn", function (this: ChildProcess, options: { args?: string[] }) {
+    const args = options.args ?? [];
+    if (args.includes("worktree") && args.includes("remove") && /[\\/]workers[\\/]/.test(args.at(-1)!) && ++seen === nth) {
+      const folder = args.at(-1)!;
+      for (const name of readdirSync(folder)) if (isDeleted(name)) rmSync(join(folder, name), { recursive: true });
+      options.args = [...args.slice(0, -1), join(folder, "missing")];
+    }
+    return spawn.call(this, options);
+  });
+  return () => assert.ok(seen >= nth, "the removal ran");
+}
+
+for (const after of ["wave", "continuation"] as const) {
+  for (const [left, isDeleted] of [
+    ["without a landed file", (name: string) => name.startsWith("added-")],
+    ["empty", () => true],
+  ] as const) {
+    test(`#1349 a worktree left ${left} by a failed removal after a ${after} is recreated by the next one`, async (t) => {
+      const removalRan = failRemovalPartway(t, after === "wave" ? 1 : 2, isDeleted);
+      const { cwd, record, next } = await landedWave(t);
+      if (after === "continuation") assert.equal((await next("second")).landing?.status, "landed");
+      removalRan();
+      const earlier = await landedFiles(cwd);
+      await access((await record()).worktreeRoot);
+      assert.equal((await next("again")).landing?.status, "landed");
+      const files = await landedFiles(cwd);
+      assert.equal(files.length, earlier.length + 1, files.join());
+      for (const file of earlier) assert.ok(files.includes(file), `${file} landed earlier and is still there`);
+      assert.equal((await record()).incompleteWorktree, undefined);
+    });
+  }
+
+  test(`#1349 a worktree that Git may still be removing after a ${after} is refused until its marker is deleted`, async (t) => {
+    const { closed } = stickWhenStarted(t, /worktree remove \S*[\\/]workers[\\/]/, after === "wave" ? 1 : 2);
+    const { cwd, wave, record, next } = await landedWave(t);
+    if (after === "continuation") assert.match((await next("second")).worktreeWarning ?? "", /may still be running/);
+    await closed();
+    const inspection = await inspectOperation(createReattachmentBundle(await record(), wave.waveRoot));
+    assert.deepEqual(inspection.safeActions, ["inspect"]);
+    await assert.rejects(next("refused"), /may still be running/);
+    const earlier = (await landedFiles(cwd)).length;
+    await rm(gitMarker(await record()));
+    assert.equal((await next("again")).landing?.status, "landed");
+    assert.equal((await landedFiles(cwd)).length, earlier + 1);
+  });
+}
+
+test("#1349 a finished removal leaves no marker and keeps the task's returned bundle current", async (t) => {
+  const { wave, record } = await landedWave(t);
+  const left = await record();
+  await assert.rejects(access(left.worktreeRoot), { code: "ENOENT" });
+  await assert.rejects(access(gitMarker(left)), { code: "ENOENT" });
+  assert.equal(left.incompleteWorktree, undefined);
+  assert.equal(wave.taskResults[0]!.bundle!.expectedRevision, left.revision);
 });
 
 test("a continuation holds the source lease until its landing has finished", async (t) => {

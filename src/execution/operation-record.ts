@@ -152,9 +152,9 @@ export interface OperationRecord {
   worktreeRoot: string;
   effectiveCwd: string;
   /**
-   * #1332: saved before the worktree is recreated from the checkpoint and
-   * cleared only once it holds the checkpoint. While set, the folder may lack
-   * checkpointed work and is never used as it is.
+   * #1332: saved before the worktree is recreated from the checkpoint or
+   * removed (#1349), and cleared only once it holds the checkpoint or is gone.
+   * While set, the folder may lack checkpointed work and is never used as it is.
    */
   incompleteWorktree?: {
     startedAt: string;
@@ -450,8 +450,8 @@ export function markUnconfirmedCleanup(incident: ExecutionIncident, error: unkno
 
 const operationWriteTails = new Map<string, Promise<void>>();
 
-export async function writeOperationRecord(record: OperationRecord): Promise<void> {
-  record.revision += 1;
+export async function writeOperationRecord(record: OperationRecord, options: { keepRevision?: boolean } = {}): Promise<void> {
+  if (!options.keepRevision) record.revision += 1;
   record.updatedAt = new Date().toISOString();
   const path = operationRecordPath(record.artifactDir);
   const body = `${JSON.stringify(record, null, 2)}\n`;
@@ -504,7 +504,7 @@ function isOperationRecord(value: unknown): value is OperationRecord {
 }
 
 /**
- * #1332: exists from before the first Git command of a worktree recreation until
+ * #1332: exists from before the first Git command of a worktree recreation or removal until
  * every one is known to have exited. It is a file of its own, so a host stop, a
  * failed save or the cleanup of the worktree folder cannot lose it.
  */
@@ -518,7 +518,7 @@ export async function incompleteWorktreeRefusal(record: OperationRecord): Promis
   const marker = worktreeGitMarkerPath(record);
   const present = await lstat(marker).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
   if (!present) return undefined;
-  return `Recreating the worktree ${record.worktreeRoot} did not finish, and its Git command may still be running. Make sure no Git process uses that folder, delete the file ${marker}, and continue again; the worktree is then recreated from the verified checkpoint.`;
+  return `Recreating or removing the worktree ${record.worktreeRoot} did not finish, and its Git command may still be running. Make sure no Git process uses that folder, delete the file ${marker}, and continue again; the worktree is then recreated from the verified checkpoint.`;
 }
 
 export async function buildOperationDiagnostics(record: OperationRecord, waveRoot: string): Promise<OperationDiagnostics> {

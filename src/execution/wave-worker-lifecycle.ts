@@ -101,7 +101,9 @@ import {
   createReattachmentBundle,
   buildOperationDiagnostics,
   createIncident,
+  liveGitSince,
   markUnconfirmedCleanup,
+  withLiveGit,
   readOperationRecord,
   writeOperationRecord,
   type ExecutionIncident,
@@ -1113,6 +1115,22 @@ async function settleReviewEvidenceUnavailable(input: {
 export async function runWaveWorkerLifecycle(
   input: WaveWorkerLifecycleInput,
 ): Promise<WaveWorkerLifecycleResult> {
+  const artifactDir = resolve(input.artifactDir), startedAt = new Date().toISOString();
+  try {
+    const result = await runLifecycle(input);
+    const live = liveGitSince(artifactDir, startedAt);
+    if (!live) return result;
+    // A failed save can have replaced the error that named the Git child.
+    const error = result.error?.includes(live) ? result.error : [live, result.error].filter(Boolean).join("; then: ");
+    return { ...result, cleanupUnconfirmed: true, error };
+  } catch (error) {
+    throw withLiveGit(artifactDir, startedAt, error);
+  }
+}
+
+async function runLifecycle(
+  input: WaveWorkerLifecycleInput,
+): Promise<WaveWorkerLifecycleResult> {
   const {
     taskId,
     task,
@@ -1262,11 +1280,10 @@ export async function runWaveWorkerLifecycle(
       summary: error instanceof Error ? error.message : "Executor failed.",
       adapter: "none",
       error: error instanceof Error ? error.message : "Executor failed.",
-      ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
       reviewCycles: [],
       artifactDir: resolvedArtifactDir,
     };
-    await writeFailedResult(resolvedArtifactDir, result, error, "executing");
+    await writeResult(resolvedArtifactDir, result);
     return result;
   }
 
@@ -1417,11 +1434,10 @@ export async function runWaveWorkerLifecycle(
         adapter: initialResult.adapter,
         model: initialResult.model,
         error: error instanceof Error ? error.message : "Deferred steering executor failed.",
-        ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
         reviewCycles: [],
         artifactDir: resolvedArtifactDir,
       };
-      await writeFailedResult(resolvedArtifactDir, result, error, "executing");
+      await writeResult(resolvedArtifactDir, result);
       return result;
     }
     effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
@@ -1782,11 +1798,10 @@ export async function runWaveWorkerLifecycle(
           adapter: currentResult.adapter,
           model: currentResult.model,
           error: error instanceof Error ? error.message : "Steered executor failed.",
-          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
           reviewCycles,
           artifactDir: resolvedArtifactDir,
         };
-        await writeFailedResult(resolvedArtifactDir, result, error, "executing");
+        await writeResult(resolvedArtifactDir, result);
         return result;
       }
       effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
@@ -2054,11 +2069,10 @@ export async function runWaveWorkerLifecycle(
           adapter: currentResult.adapter,
           model: currentResult.model,
           error: error instanceof Error ? error.message : "Correction executor failed.",
-          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
           reviewCycles,
           artifactDir: resolvedArtifactDir,
         };
-        await writeFailedResult(resolvedArtifactDir, result, error, "executing");
+        await writeResult(resolvedArtifactDir, result);
         return result;
       }
 
@@ -2210,11 +2224,10 @@ export async function runWaveWorkerLifecycle(
         adapter: currentResult.adapter,
         model: currentResult.model,
         error: error instanceof Error ? error.message : "Confirmation executor failed.",
-        ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
         reviewCycles,
         artifactDir: resolvedArtifactDir,
       };
-      await writeFailedResult(resolvedArtifactDir, result, error, "executing");
+      await writeResult(resolvedArtifactDir, result);
       return result;
     }
 

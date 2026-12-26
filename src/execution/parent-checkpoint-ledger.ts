@@ -724,6 +724,7 @@ export class ParentCheckpointLedger {
             // advance's own unconfirmed cleanup is reported, separately from
             // the failure that made this composite unreachable.
             if (update.descriptor.kind === "git" && released.reason === "cleanup_unconfirmed") {
+              cleanup.unconfirmed = true;
               this.reportParentCheckpointCleanupUnconfirmed(faultContext, "releaseReviewCheckpoint", detail, update.descriptor.checkpoint.windowId);
             } else {
               this.reportParentCheckpointCleanupFailure(faultContext, detail);

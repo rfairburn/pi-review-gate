@@ -448,12 +448,29 @@ export function markUnconfirmedCleanup(incident: ExecutionIncident, error: unkno
   return incident;
 }
 
+/** The newest possibly live Git child of each operation, kept in memory because saving it can fail. */
+const liveGitIncidents = new Map<string, ExecutionIncident>();
+
+/** The Git child an operation reported as possibly live since `since`, whether or not that was saved. */
+export function liveGitSince(artifactDir: string, since: string): string | undefined {
+  const incident = liveGitIncidents.get(artifactDir);
+  return incident && incident.occurredAt >= since ? incident.cleanupUnconfirmed : undefined;
+}
+
+/** A later failure, such as a failed save, never replaces the only report of a possibly live Git child. */
+export function withLiveGit(artifactDir: string, since: string, error: unknown): unknown {
+  const live = liveGitSince(artifactDir, since);
+  if (!live || isCleanupUnconfirmed(error)) return error;
+  return new GitCheckpointError(`${live}; then: ${error instanceof Error ? error.message : String(error)}`, "cleanup_unconfirmed");
+}
+
 const operationWriteTails = new Map<string, Promise<void>>();
 
-/** A failed save never replaces the only report of a Git child that may still be live. */
 export async function writeOperationRecord(record: OperationRecord): Promise<void> {
   record.revision += 1;
   record.updatedAt = new Date().toISOString();
+  const live = record.incidents.filter((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt).at(-1);
+  if (live) liveGitIncidents.set(record.artifactDir, live);
   const path = operationRecordPath(record.artifactDir);
   const body = `${JSON.stringify(record, null, 2)}\n`;
   const previous = operationWriteTails.get(path) ?? Promise.resolve();
@@ -463,10 +480,6 @@ export async function writeOperationRecord(record: OperationRecord): Promise<voi
   operationWriteTails.set(path, operation);
   try {
     await operation;
-  } catch (error) {
-    const live = record.incidents.find((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt);
-    if (!live) throw error;
-    throw new GitCheckpointError(`${live.cleanupUnconfirmed}; the operation record could not be saved: ${error instanceof Error ? error.message : String(error)}`, "cleanup_unconfirmed");
   } finally {
     if (operationWriteTails.get(path) === operation) operationWriteTails.delete(path);
   }

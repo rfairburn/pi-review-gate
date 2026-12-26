@@ -21,6 +21,8 @@ import { runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "../
 import { createLandingEolBatch } from "../src/execution/landing-eol-batch";
 import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
 import { createCommitWithParent } from "../src/execution/wave-commits";
+import { continueOperation } from "../src/execution/operation-actions";
+import { createReattachmentBundle, readOperationRecord } from "../src/execution/operation-record";
 import { executeWave } from "../src/execution/wave-controller";
 import { executeWaveLanding, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase } from "../src/execution/wave-repository";
@@ -369,40 +371,67 @@ test("#1320 a stuck review comparison does not release its checkpoint beside it"
   await closed();
 });
 
-for (const [saveFails, exitCode] of [[false, 0], [true, 0], [false, 1], [true, 1]] as const) test(`#1321 a wave keeps the worktree a stuck commit-tree runs in after its executor ${exitCode ? "failed" : "finished"}${saveFails ? ", even when that cannot be saved" : ""}`, async (t) => {
+/** A directory where a file belongs makes saving that file fail. */
+function blockSaves(folder: string, files: readonly string[]): void {
+  for (const file of files) {
+    rmSync(join(folder, file), { force: true });
+    mkdirSync(join(folder, file, "blocked"), { recursive: true });
+  }
+}
+
+/** Run by one worker that executes `script`, then says it is done. */
+const workerConfig = (script: string) => normalizeConfig({
+  externalAgents: { worker: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e",
+    `process.stdin.resume().on('end', () => { console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Done.' })); ${script} })`] } } },
+  execution: {
+    workerResources: { default: { selection: { source: "external", id: "worker" }, maxConcurrent: 1 } },
+    routes: { execute: [{ resourceId: "default" }], research: [] },
+  },
+});
+
+test("#1321 a continuation reports a stuck commit-tree even when saving its record fails", async (t) => {
+  const { root } = await repository(t);
+  const artifactDir = join(root, "..", "artifacts");
+  await mkdir(artifactDir);
+  const config = workerConfig("require('fs').writeFileSync('added-' + process.pid + '.txt', 'added')");
+  const wave = await executeWave({ cwd: root, artifactDir, maxWorkers: 1, config, tasks: [{ title: "adds", instructions: "add a file", acceptanceCriteria: [] }] });
+  const record = await readOperationRecord(wave.taskResults[0]!.operationRecord!);
+  const { later, closed } = holdGit(t, { test: (command) => {
+    if (!command.startsWith("git commit-tree ")) return false;
+    blockSaves(record.artifactDir, ["operation.json"]);
+    return true;
+  } });
+  const error = await continueOperation({ bundle: createReattachmentBundle(record, wave.waveRoot), instructions: "add another file", instructionId: "next", config })
+    .then(() => assert.fail("a stuck commit cannot succeed"), (reason: unknown) => reason);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+});
+
+const unsavable = [[], ["operation.json"], ["result.json"], ["operation.json", "result.json", "observed-tool-evidence.json"]];
+for (const exitCode of [0, 1]) for (const blocked of unsavable) test(`#1321 a wave keeps the worktree a stuck commit-tree runs in after its executor ${exitCode ? "failed" : "finished"}${blocked.length ? ` and saving ${blocked.join(", ")} fails` : ""}`, async (t) => {
   const { root } = await repository(t);
   const artifactDir = join(root, "..", "artifacts");
   await mkdir(artifactDir);
   // An executor that changes nothing leaves a clean worktree, which a finished wave removes.
-  const script = "process.stdin.resume().on('end', () => { console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Done.' })); process.exitCode = " + exitCode + " })";
   // The first commit-tree records the wave's base, the second the worker's candidate.
-  let commits = 0, record = "";
+  let commits = 0, artifacts = "";
   const { later, closed } = holdGit(t, { test: (command) => {
     if (!command.startsWith("git commit-tree ") || (commits += 1) !== 2) return false;
-    if (saveFails) {
-      // A directory where the operation record belongs makes saving it fail.
-      rmSync(record);
-      mkdirSync(join(record, "blocked"), { recursive: true });
-    }
+    blockSaves(artifacts, blocked);
     return true;
   } });
   const result = await executeWave({
     cwd: root, artifactDir, maxWorkers: 1, tasks: [{ title: "nothing", instructions: "noop", acceptanceCriteria: [] }],
     onProgress: ({ taskStatuses, waveRoot }) => {
       const taskId = taskStatuses?.[0]?.taskId;
-      if (waveRoot && taskId) record = join(waveRoot, "artifacts", taskId, "operation.json");
+      if (waveRoot && taskId) artifacts = join(waveRoot, "artifacts", taskId);
     },
-    config: normalizeConfig({
-      externalAgents: { idle: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", script] } } },
-      execution: {
-        workerResources: { default: { selection: { source: "external", id: "idle" }, maxConcurrent: 1 } },
-        routes: { execute: [{ resourceId: "default" }], research: [] },
-      },
-    }),
+    config: workerConfig(`process.exitCode = ${exitCode}`),
   });
   const task = result.taskResults[0]!;
   assert.match(`${task.error} ${task.summary}`, /cleanup_unconfirmed/, JSON.stringify(task));
-  if (saveFails) assert.equal(task.cleanupUnconfirmed, true, "the result reports what the record cannot");
+  assert.equal(task.cleanupUnconfirmed, true);
   assert.ok(existsSync(task.worktree!), "the worktree Git may still be using is kept");
   assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
   await closed();

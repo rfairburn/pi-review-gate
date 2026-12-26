@@ -37,6 +37,7 @@ import {
   operationRecordPath,
   readOperationRecord,
   releaseOperationOwner,
+  withLiveGit,
   writeOperationRecord,
   type ExecutionIncident,
   type OperationRecord,
@@ -305,7 +306,7 @@ export async function inspectWaveRoot(inputWaveRoot: string): Promise<{
   };
 }
 
-export async function continueOperation(input: {
+async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperation>>, input: {
   bundle: ReattachmentBundle;
   instructions: string;
   instructionId: string;
@@ -351,7 +352,6 @@ export async function continueOperation(input: {
   worktreeWarning?: string;
   landingWarnings?: string[];
 }> {
-  const resolved = await resolveOperation(input.bundle);
   const { waveRoot, manifest } = resolved;
   let record = resolved.record;
   if (input.bundle.expectedRevision !== record.revision) {
@@ -801,6 +801,16 @@ export async function continueOperation(input: {
   };
   } finally {
     await releaseContinuationOwner();
+  }
+}
+
+export async function continueOperation(input: Parameters<typeof runContinuation>[1]): ReturnType<typeof runContinuation> {
+  const resolved = await resolveOperation(input.bundle);
+  const startedAt = new Date().toISOString();
+  try {
+    return await runContinuation(resolved, input);
+  } catch (error) {
+    throw withLiveGit(resolved.record.artifactDir, startedAt, error);
   }
 }
 

@@ -1242,8 +1242,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   });
 
   // A worker's killed Git child may still be using its worktree: keep that one.
-  const removableHandles = handles.filter(({ taskId }) => !taskResultsArray.some((task) => task.taskId === taskId
-    && (task.cleanupUnconfirmed || task.incidents?.some((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt))));
+  const removableHandles = handles.filter(({ taskId }) => !results.get(taskId)?.cleanupUnconfirmed);
 
   // Check if any worker failed (not accepted, completed_unreviewed, or no_changes).
   const hasFailedWorker = taskResultsArray.some(

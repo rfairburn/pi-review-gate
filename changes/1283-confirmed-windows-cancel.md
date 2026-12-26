@@ -1,0 +1,1 @@
+- Cancelling a review on Windows no longer sometimes warns that reviewer processes may still be running after they have all been stopped.

@@ -76,8 +76,14 @@
       ]
     },
     "tests/background-controller-capture-close-unconfirmed.test.ts": {
-      "triage": "c",
-      "reason": "The real-worker cases hang Git through a POSIX wrapper and skip on win32. The injected-failure cases are platform-neutral and run in the Linux full suite."
+      "triage": "a",
+      "reason": "The injected-failure cases run natively on win32. The real-worker cases hang Git through a POSIX wrapper and skip there.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
     },
     "tests/background-controller-interruption-merge.test.ts": {
       "triage": "c",

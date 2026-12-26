@@ -1164,16 +1164,19 @@ export async function captureWaveBase(options: WaveCaptureOptions): Promise<Wave
       );
       return capture;
     } catch (err) {
-      // Clean up wave root on any failure after creation.
+      // Clean up wave root on any failure after creation, but never beneath a
+      // Git child that may still be live: that folder is kept and named.
+      const unconfirmed = isWaveChildCloseUnconfirmedError(err) || isCleanupUnconfirmed(err);
       if (waveRoot) {
-        await removeOwnedTempDir(waveRoot);
+        if (unconfirmed) discloseLeftover(waveRoot, err);
+        else await removeOwnedTempDir(waveRoot);
       }
 
       // #815: an owned child whose close was never confirmed is a
       // real settlement failure, not a settled cancellation. It is preserved
       // ahead of the abort classification below, which would otherwise rename
       // it to `cancelled` whenever the caller happened to be cancelling too.
-      if (isWaveChildCloseUnconfirmedError(err) || isCleanupUnconfirmed(err)) throw err;
+      if (unconfirmed) throw err;
       if (signal?.aborted || isAbortError(err)) {
         throw new WaveCaptureError("Wave capture cancelled.", "cancelled", waveId, "capturing");
       }

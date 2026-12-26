@@ -459,9 +459,14 @@ export async function createIntegrationWorktree(
  * registration.
  */
 async function cleanupIncompleteWorktree(repoPath: string, worktreeRoot: string): Promise<void> {
-  await gitCmd(["worktree", "remove", "--force", worktreeRoot], repoPath).catch(() => {});
+  await gitCmd(["worktree", "remove", "--force", worktreeRoot], repoPath).catch(ignoreConfirmedFailure);
   await fs.rm(worktreeRoot, { recursive: true, force: true }).catch(() => {});
-  await gitCmd(["worktree", "prune"], repoPath).catch(() => {});
+  await gitCmd(["worktree", "prune"], repoPath).catch(ignoreConfirmedFailure);
+}
+
+/** Best-effort Git cleanup may fail, but must stop beside a child that may still be live. */
+export function ignoreConfirmedFailure(error: unknown): void {
+  if (isCleanupUnconfirmed(error)) throw error;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -485,8 +490,9 @@ export async function isWorktreeClean(worktreePath: string): Promise<boolean> {
       worktreePath,
     );
     return status === "";
-  } catch {
+  } catch (error) {
     // If git status fails, treat as not clean.
+    ignoreConfirmedFailure(error);
     return false;
   }
 }

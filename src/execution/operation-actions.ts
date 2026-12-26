@@ -1307,7 +1307,8 @@ async function retryOperationStage<T>(
       await writeOperationRecord(record);
       return value;
     } catch (error) {
-      if (signal?.aborted) throw error;
+      // A Git child that may still be live is recorded even while stopping.
+      if (signal?.aborted && !isCleanupUnconfirmed(error)) throw error;
       const message = error instanceof Error ? error.message : String(error);
       repeats = lastMessage === message ? repeats + 1 : 1;
       lastMessage = message;

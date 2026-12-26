@@ -7,8 +7,8 @@
   so deleting or renaming that folder right away could fail.
 
   - If a stopped Git command doesn't exit within 60 seconds, the subtask fails
-    and says so. It isn't retried or reported as a clean stop, and a worktree
-    that Git may still be using is kept.
+    and says so. These steps aren't retried or reported as a clean stop, and a
+    folder that Git may still be using is kept.
   - A temporary capture folder that can't be deleted at first is retried for
     about a second. If it still can't be deleted, a warning names it.
   - Test-only: the `#824 real owner` test now reports shutdown and detach errors,

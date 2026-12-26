@@ -20,7 +20,7 @@ import { isCleanupUnconfirmed } from "../src/checkpoint/errors";
 import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
 import { gitCatFileBlob, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase, discoverWaveSource } from "../src/execution/wave-repository";
-import { createWorkerWorktree, pinCommit } from "../src/execution/wave-worktrees";
+import { createWorkerWorktree, pinCommit, removeWorktree } from "../src/execution/wave-worktrees";
 import { reportedTeardown } from "./helpers/reported-teardown";
 
 async function fixture(t: TestContext): Promise<{ source: string; artifacts: string }> {
@@ -132,6 +132,10 @@ const unconfirmed: Array<{ name: string; words: string; nth?: number; run: (base
   } },
   { name: "a capture does not retry its line-ending recheck", words: "config --get-regexp", nth: 2, run: (_, source, artifacts) => capture(source, artifacts) },
   { name: "an index command killed for its time limit is bounded", words: "read-tree", run: (_, source, artifacts) => capture(source, artifacts) },
+  { name: "a worktree whose status is unknown is not removed", words: "status --porcelain", run: async (base) => {
+    const { worktreeRoot } = await createWorkerWorktree(base, "task-0");
+    return removeWorktree(worktreeRoot, base.repositoryPath);
+  } },
 ];
 
 for (const { name, words, nth, run } of unconfirmed) {
@@ -142,10 +146,23 @@ for (const { name, words, nth, run } of unconfirmed) {
     const error = await run(base, source, artifacts).then(() => assert.fail("an unconfirmed exit cannot succeed"), (reason: unknown) => reason);
     assert.ok(isCleanupUnconfirmed(error), String(error));
     assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
-    if (words === "worktree add") await access(join(base.waveRoot, "workers", "task-0"));
+    if (/worktree add|status/.test(words)) await access(join(base.waveRoot, "workers", "task-0"));
+    if (/config|read-tree/.test(words)) assert.equal((await readdir(artifacts)).length, 2, "the capture folder Git may still use is kept");
     await closed();
   });
 }
+
+test("#1306 unconfirmed wave Git child: cleaning up a failed worktree creation stops at once", async (t) => {
+  const { source, artifacts } = await fixture(t);
+  const base = await capture(source, artifacts);
+  const abort = new AbortController();
+  abortWhenStarted(t, "worktree add", abort);
+  const { later, closed } = stickWhenStarted(t, "worktree remove");
+  const error = await createWorkerWorktree(base, "task-0", abort.signal).then(() => assert.fail("an interrupted creation cannot succeed"), (reason: unknown) => reason);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+});
 
 /** A started child that never exits by itself. */
 class StuckChild extends EventEmitter {

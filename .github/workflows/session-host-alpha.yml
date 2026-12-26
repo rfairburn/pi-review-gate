@@ -276,7 +276,7 @@ jobs:
         # Issue 1306: a killed Git child holds its working directory until it
         # exits, so each caller must settle only after that exit.
         timeout-minutes: 5
-        run: node --test dist-test/tests/wave-git-child-settlement.test.js
+        run: node --test dist-test/tests/wave-git-child-settlement.test.js dist-test/tests/background-controller-capture-close-unconfirmed.test.js
       - name: Pure Windows helper-contract tests
         run: node --test dist-test/tests/session-host-native-windows-helper-contract.test.js
       - name: Real pinned-provider Windows workspace completion regression

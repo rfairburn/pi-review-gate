@@ -2292,6 +2292,7 @@ export async function runWaveWorkerLifecycle(
           status: signal?.aborted ? "cancelled" : "review_error", taskId, title: task.title,
           summary: "Landing candidate identity/finalization refused.", adapter: confirmResult.adapter,
           model: confirmResult.model, error: error instanceof Error ? error.message : "candidate finalization failed",
+          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
           reviewCycles, artifactDir: resolvedArtifactDir,
         };
         await writeResult(resolvedArtifactDir, result);

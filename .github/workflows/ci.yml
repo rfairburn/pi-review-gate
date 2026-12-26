@@ -1582,7 +1582,7 @@ jobs:
       - name: Windows CRLF landing retry with installed attributes
         run: node --test --test-name-pattern="landing retries recognize CRLF copies of already-installed attributes" dist-test/tests/conflict-materialization.test.js
       - name: Windows prompt-process termination tests (Node 24)
-        run: node --test dist-test/tests/process-telemetry.test.js
+        run: node --test dist-test/tests/process-telemetry.test.js dist-test/tests/windows-worker-second-taskkill.test.js
       # #833: the mode-change fixture now stages its executable-bit delta
       # through `git update-index --chmod=+x` in the worker's disposable
       # index on Windows, which candidate normalization's `git add .`

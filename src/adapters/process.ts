@@ -557,17 +557,11 @@ export async function runPromptProcess(input: {
       if (forceKillTimer) {
         return;
       }
-      let windowsTreeEnded = false;
+      const terminateTree = processTreeTerminator(proc);
       const attemptTermination = (signal: NodeJS.Signals) => {
-        // A successful taskkill /T /F already ended the whole tree. A busy host
-        // can reach the second attempt before Node reports that exit, and it
-        // would only turn the missing process into uncertain cleanup. Nothing
-        // is confirmed until the close event arrives.
-        if (windowsTreeEnded) return;
         try {
-          const failure = terminateProcessTree(proc, signal);
+          const failure = terminateTree(signal);
           if (failure) terminationError = joinDiagnostics(terminationError, failure);
-          else windowsTreeEnded = process.platform === "win32";
         } catch (error) {
           // Keep callback/timer termination fail-closed even if the shared
           // helper itself encounters an unexpected synchronous exception.
@@ -862,6 +856,23 @@ function cappedChunk(chunk: string, remainingBytes: number): { value: string; by
   }
   const value = utf8Prefix(chunk, remainingBytes);
   return { value, bytes: Buffer.byteLength(value), truncated: true };
+}
+
+/**
+ * The termination attempts of one teardown. A successful Windows
+ * `taskkill /T /F` already ended the whole tree. A busy host can reach the
+ * second attempt before Node reports that exit, and it would only turn the
+ * missing process into uncertain cleanup, so it is skipped. Success here is not
+ * proof of settlement: callers still need the child's observed exit or close.
+ */
+export function processTreeTerminator(proc: ChildProcess): (signal: NodeJS.Signals) => string | undefined {
+  let windowsTreeEnded = false;
+  return (signal) => {
+    if (windowsTreeEnded) return undefined;
+    const failure = terminateProcessTree(proc, signal);
+    windowsTreeEnded = failure === undefined && process.platform === "win32";
+    return failure;
+  };
 }
 
 export function terminateProcessTree(proc: ChildProcess, signal: NodeJS.Signals): string | undefined {

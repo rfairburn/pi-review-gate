@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
   PROCESS_TREE_CLEANUP_GRACE_MS,
-  terminateProcessTree,
+  processTreeTerminator,
   waitForPromiseBounded,
   type BoundedProcessClose,
   type ProcessRunResult,
@@ -1636,9 +1636,10 @@ export class PiRpc {
     this.rejectWaiters(termination);
     // On POSIX, the owned process group remains signalable after its leader
     // exits. Windows deliberately refuses to taskkill a dead/reusable root PID.
+    const terminateTree = processTreeTerminator(this.proc);
     const attemptTermination = (signal: NodeJS.Signals): void => {
       try {
-        this.recordTerminationFailure(terminateProcessTree(this.proc, signal));
+        this.recordTerminationFailure(terminateTree(signal));
       } catch (error) {
         this.recordTerminationFailure(`${signal} termination failed (${messageOf(error)}); owned cleanup is uncertain`);
       }
@@ -1878,11 +1879,12 @@ async function compactInterruptedSession(input: {
     const terminationErrors: string[] = [];
     let phase: "state" | "compact" = "state";
 
+    const terminateTree = processTreeTerminator(proc);
     const stop = (signal: NodeJS.Signals) => {
       // Preserve POSIX process-group signaling after leader exit. Windows
       // cleanup fails closed rather than taskkilling a dead/reusable root PID.
       try {
-        const failure = terminateProcessTree(proc, signal);
+        const failure = terminateTree(signal);
         if (failure) terminationErrors.push(failure);
       } catch (error) {
         terminationErrors.push(`${signal} termination failed: ${error instanceof Error ? error.message : String(error)}`);

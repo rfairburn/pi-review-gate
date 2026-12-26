@@ -1,0 +1,1 @@
+- Stopping a Pi, Codex or Claude worker on Windows no longer sometimes reports uncertain cleanup after all of its processes have already ended.

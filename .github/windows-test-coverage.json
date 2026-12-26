@@ -4370,6 +4370,22 @@
       "triage": "b",
       "reason": "Injected where/existence-check seams for findWindowsExecutable and findWindowsPowerShell."
     },
+    "tests/windows-worker-second-taskkill.test.ts": {
+      "triage": "a",
+      "reason": "Windows-only (skip !== win32): real Pi, Codex and Claude worker processes are ended by the real taskkill /T /F, and the second attempt comes due before Node reports their exit.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a late second taskkill keeps a stopped Pi worker's cleanup certain",
+        "a late second taskkill keeps a failed Pi compaction's cleanup certain",
+        "a late second taskkill keeps a cancelled Codex worker's cleanup certain",
+        "a late second taskkill keeps an interrupted Claude worker's shutdown verified"
+      ]
+    },
     "tests/windows-file-id-precision.test.ts": {
       "triage": "a",
       "reason": "#1207: the rounded-file-ids helper substitutes distinct exact ids that all round to one JavaScript number, so no case depends on the ids NTFS assigns. The ApplyPatch, checkpoint, and snapshot cases replace real files or swap real directories on the native filesystem; the checkpoint and snapshot comparison cases also have the helper give every file one change time, which leaves the file id as the only evidence. The profiles case uses two independent config files whose ids round together. The last two cases check the stored id form and touch no files.",

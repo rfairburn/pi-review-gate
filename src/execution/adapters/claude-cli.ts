@@ -14,7 +14,7 @@ import type { ClaudeExecutorConfig } from "../../config";
 import {
   PROCESS_TREE_CLEANUP_GRACE_MS,
   reviewerEnv,
-  terminateProcessTree,
+  processTreeTerminator,
   waitForPromiseBounded,
   type ProcessRunResult,
 } from "../../adapters/process";
@@ -1016,8 +1016,9 @@ async function terminateOwnedClaudeProcess(
     ? Promise.resolve()
     : new Promise<void>((resolvePromise) => { proc.once("exit", () => resolvePromise()); });
   const failures: string[] = [];
+  const terminateTree = processTreeTerminator(proc);
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
-    const failure = terminateProcessTree(proc, signal);
+    const failure = terminateTree(signal);
     if (failure) failures.push(failure);
     const deadline = Date.now() + graceMs;
     const rootExited = (await waitForPromiseBounded(rootExit, graceMs)).kind !== "timeout";

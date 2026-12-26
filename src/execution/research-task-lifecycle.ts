@@ -38,6 +38,7 @@ import {
   synchronizeEventSnapshot,
   transitionEventSnapshot,
 } from "./task-lifecycle-helpers";
+import { publishStoppedTask } from "./task-recovery-notice";
 import type {
   LifecycleActivity,
   LifecycleConfig,
@@ -310,7 +311,6 @@ export async function finishResearch(
     transitionTask(group, task, "interrupted", "interrupted");
     task.summary = "Research worker was interrupted; its private workspace was not landed.";
     if (task.interruptionMode) await deps.steering.acknowledgeInterrupt(task);
-    else await deps.wake.wake(task, "failure", task.summary);
   } else {
     transitionTask(group, task, result.bundle ? "paused_recoverable" : "failed", stoppedReason(result.status, "incomplete"));
     task.error = undelivered.length > 0
@@ -320,8 +320,8 @@ export async function finishResearch(
     await deps.wake.wake(task, "failure", `Research task ${task.taskId} stopped without a usable report: ${task.error}`);
   }
   task.updatedAt = new Date().toISOString();
-  await deps.persistence.save(group);
-  await deps.persistence.publishAssociations();
+  const notice = task.state === "interrupted" && !task.interruptionMode ? task.summary : undefined;
+  await publishStoppedTask(group, task, deps, notice);
   deps.indicator.update();
 }
 

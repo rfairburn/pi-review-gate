@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { execFile } from "node:child_process";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -64,17 +65,6 @@ async function makeContinuation() {
   }
 }
 
-async function waitForRetryState(artifactDir: string): Promise<void> {
-  const path = join(artifactDir, "operation.json");
-  const deadline = Date.now() + 30_000;
-  for (;;) {
-    const record = await readOperationRecord(path);
-    if (record.state === "retrying") return;
-    if (Date.now() >= deadline) throw new Error(`Operation did not enter retrying state: ${record.state}`);
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
-  }
-}
-
 async function assertStoppedRecoverable(
   scenario: Awaited<ReturnType<typeof makeContinuation>>,
 ): Promise<void> {
@@ -86,10 +76,23 @@ async function assertStoppedRecoverable(
 }
 
 for (const phase of ["integrating", "landing"] as const) {
-  test(`cancellation during ${phase} retry backoff stops without another attempt`, { timeout: 50_000 }, async () => {
+  test(`cancellation during ${phase} retry backoff stops without another attempt`, { timeout: 50_000 }, async t => {
     const scenario = await makeContinuation();
     const controller = new AbortController();
     const cancelReason = new Error(`cancel ${phase} retry`);
+    const retry = require("../src/execution/retry-delay") as typeof import("../src/execution/retry-delay");
+    const wait = retry.waitForRetry;
+    let cancelledAt = 0;
+    let listenerRemoved = false;
+    t.mock.method(retry, "waitForRetry", (delay: number, signal?: AbortSignal) => {
+      const before = getEventListeners(controller.signal, "abort");
+      const pending = wait(delay, signal);
+      const listener = getEventListeners(controller.signal, "abort").find(item => !before.includes(item));
+      cancelledAt = Date.now();
+      controller.abort(cancelReason);
+      listenerRemoved = Boolean(listener) && !getEventListeners(controller.signal, "abort").includes(listener!);
+      return pending;
+    });
     let attempts = 0;
     const continuation = continueOperation({
       bundle: scenario.inspection.bundle,
@@ -104,14 +107,9 @@ for (const phase of ["integrating", "landing"] as const) {
         }
       },
     });
-    void continuation.catch(() => undefined);
     try {
-      await waitForRetryState(scenario.inspection.record.artifactDir);
-      // Allow the writer to finish installing the minute-long retry wait.
-      await new Promise<void>((resolve) => setTimeout(resolve, 10));
-      const cancelledAt = Date.now();
-      controller.abort(cancelReason);
       await assert.rejects(continuation, (error) => error === cancelReason);
+      assert.ok(listenerRemoved, "the real backoff listener was installed and removed");
       assert.ok(Date.now() - cancelledAt < 5_000, "cancellation should interrupt the retry delay");
       assert.equal(attempts, 1, "no attempt may start after cancellation");
       await assertStoppedRecoverable(scenario);

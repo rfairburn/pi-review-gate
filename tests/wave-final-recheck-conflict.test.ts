@@ -183,7 +183,7 @@ async function continueWhenIdle(
  */
 async function withRecheckScenario(
   t: TestContext,
-  options: { continued: boolean; materialized?: boolean; holdConflictPublication?: boolean },
+  options: { continued: boolean; materialized?: boolean; holdConflictPublication?: boolean; failSave?: boolean },
   run: (scenario: RecheckScenario) => Promise<void>,
 ): Promise<void> {
   const { continued, materialized = false, holdConflictPublication = false } = options;
@@ -228,6 +228,15 @@ async function withRecheckScenario(
       state: createState(),
       cwd: () => source,
     });
+    if (options.failSave) {
+      let failed = false;
+      controller.setFaultHooks({ save: ({ taskStates }) => {
+        if (!failed && taskStates?.includes("conflicted")) {
+          failed = true;
+          throw new Error("injected conflict save failure");
+        }
+      } });
+    }
     if (holdConflictPublication) {
       const hold = () => {
         if (publishReleased) return;
@@ -344,6 +353,15 @@ test("continued final-recheck conflict sends one truthful runtime wake without a
     await assertRecheckFailure(scenario, true);
   });
 });
+
+for (const continued of [false, true]) {
+  test(`a failed ${continued ? "continued" : "fresh"} conflict save preserves the final recheck wake`, async t => {
+    await withRecheckScenario(t, { continued, failSave: true }, async scenario => {
+      await assertRecheckFailure(scenario, continued);
+      assert.match(failureEvents(scenario.messages)[0]!.content, /injected conflict save failure/);
+    });
+  });
+}
 
 async function assertMaterializedConflict(scenario: RecheckScenario): Promise<void> {
   const failures = failureEvents(scenario.messages) as EventMessage[];

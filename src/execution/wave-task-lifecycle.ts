@@ -43,6 +43,7 @@ import {
   synchronizeEventSnapshot,
   transitionEventSnapshot,
 } from "./task-lifecycle-helpers";
+import { publishStoppedTask } from "./task-recovery-notice";
 import type {
   LifecycleActivity,
   LifecycleBookkeeping,
@@ -115,7 +116,7 @@ export async function runWaveTaskFresh(
     reuseUnchangedFrom: snapshotBaseline,
   }) : undefined;
   let landingGuard = preTaskSnapshot;
-  let recheckNotice: string | undefined;
+  let failureNotice: string | undefined;
   let conflictWakeSent = false;
   await deps.steering.prestart(group, task);
   task.generation += 1;
@@ -263,18 +264,20 @@ export async function runWaveTaskFresh(
       task.summary = conflictGate
         ? `Merge conflict requires immediate resolution: ${conflictGate.paths.join(", ")}.`
         : finalRecheckConflictNotice(task, false);
-      if (!conflictGate && !conflictWakeSent) recheckNotice = task.summary;
+      if (!conflictGate && !conflictWakeSent) failureNotice = task.summary;
     }
   } else if (result.phase === "aborted") {
     transitionTask(group, task, task.interruptionMode ? "interrupted" : "paused_recoverable", task.interruptionMode ? "interrupted" : "cancelled");
     task.summary = task.interruptionMode
       ? `Executor acknowledged ${task.interruptionMode}.`
-      : "Executor stopped with a recoverable checkpoint.";
+      : worker?.checkpoint?.verified ? "Executor stopped with a verified checkpoint." : "Executor stopped; inspect the task before retrying.";
     if (task.interruptionMode) await deps.steering.acknowledgeInterrupt(task);
-    else await deps.wake.wake(task, "failure", task.summary);
+    else failureNotice = task.summary;
   } else {
     transitionTask(group, task, worker?.bundle ? "paused_recoverable" : "failed", stoppedReason(worker?.status, "landing"));
-    await deps.wake.wake(task, "failure", `Task ${task.taskId} failed: ${task.error ?? task.summary ?? "unknown failure"}`);
+    const failure = `Task ${task.taskId} failed: ${task.error ?? task.summary ?? "unknown failure"}`;
+    if (worker?.status === "cancelled" && !task.interruptionMode) failureNotice = failure;
+    else await deps.wake.wake(task, "failure", failure);
   }
   preserveWorkerEvidenceWarnings(task);
   task.updatedAt = new Date().toISOString();
@@ -284,11 +287,9 @@ export async function runWaveTaskFresh(
     });
     await deps.bookkeeping.tolerate(task, "association publish", () => deps.persistence.publishAssociations());
   } else {
-    await deps.persistence.save(group);
-    await deps.persistence.publishAssociations();
+    await publishStoppedTask(group, task, deps, failureNotice);
   }
   deps.indicator.update();
-  if (recheckNotice && task.state === "conflicted") await deps.wake.wake(task, "failure", recheckNotice);
 }
 
 export async function runWaveTaskContinuation(
@@ -308,7 +309,7 @@ export async function runWaveTaskContinuation(
     reuseUnchangedFrom: snapshotBaseline,
   }) : undefined;
   let landingGuard = preTaskSnapshot;
-  let recheckNotice: string | undefined;
+  let failureNotice: string | undefined;
   let conflictWakeSent = false;
   const pending = task.pendingContinuation;
   if (!pending) throw new Error("Continuation was interrupted before executor dispatch.");
@@ -455,15 +456,15 @@ export async function runWaveTaskContinuation(
         task.summary = conflictGate
           ? `Merge conflict requires immediate resolution: ${conflictGate.paths.join(", ")}.`
           : finalRecheckConflictNotice(task, true);
-        if (!conflictGate && !conflictWakeSent) recheckNotice = task.summary;
+        if (!conflictGate && !conflictWakeSent) failureNotice = task.summary;
       }
     } else {
       transitionTask(group, task, result.lifecycle?.status === "cancelled" ? "interrupted" : "paused_recoverable", stoppedReason(result.lifecycle?.status, "landing"));
       task.summary = result.lifecycle?.summary ?? result.inspection.record.state;
       task.error = result.lifecycle?.error;
-      if (task.state !== "interrupted" || !task.interruptionMode) {
-        await deps.wake.wake(task, "failure", `Task ${task.taskId} continuation stopped: ${task.error ?? task.summary}`);
-      }
+      const stopped = `Task ${task.taskId} continuation stopped: ${task.error ?? task.summary}`;
+      if (task.state !== "interrupted") await deps.wake.wake(task, "failure", stopped);
+      else if (!task.interruptionMode) failureNotice = stopped;
     }
   } catch (error) {
     command.status = "failed";
@@ -478,11 +479,9 @@ export async function runWaveTaskContinuation(
       });
       await deps.bookkeeping.tolerate(task, "association publish", () => deps.persistence.publishAssociations());
     } else {
-      await deps.persistence.save(group);
-      await deps.persistence.publishAssociations();
+      await publishStoppedTask(group, task, deps, failureNotice);
     }
     deps.indicator.update();
-    if (recheckNotice && task.state === "conflicted") await deps.wake.wake(task, "failure", recheckNotice);
   }
 }
 

@@ -32,6 +32,7 @@ import {
   synchronizeEventSnapshot,
   transitionEventSnapshot,
 } from "./task-lifecycle-helpers";
+import { publishStoppedTask } from "./task-recovery-notice";
 import type {
   LifecycleActivity,
   LifecycleConfig,
@@ -314,7 +315,6 @@ export async function finishInPlaceTask(
       ...inPlaceLimitLines(result),
     ].join("\n");
     if (task.interruptionMode) await deps.steering.acknowledgeInterrupt(task);
-    else await deps.wake.wake(task, "failure", task.summary);
   } else {
     transitionTask(group, task, "paused_recoverable", stoppedReason(result.status, "incomplete"));
     task.error = inPlaceFailureError(undelivered.length, result);
@@ -331,8 +331,8 @@ export async function finishInPlaceTask(
     ].join("\n"));
   }
   task.updatedAt = new Date().toISOString();
-  await deps.persistence.save(group);
-  await deps.persistence.publishAssociations();
+  const notice = task.state === "interrupted" && !task.interruptionMode ? task.summary : undefined;
+  await publishStoppedTask(group, task, deps, notice);
   deps.indicator.update();
 }
 

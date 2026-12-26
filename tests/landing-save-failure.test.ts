@@ -309,11 +309,19 @@ test("a cancelled continuation without an interrupt sends one recovery wake with
     assert.ok(!input.signal?.aborted);
     return run({ ...input, initialResult: { ...input.initialResult, status: "cancelled", error: "executor cancelled" } });
   });
+  let failed = false;
+  harness.controller.setFaultHooks({ save: ({ taskStates }) => {
+    if (!failed && taskStates?.includes("interrupted")) {
+      failed = true;
+      throw new Error("injected cancellation save failure");
+    }
+  } });
   const task = await continueAndWait(harness, "unsolicited-cancel");
   assert.equal(task.state, "interrupted");
   await waitFor(() => harness.messages.some(text => text.includes("continuation stopped")));
-  const notices = harness.messages.filter(text => text.includes("continuation stopped"));
+  const notices = harness.messages.filter(text => text.includes("Failure recovery diagnostic"));
   assert.equal(notices.length, 1);
+  assert.match(notices[0]!, /injected cancellation save failure/);
   assert.match(notices[0]!, /Runtime: /);
   assert.match(notices[0]!, /SubtasksInspect/);
   await assert.rejects(readFile(join(harness.root, "continued.txt")), /ENOENT/);

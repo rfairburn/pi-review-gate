@@ -1405,6 +1405,13 @@ jobs:
           --test-name-pattern="^lifecycle: reviewer receives the executor\x27s isolated path mapping$"
           --test-name-pattern="^lifecycle: cancelled via abort signal$"
           dist-test/tests/wave-worker-lifecycle.test.js
+      - name: Windows landing lifecycle (Node 24)
+        timeout-minutes: 10
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          dist-test/tests/landing-save-failure.test.js
+          dist-test/tests/operation-retry-cancellation.test.js
+          dist-test/tests/wave-final-recheck-conflict.test.js
       # #833: the early-rejection case proves the worker base-snapshot
       # capture child is genuinely in flight when the abort lands. POSIX
       # holds the real `git ls-files -co --exclude-standard -z` behind a

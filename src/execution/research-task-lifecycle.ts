@@ -309,7 +309,8 @@ export async function finishResearch(
   } else if (result.status === "cancelled" || task.interruptionMode) {
     transitionTask(group, task, "interrupted", "interrupted");
     task.summary = "Research worker was interrupted; its private workspace was not landed.";
-    await deps.steering.acknowledgeInterrupt(task);
+    if (task.interruptionMode) await deps.steering.acknowledgeInterrupt(task);
+    else await deps.wake.wake(task, "failure", task.summary);
   } else {
     transitionTask(group, task, result.bundle ? "paused_recoverable" : "failed", stoppedReason(result.status, "incomplete"));
     task.error = undelivered.length > 0

@@ -313,7 +313,8 @@ export async function finishInPlaceTask(
       ...(externalLine ? [externalLine] : []),
       ...inPlaceLimitLines(result),
     ].join("\n");
-    await deps.steering.acknowledgeInterrupt(task);
+    if (task.interruptionMode) await deps.steering.acknowledgeInterrupt(task);
+    else await deps.wake.wake(task, "failure", task.summary);
   } else {
     transitionTask(group, task, "paused_recoverable", stoppedReason(result.status, "incomplete"));
     task.error = inPlaceFailureError(undelivered.length, result);

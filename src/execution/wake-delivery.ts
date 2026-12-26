@@ -432,6 +432,7 @@ export class WakeDelivery {
     trace: CallbackTrace,
   ): Promise<void> {
     const env = this.env;
+    const conflictFailure = kind === "failure" && task.state === "conflicted";
     await env.faults?.()?.wake?.({ taskId: task.taskId, taskState: task.state, kind });
     // Finding 14: wake eligibility, lanes, and delivery shapes are policy owned
     // by ./subtask-notifications; this method only sequences the fault seam,
@@ -487,7 +488,10 @@ export class WakeDelivery {
     // recheck the LIVE record before either transport: a task that stopped,
     // moved to another owner, or restarted as a new generation meanwhile is
     // never reported as running and blocked.
-    if (kind === "attention" && !this.attentionStillCurrent(eventTask, eventOwner)) {
+    // MarkClean can land the task while its conflict wake is queued behind
+    // a launch notice. Neither transport should request obsolete recovery.
+    if ((conflictFailure && task.state === "landed") ||
+        (kind === "attention" && !this.attentionStillCurrent(eventTask, eventOwner))) {
       this.logCallback(trace, "callback.missed", "skipped", { reason: "superseded" });
       return;
     }

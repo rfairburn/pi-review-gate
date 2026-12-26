@@ -115,6 +115,8 @@ export async function runWaveTaskFresh(
     reuseUnchangedFrom: snapshotBaseline,
   }) : undefined;
   let landingGuard = preTaskSnapshot;
+  let recheckNotice: string | undefined;
+  let conflictWakeSent = false;
   await deps.steering.prestart(group, task);
   task.generation += 1;
   const priorState = transitionTask(group, task, "capturing", "initial");
@@ -192,7 +194,13 @@ export async function runWaveTaskFresh(
       deps.activity.add(task, "conflicted", `Conflicts materialized in ${materialized.paths.join(", ")}.`);
       await deps.persistence.save(group);
       await deps.persistence.publishAssociations();
-      await deps.wake.wake(task, "failure", deps.gates.criticalPrompt(conflictGate)!);
+      // MarkClean may have resolved and landed this task while conflict
+      // bookkeeping was awaiting persistence. Do not emit a stale conflict
+      // notification after that validated landing.
+      if (task.state === "conflicted") {
+        await deps.wake.wake(task, "failure", deps.gates.criticalPrompt(conflictGate)!);
+        conflictWakeSent = true;
+      }
       return { materialized: true };
     },
   });
@@ -215,6 +223,7 @@ export async function runWaveTaskFresh(
     return;
   }
   if (result.landing?.status === "landed") {
+    preserveWorkerEvidenceWarnings(task);
     const paths = [...(result.landing.appliedPaths ?? []), ...(result.landing.alreadyAppliedPaths ?? [])];
     // The source workspace was mutated successfully (finding 2): run the parent
     // checkpoint as tolerated bookkeeping (preserving the success-path ordering
@@ -253,14 +262,16 @@ export async function runWaveTaskFresh(
       const conflictGate = deps.gates.gateForTask(group.executionId, task.taskId);
       task.summary = conflictGate
         ? `Merge conflict requires immediate resolution: ${conflictGate.paths.join(", ")}.`
-        : "Landing conflict could not be materialized automatically; inspect full diagnostics before modifying main.";
+        : finalRecheckConflictNotice(task, false);
+      if (!conflictGate && !conflictWakeSent) recheckNotice = task.summary;
     }
   } else if (result.phase === "aborted") {
     transitionTask(group, task, task.interruptionMode ? "interrupted" : "paused_recoverable", task.interruptionMode ? "interrupted" : "cancelled");
     task.summary = task.interruptionMode
       ? `Executor acknowledged ${task.interruptionMode}.`
       : "Executor stopped with a recoverable checkpoint.";
-    await deps.steering.acknowledgeInterrupt(task);
+    if (task.interruptionMode) await deps.steering.acknowledgeInterrupt(task);
+    else await deps.wake.wake(task, "failure", task.summary);
   } else {
     transitionTask(group, task, worker?.bundle ? "paused_recoverable" : "failed", stoppedReason(worker?.status, "landing"));
     await deps.wake.wake(task, "failure", `Task ${task.taskId} failed: ${task.error ?? task.summary ?? "unknown failure"}`);
@@ -277,6 +288,7 @@ export async function runWaveTaskFresh(
     await deps.persistence.publishAssociations();
   }
   deps.indicator.update();
+  if (recheckNotice && task.state === "conflicted") await deps.wake.wake(task, "failure", recheckNotice);
 }
 
 export async function runWaveTaskContinuation(
@@ -296,6 +308,8 @@ export async function runWaveTaskContinuation(
     reuseUnchangedFrom: snapshotBaseline,
   }) : undefined;
   let landingGuard = preTaskSnapshot;
+  let recheckNotice: string | undefined;
+  let conflictWakeSent = false;
   const pending = task.pendingContinuation;
   if (!pending) throw new Error("Continuation was interrupted before executor dispatch.");
   pending.instructions = await deps.steering.continuation(group, task, pending.instructions);
@@ -380,13 +394,19 @@ export async function runWaveTaskContinuation(
         deps.activity.add(task, "conflicted", `Conflicts materialized in ${materialized.paths.join(", ")}.`);
         await deps.persistence.save(group);
         await deps.persistence.publishAssociations();
-        await deps.wake.wake(task, "failure", deps.gates.criticalPrompt(conflictGate)!);
+        // As on the fresh path, a validated MarkClean landing supersedes the
+        // conflict notification while this callback is settling.
+        if (task.state === "conflicted") {
+          await deps.wake.wake(task, "failure", deps.gates.criticalPrompt(conflictGate)!);
+          conflictWakeSent = true;
+        }
         return { materialized: true };
       },
       onUpdate: (update) => waveContinuationProgress(group, task, update, deps),
     });
     task.bundle = result.inspection.bundle;
-    if (task.result && result.worktreeWarning) task.result.infrastructureWarnings = [result.worktreeWarning];
+    const warnings = [...(result.landingWarnings ?? []), ...(result.worktreeWarning ? [result.worktreeWarning] : [])];
+    if (task.result && warnings.length) task.result.infrastructureWarnings = warnings;
     const undeliveredSteering = deps.steering.failUndelivered(task, "The continuation ended before the queued steering instruction reached a verified transport.");
     command.status = "acknowledged";
     command.acknowledgedAt = new Date().toISOString();
@@ -434,13 +454,16 @@ export async function runWaveTaskContinuation(
         const conflictGate = deps.gates.gateForTask(group.executionId, task.taskId);
         task.summary = conflictGate
           ? `Merge conflict requires immediate resolution: ${conflictGate.paths.join(", ")}.`
-          : "Continuation landing conflict could not be materialized automatically; inspect full diagnostics.";
+          : finalRecheckConflictNotice(task, true);
+        if (!conflictGate && !conflictWakeSent) recheckNotice = task.summary;
       }
     } else {
       transitionTask(group, task, result.lifecycle?.status === "cancelled" ? "interrupted" : "paused_recoverable", stoppedReason(result.lifecycle?.status, "landing"));
       task.summary = result.lifecycle?.summary ?? result.inspection.record.state;
       task.error = result.lifecycle?.error;
-      if (task.state !== "interrupted") await deps.wake.wake(task, "failure", `Task ${task.taskId} continuation stopped: ${task.error ?? task.summary}`);
+      if (task.state !== "interrupted" || !task.interruptionMode) {
+        await deps.wake.wake(task, "failure", `Task ${task.taskId} continuation stopped: ${task.error ?? task.summary}`);
+      }
     }
   } catch (error) {
     command.status = "failed";
@@ -459,6 +482,7 @@ export async function runWaveTaskContinuation(
       await deps.persistence.publishAssociations();
     }
     deps.indicator.update();
+    if (recheckNotice && task.state === "conflicted") await deps.wake.wake(task, "failure", recheckNotice);
   }
 }
 
@@ -649,6 +673,11 @@ function updateReviewStatus(
     generation: task.generation,
     reviewCycle: update.subtask?.reviewCycle ?? taskStatus?.reviewCycle,
   });
+}
+
+function finalRecheckConflictNotice(task: BackgroundTaskRecord, continuation: boolean): string {
+  const landing = continuation ? "continuation landing" : "landing";
+  return `Task ${task.taskId} ${landing} conflicted during the final workspace recheck. Nothing landed; the main workspace was not changed. No conflict gate was installed. Use SubtasksInspect to review the candidate and concurrent edit, then SubtasksContinue to retry after reconciling them.`;
 }
 
 function messageOf(error: unknown): string {

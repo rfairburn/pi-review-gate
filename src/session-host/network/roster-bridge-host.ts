@@ -161,6 +161,7 @@ import {
   type OwnerSavedWindowOutcome,
 } from "./peer-saved";
 import { isRemoteSessionMetadataError, toRemoteSessionMetadata, type RemoteSessionMetadata } from "./roster-metadata";
+import { parseHostObservation, type HostObservation } from "../host-observation";
 import type { NativeCliBackend } from "../session-backend";
 import type { WorkspaceClone } from "../workspace-creation";
 import {
@@ -196,6 +197,8 @@ import {
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR,
+  ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY,
+  ROSTER_BRIDGE_HOST_OBSERVATION_MINOR,
   ROSTER_BRIDGE_RENAME_CAPABILITY,
   ROSTER_BRIDGE_MAJOR,
   ROSTER_BRIDGE_MINOR,
@@ -369,6 +372,14 @@ export interface RosterBridgeHostOptions {
    * non-boolean value, is refused at construction.
    */
   readonly nativeCliAvailability?: boolean;
+  /**
+   * OWNER side: a fresh, read-only machine observation supplied by Main. It is
+   * sampled independently for every roster transfer, including an explicit
+   * resync, and is never derived from a viewer or from native target state.
+   * Absence keeps the legacy metadata lane unchanged; this option does not
+   * require or imply a native create provider or target catalog.
+   */
+  readonly hostObservation?: () => Promise<HostObservation>;
   /**
    * The owner's explicit declaration (#493) that EVERY creation provider supplied
    * here — {@link RosterBridgeHostOptions.createOwnedSession},
@@ -609,6 +620,9 @@ interface InFlightCreate {
    */
   clone?: true;
 }
+
+/** Optional facts must settle well before the viewer's snapshot-start deadline. */
+const HOST_OBSERVATION_READ_TIMEOUT_MS = 3_000;
 
 class OwnerBinding implements RosterBridgeChannelBinding {
   readonly peerKey: PeerKey;
@@ -1011,6 +1025,11 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         // #1060: one more state of that same field, so never without it.
         return decision.capabilities.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY);
       }
+      if (capability === ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY) {
+        // Observation is independent of native support: a Pi-only owner can
+        // honestly report its own machine facts when Main supplied the reader.
+        return typeof this.#options.hostObservation === "function";
+      }
       if (capability === ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY) {
         // Observation metadata only, and this owner can always honour it honestly:
         // a row carries a declaration exactly when its own observer made one, and a
@@ -1051,17 +1070,26 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     const pauseByMinor = (frame.minor & ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR) !== 0
       && !acknowledged.includes(ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY)
       && acknowledged.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY);
+    // A minor-only observation offer needs recovery as its legacy carrier. A
+    // named recovery acknowledgement is also sufficient for newer peers.
+    const observationByMinor = (frame.minor & ROSTER_BRIDGE_HOST_OBSERVATION_MINOR) !== 0
+      && !acknowledged.includes(ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY)
+      && typeof this.#options.hostObservation === "function"
+      && ((frame.minor & ROSTER_BRIDGE_RECOVER_MINOR) !== 0
+        || acknowledged.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY));
     this.#capabilities = Object.freeze([
       ...acknowledged,
       ...(recoverByMinor ? [ROSTER_BRIDGE_RECOVER_CAPABILITY] : []),
       ...(pauseByMinor ? [ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY] : []),
+      ...(observationByMinor ? [ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY] : []),
     ]);
     this.#sendControl({
       type: "hello_ack",
       service: ROSTER_BRIDGE_SERVICE,
       major: ROSTER_BRIDGE_MAJOR,
       minor: ROSTER_BRIDGE_MINOR | (recoverByMinor ? ROSTER_BRIDGE_RECOVER_MINOR : 0)
-        | (pauseByMinor ? ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR : 0),
+        | (pauseByMinor ? ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR : 0)
+        | (observationByMinor ? ROSTER_BRIDGE_HOST_OBSERVATION_MINOR : 0),
       capabilities: Object.freeze([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...acknowledged]),
     });
   }
@@ -1763,6 +1791,62 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       try {
         Promise.resolve(thenable).then(
           (resolved) => finish(copyRemoteNativeCliTargets(resolved, maxEntries)),
+          () => finish(null),
+        );
+      } catch {
+        finish(null);
+      }
+    });
+  }
+
+  /** True only when this channel negotiated the independent observation lane. */
+  #hostObservationNegotiated(): boolean {
+    return typeof this.#options.hostObservation === "function"
+      && this.#capabilities.includes(ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY);
+  }
+
+  /**
+   * Sample Main's owner observation for one transfer, with its shorter optional
+   * facts deadline. A throw, rejection, timeout, or malformed value means that
+   * this optional description is absent; it never fabricates a viewer value and
+   * never changes the native catalog's own all-or-nothing rules.
+   */
+  #readHostObservation(
+    deadlineMs: number,
+  ): HostObservation | null | Promise<HostObservation | null> {
+    const source = this.#options.hostObservation;
+    if (source === undefined || !this.#hostObservationNegotiated()) return null;
+    const parse = (input: unknown): HostObservation | null => {
+      try {
+        return parseHostObservation(input) ?? null;
+      } catch {
+        return null;
+      }
+    };
+    let value: unknown;
+    let then: unknown;
+    try {
+      value = source();
+      then = typeof value === "object" && value !== null && !Array.isArray(value)
+        ? (value as { then?: unknown }).then
+        : undefined;
+    } catch {
+      return null;
+    }
+    if (typeof then !== "function") return parse(value);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (observation: HostObservation | null): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(observation);
+      };
+      const timer = setTimeout(() => finish(null), deadlineMs);
+      timer.unref?.();
+      try {
+        Promise.resolve(value as PromiseLike<unknown>).then(
+          (resolved) => finish(parse(resolved)),
           () => finish(null),
         );
       } catch {
@@ -3636,8 +3720,9 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     if (this.#state !== "subscribed") return;
     if (this.#transfer !== null) return;
     if (this.#preparing !== null) {
-      // A catalog read is in progress for this subscription: keep the newer
-      // observation as the single newest-wins pending snapshot instead of losing it.
+      // A catalog/observation read is in progress for this subscription: keep the
+      // newer observation as the single newest-wins pending snapshot instead of
+      // losing it.
       if (this.#pending === null || snapshot.revision > this.#pending.revision) this.#pending = snapshot;
       return;
     }
@@ -3645,41 +3730,51 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     if (subscriptionId === null) return;
     const rows = this.#projectRows(snapshot);
     if (rows === null) return;
-    // A negotiated native lane owes this viewer a truthful catalog beside its
-    // rows. An unreadable or unrepresentable one refuses THIS snapshot whole
-    // through the existing terminal path rather than publishing rows with no
-    // catalog, an empty catalog, or a clipped one; the viewer then honestly marks
-    // its observation not current. With the lane unnegotiated nothing is read.
-    if (!this.#nativeNegotiated()) {
-      this.#buildTransfer(subscriptionId, snapshot, rows, null);
+    const nativeRead = this.#nativeNegotiated();
+    const observationRead = this.#hostObservationNegotiated();
+    if (!nativeRead && !observationRead) {
+      this.#buildTransfer(subscriptionId, snapshot, rows, null, false);
       return;
     }
-    const read = this.#readNativeTargets(this.#bounds.snapshotStartTimeoutMs);
-    if (!(read instanceof Promise)) {
-      this.#buildTransfer(subscriptionId, snapshot, rows, read);
+    // Both readers belong to THIS transfer. In particular, an explicit resync
+    // samples the owner again rather than reusing a viewer-side value or an
+    // earlier catalog. A native read failure keeps its existing whole-snapshot
+    // refusal; an unavailable optional observation is honestly omitted.
+    const catalog = nativeRead ? this.#readNativeTargets(this.#bounds.snapshotStartTimeoutMs) : null;
+    const observation = observationRead ? this.#readHostObservation(Math.min(
+      HOST_OBSERVATION_READ_TIMEOUT_MS,
+      Math.floor(this.#bounds.snapshotStartTimeoutMs / 2),
+    )) : null;
+    if (!(catalog instanceof Promise) && !(observation instanceof Promise)) {
+      this.#buildTransfer(subscriptionId, snapshot, rows, catalog, nativeRead, observation);
       return;
     }
-    // An asynchronous (fresh-probe) catalog: the one send slot stays free for
-    // Saved work, no other roster transfer starts, and the probe's answer commits
-    // only if this exact subscription and run are still live when it settles.
+    // Either asynchronous read holds the one preparation slot. The send slot
+    // stays free for Saved work, and the answer commits only if this exact
+    // subscription and run are still live when both answers have settled.
     const preparing = Object.freeze({ subscriptionId, hostRunId: snapshot.hostRunId });
     this.#preparing = preparing;
-    void read.then((catalog) => this.#completePreparedTransfer(preparing, snapshot, rows, catalog));
+    void Promise.all([Promise.resolve(catalog), Promise.resolve(observation)]).then(([resolvedCatalog, resolvedObservation]) => {
+      this.#completePreparedTransfer(preparing, snapshot, rows, resolvedCatalog, resolvedObservation, nativeRead);
+    });
   }
 
   /**
-   * Commit one asynchronously read catalog, or nothing. The scope is re-proved
-   * first: a retired, replaced, or fenced subscription (the retirement already
-   * cleared the marker), or another run, commits nothing. A newer observation of
-   * the SAME run that arrived during the probe is published in place of the older
-   * one (newest-wins), with the catalog this probe just produced; the grant is
-   * re-proved by the pump before every frame, exactly as for any transfer.
+   * Commit asynchronously read native/observation facts, or nothing. The scope
+   * is re-proved first: a retired, replaced, or fenced subscription (the
+   * retirement already cleared the marker), or another run, commits nothing. A
+   * newer observation of the SAME run retains newest-wins behavior: its rows
+   * are published with the catalog and machine observation just read for this
+   * transfer. Machine facts are not revision-scoped, and the grant is re-proved
+   * by the pump before every frame.
    */
   #completePreparedTransfer(
     preparing: { readonly subscriptionId: string; readonly hostRunId: string },
     snapshot: OwningHostInventorySnapshot,
     rows: RemoteSessionMetadata[],
     catalog: readonly RemoteNativeCliTarget[] | null,
+    observation: HostObservation | null,
+    nativeRead: boolean,
   ): void {
     if (this.#preparing !== preparing) return;
     this.#preparing = null;
@@ -3700,7 +3795,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       sourceRows = this.#projectRows(newer);
       if (sourceRows === null) return;
     }
-    this.#buildTransfer(preparing.subscriptionId, source, sourceRows, catalog, true);
+    this.#buildTransfer(preparing.subscriptionId, source, sourceRows, catalog, nativeRead, observation);
     this.#drain();
   }
 
@@ -3760,6 +3855,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     rows: RemoteSessionMetadata[],
     catalog: readonly RemoteNativeCliTarget[] | null,
     nativeRead = this.#nativeNegotiated(),
+    observation: HostObservation | null = null,
   ): void {
     let nativeCliTargets: readonly RemoteNativeCliTarget[] | null = null;
     if (nativeRead) {
@@ -3794,6 +3890,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         rows,
         bounds: this.#bounds,
         ...(nativeCliTargets === null ? {} : { nativeCliTargets }),
+        ...(observation === null ? {} : { hostObservation: observation }),
       });
       this.#transfer = {
         frames: built.frames,
@@ -4197,6 +4294,9 @@ export function createRosterBridgeHost(options: RosterBridgeHostOptions): Roster
   }
   if (options.recoverOwnedSession !== undefined && typeof options.recoverOwnedSession !== "function") {
     throw new TypeError("roster metadata host requires a callable recovery provider");
+  }
+  if (options.hostObservation !== undefined && typeof options.hostObservation !== "function") {
+    throw new TypeError("roster metadata host requires a callable host observation provider");
   }
   if (options.renameOwnedSession !== undefined && typeof options.renameOwnedSession !== "function") {
     throw new TypeError("roster metadata host requires a callable rename provider");

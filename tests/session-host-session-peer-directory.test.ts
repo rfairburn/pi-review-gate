@@ -317,7 +317,7 @@ test("a stalled host preserves completed discovery unless the caller cancels or 
   const pending = client.peers();
   await new Promise<void>(resolve => setImmediate(resolve));
   cutoff.abort();
-  assert.deepEqual(await pending, { outcome: "partial", peers: [...localPeers, remote] });
+  assert.deepEqual(await pending, { outcome: "partial", peers: [...localPeers, remote], ownHostId: local.hostId });
   t.mock.restoreAll();
   const revoked = client.peers();
   await new Promise<void>(resolve => setImmediate(resolve));

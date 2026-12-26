@@ -216,7 +216,8 @@ describe("canonical SessionHosts definition", () => {
     for (const params of [{ host: "peer-a" }, [], "x", null, 7]) {
       const shared = await settle(definition.execute(params));
       const viaPi = await settle((tool.execute as PiExecute)("pi-call", params));
-      assert.deepEqual(shared, { ok: false, message: "SessionHosts takes no arguments." });
+      assert.equal(shared.ok, false);
+      if (!shared.ok) assert.match(shared.message, /SessionHosts/);
       assert.deepEqual(viaPi, shared);
     }
     assert.equal(inspections, 0);

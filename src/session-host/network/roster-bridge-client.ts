@@ -174,6 +174,7 @@ import type {
 } from "./peer-rename";
 import { isOwnerCodexRenameRowStillCurrent, isOwnerRenameTupleStillCurrent } from "./peer-rename";
 import type { RemoteSessionMetadata } from "./roster-metadata";
+import { parseHostObservation, type HostObservation } from "../host-observation";
 import { isNativeCliBackend, isNativeCliTargetId } from "../session-backend";
 import {
   REVIEW_SETTINGS_EMPTY_SHA256,
@@ -204,6 +205,8 @@ import {
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR,
+  ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY,
+  ROSTER_BRIDGE_HOST_OBSERVATION_MINOR,
   ROSTER_BRIDGE_NATIVE_CAPABILITY,
   ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY,
   ROSTER_BRIDGE_RENAME_CAPABILITY,
@@ -289,6 +292,8 @@ export interface RosterBridgeProjection {
    * never addressed here, and nothing is ever defaulted.
    */
   readonly nativeCliTargets: readonly RemoteNativeCliTarget[] | null;
+  /** Owner-reported observation from the same complete snapshot, if negotiated. */
+  readonly hostObservation?: HostObservation | null;
   readonly reason: RosterBridgeStalenessReason | null;
 }
 
@@ -451,6 +456,8 @@ export interface RosterBridgeViewer {
    * published in a complete snapshot this side still holds as current.
    */
   readonly supportsNative: boolean;
+  /** True only when this owner acknowledged the independent host-observation lane. */
+  readonly supportsHostObservation?: boolean;
   /**
    * True only when this owner acknowledged native AVAILABILITY beside the native
    * lane: its catalog comes from a fresh read-only launch probe per snapshot.
@@ -759,6 +766,9 @@ interface PartialTransfer {
   ids: Set<string>;
   pageIndex: number;
   bytes: number;
+  /** Sequential observation fragments belonging to this exact transfer. */
+  observationParts: Buffer[];
+  observationComplete: boolean;
 }
 
 interface Deferred<T> {
@@ -1009,6 +1019,14 @@ class ViewerBinding implements RosterBridgeViewer {
       named = named.filter((capability) => capability !== ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY);
       if (minor !== ROSTER_BRIDGE_MINOR) minor |= ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR;
     }
+    // #1344: a full hello moves host observation to its own minor flag only
+    // beside recovery. Without that carrier it is omitted rather than risking
+    // an older owner's recovery interpretation.
+    if (named.length > ROSTER_BRIDGE_LEGACY_HELLO_CAPABILITIES
+      && named.includes(ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY)) {
+      named = named.filter((capability) => capability !== ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY);
+      if (minor !== ROSTER_BRIDGE_MINOR) minor |= ROSTER_BRIDGE_HOST_OBSERVATION_MINOR;
+    }
     this.#offeredMinor = minor;
     this.#offeredCapabilities = Object.freeze(named);
     this.#projection = Object.freeze({
@@ -1018,6 +1036,7 @@ class ViewerBinding implements RosterBridgeViewer {
       revision: null,
       subscriptionId: null,
       nativeCliTargets: null,
+      hostObservation: null,
       reason: null,
     });
     if (typeof options.onProjection === "function") this.#listeners.add(options.onProjection);
@@ -1104,6 +1123,10 @@ class ViewerBinding implements RosterBridgeViewer {
 
   get supportsNative(): boolean {
     return this.#capabilities.includes(ROSTER_BRIDGE_NATIVE_CAPABILITY);
+  }
+
+  get supportsHostObservation(): boolean {
+    return this.#capabilities.includes(ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY);
   }
 
   /** #822: the owner acknowledged the per-row callback-delivery state. */
@@ -2989,6 +3012,9 @@ class ViewerBinding implements RosterBridgeViewer {
       case "snapshot_page":
         this.#onSnapshotPage(frame);
         return;
+      case "snapshot_observation":
+        this.#onSnapshotObservation(frame);
+        return;
       case "snapshot_end":
         this.#onSnapshotEnd(frame);
         return;
@@ -3092,6 +3118,9 @@ class ViewerBinding implements RosterBridgeViewer {
       ...verdict.capabilities,
       ...((verdict.minor & ROSTER_BRIDGE_RECOVER_MINOR) !== 0 ? [ROSTER_BRIDGE_RECOVER_CAPABILITY] : []),
       ...((verdict.minor & ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR) !== 0 ? [ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY] : []),
+      ...((verdict.minor & ROSTER_BRIDGE_HOST_OBSERVATION_MINOR) !== 0
+        ? [ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY]
+        : []),
     ]);
     this.#resolveHello();
   }
@@ -3130,6 +3159,8 @@ class ViewerBinding implements RosterBridgeViewer {
       ids: new Set<string>(),
       pageIndex: 0,
       bytes: 0,
+      observationParts: [],
+      observationComplete: false,
     };
     this.#armIdleTimer();
   }
@@ -3178,6 +3209,7 @@ class ViewerBinding implements RosterBridgeViewer {
     }
     if (transfer === null
       || frame.transferId !== transfer.transferId
+      || transfer.observationParts.length > 0
       || frame.pageIndex !== transfer.pageIndex
       || frame.pageIndex >= transfer.pageCount) {
       // Out-of-order, duplicated, or foreign-transfer pages cannot be applied to
@@ -3210,6 +3242,32 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#armIdleTimer();
   }
 
+  #onSnapshotObservation(frame: Extract<RosterBridgeFrame, { type: "snapshot_observation" }>): void {
+    const transfer = this.#transfer;
+    if (this.#isRetiringNoise(frame.subscriptionId)) return;
+    if (this.#state !== "subscribed" || frame.subscriptionId !== this.#subscriptionId) return;
+    if (!this.supportsHostObservation || transfer === null
+      || frame.transferId !== transfer.transferId
+      || transfer.observationComplete
+      || frame.partIndex !== transfer.observationParts.length) {
+      // An unnegotiated, duplicated, reordered, or foreign-transfer fragment is
+      // never allowed to become a partial owner observation.
+      this.#protocolFailure();
+      return;
+    }
+    const data = Buffer.from(frame.data, "base64");
+    const bytes = transfer.bytes + data.length;
+    if (bytes > this.#bounds.maxSnapshotBytes) {
+      transfer.bytes = bytes;
+      this.#abandonSubscription("transfer-failed", new RosterBridgeViewerError("transfer-failed"));
+      return;
+    }
+    transfer.observationParts.push(data);
+    transfer.observationComplete = frame.last;
+    transfer.bytes = bytes;
+    this.#armIdleTimer();
+  }
+
   #onSnapshotEnd(frame: Extract<RosterBridgeFrame, { type: "snapshot_end" }>): void {
     const transfer = this.#transfer;
     if (this.#isRetiringNoise(frame.subscriptionId)) return;
@@ -3222,8 +3280,21 @@ class ViewerBinding implements RosterBridgeViewer {
       this.#protocolFailure();
       return;
     }
+    if (!this.supportsHostObservation && frame.hostObservation !== undefined) {
+      this.#protocolFailure();
+      return;
+    }
     if (transfer === null || frame.transferId !== transfer.transferId) {
       this.#protocolFailure();
+      return;
+    }
+    if (frame.hostObservation !== undefined && transfer.observationParts.length > 0) {
+      this.#protocolFailure();
+      return;
+    }
+    if (transfer.observationParts.length > 0 && !transfer.observationComplete) {
+      this.#diagnostic("snapshot_rejected");
+      this.#abandonSubscription("transfer-failed", new RosterBridgeViewerError("transfer-failed"));
       return;
     }
     if (frame.revision !== transfer.revision
@@ -3236,6 +3307,28 @@ class ViewerBinding implements RosterBridgeViewer {
       this.#abandonSubscription("transfer-failed", new RosterBridgeViewerError("transfer-failed"));
       return;
     }
+
+    let hostObservation: HostObservation | null = null;
+    if (frame.hostObservation !== undefined) {
+      hostObservation = frame.hostObservation;
+      const bytes = transfer.bytes + Buffer.byteLength(JSON.stringify(hostObservation), "utf8");
+      if (bytes > this.#bounds.maxSnapshotBytes) {
+        transfer.bytes = bytes;
+        this.#abandonSubscription("transfer-failed", new RosterBridgeViewerError("transfer-failed"));
+        return;
+      }
+      transfer.bytes = bytes;
+    } else if (transfer.observationParts.length > 0) {
+      try {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(transfer.observationParts));
+        hostObservation = parseHostObservation(JSON.parse(text)) ?? null;
+        if (hostObservation === null) throw new Error("invalid observation");
+      } catch {
+        this.#protocolFailure();
+        return;
+      }
+    }
+
     const subscriptionId = this.#subscriptionId;
     const rows = Object.freeze([...transfer.rows]);
     this.#transfer = null;
@@ -3249,11 +3342,10 @@ class ViewerBinding implements RosterBridgeViewer {
       ...(first ? { waitMs: transfer.startedAt - this.#subscribedAt } : {}),
     });
     this.#lastComplete = { hostRunId: transfer.hostRunId, revision: transfer.revision, subscriptionId };
-    // The owner's advertised native catalog commits here and nowhere else: it
-    // belongs to these exact rows, this run, and this revision. An unnegotiated
-    // channel already failed closed above, so a catalog reaching this point means
-    // the lane was negotiated; a snapshot that carried none honestly publishes
-    // `null` instead of keeping the previous subscription's choices alive.
+    // Native targets and the observation commit here and nowhere else: both
+    // belong to these exact rows, this run, and this revision. An unnegotiated
+    // channel already failed closed above, so a snapshot that carried neither
+    // honestly publishes null instead of keeping the previous choices alive.
     const advertised = this.supportsNative && frame.nativeCliTargets !== undefined
       ? Object.freeze([...frame.nativeCliTargets])
       : null;
@@ -3264,6 +3356,7 @@ class ViewerBinding implements RosterBridgeViewer {
       revision: transfer.revision,
       subscriptionId,
       nativeCliTargets: advertised,
+      hostObservation,
       reason: null,
     });
     this.#diagnostic("snapshot_published", rows.length);
@@ -3415,6 +3508,7 @@ class ViewerBinding implements RosterBridgeViewer {
     readonly revision?: number | null;
     readonly subscriptionId?: string | null;
     readonly nativeCliTargets?: readonly RemoteNativeCliTarget[] | null;
+    readonly hostObservation?: HostObservation | null;
   }): void {
     const previous = this.#projection;
     const next = Object.freeze({
@@ -3428,6 +3522,11 @@ class ViewerBinding implements RosterBridgeViewer {
       // always means the owner advertised none. Last-observed rows may stay.
       nativeCliTargets: update.state !== "current" ? null
         : update.nativeCliTargets === undefined ? previous.nativeCliTargets : update.nativeCliTargets,
+      // The observation is scoped to the same complete snapshot as the rows and
+      // native catalog. A stale/empty update clears it; a current update that
+      // omitted it means the owner reported no observation for this snapshot.
+      hostObservation: update.state !== "current" ? null
+        : update.hostObservation === undefined ? previous.hostObservation ?? null : update.hostObservation,
       reason: update.reason,
     });
     this.#projection = next;

@@ -41,8 +41,13 @@ export interface SessionPeerListing {
   readonly peers: readonly SessionPeer[];
 }
 
+/** A trusted host-local listing; its own host id is never part of the network wire contract. */
+export interface LocalSessionPeerListing extends SessionPeerListing {
+  readonly ownHostId?: string;
+}
+
 export interface SessionPeerClient {
-  peers(signal?: AbortSignal): Promise<SessionPeerListing>;
+  peers(signal?: AbortSignal): Promise<LocalSessionPeerListing>;
   send(input: SessionPeerSend, signal?: AbortSignal): Promise<SessionPeerResult>;
 }
 
@@ -133,6 +138,21 @@ export function isSessionPeerListing(value: unknown): value is SessionPeerListin
   return fields(value, "outcome peers") && Array.isArray(value.peers) && value.peers.length <= SESSION_PEER_MAX_PEERS
     && value.peers.every(isSessionPeer) && (value.outcome === "complete" || value.outcome === "partial"
       || (value.peers.length === 0 && (value.outcome === "unavailable" || value.outcome === "refused")));
+}
+
+/**
+ * Validates either the original listing or the trusted local variant with an
+ * optional canonical ownHostId. The network validator above remains exact:
+ * ownHostId is meaningful only on the local client/broker/reporter path.
+ */
+export function isLocalSessionPeerListing(value: unknown): value is LocalSessionPeerListing {
+  try {
+    if (isSessionPeerListing(value)) return true;
+    return fields(value, "outcome peers ownHostId") && isSessionPeerHostId(value.ownHostId)
+      && isSessionPeerListing({ outcome: value.outcome, peers: value.peers });
+  } catch {
+    return false;
+  }
 }
 
 export function isSessionPeerResult(value: unknown): value is SessionPeerResult {

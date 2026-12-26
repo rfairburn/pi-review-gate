@@ -166,6 +166,7 @@ import {
   type ReviewSettingsOutcome,
 } from "./peer-review-settings";
 import { parseRemoteSessionMetadata, type RemoteSessionMetadata } from "./roster-metadata";
+import { parseHostObservation, type HostObservation } from "../host-observation";
 
 /** Service identity of the metadata channel; distinct from the child IPC protocol. */
 export const ROSTER_BRIDGE_SERVICE = "pi-peer-roster-v1";
@@ -189,6 +190,12 @@ export const ROSTER_BRIDGE_RECOVER_MINOR = 1;
  * An ack sets exactly the flags the owner acknowledges, and only offered ones.
  */
 export const ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR = 2;
+/**
+ * #1344: the host-observation lane uses the next minor flag when a full hello
+ * has no room for another named capability. Like callback pause, it is only
+ * carried beside recovery so an older peer cannot mistake it for a new lane.
+ */
+export const ROSTER_BRIDGE_HOST_OBSERVATION_MINOR = 4;
 /** The most capabilities an earlier owner accepts in a hello; this side never names more. */
 export const ROSTER_BRIDGE_LEGACY_HELLO_CAPABILITIES = 16;
 /** Every viewer must offer this; a hello without it is refused. */
@@ -409,6 +416,16 @@ export const ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY = "roster-callback-pause-v1
  */
 export const ROSTER_BRIDGE_RECOVER_CAPABILITY = "roster-recover-v1";
 /**
+ * Optional owner-reported machine observation carried with a complete roster
+ * snapshot. It is descriptive only and is negotiated independently of the
+ * native lane, including for a Pi-only owner. The named identifier is accepted
+ * for newer peers; full legacy hello lists carry it through the minor flag
+ * above instead of displacing an existing named capability.
+ */
+export const ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY = "roster-host-observation-v1";
+/** Finite fragment-count ceiling, independent of the number of roster rows. */
+const MAX_HOST_OBSERVATION_PARTS = 4_096;
+/**
  * Optional capabilities this implementation knows. An identifier offered by a
  * peer is recorded only when it appears here and is otherwise ignored; an
  * acknowledgement additionally narrows to what the owner can really honour.
@@ -431,6 +448,9 @@ export const ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES: readonly string[] = Obje
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
   ROSTER_BRIDGE_RECOVER_CAPABILITY,
+  // Host observation is recognized separately below: it is intentionally a
+  // minor-flag capability in the legacy full-offer list, not another named
+  // identifier that older peers would have to understand.
 ]);
 
 /** One metadata subscription per channel; not configurable. */
@@ -685,6 +705,29 @@ export interface RosterBridgeSnapshotEndFrame {
    * catalog nor a default target.
    */
   readonly nativeCliTargets?: readonly RemoteNativeCliTarget[];
+  /**
+   * Owner-reported machine observation, present only on a channel that
+   * negotiated {@link ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY}. It is parsed
+   * by the same closed {@link HostObservation} boundary as local discovery and
+   * commits atomically with this snapshot. Larger observations use the
+   * `snapshot_observation` parts immediately before this frame instead.
+   */
+  readonly hostObservation?: HostObservation;
+}
+
+/**
+ * One bounded fragment of an owner observation. Parts are canonical base64
+ * encoding of consecutive UTF-8 bytes of the closed observation JSON. `last`
+ * marks the final fragment; the viewer requires sequential part indices and
+ * the same subscription/transfer before it will assemble or publish anything.
+ */
+export interface RosterBridgeSnapshotObservationFrame {
+  readonly type: "snapshot_observation";
+  readonly subscriptionId: string;
+  readonly transferId: string;
+  readonly partIndex: number;
+  readonly last: boolean;
+  readonly data: string;
 }
 
 export interface RosterBridgeUnsubscribeFrame {
@@ -1138,6 +1181,7 @@ export type RosterBridgeFrame =
   | RosterBridgeSubscribeFrame
   | RosterBridgeSnapshotBeginFrame
   | RosterBridgeSnapshotPageFrame
+  | RosterBridgeSnapshotObservationFrame
   | RosterBridgeSnapshotEndFrame
   | RosterBridgeUnsubscribeFrame
   | RosterBridgeUnsubscribedFrame
@@ -1167,7 +1211,8 @@ const FRAME_KEYS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze(
   subscribe: new Set(["type", "subscriptionId"]),
   snapshot_begin: new Set(["type", "subscriptionId", "transferId", "hostRunId", "revision", "totalRows", "pageCount"]),
   snapshot_page: new Set(["type", "subscriptionId", "transferId", "pageIndex", "rows"]),
-  snapshot_end: new Set(["type", "subscriptionId", "transferId", "revision", "totalRows", "nativeCliTargets"]),
+  snapshot_observation: new Set(["type", "subscriptionId", "transferId", "partIndex", "last", "data"]),
+  snapshot_end: new Set(["type", "subscriptionId", "transferId", "revision", "totalRows", "nativeCliTargets", "hostObservation"]),
   unsubscribe: new Set(["type", "subscriptionId"]),
   unsubscribed: new Set(["type", "subscriptionId"]),
   close_request: new Set(["type", "requestId", "hostRunId", "rowId", "confirmed"]),
@@ -1224,6 +1269,7 @@ const REQUIRED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = Object.free
   subscribe: new Set(["subscriptionId"]),
   snapshot_begin: new Set(["subscriptionId", "transferId", "hostRunId", "revision", "totalRows", "pageCount"]),
   snapshot_page: new Set(["subscriptionId", "transferId", "pageIndex", "rows"]),
+  snapshot_observation: new Set(["subscriptionId", "transferId", "partIndex", "last", "data"]),
   snapshot_end: new Set(["subscriptionId", "transferId", "revision", "totalRows"]),
   unsubscribe: new Set(["subscriptionId"]),
   unsubscribed: new Set(["subscriptionId"]),
@@ -1832,6 +1878,30 @@ function readReviewSettingsChunkData(value: unknown): string {
   return value;
 }
 
+/** Canonical base64 for one observation fragment, bounded by the aggregate cap. */
+function hostObservationPartLimit(bounds: RosterBridgeBounds): number {
+  // Every part has at least one payload byte, so the aggregate byte cap is a
+  // second finite ceiling. The fixed count cap also bounds per-frame overhead;
+  // it is deliberately not tied to maxSnapshotRows, which counts roster rows.
+  return Math.min(MAX_HOST_OBSERVATION_PARTS, bounds.maxSnapshotBytes);
+}
+
+function readHostObservationChunkData(value: unknown, bounds: RosterBridgeBounds): string {
+  if (typeof value !== "string" || value.length === 0
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) fail("bad_frame");
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.length === 0 || bytes.length > bounds.maxSnapshotBytes || bytes.toString("base64") !== value) {
+    fail("bad_frame");
+  }
+  return value;
+}
+
+function readHostObservation(value: unknown): HostObservation {
+  const parsed = parseHostObservation(value);
+  if (parsed === undefined) fail("bad_frame");
+  return parsed;
+}
+
 function readReviewSettingsOutcome(value: unknown): ReviewSettingsOutcome {
   if (!isReviewSettingsOutcome(value)) fail("bad_frame");
   if (value.kind === "refused") {
@@ -1893,6 +1963,16 @@ function validateFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds): Ro
       readRows(frame.rows, bounds);
       return frame;
     }
+    case "snapshot_observation": {
+      readIdentifier(frame.subscriptionId, bounds.maxIdentifierBytes);
+      readIdentifier(frame.transferId, bounds.maxIdentifierBytes);
+      if (!Number.isSafeInteger(frame.partIndex) || frame.partIndex < 0
+        || frame.partIndex >= hostObservationPartLimit(bounds) || typeof frame.last !== "boolean") {
+        fail("invalid_frame");
+      }
+      readHostObservationChunkData(frame.data, bounds);
+      return frame;
+    }
     case "snapshot_end": {
       readIdentifier(frame.subscriptionId, bounds.maxIdentifierBytes);
       readIdentifier(frame.transferId, bounds.maxIdentifierBytes);
@@ -1903,6 +1983,9 @@ function validateFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds): Ro
       // Re-prove the optional native catalog with the same reader the decoder
       // uses, so this side can never encode a catalog its peer would refuse.
       if (frame.nativeCliTargets !== undefined) readRosterBridgeNativeCliTargets(frame.nativeCliTargets, bounds);
+      if (frame.hostObservation !== undefined) {
+        return Object.freeze({ ...frame, hostObservation: readHostObservation(frame.hostObservation) });
+      }
       return frame;
     }
     case "close_request": {
@@ -2230,8 +2313,19 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
         rows: readRows(ownField(record, "rows"), bounds),
       });
     }
+    case "snapshot_observation": {
+      return Object.freeze({
+        type,
+        subscriptionId: readIdentifier(ownField(record, "subscriptionId"), bounds.maxIdentifierBytes),
+        transferId: readIdentifier(ownField(record, "transferId"), bounds.maxIdentifierBytes),
+        partIndex: readInteger(ownField(record, "partIndex"), 0, hostObservationPartLimit(bounds) - 1),
+        last: readBoolean(ownField(record, "last")),
+        data: readHostObservationChunkData(ownField(record, "data"), bounds),
+      });
+    }
     case "snapshot_end": {
       const nativeCliTargets = ownField(record, "nativeCliTargets");
+      const hostObservation = ownField(record, "hostObservation");
       return Object.freeze({
         type,
         subscriptionId: readIdentifier(ownField(record, "subscriptionId"), bounds.maxIdentifierBytes),
@@ -2243,6 +2337,7 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
         ...(nativeCliTargets === undefined
           ? {}
           : { nativeCliTargets: readRosterBridgeNativeCliTargets(nativeCliTargets, bounds) }),
+        ...(hostObservation === undefined ? {} : { hostObservation: readHostObservation(hostObservation) }),
       });
     }
     case "close_request": {
@@ -2521,7 +2616,8 @@ export function negotiateRosterBridgeHello(hello: RosterBridgeHelloFrame): Roste
   }
   const negotiated = hello.capabilities.filter((capability) =>
     capability !== ROSTER_BRIDGE_REQUIRED_CAPABILITY
-    && ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES.includes(capability));
+    && (ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES.includes(capability)
+      || capability === ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY));
   return Object.freeze({
     ok: true,
     major: ROSTER_BRIDGE_MAJOR,
@@ -2569,6 +2665,9 @@ export function reviewRosterBridgeHelloAck(
     && !ack.capabilities.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY)) {
     return { ok: false, code: "protocol_violation" };
   }
+  // Recovery carries the observation flag in the OFFER only. An owner without a
+  // recovery provider may acknowledge observation alone; the offered-flags check
+  // above already refuses it when this side never offered it.
   // Workspace creation describes creation lanes, so it can never be acknowledged
   // without at least one acknowledged create, native, or session-spawn lane.
   if (ack.capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY)
@@ -2669,7 +2768,7 @@ function encodedPageFrameBytes(frame: RosterBridgeSnapshotPageFrame): number {
 }
 
 export interface RosterBridgeBuiltTransfer {
-  /** `snapshot_begin`, every `snapshot_page`, then `snapshot_end`, in order. */
+  /** `snapshot_begin`, pages, optional observation parts, then `snapshot_end`. */
   readonly frames: readonly Buffer[];
   readonly transferId: string;
   readonly hostRunId: string;
@@ -2679,18 +2778,63 @@ export interface RosterBridgeBuiltTransfer {
   readonly totalBytes: number;
 }
 
+const HOST_OBSERVATION_PART_BYTES = 16 * 1024;
+
+/**
+ * Encode an observation as sequential, independently bounded frames. The
+ * caller has already checked the aggregate row+observation byte budget; this
+ * helper only chooses fragment sizes that fit the existing complete-frame cap.
+ * No JSON byte is discarded when a fragment has to be made smaller.
+ */
+function encodeHostObservationParts(options: {
+  readonly subscriptionId: string;
+  readonly transferId: string;
+  readonly observation: string;
+  readonly bounds: RosterBridgeBounds;
+}): readonly Buffer[] {
+  const source = Buffer.from(options.observation, "utf8");
+  const frames: Buffer[] = [];
+  let offset = 0;
+  while (offset < source.length) {
+    if (frames.length >= hostObservationPartLimit(options.bounds)) fail("snapshot_too_large");
+    let size = Math.min(HOST_OBSERVATION_PART_BYTES, source.length - offset, options.bounds.maxSnapshotBytes);
+    let encoded: Buffer;
+    for (;;) {
+      const frame: RosterBridgeSnapshotObservationFrame = Object.freeze({
+        type: "snapshot_observation",
+        subscriptionId: options.subscriptionId,
+        transferId: options.transferId,
+        partIndex: frames.length,
+        last: offset + size === source.length,
+        data: source.subarray(offset, offset + size).toString("base64"),
+      });
+      try {
+        encoded = encodeRosterBridgeFrame(frame, options.bounds);
+        break;
+      } catch (error) {
+        if (!isRosterBridgeProtocolError(error) || error.code !== "frame_too_large" || size === 1) throw error;
+        size = Math.max(1, Math.floor(size / 2));
+      }
+    }
+    frames.push(encoded);
+    offset += size;
+  }
+  return Object.freeze(frames);
+}
+
 /**
  * Build one complete authoritative snapshot transfer. Every frame is encoded up
  * front so the sender can re-check its guards immediately before each write,
  * and the whole transfer is refused (never trimmed) when it cannot be
  * represented inside the agreed bounds.
  *
- * An explicit {@link RosterBridgeBuiltTransferOptions.nativeCliTargets} catalog
- * rides the `snapshot_end` frame, so it commits with exactly these rows or not at
- * all. It is validated by the same reader the decoder applies and the encoded end
- * frame still has to fit the frame bound: a catalog that cannot be carried
- * refuses the whole transfer rather than publishing a shortened choice list, an
- * empty one, or none at all.
+ * Native targets and a small observation ride the `snapshot_end` frame, so they
+ * commit with exactly these rows or not at all. If their joint end frame is too
+ * large, the observation alone moves into sequential `snapshot_observation`
+ * parts before the end frame; the native catalog is retried unchanged. Thus an
+ * observation cannot make a previously representable native catalog disappear.
+ * Rows and the complete observation share the existing aggregate snapshot byte
+ * cap, and an observation that exceeds that cap is refused rather than clipped.
  */
 export function buildRosterBridgeTransfer(options: {
   readonly subscriptionId: string;
@@ -2701,6 +2845,8 @@ export function buildRosterBridgeTransfer(options: {
   readonly bounds?: RosterBridgeBounds;
   /** Owner-advertised native targets, or `null`/absent when this owner has none. */
   readonly nativeCliTargets?: readonly RemoteNativeCliTarget[] | null;
+  /** Owner-reported observation, or `null`/absent when none was reported. */
+  readonly hostObservation?: HostObservation | null;
 }): RosterBridgeBuiltTransfer {
   const bounds = options.bounds ?? DEFAULT_ROSTER_BRIDGE_BOUNDS;
   if (!Number.isSafeInteger(options.revision) || options.revision < 1) fail("invalid_frame");
@@ -2712,6 +2858,21 @@ export function buildRosterBridgeTransfer(options: {
   });
   const totalRows = pages.reduce((total, page) => total + page.rows.length, 0);
   const totalBytes = pages.reduce((total, page) => total + page.bytes, 0);
+  const observation = options.hostObservation === undefined || options.hostObservation === null
+    ? null
+    : parseHostObservation(options.hostObservation) ?? null;
+  if (options.hostObservation !== undefined && options.hostObservation !== null && observation === null) {
+    fail("row_unrepresentable");
+  }
+  const observationJson = observation === null ? null : JSON.stringify(observation);
+  const observationBytes = observationJson === null ? 0 : Buffer.byteLength(observationJson, "utf8");
+  const rowBytes = pages.reduce((total, page) => total + page.rows.reduce(
+    (pageTotal, row) => pageTotal + Buffer.byteLength(JSON.stringify(row), "utf8"), 0,
+  ), 0);
+  if (rowBytes + observationBytes > bounds.maxSnapshotBytes) fail("snapshot_too_large");
+  const nativeCliTargets = options.nativeCliTargets === undefined || options.nativeCliTargets === null
+    ? null
+    : readRosterBridgeNativeCliTargets(options.nativeCliTargets, bounds);
   const begin: RosterBridgeSnapshotBeginFrame = Object.freeze({
     type: "snapshot_begin",
     subscriptionId: options.subscriptionId,
@@ -2721,21 +2882,42 @@ export function buildRosterBridgeTransfer(options: {
     totalRows,
     pageCount: pages.length,
   });
-  const end: RosterBridgeSnapshotEndFrame = Object.freeze({
+  const endBase: RosterBridgeSnapshotEndFrame = Object.freeze({
     type: "snapshot_end",
     subscriptionId: options.subscriptionId,
     transferId: options.transferId,
     revision: options.revision,
     totalRows,
-    ...(options.nativeCliTargets === undefined || options.nativeCliTargets === null
-      ? {}
-      : { nativeCliTargets: readRosterBridgeNativeCliTargets(options.nativeCliTargets, bounds) }),
+    ...(nativeCliTargets === null ? {} : { nativeCliTargets }),
+  });
+  const endWithObservation = (include: boolean): RosterBridgeSnapshotEndFrame => Object.freeze({
+    ...endBase,
+    ...(include && observation !== null ? { hostObservation: observation } : {}),
   });
   const frames: Buffer[] = [encodeRosterBridgeFrame(begin, bounds)];
   for (const page of pages) {
     frames.push(encodeRosterBridgeFrame(page.frame, bounds));
   }
-  frames.push(encodeRosterBridgeFrame(end, bounds));
+  try {
+    frames.push(encodeRosterBridgeFrame(endWithObservation(true), bounds));
+  } catch (error) {
+    if (observation === null || !isRosterBridgeProtocolError(error) || error.code !== "frame_too_large") throw error;
+    // The end frame without the observation is the exact legacy/native shape.
+    // Only the optional observation is paginated; a native catalog that cannot
+    // fit by itself still refuses here exactly as it did before this lane.
+    // Prove the exact legacy/native end frame fits BEFORE spending time or
+    // emitting fragments. If the catalog or identifiers made even that frame
+    // too large, preserve the existing native refusal instead of changing its
+    // failure code by paginating an observation that will never be sent.
+    const endWithoutObservation = encodeRosterBridgeFrame(endWithObservation(false), bounds);
+    frames.push(...encodeHostObservationParts({
+      subscriptionId: options.subscriptionId,
+      transferId: options.transferId,
+      observation: observationJson!,
+      bounds,
+    }));
+    frames.push(endWithoutObservation);
+  }
   return Object.freeze({
     frames: Object.freeze(frames),
     transferId: options.transferId,

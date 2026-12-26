@@ -206,8 +206,11 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
   SubtasksMarkClean: {},
   SubtasksModels: {},
   SessionSpawn: { workspace: text, title: text, prompt: text, host: text, kind: text, createWorkspace: workspaceCreation },
-  SessionHosts: {},
-  SessionPeers: {},
+  SessionHosts: { hostName: text, id: text, hostId: text, own: boolean, harness: text, platform: text, arch: text },
+  SessionPeers: {
+    hostName: text, hostId: text, own: boolean, harness: text, workspace: text, sessionName: text,
+    available: boolean, activity: text,
+  },
   SessionSend: { hostId: peerHostId, sessionId: peerSessionId, message: withheld },
 };
 
@@ -215,8 +218,8 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
 export function projectClaudeManagedToolInput(tool: string, input: unknown, lost: Lost): Record<string, unknown> | undefined {
   const fields = INPUT_FIELDS[tool];
   if (fields === undefined) { lost(); return undefined; }
-  // A schema with no parameters may be called with an absent argument object.
-  if (input === undefined && Object.keys(fields).length === 0) return {};
+  // Discovery filters are optional, as is the entire argument object.
+  if (input === undefined && (Object.keys(fields).length === 0 || tool === "SessionHosts" || tool === "SessionPeers")) return {};
   // #857: a clone request's repository, branch, and destination are never
   // evidence; only the fixed marker is kept and the observation is incomplete.
   if (tool === "SessionSpawn" && hasWithheldSessionSpawnCreation(input)) {

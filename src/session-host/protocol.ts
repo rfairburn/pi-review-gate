@@ -78,19 +78,21 @@ import {
 } from "./peer-destination-id";
 import { SESSION_BACKENDS, isSessionBackend, type SessionBackend } from "./session-backend";
 import { DEFAULT_PEER_TRANSPORT_BOUNDS, isValidPeerLabel } from "./network/protocol";
+import { parseHostObservation, type HostObservation, type HostResourceObservation } from "./host-observation";
 import {
   SESSION_PEER_MAX_PEERS,
   isSessionPeer,
   isSessionPeerAddress,
   isSessionPeerEnvelope,
   isSessionPeerHostId,
-  isSessionPeerListing,
+  isLocalSessionPeerListing,
   isSessionPeerResult,
   isSessionPeerSend,
   type SessionPeer,
   type SessionPeerAddress,
   type SessionPeerEnvelope,
   type SessionPeerListing,
+  type LocalSessionPeerListing,
   type SessionPeerResult,
   type SessionPeerSend,
 } from "./session-peer";
@@ -594,7 +596,7 @@ export function parseSessionSpawnOutcome(
 }
 
 /** One paired destination the caller may select with SessionSpawn `host`. */
-export interface SessionHostsEntry {
+export interface SessionHostsEntry extends HostObservation {
   /** Exact existing opaque saved destination id; never an invented local alias. */
   readonly id: string;
   /**
@@ -617,6 +619,10 @@ export interface SessionHostsEntry {
  * descriptive only: it is neither a permission grant nor a launch receipt.
  */
 export interface SessionHostsSnapshot {
+  readonly ownHostName?: string;
+  readonly ownPlatform?: string;
+  readonly ownArch?: string;
+  readonly ownResources?: HostResourceObservation;
   readonly ownKinds: readonly SessionBackend[];
   readonly hosts: readonly SessionHostsEntry[];
   /** Optional public opaque SessionPeers host id of the caller's own host; descriptive only. */
@@ -635,8 +641,9 @@ export interface SessionHostHostsRequest {
 
 /**
  * One ordered page of a discovery result. A complete result is `parts` pages
- * with `part` 0..parts-1 in order; page 0 alone carries `ownKinds`, and every
- * page carries a nonempty slice of `hosts` when there is more than one page.
+ * with `part` 0..parts-1 in order. A metadata snapshot uses byte chunks so a
+ * single volume list can span frames. Legacy pages carry `ownKinds` on page
+ * zero and a nonempty slice of `hosts` when there is more than one page.
  * An unavailable result is exactly one page with neither field. Each page is
  * token-authenticated like other host-originated commands.
  */
@@ -654,6 +661,8 @@ export interface SessionHostHostsResult {
   /** Page 0 only, and only when the snapshot carries it. */
   ownHostId?: string;
   hosts?: SessionHostsEntry[];
+  /** Byte slices of a larger validated host observation snapshot, in wire order. */
+  snapshotChunk?: string;
 }
 
 /** Why an inspection could not produce a complete snapshot; never a claim that no hosts exist. */
@@ -732,6 +741,8 @@ export interface SessionHostPeerListResult {
   outcome: SessionPeerListing["outcome"];
   part: number;
   parts: number;
+  /** Trusted local own-host identity, carried only on page zero. */
+  ownHostId?: string;
   peers: SessionPeer[];
 }
 
@@ -1370,6 +1381,13 @@ export function parseSpawnAck(value: unknown): SessionHostSpawnAck | undefined {
 // SessionHosts discovery (issue #493)
 // ---------------------------------------------------------------------------
 
+// Legacy listings split between hosts. Observations can exceed one frame even
+// for one host, so page their UTF-8 bytes, including across mount names. Base64
+// keeps every fragment JSON-safe. Bound reassembly like a roster snapshot.
+const HOST_CHUNK_BYTES = 11 * 1024;
+const MAX_HOST_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+const MAX_HOST_CHUNKS = Math.ceil(MAX_HOST_SNAPSHOT_BYTES / HOST_CHUNK_BYTES);
+
 /** Worst-case encoded bytes of one host entry plus its array separator. */
 const WORST_HOSTS_ENTRY_BYTES = Buffer.byteLength(JSON.stringify({
   // An unpaired surrogate is the costliest admitted code unit once JSON-escaped (6 bytes).
@@ -1438,12 +1456,14 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
 function parseSessionHostsEntry(value: unknown, requireCanonical: boolean): SessionHostsEntry | undefined {
   if (!isRecord(value)) return undefined;
   const hasHostId = Object.prototype.hasOwnProperty.call(value, "hostId");
-  if (!hasExactKeys(value, hasHostId ? ["id", "label", "kinds", "hostId"] : ["id", "label", "kinds"])) return undefined;
-  if (!isValidPeerDestinationId(value.id) || !isValidPeerLabel(value.label)) return undefined;
-  if (hasHostId && !isSessionPeerHostId(value.hostId)) return undefined;
-  const kinds = parseSessionHostKinds(value.kinds, requireCanonical);
+  const { id, label, kinds: rawKinds, hostId, ...metadata } = value;
+  const observation = parseHostObservation(metadata);
+  if (!observation || !hasExactKeys(value, ["id", "label", "kinds", ...(hasHostId ? ["hostId"] : []), ...Object.keys(observation)])) return undefined;
+  if (!isValidPeerDestinationId(id) || !isValidPeerLabel(label)) return undefined;
+  if (hasHostId && !isSessionPeerHostId(hostId)) return undefined;
+  const kinds = parseSessionHostKinds(rawKinds, requireCanonical);
   if (!kinds) return undefined;
-  return { id: value.id, label: value.label, kinds, ...(hasHostId ? { hostId: value.hostId as string } : {}) };
+  return { id, label, kinds, ...(hasHostId ? { hostId: hostId as string } : {}), ...observation };
 }
 
 function parseSessionHostsEntries(
@@ -1474,7 +1494,15 @@ function parseSessionHostsEntries(
 export function parseSessionHostsSnapshot(value: unknown): SessionHostsSnapshot | undefined {
   if (!isRecord(value)) return undefined;
   const hasOwnHostId = Object.prototype.hasOwnProperty.call(value, "ownHostId");
-  if (!hasExactKeys(value, hasOwnHostId ? ["ownKinds", "hosts", "ownHostId"] : ["ownKinds", "hosts"])) return undefined;
+  const optional = ["ownHostName", "ownPlatform", "ownArch", "ownResources"].filter(key => Object.hasOwn(value, key));
+  if (!hasExactKeys(value, ["ownKinds", "hosts", ...(hasOwnHostId ? ["ownHostId"] : []), ...optional])) return undefined;
+  if ("ownHostName" in value && !isValidPeerLabel(value.ownHostName)) return undefined;
+  const own = parseHostObservation({
+    ...("ownPlatform" in value ? { platform: value.ownPlatform } : {}),
+    ...("ownArch" in value ? { arch: value.ownArch } : {}),
+    ...("ownResources" in value ? { resources: value.ownResources } : {}),
+  });
+  if (!own) return undefined;
   if (hasOwnHostId && !isSessionPeerHostId(value.ownHostId)) return undefined;
   const ownKinds = parseSessionHostKinds(value.ownKinds, false);
   const hosts = parseSessionHostsEntries(value.hosts, false);
@@ -1482,12 +1510,13 @@ export function parseSessionHostsSnapshot(value: unknown): SessionHostsSnapshot 
   return Object.freeze({
     ownKinds: Object.freeze(ownKinds),
     hosts: Object.freeze(hosts.map((entry) => Object.freeze({
-      id: entry.id,
-      label: entry.label,
-      kinds: Object.freeze([...entry.kinds]),
-      ...(entry.hostId === undefined ? {} : { hostId: entry.hostId }),
+      ...entry, kinds: Object.freeze([...entry.kinds]),
     }))),
     ...(hasOwnHostId ? { ownHostId: value.ownHostId as string } : {}),
+    ...(typeof value.ownHostName === "string" ? { ownHostName: value.ownHostName } : {}),
+    ...(own.platform ? { ownPlatform: own.platform } : {}),
+    ...(own.arch ? { ownArch: own.arch } : {}),
+    ...(own.resources ? { ownResources: own.resources } : {}),
   });
 }
 
@@ -1519,7 +1548,7 @@ export function parseHostsResult(value: unknown): SessionHostHostsResult | undef
   if (!isValidId(value.instanceId) || !isValidId(value.generation) || !isValidToken(value.token)
     || !isValidId(value.requestId)) return undefined;
   if (!Number.isSafeInteger(value.parts) || (value.parts as number) < 1
-    || (value.parts as number) > MAX_SESSION_HOSTS_RESULT_PARTS) return undefined;
+    || (value.parts as number) > ("snapshotChunk" in value ? MAX_HOST_CHUNKS : MAX_SESSION_HOSTS_RESULT_PARTS)) return undefined;
   if (!Number.isSafeInteger(value.part) || (value.part as number) < 0
     || (value.part as number) >= (value.parts as number)) return undefined;
   const envelope = ["version", "type", "instanceId", "generation", "token", "requestId", "outcome", "part", "parts"];
@@ -1538,6 +1567,16 @@ export function parseHostsResult(value: unknown): SessionHostHostsResult | undef
     return { ...base, outcome: "unavailable" };
   }
   if (value.outcome !== "complete") return undefined;
+  if ("snapshotChunk" in value) {
+    const chunk = value.snapshotChunk;
+    if (!hasExactKeys(value, [...envelope, "snapshotChunk"]) || typeof chunk !== "string"
+      || !chunk.length || chunk.length > 4 * Math.ceil(HOST_CHUNK_BYTES / 3)) return undefined;
+    const bytes = Buffer.from(chunk, "base64");
+    if (bytes.toString("base64") !== chunk || bytes.length > HOST_CHUNK_BYTES
+      || base.part * HOST_CHUNK_BYTES + bytes.length > MAX_HOST_SNAPSHOT_BYTES
+      || (base.part + 1 < base.parts && bytes.length !== HOST_CHUNK_BYTES)) return undefined;
+    return { ...base, outcome: "complete", snapshotChunk: chunk };
+  }
   const first = value.part === 0;
   const hasOwnHostId = first && Object.prototype.hasOwnProperty.call(value, "ownHostId");
   if (!hasExactKeys(value, first
@@ -1585,6 +1624,16 @@ export function encodeSessionHostsResultFrames(
   const unavailable = (): string[] => [encodeFrame({ ...envelope, outcome: "unavailable", part: 0, parts: 1 })];
   const canonical = parseSessionHostsSnapshot(snapshot);
   if (!canonical) return unavailable();
+  if (canonical.ownHostName || canonical.ownPlatform || canonical.ownArch || canonical.ownResources
+    || canonical.hosts.some(entry => entry.platform || entry.arch || entry.resources)) {
+    const bytes = Buffer.from(JSON.stringify(canonical), "utf8");
+    const parts = Math.ceil(bytes.length / HOST_CHUNK_BYTES);
+    if (bytes.length > MAX_HOST_SNAPSHOT_BYTES) return unavailable();
+    return Array.from({ length: parts }, (_, part) => encodeFrame({
+      ...envelope, outcome: "complete", part, parts,
+      snapshotChunk: bytes.subarray(part * HOST_CHUNK_BYTES, (part + 1) * HOST_CHUNK_BYTES).toString("base64"),
+    }));
+  }
   const pageFrame = (part: number, parts: number, hosts: readonly SessionHostsEntry[]): string => `${JSON.stringify({
     ...envelope,
     outcome: "complete",
@@ -1642,6 +1691,7 @@ export class SessionHostsResultAssembler {
   #ownKinds: SessionBackend[] | undefined;
   #ownHostId: string | undefined;
   readonly #hosts: SessionHostsEntry[] = [];
+  readonly #chunks: Buffer[] = [];
   readonly #ids = new Set<string>();
   /** Pages accepted so far; the next page must carry exactly this index. */
   #accepted = 0;
@@ -1659,6 +1709,20 @@ export class SessionHostsResultAssembler {
       return { status: "unavailable" };
     }
     if (page.part !== this.#accepted) return this.#fail();
+    if (page.snapshotChunk !== undefined) {
+      if (this.#ownKinds || (this.#parts !== undefined && this.#parts !== page.parts)) return this.#fail();
+      this.#parts = page.parts;
+      this.#chunks.push(Buffer.from(page.snapshotChunk, "base64"));
+      if (++this.#accepted < page.parts) return { status: "pending" };
+      this.#finished = true;
+      try {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(this.#chunks));
+        const snapshot = parseSessionHostsSnapshot(JSON.parse(text));
+        // Only the canonical snapshot encoded above is a valid chunk stream.
+        return snapshot && JSON.stringify(snapshot) === text ? { status: "complete", snapshot } : this.#fail();
+      } catch { return this.#fail(); }
+    }
+    if (this.#chunks.length) return this.#fail();
     if (this.#parts === undefined) {
       if (page.ownKinds === undefined) return this.#fail();
       this.#parts = page.parts;
@@ -1766,8 +1830,7 @@ export function parsePeerSendRequest(value: unknown): SessionHostPeerSendRequest
  * outcome/parts, and the total bound are checked by {@link SessionPeerListAssembler}.
  */
 export function parsePeerListResult(value: unknown): SessionHostPeerListResult | undefined {
-  if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "peer_list_result") return undefined;
-  if (!hasExactKeys(value, [...PEER_AUTH_KEYS, "outcome", "part", "parts", "peers"]) || !hasPeerAuth(value)) {
+  if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "peer_list_result" || !hasPeerAuth(value)) {
     return undefined;
   }
   const outcome = value.outcome;
@@ -1779,6 +1842,13 @@ export function parsePeerListResult(value: unknown): SessionHostPeerListResult |
   if (!Number.isSafeInteger(value.part) || (value.part as number) < 0
     || (value.part as number) >= (value.parts as number)) return undefined;
   if (!Array.isArray(value.peers) || value.peers.length > SESSION_PEER_MAX_PEERS) return undefined;
+  const first = value.part === 0;
+  const hasOwnHostId = Object.prototype.hasOwnProperty.call(value, "ownHostId");
+  const keys = [...PEER_AUTH_KEYS, "outcome", "part", "parts", "peers",
+    ...(first && hasOwnHostId ? ["ownHostId"] : [])];
+  if (!hasExactKeys(value, keys)) return undefined;
+  if (hasOwnHostId && (!first || outcome === "unavailable" || outcome === "refused"
+    || !isSessionPeerHostId(value.ownHostId))) return undefined;
   if (!value.peers.every(isSessionPeer)) return undefined;
   const peers = (value.peers as SessionPeer[]).map(copySessionPeer);
   if (outcome === "unavailable" || outcome === "refused") {
@@ -1797,6 +1867,7 @@ export function parsePeerListResult(value: unknown): SessionHostPeerListResult |
     part: value.part as number,
     parts: value.parts as number,
     peers,
+    ...(hasOwnHostId ? { ownHostId: value.ownHostId as string } : {}),
   };
 }
 
@@ -1880,25 +1951,37 @@ export function encodeSessionPeerListFrames(identity: SessionHostsResultIdentity
   const single = (outcome: "unavailable" | "refused"): string[] => [
     encodeFrame({ ...envelope, outcome, part: 0, parts: 1, peers: [] }),
   ];
-  let canonical: { outcome: SessionPeerListing["outcome"]; peers: SessionPeer[] };
+  let canonical: LocalSessionPeerListing;
   try {
-    if (!isSessionPeerListing(listing)) return single("unavailable");
-    canonical = { outcome: listing.outcome, peers: listing.peers.map(copySessionPeer) };
+    if (!isLocalSessionPeerListing(listing)) return single("unavailable");
+    canonical = {
+      outcome: listing.outcome,
+      peers: listing.peers.map(copySessionPeer),
+      ...(listing.ownHostId === undefined ? {} : { ownHostId: listing.ownHostId }),
+    };
   } catch {
     return single("unavailable");
   }
   if (canonical.outcome === "unavailable" || canonical.outcome === "refused") return single(canonical.outcome);
+  const ownHostId = canonical.ownHostId;
   const pageFrame = (part: number, parts: number, peers: readonly SessionPeer[]): string =>
-    `${JSON.stringify({ ...envelope, outcome: canonical.outcome, part, parts, peers })}\n`;
-  const fits = (peers: readonly SessionPeer[]): boolean =>
-    Buffer.byteLength(pageFrame(MAX_SESSION_PEER_LIST_PARTS - 1, MAX_SESSION_PEER_LIST_PARTS, peers), "utf8")
+    `${JSON.stringify({
+      ...envelope, outcome: canonical.outcome, part, parts,
+      ...(part === 0 && ownHostId !== undefined ? { ownHostId } : {}), peers,
+    })}\n`;
+  const fits = (part: number, peers: readonly SessionPeer[]): boolean => {
+    // Keep the old conservative measurement for ordinary pages. On page zero,
+    // include the additional local identity in the actual frame-size check.
+    const measuredPart = part === 0 && ownHostId !== undefined ? 0 : MAX_SESSION_PEER_LIST_PARTS - 1;
+    return Buffer.byteLength(pageFrame(measuredPart, MAX_SESSION_PEER_LIST_PARTS, peers), "utf8")
       <= MAX_STATUS_FRAME_BYTES;
+  };
   const pages: SessionPeer[][] = [[]];
   for (const peer of canonical.peers) {
     const current = pages[pages.length - 1]!;
-    if (current.length > 0 && !fits([...current, peer])) pages.push([peer]);
+    if (current.length > 0 && !fits(pages.length - 1, [...current, peer])) pages.push([peer]);
     else current.push(peer);
-    if (!fits(pages[pages.length - 1]!)) return single("unavailable");
+    if (!fits(pages.length - 1, pages[pages.length - 1]!)) return single("unavailable");
   }
   if (pages.length > MAX_SESSION_PEER_LIST_PARTS) return single("unavailable");
   try {
@@ -1916,7 +1999,7 @@ export function encodeSessionPeerListFrames(identity: SessionHostsResultIdentity
 /** One listing assembler step. */
 export type SessionPeerListAssemblyStep =
   | { readonly status: "pending" }
-  | { readonly status: "done"; readonly listing: SessionPeerListing }
+  | { readonly status: "done"; readonly listing: LocalSessionPeerListing }
   | { readonly status: "invalid" };
 
 /**
@@ -1929,6 +2012,7 @@ export class SessionPeerListAssembler {
   readonly #requestId: string;
   #parts: number | undefined;
   #outcome: SessionPeerListing["outcome"] | undefined;
+  #ownHostId: string | undefined;
   readonly #peers: SessionPeer[] = [];
   #accepted = 0;
   #finished = false;
@@ -1939,10 +2023,13 @@ export class SessionPeerListAssembler {
 
   accept(page: SessionHostPeerListResult): SessionPeerListAssemblyStep {
     if (this.#finished || page.requestId !== this.#requestId || page.part !== this.#accepted) return this.#fail();
+    const hasOwnHostId = Object.prototype.hasOwnProperty.call(page, "ownHostId");
     if (this.#parts === undefined) {
+      if (hasOwnHostId && (page.outcome === "unavailable" || page.outcome === "refused")) return this.#fail();
       this.#parts = page.parts;
       this.#outcome = page.outcome;
-    } else if (page.parts !== this.#parts || page.outcome !== this.#outcome) {
+      this.#ownHostId = page.ownHostId;
+    } else if (page.parts !== this.#parts || page.outcome !== this.#outcome || hasOwnHostId) {
       return this.#fail();
     }
     this.#peers.push(...page.peers);
@@ -1950,11 +2037,19 @@ export class SessionPeerListAssembler {
     if (this.#peers.length > SESSION_PEER_MAX_PEERS) return this.#fail();
     if (this.#accepted < this.#parts) return { status: "pending" };
     this.#finished = true;
-    const listing = { outcome: this.#outcome!, peers: this.#peers };
-    if (!isSessionPeerListing(listing)) return { status: "invalid" };
+    const listing: LocalSessionPeerListing = {
+      outcome: this.#outcome!,
+      peers: this.#peers,
+      ...(this.#ownHostId === undefined ? {} : { ownHostId: this.#ownHostId }),
+    };
+    if (!isLocalSessionPeerListing(listing)) return { status: "invalid" };
     return {
       status: "done",
-      listing: Object.freeze({ outcome: listing.outcome, peers: Object.freeze(listing.peers.map((peer) => Object.freeze(peer))) }),
+      listing: Object.freeze({
+        outcome: listing.outcome,
+        peers: Object.freeze(listing.peers.map((peer) => Object.freeze(peer))),
+        ...(listing.ownHostId === undefined ? {} : { ownHostId: listing.ownHostId }),
+      }),
     };
   }
 

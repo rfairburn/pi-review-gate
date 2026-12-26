@@ -138,7 +138,9 @@ export class SessionPeerDirectory {
               else partial = true;
             }
           }
-          return this.#listing(peers, partial);
+          // This is the trusted local client path only. The receive() response
+          // below deliberately uses #listing without ownHostId for network peers.
+          return { ...this.#listing(peers, partial), ownHostId: network.hostId };
         } catch { return unavailable; }
       },
       send: async (input, signal) => {

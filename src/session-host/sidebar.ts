@@ -10947,12 +10947,8 @@ export class SidebarController {
       return;
     }
     if (this.formKind === "logging" && this.loggingFieldIndex === 0) {
-      // Level is a fixed selector. Left/right change its one canonical draft
-      // value; Tab still moves to the numeric editors, and Enter saves it.
-      if (matchesKey(data, "left") || matchesKey(data, "right")) {
-        if (!isKeyRepeat(data)) this.cycleLoggingLevel(matchesKey(data, "left") ? -1 : 1);
-        return;
-      }
+      // As in a numeric field, configured Cancel and Submit bindings take
+      // precedence over navigation, even when bound to an arrow.
       if (this.formMatchesCancel(data)) {
         if (!isKeyRepeat(data)) this.escapeFromForm();
         return;
@@ -10963,6 +10959,10 @@ export class SidebarController {
           try { this.submitLoggingForm(); } finally { this.formInputSubmitKey = undefined; }
         }
         return;
+      }
+      if (!isKeyRepeat(data)) {
+        if (matchesKey(data, "left")) this.cycleLoggingLevel(-1);
+        else if (matchesKey(data, "right")) this.cycleLoggingLevel(1);
       }
       // Like the numeric editors, honor a remapped Cancel rather than also
       // accepting the no-field Escape fallback below.

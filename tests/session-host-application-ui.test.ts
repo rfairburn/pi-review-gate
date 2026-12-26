@@ -136,16 +136,16 @@ test("Escape cancels back to Settings, then the roster, and discards the draft",
 test("Logging selector honors a remapped Cancel chord without a hidden level editor", () => {
   const manager = {
     matches(data: string, action: string): boolean {
-      if (action === "app.interrupt") return data === "\x18";
-      if (action === "tui.input.submit") return data === ENTER;
+      if (action === "app.interrupt") return data === "\x18" || data === LEFT;
+      if (action === "tui.input.submit") return data === ENTER || data === RIGHT;
       return false;
     },
     getDefinition(action: string): unknown {
       return action === "tui.input.submit" ? {} : undefined;
     },
     getKeys(action: string): readonly string[] {
-      if (action === "app.interrupt") return ["ctrl+x"];
-      if (action === "tui.input.submit") return ["enter"];
+      if (action === "app.interrupt") return ["ctrl+x", "left"];
+      if (action === "tui.input.submit") return ["enter", "right"];
       return [];
     },
   };
@@ -156,13 +156,17 @@ test("Logging selector honors a remapped Cancel chord without a hidden level edi
     },
   });
   openEditor(host);
-  host.send(RIGHT, ESC);
-  assert.match(host.text(), /> Level: debug/);
+  host.send(ESC);
+  assert.match(host.text(), /> Level: info/);
   host.send("\x18");
+  assert.ok(host.pane().includes("> Logging"), host.text());
+  host.send(ENTER, LEFT);
   assert.ok(host.pane().includes("> Logging"), host.text());
   host.send(ENTER);
   assert.match(host.text(), /> Level: info/);
   assert.deepEqual(host.saves(), []);
+  host.send(RIGHT);
+  assert.deepEqual(host.saves().map((save) => save.logging), [SAVED]);
 });
 
 test("an invalid value is refused on its own field and can be corrected", () => {

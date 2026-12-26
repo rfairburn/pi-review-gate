@@ -1150,7 +1150,7 @@ function startupPlan(agentDir: string, probe: PeerStorageRemediationProbe): Plan
 	if (present(peerDir)) entries.push({ ...state, parent: peerDir });
 	if (present(preferencesDir)) entries.push({ ...document, parent: preferencesDir });
 	for (const name of ["roster.json", "host-ownership.json", "host-coordination.lock", "appearance.json",
-		"keybindings.json", "native-mcp-server-name.json", "terminal-diagnostics.jsonl",
+		"keybindings.json", "settings.json", "native-mcp-server-name.json", "terminal-diagnostics.jsonl",
 		"terminal-diagnostics.jsonl.1", "terminal-diagnostics.jsonl.2"]) {
 		entries.push({
 			...child(0, name, "file", name === "native-mcp-server-name.json"),

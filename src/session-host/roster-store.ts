@@ -23,6 +23,7 @@ import { execFileSync } from "node:child_process";
 import { isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 
+import { logApplicationEvent, type ApplicationEvent } from "./application-events";
 import { MAX_NATIVE_SESSION_NAME_LENGTH, isValidNativeSessionId, isValidRenameName } from "./protocol";
 import { isNativeConversationId } from "./native-conversation";
 import { isBoundedText, isValidRosterWorkspace } from "./roster-validation";
@@ -654,21 +655,18 @@ function syncDirectoryBestEffort(directory: string): void {
 }
 
 /**
- * Whether one roster document of `bytes` raw bytes exceeds its budget:
- * {@link MAX_ROSTER_FILE_BYTES} for everything except validated Claude title
- * fields, whose canonical encoded size alone is credited against the separate
- * bounded title allowance.
+ * The most bytes one roster document may take: {@link MAX_ROSTER_FILE_BYTES} for
+ * everything except validated Claude title fields, whose canonical encoded size
+ * alone is credited on top, up to the separate bounded title allowance.
  */
-function rosterExceedsBudget(roster: StoredRoster, bytes: number): boolean {
-  if (bytes <= MAX_ROSTER_FILE_BYTES) return false;
-  if (bytes > MAX_ROSTER_FILE_WITH_TITLES_BYTES) return true;
-  let remaining = bytes;
+function rosterByteLimit(roster: StoredRoster): number {
+  let limit = MAX_ROSTER_FILE_BYTES;
   for (const entry of roster.entries) {
     if (isLocalRosterEntry(entry) && entry.claudeTitle !== undefined) {
-      remaining -= Buffer.byteLength(`,"claudeTitle":${JSON.stringify(entry.claudeTitle)}`, "utf8");
+      limit += Buffer.byteLength(`,"claudeTitle":${JSON.stringify(entry.claudeTitle)}`, "utf8");
     }
   }
-  return remaining > MAX_ROSTER_FILE_BYTES;
+  return Math.min(limit, MAX_ROSTER_FILE_WITH_TITLES_BYTES);
 }
 
 /** How many entries of one roster the store's limits left out. */
@@ -682,14 +680,23 @@ export interface RosterOmissions {
  * `inactive` are left out before any active one. To save bytes, remote placements
  * go before local sessions in each group. Entries lower in the list go first, and
  * the remaining order is unchanged.
+ *
+ * `diagnostics` is present only when something was left out. It describes the full
+ * roster: `bytes` against `limitBytes`, all its `entries`, and `count` local slots
+ * against `limitEntries`. Its reason is `byte-limit` when bytes still had to be
+ * saved after the local-slot limit was met. Nothing is logged here, because the
+ * roster is fitted far more often than its omissions change.
  */
 export function fitRosterToLimits(roster: StoredRoster, inactive: ReadonlySet<StoredRosterEntry>): {
   readonly roster: StoredRoster;
   readonly omitted: RosterOmissions;
+  readonly diagnostics?: ApplicationEvent;
 } {
-  let localSlots = roster.entries.filter(isLocalRosterEntry).length;
+  const count = roster.entries.filter(isLocalRosterEntry).length;
+  let localSlots = count;
   const whole = Buffer.byteLength(`${JSON.stringify(roster)}\n`, "utf8");
-  if (localSlots <= MAX_ROSTER_ENTRIES && !rosterExceedsBudget(roster, whole)) {
+  const limitBytes = rosterByteLimit(roster);
+  if (localSlots <= MAX_ROSTER_ENTRIES && whole <= limitBytes) {
     return { roster, omitted: { inactive: 0, active: 0 } };
   }
   // Titles have their own allowance, so only the other data is counted here.
@@ -712,6 +719,7 @@ export function fitRosterToLimits(roster: StoredRoster, inactive: ReadonlySet<St
   };
   // Slots first: a local session that has to go anyway also frees its bytes.
   for (const dropInactive of [true, false]) drop(dropInactive, true, () => localSlots > MAX_ROSTER_ENTRIES);
+  const omittedForSlots = omitted.size;
   for (const dropInactive of [true, false]) {
     for (const dropLocal of [false, true]) drop(dropInactive, dropLocal, () => bytes > MAX_ROSTER_FILE_BYTES);
   }
@@ -721,13 +729,30 @@ export function fitRosterToLimits(roster: StoredRoster, inactive: ReadonlySet<St
   return {
     roster: { ...rest, entries, ...(activeSlotId !== undefined && activeKept ? { activeSlotId } : {}) },
     omitted: { inactive: omittedInactive, active: omitted.size - omittedInactive },
+    ...(omitted.size > 0 ? { diagnostics: {
+      event: "roster.fit", level: "warn", outcome: "partial",
+      reason: omitted.size > omittedForSlots ? "byte-limit" : "entry-limit",
+      bytes: whole, limitBytes, entries: roster.entries.length, count, limitEntries: MAX_ROSTER_ENTRIES,
+      omitted: omitted.size,
+    } } : {}),
   };
 }
 
-/** Durable atomic publication of one roster document inside its owned state directory. */
-function publishRoster(stateDir: string, roster: StoredRoster): void {
+/** One roster document ready to publish, with its exact size and its own limit. */
+interface EncodedRoster {
+  readonly body: string;
+  readonly bytes: number;
+  readonly limitBytes: number;
+}
+
+function encodeRoster(roster: StoredRoster): EncodedRoster {
   const body = `${JSON.stringify(roster)}\n`;
-  if (rosterExceedsBudget(roster, Buffer.byteLength(body, "utf8"))) {
+  return { body, bytes: Buffer.byteLength(body, "utf8"), limitBytes: rosterByteLimit(roster) };
+}
+
+/** Durable atomic publication of one roster document inside its owned state directory. */
+function publishRoster(stateDir: string, { body, bytes, limitBytes }: EncodedRoster): void {
+  if (bytes > limitBytes) {
     throw new Error("session-host: the session-host roster exceeds the supported size");
   }
   const path = join(stateDir, ROSTER_FILENAME);
@@ -781,7 +806,7 @@ export function writeRosterStore(agentDir: string, roster: StoredRoster): void {
   if (parsed === undefined) {
     throw new Error("session-host: the session-host roster to publish is not a valid bounded roster");
   }
-  publishRoster(ensureHostStateDir(agentDir), parsed);
+  publishRoster(ensureHostStateDir(agentDir), encodeRoster(parsed));
 }
 
 export type RosterReadResult =
@@ -909,7 +934,7 @@ export function readRosterStore(agentDir: string): RosterReadResult {
         reason: "The session-host roster has an unsupported or malformed schema; it was left untouched.",
       };
     }
-    return rosterExceedsBudget(roster, buffer.length) ? oversized : { status: "loaded", roster };
+    return buffer.length > rosterByteLimit(roster) ? oversized : { status: "loaded", roster };
   } finally {
     try {
       closeSync(fd);
@@ -1476,15 +1501,40 @@ export function openHostState(options: { agentDir: string; hostId: string }): Ho
     roster: read.status === "loaded" ? read.roster : undefined,
     problem: read.status === "unavailable" ? read.reason : undefined,
     persist(roster: StoredRoster): boolean {
-      if (read.status === "unavailable") return false;
-      const parsed = parseStoredRoster(roster);
-      if (parsed === undefined) return false;
-      try {
-        publishRoster(stateDir, parsed);
-        return true;
-      } catch {
+      const startedAt = performance.now();
+      const settle = (result: Omit<ApplicationEvent, "event">): void => logApplicationEvent({
+        event: "roster.save", ownerId: hostId, durationMs: performance.now() - startedAt, ...result,
+      });
+      if (read.status === "unavailable") {
+        settle({ level: "warn", outcome: "skipped", reason: "unavailable" });
         return false;
       }
+      const parsed = parseStoredRoster(roster);
+      if (parsed === undefined) {
+        // Nothing was encoded, so there is no attempted size to report.
+        settle({ level: "error", outcome: "rejected", reason: "invalid",
+          ...(Array.isArray(roster?.entries) ? { entries: roster.entries.length } : {}) });
+        return false;
+      }
+      const entries = parsed.entries.length;
+      let encoded: EncodedRoster | undefined;
+      try {
+        encoded = encodeRoster(parsed);
+        publishRoster(stateDir, encoded);
+      } catch (error) {
+        const size = encoded && { bytes: encoded.bytes, limitBytes: encoded.limitBytes };
+        if (encoded && encoded.bytes > encoded.limitBytes) {
+          settle({ level: "error", outcome: "rejected", reason: "byte-limit", entries, ...size });
+        } else {
+          // Only a file-system error has a code. Without one, publication refused
+          // to replace something at the roster path that is not a regular file.
+          const io = typeof (error as NodeJS.ErrnoException)?.code === "string";
+          settle({ level: "error", outcome: "failed", reason: io ? "write-failed" : "storage", entries, ...size });
+        }
+        return false;
+      }
+      settle({ outcome: "succeeded", entries, bytes: encoded.bytes, limitBytes: encoded.limitBytes });
+      return true;
     },
     release(): boolean {
       if (released) return true;

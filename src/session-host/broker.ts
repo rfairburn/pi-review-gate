@@ -25,6 +25,11 @@
  * bounded follow-up, stale/reordered replies cannot replace a newer accepted
  * snapshot, and a legacy reporter is never sent an unadvertised frame.
  *
+ * Every Pi registration also accepts `application_event` diagnostic frames
+ * (advertised in its bootstrap). An authenticated current one goes to the shared
+ * application-event sink under the registration's own instance id; it never
+ * touches the status sequence, a callback, or a peer, and is never answered.
+ *
  * SessionSpawn prompts do not travel in bounded control frames. Each
  * registration advertises one freshly-created private (0700) payload
  * namespace in its bootstrap; the reporter stages the exact prompt there and
@@ -210,8 +215,12 @@ import {
 import { createServer, type Server, type Socket } from "node:net";
 import os from "node:os";
 import { isAbsolute, join } from "node:path";
+import { receiveApplicationEvent } from "./application-events";
 import {
   ACTIVITY_CENSUS_CAPABILITY,
+  APPLICATION_EVENTS_MODE,
+  withApplicationEventReceipt,
+  type SessionHostApplicationEvent,
   SESSION_MESSAGING_CAPABILITY,
   SESSION_MESSAGING_MODE,
   encodeSessionPeerListFrames,
@@ -1840,6 +1849,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         : {}),
       // Messaging is advertised only from an actually installed client.
       ...(messaging === undefined ? {} : { sessionMessaging: SESSION_MESSAGING_MODE }),
+      applicationEvents: APPLICATION_EVENTS_MODE,
     };
     return {
       bootstrap,
@@ -3039,6 +3049,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       this.#onHello(conn, message);
     } else if (message.type === "status") {
       this.#onStatus(conn, message);
+    } else if (message.type === "application_event") {
+      this.#onApplicationEvent(conn, message);
     } else if (message.type === "rename_result") {
       this.#onRenameAck(conn, message);
     } else if (message.type === "shutdown_result") {
@@ -4071,6 +4083,17 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     } catch {
       // Contained: the broker keeps serving subsequent frames.
     }
+  }
+
+  #onApplicationEvent(conn: ConnectionState, message: SessionHostApplicationEvent): void {
+    const record = conn.registration;
+    if (!record || !conn.authed || conn.superseded || conn.destroyed || record.released || record.active !== conn
+      || !timingSafeTextEqual(message.instanceId, record.instanceId)
+      || !timingSafeTextEqual(message.generation, this.generation)) {
+      this.#destroyConnection(conn);
+      return;
+    }
+    withApplicationEventReceipt(() => receiveApplicationEvent(message.event, record.instanceId));
   }
 
   #onSpawnRequest(conn: ConnectionState, request: SessionHostSpawnRequest): void {

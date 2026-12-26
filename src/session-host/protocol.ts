@@ -43,6 +43,9 @@
  * destination ids, and each destination's existing saved friendly label (display
  * metadata, never identity or authority): no prompt, title, workspace, path,
  * address, or profile data.
+ * A bootstrap advertising `applicationEvents` also lets the reporter push
+ * `application_event` diagnostic frames on its authenticated connection. They
+ * carry no status sequence, need no reply, and may be dropped under load.
  *
  * Privacy contract: status frames carry no tool arguments, question text,
  * transcripts, or credentials. Owned-work counts are opaque numbers only.
@@ -203,6 +206,12 @@ export interface SessionHostBootstrap {
    * bootstrap.
    */
   sessionMessaging?: 1;
+  /**
+   * Present exactly when the host decodes `application_event` frames; an older
+   * host would close the connection on one. Diagnostics only, so an
+   * unrecognized value means "not supported" and never rejects the bootstrap.
+   */
+  applicationEvents?: 1;
 }
 
 /** First wire frame after connecting: authenticates the reporter to the host. */
@@ -765,7 +774,40 @@ export interface SessionHostPeerDeliverResult {
   result: SessionPeerResult;
 }
 
-export type SessionHostMessage = SessionHostHello | SessionHostStatus | SessionHostRenameRequest | SessionHostRenameAck
+/** Bootstrap marker version for {@link SessionHostApplicationEvent} frames. */
+export const APPLICATION_EVENTS_MODE = 1 as const;
+
+/**
+ * One reporter-to-host diagnostic, independent of status snapshots. `event` is
+ * deliberately unvalidated here: receiveApplicationEvent projects it to the
+ * closed vocabulary, and a malformed one must never cost the connection.
+ */
+export interface SessionHostApplicationEvent {
+  version: 1;
+  type: "application_event";
+  instanceId: string;
+  generation: string;
+  event: unknown;
+}
+
+let receivingApplicationEvent = false;
+
+/** True while a host in this process republishes a received event; a reporter must not send it back. */
+export function isReceivingApplicationEvent(): boolean {
+  return receivingApplicationEvent;
+}
+
+/** Republish one received event (observers run synchronously) without a same-process reporter echoing it. */
+export function withApplicationEventReceipt(receive: () => void): void {
+  receivingApplicationEvent = true;
+  try {
+    receive();
+  } finally {
+    receivingApplicationEvent = false;
+  }
+}
+
+export type SessionHostMessage = SessionHostHello | SessionHostStatus | SessionHostApplicationEvent | SessionHostRenameRequest | SessionHostRenameAck
   | SessionHostShutdownRequest | SessionHostShutdownAck | SessionHostSpawnRequest | SessionHostSpawnAck
   | SessionHostActivityRequest | SessionHostActivityResult | SessionHostHostsRequest | SessionHostHostsResult
   | SessionHostPeerListRequest | SessionHostPeerSendRequest | SessionHostPeerListResult | SessionHostPeerSendResult
@@ -963,6 +1005,7 @@ export function parseBootstrap(value: unknown): SessionHostBootstrap | undefined
     ...(value.spawnCreateWorkspace === undefined ? {} : { spawnCreateWorkspace: SESSION_SPAWN_CREATE_WORKSPACE_MODE }),
     ...(value.spawnCloneWorkspace === undefined ? {} : { spawnCloneWorkspace: SESSION_SPAWN_CLONE_WORKSPACE_MODE }),
     ...(value.sessionMessaging === undefined ? {} : { sessionMessaging: SESSION_MESSAGING_MODE }),
+    ...(value.applicationEvents === APPLICATION_EVENTS_MODE ? { applicationEvents: APPLICATION_EVENTS_MODE } : {}),
   };
 }
 
@@ -988,6 +1031,19 @@ export function parseHello(value: unknown): SessionHostHello | undefined {
     generation: value.generation,
     token: value.token,
     ...(capabilities === undefined ? {} : { capabilities }),
+  };
+}
+
+/** Validates only the envelope; see {@link SessionHostApplicationEvent}. */
+export function parseApplicationEvent(value: unknown): SessionHostApplicationEvent | undefined {
+  if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "application_event") return undefined;
+  if (!isValidId(value.instanceId) || !isValidId(value.generation)) return undefined;
+  return {
+    version: 1,
+    type: "application_event",
+    instanceId: value.instanceId,
+    generation: value.generation,
+    event: value.event,
   };
 }
 
@@ -1926,6 +1982,7 @@ export function decodeFrame(line: string): SessionHostMessage | undefined {
   switch (parsed.type) {
     case "hello": return parseHello(parsed);
     case "status": return parseStatus(parsed);
+    case "application_event": return parseApplicationEvent(parsed);
     case "rename_request": return parseRenameRequest(parsed);
     case "rename_result": return parseRenameAck(parsed);
     case "shutdown_request": return parseShutdownRequest(parsed);

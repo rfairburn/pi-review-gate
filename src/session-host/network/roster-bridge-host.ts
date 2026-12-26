@@ -108,8 +108,10 @@ import type {
   OwningHostInventoryWatch,
   OwningHostService,
 } from "../owning-host-service";
+import { logApplicationEvent, type ApplicationEvent } from "../application-events";
 import type { PeerByteChannel } from "./channel";
 import type { PeerKey } from "./identity";
+import { ownerFailureReason, propagationLevel } from "./network-events";
 import {
   isOwnerCloseFacts,
   type OwnerCloseFacts,
@@ -568,8 +570,21 @@ interface InFlightTransfer {
   readonly revision: number;
   readonly totalRows: number;
   readonly pageCount: number;
+  readonly rowBytes: number;
+  readonly startedAt: number;
+  /** How long this observation waited before its transfer could start. */
+  readonly waitMs: number;
   index: number;
 }
+
+/** Encoded rows only: what the snapshot byte budget and the viewer both count. */
+function encodedRowBytes(rows: readonly RemoteSessionMetadata[]): number {
+  return rows.reduce((total, row) => total + Buffer.byteLength(JSON.stringify(row), "utf8"), 0);
+}
+
+/** Size facts about a snapshot that could not be sent. */
+type SnapshotFailureFacts = Pick<ApplicationEvent,
+  "correlationId" | "revision" | "entries" | "limitEntries" | "bytes" | "limitBytes" | "durationMs">;
 
 /**
  * The ONE create this channel owns, whichever lane asked for it.
@@ -760,6 +775,9 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   #sending = false;
   #publishedRun: string | null = null;
   #publishedRevision = 0;
+  #publishedRows = 0;
+  /** When each owner snapshot reached this binding, so its real delay is measurable. */
+  readonly #observedAt = new WeakMap<OwningHostInventorySnapshot, number>();
   #stopPromise: Promise<void> | null = null;
   #closeRequested = false;
 
@@ -1087,8 +1105,10 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#pending = null;
       this.#diagnostic("source_unavailable");
       this.#sendControl({ type: "error", code: "unavailable" });
+      this.#logFailure("unavailable", { parentId: subscriptionId });
       return;
     }
+    this.#observedAt.set(watch.snapshot, performance.now());
     this.#watch = watch;
     this.#subscriptionId = subscriptionId;
     this.#subscriptionGeneration += 1;
@@ -3541,6 +3561,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   }
 
   #onInventory(snapshot: OwningHostInventorySnapshot | undefined): void {
+    if (snapshot !== undefined) this.#observedAt.set(snapshot, performance.now());
     if (this.#installing) {
       // Nothing is published or sent yet: retain the newest observation (or the
       // unavailability) for the subscription that is about to be installed.
@@ -3705,7 +3726,9 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         },
       ));
     } catch (error) {
-      this.#terminateSubscription(isRemoteSessionMetadataError(error) ? "row_unrepresentable" : "bad_frame", "snapshot_failed");
+      this.#terminateSubscription(isRemoteSessionMetadataError(error) ? "row_unrepresentable" : "bad_frame", "snapshot_failed", {
+        facts: { revision: snapshot.revision, entries: snapshot.rows.length },
+      });
       return null;
     }
   }
@@ -3724,7 +3747,9 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     let nativeCliTargets: readonly RemoteNativeCliTarget[] | null = null;
     if (nativeRead) {
       if (catalog === null) {
-        this.#terminateSubscription("row_unrepresentable", "snapshot_failed");
+        this.#terminateSubscription("row_unrepresentable", "snapshot_failed", {
+          facts: { revision: snapshot.revision, entries: rows.length },
+        });
         return;
       }
       // The catalog rides the `snapshot_end` frame, so its transport ceiling is
@@ -3733,12 +3758,16 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       // cannot fit a frame on its own; the authoritative all-or-nothing check is
       // the encoded end frame inside the transfer builder below, so a catalog
       // whose frame overhead no longer fits still refuses the whole snapshot.
-      if (Buffer.byteLength(JSON.stringify(catalog), "utf8") > this.#bounds.maxFrameBytes) {
-        this.#terminateSubscription("snapshot_too_large", "snapshot_failed");
+      const catalogBytes = Buffer.byteLength(JSON.stringify(catalog), "utf8");
+      if (catalogBytes > this.#bounds.maxFrameBytes) {
+        this.#terminateSubscription("snapshot_too_large", "snapshot_failed", {
+          facts: { revision: snapshot.revision, bytes: catalogBytes, limitBytes: this.#bounds.maxFrameBytes },
+        });
         return;
       }
       nativeCliTargets = catalog;
     }
+    const startedAt = performance.now();
     try {
       const built = buildRosterBridgeTransfer({
         subscriptionId,
@@ -3756,13 +3785,22 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         revision: built.revision,
         totalRows: built.totalRows,
         pageCount: built.pageCount,
+        rowBytes: encodedRowBytes(rows),
+        startedAt,
+        waitMs: startedAt - (this.#observedAt.get(snapshot) ?? startedAt),
         index: 0,
       };
     } catch (error) {
       const code = isRosterBridgeProtocolError(error)
         ? rosterBridgeWireCodeForFailure(error.code)
         : "bad_frame";
-      this.#terminateSubscription(code, "snapshot_failed");
+      this.#terminateSubscription(code, "snapshot_failed", {
+        facts: {
+          revision: snapshot.revision, entries: rows.length, limitEntries: this.#bounds.maxSnapshotRows,
+          bytes: encodedRowBytes(rows),
+          limitBytes: this.#bounds.maxSnapshotBytes,
+        },
+      });
     }
   }
 
@@ -3783,6 +3821,16 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       const firstPublication = this.#publishedRun === null;
       this.#publishedRun = transfer.hostRunId;
       this.#publishedRevision = transfer.revision;
+      const durationMs = performance.now() - transfer.startedAt;
+      // Every frame was admitted to the socket; only the viewer's own record says it arrived.
+      logApplicationEvent({
+        event: "network.roster", outcome: "sent",
+        ...propagationLevel(firstPublication, transfer.totalRows !== this.#publishedRows),
+        peerId: this.#channel.peerKey.keyId, hostRunId: transfer.hostRunId, parentId: this.#subscriptionId ?? undefined,
+        correlationId: transfer.transferId, revision: transfer.revision,
+        entries: transfer.totalRows, bytes: transfer.rowBytes, durationMs, waitMs: transfer.waitMs,
+      });
+      this.#publishedRows = transfer.totalRows;
       this.#diagnostic("snapshot_published", { rows: transfer.totalRows, pages: transfer.pageCount });
       const pending = this.#pending;
       this.#pending = null;
@@ -3873,7 +3921,13 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#transfer = null;
       this.#pending = null;
       this.#diagnostic("send_failed");
-      this.#terminateSubscription("send_failed", "send_failed", { closeChannel: true });
+      this.#terminateSubscription("send_failed", "send_failed", {
+        closeChannel: true,
+        facts: {
+          correlationId: transfer.transferId, revision: transfer.revision, entries: transfer.totalRows,
+          bytes: transfer.rowBytes, durationMs: performance.now() - transfer.startedAt,
+        },
+      });
     });
   }
 
@@ -3923,10 +3977,11 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   #terminateSubscription(
     code: RosterBridgeErrorCode,
     diagnostic: RosterBridgeOwnerDiagnosticCode,
-    options: { readonly closeChannel?: boolean } = {},
+    options: { readonly closeChannel?: boolean; readonly facts?: SnapshotFailureFacts } = {},
   ): void {
     if (this.#state === "finished") return;
     const subscriptionId = this.#subscriptionId;
+    this.#logFailure(code, { ...options.facts, parentId: subscriptionId ?? undefined, hostRunId: this.#subscriptionRun ?? undefined });
     this.#retireSubscription();
     this.#diagnostic(diagnostic);
     if (code === "not_authorized") this.#fenced = true;
@@ -3939,6 +3994,13 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     // A failed write is not proof the peer saw the abort, so a transport-level
     // failure also closes the protocol channel through its bounded API.
     if (options.closeChannel === true) void this.#closeChannel();
+  }
+
+  #logFailure(code: RosterBridgeErrorCode, facts: Omit<ApplicationEvent, "event">): void {
+    logApplicationEvent({
+      event: "network.roster", level: "warn", outcome: code === "not_authorized" ? "rejected" : "failed",
+      reason: ownerFailureReason(code), peerId: this.#channel.peerKey.keyId, ...facts,
+    });
   }
 
   #violation(): void {
@@ -3956,6 +4018,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
 
   /** Stop answering this channel. Metadata only: sessions and the transport stay as they are. */
   #fence(code: RosterBridgeErrorCode, options: { readonly closeChannel?: boolean } = {}): void {
+    this.#logFailure(code, { parentId: this.#subscriptionId ?? undefined, hostRunId: this.#subscriptionRun ?? undefined });
     this.#fenced = true;
     this.#fenceCode = code;
     this.#retireSubscription();

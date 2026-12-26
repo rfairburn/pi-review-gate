@@ -181,7 +181,7 @@ import type {
 	PeerUiTrustedPeer,
 } from "../peer-ui-protocol";
 import type { WorkspaceCreation } from "../workspace-creation";
-import type { PeerByteChannel } from "./channel";
+import type { PeerByteChannel, PeerChannelClose } from "./channel";
 import type { PeerServerKeyDecision, PeerServerKeyPrompt } from "./gated-agent";
 import { hostname } from "node:os";
 import type { SessionPeerNetwork } from "../session-peer-directory";
@@ -357,6 +357,14 @@ import {
 	ROSTER_BRIDGE_SAVED_CAPABILITY,
 } from "./roster-bridge-protocol";
 import { routedPeerHostId } from "../peer-destination-id";
+import { logApplicationEvent, type ApplicationEvent, type ApplicationLevel } from "../application-events";
+import {
+	channelCloseReason,
+	stalenessReason,
+	transportFailureReason,
+	viewerFailureReason,
+	type NetworkEventReason,
+} from "./network-events";
 import {
 	attachRosterBridgeViewer,
 	isRosterBridgeViewerError,
@@ -965,7 +973,12 @@ interface DestinationRuntime {
 	state: DestinationState;
 	message: string | null;
 	roster: RosterObservation;
+	/** Automatic retries since the last connection; the delay table saturates, this does not. */
 	autoAttempts: number;
+	/** When the current attempt started, or the current connection opened. */
+	activeSince: number;
+	/** Reason of the last failed attempt, so only a new one is reported above debug. */
+	failureReason: NetworkEventReason | null;
 	retryTimer: AutoRetryTimer | null;
 	mode: "explicit" | "auto" | null;
 	abort: AbortController | null;
@@ -982,7 +995,7 @@ interface DestinationRuntime {
 	nativeRefresh: Promise<PeerNativeTargetsRefreshResult> | null;
 	/** Pending fresh-roster request for a viewer that went stale on an open channel. */
 	recoveryTimer: AutoRetryTimer | null;
-	/** Index of the next recovery delay; a new channel or complete snapshot resets it. */
+	/** Refreshes tried on this channel; a new channel or complete snapshot resets it. */
 	recoveryAttempts: number;
 }
 
@@ -1014,6 +1027,14 @@ interface PendingConsent {
 interface PeerFailure {
 	readonly terminal: boolean;
 	readonly message: string;
+	readonly reason: NetworkEventReason;
+}
+
+/** One owner whose sessions stopped being current here, until they are current again. */
+interface RosterInterruption {
+	readonly id: string;
+	readonly since: number;
+	readonly reason: NetworkEventReason;
 }
 
 interface ListenerSnapshot {
@@ -1476,12 +1497,12 @@ function contentViewerReason(error: unknown): PeerContentReason {
 }
 
 function pairFailure(result: PeerPairResult): PeerFailure {
-	if (result.status === "denied") return { terminal: true, message: HOST_MESSAGE.pairingDenied };
-	if (result.status === "timeout") return { terminal: true, message: HOST_MESSAGE.pairingExpired };
+	if (result.status === "denied") return { terminal: true, message: HOST_MESSAGE.pairingDenied, reason: "rejected" };
+	if (result.status === "timeout") return { terminal: true, message: HOST_MESSAGE.pairingExpired, reason: "timeout" };
 	if (result.status === "http_error" && result.httpStatus === 403) {
-		return { terminal: true, message: HOST_MESSAGE.pairingDenied };
+		return { terminal: true, message: HOST_MESSAGE.pairingDenied, reason: "rejected" };
 	}
-	return { terminal: false, message: HOST_MESSAGE.notConnected };
+	return { terminal: false, message: HOST_MESSAGE.notConnected, reason: "failure" };
 }
 
 const TERMINAL_ERROR_CODES: ReadonlySet<PeerTransportErrorCode> = new Set<PeerTransportErrorCode>([
@@ -1513,6 +1534,10 @@ const TERMINAL_ERROR_CODES: ReadonlySet<PeerTransportErrorCode> = new Set<PeerTr
  * terminal failure never becomes an automatic retry loop.
  */
 function describePeerFailure(error: unknown): PeerFailure {
+	return { ...describePeerFailureMessage(error), reason: transportFailureReason(error) };
+}
+
+function describePeerFailureMessage(error: unknown): Omit<PeerFailure, "reason"> {
 	if (!isPeerTransportError(error)) return { terminal: false, message: HOST_MESSAGE.notConnected };
 	const code = error.code;
 	if (code === "APP_REFUSED") {
@@ -1846,6 +1871,12 @@ class OwnedPeerCoordinator implements
 	#viewerInputGeneration = 0;
 
 	readonly #runtime = new Map<string, DestinationRuntime>();
+	/** Separates this lifecycle's connection operations from an earlier host run's. */
+	readonly #lifecycleId = randomUUID();
+	/** By owner key, so one interruption spans a move between direct and relayed routes. */
+	readonly #interruptions = new Map<string, RosterInterruption>();
+	/** Routes whose refusal to open was already reported; a sync retries them often. */
+	readonly #unopenableRoutes = new WeakSet<PeerRoute>();
 	/**
 	 * One-shot nudges of the in-flight bounded waits for an ALREADY RUNNING automatic
 	 * reconnect. A waiter only observes a publication; it never connects, retries,
@@ -2483,6 +2514,7 @@ class OwnedPeerCoordinator implements
 		this.#routes?.close();
 		this.#routes = null;
 		for (const runtime of this.#runtime.values()) {
+			this.#logActivityEnded(runtime, "shutdown");
 			runtime.epoch += 1;
 			if (runtime.retryTimer !== null) {
 				runtime.retryTimer.cancel();
@@ -2495,7 +2527,7 @@ class OwnedPeerCoordinator implements
 			runtime.state = "disconnected";
 			runtime.message = null;
 			// The final display state is last-observed, never fabricated current.
-			this.#markRosterStale(runtime);
+			this.#markRosterStale(runtime, "shutdown");
 		}
 
 		// 2. Settle this side's local network resources. Listener teardown is bounded
@@ -2625,6 +2657,8 @@ class OwnedPeerCoordinator implements
 	#setListenerError(intent: number, message: string): void {
 		if (!this.#listenerIntentCurrent(intent)) return;
 		this.#listener = { state: "error", host: null, port: null, message };
+		this.#logListener("failed", message === NOTICE.listenerBindFailed ? "unavailable"
+			: message === NOTICE.listenerIdentityMissing ? "missing" : "storage");
 		this.#emit();
 	}
 
@@ -2779,6 +2813,7 @@ class OwnedPeerCoordinator implements
 			return;
 		}
 		this.#listener = { state: "listening", host: bound.host, port: bound.port, message: null };
+		this.#logListener("succeeded");
 		this.#emit();
 	}
 
@@ -2911,6 +2946,7 @@ class OwnedPeerCoordinator implements
 	 * held; the state is an error, never a settled "off".
 	 */
 	#noteListenerRetirementUnconfirmed(): void {
+		if (!this.#listenerRetirementUnconfirmed) this.#logListener("unknown", "incomplete");
 		this.#listenerRetirementUnconfirmed = true;
 		this.#listener = {
 			state: "error",
@@ -2956,6 +2992,7 @@ class OwnedPeerCoordinator implements
 			|| this.#listenerRetirements.size > 0
 		);
 		// Every owned retirement is positively settled, so this stop is real.
+		if (this.#listener.state === "listening") this.#logListener("succeeded", this.#tearingDown ? "shutdown" : "closed");
 		this.#listener = { state: "off", host: null, port: null, message: null };
 		return true;
 	}
@@ -3204,8 +3241,14 @@ class OwnedPeerCoordinator implements
 		this.#routeRetries.set(route, retry);
 		retry.timer?.cancel();
 		const delays = this.#autoReconnectDelaysMs;
-		const delay = delays[retry.attempts] as number;
-		retry.attempts = Math.min(retry.attempts + 1, delays.length - 1);
+		const delay = delays[Math.min(retry.attempts, delays.length - 1)] as number;
+		retry.attempts += 1;
+		const owner = route.key.keyId;
+		logApplicationEvent({
+			event: "network.recovery", level: retry.attempts === 1 ? "info" : "debug", outcome: "deferred", reason: "retry",
+			ownerId: owner, peerId: (route.via ?? route.key).keyId, relayId: route.via?.keyId,
+			correlationId: this.#interruptions.get(owner)?.id, attempt: retry.attempts, retryAfterMs: delay,
+		});
 		retry.timer = this.#autoRetryScheduler(() => {
 			retry.timer = null;
 			if (this.#routeRetries.get(route) === retry) this.#emit();
@@ -3250,7 +3293,16 @@ class OwnedPeerCoordinator implements
 			let channel: PeerByteChannel;
 			try {
 				channel = route.open("app");
-			} catch {
+				this.#unopenableRoutes.delete(route);
+			} catch (error) {
+				if (!this.#unopenableRoutes.has(route)) {
+					this.#unopenableRoutes.add(route);
+					logApplicationEvent({
+						event: "network.route", level: "warn", outcome: "failed", reason: transportFailureReason(error),
+						current: "unavailable", ownerId: route.key.keyId, peerId: (route.via ?? route.key).keyId,
+						relayId: route.via?.keyId, parentId: id,
+					});
+				}
 				return false;
 			}
 			runtime.state = "connected";
@@ -3268,21 +3320,22 @@ class OwnedPeerCoordinator implements
 				},
 			};
 			this.#routed.set(id, { route, runtime });
-			const lost = (): void => {
+			const lost = (info?: PeerChannelClose): void => {
 				if (runtime.channel !== channel || this.#routed.get(id)?.runtime !== runtime) return;
 				// A stalled refresh can mark the roster stale before closing.
 				// Only this viewer's own completed snapshot qualifies for an
 				// immediate replacement; anything else waits for its backoff.
 				const projection = runtime.viewer?.projection;
-				if (!projection || projection.revision === null) this.#deferRoute(route);
-				this.#markRosterStale(runtime);
+				const unobserved = !projection || projection.revision === null;
+				this.#markRosterStale(runtime, channelCloseReason(info));
+				if (unobserved) this.#deferRoute(route);
 				runtime.epoch++;
 				runtime.state = "disconnected";
 				this.#contentLostHost(id, "connection-lost");
 				this.#retireDestinationResources(runtime);
 				this.#emit();
 			};
-			void channel.closed.then(lost, lost);
+			void channel.closed.then(lost, () => lost());
 			void this.#track(this.#startViewer(runtime, runtime.epoch, channel));
 			return true;
 		};
@@ -3305,6 +3358,7 @@ class OwnedPeerCoordinator implements
 				if (!saved.has(key)) free--;
 				continue;
 			}
+			this.#noteRosterLost(runtime, "route-change");
 			this.#routed.delete(id);
 			runtime.epoch++;
 			runtime.state = "disconnected";
@@ -3361,8 +3415,14 @@ class OwnedPeerCoordinator implements
 	#onAppChannel(channel: PeerByteChannel): void {
 		try {
 			if (!this.#authorizeContentPeer(channel.peerKey)) throw peerError("APP_REFUSED");
-			this.#acceptRoster(this.#attachRoutes(channel, false));
-		} catch {
+			const roster = this.#attachRoutes(channel, false);
+			this.#logAcceptedConnection(channel);
+			this.#acceptRoster(roster);
+		} catch (error) {
+			logApplicationEvent({
+				event: "network.connection", level: "warn", outcome: "rejected", reason: transportFailureReason(error),
+				peerId: channel.peerKey.keyId, ownerId: this.#currentIdentity()?.key.keyId,
+			});
 			void channel.close().catch(() => undefined);
 		}
 	}
@@ -3509,6 +3569,8 @@ class OwnedPeerCoordinator implements
 			message: null,
 			roster: { state: "never", rows: null, hostRunId: null, nativeCliTargets: null },
 			autoAttempts: 0,
+			activeSince: 0,
+			failureReason: null,
 			retryTimer: null,
 			mode: null,
 			abort: null,
@@ -3626,9 +3688,14 @@ class OwnedPeerCoordinator implements
 		if (runtime.retryTimer !== null) return;
 		if (!this.#autoEligible(id)) return;
 		const delays = this.#autoReconnectDelaysMs;
-		const delay = delays[runtime.autoAttempts] as number;
 		// Saturate the index, not the number of retries.
-		runtime.autoAttempts = Math.min(runtime.autoAttempts + 1, delays.length - 1);
+		const delay = delays[Math.min(runtime.autoAttempts, delays.length - 1)] as number;
+		runtime.autoAttempts += 1;
+		logApplicationEvent({
+			event: "network.recovery", level: runtime.autoAttempts === 1 ? "info" : "debug", outcome: "deferred",
+			reason: "retry", ...this.#rosterIds(runtime), correlationId: this.#interruptionId(runtime),
+			attempt: runtime.autoAttempts, retryAfterMs: delay,
+		});
 		runtime.state = "retrying";
 		runtime.message = HOST_MESSAGE.reconnecting;
 		runtime.retryTimer = this.#autoRetryScheduler(() => {
@@ -3655,6 +3722,8 @@ class OwnedPeerCoordinator implements
 
 	#cancelAutomaticAttempts(): void {
 		for (const runtime of this.#runtime.values()) {
+			// A healthy or explicit connection continues; only automatic work ends here.
+			if (runtime.retryTimer !== null || runtime.mode === "auto") this.#logActivityEnded(runtime, "disabled");
 			if (runtime.retryTimer !== null) {
 				runtime.retryTimer.cancel();
 				runtime.retryTimer = null;
@@ -3682,6 +3751,7 @@ class OwnedPeerCoordinator implements
 	#cancelActivity(id: string, message: string | null): void {
 		const runtime = this.#runtime.get(id);
 		if (runtime === undefined) return;
+		this.#logActivityEnded(runtime, "user");
 		runtime.epoch += 1;
 		if (runtime.retryTimer !== null) {
 			runtime.retryTimer.cancel();
@@ -3693,7 +3763,7 @@ class OwnedPeerCoordinator implements
 		runtime.mode = null;
 		runtime.state = "disconnected";
 		runtime.message = message;
-		this.#markRosterStale(runtime);
+		this.#markRosterStale(runtime, "user");
 		// Dropping a saved socket does not retire a different connection's
 		// selected stream, even if both use the same local destination handle.
 		if (this.#ownerRuntime(id) === runtime) this.#contentLostHost(id, "connection-lost");
@@ -3774,6 +3844,10 @@ class OwnedPeerCoordinator implements
 		runtime.mode = mode;
 		runtime.state = "connecting";
 		runtime.message = mode === "auto" ? HOST_MESSAGE.reconnecting : HOST_MESSAGE.connecting;
+		runtime.activeSince = performance.now();
+		this.#logConnection(runtime, {
+			level: mode === "auto" ? "debug" : "info", outcome: "started", reason: mode === "auto" ? "retry" : "user",
+		});
 		this.#emit();
 
 		let client: PeerClient | null = null;
@@ -3783,6 +3857,7 @@ class OwnedPeerCoordinator implements
 			if (identity === null) {
 				if (mode === "auto") {
 					// Automatic recovery never creates an identity.
+					this.#logConnection(runtime, { level: "warn", outcome: "skipped", reason: "missing" });
 					runtime.mode = null;
 					runtime.abort = null;
 					runtime.state = "disconnected";
@@ -3795,6 +3870,7 @@ class OwnedPeerCoordinator implements
 					this.#failAttempt(runtime, epoch, {
 						terminal: true,
 						message: HOST_MESSAGE.identityUnavailable,
+						reason: "storage",
 					});
 					return;
 				}
@@ -3806,6 +3882,7 @@ class OwnedPeerCoordinator implements
 				this.#failAttempt(runtime, epoch, {
 					terminal: true,
 					message: HOST_MESSAGE.identityUnavailable,
+					reason: "storage",
 				});
 				return;
 			}
@@ -3891,6 +3968,12 @@ class OwnedPeerCoordinator implements
 			// Only an authenticated service connection counts as history.
 			connected = true;
 			runtime.channel = channel;
+			this.#logConnection(runtime, {
+				outcome: "connected", previous: "pending", current: "connected",
+				reason: mode === "auto" ? "reconnected" : "user", durationMs: performance.now() - runtime.activeSince,
+			});
+			runtime.activeSince = performance.now();
+			runtime.failureReason = null;
 			runtime.client = client;
 			runtime.abort = null;
 			runtime.mode = null;
@@ -3934,6 +4017,13 @@ class OwnedPeerCoordinator implements
 	 */
 	#failAttempt(runtime: DestinationRuntime, epoch: number, failure: PeerFailure): void {
 		if (runtime.epoch !== epoch || this.#closed) return;
+		// A host that stays away fails the same way every retry: report it once.
+		this.#logConnection(runtime, {
+			level: failure.terminal || runtime.failureReason !== failure.reason ? "warn" : "debug",
+			outcome: "failed", current: failure.terminal ? "error" : "disconnected", reason: failure.reason,
+			durationMs: performance.now() - runtime.activeSince,
+		});
+		runtime.failureReason = failure.reason;
 		runtime.mode = null;
 		runtime.abort = null;
 		runtime.state = failure.terminal ? "error" : "disconnected";
@@ -3943,12 +4033,15 @@ class OwnedPeerCoordinator implements
 	}
 
 	#watchChannel(runtime: DestinationRuntime, epoch: number, channel: PeerByteChannel): void {
-		const lost = (): void => this.#handleUnexpectedLoss(runtime, epoch);
-		void channel.closed.then(lost, lost);
+		void channel.closed.then(
+			(info) => this.#handleUnexpectedLoss(runtime, epoch, channelCloseReason(info)),
+			() => this.#handleUnexpectedLoss(runtime, epoch, "other"),
+		);
 	}
 
-	#handleUnexpectedLoss(runtime: DestinationRuntime, epoch: number): void {
+	#handleUnexpectedLoss(runtime: DestinationRuntime, epoch: number, reason: NetworkEventReason): void {
 		if (runtime.epoch !== epoch || this.#closed) return;
+		this.#logActivityEnded(runtime, reason, "warn");
 		runtime.epoch += 1;
 		if (runtime.retryTimer !== null) {
 			runtime.retryTimer.cancel();
@@ -3958,7 +4051,7 @@ class OwnedPeerCoordinator implements
 		runtime.mode = null;
 		runtime.state = "disconnected";
 		runtime.message = HOST_MESSAGE.connectionLost;
-		this.#markRosterStale(runtime);
+		this.#markRosterStale(runtime, reason);
 		if (this.#ownerRuntime(runtime.id) === runtime) this.#contentLostHost(runtime.id, "connection-lost");
 		this.#retireDestinationResources(runtime);
 		this.#emit();
@@ -4053,8 +4146,9 @@ class OwnedPeerCoordinator implements
 				onReviewSettingsPolicy: (): void => this.#onReviewSettingsPolicy(runtime, epoch, boundViewer),
 			});
 			boundViewer = viewer;
-		} catch {
+		} catch (error) {
 			if (runtime.epoch === epoch) {
+				this.#logViewerRefused(runtime, transportFailureReason(error));
 				runtime.message = HOST_MESSAGE.metadataUnavailable;
 				this.#emit();
 			}
@@ -4081,7 +4175,10 @@ class OwnedPeerCoordinator implements
 			this.#emit();
 			if (accepted) {
 				this.#scheduleRosterRecovery(runtime, epoch, viewer);
-			} else if (this.#routed.get(runtime.id)?.runtime === runtime && isRosterBridgeViewerError(error)
+				return;
+			}
+			this.#logViewerRefused(runtime, isRosterBridgeViewerError(error) ? viewerFailureReason(error.code) : "error");
+			if (this.#routed.get(runtime.id)?.runtime === runtime && isRosterBridgeViewerError(error)
 				&& (error.code === "timeout" || error.code === "send-failed")) {
 				// An unanswered hello cannot be repeated on the same stream. End only
 				// this virtual one; its loss puts the route on its backoff. A direct
@@ -4103,7 +4200,8 @@ class OwnedPeerCoordinator implements
 		const { state, reason } = viewer.projection;
 		// A refused grant is final here, and a closing channel has its own recovery.
 		if (state === "current" || reason === "authorization-refused" || reason === "channel-closed") return;
-		const delay = this.#autoReconnectDelaysMs[runtime.recoveryAttempts] as number;
+		const delays = this.#autoReconnectDelaysMs;
+		const delay = delays[Math.min(runtime.recoveryAttempts, delays.length - 1)] as number;
 		runtime.recoveryTimer = this.#autoRetryScheduler(() => {
 			runtime.recoveryTimer = null;
 			void this.#recoverRoster(runtime, epoch, viewer);
@@ -4117,7 +4215,12 @@ class OwnedPeerCoordinator implements
 		// The owner may answer an outstanding request only on its own subscription.
 		// Waiting for one is not an attempt and does not lengthen the delay.
 		if (viewer.ownerRequestInFlight !== true && runtime.nativeRefresh === null) {
-			runtime.recoveryAttempts = Math.min(runtime.recoveryAttempts + 1, this.#autoReconnectDelaysMs.length - 1);
+			runtime.recoveryAttempts += 1;
+			logApplicationEvent({
+				event: "network.recovery", level: runtime.recoveryAttempts === 1 ? "info" : "debug", outcome: "started",
+				reason: "refresh", ...this.#rosterIds(runtime), correlationId: this.#interruptionId(runtime),
+				attempt: runtime.recoveryAttempts,
+			});
 			try {
 				await viewer.resync();
 				return;
@@ -4147,6 +4250,7 @@ class OwnedPeerCoordinator implements
 			if (runtime.roster.state === "stale" && this.#routed.get(runtime.id)?.runtime === runtime) return;
 			runtime.roster = { state: "never", rows: null, hostRunId: null, nativeCliTargets: null };
 		} else {
+			if (projection.state !== "current") this.#noteRosterLost(runtime, stalenessReason(projection.reason));
 			runtime.roster = {
 				state: projection.state === "current" ? "current" : "stale",
 				rows: copyRoster(projection.rows),
@@ -4164,6 +4268,7 @@ class OwnedPeerCoordinator implements
 				backendReported: viewer?.supportsNative === true,
 			};
 			if (projection.state === "current") {
+				this.#noteRosterCurrent(runtime, projection.revision);
 				runtime.recoveryTimer?.cancel();
 				runtime.recoveryTimer = null;
 				runtime.recoveryAttempts = 0;
@@ -6702,7 +6807,8 @@ class OwnedPeerCoordinator implements
 	}
 
 	/** Last-observed rows and owner run are kept as stale, never as current. */
-	#markRosterStale(runtime: DestinationRuntime): void {
+	#markRosterStale(runtime: DestinationRuntime, reason: NetworkEventReason): void {
+		this.#noteRosterLost(runtime, reason);
 		// A stale observation never keeps a usable native catalog: its targets belong
 		// to the run that published them, so they drop here rather than surviving a
 		// disconnect, resync, or run replacement as selectable choices.
@@ -6715,6 +6821,126 @@ class OwnedPeerCoordinator implements
 				nativeCliTargets: null,
 				backendReported: runtime.roster.backendReported,
 			};
+	}
+
+	// ----------------------------------------------------------- observations
+
+	/** `ownerId` is the host whose sessions are viewed; `peerId` is the other end of the link used. */
+	#rosterIds(runtime: DestinationRuntime): Omit<ApplicationEvent, "event"> {
+		const routed = this.#routed.get(runtime.id);
+		const route = routed?.runtime === runtime ? routed.route : null;
+		const ownerId = (route?.key ?? runtime.channel?.peerKey ?? this.#readPin(runtime.id))?.keyId;
+		return {
+			ownerId, peerId: route?.via?.keyId ?? ownerId, relayId: route?.via?.keyId,
+			parentId: runtime.id,
+			// A last-observed run may already be replaced, so it never labels later work.
+			hostRunId: runtime.roster.state === "current" ? runtime.roster.hostRunId ?? undefined : undefined,
+		};
+	}
+
+	#interruptionId(runtime: DestinationRuntime): string | undefined {
+		return this.#interruptions.get(this.#rosterIds(runtime).ownerId ?? "")?.id;
+	}
+
+	/** Every record of one attempt and the connection it opened shares one id. */
+	#logConnection(runtime: DestinationRuntime, event: Omit<ApplicationEvent, "event">): void {
+		logApplicationEvent({
+			event: "network.connection", ...this.#rosterIds(runtime), attempt: runtime.autoAttempts,
+			correlationId: `${this.#lifecycleId}:${runtime.id}:${runtime.epoch}`, ...event,
+		});
+	}
+
+	/** Call before the epoch advances: it reports what that epoch was still doing. */
+	#logActivityEnded(runtime: DestinationRuntime, reason: NetworkEventReason, level: ApplicationLevel = "info"): void {
+		if (runtime.state === "connected") {
+			this.#logConnection(runtime, {
+				level, outcome: "disconnected", previous: "connected", current: "disconnected", reason,
+				durationMs: performance.now() - runtime.activeSince,
+			});
+		} else if (runtime.mode !== null) {
+			this.#logConnection(runtime, {
+				level, outcome: "cancelled", current: "disconnected", reason, durationMs: performance.now() - runtime.activeSince,
+			});
+		} else if (runtime.retryTimer !== null) {
+			logApplicationEvent({
+				event: "network.recovery", level, outcome: "cancelled", reason, ...this.#rosterIds(runtime),
+				correlationId: this.#interruptionId(runtime), attempt: runtime.autoAttempts,
+			});
+		}
+	}
+
+	#logAcceptedConnection(channel: PeerByteChannel): void {
+		const ids = { peerId: channel.peerKey.keyId, ownerId: this.#currentIdentity()?.key.keyId };
+		const openedAt = performance.now();
+		logApplicationEvent({ event: "network.connection", outcome: "accepted", current: "connected", ...ids });
+		const ended = (reason: NetworkEventReason): void => logApplicationEvent({
+			event: "network.connection", level: reason === "closed" || reason === "peer-closed" ? "info" : "warn",
+			outcome: "disconnected", previous: "connected", current: "disconnected", reason, ...ids,
+			durationMs: performance.now() - openedAt,
+		});
+		void channel.closed.then((info) => ended(channelCloseReason(info)), () => ended("other"));
+	}
+
+	#logListener(outcome: "succeeded" | "failed" | "unknown", reason?: NetworkEventReason): void {
+		const failed = outcome !== "succeeded";
+		logApplicationEvent({
+			event: "network.connection", kind: "lifecycle", level: failed ? "warn" : "info", outcome, reason,
+			current: failed ? "error" : reason === undefined ? "open" : "closed", ownerId: this.#currentIdentity()?.key.keyId,
+		});
+	}
+
+	#logViewerRefused(runtime: DestinationRuntime, reason: NetworkEventReason): void {
+		const route = this.#routed.get(runtime.id);
+		const retrying = route?.runtime === runtime && this.#routeRetries.has(route.route);
+		logApplicationEvent({
+			event: "network.roster", level: retrying ? "debug" : "warn", outcome: "failed", reason, ...this.#rosterIds(runtime),
+		});
+	}
+
+	/** Call before the roster or its route changes. Another current route keeps the owner current. */
+	#noteRosterLost(runtime: DestinationRuntime, reason: NetworkEventReason): void {
+		const ids = this.#rosterIds(runtime);
+		const ownerId = ids.ownerId;
+		if (ownerId === undefined) return;
+		const earlier = this.#interruptions.get(ownerId);
+		if (earlier) {
+			// Only a refresh that failed turns into a different, reportable interruption.
+			if (earlier.reason !== "refresh" || reason === "refresh") return;
+		} else if (runtime.roster.state !== "current") return;
+		const others = [...this.#runtime.values(), ...[...this.#routed.values()].map((entry) => entry.runtime)];
+		const replacement = others.find((other) => other !== runtime && other.roster.state === "current"
+			&& this.#rosterIds(other).ownerId === ownerId);
+		if (replacement) {
+			const next = this.#rosterIds(replacement);
+			logApplicationEvent({
+				event: "network.route", outcome: "changed", reason: "route-change", ...next,
+				previous: ids.relayId ? "relay" : "direct", current: next.relayId ? "relay" : "direct",
+			});
+			return;
+		}
+		const interruption = { id: earlier?.id ?? randomUUID(), since: earlier?.since ?? performance.now(), reason };
+		if (!earlier && this.#interruptions.size >= MAX_PEER_DESTINATIONS) {
+			this.#interruptions.delete(this.#interruptions.keys().next().value as string);
+		}
+		this.#interruptions.set(ownerId, interruption);
+		logApplicationEvent({
+			event: "network.stale", ...ids, correlationId: interruption.id, previous: "fresh", current: "stale", reason,
+			level: reason === "refresh" ? "debug" : reason === "user" || reason === "shutdown" ? "info" : "warn",
+			entries: runtime.roster.rows?.length,
+		});
+	}
+
+	#noteRosterCurrent(runtime: DestinationRuntime, revision: number | null): void {
+		const ids = this.#rosterIds(runtime);
+		const interruption = this.#interruptions.get(ids.ownerId ?? "");
+		if (ids.ownerId === undefined || !interruption) return;
+		this.#interruptions.delete(ids.ownerId);
+		logApplicationEvent({
+			event: "network.recovery", ...ids, correlationId: interruption.id, outcome: "recovered",
+			level: interruption.reason === "refresh" ? "debug" : "info", previous: "stale", current: "fresh",
+			reason: interruption.reason, durationMs: performance.now() - interruption.since,
+			revision: revision ?? undefined, entries: runtime.roster.rows?.length,
+		});
 	}
 
 	// --------------------------------------------------------------- commands
@@ -7036,6 +7262,7 @@ class OwnedPeerCoordinator implements
 		// An explicit Connect overrides an automatic attempt that is still in
 		// flight; a second explicit attempt is ignored rather than interleaved.
 		if (runtime.mode === "auto") {
+			this.#logActivityEnded(runtime, "superseded");
 			runtime.epoch += 1;
 			const abort = runtime.abort;
 			runtime.abort = null;
@@ -7048,6 +7275,7 @@ class OwnedPeerCoordinator implements
 			runtime.message = null;
 		}
 		runtime.autoAttempts = 0;
+		runtime.failureReason = null;
 		if (destination.reconnectSuppressed || this.#suppressionOverride.has(hostId)) {
 			const preferences = this.#preferences;
 			if (preferences !== null) {
@@ -7502,6 +7730,7 @@ class OwnedPeerCoordinator implements
 		for (const entry of [...this.#consents.values()]) entry.release();
 		this.#consents.clear();
 		for (const runtime of this.#runtime.values()) {
+			this.#logActivityEnded(runtime, "storage");
 			if (runtime.retryTimer !== null) {
 				runtime.retryTimer.cancel();
 				runtime.retryTimer = null;

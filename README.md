@@ -64,8 +64,10 @@ told.
 - **Session host sidebar** — manage multiple independent native Pi sessions from
   one terminal's left sidebar roster, each row an ordinary native Pi session
   that carries the review gate with its own workspace, conversation, and
-  lifecycle. Sidebar Settings groups themes, Network, and Host shortcuts;
-  application-owned themes use Pi's own built-in Dark/Light foreground colours
+  lifecycle. Sidebar Settings groups themes, Network, Host shortcuts, and
+  [Logging](docs/session-host-alpha.md#host-application-log). A rotating local
+  JSON Lines log records operational events without prompts or conversation text.
+  Application-owned themes use Pi's own built-in Dark/Light foreground colours
   and apply live, independently of the sessions' own themes, over the terminal's
   default background. Status colors distinguish agent state and pending input,
   background activity counts read hotter as a session's intended work grows

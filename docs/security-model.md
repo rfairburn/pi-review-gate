@@ -77,6 +77,15 @@ connection/resource-exhaustion risk. The named pipe is not encrypted; token
 authentication does not protect traffic from interception, and neither transport
 claims confidentiality in transit.
 
+A compatible broker advertises a separate `application_event` frame for the
+[host application log](session-host-alpha.md#host-application-log). It is
+one-way diagnostic metadata on the current authenticated Pi connection. The
+host supplies the row identity and accepts only known event families, fixed
+labels, numeric observations and opaque identifiers. These observations are
+not proof of delivery, do not advance status sequences and never authorize
+operations. They are not published to peers. A child that can speak the
+protocol can misreport its own activity; the log is not an audit boundary.
+
 Status snapshots still exclude tool arguments, prompts, question text,
 transcripts, and credentials. The bounded native current-file path is
 authenticated deletion-guard metadata; it is not copied into sidebar display,

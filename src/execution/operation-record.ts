@@ -152,9 +152,10 @@ export interface OperationRecord {
   worktreeRoot: string;
   effectiveCwd: string;
   /**
-   * #1332: saved before the worktree is recreated from the checkpoint or
-   * removed (#1349), and cleared only once it holds the checkpoint or is gone.
-   * While set, the folder may lack checkpointed work and is never used as it is.
+   * #1332: saved before the worktree is recreated from the checkpoint and
+   * cleared only once it holds the checkpoint. While set, the folder may lack
+   * checkpointed work and is never used as it is. Also set when the record is
+   * read beside the file of an unfinished removal (#1349).
    */
   incompleteWorktree?: {
     startedAt: string;
@@ -450,8 +451,8 @@ export function markUnconfirmedCleanup(incident: ExecutionIncident, error: unkno
 
 const operationWriteTails = new Map<string, Promise<void>>();
 
-export async function writeOperationRecord(record: OperationRecord, options: { keepRevision?: boolean } = {}): Promise<void> {
-  if (!options.keepRevision) record.revision += 1;
+export async function writeOperationRecord(record: OperationRecord): Promise<void> {
+  record.revision += 1;
   record.updatedAt = new Date().toISOString();
   const path = operationRecordPath(record.artifactDir);
   const body = `${JSON.stringify(record, null, 2)}\n`;
@@ -475,6 +476,13 @@ export async function readOperationRecord(path: string): Promise<OperationRecord
   record.instructions ??= [];
   record.nextInstructionSequence ??= record.instructions.length + 1;
   normalizeExecutorToolCatalog(record);
+  if (!record.incompleteWorktree) {
+    const removal = await lstat(worktreeRemovalPath(record)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (removal) record.incompleteWorktree = { startedAt: removal.mtime.toISOString() };
+  }
   return record;
 }
 
@@ -510,6 +518,15 @@ function isOperationRecord(value: unknown): value is OperationRecord {
  */
 export function worktreeGitMarkerPath(record: Pick<OperationRecord, "artifactDir">): string {
   return join(record.artifactDir, "worktree-git-running.txt");
+}
+
+/**
+ * #1349: exists from before a worktree removal until the folder is gone or known
+ * to have lost nothing. A removal never touches the operation record: a save of
+ * it may still be stuck, and its bundles were already handed out.
+ */
+export function worktreeRemovalPath(record: Pick<OperationRecord, "artifactDir">): string {
+  return join(record.artifactDir, "worktree-removal-unfinished.txt");
 }
 
 /** #1332: nothing may be created in, or removed from, a folder that Git may still be writing. */

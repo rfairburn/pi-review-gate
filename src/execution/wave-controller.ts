@@ -43,7 +43,7 @@ import { planWaveLanding, executeWaveLanding } from "./wave-landing";
 import type { ExecutorLiveControl, SubtaskProgressUpdate } from "./types";
 import type { SubtaskReviewReport } from "../review-report";
 import { SerialWriter } from "./serial-writer";
-import { operationRecordPath, readOperationRecord, type ExecutionIncident, type OperationDiagnostics, type ReattachmentBundle, type RecoveryCheckpoint } from "./operation-record";
+import type { ExecutionIncident, OperationDiagnostics, ReattachmentBundle, RecoveryCheckpoint } from "./operation-record";
 import { ExecutorPoolScheduler, type ExecutorPoolLease } from "./executor-pool";
 import { acquireWaveOwner, heartbeatWaveOwner, releaseWaveOwner } from "./wave-owner";
 import { sourceMutationCoordinator } from "./source-mutation-lease";
@@ -636,13 +636,7 @@ async function cleanupWorktree(
   try {
     const clean = await isWorktreeClean(worktreeRoot);
     if (clean) {
-      // A task that never saved its record cannot be continued.
-      const record = artifactDir === undefined ? undefined
-        : await readOperationRecord(operationRecordPath(artifactDir)).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-          return undefined;
-        });
-      await (record ? removeTaskWorktree(record, repoPath) : removeWorktree(worktreeRoot, repoPath));
+      await (artifactDir ? removeTaskWorktree({ worktreeRoot, artifactDir }, repoPath) : removeWorktree(worktreeRoot, repoPath));
     }
     // If not clean, preserve for diagnosis.
   } catch (error) {

@@ -10,10 +10,10 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, type ChildProcessByStdio, type PromiseWithChild } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { access, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { settleWritingChild } from "../src/capture";
@@ -400,22 +400,26 @@ test("#1349 an unfinished worktree is neither continued in place nor turned into
   assert.equal((await landedFiles(cwd)).length, 2);
 });
 
-/** Make the `nth` worktree removal fail after it has deleted some of the folder, as a killed Git or a busy Windows folder does. */
-function failRemovalPartway(t: TestContext, nth: number, isDeleted: (name: string) => boolean): () => void {
+/** Run `action` when the `nth` task worktree removal starts; what it returns replaces the folder given to Git. */
+function whenRemovalStarts(t: TestContext, nth: number, action: (folder: string) => string | void): () => void {
   let seen = 0;
   const prototype = ChildProcess.prototype as unknown as { spawn(options: { args?: string[] }): unknown };
   const spawn = prototype.spawn;
   t.mock.method(prototype, "spawn", function (this: ChildProcess, options: { args?: string[] }) {
     const args = options.args ?? [];
     if (args.includes("worktree") && args.includes("remove") && /[\\/]workers[\\/]/.test(args.at(-1)!) && ++seen === nth) {
-      const folder = args.at(-1)!;
-      for (const name of readdirSync(folder)) if (isDeleted(name)) rmSync(join(folder, name), { recursive: true });
-      options.args = [...args.slice(0, -1), join(folder, "missing")];
+      options.args = [...args.slice(0, -1), action(args.at(-1)!) ?? args.at(-1)!];
     }
     return spawn.call(this, options);
   });
   return () => assert.ok(seen >= nth, "the removal ran");
 }
+
+/** Make a removal fail after it has deleted some of the folder, as a killed Git or a busy Windows folder does. */
+const failRemovalPartway = (t: TestContext, nth: number, isDeleted: (name: string) => boolean) => whenRemovalStarts(t, nth, (folder) => {
+  for (const name of readdirSync(folder)) if (isDeleted(name)) rmSync(join(folder, name), { recursive: true });
+  return join(folder, "missing");
+});
 
 for (const after of ["wave", "continuation"] as const) {
   for (const [left, isDeleted] of [
@@ -459,6 +463,32 @@ test("#1349 a finished removal leaves no marker and keeps the task's returned bu
   await assert.rejects(access(gitMarker(left)), { code: "ENOENT" });
   assert.equal(left.incompleteWorktree, undefined);
   assert.equal(wave.taskResults[0]!.bundle!.expectedRevision, left.revision);
+});
+
+test("#1349 a worktree that Git refused to remove keeps the file that made it refuse", async (t) => {
+  const removalRan = whenRemovalStarts(t, 1, (folder) => writeFileSync(join(folder, "added-late.txt"), "late"));
+  const { cwd, record, next } = await landedWave(t);
+  removalRan();
+  const left = await record();
+  await access(join(left.worktreeRoot, "added-late.txt"));
+  assert.equal(left.incompleteWorktree, undefined, "a folder that lost nothing is used as it is");
+  await assert.rejects(access(gitMarker(left)), { code: "ENOENT" });
+  assert.equal((await next("again")).landing?.status, "landed");
+  assert.ok((await landedFiles(cwd)).includes("added-late.txt"));
+});
+
+test("#1349 a task record saved while its worktree is removed is not overwritten", async (t) => {
+  const removalRan = whenRemovalStarts(t, 1, (folder) => {
+    // A save that was stuck until now, such as an executor whose stop was never confirmed.
+    const path = join(folder, "..", "..", "artifacts", basename(folder), "operation.json");
+    const saved = JSON.parse(readFileSync(path, "utf8")) as { revision: number; state: string };
+    writeFileSync(path, JSON.stringify({ ...saved, revision: saved.revision + 2, state: "failed_critical" }));
+  });
+  const { wave, record } = await landedWave(t);
+  removalRan();
+  const left = await record();
+  assert.equal(left.state, "failed_critical");
+  assert.equal(left.revision, wave.taskResults[0]!.bundle!.expectedRevision + 2);
 });
 
 test("a continuation holds the source lease until its landing has finished", async (t) => {

@@ -30,6 +30,7 @@ import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import {
   incompleteWorktreeRefusal,
   worktreeGitMarkerPath,
+  worktreeRemovalPath,
   createReattachmentBundle,
   createIncident,
   markUnconfirmedCleanup,
@@ -928,6 +929,7 @@ async function ensureRecoveryWorktree(
     throw error;
   }
   await fs.rm(gitMarker, { force: true });
+  await fs.rm(worktreeRemovalPath(record), { force: true });
   delete record.incompleteWorktree;
   record.worktreeRoot = worktree.worktreeRoot;
   record.effectiveCwd = worktree.effectiveCwd;

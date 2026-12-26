@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { settleWritingChild } from "../capture";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
-import { type OperationRecord, worktreeGitMarkerPath, writeOperationRecord } from "./operation-record";
+import { worktreeGitMarkerPath, worktreeRemovalPath } from "./operation-record";
 import { WaveCaptureResult } from "./wave-repository";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 
@@ -561,25 +561,39 @@ export async function removeWorktree(
 
 /**
  * #1349: remove a task's worktree so that a removal that stops partway is never
- * mistaken for a retained worktree. The record keeps its revision, because
- * bundles for it were already handed out.
+ * mistaken for a retained worktree.
  */
-export async function removeTaskWorktree(record: OperationRecord, repoPath: string): Promise<void> {
-  const gitMarker = worktreeGitMarkerPath(record);
+export async function removeTaskWorktree(task: { worktreeRoot: string; artifactDir: string }, repoPath: string): Promise<void> {
+  const { worktreeRoot } = task;
+  const removal = worktreeRemovalPath(task);
+  const gitMarker = worktreeGitMarkerPath(task);
   try {
-    await removeWorktree(record.worktreeRoot, repoPath, async () => {
-      record.incompleteWorktree = { startedAt: new Date().toISOString() };
-      await writeOperationRecord(record, { keepRevision: true });
-      await fs.writeFile(gitMarker, `Git may still be using ${record.worktreeRoot}. Delete this file only when no Git process uses that folder.\n`);
+    await removeWorktree(worktreeRoot, repoPath, async () => {
+      await fs.mkdir(task.artifactDir, { recursive: true });
+      await fs.writeFile(removal, `Removing ${worktreeRoot} did not finish, so files may be missing from it.\n`);
+      await fs.writeFile(gitMarker, `Git may still be using ${worktreeRoot}. Delete this file only when no Git process uses that folder.\n`);
     });
   } catch (error) {
-    // If the marker stays, the folder stays refused, which is safe.
-    if (!isCleanupUnconfirmed(error)) await fs.rm(gitMarker, { force: true }).catch(() => undefined);
+    if (isCleanupUnconfirmed(error)) throw error;
+    // Git refuses, for example, a file that has just appeared. Such a folder is
+    // kept and used as it is. If a file here stays, the folder is only refused.
+    if (await lostNoFiles(worktreeRoot)) await fs.rm(removal, { force: true }).catch(() => undefined);
+    await fs.rm(gitMarker, { force: true }).catch(() => undefined);
     throw error;
   }
   await fs.rm(gitMarker, { force: true });
-  delete record.incompleteWorktree;
-  await writeOperationRecord(record, { keepRevision: true });
+  await fs.rm(removal, { force: true });
+}
+
+/** Whether a worktree that was clean before its removal failed still has its Git link and every tracked file. */
+async function lostNoFiles(worktreeRoot: string): Promise<boolean> {
+  try {
+    await fs.lstat(join(worktreeRoot, ".git"));
+    return await gitOut(["ls-files", "--deleted"], worktreeRoot) === "";
+  } catch (error) {
+    ignoreConfirmedFailure(error);
+    return false;
+  }
 }
 
 // ── ref pinning ──────────────────────────────────────────────────────────────

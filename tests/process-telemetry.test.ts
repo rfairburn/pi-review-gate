@@ -284,6 +284,9 @@ test("a second termination attempt after the tree already ended keeps the settle
   assert.equal(result.terminationError, undefined);
   assert.equal(result.processSettlement, "confirmed");
   assert.ok(descendant > 0);
+  // POSIX keeps a killed orphan's PID until init reaps it.
+  const gone = () => { try { process.kill(descendant, 0); return false; } catch { return true; } };
+  for (const deadline = Date.now() + 10_000; !gone() && Date.now() < deadline;) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.throws(() => process.kill(descendant, 0), { code: "ESRCH" }, "the descendant ended with its tree");
 });
 

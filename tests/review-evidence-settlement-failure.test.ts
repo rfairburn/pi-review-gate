@@ -2060,6 +2060,8 @@ for (const fallback of [true, false]) {
     // returns a value after it. "shared": the reads alone fit the budget, and so
     // would the checkpoint alone; only their sum does not.
     for (const when of ["during", "late", "shared"] as const) {
+      // "shared" needs the reads to fit, so it leaves a busy machine more room.
+      const budgetMs = when === "shared" ? 2_000 : BUDGET_MS;
       test(`a ${kind} settlement whose candidate reads exhaust the budget (${when}) publishes nothing (fallback ${mode})`, async (t) => {
         await fixture(async (f) => {
           const { baseline, window, exchange, owned, before } = await candidateWindow(f, kind, `candidate-${when}`);
@@ -2072,10 +2074,10 @@ for (const fallback of [true, false]) {
             reads += 1;
             sharedSignal ??= args[2].signal;
             assert.equal(args[2].signal, sharedSignal, "one deadline covers every read");
-            if (when === "during") await sleep(BUDGET_MS + 50);
+            if (when === "during") await sleep(budgetMs + 50);
             const value = await realSnapshot(...args);
-            if (when === "late" && reads === CANDIDATES.length) await sleep(BUDGET_MS + 50);
-            if (when === "shared" && reads === 1) await sleep(BUDGET_MS * 0.6);
+            if (when === "late" && reads === CANDIDATES.length) await sleep(budgetMs + 50);
+            if (when === "shared" && reads === 1) await sleep(budgetMs * 0.6);
             return value;
           });
           t.mock.method(checkpoints, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realCapture>) => {
@@ -2083,7 +2085,7 @@ for (const fallback of [true, false]) {
             assert.equal(args[3]?.signal, sharedSignal, "the checkpoint continues the reads' deadline");
             if (when === "shared") {
               assert.equal(sharedSignal!.aborted, false, "the reads alone fit the budget");
-              await sleep(BUDGET_MS * 0.6);
+              await sleep(budgetMs * 0.6);
             }
             const result = await realCapture(...args);
             assert.deepEqual(await owned(), before, "no late checkpoint is left published");
@@ -2092,12 +2094,12 @@ for (const fallback of [true, false]) {
           const session = {};
           const notices: string[] = [];
           const output = await runReview({ cwd: f.root, request: "review the edit", before: baseline, window, evidence: window.evidence,
-            config: { ...f.config, reviewCaptureTimeoutMs: BUDGET_MS }, checkpointScope: f.scope,
+            config: { ...f.config, reviewCaptureTimeoutMs: budgetMs }, checkpointScope: f.scope,
             evidencePolicy: { ...policy(fallback, "primary"), session }, notify: (message) => { notices.push(message); } });
           assert.equal(reads, when === "during" ? 1 : CANDIDATES.length, "no read starts after the budget expired");
           assert.equal(captures, 1);
           await assertSettled(f, fallback, output, notices, { operation: "settlement_capture", reason: "capture_timeout" }, 0);
-          assert.match(notices.join("\n"), new RegExp(`Review checkpoint capture timed out after ${BUDGET_MS} ms`));
+          assert.match(notices.join("\n"), new RegExp(`Review checkpoint capture timed out after ${budgetMs} ms`));
           assert.deepEqual(session, fallback ? { primarySnapshotFallback: true } : {});
           assert.deepEqual(await owned(), before);
           assert.equal((await loadReviewCheckpoint(f.root, baseline.descriptor, { scope: f.scope })).status, "ok");

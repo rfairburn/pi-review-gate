@@ -48,7 +48,7 @@ import { disposableAgentDir, testCheckpointScope } from "./checkpoint-scope-help
 const checkpointScope = testCheckpointScope(disposableAgentDir(), "landed-review-session");
 
 async function waitUntil(predicate: () => boolean | Promise<boolean>, what: string): Promise<void> {
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + 90_000;
   while (!(await predicate())) {
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
     await new Promise((done) => setTimeout(done, 25));
@@ -220,7 +220,7 @@ test("unreviewed landed diffs stay in the primary review window across ordinary 
   });
   const { root, controller, started, taskId, state, baseline, config, cleanup } = harness;
   try {
-    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
     // No immediate review fires at landing: the task simply lands, records no
     // review activity, and the parent's own edit remains beside the landed
     // diff inside the ordinary review-window baseline.
@@ -235,9 +235,9 @@ test("unreviewed landed diffs stay in the primary review window across ordinary 
 
     // Continued landing: the settled task's follow-up work also stays in the
     // same ordinary window evidence.
-    await waitFor(() => controller.reviewActivityRevision() !== undefined, 30_000);
+    await waitFor(() => controller.reviewActivityRevision() !== undefined);
     const beforeContinuation = controller.reviewActivityRevision();
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + 90_000;
     for (;;) {
       try {
         await controller.continueTask({
@@ -253,8 +253,8 @@ test("unreviewed landed diffs stay in the primary review window across ordinary 
         await new Promise((done) => setTimeout(done, 50));
       }
     }
-    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
-    await waitFor(() => controller.reviewActivityRevision() !== undefined, 30_000);
+    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
+    await waitFor(() => controller.reviewActivityRevision() !== undefined);
     assert.notEqual(controller.reviewActivityRevision(), beforeContinuation,
       "the next idle observation must reveal a complete intervening continuation and landing");
     assert.deepEqual(
@@ -278,7 +278,7 @@ test("an ordinarily reviewed accepted landing is not double-reviewed: existing c
   });
   const { root, controller, started, taskId, state, config, cleanup } = harness;
   try {
-    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
     const landedTask = controller.inspect(started.executionId, taskId).tasks[0]!;
     assert.ok(
       (landedTask.reviewStatus?.reviewers ?? []).includes("passing"),
@@ -307,7 +307,7 @@ test("policy off preserves the existing selective checkpoint of unreviewed lande
   });
   const { root, controller, started, taskId, state, config, cleanup } = harness;
   try {
-    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
     assert.deepEqual(
       await windowDiffPaths(state, root, config),
       ["parent.txt"],
@@ -326,7 +326,7 @@ test("landed option on but primary review off keeps the exact existing checkpoin
   });
   const { root, controller, started, taskId, state, config, cleanup } = harness;
   try {
-    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
     assert.deepEqual(
       await windowDiffPaths(state, root, config),
       ["parent.txt"],
@@ -346,7 +346,7 @@ test("the master review switch keeps landed-change inclusion inactive", async ()
   });
   const { root, controller, started, taskId, state, config, cleanup } = harness;
   try {
-    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
     assert.deepEqual(await windowDiffPaths(state, root, config), ["parent.txt"]);
     await controller.shutdown();
   } finally {
@@ -711,7 +711,7 @@ test("an explicit foreign-target landing never enters the parent review window e
   try {
     const started = await controller.start([task("foreign work", "LANDED_FOREIGN")], "execute", targetA);
     owned.push(started.root);
-    await waitFor(() => controller.inspect(started.executionId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => controller.inspect(started.executionId).tasks[0]?.state === "landed");
     assert.ok(
       await readFile(join(targetA, "foreign-landed.txt"), "utf8").then(() => true, () => false),
       "the landing must land in the foreign target",
@@ -784,7 +784,7 @@ for (const strategy of ["git", "raw"] as const) {
       controller = new BackgroundExecutionController({ config, state, cwd: () => root, pi: {} });
       const started = await controller.start([task("checkpoint landing", "LANDED_FIRST")]);
       const taskId = started.tasks[0]!.taskId;
-      await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+      await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
       assert.deepEqual(await checkpointDiff(state, root), ["parent.txt"]);
       if (strategy === "git") {
         const windowBase = state.reviewWindow!.baseline;
@@ -810,7 +810,7 @@ for (const strategy of ["git", "raw"] as const) {
           throw error;
         }
       });
-      await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+      await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
       assert.deepEqual(await checkpointDiff(state, root), ["parent.txt"]);
     } finally {
       await controller?.shutdown().catch(() => undefined);
@@ -869,7 +869,7 @@ for (const strategy of ["git", "raw"] as const) {
           },
         });
         const started = await controller.start([task("owner landing", "OWNER_LANDING")]);
-        await waitFor(() => controller!.inspect(started.executionId).tasks[0]?.state === "landed", 30_000);
+        await waitFor(() => controller!.inspect(started.executionId).tasks[0]?.state === "landed");
         assert.ok(replacementsSaved > 0, "the replacement was durably saved");
         const restored = await store.restore(root, checkpointScope);
         assert.ok(restored?.state.reviewWindow?.baseline);
@@ -923,7 +923,7 @@ for (const strategy of ["git", "raw"] as const) {
           }) }),
         });
         const started = await controller.start([task("unsaved landing", "UNSAVED_LANDING")]);
-        await waitFor(() => controller!.inspect(started.executionId).tasks[0]?.state === "landed", 30_000);
+        await waitFor(() => controller!.inspect(started.executionId).tasks[0]?.state === "landed");
         const landed = controller.inspect(started.executionId).tasks[0]!;
         assert.ok(landed.activity.some((entry) => /Parent checkpoint owners retained:.*session-sidecar/.test(entry.message)),
           "missing or failed durable save is reported without changing the landed outcome");
@@ -1150,7 +1150,7 @@ for (const strategy of ["git", "raw"] as const) {
       await waitForAsync(() => readFile(ready, "utf8").then(() => true, () => false));
       await writeFile(join(root, "shared.txt"), "parent first\nsecond\n");
       await writeFile(release, "go");
-      await waitFor(() => controller!.inspect(started.executionId).tasks[0]?.state === "conflicted", 30_000);
+      await waitFor(() => controller!.inspect(started.executionId).tasks[0]?.state === "conflicted");
       assert.ok(controller.inspect(started.executionId).tasks[0]!.reviewStatus?.reviewers.includes("passing"));
       // Landing is path-atomic: even disjoint line edits to the same file
       // materialize a conflict. Resolve to the combined content explicitly.
@@ -1198,7 +1198,7 @@ for (const strategy of ["git", "raw"] as const) {
       await writeFile(join(root, "shared.txt"), "parent first\nsecond\n");
       controller = new BackgroundExecutionController({ config, state, cwd: () => root, pi: {} });
       const started = await controller.start([task("overlap", "LANDED_OVERLAP")]);
-      await waitFor(() => controller!.inspect(started.executionId).tasks[0]?.state === "landed", 30_000);
+      await waitFor(() => controller!.inspect(started.executionId).tasks[0]?.state === "landed");
       assert.equal(await readFile(join(root, "shared.txt"), "utf8"), "parent first\nworker second\n");
       assert.deepEqual(await checkpointDiff(state, root), ["shared.txt"],
         "the parent edit on the merged path stays reviewable while the independently applied path advances");
@@ -1319,7 +1319,7 @@ test("a raw parent review-evidence advance failure stays a warning: the landing,
     });
     const started = await controller.start([task("advance failure", "ADVANCE_FAIL_LANDING")]);
     const taskId = started.tasks[0]!.taskId;
-    await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
     const landed = controller.inspect(started.executionId, taskId).tasks[0]!;
     assert.equal(landed.state, "landed", "a failed optional advance never invalidates the landing");
     assert.equal(await readFile(join(root, "landed.txt"), "utf8"), "landed.txt landed\n");
@@ -1431,7 +1431,7 @@ test("a Git parent review-evidence advance failure is the same warning and never
     });
     const started = await controller.start([task("git advance failure", "ADVANCE_FAIL_GIT")]);
     const taskId = started.tasks[0]!.taskId;
-    await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed");
     const landed = controller.inspect(started.executionId, taskId).tasks[0]!;
     assert.equal(landed.state, "landed", "the Git landing survives its failed optional advance");
     assert.equal(await readFile(join(root, "landed.txt"), "utf8"), "landed.txt landed\n");

@@ -145,7 +145,10 @@ function expandFilesGlob(projectRoot, entry) {
 function verifyTarball({ tarballPath, extractDir }) {
   fs.rmSync(extractDir, { recursive: true, force: true });
   fs.mkdirSync(extractDir, { recursive: true });
-  execFileSync("tar", ["-xzf", tarballPath, "-C", extractDir, "--strip-components", "1"], { stdio: "pipe" });
+  // No paths in the arguments: GNU tar on Windows reads "C:" as a remote host.
+  execFileSync("tar", ["-xzf", "-", "--strip-components", "1"], {
+    cwd: extractDir, input: fs.readFileSync(tarballPath), stdio: "pipe",
+  });
   const entries = [];
   const stack = [extractDir];
   while (stack.length > 0) {
@@ -220,7 +223,8 @@ function installSmokeChildEnv(baseEnv) {
   return childEnv;
 }
 
-const INSTALL_SMOKE_TIMEOUT_MS = 180_000;
+// A cold npm install takes nearly three minutes on a busy Windows machine.
+const INSTALL_SMOKE_TIMEOUT_MS = 600_000;
 const DOCS_CHECK_TIMEOUT_MS = 60_000;
 const ENTRY_POINT_TIMEOUT_MS = 60_000;
 const ENTRY_POINT_MAX_BUFFER = 1024 * 1024;

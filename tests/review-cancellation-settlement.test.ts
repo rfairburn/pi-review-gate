@@ -235,7 +235,8 @@ for (const path of ["automatic", "review-now", "ask-reviewer", "ask-reviewer-int
         await pending?.catch(() => {});
         await coordinator?.shutdownReview();
         if (bundleDir) await rm(bundleDir, { recursive: true, force: true });
-        await rm(root, { recursive: true, force: true });
+        // Windows can hold an exited reviewer's folder a moment longer.
+        await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       }
     });
   }

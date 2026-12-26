@@ -78,7 +78,7 @@ test("tarball verification rejects unexpected and secret-shaped contents", () =>
         name.endsWith(".md") ? "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n" : "placeholder",
       );
       rmSync(tarball, { force: true });
-      execFileSync("tar", ["-czf", tarball, "-C", stage, "."]);
+      execFileSync("tar", ["-czf", "../bad.tgz", "."], { cwd: stage });
       rmSync(join(stage, name), { force: true });
       assert.throws(() => packaging.verifyTarball({ tarballPath: tarball, extractDir: join(scratch, "extract") }), pattern);
     }
@@ -485,7 +485,7 @@ test("every install-smoke subprocess invocation uses the token-stripped environm
   );
 });
 
-test("the real staged tarball packs, verifies, installs, and exposes the dev version and entry points", { timeout: 300_000 }, () => {
+test("the real staged tarball packs, verifies, installs, and exposes the dev version and entry points", { timeout: 900_000 }, () => {
   // Snapshot the live dist BEFORE staging: the build must neither create nor
   // modify it, whether or not a dist already exists in the checkout.
   const distSnapshot = snapshotTree(join(ROOT, "dist"));

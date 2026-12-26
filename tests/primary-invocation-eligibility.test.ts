@@ -14,7 +14,7 @@
 // (`review.evidence.primaryToolOnly: true`) and Tools + workspace changes.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -218,7 +218,8 @@ for (const mode of MODES) {
   });
 
   test(`#754 Primary ${mode.label}: cd && checks the changed directory and keeps outside writes eligible`, async () => {
-    const root = await mkdtemp(join(tmpdir(), "prg-754-cd-"));
+    // One spelling throughout: a Windows temp folder can be an 8.3 short name.
+    const root = await realpath(await mkdtemp(join(tmpdir(), "prg-754-cd-")));
     let s: Session | undefined;
     try {
       s = await primarySession(root, mode);
@@ -227,7 +228,9 @@ for (const mode of MODES) {
         () => writeFile(join(s!.ws, directory, "index.ts"), "updated\n"));
       await s.respond(() => redirect("src"));
       assert.equal(await s.reviews(), 2, "the unchanged root index.ts cannot hide a change in src");
-      assert.match(await s.prompt(2), evidenceCallLine("bash", join("src", "index.ts"), " risks=shell_redirection:"));
+      // A captured change is named as the patch names it, with "/" on every platform.
+      const changed = mode.primaryToolOnly ? join("src", "index.ts") : "src/index.ts";
+      assert.match(await s.prompt(2), evidenceCallLine("bash", changed, " risks=shell_redirection:"));
       await writeFile(join(s.outside, "index.ts"), "updated\n");
       await s.respond(() => redirect("../outside"));
       assert.equal(await s.reviews(), 3, "an outside write needs no content change");

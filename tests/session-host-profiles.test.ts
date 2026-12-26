@@ -1649,8 +1649,12 @@ test("FIFO config pathnames are rejected without blocking via the nonblocking bo
     mkdirSync(profile);
     // The required review-gate.json pathname itself is the FIFO fixture: no
     // regular file is pre-created at that path (mkfifo would fail otherwise).
+    // Windows has no FIFO files, and Git's mkfifo only pretends to make one. A
+    // folder is what can stand at that pathname there without being a file.
+    const windows = process.platform === "win32";
     try {
-      execFileSync("mkfifo", [join(profile, "review-gate.json")], { stdio: "ignore" });
+      if (windows) mkdirSync(join(profile, "review-gate.json"));
+      else execFileSync("mkfifo", [join(profile, "review-gate.json")], { stdio: "ignore" });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") {
@@ -1671,7 +1675,8 @@ test("FIFO config pathnames are rejected without blocking via the nonblocking bo
       join(profile, "review-gate.json"),
       "is not a regular file",
     );
-    assert.ok(fs.lstatSync(join(profile, "review-gate.json")).isFIFO());
+    const kept = fs.lstatSync(join(profile, "review-gate.json"));
+    assert.ok(windows ? kept.isDirectory() : kept.isFIFO());
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

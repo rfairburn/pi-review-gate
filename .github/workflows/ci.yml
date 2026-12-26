@@ -1176,7 +1176,38 @@ jobs:
           --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written before PreCompact, keeps it running until it settles$"
           --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written after PreCompact, keeps it running until it settles$"
           --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn$"
+          --test-name-pattern="^#1281 idle compaction under a new prompt id keeps the row idle$"
           dist-test/tests/session-host-native-status-integration.test.js
+      # #1283: these cases failed in the full native suite.
+      - name: Windows roster record that is not a file (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^a FIFO roster or ownership record is refused promptly instead of blocking the host$"
+          dist-test/tests/session-host-roster-store.test.js
+      # #1283: these cases failed in the full native suite.
+      - name: Windows changed-directory paths in review evidence (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^#754 Primary Tools only: cd && checks the changed directory and keeps outside writes eligible$"
+          --test-name-pattern="^#754 Primary Tools [+] workspace: cd && checks the changed directory and keeps outside writes eligible$"
+          dist-test/tests/primary-invocation-eligibility.test.js
+      # #1283: these cases failed in the full native suite.
+      - name: Windows release tarball verification (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^tarball verification rejects unexpected and secret-shaped contents$"
+          dist-test/tests/release-package.test.js
+      # #1283: these cases failed in the full native suite.
+      - name: Windows release artifact build (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^a failing install smoke prevents the artifact build from returning publishable assets$"
+          --test-name-pattern="^the production artifact build smoke-verifies the exact tarball before returning publishable assets$"
+          dist-test/tests/release-publish.test.js
       # #833: the error-row manager's owned-unexited-child refusal case runs
       # natively on this Windows runner. A throwing data-subscription wiring on
       # the already-spawned fake child leaves the row in error while it still
@@ -2510,6 +2541,7 @@ jobs:
           --test-name-pattern="^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$"
           --test-name-pattern="^initialization failure preserves a concurrently substituted config symlink$"
           --test-name-pattern="^prepare creates a private profile with the byte-exact zero-model default config$"
+          --test-name-pattern="^FIFO config pathnames "
           dist-test/tests/session-host-profiles.test.js
       # #833: the five profile alias-coverage fixtures run natively in this
       # scratch-wrapped invocation. The hardlink and directory-alias case

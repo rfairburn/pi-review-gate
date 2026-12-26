@@ -367,6 +367,9 @@ function landingConfig(script: string, policy: "off" | "reviewed" | "unreviewed"
       activeReviewers: reviewed ? [{ source: "external", id: "passing" }] : [],
       ...(policy === "off" ? {} : { reviewLandedChanges: true }),
     },
+    // An advance needs dozens of Git launches, which a busy machine can stretch
+    // past the five-second default. The limit itself has its own tests.
+    reviewCaptureTimeoutMs: 60_000,
     externalAgents: {
       "nested-landing": {
         adapter: "run-as-binary" as const,

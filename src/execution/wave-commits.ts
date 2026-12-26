@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { WaveCaptureResult } from "./wave-repository";
 import { settleReadOnlyChild } from "../capture";
-import { KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
+import { isCleanupUnconfirmed, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
 import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
@@ -18,6 +18,8 @@ import { readDetachedWorktreeFacts } from "./worktree-facts";
 export interface CandidateReviewPatch {
   /** Deterministic list of changed paths (NUL-safe Git output). */
   changedPaths: string[];
+  /** Git's status for each changed path. */
+  changedFiles: Array<{ path: string; status: "added" | "modified" | "deleted" }>;
   /** The review patch text (may be truncated). */
   patch: string;
   /** Whether the patch was truncated due to maxPatchBytes. */
@@ -982,6 +984,41 @@ export async function buildCandidateReviewPatch(
   );
 }
 
+/** Parse `git diff --raw -z --no-renames`: ":<modes> <ids> <status>" NUL path, per changed path. */
+function parseChangedFiles(output: string): CandidateReviewPatch["changedFiles"] {
+  const fields = output.split("\0").filter(Boolean);
+  const files: CandidateReviewPatch["changedFiles"] = [];
+  for (let index = 0; index < fields.length; index += 2) {
+    const status = fields[index]!.slice(fields[index]!.lastIndexOf(" ") + 1);
+    const path = fields[index + 1];
+    if (!fields[index]!.startsWith(":") || path === undefined) throw new Error("git diff returned a malformed changed-file record.");
+    files.push({ path, status: status === "A" ? "added" : status === "D" ? "deleted" : "modified" });
+  }
+  return files;
+}
+
+/**
+ * Paths Git treats as binary between two verified commits, or undefined when
+ * Git cannot say: a missing label never costs a review the patch it already has.
+ * This compares file contents, so it has its own budget and runs only for a
+ * review without a snapshot comparison (#1286).
+ */
+export async function listCandidateBinaryPaths(
+  repoPath: string, baseCommit: string, candidateCommit: string, budget: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<Set<string> | undefined> {
+  try {
+    const output = await withReviewEvidenceDeadline(budget.timeoutMs, budget.signal,
+      (signal) => gitOutBuffer(["diff", "--numstat", "-z", "--no-renames", baseCommit, candidateCommit], repoPath, signal),
+      (timeout) => new CandidateReviewPatchAcquisitionFailure("candidate_changed_paths", "capture_timeout", timeout));
+    return new Set(output.split("\0").filter((record) => record.startsWith("-\t-\t")).map((record) => record.slice(4)));
+  } catch (error) {
+    // A Git child that may still be running is never hidden.
+    if (isCleanupUnconfirmed(error)) throw error;
+    budget.signal?.throwIfAborted();
+    return undefined;
+  }
+}
+
 async function acquireCandidateReviewPatch(
   repoPath: string,
   baseCommit: string,
@@ -991,8 +1028,8 @@ async function acquireCandidateReviewPatch(
 ): Promise<CandidateReviewPatch> {
   // Obtain deterministic changed paths with NUL-safe Git output.
   // Use --no-renames to match the review patch behavior.
-  const rawPaths = await gitOutBuffer(
-    ["diff", "--name-only", "-z", "--no-renames", baseCommit, candidateCommit],
+  const listed = await gitOutBuffer(
+    ["diff", "--raw", "-z", "--no-renames", baseCommit, candidateCommit],
     repoPath,
     signal,
   ).catch((error: unknown) => {
@@ -1007,10 +1044,8 @@ async function acquireCandidateReviewPatch(
     }
     throw error;
   });
-  const changedPaths = rawPaths
-    .split("\0")
-    .filter(Boolean)
-    .sort();
+  const changedFiles = parseChangedFiles(listed);
+  const changedPaths = changedFiles.map((file) => file.path).sort();
   checkReviewCaptureSignal(signal);
 
   // Build the diff using a streaming collector that bounds the retained patch
@@ -1026,6 +1061,7 @@ async function acquireCandidateReviewPatch(
   if (totalBytes <= maxPatchBytes) {
     return {
       changedPaths,
+      changedFiles,
       patch: fullDiff,
       truncated: false,
       omitted: [],
@@ -1043,6 +1079,7 @@ async function acquireCandidateReviewPatch(
 
   return {
     changedPaths,
+    changedFiles,
     patch: truncatedPatch,
     truncated: true,
     omitted,

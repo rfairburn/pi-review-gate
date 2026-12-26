@@ -199,7 +199,7 @@ const acquisitions: Array<{ name: string; word: string; acquire: (repo: Reposito
   { name: "workspace snapshot, gitlink index entry", word: "--stage", acquire: ({ root }, signal) => acquireReviewWorkspaceSnapshot(root, config, signal) },
   { name: "workspace snapshot, gitlink commit", word: "--show-toplevel", acquire: ({ root }, signal) => acquireReviewWorkspaceSnapshot(root, config, signal) },
   { name: "in-place baseline, repository probe", word: "--show-toplevel", acquire: ({ root }, signal) => createInPlaceBaseline(root, config, signal) },
-  { name: "candidate patch, changed paths", word: "--name-only", acquire: ({ root, parent, candidate }, signal) =>
+  { name: "candidate patch, changed paths", word: "--raw", acquire: ({ root, parent, candidate }, signal) =>
     buildCandidateReviewPatch(root, parent, candidate, 10_000, { timeoutMs: 1_000, signal }) },
   { name: "candidate patch, diff", word: "--binary", acquire: ({ root, parent, candidate }, signal) =>
     buildCandidateReviewPatch(root, parent, candidate, 10_000, { timeoutMs: 1_000, signal }) },

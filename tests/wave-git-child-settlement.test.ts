@@ -99,19 +99,24 @@ test("#1306 interrupted wave Git child: worktree creation has exited before its 
 /**
  * Kill the `nth` Git command matching `words` as Node's own time limit does,
  * with no abort, but let the kill have no effect and shorten the wait for the
- * exit. Returns the Git commands started after that.
+ * exit. However fast Git finishes, its exit is held back until that wait ends.
+ * Returns the Git commands started after that.
  */
 function stickWhenStarted(t: TestContext, words: string | RegExp, nth = 1): { later: string[]; closed: () => Promise<unknown> } {
   let stuck: ChildProcess | undefined;
   let seen = 0;
   const later: string[] = [];
+  let held: Array<() => void> | undefined = [];
+  const release = () => { const events = held ?? []; held = undefined; for (const emit of events) emit(); };
   const prototype = ChildProcess.prototype as unknown as { spawn(options: { args?: string[] }): unknown };
   const spawn = prototype.spawn, kill = ChildProcess.prototype.kill, timeout = globalThis.setTimeout;
   t.mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess, signal?: NodeJS.Signals) {
     return this === stuck ? true : kill.call(this, signal);
   });
   t.mock.method(globalThis, "setTimeout", ((run: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-    timeout(run, ms === 60_000 && run.toString().includes("killedChildUnconfirmed") ? 0 : ms, ...args)) as typeof setTimeout);
+    stuck !== undefined && ms === 60_000 && run.toString().includes("killedChildUnconfirmed")
+      ? timeout(() => { run(...args); setImmediate(release); }, 0)
+      : timeout(run, ms, ...args)) as typeof setTimeout);
   let closed: Promise<unknown> = Promise.resolve();
   t.mock.method(prototype, "spawn", function (this: ChildProcess, options: { args?: string[] }) {
     const command = (options.args ?? []).join(" ");
@@ -119,6 +124,12 @@ function stickWhenStarted(t: TestContext, words: string | RegExp, nth = 1): { la
     const result = spawn.call(this, options);
     if (stuck === undefined && (typeof words === "string" ? command.includes(words) : words.test(command)) && ++seen === nth) {
       stuck = this;
+      const emit = this.emit.bind(this) as (event: string, ...args: unknown[]) => boolean;
+      this.emit = ((event: string, ...args: unknown[]) => {
+        if (held === undefined || (event !== "exit" && event !== "close")) return emit(event, ...args);
+        held.push(() => emit(event, ...args));
+        return true;
+      }) as typeof this.emit;
       closed = new Promise((resolve) => this.once("close", resolve));
       queueMicrotask(() => this.kill("SIGTERM"));
     }

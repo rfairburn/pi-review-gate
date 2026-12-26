@@ -354,6 +354,13 @@ test("a newer inventory revision publishes newest rows with the asynchronous obs
     assert.deepEqual(projected.rows.map((row) => row.id), ["new-row"]);
     assert.equal(projected.hostObservation?.resources?.freeMemoryBytes, 1_000);
     assert.equal(calls, 1, "the pending revision uses the facts read for this transfer");
+    source.push([rowView("later-row")]);
+    for (let i = 0; i < 20 && h.viewer.projection.rows?.[0]?.id !== "later-row"; ++i) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.equal(h.viewer.projection.rows?.[0]?.id, "later-row");
+    assert.equal(calls, 1, "ordinary status pushes reuse this subscription's observation");
+    assert.equal(h.viewer.projection.hostObservation?.resources?.freeMemoryBytes, 1_000);
   } finally {
     await h.stop();
   }

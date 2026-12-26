@@ -478,6 +478,12 @@ image data. A lost projection is stale or unavailable, never idle or zero. A row
 the owner hosts as a native provider session projects the same bounded display
 facts, and an unobserved field stays unknown.
 
+When negotiated, direct and relayed roster subscriptions also share the
+owner's OS, native architecture, free RAM, CPU usage, and local volume mount
+paths or drive names with free space by default. These observations are
+untrusted display data, not instructions or grants. Discovery filters limit
+what reaches the model, not what the authorized roster viewer receives.
+
 A hosted child's `SessionSpawn` that names an exact discovered `host` travels on the
 same roster lane under the optional `roster-session-spawn-v1` capability. It
 requires the authenticated route and directional grants described above on
@@ -489,7 +495,7 @@ worker profile. The prompt crosses the authenticated channel as exact bounded
 fragments and is not projected into roster rows, status, or diagnostics. An
 uncertain outcome is `unknown` and never claims that no child exists. The
 read-only `SessionHosts` listing of reachable destination ids, their display
-labels, and observed kinds is descriptive only (a label is never identity
+labels, observed kinds and resource observations is descriptive only (a label is never identity
 or a selector, and optional messaging IDs convey no authority). It is not a grant, a pairing, or a
 launch receipt, and every spawn is validated again. The optional `roster-native-availability-v1` capability
 only describes whether an owner's native catalog came from a fresh launch probe; it

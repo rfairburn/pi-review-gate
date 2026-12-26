@@ -8804,6 +8804,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const confirmed: SessionHostsEntry[] = [];
     for (const observation of observations) {
       const host = (current.hosts ?? []).find((candidate) => candidate.id === observation.entry.id);
+      if (host?.discoveryRefreshing && host.roster.state !== "current") throw sessionHostsUnavailable();
       if (host === undefined || !sessionSpawnHostAddressable(controller, host)) continue;
       if (host.roster.hostRunId !== observation.hostRunId
         || pairedNativeIdentity(host) !== observation.nativeIdentity) throw sessionHostsUnavailable();
@@ -8864,7 +8865,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     }
     const current = readPeerSnapshotForDiscovery(coordinator);
     if (current.status === "loading") throw sessionHostsUnavailable();
-    const addressable = (current.hosts ?? []).filter((host) => sessionSpawnHostAddressable(controller, host));
+    const addressable = (current.hosts ?? []).filter((host) => sessionSpawnHostAddressable(controller, host)
+      || (host.state === "connected" && host.discoveryRefreshing && host.roster.state !== "current"));
     const entries = await Promise.all(addressable.map((host) => pairedHostKinds(coordinator, controller, host.id)));
     return Object.freeze(entries.filter((entry): entry is PairedHostObservation => entry !== undefined));
   }
@@ -8882,7 +8884,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const findHost = (): PeerUiHost | undefined =>
       (readPeerSnapshotForDiscovery(coordinator).hosts ?? []).find((candidate) => candidate.id === hostId);
     const before = findHost();
-    if (!sessionSpawnHostAddressable(controller, before)) return undefined;
+    // A concurrent inspection may have retired the old subscription. Join its
+    // resync rather than treating this temporary stale state as a gone host.
+    const joining = before?.discoveryRefreshing && before.roster.state !== "current";
+    if (!joining && !sessionSpawnHostAddressable(controller, before)) return undefined;
     const kinds = new Set<SessionBackend>(["pi"]);
     let observed: PeerUiHost | undefined = before;
     const native = before?.nativeCli;
@@ -8890,7 +8895,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     // native kinds; a configuration-only (legacy) catalog stays unverified and is
     // never listed as available.
     const probesNative = native?.supported === true && native.availability === "probed";
-    if (probesNative || before?.hostObservation !== undefined) {
+    if (joining || probesNative || before?.hostObservation !== undefined) {
       if (typeof controller.refreshNativeTargets !== "function") throw sessionHostsUnavailable();
       let refreshed: Awaited<ReturnType<NonNullable<PeerCreateController["refreshNativeTargets"]>>>;
       try {
@@ -8901,11 +8906,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       if (refreshed.kind === "not-sent" && refreshed.reason === "target-unavailable") return undefined;
       if (refreshed.kind !== "refreshed") throw sessionHostsUnavailable();
       const after = findHost();
+      if (after?.discoveryRefreshing && after.roster.state !== "current") throw sessionHostsUnavailable();
       if (!sessionSpawnHostAddressable(controller, after)) return undefined;
       if (after?.roster.hostRunId !== refreshed.hostRunId) throw sessionHostsUnavailable();
       const fresh = after.nativeCli;
-      if (probesNative) {
-        if (fresh?.supported !== true || fresh.availability !== "probed") throw sessionHostsUnavailable();
+      if (probesNative && (fresh?.supported !== true || fresh.availability !== "probed")) throw sessionHostsUnavailable();
+      if (fresh?.supported && fresh.availability === "probed") {
         for (const target of projectNativeCliNewSessionTargets(fresh.targets)) kinds.add(target.backend);
       }
       observed = after;

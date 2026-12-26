@@ -27,7 +27,8 @@ type CpuSample = {
 
 const CPU_SAMPLE_INTERVAL_MS = 100;
 const POSIX_PROBE_TIMEOUT_MS = 2_000;
-const WINDOWS_PROBE_TIMEOUT_MS = 4_000;
+// Leave room for the CPU sample and transport under the 3 s roster read deadline.
+const WINDOWS_PROBE_TIMEOUT_MS = 2_300;
 const MAX_PROBE_OUTPUT_BYTES = 8 * 1024 * 1024;
 
 // df -l removes network file systems, while these additional types are local
@@ -219,6 +220,9 @@ function runProbe(
   posix: boolean,
 ): Promise<ProbeResult | undefined> {
   return new Promise((resolve) => {
+    // execFile's own timeout signals the child but its callback can still wait
+    // for a stuck disk. Do not withhold other metrics while that settles.
+    const deadline = setTimeout(() => resolve(undefined), timeoutMs + 100);
     try {
       childProcess.execFile(file, [...args], {
         shell: false,
@@ -228,6 +232,7 @@ function runProbe(
         maxBuffer: MAX_PROBE_OUTPUT_BYTES,
         ...(posix ? { env: { ...process.env, LC_ALL: "C" } } : {}),
       }, (error, stdout) => {
+        clearTimeout(deadline);
         const probeError = error as ProbeError | null | undefined;
         const partial = posix && probeError != null && probeError.code === 1
           && !probeError.killed && !probeError.signal;
@@ -242,6 +247,7 @@ function runProbe(
         resolve({ stdout, partial });
       });
     } catch {
+      clearTimeout(deadline);
       resolve(undefined);
     }
   });
@@ -472,10 +478,9 @@ export async function readHostResources(): Promise<HostResources> {
   if (platform !== "linux" && platform !== "darwin" && platform !== "win32") return {};
 
   const freeMemoryBytes = readFreeMemory();
-  const [cpuUsagePercent, volumes] = await Promise.all([
-    readCpuUsage().catch(() => undefined),
-    readVolumes(platform).catch(() => undefined),
-  ]);
+  // Do not count the volume probe's own PowerShell startup as system load.
+  const cpuUsagePercent = await readCpuUsage().catch(() => undefined);
+  const volumes = await readVolumes(platform).catch(() => undefined);
 
   return {
     ...(freeMemoryBytes === undefined ? {} : { freeMemoryBytes }),

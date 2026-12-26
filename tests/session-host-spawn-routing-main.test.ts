@@ -716,6 +716,31 @@ test("SessionHosts keeps the caller's own Pi while viewing B and lists a legacy 
   }
 });
 
+test("SessionHosts joins an in-flight refresh rather than reporting a complete list without its owner", async (t) => {
+  const host = probedHost("lab-b", "Lab Beta", "run-b");
+  const { harness, peer, manager } = await discoveryHarness(t, [host]);
+  try {
+    const parent = await localParent(harness, manager);
+    peer.supported = new Set([host.id]);
+    let release!: (value: PeerNativeTargetsRefreshResult) => void;
+    const waiting = new Promise<PeerNativeTargetsRefreshResult>(resolve => { release = resolve; });
+    peer.refreshResults.set(host.id, () => waiting);
+    const first = inspect(manager, parent);
+    await nextTurn();
+    peer.publish({ hosts: [{ ...host, discoveryRefreshing: true, roster: { ...host.roster, state: "stale" } }] });
+    const second = inspect(manager, parent);
+    await nextTurn();
+    peer.publish({ hosts: [host] });
+    release({ kind: "refreshed", hostRunId: "run-b" });
+    const [a, b] = await Promise.all([first, second]);
+    assert.equal(a.hosts.length, 1);
+    assert.deepEqual(b.hosts, a.hosts);
+    assert.deepEqual(peer.refreshes, ["lab-b", "lab-b"]);
+  } finally {
+    await closeWithSignal(harness);
+  }
+});
+
 test("SessionHosts is unavailable for a busy or failed owner refresh, a stale parent, or an aborted wait, and omits a gone host", async (t) => {
   const { harness, peer, manager } = await discoveryHarness(t, [probedHost("lab-b", "Lab Beta", "run-b")]);
   try {

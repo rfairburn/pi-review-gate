@@ -769,6 +769,8 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   #installUnavailable = false;
   #subscriptionRun: string | null = null;
   #subscriptionId: string | null = null;
+  // undefined until the first transfer, null when the optional read failed.
+  #subscriptionObservation: HostObservation | null | undefined;
   /**
    * Owner-local lifetime number of the live subscription: advanced when one is
    * installed AND when one retires, so two subscriptions of the same run (or a
@@ -3736,12 +3738,11 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#buildTransfer(subscriptionId, snapshot, rows, null, false);
       return;
     }
-    // Both readers belong to THIS transfer. In particular, an explicit resync
-    // samples the owner again rather than reusing a viewer-side value or an
-    // earlier catalog. A native read failure keeps its existing whole-snapshot
-    // refusal; an unavailable optional observation is honestly omitted.
+    // Sample once per subscription (including an explicit resync). Ordinary
+    // busy/idle pushes must not wait on disk probes or start new processes.
     const catalog = nativeRead ? this.#readNativeTargets(this.#bounds.snapshotStartTimeoutMs) : null;
-    const observation = observationRead ? this.#readHostObservation(Math.min(
+    const observation = this.#subscriptionObservation !== undefined ? this.#subscriptionObservation
+      : observationRead ? this.#readHostObservation(Math.min(
       HOST_OBSERVATION_READ_TIMEOUT_MS,
       Math.floor(this.#bounds.snapshotStartTimeoutMs / 2),
     )) : null;
@@ -3857,6 +3858,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     nativeRead = this.#nativeNegotiated(),
     observation: HostObservation | null = null,
   ): void {
+    this.#subscriptionObservation = observation;
     let nativeCliTargets: readonly RemoteNativeCliTarget[] | null = null;
     if (nativeRead) {
       if (catalog === null) {
@@ -4059,6 +4061,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     // explicit subscription installs a new watch with its own retirement.
     this.#watch = null;
     this.#subscriptionId = null;
+    this.#subscriptionObservation = undefined;
     this.#subscriptionGeneration += 1;
     if (watch !== null) {
       try {

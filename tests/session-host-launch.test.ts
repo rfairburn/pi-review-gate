@@ -3770,6 +3770,8 @@ test("the startup options helper resolves only the own compiled package scripts 
       "session-host/startup-request.js",
       "session-host/payload.js",
       "session-host/protocol.js",
+      "session-host/host-observation.js",
+      "session-host/discovery-filters.js",
       "session-host/session-peer.js",
       "session-host/session-peer-tools.js",
       "session-host/spawn-capability.js",

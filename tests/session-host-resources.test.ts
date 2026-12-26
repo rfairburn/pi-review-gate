@@ -4,6 +4,8 @@ import os = require("node:os");
 import windowsPermissions = require("../src/session-host/network/peer-state-windows-permissions");
 import test, { type TestContext } from "node:test";
 import { readHostResources } from "../src/session-host/host-resources";
+import { createHostObservationSource } from "../src/session-host/host-observation-source";
+import * as platformProbe from "../src/session-host/host-platform";
 
 type ExecError = Error & {
   readonly code?: number | string;
@@ -117,6 +119,44 @@ bucket fuse.gcsfuse 1000 0 999 0% /mnt/gcs
 ceph-fuse fuse.ceph-fuse 1000 0 999 0% /mnt/ceph
 /dev/sdd1 fuseblk 1000 0 700 0% /mnt/ntfs
 `;
+
+test("concurrent observations share work, retain facts on a hung disk probe and retry missing architecture", async (t) => {
+  usePlatform(t, "linux");
+  mockMemory(t, () => 4096);
+  mockCpu(t, cpuPair());
+  let probes = 0;
+  t.mock.method(platformProbe, "readHostPlatform", async () =>
+    ++probes === 1 ? { platform: "linux" } : { platform: "linux", arch: "x64" });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(childProcess, "execFile", () => ({}));
+  const read = createHostObservationSource();
+  const first = read();
+  assert.equal(read(), first);
+  const observed = await first;
+  assert.equal(observed.platform, "linux");
+  assert.equal(observed.arch, undefined);
+  assert.equal(observed.resources?.freeMemoryBytes, 4096);
+  assert.ok(observed.resources?.cpuUsagePercent !== undefined);
+  assert.equal(observed.resources?.volumes, undefined);
+  now = 2000;
+  mockExec(t, () => ({ output: LINUX_DF }));
+  assert.equal((await read()).arch, "x64");
+  assert.equal(probes, 2);
+});
+
+test("host discovery samples the running OS and returns only measured resource values", async () => {
+  const observed = await createHostObservationSource()();
+  assert.equal(observed.platform, process.platform);
+  assert.ok(observed.resources);
+  if (["linux", "darwin", "win32"].includes(process.platform)) {
+    assert.ok(Number.isSafeInteger(observed.resources.freeMemoryBytes));
+  }
+  for (const { mount, freeBytes } of observed.resources.volumes ?? []) {
+    assert.ok(mount.length > 0);
+    assert.ok(Number.isSafeInteger(freeBytes) && freeBytes >= 0);
+  }
+});
 
 test("host resources portable OS fixtures", async (t) => {
   await t.test("linux uses typed byte-scaled df rows and aggregate CPU deltas", async (t) => {

@@ -753,7 +753,7 @@ export interface PeerCoordinatorOptions {
 	 * OWNER side: Main's read-only machine observation reader. It is independent
 	 * of the native create/target pair, so a Pi-only owner can advertise its own
 	 * platform, architecture, CPU, and mount/free bytes when a negotiated viewer
-	 * asks for a roster snapshot. The bridge samples it afresh for every transfer;
+	 * asks for a roster snapshot. The bridge samples it on subscription and resync;
 	 * it never derives owner facts from a viewer or grants any operation.
 	 */
 	readonly hostObservation?: () => Promise<HostObservation>;
@@ -4811,8 +4811,8 @@ class OwnedPeerCoordinator implements
 	 *
 	 * Admission requires a connected destination whose remembered pin equals the key
 	 * the live metadata channel proved and whose borrowed client still proves this
-	 * side's identity, an owner that negotiated BOTH the native lane and native
-	 * availability on that channel, and no owner request
+	 * side's identity, an owner that negotiated native availability or host
+	 * observation on that channel, and no owner request
 	 * outstanding on the viewer (a create of either lane or a prompted spawn above
 	 * all: the owner answers it only on the subscription it was made under). While a
 	 * refresh runs, every create on this destination is refused `busy`.
@@ -4915,9 +4915,7 @@ class OwnedPeerCoordinator implements
 			|| roster.state !== "current"
 			|| roster.rows === null
 			|| roster.hostRunId !== live.hostRunId
-			|| (nativeSupported && roster.nativeCliTargets === null)
-			|| (!nativeSupported && observationSupported
-				&& live.hostObservation == null && roster.hostObservation == null)) {
+			|| (nativeSupported && roster.nativeCliTargets === null)) {
 			return { kind: "failed" };
 		}
 		// A complete fresh observation retires an earlier refresh's own unavailability
@@ -8031,9 +8029,10 @@ class OwnedPeerCoordinator implements
 			// never authority: the owner re-proves the exact advertised descriptor itself.
 			nativeCli: this.#nativeHostFacts(runtime),
 			// Owner-reported machine facts are available independently of native
-			// create support. Omit the optional field for legacy/no observation so
-			// the existing DTO shape remains unchanged.
-			...(hostObservation === null ? {} : { hostObservation }),
+			// create support. Null means negotiated but missing; omit for legacy peers.
+			...(runtime?.viewer?.supportsHostObservation === true ? { hostObservation } : {}),
+			...(runtime?.nativeRefresh && runtime.state === "connected" && roster.state !== "current"
+				? { discoveryRefreshing: true as const } : {}),
 			// Descriptive support for exact Codex rename, read live
 			// from the same viewer. Like every other fact here it states what the owner
 			// acknowledged and nothing more: the owner must prove the exact selection.

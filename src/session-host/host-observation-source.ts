@@ -8,9 +8,11 @@ export function createHostObservationSource(): () => Promise<HostObservation> {
   let latest: Promise<HostObservation> | undefined;
   let sampledAt = -Infinity;
   async function sample(): Promise<HostObservation> {
-    platform ??= readHostPlatform().catch(() => ({ platform: process.platform }));
-    const resources = await readHostResources().catch(() => undefined);
-    const identity = await platform;
+    const [identity, resources] = await Promise.all([
+      platform ??= readHostPlatform().catch(() => ({ platform: process.platform } as HostObservation)),
+      readHostResources().catch(() => undefined),
+    ]);
+    if (!identity.arch) platform = undefined;
     return parseHostObservation({ ...identity, ...(resources ? { resources } : {}) }) ?? identity;
   }
   return () => {

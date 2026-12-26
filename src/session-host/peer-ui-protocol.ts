@@ -191,6 +191,8 @@ export interface PeerUiHost {
 	 * grants no operation and is never a substitute for owner re-proof.
 	 */
 	readonly hostObservation?: HostObservation | null;
+	/** A resync can temporarily make an otherwise reachable roster stale. */
+	readonly discoveryRefreshing?: true;
 	/**
 	 * Optional descriptive support for the separate exact Codex rename lane.
 	 * A particular row needs its own current `nativeNameSelection` as well.

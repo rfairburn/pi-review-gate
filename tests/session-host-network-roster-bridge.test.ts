@@ -20,6 +20,7 @@ import assert from "node:assert/strict";
 import type { spawnSync } from "node:child_process";
 import test from "node:test";
 import type { NativeInstanceView } from "../src/session-host/instances";
+import type { NativeCallbackDeliveryState as OwnedCallbackState } from "../src/session-host/native-callback-delivery-state";
 import { deleteSavedSessionFile } from "../src/session-host/saved-deletion";
 import type { SessionHostNativeSession } from "../src/session-host/protocol";
 import type {
@@ -84,6 +85,8 @@ import {
   type RosterBridgeSavedListRequestFrame,
   type RosterBridgeSavedResumeRequestFrame,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR,
   ROSTER_BRIDGE_RECOVER_CAPABILITY,
   ROSTER_BRIDGE_RECOVER_MINOR,
 } from "../src/session-host/network/roster-bridge-protocol";
@@ -2220,6 +2223,7 @@ test("Close is an optional capability with fixed framing and no version or metad
       ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
       ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
       ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+      ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
       ROSTER_BRIDGE_RECOVER_CAPABILITY]);
   const decision = negotiateRosterBridgeHello(helloFrame([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ROSTER_BRIDGE_CLOSE_CAPABILITY]));
   assert.equal(decision.ok, true);
@@ -5024,7 +5028,8 @@ test("#922 a full hello stays within what an earlier owner accepts and offers re
     assert.ok(hello?.type === "hello");
     assert.equal(hello.capabilities.length, 16);
     assert.equal(hello.capabilities.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY), false);
-    assert.equal(hello.minor, ROSTER_BRIDGE_RECOVER_MINOR);
+    assert.equal(hello.capabilities.includes(ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY), false);
+    assert.equal(hello.minor, ROSTER_BRIDGE_RECOVER_MINOR | ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR);
     assert.equal(viewer.supportsRecover, false);
     assert.deepEqual(await viewer.recoverSession?.({ hostRunId: RUN_A, rowId: "row-1" }),
       { kind: "not-sent", reason: "capability-unsupported" });
@@ -5102,5 +5107,136 @@ test("#922 a revoked grant reaches no provider, and one revoked mid-flight is re
     assert.equal(proof, undefined, "an unauthorized request never reaches the provider");
   } finally {
     await side.stop();
+  }
+});
+
+// ---------------------------------------------------------- callback pause (#1060)
+
+const HEALTH = ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY;
+const PAUSE = ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY;
+const PAUSED = { state: "paused", undelivered: 2 } as const;
+const DOWN = { state: "degraded", undelivered: 2 } as const;
+
+for (const [name, capabilities, expected] of [
+  ["named in the hello", [HEALTH, PAUSE], PAUSED],
+  ["offered by the minor of a full hello", FULL_OFFER, PAUSED],
+  ["not offered by an earlier viewer", [HEALTH], DOWN],
+  ["offered without callback health", [PAUSE], undefined],
+] as const) {
+  test(`#1060 a callback pause ${name} reaches the viewer as ${expected?.state ?? "nothing"}`, async () => {
+    const side = harness({ rows: ["row-1"], capabilities });
+    const show = (callbackDelivery: OwnedCallbackState | undefined) => {
+      side.inventory.rows = [ownerRow("row-1", callbackDelivery === undefined ? {} : { callbackDelivery })];
+    };
+    const received = () => side.viewer.projection.rows?.[0]?.callbackDelivery;
+    show(PAUSED);
+    try {
+      await mustSettle(side.viewer.hello, "the handshake");
+      assert.equal(side.viewer.supportsCallbackPause, expected?.state === "paused");
+      const first = await mustSettle(side.viewer.subscribe(), "the first snapshot");
+      assert.deepEqual(first.rows?.[0]?.callbackDelivery, expected);
+      if (expected === undefined) return;
+      // The same count, so only the word tells the viewer the pause became an outage.
+      const revision = side.viewer.projection.revision;
+      show(DOWN);
+      side.inventory.emit();
+      await until("the outage", () => side.viewer.projection.revision !== revision && side.viewer.projection.state === "current");
+      assert.deepEqual(received(), DOWN);
+      show(undefined);
+      side.inventory.emit();
+      await until("the end of the episode", () => received() === undefined);
+      assert.equal(side.viewer.projection.state, "current");
+    } finally {
+      await side.stop();
+    }
+  });
+}
+
+test("#1060 an earlier owner that acknowledges recovery by the minor keeps it, without the pause", async () => {
+  const pair = channelPair();
+  const viewer = attachRosterBridgeViewer({ channel: pair.viewerSide, bounds: FAST_BOUNDS, capabilities: FULL_OFFER });
+  const scripted = new ScriptedPeer(pair.ownerSide);
+  scripted.autoAck = false;
+  // That owner reads any nonzero minor as recovery and answers with its own minor.
+  scripted.onHello((hello) => scripted.write({
+    type: "hello_ack", service: ROSTER_BRIDGE_SERVICE, major: ROSTER_BRIDGE_MAJOR,
+    minor: hello.minor >= ROSTER_BRIDGE_RECOVER_MINOR ? ROSTER_BRIDGE_RECOVER_MINOR : ROSTER_BRIDGE_MINOR,
+    capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, HEALTH],
+  }));
+  try {
+    await mustSettle(viewer.hello, "the handshake");
+    assert.equal(viewer.supportsRecover, true);
+    assert.equal(viewer.supportsCallbackHealth, true);
+    assert.equal(viewer.supportsCallbackPause, false);
+  } finally {
+    scripted.confirmUnsubscribes();
+    await viewer.stop();
+  }
+});
+
+test("#1060 a hello with no room and no recovery drops the pause offer, which an earlier owner would read as recovery", async () => {
+  const pair = channelPair();
+  // Seventeen names with the baseline, and no recovery to carry the flag beside.
+  const viewer = attachRosterBridgeViewer({
+    channel: pair.viewerSide, bounds: FAST_BOUNDS,
+    capabilities: FULL_OFFER.filter((capability) => capability !== ROSTER_BRIDGE_RECOVER_CAPABILITY),
+  });
+  const scripted = new ScriptedPeer(pair.ownerSide);
+  try {
+    await mustSettle(viewer.hello, "the handshake");
+    const hello = scripted.received.find((frame) => frame.type === "hello");
+    assert.ok(hello?.type === "hello");
+    assert.equal(hello.minor, ROSTER_BRIDGE_MINOR);
+    assert.equal(hello.capabilities.length, 16);
+    assert.equal(hello.capabilities.includes(PAUSE), false);
+  } finally {
+    scripted.confirmUnsubscribes();
+    await viewer.stop();
+  }
+});
+
+test("#1060 an acknowledgement may set only offered flags, and a pause only beside callback health", () => {
+  const review = (offeredMinor: number, minor: number, optional: readonly string[]) => reviewRosterBridgeHelloAck({
+    type: "hello_ack", service: ROSTER_BRIDGE_SERVICE, major: ROSTER_BRIDGE_MAJOR, minor,
+    capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...optional],
+  }, { capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, HEALTH, PAUSE], minor: offeredMinor }).ok;
+  const both = ROSTER_BRIDGE_RECOVER_MINOR | ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR;
+  for (const minor of [0, ROSTER_BRIDGE_RECOVER_MINOR, ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR, both]) {
+    assert.equal(review(both, minor, [HEALTH]), true, `an owner may acknowledge ${minor} of ${both}`);
+  }
+  assert.equal(review(both, both + 1, [HEALTH]), false);
+  assert.equal(review(ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR, ROSTER_BRIDGE_RECOVER_MINOR, [HEALTH]), false, "a smaller minor that was not offered");
+  assert.equal(review(both, ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR, []), false);
+  assert.equal(review(0, 0, [PAUSE]), false);
+  assert.equal(review(0, 0, [HEALTH, PAUSE]), true);
+});
+
+test("#1060 paused on a channel that agreed only to callback health fails closed", async () => {
+  const pair = channelPair();
+  const viewer = attachRosterBridgeViewer({ channel: pair.viewerSide, bounds: FAST_BOUNDS, capabilities: [HEALTH, PAUSE] });
+  const scripted = new ScriptedPeer(pair.ownerSide);
+  scripted.autoAck = false;
+  scripted.onHello(() => scripted.write({
+    type: "hello_ack", service: ROSTER_BRIDGE_SERVICE, major: ROSTER_BRIDGE_MAJOR, minor: ROSTER_BRIDGE_MINOR,
+    capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, HEALTH],
+  }));
+  try {
+    await mustSettle(viewer.hello, "the handshake");
+    assert.equal(viewer.supportsCallbackPause, false);
+    const pending = viewer.subscribe();
+    pending.catch(() => undefined);
+    await until("the subscribe", () => scripted.received.some((frame) => frame.type === "subscribe"));
+    const subscribe = scripted.received.find((frame) => frame.type === "subscribe");
+    assert.ok(subscribe?.type === "subscribe");
+    for (const bytes of buildRosterBridgeTransfer({
+      subscriptionId: subscribe.subscriptionId, transferId: "t1", hostRunId: RUN_A, revision: 1,
+      rows: [toRemoteSessionMetadata(ownerRow("row-1", { callbackDelivery: PAUSED }), { callbackDelivery: true, callbackPause: true })],
+    }).frames) scripted.write(decodeRosterBridgeFrame(bytes));
+    await assert.rejects(pending);
+    assert.notEqual(viewer.projection.state, "current");
+    assert.equal(viewer.projection.rows?.length ?? 0, 0, "the row was never staged");
+  } finally {
+    scripted.confirmUnsubscribes();
+    await viewer.stop();
   }
 });

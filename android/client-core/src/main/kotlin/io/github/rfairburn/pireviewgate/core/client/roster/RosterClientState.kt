@@ -362,6 +362,9 @@ public data class RosterClientState(
      */
     public val supportsCallbackHealth: Boolean get() = capabilities.contains(RosterWire.CALLBACK_HEALTH_CAPABILITY)
 
+    /** True only when that state may also be `paused`, the user's own interrupt (#1060). */
+    public val supportsCallbackPause: Boolean get() = capabilities.contains(RosterWire.CALLBACK_PAUSE_CAPABILITY)
+
     /**
      * True only when this owner acknowledged the optional Resume/Retry exchange (#922),
      * so rows on this channel may carry `recovery`. Protocol support only: a row

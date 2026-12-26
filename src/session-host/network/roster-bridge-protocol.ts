@@ -20,8 +20,9 @@
  * service name, a different major version, or a missing required capability is
  * refused outright. Optional capability identifiers are bounded, deduplicated,
  * and ignored unless both sides know them, and nothing is enabled by a minor
- * version alone; {@link ROSTER_BRIDGE_RECOVER_MINOR} is an explicit offer and
- * acknowledgement of one capability, not a consequence of a version.
+ * version alone; {@link ROSTER_BRIDGE_RECOVER_MINOR} and
+ * {@link ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR} are explicit offers and
+ * acknowledgements of one capability each, not a consequence of a version.
  *
  * Every transfer is a complete authoritative snapshot of the owner's roster,
  * never a delta: `snapshot_begin` announces one transfer, sequential
@@ -181,6 +182,13 @@ export const ROSTER_BRIDGE_MINOR = 0;
  * side assumes anything from its own version.
  */
 export const ROSTER_BRIDGE_RECOVER_MINOR = 1;
+/**
+ * #1060: the same spelling for ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY, as a second
+ * flag in the minor. An earlier owner reads any nonzero minor as an offer of
+ * recovery, so a viewer sets this flag only beside ROSTER_BRIDGE_RECOVER_MINOR.
+ * An ack sets exactly the flags the owner acknowledges, and only offered ones.
+ */
+export const ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR = 2;
 /** The most capabilities an earlier owner accepts in a hello; this side never names more. */
 export const ROSTER_BRIDGE_LEGACY_HELLO_CAPABILITIES = 16;
 /** Every viewer must offer this; a hello without it is refused. */
@@ -381,10 +389,17 @@ export const ROSTER_BRIDGE_CREATE_WORKSPACE_LANES: readonly string[] = Object.fr
  * #822: the optional per-row callback-health field. A viewer offers it when it
  * decodes and renders the row's `callbackDelivery` state; an owner that
  * acknowledges it carries that state on a row only while the row's managed
- * subtask callback channel is degraded. Display metadata only: it grants
+ * subtask callback channel is degraded or paused. Display metadata only: it grants
  * nothing, and a viewer that never negotiated it keeps the exact legacy rows.
  */
 export const ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY = "roster-callback-health-v1";
+/**
+ * #1060: the callback-health state may also be `paused`, the user's own interrupt.
+ * It widens only that field, so it exists only beside
+ * {@link ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY}. An owner sends a pause as
+ * `degraded`, the lane's first agreed state, to a viewer that never negotiated it.
+ */
+export const ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY = "roster-callback-pause-v1";
 
 /**
  * The optional saved-row recovery lane (#922): a row may state the exact-slot
@@ -414,6 +429,7 @@ export const ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES: readonly string[] = Obje
   ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
   ROSTER_BRIDGE_RECOVER_CAPABILITY,
 ]);
 
@@ -2535,7 +2551,8 @@ export function reviewRosterBridgeHelloAck(
   if (!ack.capabilities.includes(ROSTER_BRIDGE_REQUIRED_CAPABILITY)) {
     return { ok: false, code: "missing_capability" };
   }
-  if (ack.minor > (offered.minor ?? ROSTER_BRIDGE_MINOR)) return { ok: false, code: "protocol_violation" };
+  const offeredMinor = offered.minor ?? ROSTER_BRIDGE_MINOR;
+  if (ack.minor > offeredMinor || (ack.minor & ~offeredMinor) !== 0) return { ok: false, code: "protocol_violation" };
   for (const capability of ack.capabilities) {
     if (!offered.capabilities.includes(capability)) return { ok: false, code: "protocol_violation" };
   }
@@ -2544,6 +2561,12 @@ export function reviewRosterBridgeHelloAck(
   if ((ack.capabilities.includes(ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY)
     || ack.capabilities.includes(ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY))
     && !ack.capabilities.includes(ROSTER_BRIDGE_NATIVE_CAPABILITY)) {
+    return { ok: false, code: "protocol_violation" };
+  }
+  // A pause is one more state of the callback-health field, never a field of its own.
+  if ((ack.capabilities.includes(ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY)
+    || (ack.minor & ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR) !== 0)
+    && !ack.capabilities.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY)) {
     return { ok: false, code: "protocol_violation" };
   }
   // Workspace creation describes creation lanes, so it can never be acknowledged

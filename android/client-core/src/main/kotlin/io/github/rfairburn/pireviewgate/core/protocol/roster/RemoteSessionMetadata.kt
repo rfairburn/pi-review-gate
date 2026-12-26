@@ -53,9 +53,13 @@ data class RemoteNativeSession(
     val persistence: RemoteNativePersistence? = null,
 )
 
-/** The one callback-delivery state an owner may report on a row (#822). */
+/** The callback-delivery states an owner may report on a row (#822). */
 enum class RemoteCallbackDeliveryState(val wireName: String) {
+    /** Callbacks are not getting through. */
     DEGRADED("degraded"),
+
+    /** The user interrupted the conversation; only with [RosterWire.CALLBACK_PAUSE_CAPABILITY] (#1060). */
+    PAUSED("paused"),
     ;
 
     companion object {
@@ -65,10 +69,10 @@ enum class RemoteCallbackDeliveryState(val wireName: String) {
 
 /**
  * The owner's per-row callback-delivery state (#822), carried only while the row's
- * managed-subtask callback channel is in a degraded episode and only on a channel
+ * managed-subtask callback channel is degraded or paused and only on a channel
  * that negotiated [RosterWire.CALLBACK_HEALTH_CAPABILITY].
  *
- * Absence means "not degraded, or not reported": it is never a claim that
+ * Absence means "neither, or not reported": it is never a claim that
  * callbacks work. Display metadata only; it carries a fixed word and a bounded
  * count, never a reason, event content, endpoint, or credential.
  *
@@ -121,7 +125,7 @@ enum class RemoteRecovery(val wireName: String) {
  * @property error Bounded, terminal-safe, redacted diagnostic text; absent when none.
  * @property backend The owner's typed backend identity, or `null` when the row
  *   reports none (the legacy Pi row). It is never inferred and never a guess.
- * @property callbackDelivery The owner's degraded callback-delivery state, or
+ * @property callbackDelivery The owner's callback-delivery state, or
  *   `null` when the row carries none. Unlike the honest-absence fields above, an
  *   explicit wire `null` is a malformed row, never absence.
  * @property recovery The recovery the owner offers on this row, or `null` when it
@@ -153,8 +157,8 @@ data class RemoteSessionMetadata(
      */
     val backend: SessionBackend? = null,
     /**
-     * The owner's degraded callback-delivery state (#822), present only while the
-     * owner reports a degraded episode on a channel that negotiated
+     * The owner's callback-delivery state (#822), present only while the
+     * owner reports an outage or a pause on a channel that negotiated
      * [RosterWire.CALLBACK_HEALTH_CAPABILITY]. Absence is never "callbacks work".
      */
     val callbackDelivery: RemoteCallbackDelivery? = null,

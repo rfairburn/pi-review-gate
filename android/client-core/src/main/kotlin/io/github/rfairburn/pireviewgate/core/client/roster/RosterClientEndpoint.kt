@@ -11,6 +11,7 @@ import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerCreateFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerSavedDeleteFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerSavedEntry
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerSavedResumeFacts
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterAckVerdict
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterBounds
@@ -1364,6 +1365,13 @@ public class RosterClientEndpoint(
             // Callback health on a channel that never negotiated it is the same
             // unagreed extension: the whole page fails closed before ANY row is
             // staged, so an unnegotiated owner cannot widen the legacy row shape.
+            protocolFailure()
+            return
+        }
+        if (!capabilities.contains(RosterWire.CALLBACK_PAUSE_CAPABILITY) &&
+            frame.rows.any { it.callbackDelivery?.state == RemoteCallbackDeliveryState.PAUSED }
+        ) {
+            // A state this channel never agreed to (#1060) is refused the same way.
             protocolFailure()
             return
         }

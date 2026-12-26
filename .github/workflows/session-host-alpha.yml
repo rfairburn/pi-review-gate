@@ -365,6 +365,13 @@ jobs:
           dist-test/tests/session-host-native-codex-tui-relay.test.js
           dist-test/tests/session-host-native-codex-owned-composite.test.js
           dist-test/tests/session-host-native-codex-root-item-evidence.test.js
+      - name: Codex callbacks paused by a user interrupt
+        # #1060: the real manager, composite, relay, root facts and callback
+        # transport over a synthetic loopback app-server; no provider account.
+        timeout-minutes: 5
+        run: >-
+          node --test --test-concurrency=1
+          dist-test/tests/session-host-native-callback-pause.test.js
       - name: Codex RPC wire fixtures over authenticated loopback (native Windows)
         # Issue #833: the sixteen transport-neutral native Codex RPC wire
         # cases run the real client against the real fake backend over the

@@ -7,6 +7,7 @@ import * as rosterBridge from "../src/session-host/network/roster-bridge-client"
 import { decodeRosterBridgeFrame, encodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
 import { SessionPeerDirectory } from "../src/session-host/session-peer-directory";
 import type { SessionPeerEnvelope } from "../src/session-host/session-peer";
+import { SidebarController } from "../src/session-host/sidebar";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1313,4 +1314,38 @@ test("a direct roster that goes stale on an open connection recovers unless acce
 	await delay(1500);
 	assert.equal(viewer.subscriptionId, null, "a refused grant is not asked for again");
 	assert.equal(probe.reads, before + 3);
+});
+
+test("a callback pause reads as paused on a remote card and on a relayed card, and an outage as down", async t => {
+	const fixture = await relayFixture(t);
+	const { a, b, c } = fixture;
+	await completeReverse(fixture);
+	await openRelay(fixture);
+	const card = (side: Side): string => {
+		const sidebar = new SidebarController({ workspaceBasePath: "/prg-callback-relay-missing", initialVisible: false, onAction: () => {} });
+		sidebar.updateItems([]);
+		sidebar.setPeerUiSnapshot(side.log.latest());
+		sidebar.handleInput("\x1b[1;3D");
+		return sidebar.renderRoster(40, 60).lines.map(line => line.replace(/\x1b\[[0-9;]*m/g, "").trim())
+			.filter(line => line.startsWith("callbacks")).join("|");
+	};
+	// B views C directly; A views C only through B.
+	for (const [state, undelivered, text] of [
+		["paused", 2, "callbacks paused · 2 missed"],
+		["degraded", 2, "callbacks down · 2 missed"],
+		["paused", 0, "callbacks paused"],
+	] as const) {
+		c.inventory.setRows([rowView("c1", { callbackDelivery: { state, undelivered } })]);
+		for (const [side, relayLabel] of [[b, undefined], [a, "Hub B"]] as const) {
+			await waitForHost(side, `${text} by ${relayLabel ?? "a direct link"}`, host => host.fingerprint === identity(c)
+				&& host.relayLabel === relayLabel && host.roster.state === "current"
+				&& host.roster.rows?.[0]?.callbackDelivery?.state === state
+				&& host.roster.rows[0].callbackDelivery.undelivered === undelivered);
+			assert.equal(card(side), text);
+		}
+	}
+	c.inventory.setRows([rowView("c1")]);
+	await waitForHost(a, "the pause ended", host => host.fingerprint === identity(c)
+		&& host.roster.state === "current" && host.roster.rows?.length === 1 && host.roster.rows[0].callbackDelivery === undefined);
+	assert.equal(card(a), "");
 });

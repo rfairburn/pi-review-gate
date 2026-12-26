@@ -438,6 +438,12 @@
  *   turn started by anyone else (for example a host queue start) never clears
  *   a stop. An evidence sequence that is not a safe non-negative integer is
  *   treated as never cleared. Missing evidence is never `none`.
+ * - `callbackUserInterrupt()` (#1060) says whether a current `stopped` is
+ *   positively the user's own interrupt: this generation's TUI sent a
+ *   `turn/interrupt` naming the known root after its latest own work. An
+ *   `interrupted` terminal alone does not say who ended the turn, and a
+ *   reconnect does not carry the proof, so both keep `stopped` without it. It
+ *   only names a reason for diagnostics; every gate reads `userStop`.
  *
  * ## Callback server input fence (#911)
  *
@@ -680,6 +686,26 @@ export interface NativeCodexTuiRootCallbackFactsReader {
    * owner must treat its absence as not `none`. Never blocks and never throws.
    */
   callbackServerInput?(): NativeCodexCallbackServerInputProof | null;
+  /**
+   * #1060: the bound root and relay generation whose current `stopped` is the
+   * user's own interrupt request; `null` otherwise. Diagnostics only, never a
+   * gate. Optional: a reader without it proves nothing. Never blocks and never
+   * throws.
+   */
+  callbackUserInterrupt?(): NativeCodexCallbackUserInterruptProof | null;
+  /**
+   * #1060: call `listener` each time the user's own new turn ends a stop, after
+   * the facts say so. The published snapshot does not carry stop state, so its
+   * watcher cannot be relied on for this. One listener; a later call replaces it.
+   * It is a hint to re-read, never proof of anything.
+   */
+  onCallbackStopCleared?(listener: () => void): void;
+}
+
+/** #1060: one read of a proved user interrupt, paired like the other callback proofs. */
+export interface NativeCodexCallbackUserInterruptProof {
+  readonly threadId: string;
+  readonly runId: string;
 }
 
 /**
@@ -748,6 +774,10 @@ export interface NativeCodexTuiRootFactsBinder extends NativeCodexTuiRootFactsSo
   discoveryBackendVersion(): NativeCodexBackendDiscoveryProof | null;
   /** #911: always present on the binder itself (see "Callback server input fence"). */
   callbackServerInput(): NativeCodexCallbackServerInputProof | null;
+  /** #1060: always present on the binder itself; diagnostics only. */
+  callbackUserInterrupt(): NativeCodexCallbackUserInterruptProof | null;
+  /** #1060: always present on the binder itself. */
+  onCallbackStopCleared(listener: () => void): void;
   peerStartupFacts(): CodexPeerStartupFacts | null;
   /** One-shot witness that the owned backend's pre-attach census was empty. */
   attestEmptyBackend(): void;
@@ -1167,6 +1197,10 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   readonly #provisionalStop = new Map<string, CallbackStopEvidence>();
   /** Callback facts only: request position of the latest own root work. */
   #ownWorkAfter = Number.NEGATIVE_INFINITY;
+  /** #1060 diagnostics only: this generation's latest own interrupt request naming the known root. */
+  #userInterruptAt = Number.NEGATIVE_INFINITY;
+  /** #1060: told when own work ends a stop. */
+  #stopClearedListener: (() => void) | undefined;
   /**
    * #911 server input fence only: this generation's open server input requests
    * by typed relay request id (bounded). Kept across an in-session successor re-arm
@@ -1211,6 +1245,16 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const stop = this.#rootStop;
     const userStop = stop.stopped > after ? "stopped" as const : stop.unknown > after ? "unknown" as const : "none" as const;
     return Object.freeze({ threadId, runId, activity: this.#activity, userStop });
+  }
+
+  callbackUserInterrupt(): NativeCodexCallbackUserInterruptProof | null {
+    const facts = this.callbackFacts();
+    if (facts?.userStop !== "stopped" || this.#userInterruptAt <= this.#ownWorkAfter) return null;
+    return Object.freeze({ threadId: facts.threadId, runId: facts.runId });
+  }
+
+  onCallbackStopCleared(listener: () => void): void {
+    this.#stopClearedListener = listener;
   }
 
   callbackServerInput(): NativeCodexCallbackServerInputProof | null {
@@ -1440,6 +1484,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#rootStop = noStopEvidence();
     this.#provisionalStop.clear();
     this.#ownWorkAfter = Number.NEGATIVE_INFINITY;
+    this.#userInterruptAt = Number.NEGATIVE_INFINITY;
     this.#recoveredAt = undefined;
     this.#reconnectProof = undefined;
     this.#continuedNoStop = false;
@@ -1526,10 +1571,19 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       case "thread-candidate":
         this.#observeThreadCandidate(event);
         return;
-      case "turn-work-target":
+      case "turn-work-target": {
+        const before = this.callbackFacts()?.userStop;
         this.#observeTurnWorkTarget(event);
         this.#syncReviewTurn();
+        if (before !== undefined && before !== "none" && this.callbackFacts()?.userStop === "none") {
+          try {
+            this.#stopClearedListener?.();
+          } catch {
+            // A consumer throw is contained; it cannot corrupt relay forwarding.
+          }
+        }
         return;
+      }
       case "item-phase":
         this.#observeItemPhase(event);
         return;
@@ -2893,7 +2947,12 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     if (scope === undefined) return; // A sibling's, helper's, or child's stop.
     // A stop naming a thread is that thread's stop (whichever turn it names);
     // one naming no readable thread only may be the root's.
-    this.#addStop(scope, event.threadId === undefined ? "unknown" : "stopped", evidenceSequence(event));
+    const at = evidenceSequence(event);
+    this.#addStop(scope, event.threadId === undefined ? "unknown" : "stopped", at);
+    // A helper's interrupt stops the root just the same, but is not the user's.
+    if (event.requestIdKind !== "native-helper" && event.threadId !== undefined && event.threadId === this.#queueThread()) {
+      this.#userInterruptAt = Math.max(this.#userInterruptAt, at);
+    }
   }
 
   #trackLifecycleUnreadable(event: TurnLifecycleUnreadableEvent): void {

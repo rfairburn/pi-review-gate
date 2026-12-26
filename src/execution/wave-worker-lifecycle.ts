@@ -53,6 +53,7 @@ import {
 import {
   runReview,
   type ExactChangeInput,
+  type ReviewRunInput,
   type ReviewRunOutput,
 } from "../review";
 import {
@@ -392,10 +393,12 @@ export function buildReviewRequest(task: WaveWorkerTask, toolOnly: boolean): str
 
 /**
  * #1200: the review-only worktree snapshot taken before the executor runs
- * exceeded its capture budget. Execution proceeds without it, and every review
- * of this lifecycle follows the admission-pinned fallback policy: work done
- * since then has no before-state, so it is never captured late. Only expiry is
- * this type; any other failure of that snapshot stays blocking.
+ * exceeded its capture budget. Execution proceeds without it, and the snapshot
+ * is never captured late: it would have no before-state for work done since.
+ * The candidate patch does not depend on it (#1286), so each review still
+ * acquires that patch from the pinned commits and only discloses the missing
+ * snapshot. Only expiry is this type; any other failure of that snapshot stays
+ * blocking.
  */
 class WorktreeReviewSnapshotTimeout extends ReviewEvidenceCaptureFailure {
   readonly operation = "worktree_review_snapshot";
@@ -419,6 +422,12 @@ function reviewEvidenceFailureDetail(failure: ReviewEvidenceCaptureFailure): { s
   return failure instanceof CandidateReviewPatchAcquisitionFailure
     ? { subject: "candidate review patch", operation: failure.operation, reason: failure.reason }
     : { subject: "candidate review patch", operation: "candidate_review_patch", reason: "acquisition_failed" };
+}
+
+/** States that the pre-execution snapshot is missing, and why (#1286). */
+function missingSnapshotNotice(failure: WorktreeReviewSnapshotTimeout): string {
+  const { operation, reason } = reviewEvidenceFailureDetail(failure);
+  return `The worktree review snapshot from before execution is missing (${operation}: ${reason}).`;
 }
 
 /**
@@ -455,8 +464,8 @@ async function runCandidateReview(
   worktreeRoot: string,
   artifactDir: string,
   baseSnapshot: WorkspaceSnapshot | ReviewBaseline,
-  /** The review-only base snapshot expired; no before-state exists (#1200). */
-  baseSnapshotFailure: ReviewEvidenceCaptureFailure | undefined,
+  /** The review-only base snapshot expired; the exact patch is still acquired (#1286). */
+  baseSnapshotFailure: WorktreeReviewSnapshotTimeout | undefined,
   maxPatchBytes: number,
   correctionAttemptCount: number,
   /** Announces the numbered review cycle once a review can actually run (#803). */
@@ -477,15 +486,21 @@ async function runCandidateReview(
 
   const policy = normalizeWorkerReviewEvidencePolicy(task.reviewEvidencePolicy, "worktree");
   let exactChange: ExactChangeInput | undefined;
+  let exactChangeOnly: ReviewRunInput["exactChangeOnly"];
   let evidenceCaptureFailure: ReviewEvidenceCaptureFailure | undefined;
   if (!policy.toolOnly) {
     try {
-      if (baseSnapshotFailure) throw baseSnapshotFailure;
       const patch = await buildCandidateReviewPatch(
         capture.repositoryPath, capture.baseCommit, candidate.commitSha, maxPatchBytes,
-        { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal },
+        { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal, includeStatus: baseSnapshotFailure !== undefined },
       );
       exactChange = { changedPaths: patch.changedPaths, patch: patch.patch, truncated: patch.truncated, omitted: patch.omitted };
+      if (baseSnapshotFailure) {
+        exactChangeOnly = {
+          changes: (patch.changedFiles ?? []).map((change) => ({ ...change, binary: false, oversized: false, diffOmittedReason: "content_not_captured_see_candidate_patch" })),
+          notice: `${missingSnapshotNotice(baseSnapshotFailure)} The exact patch from the wave base commit to the candidate commit is supplied${patch.truncated ? ", truncated at the configured size limit" : ""}. No workspace snapshot comparison is available, so changes that are not in the candidate commit, such as Git-ignored files, are visible only through retained tool observations.`,
+        };
+      }
     } catch (error) {
       // Only a typed acquisition-stage refusal can reach the shared fallback
       // hook. Never catch verification, construction, or the reviewer here.
@@ -510,6 +525,7 @@ async function runCandidateReview(
   // operation and bounded reason in the worker's own warning (#803).
   const acquisitionFailureNotice = evidenceCaptureFailure
     ? (({ subject, operation, reason }) => `${subject[0]!.toUpperCase()}${subject.slice(1)} acquisition failed (${operation}: ${reason}); no exact candidate patch is supplied.`)(reviewEvidenceFailureDetail(evidenceCaptureFailure))
+      + (baseSnapshotFailure ? ` ${missingSnapshotNotice(baseSnapshotFailure)}` : "")
     : undefined;
 
   let fallbackDisclosed = false;
@@ -525,6 +541,7 @@ async function runCandidateReview(
   // Evidence is acquired, or the fallback candidate is re-verified: only now
   // does this attempt become a numbered review cycle (#803).
   onReviewReady();
+  if (exactChangeOnly) onUpdate?.(`Isolated worktree task ${taskId}, assessment ${assessmentSequence}: ${exactChangeOnly.notice}`);
   const output = await runReview({
     cwd: worktreeRoot,
     request: buildReviewRequest(task, policy.toolOnly || evidenceCaptureFailure !== undefined),
@@ -535,6 +552,7 @@ async function runCandidateReview(
     evidenceCaptureFailure,
     changeIdentity: { baseCommit: capture.baseCommit, candidateCommit: candidate.commitSha },
     exactChange,
+    exactChangeOnly,
     window,
     correctionAttemptCount,
     signal,

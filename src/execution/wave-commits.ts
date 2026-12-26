@@ -18,6 +18,8 @@ import { readDetachedWorktreeFacts } from "./worktree-facts";
 export interface CandidateReviewPatch {
   /** Deterministic list of changed paths (NUL-safe Git output). */
   changedPaths: string[];
+  /** Git's status for each changed path; present only when requested. */
+  changedFiles?: Array<{ path: string; status: "added" | "modified" | "deleted" }>;
   /** The review patch text (may be truncated). */
   patch: string;
   /** Whether the patch was truncated due to maxPatchBytes. */
@@ -947,7 +949,7 @@ export async function buildCandidateReviewPatch(
   baseCommit: string,
   candidateCommit: string,
   maxPatchBytes: number,
-  budget: { timeoutMs?: number; signal?: AbortSignal } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal; includeStatus?: boolean } = {},
 ): Promise<CandidateReviewPatch> {
   if (!Number.isInteger(maxPatchBytes) || maxPatchBytes < 0) {
     throw new Error(`Invalid maxPatchBytes: ${maxPatchBytes}. Must be a finite non-negative integer.`);
@@ -975,9 +977,9 @@ export async function buildCandidateReviewPatch(
   }
 
   return withReviewEvidenceDeadline(
-    budget.timeoutMs,
-    budget.signal,
-    (signal) => acquireCandidateReviewPatch(repoPath, baseCommit, candidateCommit, maxPatchBytes, signal),
+    options.timeoutMs,
+    options.signal,
+    (signal) => acquireCandidateReviewPatch(repoPath, baseCommit, candidateCommit, maxPatchBytes, signal, options.includeStatus === true),
     (timeout) => new CandidateReviewPatchAcquisitionFailure("candidate_review_patch", "capture_timeout", timeout),
   );
 }
@@ -988,11 +990,12 @@ async function acquireCandidateReviewPatch(
   candidateCommit: string,
   maxPatchBytes: number,
   signal: AbortSignal,
+  includeStatus: boolean,
 ): Promise<CandidateReviewPatch> {
   // Obtain deterministic changed paths with NUL-safe Git output.
   // Use --no-renames to match the review patch behavior.
-  const rawPaths = await gitOutBuffer(
-    ["diff", "--name-only", "-z", "--no-renames", baseCommit, candidateCommit],
+  const listChanges = (format: "--name-only" | "--name-status"): Promise<string> => gitOutBuffer(
+    ["diff", format, "-z", "--no-renames", baseCommit, candidateCommit],
     repoPath,
     signal,
   ).catch((error: unknown) => {
@@ -1007,11 +1010,23 @@ async function acquireCandidateReviewPatch(
     }
     throw error;
   });
-  const changedPaths = rawPaths
+  const changedPaths = (await listChanges("--name-only"))
     .split("\0")
     .filter(Boolean)
     .sort();
   checkReviewCaptureSignal(signal);
+  let changedFiles: CandidateReviewPatch["changedFiles"];
+  if (includeStatus) {
+    // `--name-status -z` alternates status and path; without renames, every
+    // status other than A and D (M, T) modifies an existing path.
+    const fields = (await listChanges("--name-status")).split("\0");
+    changedFiles = [];
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      const status = fields[index];
+      changedFiles.push({ path: fields[index + 1]!, status: status === "A" ? "added" : status === "D" ? "deleted" : "modified" });
+    }
+    checkReviewCaptureSignal(signal);
+  }
 
   // Build the diff using a streaming collector that bounds the retained patch
   // to maxPatchBytes while counting total bytes (avoids materializing large diffs).
@@ -1026,6 +1041,7 @@ async function acquireCandidateReviewPatch(
   if (totalBytes <= maxPatchBytes) {
     return {
       changedPaths,
+      ...(changedFiles ? { changedFiles } : {}),
       patch: fullDiff,
       truncated: false,
       omitted: [],
@@ -1043,6 +1059,7 @@ async function acquireCandidateReviewPatch(
 
   return {
     changedPaths,
+    ...(changedFiles ? { changedFiles } : {}),
     patch: truncatedPatch,
     truncated: true,
     omitted,

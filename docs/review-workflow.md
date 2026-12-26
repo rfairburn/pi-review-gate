@@ -698,6 +698,15 @@ across both the review window and its active exchange. A timeout leaves both
 original checkpoints and evidence offsets intact. It does not undo the landing
 or shorten mandatory ownership, recovery or cleanup checks.
 
+An isolated worktree worker takes its review snapshot before it starts. If only
+that snapshot times out, review does not fall back: Git can still produce the
+exact patch from the wave base commit to the candidate commit. Each review round
+acquires that patch again under its own budget, after checking the candidate and
+its review alias. The review is labelled **Tools + workspace changes** and names
+the missing snapshot. Changes that are not in the candidate commit, such as
+Git-ignored files, are then visible only through retained tool observations. If
+the patch is unavailable, the fallback setting below applies.
+
 For in-place workers, the budget limits acquisition, not total startup time.
 After capture settles, the worker saves the selected outcome to `baseline.json`
 before execution. A successful capture saves the snapshot. A timeout saves

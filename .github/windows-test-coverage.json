@@ -4226,14 +4226,13 @@
     },
     "tests/wave-worker-evidence.test.ts": {
       "triage": "a",
-      "reason": "Exercise real wave-base capture, worktree creation and landing with an expired review budget and native Git checkout line endings. POSIX-only worker fixtures stay in the Linux suite.",
-      "nativeCases": ["#1200 an already-expired review budget leaves wave base, worktree creation, execution and landing untouched"],
-      "invocations": [
-        {
-          "job": "ci.yml#windows-shell",
-          "filter": ["^#1200 an already-expired review budget leaves wave base, worktree creation, execution and landing untouched$"]
-        }
-      ]
+      "reason": "Exercise real wave-base capture, worktree creation and landing with an expired review budget and native Git checkout line endings, and exact candidate patches after an expired pre-execution snapshot (#1286). Cases that replace git with a POSIX shell script skip on win32 and run in the Linux suite.",
+      "nativeCases": [
+        "#1200 an already-expired review budget leaves wave base, worktree creation, execution and landing untouched",
+        "#1286 each later round tries the exact patch again after an expired base snapshot",
+        "#1286 a moved review alias blocks before the exact patch is built"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/wave-worker-lifecycle.test.ts": {
       "triage": "a",

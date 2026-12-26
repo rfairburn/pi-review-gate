@@ -12,6 +12,8 @@
     cleanup is stuck, a finished subtask keeps its result and shows a warning.
   - A temporary capture folder that can't be deleted at first is retried for
     about a second. If it still can't be deleted, a warning names it.
+  - A continued subtask now keeps other work out of the source folder until its
+    landing has finished. The lock was released as soon as the landing started.
   - Test-only: the `#824 real owner` test now reports shutdown and detach errors,
     retries removing its folder for a limited time, and names a folder it leaves
     behind (#1306).

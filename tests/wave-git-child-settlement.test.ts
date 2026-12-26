@@ -22,6 +22,7 @@ import { isCleanupUnconfirmed, killedChildUnconfirmed } from "../src/checkpoint/
 import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
 import { continueOperation } from "../src/execution/operation-actions";
 import { createReattachmentBundle, readOperationRecord } from "../src/execution/operation-record";
+import { sourceMutationCoordinator } from "../src/execution/source-mutation-lease";
 import { executeWave } from "../src/execution/wave-controller";
 import { executeWaveLanding, gitCatFileBlob, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase, discoverWaveSource } from "../src/execution/wave-repository";
@@ -249,7 +250,8 @@ for (const saveFails of [false, true]) {
   });
 }
 
-test("#1306 a continuation that later succeeds does not mark a possibly live Git child as recovered", async (t) => {
+/** A landed one-task wave whose task can be continued; each turn adds a file. */
+async function landedWave(t: TestContext) {
   const { source: cwd, artifacts: artifactDir } = await fixture(t);
   const script = "const fs = require('fs'); process.stdin.resume().on('end', () => { fs.writeFileSync('added-' + process.pid + '.txt', 'added'); console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Added.' })) })";
   const config = normalizeConfig({
@@ -263,9 +265,43 @@ test("#1306 a continuation that later succeeds does not mark a possibly live Git
   const wave = await executeWave({ cwd, artifactDir, maxWorkers: 1, config, tasks: [{ title: "adds", instructions: "add a file", acceptanceCriteria: [] }] });
   assert.equal(wave.landing?.status, "landed");
   const record = () => readOperationRecord(wave.taskResults[0]!.operationRecord!);
-  const next = async (instructionId: string) => continueOperation({
-    bundle: createReattachmentBundle(await record(), wave.waveRoot), instructions: "add another file", instructionId, config,
+  const next = async (instructionId: string, signal?: AbortSignal) => continueOperation({
+    bundle: createReattachmentBundle(await record(), wave.waveRoot), instructions: "add another file", instructionId, config, signal,
   });
+  return { cwd, record, next };
+}
+
+test("#1306 unconfirmed wave Git child: an interrupted reset of a recreated worktree is not a clean stop", async (t) => {
+  const { next } = await landedWave(t);
+  const abort = new AbortController();
+  // Landing removed the worktree, so the continuation has to recreate it.
+  abortWhenStarted(t, "reset --hard", abort);
+  const { later, closed } = stickWhenStarted(t, "reset --hard");
+  const error = await next("interrupted", abort.signal).then(() => assert.fail("an interrupted continuation cannot succeed"), (reason: unknown) => reason);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+});
+
+test("a continuation holds the source lease until its landing has finished", async (t) => {
+  const { cwd, next } = await landedWave(t);
+  const landing = require("../src/execution/wave-landing") as typeof import("../src/execution/wave-landing");
+  const land = landing.executeWaveLanding;
+  let leased: boolean | undefined;
+  t.mock.method(landing, "executeWaveLanding", async (...args: Parameters<typeof land>) => {
+    let free = false;
+    const other = sourceMutationCoordinator.acquire(cwd).then((release) => { free = true; release(); });
+    for (let i = 0; i < 5; i++) await turn();
+    leased = !free;
+    void other;
+    return land(...args);
+  });
+  assert.equal((await next("landing")).landing?.status, "landed");
+  assert.equal(leased, true, "other work could enter the source folder during the landing");
+});
+
+test("#1306 a continuation that later succeeds does not mark a possibly live Git child as recovered", async (t) => {
+  const { record, next } = await landedWave(t);
   const landing = require("../src/execution/wave-landing") as typeof import("../src/execution/wave-landing");
   const plan = t.mock.method(landing, "planWaveLanding", async () => { throw killedChildUnconfirmed("exit"); });
   await assert.rejects(next("stuck"), isCleanupUnconfirmed);

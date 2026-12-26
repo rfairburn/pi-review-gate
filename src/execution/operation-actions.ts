@@ -45,6 +45,7 @@ import type { WaveManifest, WaveManifestTask, WaveTaskResult } from "./wave-cont
 import { ExecutorPoolScheduler, type ExecutorPoolLease } from "./executor-pool";
 import { acquireWaveOwner, heartbeatWaveOwner, inspectWaveOwner, releaseWaveOwner } from "./wave-owner";
 import type { ContinuationProgressUpdate, ExecutorLiveControl } from "./types";
+import { settleWritingChild } from "../capture";
 import { sourceMutationCoordinator } from "./source-mutation-lease";
 import { computeRetryDelay } from "./retry-delay";
 
@@ -746,7 +747,8 @@ export async function continueOperation(input: {
       try {
         const plan = await planWaveLanding(landingCapture, integration.finalCommitSha, capture.discovery.captureRoot, input.signal);
         if (plan.conflicts.length > 0) await input.onLandingConflict?.({ capture: landingCapture, plan });
-        return executeWaveLanding(plan, landingCapture, input.signal);
+        // Awaited here so the source lease is held until the landing is done.
+        return await executeWaveLanding(plan, landingCapture, input.signal);
       } finally {
         releaseSource();
       }
@@ -887,12 +889,12 @@ async function ensureRecoveryWorktree(
   }
   if (!record.checkpoint?.verified) throw new Error("Cannot recreate worker without a verified recovery checkpoint.");
   const worktree = await createWorkerWorktree(capture, record.taskId, signal);
-  await promisify(execFile)("git", ["reset", "--hard", record.checkpoint.commitSha], {
+  await settleWritingChild(promisify(execFile)("git", ["reset", "--hard", record.checkpoint.commitSha], {
     cwd: worktree.worktreeRoot,
     env: { ...process.env, ...GIT_ENV },
     timeout: 30_000,
     signal,
-  });
+  }));
   record.worktreeRoot = worktree.worktreeRoot;
   record.effectiveCwd = worktree.effectiveCwd;
   await writeOperationRecord(record);

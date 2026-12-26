@@ -1354,12 +1354,17 @@ test("Logging mouse-only Level select and Save persist debug and reopen it", asy
   try {
     await ready(harness);
     await openLoggingByMouse(output, harness);
-    assert.match(await writtenLoggingText(output, harness), /> Level: info/);
-    await clickLoggingControl(output, harness, "[>]");
+    const menu = await writtenLoggingText(output, harness);
+    assert.match(menu, /> Level: info/);
+    assert.doesNotMatch(menu, /\[(?:<|>|Save|Cancel)\]/);
+    await clickLoggingControl(output, harness, "Level: info");
+    assert.match(await writtenLoggingText(output, harness), /> info \(current\)/);
+    await clickLoggingControl(output, harness, "  debug");
     assert.match(await writtenLoggingText(output, harness), /> Level: debug/);
-    await clickLoggingControl(output, harness, "[Save]");
 
     const settingsPath = join(harness.agentDir, "session-host", "settings.json");
+    assert.equal(existsSync(settingsPath), false, "choosing a level only updates the draft");
+    await clickLoggingControl(output, harness, "  Save ");
     const saved = JSON.parse(readFileSync(settingsPath, "utf8")) as { logging?: unknown };
     assert.deepEqual(saved.logging, { level: "debug", fileMiB: 10, files: 5 });
 
@@ -1394,9 +1399,10 @@ test("Logging mouse numeric carets, Level change, and Cancel preserve saved valu
 
     // Changing Level from another field keeps both numeric drafts, then Cancel
     // discards all three rather than saving a partial or mirrored state.
-    await clickLoggingControl(output, harness, "[>]");
+    await clickLoggingControl(output, harness, "Level: info");
+    await clickLoggingControl(output, harness, "  debug");
     assert.match(await writtenLoggingText(output, harness), /> Level: debug/);
-    await clickLoggingControl(output, harness, "[Cancel]");
+    await clickLoggingControl(output, harness, "  Cancel");
     const settingsPath = join(harness.agentDir, "session-host", "settings.json");
     assert.equal(existsSync(settingsPath), false, "Cancel did not write logging settings");
 

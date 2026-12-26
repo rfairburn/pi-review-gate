@@ -375,10 +375,11 @@ Each sidebar host writes one local, chronological JSON Lines stream to
 child or each viewer. No viewer or log upload is needed. This is separate from
 [terminal parser diagnostics](#terminal-parser-diagnostics).
 
-In **Settings → Logging**, click the arrows beside **Level** or use the left
-and right arrow keys to choose a level. Click in either rotation value to place
-the cursor, or press Tab to move between fields. Choose **Save** to apply the
-changes immediately or **Cancel** to discard them.
+In **Settings → Logging**, open **Level** to see the five choices. The menu
+marks the current choice. Click a row or use Up, Down and Enter to choose a
+level and return to Logging. Click in either rotation value to place the cursor.
+Choose **Save** below the fields to apply the changes immediately or **Cancel**
+to discard them.
 
 The following example shows the defaults in `session-host/settings.json`:
 

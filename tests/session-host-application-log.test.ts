@@ -134,6 +134,12 @@ test("invalid saved logging opens correction before writing and a successful sav
     assert.equal(harness.sidebar?.focus, "form");
     assert.match(harness.sidebar!.renderForm(120, 30).lines.join(" "), /Logging disabled/);
     assert.equal(existsSync(file), false);
+    // Level opens a submenu; navigate to the explicit Save row instead.
+    for (let i = 0; i < 3; i++) {
+      harness.terminal.emitInput("\x1b[B");
+      await nextTurn();
+    }
+    assert.match(harness.sidebar!.renderForm(120, 30).lines.join(" "), /> Save/);
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     const saved = JSON.parse(readFileSync(path, "utf8"));

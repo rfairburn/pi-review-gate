@@ -22,6 +22,7 @@ import {
   type WaveIntegrationConflict,
   type WaveIntegrationNoChanges,
 } from "../src/execution/wave-integration";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 const execFileAsync = promisify(execFile);
 
@@ -67,10 +68,7 @@ async function setupIntegration(
   workers: Array<{ taskId: string; commitSha: string; worktreeRoot: string }>;
 }> {
   const sourceDir = await mkTmp("pi-wi-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   const capture = await captureWaveBase({
     cwd: sourceDir,
@@ -375,10 +373,7 @@ test("wave-integration — empty input returns no_changes", async () => {
   const artifactDir = await mkTmp("pi-wi-empty-");
   try {
     const sourceDir = await mkTmp("pi-wi-empty-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,

@@ -27,6 +27,7 @@ import { integrationRefName } from "../src/execution/wave-worktrees";
 import { isSourceIdentity } from "../src/execution/source-identity";
 import { plantDirectoryLink } from "./helpers/directory-link";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 const execFileAsync = promisify(execFile);
 
@@ -339,10 +340,7 @@ test("capture — non-Git source produces root commit", async () => {
 test("capture — dirty working-tree bytes override index bytes", async () => {
   const dir = await mkTmp("pi-cb-dirty-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "original\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "original\n" });
 
     // Modify the file (dirty working tree).
     await writeFile(join(dir, "file.txt"), "modified content\n", "utf8");
@@ -402,10 +400,7 @@ test("capture — staged-new file is included", async () => {
 test("capture — untracked file is included", async () => {
   const dir = await mkTmp("pi-cb-untracked-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "tracked.txt"), "tracked\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "tracked.txt": "tracked\n" });
 
     // Create an untracked file.
     await writeFile(join(dir, "untracked.txt"), "untracked\n", "utf8");
@@ -590,10 +585,7 @@ test("capture — symlink mode and target are preserved", async (t) => {
 test("capture — parent relation for committed Git source", async () => {
   const dir = await mkTmp("pi-cb-parent-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
     const sourceHead = (await git(["rev-parse", "HEAD"], dir)).trim();
 
     const result = await captureWaveBase({
@@ -639,10 +631,7 @@ test("capture — tracked files are always captured regardless of size limit", a
 test("capture — staged files are always captured regardless of size limit", async () => {
   const dir = await mkTmp("pi-cb-staged-size-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "base.txt"), "base\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "base.txt": "base\n" });
 
     const bigData = Buffer.alloc(1024, "s");
     await writeFile(join(dir, "staged.bin"), bigData);
@@ -663,10 +652,7 @@ test("capture — staged files are always captured regardless of size limit", as
 test("capture — untracked size-limit failure rejects explicitly", async () => {
   const dir = await mkTmp("pi-cb-untracked-size-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "tracked.txt"), "tracked\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "tracked.txt": "tracked\n" });
 
     const bigData = Buffer.alloc(1024, "u");
     await writeFile(join(dir, "untracked.bin"), bigData);
@@ -692,10 +678,7 @@ test("capture — unsupported entry type fails explicitly", {
 }, async () => {
   const dir = await mkTmp("pi-cb-unsupported-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     // Create a FIFO (named pipe) which is unsupported.
     execSync(`mkfifo "${join(dir, "myfifo")}"`, { env: { ...process.env, ...GIT_ENV } });
@@ -731,10 +714,7 @@ test("capture — unsupported entry type fails explicitly for a real directory a
   // must classify that exact path as unsupported entry type "directory".
   const dir = await mkTmp("pi-cb-unsupported-dir-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     // Reuse the committed blob so the indexed path carries a real blob SHA.
     const { stdout: blobSha } = await execFileAsync("git", ["hash-object", "--", "file.txt"], {
@@ -776,10 +756,7 @@ test("capture — unsupported entry type fails explicitly for a real directory a
 test("capture — source worktree, index, and HEAD remain untouched", async () => {
   const dir = await mkTmp("pi-cb-untouched-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     // Record state before capture.
     const beforeHead = await git(["rev-parse", "HEAD"], dir);
@@ -1141,10 +1118,7 @@ test("capture — failure after wave-root creation cleans up wave root", async (
   const dir = await mkTmp("pi-cb-cleanup-");
   const artifactDir = await mkTmp("pi-cb-cleanup-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "tracked.txt"), "tracked\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "tracked.txt": "tracked\n" });
 
     // Create an untracked file larger than the limit.
     const bigData = Buffer.alloc(1024, "x");
@@ -1219,10 +1193,7 @@ test("capture — rejects empty artifactDir", async () => {
 test("capture — rejects artifactDir inside source tree", async () => {
   const dir = await mkTmp("pi-cb-artifact-inside-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     // artifactDir pointing inside the source tree should be rejected.
     await assert.rejects(
@@ -1242,10 +1213,7 @@ test("capture — rejects artifactDir symlink pointing inside source tree", asyn
   const dir = await mkTmp("pi-cb-artifact-symlink-");
   const outsideDir = await mkTmp("pi-cb-artifact-symlink-outside-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     // Create a symlink outside the source that points inside it.
     const linkPath = join(outsideDir, "link-to-source");
@@ -1277,10 +1245,7 @@ test("capture — one-time mid-capture mutation causes retry and succeeds", asyn
   const dir = await mkTmp("pi-cb-retry-");
   const artifactDir = await mkTmp("pi-cb-retry-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "original\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "original\n" });
 
     let mutationCount = 0;
     waveRepoMutable.__testOnly_mutateSourceBetweenCaptureAndVerify = async (discovery) => {
@@ -1324,10 +1289,7 @@ test("capture — continuous mutation exhausts retries with classified error", a
   const dir = await mkTmp("pi-cb-exhaust-");
   const artifactDir = await mkTmp("pi-cb-exhaust-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "v1\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "v1\n" });
 
     let version = 1;
     waveRepoMutable.__testOnly_mutateSourceBetweenCaptureAndVerify = async () => {
@@ -1368,10 +1330,7 @@ test("capture — abort during verification cancels immediately and removes arti
   const artifactDir = await mkTmp("pi-cb-abort-artifact-");
   const controller = new AbortController();
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     waveRepoMutable.__testOnly_mutateSourceBetweenCaptureAndVerify = () => {
       controller.abort();
@@ -1406,10 +1365,7 @@ test("capture — HEAD drift detected and causes retry", async () => {
   const dir = await mkTmp("pi-cb-head-drift-");
   const artifactDir = await mkTmp("pi-cb-head-drift-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     let headMutated = false;
     waveRepoMutable.__testOnly_mutateSourceBetweenCaptureAndVerify = async () => {
@@ -1445,10 +1401,7 @@ test("capture — path-set drift detected and causes retry", async () => {
   const dir = await mkTmp("pi-cb-path-drift-");
   const artifactDir = await mkTmp("pi-cb-path-drift-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     let pathMutated = false;
     waveRepoMutable.__testOnly_mutateSourceBetweenCaptureAndVerify = async () => {
@@ -1483,10 +1436,7 @@ test("capture — untracked-to-indexed classification drift causes retry", async
   const dir = await mkTmp("pi-cb-classification-drift-");
   const artifactDir = await mkTmp("pi-cb-classification-drift-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "base.txt"), "base\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "base.txt": "base\n" });
     await writeFile(join(dir, "later-staged.bin"), Buffer.alloc(64, "x"));
 
     let attempts = 0;
@@ -1518,10 +1468,7 @@ test("capture — failed attempt repositories are removed; only successful one r
   const dir = await mkTmp("pi-cb-cleanup-retry-");
   const artifactDir = await mkTmp("pi-cb-cleanup-retry-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "original\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "original\n" });
 
     let mutationCount = 0;
     waveRepoMutable.__testOnly_mutateSourceBetweenCaptureAndVerify = async () => {
@@ -1601,10 +1548,7 @@ test("capture — default maxCaptureAttempts is 3", async () => {
   const dir = await mkTmp("pi-cb-default-attempts-");
   const artifactDir = await mkTmp("pi-cb-default-attempts-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "v1\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "v1\n" });
 
     let mutationCount = 0;
     waveRepoMutable.__testOnly_mutateSourceBetweenCaptureAndVerify = async () => {
@@ -1641,10 +1585,7 @@ test("capture — file-to-directory drift detected and causes retry", async () =
   const dir = await mkTmp("pi-cb-file-to-dir-");
   const artifactDir = await mkTmp("pi-cb-file-to-dir-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     let mutated = false;
     waveRepoMutable.__testOnly_mutateSourceBetweenCaptureAndVerify = async () => {
@@ -1772,10 +1713,7 @@ test("capture — sourceIdentity is captured with dev and ino", async () => {
   const dir = await mkTmp("pi-cb-identity-");
   const artifactDir = await mkTmp("pi-cb-identity-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     const result = await captureWaveBase({
       cwd: dir,
@@ -1839,10 +1777,7 @@ test("capture — rejects capture when source identity is unstable (ino=0)", asy
   const dir = await mkTmp("pi-cb-unstable-identity-");
   const artifactDir = await mkTmp("pi-cb-unstable-identity-artifact-");
   try {
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     const result = await captureWaveBase({
       cwd: dir,
@@ -1870,10 +1805,7 @@ test("discoverWaveSource — malformed .git config causes capture_failed, not no
   const dir = await mkTmp("pi-dr-malformed-");
   try {
     // Initialize a valid Git repo.
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     // Corrupt the .git/config to make it malformed.
     await writeFile(join(dir, ".git", "config"), "{{not valid git config}}\n", "utf8");
@@ -1893,10 +1825,7 @@ test("discoverWaveSource — inaccessible .git directory causes capture_failed, 
   const dir = await mkTmp("pi-dr-inaccessible-");
   try {
     // Initialize a valid Git repo.
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
 
     // Replace .git with a regular file (simulates corrupted/inaccessible .git).
     // This causes git rev-parse to fail with an error that is NOT "not a git repository".
@@ -1942,10 +1871,7 @@ function instrumentRecordPublication(
 async function committedSource(dir: string): Promise<string> {
   try {
     await mkdir(dir);
-    await git(["init", "--quiet"], dir);
-    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    await createCommittedRepository(dir, { "file.txt": "content\n" });
     return dir;
   } catch (error) {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);

@@ -13,6 +13,7 @@ import { buildSubtaskEvidence, readSubtaskEvidence } from "../src/execution/subt
 import { normalizeConfig, type ActiveReviewerSelection, type ExternalAgentConfig, type ReviewGateConfig } from "../src/config";
 import { agentCatalog } from "./helpers";
 import type { WaveWorkerTask } from "../src/execution/wave-worker";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 const factory = require("../src/execution/adapters/factory") as typeof import("../src/execution/adapters/factory");
 
@@ -62,11 +63,7 @@ async function gitInRepo(args: string[], repoPath: string): Promise<string> {
 /** Create a committed source repo and capture it. */
 async function setupCapture(artifactDir: string): Promise<{ sourceDir: string; capture: WaveCaptureResult }> {
   const sourceDir = await mkTmp("pi-wwl-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await writeFile(join(sourceDir, "app.js"), "console.log('hi');\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n", "app.js": "console.log('hi');\n" });
   const capture = await captureWaveBase({
     cwd: sourceDir,
     maxSnapshotBytes: 1_000_000,

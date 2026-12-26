@@ -12,13 +12,16 @@ import { integrateWave } from "../src/execution/wave-integration";
 import { executeWaveLanding, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase, WaveCaptureResult } from "../src/execution/wave-repository";
 import { createWorkerWorktree, pinCommit } from "../src/execution/wave-worktrees";
+import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 const execFileAsync = promisify(execFile);
 
 async function initRepo(cwd: string): Promise<void> {
-  await execFileAsync("git", ["init", "-q"], { cwd });
-  await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd });
-  await execFileAsync("git", ["config", "user.name", "Test"], { cwd });
+  await buildOrCopyRepository("empty", cwd, async () => {
+    await execFileAsync("git", ["init", "-q"], { cwd });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd });
+    await execFileAsync("git", ["config", "user.name", "Test"], { cwd });
+  });
 }
 
 async function pinFixtureLf(cwd: string): Promise<void> {

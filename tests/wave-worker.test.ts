@@ -9,6 +9,7 @@ import { createWorkerWorktree, removeWorktree } from "../src/execution/wave-work
 import { createTaskInstructionEvidenceRecorder, runWaveWorker, resumeWaveWorker, buildWaveWorkerPrompt, type WaveWorkerTask, type WaveWorkerResult, type WaveWorkerContinuationInput } from "../src/execution/wave-worker";
 import { normalizeConfig, resolvedWorkerResources, type ReviewGateConfig } from "../src/config";
 import { resolve } from "node:path";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 // Node reports writeability bits rather than the ACL on Windows. This checks
 // the host's file-mode observation, not Windows access control.
@@ -68,11 +69,7 @@ test("acknowledged live steering is durable and appears in the effective executo
 /** Create a committed source repo and capture it. */
 async function setupCapture(artifactDir: string): Promise<{ sourceDir: string; capture: WaveCaptureResult }> {
   const sourceDir = await mkTmp("pi-ww-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await writeFile(join(sourceDir, "app.js"), "console.log('hi');\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n", "app.js": "console.log('hi');\n" });
   const capture = await captureWaveBase({
     cwd: sourceDir,
     maxSnapshotBytes: 1_000_000,

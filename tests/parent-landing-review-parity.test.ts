@@ -23,6 +23,7 @@ import { attachParentReview, parentReviewForRun } from "../src/session-host/nati
 import { createNativeReviewCoordinator, type NativeReviewCoordinator } from "../src/session-host/native-review-coordinator";
 import type { NativeReviewRequest } from "../src/session-host/native-review-hook-protocol";
 import { beginAgentRun, closeReviewWindow, createState, rememberUserRequest, setReviewWindowCheckpointBaseline } from "../src/state";
+import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 type Harness = "pi" | "claude" | "codex";
 const HARNESSES: readonly Harness[] = ["pi", "claude", "codex"];
@@ -92,13 +93,14 @@ function git(cwd: string, ...args: string[]): void {
 async function project(root: string, name: string, raw = false): Promise<string> {
   const dir = join(root, name);
   await mkdir(dir);
-  await writeFile(join(dir, "parent.txt"), "base\n");
-  if (!raw) {
+  await buildOrCopyRepository(raw ? "raw" : "git", dir, async () => {
+    await writeFile(join(dir, "parent.txt"), "base\n");
+    if (raw) return;
     git(dir, "init", "-q");
     for (const [key, value] of [["user.email", "test@example.invalid"], ["user.name", "Test"], ["core.autocrlf", "false"]]) git(dir, "config", key!, value!);
     git(dir, "add", "-A");
     git(dir, "commit", "-qm", "base");
-  }
+  });
   return dir;
 }
 

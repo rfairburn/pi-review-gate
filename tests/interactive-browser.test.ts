@@ -1554,22 +1554,26 @@ test("navigation uses one absolute deadline across validation and page phases", 
 
 test("BrowserOpen setup phases share one absolute deadline", async () => {
   const browser = new FakeBrowser();
+  // Each phase fits the deadline alone, but not both. The gap between the
+  // deadline and the two phases together leaves room for a busy machine.
   browser.context.clearPermissions = async () => {
-    await new Promise<void>((resolve) => setTimeout(resolve, 55));
+    await new Promise<void>((resolve) => setTimeout(resolve, 800));
   };
   browser.context.routeWebSocket = async () => {
-    await new Promise<void>((resolve) => setTimeout(resolve, 55));
+    await new Promise<void>((resolve) => setTimeout(resolve, 800));
   };
   const manager = new InteractiveBrowserManager(normalizeConfig({}).web!.fetch, {
     resolveHostname: async () => ["93.184.216.34"],
     launch: async () => browser as unknown as Browser,
-    limits: { navigationMs: 80, cleanupMs: 100 },
+    limits: { navigationMs: 1_000, cleanupMs: 100 },
   });
-  const started = Date.now();
-  await assert.rejects(manager.open("https://example.com/start"), /80ms total deadline/);
-  assert.ok(Date.now() - started < 105, "open setup phases must share the advertised deadline");
-  assert.equal(browser.isConnected(), false);
-  assert.equal(manager.activeSessionCount(), 0);
+  try {
+    const started = Date.now();
+    await assert.rejects(manager.open("https://example.com/start"), /1000ms total deadline/);
+    assert.ok(Date.now() - started < 1_550, "open setup phases must share the advertised deadline");
+    assert.equal(browser.isConnected(), false);
+    assert.equal(manager.activeSessionCount(), 0);
+  } finally { await manager.shutdown(); }
 });
 
 test("snapshot acquisition and metadata reads share one absolute deadline", async () => {

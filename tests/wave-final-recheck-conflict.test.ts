@@ -183,7 +183,7 @@ async function continueWhenIdle(
  */
 async function withRecheckScenario(
   t: TestContext,
-  options: { continued: boolean; materialized?: boolean; holdConflictPublication?: boolean; failSave?: boolean },
+  options: { continued: boolean; materialized?: boolean; holdConflictPublication?: boolean; failSave?: boolean; lateFault?: "save" | "publishAssociations" },
   run: (scenario: RecheckScenario) => Promise<void>,
 ): Promise<void> {
   const { continued, materialized = false, holdConflictPublication = false } = options;
@@ -228,6 +228,15 @@ async function withRecheckScenario(
       state: createState(),
       cwd: () => source,
     });
+    let lateFaultInjected = false;
+    if (options.lateFault) {
+      controller.setFaultHooks({ [options.lateFault]: () => {
+        if (!lateFaultInjected && failureEvents(messages).length) {
+          lateFaultInjected = true;
+          throw new Error("injected persistence failure after gate wake");
+        }
+      } });
+    }
     if (options.failSave) {
       let failed = false;
       controller.setFaultHooks({ save: ({ taskStates }) => {
@@ -279,6 +288,7 @@ async function withRecheckScenario(
     } else {
       await waitForConflict(controller, started.executionId, taskId, messages);
       await waitForRuntimeIdle(controller);
+      if (options.lateFault) assert.ok(lateFaultInjected, "the post-wake fault must fire");
       if (!materialized) {
         assert.equal(raceEdited, true, "the test must edit main after a clean plan and before executeWaveLanding's recheck");
         assert.equal(initialPlanConflicts, 0, "the injected edit must follow a conflict-free initial plan");
@@ -388,6 +398,11 @@ test("continued materialized conflict keeps only its existing gate wake", async 
 });
 
 for (const continued of [false, true]) {
+  for (const lateFault of ["save", "publishAssociations"] as const) {
+    test(`${continued ? "continued" : "fresh"} materialized conflict wakes only once when later ${lateFault} fails`, async t => {
+      await withRecheckScenario(t, { continued, materialized: true, lateFault }, assertMaterializedConflict);
+    });
+  }
   test(`MarkClean during ${continued ? "continued" : "fresh"} conflict publication emits no stale conflict wake`, async (t) => {
     await withRecheckScenario(t, {
       continued,

@@ -6472,6 +6472,9 @@ export class BackgroundExecutionController {
     } catch (saveError) {
       this.addActivity(task, "bookkeeping", `Durable save failed after launch failure: ${messageOf(saveError)}`);
     }
+    // A later bookkeeping rejection cannot turn the same gate into a
+    // second conflict notification. The flag belongs only to this launch.
+    if (task.state === "conflicted" && runtime?.conflictWakeSent) return;
     if (preserved || !task.interruptionMode) {
       try {
         const wakeKind = task.state === "conflicted" ? "failure" : preserved ? "completion" : "failure";

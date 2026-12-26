@@ -57,6 +57,8 @@ export interface RuntimeTaskHandle {
    * recorded here too, from a launch rejection or a settled worker result.
    */
   captureCloseUnconfirmed?: string;
+  /** A materialized gate already notified the owner during this launch. */
+  conflictWakeSent?: boolean;
 }
 
 /** Durable save and association publication (the controller's tail orderings). */

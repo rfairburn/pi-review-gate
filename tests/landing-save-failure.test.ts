@@ -327,6 +327,30 @@ test("a cancelled continuation without an interrupt sends one recovery wake with
   await assert.rejects(readFile(join(harness.root, "continued.txt")), /ENOENT/);
 });
 
+test("a fresh cancelled worker settling during a direct interrupt does not send a second result", async t => {
+  const waves = require("../src/execution/wave-controller") as typeof import("../src/execution/wave-controller");
+  let entered = false;
+  t.mock.method(waves, "executeWave", async (input: Parameters<typeof waves.executeWave>[0]) => {
+    entered = true;
+    await new Promise<void>(resolve => input.signal!.addEventListener("abort", () => resolve(), { once: true }));
+    // The wave already chose its completed worker-failure result when the
+    // explicit interrupt arrived. It did not enter the aborted-wave path.
+    return {
+      waveId: "cancelled", phase: "completed", sourceRoot: input.cwd,
+      taskResults: [{ taskId: input.taskIds![0], status: "cancelled", summary: "stopped" }],
+    };
+  });
+  const harness = await createHarness(t);
+  await waitFor(() => entered);
+  const result = await harness.controller.interrupt({
+    executionId: harness.started.executionId, taskId: harness.taskId,
+    instructionId: "direct-stop", actor: "model", mode: "interrupt_as_failure",
+  });
+  assert.equal(result.tasks[0]?.state, "interrupted");
+  assert.equal(result.tasks[0]?.commands.at(-1)?.status, "acknowledged");
+  assert.ok(!harness.messages.some(text => text.includes("Failure recovery diagnostic")));
+});
+
 test("a pre-landing manifest save failure remains fatal and never lands", async t => {
   const harness = await createHarness(t, {
     target: "wave-manifest.json",

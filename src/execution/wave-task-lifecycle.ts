@@ -117,7 +117,6 @@ export async function runWaveTaskFresh(
   }) : undefined;
   let landingGuard = preTaskSnapshot;
   let failureNotice: string | undefined;
-  let conflictWakeSent = false;
   await deps.steering.prestart(group, task);
   task.generation += 1;
   const priorState = transitionTask(group, task, "capturing", "initial");
@@ -200,7 +199,8 @@ export async function runWaveTaskFresh(
       // notification after that validated landing.
       if (task.state === "conflicted") {
         await deps.wake.wake(task, "failure", deps.gates.criticalPrompt(conflictGate)!);
-        conflictWakeSent = true;
+        const runtime = deps.live.runtime(task.taskId);
+        if (runtime) runtime.conflictWakeSent = true;
       }
       return { materialized: true };
     },
@@ -264,9 +264,9 @@ export async function runWaveTaskFresh(
       task.summary = conflictGate
         ? `Merge conflict requires immediate resolution: ${conflictGate.paths.join(", ")}.`
         : finalRecheckConflictNotice(task, false);
-      if (!conflictGate && !conflictWakeSent) failureNotice = task.summary;
+      if (!conflictGate && !deps.live.runtime(task.taskId)?.conflictWakeSent) failureNotice = task.summary;
     }
-  } else if (result.phase === "aborted") {
+  } else if (result.phase === "aborted" || (worker?.status === "cancelled" && task.interruptionMode)) {
     transitionTask(group, task, task.interruptionMode ? "interrupted" : "paused_recoverable", task.interruptionMode ? "interrupted" : "cancelled");
     task.summary = task.interruptionMode
       ? `Executor acknowledged ${task.interruptionMode}.`
@@ -276,7 +276,7 @@ export async function runWaveTaskFresh(
   } else {
     transitionTask(group, task, worker?.bundle ? "paused_recoverable" : "failed", stoppedReason(worker?.status, "landing"));
     const failure = `Task ${task.taskId} failed: ${task.error ?? task.summary ?? "unknown failure"}`;
-    if (worker?.status === "cancelled" && !task.interruptionMode) failureNotice = failure;
+    if (worker?.status === "cancelled") failureNotice = failure;
     else await deps.wake.wake(task, "failure", failure);
   }
   preserveWorkerEvidenceWarnings(task);
@@ -310,7 +310,6 @@ export async function runWaveTaskContinuation(
   }) : undefined;
   let landingGuard = preTaskSnapshot;
   let failureNotice: string | undefined;
-  let conflictWakeSent = false;
   const pending = task.pendingContinuation;
   if (!pending) throw new Error("Continuation was interrupted before executor dispatch.");
   pending.instructions = await deps.steering.continuation(group, task, pending.instructions);
@@ -399,7 +398,8 @@ export async function runWaveTaskContinuation(
         // conflict notification while this callback is settling.
         if (task.state === "conflicted") {
           await deps.wake.wake(task, "failure", deps.gates.criticalPrompt(conflictGate)!);
-          conflictWakeSent = true;
+          const runtime = deps.live.runtime(task.taskId);
+          if (runtime) runtime.conflictWakeSent = true;
         }
         return { materialized: true };
       },
@@ -456,7 +456,7 @@ export async function runWaveTaskContinuation(
         task.summary = conflictGate
           ? `Merge conflict requires immediate resolution: ${conflictGate.paths.join(", ")}.`
           : finalRecheckConflictNotice(task, true);
-        if (!conflictGate && !conflictWakeSent) failureNotice = task.summary;
+        if (!conflictGate && !deps.live.runtime(task.taskId)?.conflictWakeSent) failureNotice = task.summary;
       }
     } else {
       transitionTask(group, task, result.lifecycle?.status === "cancelled" ? "interrupted" : "paused_recoverable", stoppedReason(result.lifecycle?.status, "landing"));

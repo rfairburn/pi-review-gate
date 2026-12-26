@@ -332,26 +332,38 @@ export function taskTiming(task: BackgroundTaskRecord, now = Date.now()): Backgr
   };
 }
 
+type TaskRuntimeSource = Pick<BackgroundTaskRecord, "createdAt" | "updatedAt" | "state" | "stateHistory" | "timingAccumulator">;
+
 /**
  * #228: the one elapsed runtime the live row and the completion notification
  * share. It counts from the task's first appearance and stops when the task
  * leaves the active set, so worker turns and reviews never restart it, and
  * moving between two settled states (a cleared conflict gate) adds nothing.
  */
-export function taskRuntimeMs(
-  task: Pick<BackgroundTaskRecord, "createdAt" | "updatedAt" | "state" | "stateHistory">,
-  now = Date.now(),
-): number {
-  let endedAt = now;
-  if (!isActiveTaskState(task.state)) {
-    const history = task.stateHistory ?? [];
-    let settled = history.length;
-    while (settled > 0 && !isActiveTaskState(history[settled - 1]!.state)) settled -= 1;
-    // Without an active entry before it, the end was never recorded: restoring
-    // an old record rebuilds a missing history from its creation time alone.
-    endedAt = Date.parse((settled > 0 ? history[settled]?.at : undefined) ?? task.updatedAt);
-  }
-  const elapsed = endedAt - Date.parse(task.createdAt);
+export function taskRuntimeMs(task: TaskRuntimeSource, now = Date.now()): number {
+  return isActiveTaskState(task.state) ? elapsedSinceCreation(task, now) : taskFinalRuntimeMs(task);
+}
+
+/**
+ * The runtime at the task's latest settlement. A completion notice can be
+ * formatted after the task was already continued, so later active entries are
+ * skipped rather than read as a task that is still running.
+ */
+export function taskFinalRuntimeMs(task: TaskRuntimeSource): number {
+  const history = task.stateHistory ?? [];
+  let last = history.length - 1;
+  while (last >= 0 && isActiveTaskState(history[last]!.state)) last -= 1;
+  let first = last;
+  while (first > 0 && !isActiveTaskState(history[first - 1]!.state)) first -= 1;
+  if (first > 0) return elapsedSinceCreation(task, Date.parse(history[first]!.at));
+  // No recorded settlement: restoring an old record rebuilds missing history
+  // and timing from the creation time alone, which is not an end time.
+  const terminalAt = task.timingAccumulator?.terminalAt;
+  return elapsedSinceCreation(task, Date.parse(terminalAt && terminalAt !== task.createdAt ? terminalAt : task.updatedAt));
+}
+
+function elapsedSinceCreation(task: TaskRuntimeSource, end: number): number {
+  const elapsed = end - Date.parse(task.createdAt);
   return Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
 }
 

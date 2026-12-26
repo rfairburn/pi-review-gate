@@ -158,12 +158,6 @@ export interface OperationRecord {
    */
   incompleteWorktree?: {
     startedAt: string;
-    /**
-     * Saved once every Git command of the failed recreation is known to have
-     * exited. Until then one may still be using the folder, also after a host
-     * stop or a failed save.
-     */
-    gitExited?: true;
   };
   artifactDir: string;
   adapter?: string;
@@ -509,12 +503,22 @@ function isOperationRecord(value: unknown): value is OperationRecord {
     && (record.instructions === undefined || Array.isArray(record.instructions));
 }
 
+/**
+ * #1332: exists from before the first Git command of a worktree recreation until
+ * every one is known to have exited. It is a file of its own, so a host stop, a
+ * failed save or the cleanup of the worktree folder cannot lose it.
+ */
+export function worktreeGitMarkerPath(record: Pick<OperationRecord, "artifactDir">): string {
+  return join(record.artifactDir, "worktree-git-running.txt");
+}
+
 /** #1332: nothing may be created in, or removed from, a folder that Git may still be writing. */
 export async function incompleteWorktreeRefusal(record: OperationRecord): Promise<string | undefined> {
-  if (!record.incompleteWorktree || record.incompleteWorktree.gitExited) return undefined;
-  const present = await lstat(record.worktreeRoot).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
+  if (!record.incompleteWorktree) return undefined;
+  const marker = worktreeGitMarkerPath(record);
+  const present = await lstat(marker).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
   if (!present) return undefined;
-  return `Recreating the worktree ${record.worktreeRoot} did not finish, and its Git command may still be running. Make sure no Git process uses that folder, delete the folder, and continue again; it is then recreated from the verified checkpoint.`;
+  return `Recreating the worktree ${record.worktreeRoot} did not finish, and its Git command may still be running. Make sure no Git process uses that folder, delete the file ${marker}, and continue again; the worktree is then recreated from the verified checkpoint.`;
 }
 
 export async function buildOperationDiagnostics(record: OperationRecord, waveRoot: string): Promise<OperationDiagnostics> {

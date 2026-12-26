@@ -389,9 +389,10 @@ diagnosis ([Delegated execution](delegated-execution.md#landing-and-source-prese
 If a continued task's worktree is missing, it is recreated from the verified
 checkpoint. A recreation that did not finish is recorded, and that folder is never
 used as it is: the next continuation removes it and starts again. If Git may still
-be running in it, or the application stopped before Git's exit was recorded, the
-continuation is refused and names the folder. Once no Git
-process uses the folder, delete it and continue again.
+be running in it, or the application stopped before Git's exit was known, the
+continuation is refused. The message names the folder and a marker file,
+`worktree-git-running.txt`, in the task's artifact directory. Once no Git process
+uses the folder, delete that file and continue again.
 
 ## Explicit salvage of worker work without a checkpoint
 

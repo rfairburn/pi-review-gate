@@ -29,6 +29,7 @@ import { createWorkerWorktree, discardIncompleteWorktree, pinCommit, removeWorkt
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import {
   incompleteWorktreeRefusal,
+  worktreeGitMarkerPath,
   createReattachmentBundle,
   createIncident,
   markUnconfirmedCleanup,
@@ -908,6 +909,8 @@ async function ensureRecoveryWorktree(
   if (!record.checkpoint?.verified) throw new Error("Cannot recreate worker without a verified recovery checkpoint.");
   record.incompleteWorktree = { startedAt: new Date().toISOString() };
   await writeOperationRecord(record);
+  const gitMarker = worktreeGitMarkerPath(record);
+  await fs.writeFile(gitMarker, `Git may still be using ${record.worktreeRoot}. Delete this file only when no Git process uses that folder.\n`);
   let worktree: WorkerWorktree;
   try {
     if (incomplete) await discardIncompleteWorktree(capture, record.taskId);
@@ -919,18 +922,12 @@ async function ensureRecoveryWorktree(
       signal,
     }));
   } catch (error) {
-    if (!isCleanupUnconfirmed(error)) {
-      record.incompleteWorktree.gitExited = true;
-      // Without this the folder stays refused, so a failed save is safe and must
-      // not replace the original error.
-      await writeOperationRecord(record).catch(() => undefined);
-    } else {
-      // The refusal lasts until a person deletes the folder, so it must be there
-      // even when the cleanup removed it before its Git command got stuck.
-      await fs.mkdir(record.worktreeRoot, { recursive: true }).catch(() => undefined);
-    }
+    // If the marker stays, the folder stays refused, which is safe; the original
+    // error is what matters here.
+    if (!isCleanupUnconfirmed(error)) await fs.rm(gitMarker, { force: true }).catch(() => undefined);
     throw error;
   }
+  await fs.rm(gitMarker, { force: true });
   delete record.incompleteWorktree;
   record.worktreeRoot = worktree.worktreeRoot;
   record.effectiveCwd = worktree.effectiveCwd;

@@ -386,6 +386,7 @@ export async function runWaveTaskContinuation(
       onUpdate: (update) => waveContinuationProgress(group, task, update, deps),
     });
     task.bundle = result.inspection.bundle;
+    if (task.result && result.worktreeWarning) task.result.infrastructureWarnings = [result.worktreeWarning];
     const undeliveredSteering = deps.steering.failUndelivered(task, "The continuation ended before the queued steering instruction reached a verified transport.");
     command.status = "acknowledged";
     command.acknowledgedAt = new Date().toISOString();
@@ -470,6 +471,9 @@ function recordUnconfirmedCleanup(task: BackgroundTaskRecord, deps: WaveLifecycl
 }
 
 function preserveWorkerEvidenceWarnings(task: BackgroundTaskRecord): void {
+  for (const warning of task.result?.infrastructureWarnings ?? []) {
+    if (warning.startsWith("WARNING:") && !task.summary?.includes(warning)) task.summary = `${task.summary ?? ""}\n\n${warning}`;
+  }
   for (const line of (task.result?.taskResults[0]?.summary ?? "").split(/\r?\n/)) {
     if (line.startsWith("WARNING: Isolated worktree") && !task.summary?.includes(line)) {
       task.summary = `${task.summary ?? ""}\n\n${line}`;

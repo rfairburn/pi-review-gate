@@ -469,6 +469,11 @@ export function ignoreConfirmedFailure(error: unknown): void {
   if (isCleanupUnconfirmed(error)) throw error;
 }
 
+/** Shown with a finished task: its outcome stands, but its worktree cleanup stopped. */
+export function worktreeCleanupWarning(error: Error): string {
+  return `WARNING: Worktree cleanup stopped because a Git command may still be running: ${error.message}`;
+}
+
 function throwIfAborted(signal?: AbortSignal): void {
   if (!signal?.aborted) return;
   if (signal.reason instanceof Error) throw signal.reason;

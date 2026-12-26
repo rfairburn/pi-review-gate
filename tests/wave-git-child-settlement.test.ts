@@ -16,8 +16,10 @@ import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { settleWritingChild } from "../src/capture";
+import { normalizeConfig } from "../src/config";
 import { isCleanupUnconfirmed } from "../src/checkpoint/errors";
 import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
+import { executeWave } from "../src/execution/wave-controller";
 import { gitCatFileBlob, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase, discoverWaveSource } from "../src/execution/wave-repository";
 import { createWorkerWorktree, pinCommit, removeWorktree } from "../src/execution/wave-worktrees";
@@ -132,6 +134,7 @@ const unconfirmed: Array<{ name: string; words: string; nth?: number; run: (base
   } },
   { name: "a capture does not retry its line-ending recheck", words: "config --get-regexp", nth: 2, run: (_, source, artifacts) => capture(source, artifacts) },
   { name: "an index command killed for its time limit is bounded", words: "read-tree", run: (_, source, artifacts) => capture(source, artifacts) },
+  { name: "a capture keeps the index of a stuck verification", words: "write-tree", nth: 2, run: (_, source, artifacts) => capture(source, artifacts) },
   { name: "a worktree whose status is unknown is not removed", words: "status --porcelain", run: async (base) => {
     const { worktreeRoot } = await createWorkerWorktree(base, "task-0");
     return removeWorktree(worktreeRoot, base.repositoryPath);
@@ -147,7 +150,14 @@ for (const { name, words, nth, run } of unconfirmed) {
     assert.ok(isCleanupUnconfirmed(error), String(error));
     assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
     if (/worktree add|status/.test(words)) await access(join(base.waveRoot, "workers", "task-0"));
-    if (/config|read-tree/.test(words)) assert.equal((await readdir(artifacts)).length, 2, "the capture folder Git may still use is kept");
+    if (/config|-tree/.test(words)) {
+      const kept = (await readdir(artifacts)).find((name) => join(artifacts, name) !== base.waveRoot);
+      assert.ok(kept, "the capture folder Git may still use is kept");
+      if (words === "write-tree") {
+        const files = await readdir(join(artifacts, kept), { recursive: true });
+        assert.ok(files.some((file) => file.endsWith(".wave-verify-index.tmp")), files.join("\n"));
+      }
+    }
     await closed();
   });
 }
@@ -160,6 +170,31 @@ test("#1306 unconfirmed wave Git child: cleaning up a failed worktree creation s
   const { later, closed } = stickWhenStarted(t, "worktree remove");
   const error = await createWorkerWorktree(base, "task-0", abort.signal).then(() => assert.fail("an interrupted creation cannot succeed"), (reason: unknown) => reason);
   assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+});
+
+test("#1306 a finished wave keeps its outcome and warns when its worktree cleanup is unconfirmed", async (t) => {
+  const { source, artifacts } = await fixture(t);
+  const config = normalizeConfig({
+    externalAgents: { fail: {
+      adapter: "run-as-binary", command: process.execPath,
+      execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", "process.stdin.resume().on('end', () => process.exit(1))"] },
+    } },
+    execution: {
+      workerResources: { default: { selection: { source: "external", id: "fail" }, maxConcurrent: 1 } },
+      routes: { execute: [{ resourceId: "default" }], research: [] },
+    },
+  });
+  // Only the final cleanup asks for a worktree's status in exactly this form.
+  const { later, closed } = stickWhenStarted(t, "status --porcelain=v1 --untracked-files=all --ignored");
+  const result = await executeWave({
+    cwd: source, artifactDir: artifacts, maxWorkers: 1, config,
+    tasks: [{ title: "fails", instructions: "noop", acceptanceCriteria: [] }],
+  });
+  assert.equal(result.integration?.status, "worker_failure");
+  assert.equal(result.infrastructureWarnings?.length, 1);
+  assert.match(result.infrastructureWarnings[0]!, /^WARNING: Worktree cleanup stopped .*cleanup_unconfirmed/);
   assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
   await closed();
 });

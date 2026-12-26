@@ -1381,9 +1381,12 @@ async function verifyCaptureConsistency(
       verificationIndex,
       signal,
     );
-  } finally {
-    await fs.rm(verificationIndex, { force: true }).catch(() => {});
+  } catch (error) {
+    // A Git child that may still be live keeps its index.
+    if (!isCleanupUnconfirmed(error)) await fs.rm(verificationIndex, { force: true }).catch(() => {});
+    throw error;
   }
+  await fs.rm(verificationIndex, { force: true }).catch(() => {});
   if (verifiedTreeSha !== capturedTreeSha) {
     return { consistent: false, reason: "captured filesystem contents changed" };
   }

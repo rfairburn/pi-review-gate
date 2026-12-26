@@ -24,7 +24,7 @@ import { executeWaveLanding, inspectLandingRecoveryManifests, planWaveLanding, r
 import { readWaveCaptureRecord, type WaveCaptureResult } from "./wave-repository";
 import { runWaveWorkerLifecycle, type WaveWorkerLifecycleResult } from "./wave-worker-lifecycle";
 import { createTaskInstructionEvidenceRecorder, persistTaskDefinition, resumeWaveWorker, synchronizeTaskAndOperationToolCatalog, type WaveWorkerResult, type WaveWorkerTask } from "./wave-worker";
-import { createWorkerWorktree, pinCommit, removeWorktree, type WorkerWorktree } from "./wave-worktrees";
+import { createWorkerWorktree, pinCommit, removeWorktree, worktreeCleanupWarning, type WorkerWorktree } from "./wave-worktrees";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import {
   createReattachmentBundle,
@@ -343,6 +343,8 @@ export async function continueOperation(input: {
   integration?: WaveIntegrationResult;
   landing?: LandingExecutionResult;
   duplicateInstruction?: boolean;
+  /** Set when a landed continuation's worktree cleanup left a Git child unconfirmed. */
+  worktreeWarning?: string;
 }> {
   const resolved = await resolveOperation(input.bundle);
   const { waveRoot, manifest } = resolved;
@@ -769,8 +771,11 @@ export async function continueOperation(input: {
   }
   await writeOperationRecord(record);
   await publishContinuationManifest(join(waveRoot, "wave-manifest.json"), manifest, lifecycle, integration, landing);
+  let worktreeWarning: string | undefined;
   if (landing.status === "landed") {
-    await removeWorktree(recoveryWorktree.worktreeRoot, capture.repositoryPath).catch(() => {});
+    await removeWorktree(recoveryWorktree.worktreeRoot, capture.repositoryPath).catch((error: unknown) => {
+      if (isCleanupUnconfirmed(error)) worktreeWarning = worktreeCleanupWarning(error);
+    });
   }
   await releaseContinuationOwner();
   return {
@@ -778,6 +783,7 @@ export async function continueOperation(input: {
     lifecycle,
     integration,
     landing,
+    ...(worktreeWarning ? { worktreeWarning } : {}),
   };
   } finally {
     await releaseContinuationOwner();
@@ -1323,7 +1329,12 @@ async function retryOperationStage<T>(
         retryable,
       }), error));
       record.state = retryable ? "retrying" : "paused_recoverable";
-      await writeOperationRecord(record);
+      try {
+        await writeOperationRecord(record);
+      } catch (writeError) {
+        // A failed save must not replace the only report of a possibly live child.
+        if (!isCleanupUnconfirmed(error)) throw writeError;
+      }
       if (!retryable) throw error;
       retries += 1;
       const delay = computeRetryDelay(policy.baseDelayMs, policy.maxDelayMs, policy.jitter, retries);

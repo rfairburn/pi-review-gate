@@ -17,6 +17,7 @@ import {
   pinCommit,
   ignoreConfirmedFailure,
   removeWorktree,
+  worktreeCleanupWarning,
   isWorktreeClean,
 } from "./wave-worktrees";
 import type {
@@ -870,6 +871,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   const manifestWriter = new SerialWriter<WaveManifest>((manifest) => writeWaveManifest(waveRoot, manifest));
   let nextManifestRevision = 1;
   let manifestPersistenceWarning: string | undefined;
+  let worktreeCleanupError: Error | undefined;
   const queueManifestWrite = (manifest: WaveManifest): Promise<void> => {
     const publication = manifestWriter.write({ ...manifest, revision: nextManifestRevision++ });
     void publication.catch((error: unknown) => {
@@ -877,8 +879,13 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     });
     return publication;
   };
-  const infrastructureWarnings = (): Pick<WaveResult, "infrastructureWarnings"> =>
-    manifestPersistenceWarning ? { infrastructureWarnings: [manifestPersistenceWarning] } : {};
+  const infrastructureWarnings = (): Pick<WaveResult, "infrastructureWarnings"> => {
+    const warnings = [
+      ...(manifestPersistenceWarning ? [manifestPersistenceWarning] : []),
+      ...(worktreeCleanupError ? [worktreeCleanupWarning(worktreeCleanupError)] : []),
+    ];
+    return warnings.length > 0 ? { infrastructureWarnings: warnings } : {};
+  };
 
   const startWorker = async (taskIndex: number, initialLease: ExecutorPoolLease): Promise<void> => {
     let currentLease = initialLease;
@@ -1300,7 +1307,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     await queueManifestWrite(buildManifest(waveId, "completed", capture, taskResultsArray, "worker_failure", undefined, workerFailureOutcome, undefined, handles, taskExecutorInfo, taskReviewCycles, taskCandidateCommits));
 
     // Cleanup clean worktrees.
-    await cleanupWorktrees(handles, capture);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture);
 
     return {
       ...infrastructureWarnings(),
@@ -1500,7 +1507,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     ));
 
     // Cleanup clean worktrees (preserve integration worktree for conflict diagnosis).
-    await cleanupWorktrees(handles, capture);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture);
 
     return {
       ...infrastructureWarnings(),
@@ -1517,7 +1524,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   // For "integrated" use the finalCommitSha; for "no_changes" use the baseCommit.
   if (!integrationResult) {
     // Should not be reached, but handle defensively.
-    await cleanupWorktrees(handles, capture);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture);
     return {
       ...infrastructureWarnings(),
       waveId,
@@ -1617,7 +1624,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       taskCandidateCommits,
     ));
 
-    await cleanupWorktrees(handles, capture, integrationWorktree);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture, integrationWorktree);
 
     return {
       ...infrastructureWarnings(),
@@ -1699,7 +1706,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       taskCandidateCommits,
     ));
 
-    await cleanupWorktrees(handles, capture, integrationWorktree);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture, integrationWorktree);
 
     return {
       ...infrastructureWarnings(),
@@ -1754,7 +1761,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   ));
 
   // Cleanup clean worktrees including integration worktree.
-  await cleanupWorktrees(handles, capture, integrationWorktree);
+  worktreeCleanupError = await cleanupWorktrees(handles, capture, integrationWorktree);
 
   const landingMessage = landingResult.status === "landed"
     ? "Wave completed: executor changes landed in the source workspace"

@@ -1244,6 +1244,7 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
     const { record } = inspection;
     if (inspection.live) return undefined;
     const verified = inspection.checkpointVerification.status === "verified";
+    const landed = inspection.manifest.landingStatus === "landed";
     const continuable = inspection.safeActions.includes("continue");
     // Force-merge and in-place continuation refuse an unfinished landing; an
     // ordinary continuation recovers a verified one first.
@@ -1268,14 +1269,18 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
         // the follow-up's newer checkpoint.
         return "retained";
       }
-      if (accepted && !["running", "compacting", "retrying", "landed"].includes(record.state)) return "accepted";
+      const interrupted = ["running", "compacting", "retrying"].includes(record.state);
+      if (accepted && !interrupted && record.state !== "landed") return "accepted";
+      // After an earlier landing, a continuation takes the interrupted edits as
+      // already landed: it can report success without applying them.
+      if (interrupted && landed) return "salvage";
       return continuable && evidenceSaved ? "checkpoint" : "salvage";
     }
     await verifyInPlaceContinuation({
       waveRoot: inspection.bundle.waveRoot, record,
       capture: await readWaveCaptureRecord(inspection.bundle.waveRoot), manifest: inspection.manifest,
     });
-    return evidenceSaved ? "in_place" : "salvage";
+    return evidenceSaved && !landed ? "in_place" : "salvage";
   } catch {
     return undefined;
   }

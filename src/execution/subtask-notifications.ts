@@ -754,17 +754,17 @@ export function restorePauseNotice(
   } else if (cause.route === "landing_blocked") {
     step = "a landing did not finish and cannot be recovered automatically. Use SubtasksInspect to find its recovery manifest and resolve it before changing the workspace; SubtasksContinue and SubtasksForceMerge are refused until then.";
   } else if (cause.route === "retained") {
-    step = `neither SubtasksContinue nor SubtasksForceMerge accepts this task's saved state, but its files remain in ${join(task.waveRoot ?? "", "workers", task.taskId)}. Copy what you need from there, then start a replacement with SubtasksAdd for the rest.`;
+    step = `this task's saved state is inconsistent, so SubtasksContinue and SubtasksForceMerge cannot finish it, but its files remain in ${join(task.waveRoot ?? "", "workers", task.taskId)}. Copy what you need from there, then start a replacement with SubtasksAdd for the rest.`;
   } else if (cause.route === "replace") {
     step = group.kind === "inplace"
-      ? "the worker cannot be resumed, but its writes remain in the workspace. Check them there, then start a replacement with SubtasksAdd if work remains."
+      ? "the worker cannot be resumed, but its writes remain in the workspace. Confirm that no worker is still writing and check them there, then start a replacement with SubtasksAdd if work remains."
       : "this task saved nothing that can be resumed, so start a replacement with SubtasksAdd if you still need it.";
   } else if (cause.route === "in_place") {
     step = `no saved checkpoint can be used, but the worker's files remain. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true to resume there, or SubtasksForceMerge to salvage them unreviewed.${followUp}`;
   } else if (accepted && cause.unverified === undefined) {
     step = "use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again.";
   } else if (cause.route === "salvage") {
-    step = "the worker cannot be resumed, but its files remain. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed, or start a replacement with SubtasksAdd.";
+    step = "the worker cannot be resumed safely, but its files remain. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed, or start a replacement with SubtasksAdd.";
   } else if (cause.unverified !== undefined) {
     const otherwise = group.kind === "execute" && task.waveRoot !== undefined
       ? "If it cannot be fixed, SubtasksForceMerge may still salvage the worker's files; otherwise start a replacement with SubtasksAdd."

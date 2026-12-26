@@ -845,9 +845,9 @@ test("restore after an interrupted landing names Continue, which recovers the la
 
 test("restore after an interrupted landing with a forged manifest names no command that would be refused", () => landingInterrupted(true));
 
-const salvageStep = /the worker cannot be resumed, but its files remain\. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed/;
-async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, step, act }: {
-  kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean;
+const salvageStep = /the worker cannot be resumed safely, but its files remain\. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed/;
+async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, step, act }: {
+  kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean;
   step: RegExp; act: "salvage" | "in-place" | "replace" | "retained";
 }): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
@@ -878,9 +878,9 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
     const fail = retry ? `if(!fs.existsSync(${JSON.stringify(attempted)})){fs.writeFileSync(${JSON.stringify(attempted)},'');process.exit(1);}` : "";
     const kill = `setInterval(()=>{if(fs.existsSync(${JSON.stringify(started)}))process.kill(HOST,'SIGKILL'),process.exit(1);},10);`;
     const reply = "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'done'}));";
-    // Reviews pass until the host starts the follow-up; that review never ends.
+    // The follow-up starts once the first result has landed. It ends in its turn, or in its review.
     const reviewing = `const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>{if(fs.existsSync(${JSON.stringify(attempted)})){${kill}return;}process.stdout.write(JSON.stringify({verdict:'pass',summary:'ok',findings:[]}));});`;
-    const crashing = followUp ? `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt',fs.existsSync(${JSON.stringify(attempted)})?'second\\n':'first\\n');${reply}});` : `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt','unfinished\\n');${fail}${kill}});`;
+    const crashing = followUp ? `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');const again=fs.existsSync(${JSON.stringify(attempted)});fs.writeFileSync('base.txt',again?'second\\n':'first\\n');${midTurn ? `if(again){${kill}return;}` : ""}${reply}});` : `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt','unfinished\\n');${fail}${kill}});`;
     const host = `const { BackgroundExecutionController } = require(${JSON.stringify(require.resolve("../src/execution/background-controller"))});
       const { normalizeConfig } = require(${JSON.stringify(require.resolve("../src/config"))});
       const { createState } = require(${JSON.stringify(require.resolve("../src/state"))});
@@ -894,7 +894,7 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
               fs.writeFileSync(${JSON.stringify(attempted)}, "");
               controller.continueTask({ executionId: group.executionId, taskId: task().taskId, actor: "model", instructionId: "more", instructions: "Add more" }); }, 20); } });
       setTimeout(() => { for (const { executionId } of controller.list()) for (const task of controller.inspect(executionId).tasks) console.error(task.state, task.error ?? task.summary);
-        process.exit(3); }, 25_000);`;
+        process.exit(3); }, 60_000);`;
     const crash = await exec(process.execPath, ["-e", host], { cwd: root }).then(() => undefined, (error: { code?: number; stderr?: string }) => error);
     assert.ok(crash && crash.code !== 3 && !crash.stderr, `only the worker ended its host: ${crash?.stderr ?? crash?.code}`);
     const { root: groupRoot, executionId } = JSON.parse(await readFile(started, "utf8")) as { root: string; executionId: string };
@@ -959,6 +959,15 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
     }
     if (act === "salvage") {
       const landed = await second.forceMerge({ executionId, taskId: saved.taskId, actor: "model", mergeAnyhow: false, instructionId: "salvage" });
+      if (midTurn) {
+        // Both versions reach the owner; a continuation here would drop the second one.
+        assert.equal(landed.tasks[0]!.state, "conflicted");
+        assert.match(await readFile(join(root, "base.txt"), "utf8"), /<<<<<<< current workspace\nfirst\n[\s\S]*=======\nsecond\n>>>>>>>/);
+        await writeFile(join(root, "base.txt"), "second\n");
+        assert.equal((await second.markClean()).cleared, true);
+        assert.equal(second.inspect(executionId).tasks[0]!.state, "landed");
+        return;
+      }
       assert.equal(landed.tasks[0]!.state, "landed");
       assert.equal(await readFile(join(root, "base.txt"), "utf8"), "unfinished\n", "the interrupted edit landed");
       return;
@@ -987,12 +996,15 @@ test("a crash in the first turn after a retry names salvage, not the retry check
 
 test("a crash in the first turn of an in-place task names a replacement, which finishes the work", () => crashInterrupted({
   kind: "inplace", act: "replace",
-  step: /the worker cannot be resumed, but its writes remain in the workspace\. Check them there, then start a replacement with SubtasksAdd/,
+  step: /the worker cannot be resumed, but its writes remain in the workspace\. Confirm that no worker is still writing and check them there, then start a replacement with SubtasksAdd/,
 }));
+
+test("a crash while a follow-up to landed work runs names salvage, which keeps the interrupted edit", () =>
+  crashInterrupted({ followUp: true, midTurn: true, step: salvageStep, act: "salvage" }));
 
 test("a crash while a follow-up is reviewed names the retained files, not a refused command", () => crashInterrupted({
   followUp: true, act: "retained",
-  step: /neither SubtasksContinue nor SubtasksForceMerge accepts this task's saved state, but its files remain in /,
+  step: /saved state is inconsistent, so SubtasksContinue and SubtasksForceMerge cannot finish it, but its files remain in /,
 }));
 
 test("a legacy operation adopted by restore is reported once, and one adopted by Continue is not", async () => {

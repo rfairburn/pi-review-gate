@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed } from "../checkpoint/errors";
 import { atomicWrite } from "./durable-write";
 import type { ExecutorSession } from "./types";
 import type { ExecutorSelection } from "../config";
@@ -448,17 +448,9 @@ export function markUnconfirmedCleanup(incident: ExecutionIncident, error: unkno
   return incident;
 }
 
-/** Save a failure. A failed save never replaces the only report of a possibly live Git child. */
-export async function writeFailedOperationRecord(record: OperationRecord, error: unknown): Promise<void> {
-  try {
-    await writeOperationRecord(record);
-  } catch (writeError) {
-    if (!isCleanupUnconfirmed(error)) throw writeError;
-  }
-}
-
 const operationWriteTails = new Map<string, Promise<void>>();
 
+/** A failed save never replaces the only report of a Git child that may still be live. */
 export async function writeOperationRecord(record: OperationRecord): Promise<void> {
   record.revision += 1;
   record.updatedAt = new Date().toISOString();
@@ -471,6 +463,10 @@ export async function writeOperationRecord(record: OperationRecord): Promise<voi
   operationWriteTails.set(path, operation);
   try {
     await operation;
+  } catch (error) {
+    const live = record.incidents.find((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt);
+    if (!live) throw error;
+    throw new GitCheckpointError(`${live.cleanupUnconfirmed}; the operation record could not be saved: ${error instanceof Error ? error.message : String(error)}`, "cleanup_unconfirmed");
   } finally {
     if (operationWriteTails.get(path) === operation) operationWriteTails.delete(path);
   }

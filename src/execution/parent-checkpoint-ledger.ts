@@ -597,7 +597,8 @@ export class ParentCheckpointLedger {
         `advanceReviewCheckpoint refused (capture_timeout): ${messageOf(deadline.signal.reason)}`);
       return true;
     };
-    let unconfirmed = false;
+    /** Set by an advance whose own cleanup, or Git child, was not confirmed. */
+    const cleanup = { unconfirmed: false };
     try {
       for (const old of [oldWindow, oldExchange]) {
         if (updates.has(old.descriptor)) continue;
@@ -622,7 +623,7 @@ export class ParentCheckpointLedger {
         if (eligiblePaths.length === 0) continue;
         const checkpointId = `parent-landed-${randomUUID()}`;
         if (expired()) return;
-        const advanced = await this.advanceParentReviewEvidence(sourceRoot, old, eligiblePaths, checkpointId, faultContext, deadline.signal);
+        const advanced = await this.advanceParentReviewEvidence(sourceRoot, old, eligiblePaths, checkpointId, faultContext, deadline.signal, cleanup);
         // Register any returned composite for owned cleanup FIRST, so a later
         // revalidation failure can neither promote it nor strand it outside the
         // cleanup path in the finally below.
@@ -637,7 +638,6 @@ export class ParentCheckpointLedger {
         }
         if ((advanced.ok || advanced.aborted) && expired()) return;
         if (!advanced.ok) {
-          unconfirmed = advanced.unconfirmed === true;
           // #803: the review-evidence advance is optional bookkeeping, never a
           // landing or conflict-clearance gate. Abandon the whole optional
           // advance: both BEFORE owners, the evidence/event offsets, and every
@@ -706,8 +706,8 @@ export class ParentCheckpointLedger {
       // advance failure that made this composite unreachable in the first
       // place (or turning tolerated bookkeeping into a landing failure).
       for (const update of updates.values()) {
-        if (unconfirmed && update.descriptor.kind === "git") {
-          // No Git command starts beside the advance's possibly live child.
+        if (cleanup.unconfirmed && update.descriptor.kind === "git") {
+          // No Git command starts beside a child the advance may have left live.
           this.reportParentCheckpointCleanupUnconfirmed(faultContext, "releaseReviewCheckpoint",
             "release was not attempted: a Git process may still be live", update.descriptor.checkpoint.windowId);
           continue;
@@ -778,7 +778,8 @@ export class ParentCheckpointLedger {
     checkpointId: string,
     context: BackgroundFaultContext,
     signal: AbortSignal,
-  ): Promise<{ ok: true; descriptor: ReviewCheckpointDescriptor } | { ok: false; detail: string; aborted?: boolean; unconfirmed?: boolean }> {
+    cleanup: { unconfirmed: boolean },
+  ): Promise<{ ok: true; descriptor: ReviewCheckpointDescriptor } | { ok: false; detail: string; aborted?: boolean }> {
     if (old.descriptor.kind === "git") {
       // Root resolution is an independent precondition, so it stays outside the
       // advance boundary. The selector paths are already repository-relative,
@@ -793,6 +794,7 @@ export class ParentCheckpointLedger {
         return { ok: false, detail: `advanceGitCheckpoint threw: ${detail}` };
       }
       if (advanced.status !== "ok") {
+        cleanup.unconfirmed = advanced.reason === "cleanup_unconfirmed" || advanced.cleanupUnconfirmed !== undefined;
         const detail = `advanceGitCheckpoint refused (${advanced.reason}): ${advanced.detail ?? "no detail"}`;
         // The advance ran its own ownership-gated cleanup and reports what it
         // could not confirm; that status is a separate diagnostic and never
@@ -818,7 +820,7 @@ export class ParentCheckpointLedger {
         if (GIT_OWNERSHIP_REASONS.has(advanced.reason) && advanced.verification !== "composite") {
           throw new Error(`Parent Git checkpoint ownership validation failed: ${detail}`);
         }
-        return { ok: false, detail, aborted: advanced.reason === "aborted", unconfirmed: advanced.reason === "cleanup_unconfirmed" || advanced.childMayBeLive };
+        return { ok: false, detail, aborted: advanced.reason === "aborted" };
       }
       return { ok: true, descriptor: { kind: "git", checkpoint: advanced.value.descriptor } };
     }
@@ -852,7 +854,7 @@ export class ParentCheckpointLedger {
     if (advanced.verification === "original-owner") {
       throw new Error(`Parent raw checkpoint ownership validation failed: ${advanced.detail ?? advanced.reason}`);
     }
-    return { ok: false, detail, aborted: advanced.reason === "aborted", unconfirmed: advanced.reason === "cleanup_unconfirmed" || advanced.childMayBeLive };
+    return { ok: false, detail, aborted: advanced.reason === "aborted" };
   }
 
   /** A missing sidecar acknowledgement leaks conservatively; it must not

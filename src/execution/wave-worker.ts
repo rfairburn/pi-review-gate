@@ -28,7 +28,6 @@ import {
   createReattachmentBundle,
   operationRecordPath,
   readOperationRecord,
-  writeFailedOperationRecord,
   writeOperationRecord,
   type ExecutionIncident,
   type ExecutorAssignmentRecord,
@@ -798,7 +797,7 @@ async function runWithPoolFailover(input: {
         incident.terminalCode = "recovery_state_corrupt_or_unverifiable";
         incident.message = `${message}; the recovery checkpoint could not be created or verified. ${checkpointError instanceof Error ? checkpointError.message : String(checkpointError)}`;
         input.operation.state = "failed_critical";
-        await writeFailedOperationRecord(input.operation, checkpointError);
+        await writeOperationRecord(input.operation);
         return {
           recovered: {
             status: "critical",
@@ -1137,7 +1136,7 @@ export async function runWaveWorker(input: WaveWorkerInput): Promise<WaveWorkerR
       retryable: false,
       terminalCode: "recovery_state_corrupt_or_unverifiable",
     }), error));
-    await writeFailedOperationRecord(operation, error);
+    await writeOperationRecord(operation);
     return {
       status: "executor_error",
       taskId,
@@ -1545,7 +1544,7 @@ export async function resumeWaveWorker(input: WaveWorkerContinuationInput): Prom
       retryable: false,
       terminalCode: "recovery_state_corrupt_or_unverifiable",
     }), error));
-    await writeFailedOperationRecord(operation, error);
+    await writeOperationRecord(operation);
     return {
       status: "executor_error",
       taskId,

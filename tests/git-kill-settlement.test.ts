@@ -32,6 +32,7 @@ import { runReview } from "../src/review";
 import { holdGit } from "./helpers/held-git";
 import { reportedTeardown } from "./helpers/reported-teardown";
 
+const checkpoints = require("../src/review-checkpoint") as typeof import("../src/review-checkpoint");
 const BOUND = 60_000;
 
 // ── scripted children ────────────────────────────────────────────────────────
@@ -287,7 +288,6 @@ test("#1320 a stuck cleanup command of a failed advance is reported beside that 
   assert.ok(result.status === "failed", JSON.stringify(result));
   assert.equal(result.reason, "patch_too_large", "the original failure is kept");
   assert.match(result.cleanupUnconfirmed ?? "", /may still be live/);
-  assert.equal(result.childMayBeLive, true);
   assert.deepEqual(later, []);
   await closed();
 });
@@ -318,23 +318,39 @@ test("#1320 a stuck parent checkpoint check keeps its type for the subtask that 
   await closed();
 });
 
-test("#1320 a stuck second parent advance does not release the first one beside it", async (t) => {
+/** A landing advances the review window, then its exchange; `reason` is how the second one fails. */
+for (const reason of ["cleanup_unconfirmed", "aborted", "pin_ref_mismatch"] as const) test(`#1320 a second parent advance that failed as ${reason} with a stuck Git child does not release the first one beside it`, async (t) => {
   const { root, git } = await repository(t);
   const baseline = async (id: string) => ({ kind: "checkpoint" as const, cwd: root, capturedAt: "", descriptor: { kind: "git" as const, checkpoint: (await arm(root, id)).descriptor } });
   const window = { id: 1, baseline: await baseline("window"), activeExchange: { baseline: await baseline("exchange") }, evidence: { events: [], finalAssistantSummaries: [] }, requestHistory: [] };
   const warnings: string[] = [];
   const ledger = new ParentCheckpointLedger({
-    cwd: () => root, state: () => ({ reviewWindow: window }), config: () => normalizeConfig({ review: { reviewLandedChanges: false } }),
+    cwd: () => root, state: () => ({ reviewWindow: window }), config: () => normalizeConfig({ review: { reviewLandedChanges: false }, reviewCaptureTimeoutMs: 20_000 }),
     addActivityContext: (_context: unknown, _phase: string, message: string) => { warnings.push(message); },
   } as unknown as ConstructorParameters<typeof ParentCheckpointLedger>[0]);
   const before = new Map([[window.baseline.descriptor, new Set<string>()], [window.activeExchange.baseline.descriptor, new Set<string>()]]);
-  // The exchange's own checkpoint is first named when its advance starts.
-  const { later, closed } = holdGit(t, /\/exchange\b/, 60_000);
-  await ledger.checkpointParent(1, window.baseline as never, before, root, ["file.txt"], {}, { reviewed: true } as never);
-  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  const landing = () => ledger.checkpointParent(1, window.baseline as never, before, root, ["file.txt"], {}, { reviewed: true } as never);
+  if (reason === "cleanup_unconfirmed") {
+    // The exchange's own checkpoint is first named when its advance starts.
+    const { later, closed } = holdGit(t, /\/exchange\b/, 60_000);
+    await landing();
+    assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+    await closed();
+  } else {
+    // The advance itself failed first, and then its own cleanup got stuck.
+    const advance = checkpoints.advanceParentGitReviewCheckpoint;
+    t.mock.method(checkpoints, "advanceParentGitReviewCheckpoint", async (...args: Parameters<typeof advance>) => {
+      if (args[1].windowId !== "exchange") return advance(...args);
+      if (reason === "aborted") t.mock.method(performance, "now", () => Number.MAX_SAFE_INTEGER);
+      return { status: "failed" as const, reason, detail: "failed", cleanupUnconfirmed: "a Git process may still be live" };
+    });
+    const release = t.mock.method(checkpoints, "releaseReviewCheckpoint");
+    if (reason === "aborted") await landing();
+    else await assert.rejects(landing(), /ownership validation failed/);
+    assert.equal(release.mock.callCount(), 0);
+  }
   assert.match(warnings.join("\n"), /release was not attempted: a Git process may still be live/);
   assert.match(git("for-each-ref", "--format=%(refname)"), /parent-landed-/, "the first advance's pin is kept");
-  await closed();
 });
 
 test("#1320 a stuck review comparison does not release its checkpoint beside it", async (t) => {
@@ -353,12 +369,12 @@ test("#1320 a stuck review comparison does not release its checkpoint beside it"
   await closed();
 });
 
-for (const saveFails of [false, true]) test(`#1321 a wave keeps the worktree a stuck commit-tree runs in${saveFails ? " even when its failure cannot be saved" : ""}`, async (t) => {
+for (const [saveFails, exitCode] of [[false, 0], [true, 0], [false, 1], [true, 1]] as const) test(`#1321 a wave keeps the worktree a stuck commit-tree runs in after its executor ${exitCode ? "failed" : "finished"}${saveFails ? ", even when that cannot be saved" : ""}`, async (t) => {
   const { root } = await repository(t);
   const artifactDir = join(root, "..", "artifacts");
   await mkdir(artifactDir);
   // An executor that changes nothing leaves a clean worktree, which a finished wave removes.
-  const script = "process.stdin.resume().on('end', () => { console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Done.' })) })";
+  const script = "process.stdin.resume().on('end', () => { console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Done.' })); process.exitCode = " + exitCode + " })";
   // The first commit-tree records the wave's base, the second the worker's candidate.
   let commits = 0, record = "";
   const { later, closed } = holdGit(t, { test: (command) => {
@@ -385,7 +401,8 @@ for (const saveFails of [false, true]) test(`#1321 a wave keeps the worktree a s
     }),
   });
   const task = result.taskResults[0]!;
-  assert.match(task.error ?? "", /cleanup_unconfirmed/, JSON.stringify(task));
+  assert.match(`${task.error} ${task.summary}`, /cleanup_unconfirmed/, JSON.stringify(task));
+  if (saveFails) assert.equal(task.cleanupUnconfirmed, true, "the result reports what the record cannot");
   assert.ok(existsSync(task.worktree!), "the worktree Git may still be using is kept");
   assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
   await closed();

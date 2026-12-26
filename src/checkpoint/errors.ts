@@ -132,8 +132,6 @@ export type GitCheckpointResult<T> =
 export type CheckpointAdvanceResult<R> = R & {
   verification?: "original-owner" | "composite";
   cleanupUnconfirmed?: string;
-  /** That cleanup left a Git child that may still be live. */
-  childMayBeLive?: true;
 };
 
 /** Run an advance's own cleanup around an already-failed result, carrying any
@@ -144,10 +142,9 @@ export async function preserveAdvanceFailure<R>(
   cleanup: () => Promise<string | undefined>,
 ): Promise<CheckpointAdvanceResult<R>> {
   let detail: string | undefined;
-  let live = false;
   try { detail = await cleanup(); }
-  catch (error) { detail = messageOf(error); live = isCleanupUnconfirmed(error); }
-  return detail === undefined ? result : { ...result, cleanupUnconfirmed: truncateDetail(detail), ...(live ? { childMayBeLive: true as const } : {}) };
+  catch (error) { detail = messageOf(error); }
+  return detail === undefined ? result : { ...result, cleanupUnconfirmed: truncateDetail(detail) };
 }
 
 /** Also observes a capture deadline that passed during synchronous work; a

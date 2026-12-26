@@ -402,11 +402,11 @@ line-ending folder, if one was created, and the message names it; delete it once
 no Git process uses it.
 
 After any `cleanup_unconfirmed` result, the locks the subtask held are still
-released, and other subtasks can start. Continuing the subtask is also allowed,
-except for the unfinished worktree described above. This keeps one stuck process
-from blocking the repository, but new work can overlap with it. Before you
-continue, check that no Git process is still using the repository or the
-subtask's worktree.
+released, and other subtasks can start. That result alone does not stop the
+subtask from being continued, except for the unfinished worktree described above.
+This keeps one stuck process from blocking the repository, but new work can
+overlap with it. Before you continue, check that no Git process is still using
+the repository or the subtask's worktree.
 
 ## Explicit salvage of worker work without a checkpoint
 

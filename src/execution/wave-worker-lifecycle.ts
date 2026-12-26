@@ -1262,10 +1262,11 @@ export async function runWaveWorkerLifecycle(
       summary: error instanceof Error ? error.message : "Executor failed.",
       adapter: "none",
       error: error instanceof Error ? error.message : "Executor failed.",
+      ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
       reviewCycles: [],
       artifactDir: resolvedArtifactDir,
     };
-    await writeResult(resolvedArtifactDir, result);
+    await writeFailedResult(resolvedArtifactDir, result, error, "executing");
     return result;
   }
 
@@ -1416,10 +1417,11 @@ export async function runWaveWorkerLifecycle(
         adapter: initialResult.adapter,
         model: initialResult.model,
         error: error instanceof Error ? error.message : "Deferred steering executor failed.",
+        ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
         reviewCycles: [],
         artifactDir: resolvedArtifactDir,
       };
-      await writeResult(resolvedArtifactDir, result);
+      await writeFailedResult(resolvedArtifactDir, result, error, "executing");
       return result;
     }
     effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
@@ -1780,10 +1782,11 @@ export async function runWaveWorkerLifecycle(
           adapter: currentResult.adapter,
           model: currentResult.model,
           error: error instanceof Error ? error.message : "Steered executor failed.",
+          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
           reviewCycles,
           artifactDir: resolvedArtifactDir,
         };
-        await writeResult(resolvedArtifactDir, result);
+        await writeFailedResult(resolvedArtifactDir, result, error, "executing");
         return result;
       }
       effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
@@ -2051,10 +2054,11 @@ export async function runWaveWorkerLifecycle(
           adapter: currentResult.adapter,
           model: currentResult.model,
           error: error instanceof Error ? error.message : "Correction executor failed.",
+          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
           reviewCycles,
           artifactDir: resolvedArtifactDir,
         };
-        await writeResult(resolvedArtifactDir, result);
+        await writeFailedResult(resolvedArtifactDir, result, error, "executing");
         return result;
       }
 
@@ -2206,10 +2210,11 @@ export async function runWaveWorkerLifecycle(
         adapter: currentResult.adapter,
         model: currentResult.model,
         error: error instanceof Error ? error.message : "Confirmation executor failed.",
+        ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
         reviewCycles,
         artifactDir: resolvedArtifactDir,
       };
-      await writeResult(resolvedArtifactDir, result);
+      await writeFailedResult(resolvedArtifactDir, result, error, "executing");
       return result;
     }
 

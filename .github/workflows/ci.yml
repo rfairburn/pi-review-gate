@@ -1455,6 +1455,7 @@ jobs:
           --test-name-pattern="^a crash in the first turn with evidence fallback Off names in-place continuation, which finishes the work$"
           --test-name-pattern="^a crash in the first turn after a retry names salvage, not the retry checkpoint$"
           --test-name-pattern="^a crash in the first turn of an in-place task names a replacement, which finishes the work$"
+          --test-name-pattern="^a crash while a follow-up is reviewed names the retained files, not a refused command$"
           --test-name-pattern="^restore after an interrupted landing names Continue, which recovers the landing and finishes$"
           --test-name-pattern="^restore after an interrupted landing with a forged manifest names no command that would be refused$"
           dist-test/tests/background-accepted-recovery.test.js

@@ -67,7 +67,7 @@ function owner(t: TestContext, workspace: string) {
 }
 
 const savedNotice = async (group: BackgroundExecutionGroup): Promise<string | undefined> =>
-  (await readGroup(group.root)).group.tasks[0]!.restorePauseNotice;
+  (await readGroup(group.root)).group.tasks[0]!.restorePauseNotice?.message;
 
 const cases: { name: string; kind: BackgroundTaskKind; task: () => BackgroundTaskRecord; expected: RegExp[]; absent?: RegExp }[] = [
   {
@@ -88,7 +88,13 @@ const cases: { name: string; kind: BackgroundTaskKind; task: () => BackgroundTas
     name: "a research worker lost before its first report", kind: "research",
     task: () => taskIn("running", (task) => { task.waveRoot = join(tmpdir(), "wave-not-present"); }),
     expected: [/without a verified clean shutdown/, /saved nothing that can be resumed, so start a replacement with SubtasksAdd/],
-    absent: /Next: use SubtasksInspect and fix/,
+    absent: /SubtasksContinue|SubtasksForceMerge/,
+  },
+  {
+    name: "a worker lost before its operation was recorded", kind: "execute",
+    task: () => taskIn("running", (task) => { task.waveRoot = join(tmpdir(), "wave-not-present"); }),
+    expected: [/saved nothing that can be resumed, so start a replacement with SubtasksAdd/],
+    absent: /SubtasksContinue|SubtasksForceMerge/,
   },
   {
     name: "a queued continuation that lost its recovery record", kind: "execute",
@@ -154,7 +160,7 @@ test("a notice that was never delivered survives a restart, and a state change d
   assert.equal(failureEvents(next.messages).length, 1);
   assert.equal(await savedNotice(group), undefined);
 
-  const task = taskIn("paused_recoverable", (paused) => { paused.restorePauseNotice = "stale"; });
+  const task = taskIn("paused_recoverable", (paused) => { paused.restorePauseNotice = { message: "stale", step: "stale" }; });
   transitionTaskState(task, "queued");
   assert.equal(task.restorePauseNotice, undefined);
 });

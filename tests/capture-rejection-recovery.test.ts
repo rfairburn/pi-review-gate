@@ -149,7 +149,6 @@ test("failure diagnostic for a typed capture rejection offers exactly two path-b
   }
   // Control: an ordinary failure without the typed record keeps the existing actions.
   const ordinary = failedGroup("execute", false);
-  ordinary.tasks[0]!.waveRoot = "/synthetic/wave";
   const control = buildWakeFailureDiagnostic({ group: ordinary, task: ordinary.tasks[0]!, content: "failure" }).recovery;
   assert.equal(control.captureRejection, undefined);
   assert.equal(control.executorEntryId, "default");

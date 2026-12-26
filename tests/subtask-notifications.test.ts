@@ -499,7 +499,6 @@ test("buildWakeFailureDiagnostic is curated, recovery-complete, and excludes tas
     summary: "s".repeat(1_000),
     error: "e".repeat(2_000),
     executorEntryId: "entry-7",
-    waveRoot: "/tmp/wave-root",
     bundle: {
       version: 1,
       operationId: "op-1",

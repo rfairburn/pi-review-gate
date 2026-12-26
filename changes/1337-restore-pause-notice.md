@@ -10,5 +10,3 @@
     the session again while the task is still paused does not repeat it.
   - If the session closes before it can receive the notification, the next
     restore sends it.
-  - Recovery notices no longer suggest force-merging a task that never captured
-    any work, and say when a problem must be fixed before continuing.

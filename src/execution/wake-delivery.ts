@@ -406,6 +406,7 @@ export class WakeDelivery {
     kind: SubtaskWakeKind,
     content: string,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
+    recoveryStep?: string,
   ): Promise<void> {
     const trace = this.trace(
       kind,
@@ -414,7 +415,7 @@ export class WakeDelivery {
       eventSnapshot?.task ?? task,
     );
     try {
-      await this.deliverWake(task, kind, content, eventSnapshot, trace);
+      await this.deliverWake(task, kind, content, eventSnapshot, trace, recoveryStep);
     } catch (error) {
       // Failed before any transport was called; a transport logs its own result.
       if (trace.sentAt === undefined && !trace.unavailable) {
@@ -430,6 +431,7 @@ export class WakeDelivery {
     content: string,
     eventSnapshot: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord } | undefined,
     trace: CallbackTrace,
+    recoveryStep: string | undefined,
   ): Promise<void> {
     const env = this.env;
     const conflictFailure = kind === "failure" && task.state === "conflicted";
@@ -462,6 +464,7 @@ export class WakeDelivery {
         content,
         // #25 multi-target: only this exact task's own gate.
         conflictGate: env.gateForTask(owner.executionId, eventTask.taskId),
+        recoveryStep,
       })
       : undefined;
     const deliveredContent = diagnostic

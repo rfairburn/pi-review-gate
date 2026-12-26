@@ -10,7 +10,7 @@ import { normalizeConfig } from "../src/config";
 import { BackgroundExecutionController, type BackgroundExecutionGroup } from "../src/execution/background-controller";
 import { readGroup, serializeGroupSnapshot, writeGroupSnapshot } from "../src/execution/background-group-store";
 import { inspectOperation } from "../src/execution/operation-actions";
-import { createReattachmentBundle, readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
+import { createReattachmentBundle, operationOwnershipStatus, readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
 import { transitionTaskState } from "../src/execution/task-state";
 import { createTestSignedManifest } from "../src/execution/wave-landing";
 import { createState } from "../src/state";
@@ -758,7 +758,7 @@ for (const { name, state, pending, reason } of [
       await restored.deliverRestoreNotices();
       assert.equal(restored.inspect(group.executionId, f.taskId).tasks[0]!.state, "paused_recoverable");
       assert.equal(messages.length, 1);
-      const notice = messages[0]!.content.split("Failure recovery diagnostic")[0]!;
+      const notice = messages[0]!.content;
       assert.match(notice, reason);
       assert.match(notice, /SubtasksContinue to resume from it\. Repeat the interrupted follow-up in its instructions\./);
       assert.doesNotMatch(notice, /SubtasksForceMerge|has not landed/);
@@ -771,6 +771,14 @@ for (const { name, state, pending, reason } of [
       await f.cleanup();
     }
   });
+}
+
+/** The generic recovery actions could contradict the step that restore checked. */
+function assertOnlyCheckedStep(message: SubtaskEventMessage): void {
+  const diagnostic = JSON.parse(message.content.slice(message.content.indexOf("\n{"))) as { message: string; recovery: { suggestedActions: string[] } };
+  const [action, ...rest] = diagnostic.recovery.suggestedActions;
+  assert.deepEqual(rest, []);
+  assert.ok(diagnostic.message.toLowerCase().includes(`next: ${action!.toLowerCase()}`.slice(0, 200)), action);
 }
 
 for (const { name, forged } of [
@@ -817,6 +825,7 @@ for (const { name, forged } of [
     await assert.rejects(restored.forceMerge({ ...request, mergeAnyhow: false, instructionId: "refused" }), /landing recovery/);
     if (forged) {
       assert.match(messages[0]!.content, /cannot be recovered automatically\. Use SubtasksInspect to find its recovery manifest and resolve it before changing the workspace/);
+      assertOnlyCheckedStep(messages[0]!);
       return;
     }
     assert.match(messages[0]!.content, /check the unfinished landing, then SubtasksContinue, which recovers that landing before any worker runs/);
@@ -833,14 +842,16 @@ for (const { name, forged } of [
 });
 
 const salvageStep = /the worker cannot be resumed, but its files remain\. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed/;
-for (const { name, kind, fallback, retry, step, act } of [
+for (const { name, kind, fallback, retry, followUp = false, step, act } of [
   { name: "with evidence fallback On names salvage, which lands the interrupted edit", kind: "execute", fallback: true, retry: false, step: salvageStep, act: "salvage" },
   { name: "with evidence fallback Off names in-place continuation, which finishes the work", kind: "execute", fallback: false, retry: false,
     step: /no saved checkpoint can be used, but the worker's files remain\. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true/, act: "in-place" },
   { name: "after a retry names salvage, not the retry checkpoint", kind: "execute", fallback: true, retry: true, step: salvageStep, act: "salvage" },
   { name: "of an in-place task names a replacement, which finishes the work", kind: "inplace", fallback: true, retry: false,
     step: /the worker cannot be resumed, but its writes remain in the workspace\. Check them there, then start a replacement with SubtasksAdd/, act: "replace" },
-] as const) test(`a crash in the first turn ${name}`, async () => {
+  { name: "while a follow-up is reviewed names the retained files, not a refused command", kind: "execute", fallback: true, retry: false, followUp: true,
+    step: /neither SubtasksContinue nor SubtasksForceMerge accepts this task's saved state, but its files remain in /, act: "retained" },
+] satisfies { name: string; kind: "execute" | "inplace"; fallback: boolean; retry: boolean; followUp?: boolean; step: RegExp; act: string }[]) test(`a crash ${followUp ? "" : "in the first turn "}${name}`, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
   const owned = new Set([root]);
   const messages: SubtaskEventMessage[] = [];
@@ -854,10 +865,11 @@ for (const { name, kind, fallback, retry, step, act } of [
     await git(root, "add", "base.txt");
     await git(root, "commit", "-qm", "base");
     // The worker edits a file, then kills its own host, so nothing it started outlives it.
-    const config = `(worker) => ({ enabled: true, retainBundles: "always",
+    const config = `(worker, reviewer) => ({ enabled: true, retainBundles: "always",
       externalAgents: { worker: { adapter: "run-as-binary", command: process.execPath,
-        execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", worker] } } },
-      review: { activeReviewers: [], evidence: { snapshotFailureFallback: ${fallback} } },
+        execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", worker] } },
+        reviewer: { adapter: "generic-cli", command: process.execPath, args: [], review: { args: ["-e", reviewer], timeoutMs: 30000 } } },
+      review: { activeReviewers: ${followUp ? '[{ source: "external", id: "reviewer" }]' : "[]"}, evidence: { snapshotFailureFallback: ${fallback} } },
       execution: { workerResources: { default: { selection: { source: "external", id: "worker" }, maxConcurrent: 1 } },
         routes: { execute: [{ resourceId: "default" }], research: [] }, maxWorkers: 1,
         retryPolicy: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitter: false, maxSameIncidentRepeats: 1 } } })`;
@@ -866,30 +878,44 @@ for (const { name, kind, fallback, retry, step, act } of [
     // Every crash waits until the host has recorded what it started.
     // With a retry, the first attempt fails after its edit and leaves a checkpoint.
     const fail = retry ? `if(!fs.existsSync(${JSON.stringify(attempted)})){fs.writeFileSync(${JSON.stringify(attempted)},'');process.exit(1);}` : "";
-    const crashing = `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt','unfinished\\n');${fail}setInterval(()=>{if(fs.existsSync(${JSON.stringify(started)}))process.kill(HOST,'SIGKILL'),process.exit(1);},10);});`;
+    const kill = `setInterval(()=>{if(fs.existsSync(${JSON.stringify(started)}))process.kill(HOST,'SIGKILL'),process.exit(1);},10);`;
+    const reply = "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'done'}));";
+    // Reviews pass until the host starts the follow-up; that review never ends.
+    const reviewing = `const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>{if(fs.existsSync(${JSON.stringify(attempted)})){${kill}return;}process.stdout.write(JSON.stringify({verdict:'pass',summary:'ok',findings:[]}));});`;
+    const crashing = followUp ? `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt',fs.existsSync(${JSON.stringify(attempted)})?'second\\n':'first\\n');${reply}});` : `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt','unfinished\\n');${fail}${kill}});`;
     const host = `const { BackgroundExecutionController } = require(${JSON.stringify(require.resolve("../src/execution/background-controller"))});
       const { normalizeConfig } = require(${JSON.stringify(require.resolve("../src/config"))});
       const { createState } = require(${JSON.stringify(require.resolve("../src/state"))});
-      const worker = ${JSON.stringify(crashing)}.replace("HOST", String(process.pid));
-      const controller = new BackgroundExecutionController({ pi: {}, config: normalizeConfig((${config})(worker)), state: createState(), cwd: () => ${JSON.stringify(root)} });
+      const [worker, reviewer] = ${JSON.stringify([crashing, reviewing])}.map((script) => script.replace("HOST", String(process.pid)));
+      const controller = new BackgroundExecutionController({ pi: {}, config: normalizeConfig((${config})(worker, reviewer)), state: createState(), cwd: () => ${JSON.stringify(root)} });
       controller.start([{ title: "crash", instructions: "Edit base.txt", acceptanceCriteria: ["edited"] }], ${JSON.stringify(kind)}).then((group) =>
         { const fs = require("node:fs"), path = ${JSON.stringify(started)};
-          fs.writeFileSync(path + ".new", JSON.stringify({ root: group.root, executionId: group.executionId })); fs.renameSync(path + ".new", path); });
-      setTimeout(() => process.exit(3), 45_000);`;
+          fs.writeFileSync(path + ".new", JSON.stringify({ root: group.root, executionId: group.executionId })); fs.renameSync(path + ".new", path);
+          if (${followUp}) { const task = () => controller.inspect(group.executionId).tasks[0];
+            const timer = setInterval(() => { if (task().state !== "landed" || controller.runtimes.size) return; clearInterval(timer);
+              fs.writeFileSync(${JSON.stringify(attempted)}, "");
+              controller.continueTask({ executionId: group.executionId, taskId: task().taskId, actor: "model", instructionId: "more", instructions: "Add more" }); }, 20); } });
+      setTimeout(() => { for (const { executionId } of controller.list()) for (const task of controller.inspect(executionId).tasks) console.error(task.state, task.error ?? task.summary);
+        process.exit(3); }, 25_000);`;
     const crash = await exec(process.execPath, ["-e", host], { cwd: root }).then(() => undefined, (error: { code?: number; stderr?: string }) => error);
     assert.ok(crash && crash.code !== 3 && !crash.stderr, `only the worker ended its host: ${crash?.stderr ?? crash?.code}`);
     const { root: groupRoot, executionId } = JSON.parse(await readFile(started, "utf8")) as { root: string; executionId: string };
     owned.add(groupRoot);
     const saved = (await readGroup(groupRoot)).group.tasks[0]!;
     if (saved.waveRoot) owned.add(saved.waveRoot);
-    assert.equal(saved.bundle, undefined, "the first turn never settled");
+    assert.equal(saved.bundle === undefined, !followUp, "the interrupted first turn never settled");
+    const record = () => readOperationRecord(join(saved.waveRoot ?? groupRoot, "artifacts", saved.taskId, "operation.json"));
+    // The process that killed the host must be gone too, or it still counts as the writer.
+    for (const deadline = Date.now() + 30_000; operationOwnershipStatus(await record()).processAlive;) {
+      assert.ok(Date.now() < deadline, "the interrupted worker exited");
+      await new Promise((done) => setTimeout(done, 20));
+    }
 
-    const finish = "process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt',fs.readFileSync('base.txt','utf8')+'finished\\n');"
-      + "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'done'}));});";
+    const finish = `process.stdin.resume();process.stdin.on('end',()=>{require('node:fs').appendFileSync('base.txt','finished\\n');${reply}});`;
     const owner = () => {
       const controller = new BackgroundExecutionController({
         pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
-        config: normalizeConfig((new Function("process", `return ${config}`)(process) as (worker: string) => Parameters<typeof normalizeConfig>[0])(finish)),
+        config: normalizeConfig((new Function("process", `return ${config}`)(process) as (...scripts: string[]) => Parameters<typeof normalizeConfig>[0])(finish, reviewing)),
         state: createState(), cwd: () => root,
       });
       controllers.push(controller);
@@ -902,11 +928,12 @@ for (const { name, kind, fallback, retry, step, act } of [
     assert.equal(first.inspect(executionId).tasks[0]!.state, "paused_recoverable");
     assert.equal(messages.length, 1);
     assert.match(messages[0]!.content, step);
+    assertOnlyCheckedStep(messages[0]!);
     const request = { executionId, taskId: saved.taskId, actor: "model" as const, instructions: "Finish base.txt" };
     if (kind === "execute") {
       assert.equal((await inspectOperation(createReattachmentBundle(await readOperationRecord(join(saved.waveRoot!, "artifacts", saved.taskId, "operation.json")), saved.waveRoot!)))
-        .checkpointVerification.status, retry ? "verified" : "missing");
-      if (!retry) await assert.rejects(first.continueTask({ ...request, instructionId: "strict" }), /Recovery checkpoint is not verified: missing/);
+        .checkpointVerification.status, retry || followUp ? "verified" : "missing");
+      if (!retry && !followUp) await assert.rejects(first.continueTask({ ...request, instructionId: "strict" }), /Recovery checkpoint is not verified: missing/);
     }
     await first.detach();
 
@@ -921,6 +948,15 @@ for (const { name, kind, fallback, retry, step, act } of [
       const settled = second.inspect(executionId, replacement).tasks[0]!;
       assert.equal(settled.state, "reported", settled.error ?? settled.summary);
       assert.equal(await readFile(join(root, "base.txt"), "utf8"), "unfinished\nfinished\n");
+      return;
+    }
+    if (act === "retained") {
+      const mismatch = /Accepted result identity does not match the verified operation checkpoint/;
+      await assert.rejects(second.continueTask({ ...request, instructionId: "continue" }), mismatch);
+      await assert.rejects(second.forceMerge({ executionId, taskId: saved.taskId, actor: "model", mergeAnyhow: false, instructionId: "merge" }), mismatch);
+      const retained = join(saved.waveRoot!, "workers", saved.taskId);
+      assert.ok(messages[0]!.content.includes(JSON.stringify(`${retained}.`).slice(1, -1)), "the notice names the folder");
+      assert.equal(await readFile(join(retained, "base.txt"), "utf8"), "second\n", "the follow-up's edit is there");
       return;
     }
     if (act === "salvage") {

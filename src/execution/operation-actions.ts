@@ -1228,11 +1228,11 @@ function requiresSavedToolEvidence(task: WaveWorkerTask): boolean {
 /**
  * #1337: the recovery an interrupted task would accept and complete as it
  * stands. `accepted` lands a reviewed checkpoint, `checkpoint` and `in_place`
- * continue the worker, `salvage` can only force-merge its work, and `replace`
- * has nothing to continue or land.
+ * continue the worker, `salvage` can only force-merge its work, `retained` can
+ * only be copied by hand, and `replace` has nothing to continue or land.
  */
 export type RestoreRecoveryRoute =
-  | "accepted" | "checkpoint" | "in_place" | "salvage" | "replace" | "landing_recovery" | "landing_blocked";
+  | "accepted" | "checkpoint" | "in_place" | "salvage" | "retained" | "replace" | "landing_recovery" | "landing_blocked";
 
 /**
  * Read-only: apply the recovery commands' own checks, so a restore notice names
@@ -1259,8 +1259,16 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
       required: requiresSavedToolEvidence(task),
     }).then(() => true, () => false);
     if (verified) {
-      if (!["running", "compacting", "retrying", "landed"].includes(record.state)
-        && await readVerifiedAcceptedResult(inspection).catch(() => undefined)) return "accepted";
+      let accepted: WaveTaskResult | undefined;
+      try {
+        accepted = await readVerifiedAcceptedResult(inspection);
+      } catch {
+        // Continue and force-merge both read this result and refuse. A crash
+        // while a follow-up is reviewed leaves the earlier acceptance beside
+        // the follow-up's newer checkpoint.
+        return "retained";
+      }
+      if (accepted && !["running", "compacting", "retrying", "landed"].includes(record.state)) return "accepted";
       return continuable && evidenceSaved ? "checkpoint" : "salvage";
     }
     await verifyInPlaceContinuation({

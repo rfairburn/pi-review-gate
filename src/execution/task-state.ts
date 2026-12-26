@@ -186,6 +186,12 @@ export interface BackgroundCaptureRejection {
   captureRoot: string;
 }
 
+/** #1337: why a restore paused a task, and the one step its saved state accepts. */
+export interface RestorePauseNotice {
+  message: string;
+  step: string;
+}
+
 export interface BackgroundTaskRecord {
   taskId: string;
   definition: BackgroundTaskDefinition;
@@ -202,7 +208,7 @@ export interface BackgroundTaskRecord {
    * Durable, so a restart before delivery cannot lose it. Delivery or any
    * later state change removes it.
    */
-  restorePauseNotice?: string;
+  restorePauseNotice?: RestorePauseNotice;
   executorEntryId?: string;
   /**
    * #673: the model this task was started on by choice (a Pi model or external

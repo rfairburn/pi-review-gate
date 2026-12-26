@@ -3092,7 +3092,7 @@ export class BackgroundExecutionController {
         if (notice === undefined || !attached(group) || !ready()) continue;
         delete task.restorePauseNotice;
         claimed = true;
-        await this.wake(task, "failure", notice).catch(() => undefined);
+        await this.wakes.wake(task, "failure", notice.message, undefined, notice.step).catch(() => undefined);
       }
       if (!claimed || !attached(group)) continue;
       try {

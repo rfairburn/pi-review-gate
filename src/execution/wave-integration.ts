@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { settleWritingChild } from "../capture";
 import { WaveCaptureResult } from "./wave-repository";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import {
@@ -100,7 +101,7 @@ async function gitCmd(
   envOverrides: Record<string, string> = {},
   signal?: AbortSignal,
 ): Promise<void> {
-  await execFileAsync(
+  await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -109,7 +110,7 @@ async function gitCmd(
       timeout: 30_000,
       signal,
     },
-  );
+  ));
 }
 
 async function gitOut(
@@ -118,7 +119,7 @@ async function gitOut(
   envOverrides: Record<string, string> = {},
   signal?: AbortSignal,
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -127,7 +128,7 @@ async function gitOut(
       timeout: 30_000,
       signal,
     },
-  );
+  ));
   return stdout.trim();
 }
 
@@ -304,7 +305,7 @@ async function getConflictDiagnostics(
 
 /** Like gitOut but returns raw buffer output (for NUL-safe parsing). */
 async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -315,7 +316,7 @@ async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): 
       signal,
       maxBuffer: 64 * 1024 * 1024,
     },
-  );
+  ));
   return stdout;
 }
 

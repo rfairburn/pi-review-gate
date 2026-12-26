@@ -19,7 +19,19 @@ const execFileAsync = promisify(execFile);
  * The wait after a kill is bounded. A child that never confirms its exit rejects
  * with `cleanup_unconfirmed` instead of the interruption that killed it.
  */
-export async function settleReadOnlyChild<T>(running: PromiseWithChild<T>): Promise<T> {
+export function settleReadOnlyChild<T>(running: PromiseWithChild<T>): Promise<T> {
+  return settleInterruptedChild(running, "SIGKILL");
+}
+
+/**
+ * The same wait for a child that may write. Its first kill already asked it to
+ * stop, so it is left to finish its own cleanup, such as removing a lock file.
+ */
+export function settleWritingChild<T>(running: PromiseWithChild<T>): Promise<T> {
+  return settleInterruptedChild(running);
+}
+
+async function settleInterruptedChild<T>(running: PromiseWithChild<T>, reap?: NodeJS.Signals): Promise<T> {
   const { child } = running;
   let bound: NodeJS.Timeout | undefined;
   let giveUp!: (error: Error) => void;
@@ -39,7 +51,7 @@ export async function settleReadOnlyChild<T>(running: PromiseWithChild<T>): Prom
     if (!isCleanupUnconfirmed(error)
       && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
       const exited = new Promise<void>((resolveExit) => { child.once("exit", () => resolveExit()); });
-      child.kill("SIGKILL");
+      if (reap !== undefined || bound === undefined) child.kill(reap);
       await Promise.race([exited, unconfirmed]);
     }
     throw error;

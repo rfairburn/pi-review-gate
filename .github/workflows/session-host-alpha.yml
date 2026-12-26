@@ -272,6 +272,11 @@ jobs:
           dist-test/tests/session-host-application-writer.test.js
       - name: Invalid host shortcuts
         run: node --test --test-name-pattern="^invalid saved host shortcuts use defaults without overwriting the file$" dist-test/tests/session-host-shortcuts.test.js
+      - name: Interrupted wave Git children (real Git for Windows)
+        # Issue 1306: a killed Git child holds its working directory until it
+        # exits, so each caller must settle only after that exit.
+        timeout-minutes: 5
+        run: node --test dist-test/tests/wave-git-child-settlement.test.js
       - name: Pure Windows helper-contract tests
         run: node --test dist-test/tests/session-host-native-windows-helper-contract.test.js
       - name: Real pinned-provider Windows workspace completion regression

@@ -18,7 +18,7 @@ import assert from "node:assert/strict";
 import { createState } from "../src/state";
 import { parentReviewForRun } from "../src/session-host/native-parent-review";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -48,6 +48,7 @@ import { createSessionHostStateDirectory, sessionHostStateDir } from "../src/ses
 import { initGitRepo } from "./helpers/background-controller-fixtures";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
 import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
+import { reportedTeardown, type TeardownStep } from "./helpers/reported-teardown";
 import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
 
 shareWindowsAclHelper();
@@ -80,7 +81,7 @@ interface Root {
 }
 
 /** One owned root per test; the process temp directory points inside it until removal. */
-function ownedRoot(t: { after(fn: () => void | Promise<void>): void }, cleanup: () => Promise<unknown>): Root {
+function ownedRoot(t: { after(fn: () => void | Promise<void>): void }, cleanup: (() => Promise<unknown>) | (() => readonly TeardownStep[])): Root {
   const root = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), "prg-native-managed-activity-projection-")));
   // Teardown is registered the moment the owned root exists, so a failed
   // child-directory creation or Windows protection proof below still removes
@@ -88,19 +89,24 @@ function ownedRoot(t: { after(fn: () => void | Promise<void>): void }, cleanup: 
   // setup has succeeded, and are restored only when they were changed.
   const tempVars = ["TMPDIR", "TMP", "TEMP"] as const;
   let saved: Array<string | undefined> | undefined;
-  t.after(async () => {
-    try {
-      await cleanup();
-    } finally {
-      if (saved !== undefined) {
-        for (const [index, key] of tempVars.entries()) {
-          const value = saved[index];
-          if (value === undefined) delete process.env[key];
-          else process.env[key] = value;
-        }
-      }
-      rmSync(root, { recursive: true, force: true });
+  const restoreTempVars = (): void => {
+    if (saved === undefined) return;
+    for (const [index, key] of tempVars.entries()) {
+      const value = saved[index];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
     }
+  };
+  t.after(async () => {
+    const steps: TeardownStep[] = [];
+    try {
+      const listed = cleanup();
+      if (listed instanceof Promise) steps.push(["cleanup", () => listed]);
+      else steps.push(...listed);
+    } catch (error) {
+      steps.push(["cleanup", () => { throw error; }]);
+    }
+    await reportedTeardown(root, [...steps, ["restoring the temp variables", restoreTempVars]]);
   });
   const agentDir = join(root, "agent");
   const home = join(root, "home");
@@ -1114,14 +1120,17 @@ test("#824 real owner: a review lane counts real Start and Add work fresh, then 
   let manager: InstanceManager | undefined;
   let drain: (() => Promise<unknown>) | undefined;
   const managers: ExecutionToolManager[] = [];
-  const root = ownedRoot(t, async () => {
-    if (manager) await disposeInstanceManager(manager);
-    await drain?.();
-    for (const owned of managers) {
-      await owned.shutdown().catch(() => undefined);
-      await owned.detach().catch(() => undefined);
-    }
-  });
+  const root = ownedRoot(t, () => [
+    ["disposing the instance manager", async () => { if (manager) await disposeInstanceManager(manager); }],
+    ["draining the managed lane", async () => {
+      const drained = await drain?.();
+      if (drained !== undefined) assert.deepEqual(drained, { status: "clean" });
+    }],
+    ...managers.flatMap((owned, index): TeardownStep[] => [
+      [`shutdown() of managed owner ${index}`, () => owned.shutdown()],
+      [`detach() of managed owner ${index}`, () => owned.detach()],
+    ]),
+  ]);
   const createOwner = (options: NativeManagedConversationOwnerOptions) => {
     const owner = createNativeManagedConversationOwner(options);
     return Object.freeze({
@@ -1171,6 +1180,26 @@ test("#824 real owner: a review lane counts real Start and Add work fresh, then 
     assert.equal(interrupted?.isError, false, textOf(interrupted));
   }
   await untilAsync(() => census(CONVERSATION_A), (value) => value === 0, "settled work holds no managed work");
+});
+
+test("#1306 teardown reports shutdown and detach errors, still removes the root, and names a root it leaves behind", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "prg-reported-teardown-"));
+  const ran: string[] = [];
+  const steps: TeardownStep[] = [
+    ["shutdown()", async () => { ran.push("shutdown"); throw new Error("writer still running"); }],
+    ["detach()", async () => { ran.push("detach"); throw new Error("save failed"); }],
+  ];
+  const busy = Object.assign(new Error(`EBUSY: resource busy or locked, rmdir '${join(root, "workspace")}'`), { code: "EBUSY" });
+  await assert.rejects(reportedTeardown(root, [], () => Promise.reject(busy)), (error: unknown) => {
+    assert.ok(error instanceof AggregateError);
+    assert.ok(error.message.includes(`removal of ${root} (left behind) failed: EBUSY`), error.message);
+    assert.equal((error.errors[0] as Error).cause, busy);
+    return true;
+  });
+  assert.equal(existsSync(root), true);
+  await assert.rejects(reportedTeardown(root, steps), /shutdown\(\) failed: writer still running; detach\(\) failed: save failed$/);
+  assert.deepEqual(ran, ["shutdown", "detach"], "one failure does not skip the next step");
+  assert.equal(existsSync(root), false);
 });
 
 test("#1214 a review lane's managed version moves when managed work starts or stops being known, never on a re-read", async (t) => {

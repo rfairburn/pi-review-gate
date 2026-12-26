@@ -2232,7 +2232,7 @@ test("#772: a queued historical Stop cannot cut or settle the prompt whose turn 
     assert.deepEqual(await send(stop(id), "older", "unproved"), { action: "allow" });
     publish.arm();
     const arming = send(ups(id, "current request"), "current", "provisional");
-    await waitFor(() => publish.held() === 1);
+    await heldAtPublish(publish, arming);
     // At receipt the successor's opening belongs to the queued prompt, but
     // the provider's strict turn/start proof has not arrived yet.
     const stopping = send(stop(id, "STALE-QUEUED-SUMMARY"), "older", "unproved");
@@ -6588,23 +6588,73 @@ test("a retained bundle outlives its closed window and is removed when the conve
 });
 
 /** One held gate the seam waits on, armed for exactly the next capture. */
-function captureHold(): { arm(): void; held(): number; release(): void; seam: () => Promise<void> } {
+function captureHold(): { arm(): void; held(): number; reached: Promise<void>; release(): void; seam: () => Promise<void> } {
   let armed = false;
   let held = 0;
+  let reach!: () => void;
+  const reached = new Promise<void>((resolve) => { reach = resolve; });
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   return {
     arm: () => { armed = true; },
     held: () => held,
+    reached,
     release: () => release(),
     seam: async () => {
       if (!armed) return;
       armed = false;
       held += 1;
+      reach();
       await gate;
     },
   };
 }
+
+/**
+ * Wait until `prompt` is held at its baseline publish. The capture before it uses
+ * Git and may be slow, so its time alone is no failure; the limit only stops a
+ * hang. A prompt that answers first never reached the publish: fail at once and
+ * show its answer.
+ */
+async function heldAtPublish(hold: ReturnType<typeof captureHold>, prompt: Promise<unknown>, limitMs = 120_000): Promise<void> {
+  const early = await within("the prompt's baseline capture", limitMs, Promise.race([
+    hold.reached.then(() => undefined),
+    prompt.then((answer) => `answered ${JSON.stringify(answer)}`, (error: unknown) => `failed with ${String(error)}`),
+  ]));
+  if (early !== undefined) assert.fail(`the prompt ${early} before reaching its baseline publish`);
+}
+
+test("#1304 the baseline publish wait shows an early prompt answer at once and allows a slow capture", async () => {
+  const publish = captureHold();
+  let slowCapture: Promise<void> | undefined;
+  const harness = await createHarness({ observeBaselineCapture: () => slowCapture, observeBaselinePublish: publish.seam });
+  try {
+    publish.arm();
+    const undo = await breakCapture(harness);
+    await assert.rejects(heldAtPublish(publish, harness.coordinator.onReviewRequest(ups("early-answer"), newAbortSignal().signal)),
+      /the prompt answered \{"action":"allow","userMessage":".+\} before reaching its baseline publish/);
+    await assert.rejects(heldAtPublish(publish, Promise.reject(new Error("hook failed"))),
+      /the prompt failed with Error: hook failed before reaching its baseline publish/);
+    assert.equal(publish.held(), 0);
+    await undo();
+
+    let finishCapture!: () => void;
+    slowCapture = new Promise<void>((resolve) => { finishCapture = resolve; });
+    const slow = harness.coordinator.onReviewRequest(ups("slow-capture"), newAbortSignal().signal);
+    let reached = false;
+    const waiting = heldAtPublish(publish, slow).then(() => { reached = true; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(reached, false, "a capture still running is neither reached nor failed");
+    finishCapture();
+    await waiting;
+    assert.equal(publish.held(), 1);
+    publish.release();
+    assert.equal((await slow).action, "allow");
+  } finally {
+    publish.release();
+    await harness.dispose();
+  }
+});
 
 test("a prompt whose baseline capture outlives the deadline frees the queue and never publishes the late baseline", async () => {
   const hold = captureHold();
@@ -9788,7 +9838,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       let successor: Promise<Record<string, unknown>> | undefined;
       const replyId = `fixture-${label}`;
       try {
-        await waitFor(() => publish.held() === 1);
+        await heldAtPublish(publish, older);
         row.beginNextTurn(row.turnId, 3);
         await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, row.turnId)?.aborted === false);
         await row.terminal();

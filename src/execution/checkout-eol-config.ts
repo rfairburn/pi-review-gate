@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { settleReadOnlyChild } from "../capture";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { GIT_NO_LOCKS_ENV, isAbortError } from "./wave-validation";
 
 const execFileAsync = promisify(execFile);
@@ -18,14 +20,14 @@ export async function readCheckoutEolConfig(
   signal?: AbortSignal,
 ): Promise<Readonly<CheckoutEolConfig>> {
   throwIfAborted(signal);
-  const probe = (args: string[], maxBuffer = 64 * 1024) => execFileAsync("git", ["config", ...args], {
+  const probe = (args: string[], maxBuffer = 64 * 1024) => settleReadOnlyChild(execFileAsync("git", ["config", ...args], {
     cwd: sourceRoot, env: configProbeEnv(), signal, timeout: 30_000, maxBuffer,
-  });
+  }));
   let stdout = "";
   try {
     ({ stdout } = await probe(["--get-regexp", "--null", "^core\\.(autocrlf|eol)$"]));
   } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw error;
+    if (signal?.aborted || isAbortError(error) || isCleanupUnconfirmed(error)) throw error;
     // Exit 1 with no output means neither key was set.
     const result = error as { code?: unknown; stdout?: string } | undefined;
     if (result?.code !== 1 || result.stdout) throw eolConfigProbeError(sourceRoot, error);
@@ -51,7 +53,7 @@ export async function readCheckoutEolConfig(
     const parsed = stdout.trim().toLowerCase();
     if (parsed === "true" || parsed === "false") return Object.freeze({ autocrlf: parsed, eol });
   } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw error;
+    if (signal?.aborted || isAbortError(error) || isCleanupUnconfirmed(error)) throw error;
   }
   throw eolConfigProbeError(sourceRoot, `core.autocrlf has the value "${autocrlf}", which Git does not accept`);
 }

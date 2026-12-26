@@ -1,0 +1,144 @@
+/**
+ * #1306: an interrupted wave Git command settles only after its child has gone.
+ *
+ * Node rejects an aborted `execFile`, and reports an aborted `spawn`, as soon as
+ * it has signalled the child. On Windows a Git process that is still exiting
+ * keeps its working directory open, so a caller that had settled could not remove
+ * its workspace. These cases abort real Git children the moment they start, so
+ * an early settlement always finds the child still running.
+ */
+import assert from "node:assert/strict";
+import { ChildProcess, execFileSync, type ChildProcessByStdio, type PromiseWithChild } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, readdir, realpath, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import test, { type TestContext } from "node:test";
+import { settleWritingChild } from "../src/capture";
+import { isCleanupUnconfirmed } from "../src/checkpoint/errors";
+import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
+import { gitCatFileBlob } from "../src/execution/wave-landing";
+import { captureWaveBase, discoverWaveSource } from "../src/execution/wave-repository";
+import { createWorkerWorktree } from "../src/execution/wave-worktrees";
+import { reportedTeardown } from "./helpers/reported-teardown";
+
+async function fixture(t: TestContext): Promise<{ source: string; artifacts: string }> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "prg-wave-settle-")));
+  t.after(() => reportedTeardown(root, []));
+  const source = join(root, "source"), artifacts = join(root, "artifacts");
+  await mkdir(source);
+  await mkdir(artifacts);
+  await writeFile(join(source, "base.txt"), "base\n");
+  for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=T", "-c", "user.email=t@t.invalid", "commit", "-qm", "base"]]) {
+    execFileSync("git", args, { cwd: source });
+  }
+  return { source, artifacts };
+}
+
+/** Abort as soon as a Git command containing `words` starts; tells whether that child had exited, now and before any later child. */
+function abortWhenStarted(t: TestContext, words: string, abort: AbortController): () => boolean {
+  let started: ChildProcess | undefined;
+  let overlapped = false;
+  const prototype = ChildProcess.prototype as unknown as { spawn(options: { args?: string[] }): unknown };
+  const spawn = prototype.spawn;
+  t.mock.method(prototype, "spawn", function (this: ChildProcess, options: { args?: string[] }) {
+    if (started !== undefined && !exited(started)) overlapped = true;
+    const result = spawn.call(this, options);
+    if (started === undefined && ` ${(options.args ?? []).join(" ")} `.includes(` ${words} `)) {
+      started = this;
+      // After the caller has attached its own abort handling.
+      queueMicrotask(() => abort.abort(new Error("interrupted by the test")));
+    }
+    return result;
+  });
+  return () => !overlapped && exited(started ?? assert.fail(`no Git command ran with "${words}"`));
+}
+
+const exited = (child: ChildProcess): boolean => child.exitCode !== null || child.signalCode !== null;
+
+const capture = (source: string, artifactDir: string, signal?: AbortSignal) =>
+  captureWaveBase({ cwd: source, artifactDir, maxSnapshotBytes: 1_000_000, signal });
+
+const interruptions: Array<{ name: string; words: string; run: (source: string, artifacts: string, signal: AbortSignal) => Promise<unknown> }> = [
+  { name: "repository probe", words: "rev-parse --show-toplevel", run: (source, _, signal) => discoverWaveSource(source, signal) },
+  { name: "HEAD probe", words: "rev-parse --verify HEAD^{commit}", run: (source, _, signal) => discoverWaveSource(source, signal) },
+  { name: "source listing", words: "ls-files", run: capture },
+  { name: "line-ending probe", words: "config --get-regexp", run: (source, _, signal) => readCheckoutEolConfig(source, signal) },
+  { name: "private clone", words: "clone", run: capture },
+  { name: "index command fed through stdin", words: "read-tree", run: capture },
+];
+
+for (const { name, words, run } of interruptions) {
+  test(`#1306 interrupted wave Git child: ${name} has exited before the caller settles`, async (t) => {
+    const { source, artifacts } = await fixture(t);
+    const abort = new AbortController();
+    const childGone = abortWhenStarted(t, words, abort);
+    const gone = await run(source, artifacts, abort.signal).then(
+      () => assert.fail("an interrupted operation cannot succeed"), childGone);
+    assert.equal(gone, true, "the killed Git child was still running when its caller settled");
+    assert.deepEqual(await readdir(artifacts), [], "no wave root is left behind");
+  });
+}
+
+test("#1306 interrupted wave Git child: worktree creation has exited before its cleanup starts", async (t) => {
+  const { source, artifacts } = await fixture(t);
+  const base = await capture(source, artifacts);
+  const abort = new AbortController();
+  const childGone = abortWhenStarted(t, "worktree add", abort);
+  const gone = await createWorkerWorktree(base, "task-0", abort.signal).then(
+    () => assert.fail("an interrupted creation cannot succeed"), childGone);
+  assert.equal(gone, true, "the killed Git child was still running when the worktree cleanup started");
+});
+
+/** A started child that never exits by itself. */
+class StuckChild extends EventEmitter {
+  readonly pid = 4242;
+  readonly stdout = new EventEmitter();
+  readonly stderr = new EventEmitter();
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  readonly kills: unknown[] = [];
+  kill(signal?: unknown): boolean { this.kills.push(signal); return true; }
+}
+
+const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("#1306 a stopped writing child is not killed twice and reports cleanup_unconfirmed at the bound", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const child = new StuckChild();
+  let reject!: (error: Error) => void;
+  const running = Object.assign(new Promise<string>((_, fail) => { reject = fail; }), { child }) as unknown as PromiseWithChild<string>;
+  let error: unknown;
+  const settled = settleWritingChild(running).catch((reason: unknown) => { error = reason; });
+  // What an aborted execFile does: signal the child, then reject at once.
+  child.kill("SIGTERM");
+  reject(new DOMException("aborted", "AbortError"));
+  await turn();
+  assert.deepEqual(child.kills, ["SIGTERM"], "Git may still be removing its own lock files");
+  t.mock.timers.tick(59_999);
+  await turn();
+  assert.equal(error, undefined, "an abort alone proves no exit");
+  t.mock.timers.tick(1);
+  await settled;
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+});
+
+test("#1306 an aborted blob read waits for its child to close, within a bound", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const closes of [true, false]) {
+    const child = new StuckChild();
+    const aborted = new DOMException("aborted", "AbortError");
+    let error: unknown;
+    const settled = gitCatFileBlob("/tmp", "blob", undefined, () => child as unknown as ChildProcessByStdio<Writable, Readable, Readable>)
+      .catch((reason: unknown) => { error = reason; });
+    child.emit("error", aborted);
+    await turn();
+    assert.equal(error, undefined, "the abort report alone proves no close");
+    if (closes) child.emit("close", null, "SIGTERM");
+    else t.mock.timers.tick(60_000);
+    await settled;
+    if (closes) assert.equal(error, aborted);
+    else assert.ok(isCleanupUnconfirmed(error), String(error));
+  }
+});

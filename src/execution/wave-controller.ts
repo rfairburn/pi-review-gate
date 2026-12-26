@@ -815,7 +815,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     // branch and the generic capture_failed wrap, because the caller's signal is
     // usually aborted in exactly the case where the child never closed, and
     // classifying it as `cancelled` would delete the only settlement diagnostic.
-    if (isWaveChildCloseUnconfirmedError(err)) {
+    if (isWaveChildCloseUnconfirmedError(err) || isCleanupUnconfirmed(err)) {
       throw err;
     }
     if (signal?.aborted) {

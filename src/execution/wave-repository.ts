@@ -4,6 +4,8 @@ import { promises as fs, readlink as fsReadlink, Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { settleReadOnlyChild, settleWritingChild } from "../capture";
+import { KILLED_CHILD_SETTLE_MS, isCleanupUnconfirmed, killedChildUnconfirmed } from "../checkpoint/errors";
 import { coreFilemodeOverrideFor } from "../git-checkpoint";
 import { readCheckoutEolConfig, type CheckoutEolConfig } from "./checkout-eol-config";
 import { atomicWrite } from "./durable-write";
@@ -29,21 +31,12 @@ async function gitSpawn(
     const hasInput = typeof input === "string" ? input.length > 0 : input.byteLength > 0;
     let stdinError: NodeJS.ErrnoException | undefined;
     let settled = false;
-    // #815 NOTE (latent, intentionally unchanged here): `signal` is handed to
-    // spawn, and Node reports an aborted spawn child with an 'error' event at
-    // the abort event, before the 'close' event below. `fail` therefore settles
-    // this promise at cancellation while the killed child may still hold `cwd`.
-    // REMAINING RISK, deliberately out of this task's scope: callers feed stdin
-    // to short-lived commands whose cwd is the wave root's `repoPath`, and the
-    // capture failure path removes that whole `waveRoot` recursively (its own
-    // unconditional `.catch(() => {})` removal), so the same cwd-handle race can
-    // still leak or fail that removal on Windows. Handoff: give `gitSpawn` the
-    // same close-based settlement contract as {@link runOwnedGitChild} (kill on
-    // abort, settle on close, bounded unconfirmed-close error) and bound the
-    // wave-root removal the same way. Neither behavior is changed here.
+    let interruption: Error | undefined;
+    let bound: NodeJS.Timeout | undefined;
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(bound);
       reject(error);
     };
     const child = spawn("git", args, {
@@ -58,7 +51,13 @@ async function gitSpawn(
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer | string) => { stdout += chunk; });
     child.stderr.on("data", (chunk: Buffer | string) => { stderr += chunk; });
-    child.on("error", fail);
+    child.on("error", (error) => {
+      // Node reports an abort here before the killed child has closed, while it
+      // can still hold `cwd`. Only a child that never started settles now.
+      if (child.pid === undefined) return fail(error);
+      interruption ??= error;
+      bound ??= setTimeout(() => fail(killedChildUnconfirmed("close")), KILLED_CHILD_SETTLE_MS);
+    });
     child.stdin.on("error", (error: NodeJS.ErrnoException) => {
       // Commands such as update-index and write-tree do not consume stdin and
       // may close the pipe before Node finishes an empty write. That is benign.
@@ -67,6 +66,7 @@ async function gitSpawn(
       if (error.code !== "EPIPE" || hasInput) stdinError = error;
     });
     child.on("close", (code, signal) => {
+      if (interruption) return fail(interruption);
       if (settled) return;
       settled = true;
       if (code !== 0 || signal) {
@@ -181,6 +181,7 @@ export async function discoverWaveSource(cwd: string, signal?: AbortSignal): Pro
   try {
     gitResult = await probeGit(resolvedCwd, signal);
   } catch (err) {
+    if (isCleanupUnconfirmed(err)) throw err;
     // Git probe error that is not "not a git repository" — fail capture.
     throw new WaveCaptureError(
       `Git discovery failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -235,11 +236,11 @@ interface HeadInfo {
 
 async function probeGit(cwd: string, signal?: AbortSignal): Promise<GitProbeResult | null> {
   try {
-    const { stdout } = await execFileAsync(
+    const { stdout } = await settleReadOnlyChild(execFileAsync(
       "git",
       ["rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir"],
       { cwd, env: { ...process.env, ...GIT_ENV }, timeout: 10_000, signal },
-    );
+    ));
 
     const lines = stdout.trim().split(/\r?\n/);
     if (lines.length < 3) {
@@ -276,44 +277,44 @@ async function hasGitMarker(cwd: string): Promise<boolean> {
 
 async function probeHead(topLevel: string, signal?: AbortSignal): Promise<HeadInfo> {
   try {
-    const { stdout } = await execFileAsync(
+    const { stdout } = await settleReadOnlyChild(execFileAsync(
       "git",
       ["rev-parse", "--verify", "HEAD^{commit}"],
       { cwd: topLevel, env: { ...process.env, ...GIT_ENV }, timeout: 10_000, signal },
-    );
+    ));
     return { commit: stdout.trim(), unborn: false };
   } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw error;
+    if (signal?.aborted || isAbortError(error) || isCleanupUnconfirmed(error)) throw error;
     // A repository is unborn only when HEAD is a valid symbolic ref whose
     // target does not exist. Detached/corrupt/inaccessible HEAD failures must
     // not be reclassified as an empty repository.
     let headRef: string;
     try {
-      const { stdout } = await execFileAsync(
+      const { stdout } = await settleReadOnlyChild(execFileAsync(
         "git",
         ["symbolic-ref", "-q", "HEAD"],
         { cwd: topLevel, env: { ...process.env, ...GIT_ENV }, timeout: 10_000, signal },
-      );
+      ));
       headRef = stdout.trim();
-    } catch {
-      throw error;
+    } catch (refError) {
+      throw isCleanupUnconfirmed(refError) ? refError : error;
     }
     if (!headRef) throw error;
     try {
-      await execFileAsync(
+      await settleReadOnlyChild(execFileAsync(
         "git",
         ["check-ref-format", headRef],
         { cwd: topLevel, env: { ...process.env, ...GIT_ENV }, timeout: 10_000, signal },
-      );
-    } catch {
-      throw error;
+      ));
+    } catch (formatError) {
+      throw isCleanupUnconfirmed(formatError) ? formatError : error;
     }
     try {
-      await execFileAsync(
+      await settleReadOnlyChild(execFileAsync(
         "git",
         ["show-ref", "--verify", "--quiet", headRef],
         { cwd: topLevel, env: { ...process.env, ...GIT_ENV }, timeout: 10_000, signal },
-      );
+      ));
     } catch (showRefError) {
       if (signal?.aborted || isAbortError(showRefError)) throw showRefError;
       if (isExitCode(showRefError, 1)) return { commit: undefined, unborn: true };
@@ -616,7 +617,7 @@ function runOwnedGitChild(
 }
 
 /**
- * Bounded window for removing the enumerator's own temp directory (#815). On
+ * Bounded window for removing this module's own temp directories (#815). On
  * Windows a just-killed owned child can keep its working-directory handle open
  * while the kernel finishes teardown, so the first removal can fail with EBUSY,
  * ENOTEMPTY or EPERM even though nothing is wrong. Only those transient codes are
@@ -626,22 +627,22 @@ function runOwnedGitChild(
  * before every wait so no further attempt can start after it is reached. The
  * first attempt is unconditional.
  */
-const ENUMERATOR_TMP_REMOVAL_MAX_ATTEMPTS = 20;
-const ENUMERATOR_TMP_REMOVAL_INTERVAL_MS = 50;
-const ENUMERATOR_TMP_TRANSIENT_REMOVAL_CODES: ReadonlySet<string> = new Set(["EBUSY", "ENOTEMPTY", "EPERM"]);
+const OWNED_TMP_REMOVAL_MAX_ATTEMPTS = 20;
+const OWNED_TMP_REMOVAL_INTERVAL_MS = 50;
+const OWNED_TMP_TRANSIENT_REMOVAL_CODES: ReadonlySet<string> = new Set(["EBUSY", "ENOTEMPTY", "EPERM"]);
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
- * Remove one enumerator temp directory this module created, tolerating the
+ * Remove one temp directory this module created, tolerating the
  * bounded transient window above. This never throws: a cleanup problem must not
  * replace the caller's own result or error. When removal is still unconfirmed
  * the leftover is disclosed instead of swallowed, so a leaked directory is
  * visible rather than silent (the previous `.catch(() => {})` did the opposite).
  */
-async function removeEnumeratorTempDir(dir: string): Promise<void> {
+async function removeOwnedTempDir(dir: string): Promise<void> {
   let lastError: unknown;
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -650,12 +651,12 @@ async function removeEnumeratorTempDir(dir: string): Promise<void> {
     } catch (error) {
       lastError = error;
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      const transient = typeof code === "string" && ENUMERATOR_TMP_TRANSIENT_REMOVAL_CODES.has(code);
-      if (!transient || attempt >= ENUMERATOR_TMP_REMOVAL_MAX_ATTEMPTS) break;
-      await delay(ENUMERATOR_TMP_REMOVAL_INTERVAL_MS);
+      const transient = typeof code === "string" && OWNED_TMP_TRANSIENT_REMOVAL_CODES.has(code);
+      if (!transient || attempt >= OWNED_TMP_REMOVAL_MAX_ATTEMPTS) break;
+      await delay(OWNED_TMP_REMOVAL_INTERVAL_MS);
     }
   }
-  discloseEnumeratorLeftover(dir, lastError);
+  discloseLeftover(dir, lastError);
 }
 
 /**
@@ -668,10 +669,10 @@ async function removeEnumeratorTempDir(dir: string): Promise<void> {
  * channel because nothing here is capture-scoped. The sink is failure-insulated:
  * a throwing logger can never replace the caller's result or error.
  */
-function discloseEnumeratorLeftover(dir: string, error: unknown): void {
+function discloseLeftover(dir: string, error: unknown): void {
   try {
     process.emitWarning(
-      `review gate: wave enumerator cleanup unconfirmed; a temporary directory was left in place: ${dir}`,
+      `review gate: wave capture cleanup unconfirmed; a temporary directory was left in place: ${dir}`,
       {
         code: (error as NodeJS.ErrnoException | undefined)?.code ?? "ERR_WAVE_ENUMERATOR_CLEANUP",
         detail: error instanceof Error ? error.message : String(error),
@@ -756,7 +757,7 @@ async function enumerateNonGitPaths(
     // child's handle or a real problem, and both are disclosed rather than
     // hidden. A cleanup failure can never replace the result or error the
     // caller is already receiving.
-    await removeEnumeratorTempDir(tmpDir);
+    await removeOwnedTempDir(tmpDir);
   }
 }
 
@@ -772,11 +773,11 @@ async function gitNulList(
     ? [cmd, "-z", ...args]
     : [cmd, ...args, "-z"];
 
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleReadOnlyChild(execFileAsync(
     "git",
     orderedArgs,
     { cwd, env: { ...process.env, ...GIT_ENV }, timeout: 15_000, maxBuffer: 64 * 1024 * 1024, signal },
-  );
+  ));
   return stdout.split("\0").filter(Boolean).map(normalizeRelative);
 }
 
@@ -1058,7 +1059,7 @@ export async function captureWaveBase(options: WaveCaptureOptions): Promise<Wave
             120_000,
           );
         } catch (error) {
-          if (signal?.aborted || isAbortError(error)) throw error;
+          if (signal?.aborted || isAbortError(error) || isCleanupUnconfirmed(error)) throw error;
           // Hardlinks can be prohibited across filesystems or by a sandbox.
           // Fall back to Git's direct local object copy, which remains much
           // cheaper than fetch/repack and keeps the wave repository standalone.
@@ -1165,14 +1166,14 @@ export async function captureWaveBase(options: WaveCaptureOptions): Promise<Wave
     } catch (err) {
       // Clean up wave root on any failure after creation.
       if (waveRoot) {
-        await fs.rm(waveRoot, { recursive: true, force: true }).catch(() => {});
+        await removeOwnedTempDir(waveRoot);
       }
 
-      // #815: an owned enumerator child whose close was never confirmed is a
+      // #815: an owned child whose close was never confirmed is a
       // real settlement failure, not a settled cancellation. It is preserved
       // ahead of the abort classification below, which would otherwise rename
       // it to `cancelled` whenever the caller happened to be cancelling too.
-      if (isWaveChildCloseUnconfirmedError(err)) throw err;
+      if (isWaveChildCloseUnconfirmedError(err) || isCleanupUnconfirmed(err)) throw err;
       if (signal?.aborted || isAbortError(err)) {
         throw new WaveCaptureError("Wave capture cancelled.", "cancelled", waveId, "capturing");
       }
@@ -1749,13 +1750,13 @@ async function readRegularIndexModes(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
 ): Promise<Map<string, "100644" | "100755">> {
-  const { stdout } = await execFileAsync("git", ["ls-files", "--stage", "-z"], {
+  const { stdout } = await settleReadOnlyChild(execFileAsync("git", ["ls-files", "--stage", "-z"], {
     cwd,
     env,
     timeout: 30_000,
     maxBuffer: 64 * 1024 * 1024,
     signal,
-  });
+  }));
   const modes = new Map<string, "100644" | "100755">();
   for (const entry of stdout.split("\0")) {
     if (!entry) continue;
@@ -1797,7 +1798,7 @@ async function readTreeEntries(
   treeish: string,
   signal?: AbortSignal,
 ): Promise<WaveEntry[]> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleReadOnlyChild(execFileAsync(
     "git",
     ["ls-tree", "-r", "-l", "-z", treeish],
     {
@@ -1807,7 +1808,7 @@ async function readTreeEntries(
       maxBuffer: 64 * 1024 * 1024,
       signal,
     },
-  );
+  ));
   const entries: WaveEntry[] = [];
   for (const record of stdout.split("\0")) {
     if (!record) continue;
@@ -1845,13 +1846,13 @@ async function gitNulOutput(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
 ): Promise<string[]> {
-  const { stdout } = await execFileAsync("git", args, {
+  const { stdout } = await settleReadOnlyChild(execFileAsync("git", args, {
     cwd,
     env,
     timeout: 30_000,
     maxBuffer: 64 * 1024 * 1024,
     signal,
-  });
+  }));
   return stdout.split("\0").filter(Boolean).map(normalizeRelative);
 }
 
@@ -1864,7 +1865,7 @@ async function gitCmd(
   signal?: AbortSignal,
   timeout = 30_000,
 ): Promise<void> {
-  await execFileAsync(
+  await settleWritingChild(execFileAsync(
     "git",
     [cmd, ...args],
     {
@@ -1873,7 +1874,7 @@ async function gitCmd(
       timeout,
       signal,
     },
-  );
+  ));
 }
 
 function throwIfAborted(signal?: AbortSignal): void {

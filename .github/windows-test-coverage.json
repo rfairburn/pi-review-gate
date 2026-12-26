@@ -4002,6 +4002,16 @@
       "triage": "c",
       "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
     },
+    "tests/wave-git-child-settlement.test.ts": {
+      "triage": "a",
+      "reason": "Aborts real Git for Windows children as they start and requires each to have exited before its caller settles, because a killed child holds its working directory on Windows until then.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
+    },
     "tests/wave-commits.test.ts": {
       "triage": "a",
       "reason": "The two worker mode cases stage the executable bit with real git update-index --chmod=+x -- app.js on win32 (POSIX keeps the real chmod), since Windows worktree stat carries no executable bit. They assert the exact stage-zero 100644 -> 100755 change over the captured blob, the same candidate tree blob, and the exact mode-only review patch. This proves the Git mode, not Windows file permissions. The rest of the file stays in the Linux full suite.",

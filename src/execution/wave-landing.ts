@@ -5,6 +5,8 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { constants, promises as fs, readlink as fsReadlink, Stats } from "node:fs";
 import { dirname, join, sep, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
+import { settleReadOnlyChild } from "../capture";
+import { KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
 import { atomicWrite } from "./durable-write";
 import { isSourceIdentity, sourceIdentitiesEqual, type SourceIdentity } from "./source-identity";
 export type { SourceIdentity } from "./source-identity";
@@ -326,7 +328,7 @@ export async function inspectLandingRecoveryManifests(waveRoot: string): Promise
 // ── git helpers ──────────────────────────────────────────────────────────────
 
 async function gitOut(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleReadOnlyChild(execFileAsync(
     "git",
     args,
     {
@@ -335,7 +337,7 @@ async function gitOut(args: string[], cwd: string, signal?: AbortSignal): Promis
       timeout: 30_000,
       signal,
     },
-  );
+  ));
   return stdout.trim();
 }
 
@@ -347,7 +349,7 @@ async function gitOut(args: string[], cwd: string, signal?: AbortSignal): Promis
  * filesystem path. Callers decode explicitly and fail closed.
  */
 async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): Promise<Buffer> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleReadOnlyChild(execFileAsync(
     "git",
     args,
     {
@@ -358,7 +360,7 @@ async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): 
       maxBuffer: 64 * 1024 * 1024,
       signal,
     },
-  );
+  ));
   return stdout;
 }
 
@@ -2097,19 +2099,28 @@ export async function gitCatFileBlob(
 
     const chunks: Buffer[] = [];
     let settled = false;
+    let interruption: Error | undefined;
+    let bound: NodeJS.Timeout | undefined;
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(bound);
       reject(error);
     };
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
     child.stderr.on("data", () => {}); // ignore stderr
-    child.on("error", fail);
+    child.on("error", (error) => {
+      // An abort is reported here before the killed child has closed.
+      if (child.pid === undefined) return fail(error);
+      interruption ??= error;
+      bound ??= setTimeout(() => fail(killedChildUnconfirmed("close")), KILLED_CHILD_SETTLE_MS);
+    });
     // Settle on "close", not "exit": "exit" can fire before the stdio streams
     // are fully drained, which under load materializes a truncated blob into
     // the worktree. "close" fires only after the process has exited and every
     // stdio stream has ended.
     child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      if (interruption) return fail(interruption);
       if (settled) return;
       settled = true;
       if (code !== 0 || signal) {

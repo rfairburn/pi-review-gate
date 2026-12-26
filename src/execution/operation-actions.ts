@@ -1305,7 +1305,8 @@ async function retryOperationStage<T>(
     try {
       const value = await invoke();
       for (const incident of record.incidents) {
-        if (incident.cause === cause && !incident.resolvedAt) {
+        // A later success does not prove that an earlier Git child exited.
+        if (incident.cause === cause && !incident.resolvedAt && !incident.cleanupUnconfirmed) {
           incident.resolvedAt = new Date().toISOString();
           incident.resolution = `${stage}_recovered`;
         }

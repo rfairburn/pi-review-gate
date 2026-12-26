@@ -18,8 +18,10 @@ import type { Readable, Writable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { settleWritingChild } from "../src/capture";
 import { normalizeConfig } from "../src/config";
-import { isCleanupUnconfirmed } from "../src/checkpoint/errors";
+import { isCleanupUnconfirmed, killedChildUnconfirmed } from "../src/checkpoint/errors";
 import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
+import { continueOperation } from "../src/execution/operation-actions";
+import { createReattachmentBundle, readOperationRecord } from "../src/execution/operation-record";
 import { executeWave } from "../src/execution/wave-controller";
 import { executeWaveLanding, gitCatFileBlob, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase, discoverWaveSource } from "../src/execution/wave-repository";
@@ -235,6 +237,34 @@ for (const saveFails of [false, true]) {
     await closed();
   });
 }
+
+test("#1306 a continuation that later succeeds does not mark a possibly live Git child as recovered", async (t) => {
+  const { source: cwd, artifacts: artifactDir } = await fixture(t);
+  const script = "const fs = require('fs'); process.stdin.resume().on('end', () => { fs.writeFileSync('added-' + process.pid + '.txt', 'added'); console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Added.' })) })";
+  const config = normalizeConfig({
+    enabled: false,
+    externalAgents: { write: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", script] } } },
+    execution: {
+      workerResources: { default: { selection: { source: "external", id: "write" }, maxConcurrent: 1 } },
+      routes: { execute: [{ resourceId: "default" }], research: [] },
+    },
+  });
+  const wave = await executeWave({ cwd, artifactDir, maxWorkers: 1, config, tasks: [{ title: "adds", instructions: "add a file", acceptanceCriteria: [] }] });
+  assert.equal(wave.landing?.status, "landed");
+  const record = () => readOperationRecord(wave.taskResults[0]!.operationRecord!);
+  const next = async (instructionId: string) => continueOperation({
+    bundle: createReattachmentBundle(await record(), wave.waveRoot), instructions: "add another file", instructionId, config,
+  });
+  const landing = require("../src/execution/wave-landing") as typeof import("../src/execution/wave-landing");
+  const plan = t.mock.method(landing, "planWaveLanding", async () => { throw killedChildUnconfirmed("exit"); });
+  await assert.rejects(next("stuck"), isCleanupUnconfirmed);
+  assert.equal(plan.mock.callCount(), 1, "a possibly live Git child is not retried");
+  plan.mock.restore();
+  assert.equal((await next("later")).landing?.status, "landed");
+  const stuck = (await record()).incidents.filter((incident) => incident.cleanupUnconfirmed);
+  assert.equal(stuck.length, 1);
+  assert.equal(stuck[0]!.resolvedAt, undefined, "a later success proves nothing about the earlier child");
+});
 
 test("#1306 a finished wave keeps its outcome and warns when its worktree cleanup is unconfirmed", async (t) => {
   const { source, artifacts } = await fixture(t);

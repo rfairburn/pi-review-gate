@@ -39,6 +39,9 @@ import { acquireReviewWorkspaceSnapshot, unansweredMutations, primaryEvidencePol
 
 import type { ReviewReadinessController } from "./review-readiness";
 
+/** The files of an exact patch reviewed without a snapshot comparison, and the disclosure of what is missing (#1286). */
+export interface ExactChangeOnly { changes: ChangedFile[]; notice: string }
+
 export interface ReviewRunInput {
   /** Records this run's phases under the caller's identity. Absent, nothing is
    * recorded: the shared engine never invents an owner for its evidence. */
@@ -82,7 +85,14 @@ export interface ReviewRunInput {
    * workspace snapshot, and `notice` tells reviewers which evidence is missing.
    * Requires `exactChange` and a tool basis.
    */
-  exactChangeOnly?: { changes: ChangedFile[]; notice: string };
+  exactChangeOnly?: ExactChangeOnly;
+  /**
+   * #1286: called when the settlement snapshot runs out of time while
+   * `exactChange` is supplied. The run then reviews that patch instead of
+   * following the fallback policy. The caller re-verifies the candidate and
+   * discloses the missing snapshot before it answers; a rejection fails the run.
+   */
+  exactChangeOnSettlementTimeout?: (failure: ReviewEvidenceCaptureFailure) => Promise<ExactChangeOnly & { request: string }>;
   signal?: AbortSignal;
   notify?: (message: string) => void | Promise<void>;
   onUpdate?: (message: string) => void;
@@ -704,7 +714,7 @@ async function runReviewSettled(
   const workspaceChanges = settled.workspaceChanges;
   // Without a snapshot comparison, the exact patch decides which observed
   // paths are submitted; those are never repeated as side effects.
-  const exactPaths = input.exactChangeOnly ? new Set(input.exactChange?.changedPaths) : undefined;
+  const exactPaths = settled.exactChangeOnly ? new Set(input.exactChange?.changedPaths) : undefined;
   const outsideExactChange = (found: ChangedFile[]): ChangedFile[] =>
     exactPaths ? found.filter((change) => !exactPaths.has(change.path)) : found;
   const evidenceChanges = settled.evidenceMethod !== "snapshot"
@@ -732,7 +742,7 @@ async function runReviewSettled(
       ? await collectSettledEvidence(input.evidence, input.cwd, input.config, exchangeWorkspaceChanges, exchangeSequence, Boolean(settled.reviewedBaseline && settled.reviewedBaseline.kind !== "snapshot"), settled.frozenCandidateAfter, settled.evidenceRoots ?? settled.evidenceRoot)
       : evidenceChanges;
   const exchangeSplit = splitReviewChanges(exchangeWorkspaceChanges, outsideExactChange(exchangeEvidenceChanges));
-  const exchangeWorkspacePatch = exchangeWorkspaceChanges.length > 0 || input.exactChangeOnly
+  const exchangeWorkspacePatch = exchangeWorkspaceChanges.length > 0 || settled.exactChangeOnly
     ? (settled.exchangePatch ?? buildUnifiedPatch(exchangeWorkspaceChanges, input.config.maxPatchBytes)).patch
     : "";
   const exchangeSideEffectPatch = exchangeSplit.sideEffectChanges.length > 0
@@ -1126,7 +1136,7 @@ async function runReviewSettled(
     exchanges,
     cwd: input.cwd,
     workspaceRoot: settled.evidenceRoot,
-    request: `${evidenceMethodNotice(settled.evidenceMethod)}${settled.evidenceCoverageNotice ? `\n${settled.evidenceCoverageNotice}` : ""}\n\n${input.request}`,
+    request: `${evidenceMethodNotice(settled.evidenceMethod)}${settled.evidenceCoverageNotice ? `\n${settled.evidenceCoverageNotice}` : ""}\n\n${settled.request ?? input.request}`,
     submittedChanges: split.workspaceChanges,
     sideEffectChanges,
     patch: patchResult.patch,
@@ -3278,16 +3288,7 @@ async function settleReviewEvidence(
     // #1286: the exact patch is the complete submitted change. A snapshot taken
     // now has no before-state to compare with, so none is captured, and the tool
     // basis stays in place for later rounds.
-    const { changes, notice } = input.exactChangeOnly;
-    const { patch, truncated, omitted } = input.exactChange;
-    // The patch starts at the base commit. Only the first exchange starts there
-    // too; a later response's own delta was never measured.
-    const first = !input.window?.exchanges.length;
-    return { evidenceMethod: "snapshot", evidenceCoverageNotice: notice,
-      workspaceChanges: changes, exchangeWorkspaceChanges: first ? changes : [],
-      exchangePatch: first ? { patch, truncated, omitted } : { patch: EXCHANGE_DELTA_NOT_MEASURED, truncated: false, omitted: [] },
-      snapshotOmissions: [], snapshotOmissionsTruncated: false, ownershipTransferred: false,
-      reviewedBaseline: toolBaseline };
+    return settleExactChangeOnly(input.exactChangeOnly, input.exactChange, input.window, toolBaseline);
   }
   if (toolBaseline) {
     // No pre-work snapshot exists. A recovered capture becomes a new basis
@@ -3460,9 +3461,34 @@ async function settleReviewEvidence(
         ? { operation: "settlement_capture", reason: timedOut ? CAPTURE_TIMEOUT_REASON : "snapshot_acquisition_failed" }
         : undefined;
     if (!failure || input.signal?.aborted) throw error;
+    if (timedOut && input.exactChange && input.exactChangeOnSettlementTimeout) {
+      // #1286: the patch does not depend on the snapshot that ran out of time.
+      // The original before-state stays the basis, so a later round compares
+      // snapshots again when its own capture succeeds.
+      const { request, ...exact } = await input.exactChangeOnSettlementTimeout(error);
+      input.signal?.throwIfAborted();
+      return { ...settleExactChangeOnly(exact, input.exactChange, input.window,
+        input.window?.activeExchange?.baseline ?? legacyOrTypedBasis()), request };
+    }
     return evidenceUnavailable(failure, legacyOrTypedBasis(), error instanceof ReviewEvidenceUnavailable ? error.localCause
       : timedOut ? describeReviewCheckpointFailure("capturing the workspace snapshot", error) : undefined);
   }
+}
+
+/** Settle on the exact patch alone; `basis` stays the comparison basis for later rounds (#1286). */
+function settleExactChangeOnly(
+  { changes, notice }: ExactChangeOnly, { patch, truncated, omitted }: ExactChangeInput,
+  window: ReviewWindow | undefined, basis: ReviewBaseline,
+): SettledBaseline {
+  // The patch starts at the base commit. Only work before the first verdict
+  // starts there too; a later response's own delta was never measured. The
+  // first response can be the first recorded exchange, so consult both.
+  const first = !window?.exchanges.length && !window?.reviewHistory.length;
+  return { evidenceMethod: "snapshot", evidenceCoverageNotice: notice, exactChangeOnly: true,
+    workspaceChanges: changes, exchangeWorkspaceChanges: first ? changes : [],
+    exchangePatch: first ? { patch, truncated, omitted } : { patch: EXCHANGE_DELTA_NOT_MEASURED, truncated: false, omitted: [] },
+    snapshotOmissions: [], snapshotOmissionsTruncated: false, ownershipTransferred: false,
+    reviewedBaseline: basis };
 }
 
 /** Fallback-Off settlement outcome (#803): no reviewer, no pass, no recorded change state. */
@@ -3651,6 +3677,10 @@ interface SettledBaseline {
   /** #803: this settlement handled the owner's queued capture failure. */
   queuedFailureHandled?: true;
   evidenceCoverageNotice?: string;
+  /** #1286: the exact patch alone established the changes; no snapshots were compared. */
+  exactChangeOnly?: true;
+  /** Replaces the run's request when settlement changed which evidence it describes. */
+  request?: string;
   /** Root used by the checkpoint and its repository-relative change paths. */
   evidenceRoot?: string;
   /** Every accepted root spelling for evidence classification; see `evidenceRoot`. */

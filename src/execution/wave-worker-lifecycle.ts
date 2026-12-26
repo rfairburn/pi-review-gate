@@ -53,6 +53,7 @@ import {
 import {
   runReview,
   type ExactChangeInput,
+  type ExactChangeOnly,
   type ReviewRunInput,
   type ReviewRunOutput,
 } from "../review";
@@ -341,7 +342,7 @@ export async function buildReviewTransmission(
  * definition, workspace disclosure, and the hard candidate workspace-validity
  * criterion for the reviewer (subtask review only).
  */
-export function buildReviewRequest(task: WaveWorkerTask, toolOnly: boolean, exactPatchOnly = false): string {
+export function buildReviewRequest(task: WaveWorkerTask, toolOnly: boolean, missingSnapshot?: "before" | "after"): string {
   const lines = [
     "Review the candidate changes against the following bounded task:",
     "",
@@ -370,8 +371,8 @@ export function buildReviewRequest(task: WaveWorkerTask, toolOnly: boolean, exac
   lines.push(
     "",
     "Workspace snapshot disclosure:",
-    ...(exactPatchOnly
-      ? ["No workspace snapshot from before execution exists. The candidate commit contains tracked files and non-ignored untracked files.",
+    ...(missingSnapshot
+      ? [`No workspace snapshot from ${missingSnapshot} execution exists. The candidate commit contains tracked files and non-ignored untracked files.`,
         "Git-ignored files are not present in the candidate commit or its patch."]
       : ["The isolated snapshot contains tracked files and non-ignored untracked files.",
         "Git-ignored files are not present in this snapshot."]),
@@ -433,6 +434,12 @@ function missingSnapshotNotice(failure: WorktreeReviewSnapshotTimeout): string {
   return `The worktree review snapshot from before execution is missing (${operation}: ${reason}).`;
 }
 
+/** States that the snapshot of the finished work is missing, and why (#1286). */
+function missingSettlementSnapshotNotice(failure: ReviewEvidenceCaptureFailure): string {
+  const detail = failure.cause instanceof ReviewCaptureTimeoutError ? `; ${failure.cause.message.replace(/\.$/, "")}` : "";
+  return `The worktree review snapshot from after execution is missing (settlement_capture: capture_timeout${detail}).`;
+}
+
 /**
  * #803: a typed optional review-evidence acquisition failure with the
  * admission-pinned snapshot-failure fallback Off. No reviewer and no Tools
@@ -490,20 +497,20 @@ async function runCandidateReview(
   const policy = normalizeWorkerReviewEvidencePolicy(task.reviewEvidencePolicy, "worktree");
   let exactChange: ExactChangeInput | undefined;
   let exactChangeOnly: ReviewRunInput["exactChangeOnly"];
+  let exactChangeWithout: ((missing: string) => ExactChangeOnly) | undefined;
   let evidenceCaptureFailure: ReviewEvidenceCaptureFailure | undefined;
   if (!policy.toolOnly) {
     try {
       const patch = await buildCandidateReviewPatch(
         capture.repositoryPath, capture.baseCommit, candidate.commitSha, maxPatchBytes,
-        { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal, includeFiles: baseSnapshotFailure !== undefined },
+        { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal },
       );
       exactChange = { changedPaths: patch.changedPaths, patch: patch.patch, truncated: patch.truncated, omitted: patch.omitted };
-      if (baseSnapshotFailure) {
-        exactChangeOnly = {
-          changes: (patch.changedFiles ?? []).map((change) => ({ ...change, oversized: false, diffOmittedReason: "content_not_captured_see_candidate_patch" })),
-          notice: `${missingSnapshotNotice(baseSnapshotFailure)} The exact patch from the wave base commit to the candidate commit is supplied${patch.truncated ? ", truncated at the configured size limit" : ""}. No workspace snapshot comparison is available, so changes that are not in the candidate commit, such as Git-ignored files, are visible only through retained tool observations.`,
-        };
-      }
+      exactChangeWithout = (missing) => ({
+        changes: patch.changedFiles.map((change) => ({ ...change, oversized: false, diffOmittedReason: "content_not_captured_see_candidate_patch" })),
+        notice: `${missing} The exact patch from the wave base commit to the candidate commit is supplied${patch.truncated ? ", truncated at the configured size limit" : ""}. No workspace snapshot comparison is available, so changes that are not in the candidate commit, such as Git-ignored files, are visible only through retained tool observations.`,
+      });
+      if (baseSnapshotFailure) exactChangeOnly = exactChangeWithout(missingSnapshotNotice(baseSnapshotFailure));
     } catch (error) {
       // Only a typed acquisition-stage refusal can reach the shared fallback
       // hook. Never catch verification, construction, or the reviewer here.
@@ -544,17 +551,18 @@ async function runCandidateReview(
   // Evidence is acquired, or the fallback candidate is re-verified: only now
   // does this attempt become a numbered review cycle (#803).
   onReviewReady();
-  if (exactChangeOnly) {
-    // Retained so the final task result names the missing snapshot too. Later
-    // reviewers and continuations also see it, so it names its own assessment.
-    const notice = `Isolated worktree task ${taskId}, assessment ${assessmentSequence} at ${new Date().toISOString()}: ${exactChangeOnly.notice}`;
+  // Retained so the final task result names the missing snapshot too. Later
+  // reviewers and continuations also see it, so it names its own assessment.
+  const discloseExactChangeOnly = async (exact: ExactChangeOnly): Promise<void> => {
+    const notice = `Isolated worktree task ${taskId}, assessment ${assessmentSequence} at ${new Date().toISOString()}: ${exact.notice}`;
     recordReviewEvidenceNote(evidence, notice);
     await persistObservedToolEvidence(evidence, artifactDir);
     onUpdate?.(notice);
-  }
+  };
+  if (exactChangeOnly) await discloseExactChangeOnly(exactChangeOnly);
   const output = await runReview({
     cwd: worktreeRoot,
-    request: buildReviewRequest(task, policy.toolOnly || evidenceCaptureFailure !== undefined, exactChangeOnly !== undefined),
+    request: buildReviewRequest(task, policy.toolOnly || evidenceCaptureFailure !== undefined, exactChangeOnly && "before"),
     before: baseSnapshot,
     config: frozenConfig,
     evidence,
@@ -563,6 +571,14 @@ async function runCandidateReview(
     changeIdentity: { baseCommit: capture.baseCommit, candidateCommit: candidate.commitSha },
     exactChange,
     exactChangeOnly,
+    exactChangeOnSettlementTimeout: exactChangeWithout && (async (failure) => {
+      // The candidate or alias may have moved while the capture ran (#803).
+      await verifyReviewCycleIdentity(capture, taskId, aliasRef, candidate);
+      signal?.throwIfAborted();
+      const exact = exactChangeWithout(missingSettlementSnapshotNotice(failure));
+      await discloseExactChangeOnly(exact);
+      return { ...exact, request: buildReviewRequest(task, false, "after") };
+    }),
     window,
     correctionAttemptCount,
     signal,

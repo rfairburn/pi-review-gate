@@ -18,8 +18,8 @@ import { readDetachedWorktreeFacts } from "./worktree-facts";
 export interface CandidateReviewPatch {
   /** Deterministic list of changed paths (NUL-safe Git output). */
   changedPaths: string[];
-  /** Git's status and binary detection for each changed path; present only when requested. */
-  changedFiles?: Array<{ path: string; status: "added" | "modified" | "deleted"; binary: boolean }>;
+  /** Git's status and binary detection for each changed path. */
+  changedFiles: Array<{ path: string; status: "added" | "modified" | "deleted"; binary: boolean }>;
   /** The review patch text (may be truncated). */
   patch: string;
   /** Whether the patch was truncated due to maxPatchBytes. */
@@ -949,7 +949,7 @@ export async function buildCandidateReviewPatch(
   baseCommit: string,
   candidateCommit: string,
   maxPatchBytes: number,
-  options: { timeoutMs?: number; signal?: AbortSignal; includeFiles?: boolean } = {},
+  budget: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<CandidateReviewPatch> {
   if (!Number.isInteger(maxPatchBytes) || maxPatchBytes < 0) {
     throw new Error(`Invalid maxPatchBytes: ${maxPatchBytes}. Must be a finite non-negative integer.`);
@@ -977,9 +977,9 @@ export async function buildCandidateReviewPatch(
   }
 
   return withReviewEvidenceDeadline(
-    options.timeoutMs,
-    options.signal,
-    (signal) => acquireCandidateReviewPatch(repoPath, baseCommit, candidateCommit, maxPatchBytes, signal, options.includeFiles === true),
+    budget.timeoutMs,
+    budget.signal,
+    (signal) => acquireCandidateReviewPatch(repoPath, baseCommit, candidateCommit, maxPatchBytes, signal),
     (timeout) => new CandidateReviewPatchAcquisitionFailure("candidate_review_patch", "capture_timeout", timeout),
   );
 }
@@ -989,9 +989,9 @@ export async function buildCandidateReviewPatch(
  * (":<modes> <ids> <status>" NUL path) comes first, then one
  * "<added>\t<deleted>\t<path>" record per path, with "-" counts for binary.
  */
-function parseChangedFiles(output: string): NonNullable<CandidateReviewPatch["changedFiles"]> {
+function parseChangedFiles(output: string): CandidateReviewPatch["changedFiles"] {
   const fields = output.split("\0").filter(Boolean);
-  const files = new Map<string, NonNullable<CandidateReviewPatch["changedFiles"]>[number]>();
+  const files = new Map<string, CandidateReviewPatch["changedFiles"][number]>();
   let index = 0;
   for (; fields[index]?.startsWith(":"); index += 2) {
     const status = fields[index]!.slice(fields[index]!.lastIndexOf(" ") + 1);
@@ -1013,12 +1013,11 @@ async function acquireCandidateReviewPatch(
   candidateCommit: string,
   maxPatchBytes: number,
   signal: AbortSignal,
-  includeFiles: boolean,
 ): Promise<CandidateReviewPatch> {
   // Obtain deterministic changed paths with NUL-safe Git output.
   // Use --no-renames to match the review patch behavior.
   const listed = await gitOutBuffer(
-    ["diff", ...(includeFiles ? ["--raw", "--numstat"] : ["--name-only"]), "-z", "--no-renames", baseCommit, candidateCommit],
+    ["diff", "--raw", "--numstat", "-z", "--no-renames", baseCommit, candidateCommit],
     repoPath,
     signal,
   ).catch((error: unknown) => {
@@ -1033,8 +1032,8 @@ async function acquireCandidateReviewPatch(
     }
     throw error;
   });
-  const changedFiles = includeFiles ? parseChangedFiles(listed) : undefined;
-  const changedPaths = (changedFiles?.map((file) => file.path) ?? listed.split("\0").filter(Boolean)).sort();
+  const changedFiles = parseChangedFiles(listed);
+  const changedPaths = changedFiles.map((file) => file.path).sort();
   checkReviewCaptureSignal(signal);
 
   // Build the diff using a streaming collector that bounds the retained patch
@@ -1050,7 +1049,7 @@ async function acquireCandidateReviewPatch(
   if (totalBytes <= maxPatchBytes) {
     return {
       changedPaths,
-      ...(changedFiles ? { changedFiles } : {}),
+      changedFiles,
       patch: fullDiff,
       truncated: false,
       omitted: [],
@@ -1068,7 +1067,7 @@ async function acquireCandidateReviewPatch(
 
   return {
     changedPaths,
-    ...(changedFiles ? { changedFiles } : {}),
+    changedFiles,
     patch: truncatedPatch,
     truncated: true,
     omitted,

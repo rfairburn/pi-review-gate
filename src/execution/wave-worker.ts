@@ -18,6 +18,7 @@ import {
 import type { ExecutorAdapter, ExecutorLiveControl, ExecutorSession, ExecutorTurn, SubtaskProgressUpdate } from "./types";
 import type { TokenUsage } from "../usage";
 import { GIT_NO_LOCKS_ENV as GIT_ENV } from "./wave-validation";
+import { readDetachedWorktreeFacts } from "./worktree-facts";
 import { runExecutorWithRecovery, type RecoveredExecutorRun } from "./executor-recovery";
 import type { ExecutorPoolAssignment } from "./executor-pool";
 import {
@@ -518,20 +519,22 @@ export async function assertWorktreeBelongsToRepo(worktreeRoot: string, capture:
     timeout: 30_000,
   })).stdout.trim();
 
+  const facts = await readDetachedWorktreeFacts(gitOut);
+
   // Verify the supplied path is the Git top-level.
-  const topLevel = await gitOut(["rev-parse", "--show-toplevel"]);
+  const topLevel = facts?.topLevel ?? await gitOut(["rev-parse", "--show-toplevel"]);
   if (await fs.realpath(resolve(worktreeRoot, topLevel)) !== resolvedWorktreeRoot) {
     throw new Error(`Worker path "${worktreeRoot}" is not a Git top-level.`);
   }
 
   // Verify HEAD is detached.
-  const headRef = await gitOut(["symbolic-ref", "--short", "HEAD"]).catch(() => "");
+  const headRef = facts ? "" : await gitOut(["symbolic-ref", "--short", "HEAD"]).catch(() => "");
   if (headRef !== "") {
     throw new Error(`Worker must use detached HEAD (on branch "${headRef}").`);
   }
 
   // Verify base commit ancestry.
-  const head = await gitOut(["rev-parse", "HEAD"]);
+  const head = facts?.head ?? await gitOut(["rev-parse", "HEAD"]);
   if (head !== capture.baseCommit) {
     const mergeBase = await gitOut(["merge-base", "HEAD", capture.baseCommit]);
     if (mergeBase !== capture.baseCommit) {
@@ -540,7 +543,7 @@ export async function assertWorktreeBelongsToRepo(worktreeRoot: string, capture:
   }
 
   // Verify the common dir is exactly the private bare repository.
-  const commonDir = await gitOut(["rev-parse", "--git-common-dir"]);
+  const commonDir = facts?.commonDir ?? await gitOut(["rev-parse", "--git-common-dir"]);
   const resolvedCommonDir = await fs.realpath(resolve(worktreeRoot, commonDir));
   if (resolvedCommonDir !== resolvedRepoPath) {
     throw new Error(

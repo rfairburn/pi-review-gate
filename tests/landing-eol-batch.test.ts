@@ -1484,7 +1484,11 @@ test("closing during the first scratch initialization spawns nothing after", asy
   const shim = instrumentGit(t, { delayOn: "rev-parse", delayMs: 1500 });
   const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config });
   const queued = batch.canonical([{ path: "file.txt", bytes: raw(CONTENT.mixed) }]);
-  await new Promise((resolve) => { setTimeout(resolve, 150); });
+  // The probe is logged as it starts. A fixed wait closed the batch before any probe on a busy host.
+  for (const deadline = Date.now() + 30_000; !(existsSync(shim.log) && readFileSync(shim.log, "utf8").includes("rev-parse"));) {
+    assert.ok(Date.now() < deadline, "the first source probe never started");
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+  }
   const started = Date.now();
   await batch.close();
   const elapsed = Date.now() - started;

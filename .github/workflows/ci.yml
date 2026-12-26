@@ -2750,6 +2750,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^wave-worker runs one executor turn and normalizes to candidate$" dist-test/tests/wave-worker.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/test-scratch.cjs -- node --test dist-test/tests/worktree-facts.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^the durable exclusive publisher stages the complete record before the final release name exists$" --test-name-pattern="^release publication refuses a symlinked final name instead of following or adopting it$" dist-test/tests/session-host-native-resume-worker-release.test.js
       # #833: four GitRead cases run natively on this Windows runner. The
       # first three assert committed pathnames a native Windows worktree

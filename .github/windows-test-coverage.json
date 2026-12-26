@@ -4260,6 +4260,11 @@
       "nativeCases": ["wave-worker runs one executor turn and normalizes to candidate"],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^wave-worker runs one executor turn and normalizes to candidate$"] }]
     },
+    "tests/worktree-facts.test.ts": {
+      "triage": "a",
+      "reason": "The combined worktree question is compared with real Git for Windows' separate answers, and the worker's ownership check resolves those paths natively.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/wave-worktrees.test.ts": {
       "triage": "a",
       "reason": "The six changed registration cases compare the exact worktree path fields real Git for Windows records in the repository's shared administration (`worktree list --porcelain -z`, raw latin1 byte keys) byte for byte against the expected native spelling built by the fixture's win32 branch — every separator spelled as a forward slash while the drive letter and case bytes stay exactly as the native join spelled them — so a real Windows runner with real Git for Windows is required to prove the record membership and the separator conversion. The scratch wrapper owns the fixture's temporary roots and removes only those. The file's remaining cases, including the unchanged nested-cwd control, stay in the Linux full suite.",

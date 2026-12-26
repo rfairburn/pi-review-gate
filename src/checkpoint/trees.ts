@@ -44,19 +44,16 @@ export async function buildArmedTrees(
   await mkdir(scratchDir, { recursive: true });
   const tempIndexPath = join(scratchDir, `index-${process.pid}-${randomBytes(6).toString("hex")}`);
 
-  let baseTreeOut: GitRunOutput;
-  try {
-    baseTreeOut = await runGit(gitPath, repo.root, ["rev-parse", `${record.base}^{tree}`], spec);
-  } catch (error) {
-    throw error instanceof GitCheckpointError ? error : new GitCheckpointError(messageOf(error), "git_failed");
+  // Step 1: temp index = base tree. read-tree resolves the tree itself; only a
+  // failure needs a second process, to tell a missing base from another refusal.
+  const baseTree = `${record.base}^{tree}`;
+  const out = await runGit(gitPath, repo.root, ["read-tree", baseTree], { ...spec, extraEnv: { GIT_INDEX_FILE: tempIndexPath } });
+  if (out.code !== 0) {
+    const resolved = await runGit(gitPath, repo.root, ["rev-parse", "--verify", baseTree], spec);
+    if (resolved.code !== 0) {
+      throw new GitCheckpointError(`base tree missing for ${record.base}: ${resolved.stderr}`, "pin_object_missing");
+    }
   }
-  if (baseTreeOut.code !== 0) {
-    throw new GitCheckpointError(`base tree missing for ${record.base}: ${baseTreeOut.stderr}`, "pin_object_missing");
-  }
-  const baseTree = baseTreeOut.stdout.toString("utf8").trim();
-
-  // Step 1: temp index = base tree.
-  let out = await runGit(gitPath, repo.root, ["read-tree", baseTree], { ...spec, extraEnv: { GIT_INDEX_FILE: tempIndexPath } });
   if (out.code !== 0) throw new SettledGitRefusal(`read-tree failed: ${out.stderr}`, "git_failed");
 
   // Step 2: apply the staged delta into the temp index.

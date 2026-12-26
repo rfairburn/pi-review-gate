@@ -68,7 +68,12 @@ const capture = (source: string, artifactDir: string, signal?: AbortSignal) =>
 
 const interruptions: Array<{ name: string; words: string; run: (source: string, artifacts: string, signal: AbortSignal) => Promise<unknown> }> = [
   { name: "repository probe", words: "rev-parse --show-toplevel", run: (source, _, signal) => discoverWaveSource(source, signal) },
-  { name: "HEAD probe", words: "rev-parse --verify HEAD^{commit}", run: (source, _, signal) => discoverWaveSource(source, signal) },
+  // HEAD is asked about on its own only when the repository probe could not name its commit.
+  { name: "HEAD probe", words: "rev-parse --verify HEAD^{commit}", run: (source, _, signal) => {
+    const unborn = join(source, "unborn");
+    execFileSync("git", ["init", "-q", unborn]);
+    return discoverWaveSource(unborn, signal);
+  } },
   { name: "source listing", words: "ls-files", run: capture },
   { name: "line-ending probe", words: "config --get-regexp", run: (source, _, signal) => readCheckoutEolConfig(source, signal) },
   { name: "private clone", words: "clone", run: capture },
@@ -141,6 +146,7 @@ function stickWhenStarted(t: TestContext, words: string | RegExp, nth = 1): { la
 
 type Captured = Awaited<ReturnType<typeof captureWaveBase>>;
 const unconfirmed: Array<{ name: string; words: string; nth?: number; run: (base: Captured, source: string, artifacts: string) => Promise<unknown> }> = [
+  { name: "a stuck repository probe is not asked again", words: "rev-parse --show-toplevel", run: (_, source) => discoverWaveSource(source) },
   { name: "worktree creation keeps the worktree", words: "worktree add", run: (base) => createWorkerWorktree(base, "task-0") },
   { name: "a ref lookup is not an absent ref", words: "rev-parse --verify refs/pi-review-gate/waves", run: (base) => pinCommit(base, base.baseCommit, { type: "integration" }) },
   { name: "a stuck ref creation is not looked up again", words: "update-ref", run: (base) => pinCommit(base, base.baseCommit, { type: "integration" }) },

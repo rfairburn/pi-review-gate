@@ -46,11 +46,16 @@ import { createNativeManagedHostLane, type NativeManagedHostLane } from "../src/
 import { createNativeStatusObserverFactory } from "../src/session-host/native-observer-factory";
 import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio";
 import { parseRemoteSessionMetadata, toRemoteSessionMetadata } from "../src/session-host/network/roster-metadata";
+import { createStatusBroker, type NativeReviewStatusBroker } from "../src/session-host/broker";
 import { sessionHostStateDir } from "../src/session-host/roster-store";
 import { SidebarController, type SidebarItem } from "../src/session-host/sidebar";
 import { nativeCallbackDiagnosticRecord } from "../src/session-host/terminal-diagnostics";
 import { waitFor } from "./helpers/background-controller-fixtures";
 import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
+import { createHarness, ready, type MainTestDependencies } from "./helpers/session-host-main-harness";
+import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
+
+shareWindowsAclHelper();
 
 /* ------------------------------------------------------------------------- *
  * The tracker                                                                *
@@ -210,6 +215,53 @@ test("#1060 roster: a remote viewer is sent a pause as the agreed degraded state
   assert.deepEqual(sent.callbackDelivery, { state: "degraded", undelivered: 2 });
   assert.deepEqual(parseRemoteSessionMetadata(sent)?.callbackDelivery, { state: "degraded", undelivered: 2 });
   assert.equal(parseRemoteSessionMetadata({ ...sent, callbackDelivery: { state: "paused", undelivered: 2 } }), null);
+});
+
+/* ------------------------------------------------------------------------- *
+ * Main's wiring                                                              *
+ * ------------------------------------------------------------------------- */
+
+test("#1060 main: every manager change of a row re-checks that row's callback delivery on the armed lane", async () => {
+  // Short, so the broker's socket path fits the macOS limit.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "prg-cbm-")));
+  const [home, agentDir, socketRoot] = ["home", "agent", "s"].map((name) => join(root, name)) as [string, string, string];
+  for (const dir of [home, agentDir, socketRoot]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(agentDir, "keybindings.json"), "{}");
+  const rechecked: string[] = [];
+  let broker: NativeReviewStatusBroker | undefined;
+  const dependencies: MainTestDependencies = {
+    createBroker: async () => (broker = await createStatusBroker({ socketRoot }) as NativeReviewStatusBroker),
+    nativeCliHosting: () => ({
+      targets: [{ id: "codex", backend: "codex", label: "Codex (default)" }],
+      launch: async (backend, request) => ({ file: `/synthetic/${backend}`, args: [], env: { ...request.env }, cwd: request.workspace }),
+    }),
+    createSessionSetup: () => ({
+      nativeSetup: true, nativeAgentDir: agentDir,
+      profileRegistry: { prepare: () => { throw new Error("no session is prepared in this test"); } },
+    }),
+    createNativeManagedHostLane: () => ({
+      status: "armed",
+      host: {
+        lane: {} as NativeManagedHostLane["lane"],
+        drain: async () => ({ status: "clean" }),
+        recheckCallbackDelivery: (rowId: string) => { rechecked.push(rowId); },
+      },
+    }),
+  };
+  const harness = createHarness({ env: { PATH: process.env.PATH, HOME: home } }, dependencies);
+  try {
+    const manager = await ready(harness);
+    assert.equal(typeof manager.options.onChange, "function");
+    rechecked.length = 0;
+    manager.options.onChange!("row-a");
+    manager.options.onChange!("row-b");
+    assert.deepEqual(rechecked, ["row-a", "row-b"], "the changed row itself, at once");
+  } finally {
+    harness.signals.emit("SIGTERM");
+    await harness.result;
+    await broker?.dispose().catch(() => undefined); // Main already disposed it.
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
 });
 
 /* ------------------------------------------------------------------------- *

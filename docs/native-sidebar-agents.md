@@ -1561,7 +1561,9 @@ that callback delivery is degraded, when it stopped, its reason code, and how
 many events were missed. A later send that reaches the conversation ends the
 episode. A sender that was missing and is current again also ends it, unless a
 send from a current sender failed during the episode: a current sender alone
-never proves that a failed transport recovered. The card line then clears, and
+never proves that a failed transport recovered. For Claude Code and Codex alike,
+the host checks for a returned sender whenever the row changes as well as at each
+managed tool call, so the line can clear without one. The card line then clears, and
 the next tool result says once how many events were missed. Misses from
 earlier outages that the model has not yet been told about are labelled
 separately, with either that outage's own window or the range covering several

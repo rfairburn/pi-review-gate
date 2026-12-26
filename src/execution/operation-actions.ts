@@ -5,6 +5,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolvedExecutorPool, type ReviewGateConfig } from "../config";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { landingSaveWarning } from "./landing-bookkeeping";
 import { atomicWrite } from "./durable-write";
 import { createEvidenceState, captureObservedToolPathAfterStates } from "../evidence";
 import { persistObservedToolEvidence, restoreObservedToolEvidence } from "./observed-evidence";
@@ -47,7 +48,7 @@ import { acquireWaveOwner, heartbeatWaveOwner, inspectWaveOwner, releaseWaveOwne
 import type { ContinuationProgressUpdate, ExecutorLiveControl } from "./types";
 import { settleWritingChild } from "../capture";
 import { sourceMutationCoordinator } from "./source-mutation-lease";
-import { computeRetryDelay } from "./retry-delay";
+import { computeRetryDelay, waitForRetry } from "./retry-delay";
 
 export interface OperationInspection {
   bundle: ReattachmentBundle;
@@ -346,6 +347,7 @@ export async function continueOperation(input: {
   duplicateInstruction?: boolean;
   /** Set when a landed continuation's worktree cleanup left a Git child unconfirmed. */
   worktreeWarning?: string;
+  landingWarnings?: string[];
 }> {
   const resolved = await resolveOperation(input.bundle);
   const { waveRoot, manifest } = resolved;
@@ -729,7 +731,8 @@ export async function continueOperation(input: {
     await releaseContinuationOwner();
     return { inspection: await inspectOperation(createReattachmentBundle(record, waveRoot)), lifecycle, integration };
   }
-  const landing = await retryOperationStage(
+  const landingWarnings: string[] = [];
+  const landing = await retryOperationStage<LandingExecutionResult>(
     record,
     input.config,
     "landing",
@@ -771,16 +774,23 @@ export async function continueOperation(input: {
       terminalCode: "landing_rollback_incomplete",
     }));
   }
-  await writeOperationRecord(record);
-  await publishContinuationManifest(join(waveRoot, "wave-manifest.json"), manifest, lifecycle, integration, landing);
+  // Attempt each publication independently once the workspace has changed.
+  const saveFailure = (name: string, error: unknown) => {
+    if (landing.status !== "landed") throw error;
+    landingWarnings.push(landingSaveWarning(name, error));
+  };
+  await writeOperationRecord(record).catch(error => saveFailure("operation record", error));
+  await publishContinuationManifest(join(waveRoot, "wave-manifest.json"), manifest, lifecycle, integration, landing)
+    .catch(error => saveFailure("wave manifest", error));
   let worktreeWarning: string | undefined;
   if (landing.status === "landed") {
     await removeWorktree(recoveryWorktree.worktreeRoot, capture.repositoryPath).catch((error: unknown) => {
       if (isCleanupUnconfirmed(error)) worktreeWarning = worktreeCleanupWarning(error);
     });
   }
-  await releaseContinuationOwner();
+  await releaseContinuationOwner().catch(error => saveFailure("wave owner release", error));
   return {
+    ...(landingWarnings.length ? { landingWarnings } : {}),
     inspection: await inspectOperation(createReattachmentBundle(record, waveRoot)),
     lifecycle,
     integration,
@@ -1291,7 +1301,7 @@ export async function reconcileAbandonedOperation(record: OperationRecord, waveR
   return record;
 }
 
-async function retryOperationStage<T>(
+async function retryOperationStage<T extends WaveIntegrationResult | LandingExecutionResult>(
   record: OperationRecord,
   config: ReviewGateConfig,
   stage: string,
@@ -1303,7 +1313,20 @@ async function retryOperationStage<T>(
   let retries = 0;
   let lastMessage: string | undefined;
   let repeats = 0;
+  const cancellationError = (): Error => signal?.reason instanceof Error
+    ? signal.reason
+    : new Error("Operation retry cancelled.");
+  const settleCancelled = async (error: unknown): Promise<never> => {
+    // Cancellation stops the retry loop; retain the accepted checkpoint for a
+    // later explicit continuation instead of leaving a retrying record.
+    if (record.state === "retrying") {
+      record.state = "paused_recoverable";
+      await writeOperationRecord(record);
+    }
+    throw error;
+  };
   for (;;) {
+    if (signal?.aborted) await settleCancelled(cancellationError());
     try {
       const value = await invoke();
       for (const incident of record.incidents) {
@@ -1313,11 +1336,14 @@ async function retryOperationStage<T>(
           incident.resolution = `${stage}_recovered`;
         }
       }
-      await writeOperationRecord(record);
+      // A confirmed landing is irreversible. Publish its resolved incidents
+      // together with the terminal state outside the retry loop, not as a
+      // separate write that could trigger a second landing.
+      if (value.status !== "landed") await writeOperationRecord(record);
       return value;
     } catch (error) {
       // A Git child that may still be live is recorded even while stopping.
-      if (signal?.aborted && !isCleanupUnconfirmed(error)) throw error;
+      if (signal?.aborted && !isCleanupUnconfirmed(error)) await settleCancelled(error);
       const message = error instanceof Error ? error.message : String(error);
       repeats = lastMessage === message ? repeats + 1 : 1;
       lastMessage = message;
@@ -1341,7 +1367,14 @@ async function retryOperationStage<T>(
       if (!retryable) throw error;
       retries += 1;
       const delay = computeRetryDelay(policy.baseDelayMs, policy.maxDelayMs, policy.jitter, retries);
-      if (delay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, delay));
+      if (delay > 0) {
+        try {
+          await waitForRetry(delay, signal);
+        } catch (delayError) {
+          if (signal?.aborted) await settleCancelled(cancellationError());
+          throw delayError;
+        }
+      }
     }
   }
 }

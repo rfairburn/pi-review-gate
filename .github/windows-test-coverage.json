@@ -889,6 +889,11 @@
         }
       ]
     },
+    "tests/landing-save-failure.test.ts": {
+      "triage": "a",
+      "reason": "Exercise fresh and continued landings with record publication faults on native Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/landing-line-endings.test.ts": {
       "triage": "a",
       "reason": "Native Windows verification of ordinary landing, force merge, and CRLF conflict gate handling in a real Git checkout with core.autocrlf=true.",
@@ -1162,6 +1167,11 @@
           ]
         }
       ]
+    },
+    "tests/operation-retry-cancellation.test.ts": {
+      "triage": "a",
+      "reason": "Cancel integration and landing backoff and verify recoverability on native Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/operation-actions.test.ts": {
       "triage": "a",
@@ -4039,6 +4049,11 @@
           ]
         }
       ]
+    },
+    "tests/wave-final-recheck-conflict.test.ts": {
+      "triage": "a",
+      "reason": "Exercise final landing recheck conflicts and terminal notifications on native Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/wave-controller-early-rejection.test.ts": {
       "triage": "a",

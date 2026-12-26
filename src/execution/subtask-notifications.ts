@@ -41,6 +41,7 @@ import { executorDisplayLabel } from "./subtask-widget";
 import { formatElapsed as formatRuntime } from "../background-shell/jobs";
 import { movedModelStatus } from "./model-selection";
 import { isWorkerReviewEvidenceWarning } from "./review-evidence-warning";
+import { LANDING_SAVE_WARNING } from "./landing-bookkeeping";
 
 // ── Wake policy types ────────────────────────────────────────────────────────
 
@@ -411,6 +412,9 @@ export function formatExecutionEvent(
   // for both UI and model delivery, even in quiet mode.
   for (const line of (task.summary ?? "").split(/\r?\n/)) {
     if (isWorkerReviewEvidenceWarning(line) && !content.includes(line)) lines.push(line);
+  }
+  for (const warning of task.result?.infrastructureWarnings ?? []) {
+    if (warning.startsWith(LANDING_SAVE_WARNING) && !content.includes(warning)) lines.push(warning);
   }
   if (archivedSettled > 0) {
     lines.push(`${archivedSettled} earlier task(s) ${successVerb} and are archived; use SubtasksInspect with their taskId for exact history.`);

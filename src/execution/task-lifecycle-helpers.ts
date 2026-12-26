@@ -139,7 +139,12 @@ export function transitionEventSnapshot(
   group: BackgroundExecutionGroup,
   task: BackgroundTaskRecord,
 ): EventSnapshot {
-  const tasks = group.tasks.map((candidate) => ({ ...candidate }));
+  // #228: a transition adds to the timing in place, and the event's runtime is
+  // read from it later, so a task continued before then must not change it.
+  const tasks = group.tasks.map((candidate) => ({
+    ...candidate,
+    ...(candidate.timingAccumulator ? { timingAccumulator: { ...candidate.timingAccumulator } } : {}),
+  }));
   return {
     group: { ...group, tasks },
     task: tasks.find((candidate) => candidate.taskId === task.taskId)!,

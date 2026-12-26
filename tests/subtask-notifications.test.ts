@@ -445,7 +445,7 @@ test("formatWatchEvent renders a deliberate checkpoint for active tasks only", (
   assert.ok(text.includes("a check-in alone is never a reason to steer or correct a worker"));
   assert.ok(text.includes("Call SubtasksWatch again to arm the next checkpoint — checkpoints on a cadence are fine."));
   assert.ok(text.includes("1 active task(s), revision 3."));
-  assert.ok(text.includes("elapsed 1m5s;"));
+  assert.ok(text.includes("elapsed 1m05s;"));
   assert.ok(!text.includes("Settled"), "settled tasks are omitted from checkpoint text");
 });
 

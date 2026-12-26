@@ -42,6 +42,7 @@ import { redactSensitiveText } from "../redaction";
 import { renderSubtaskResultCollapsed } from "./subtask-result-collapsed";
 import { renderSubtaskResultExpanded } from "./subtask-result-expanded";
 import {
+  finalRuntime,
   completionNotificationGuidanceLine,
   lifecycleWakeGuidanceLine,
   notificationDeliveryUnavailableProse,
@@ -818,6 +819,18 @@ export class ExecutionToolManager {
     }
   }
 
+  /** Final runtime of a task whose failed merge had already started landing. */
+  private failedMergeRuntime(executionId: string, taskId: string, instructionId: string): string | undefined {
+    try {
+      const task = this.controller.inspect(executionId, taskId).tasks.find((candidate) => candidate.taskId === taskId);
+      const command = task?.commands.find((candidate) => candidate.instructionId === instructionId);
+      return task && command?.deliveredAt ? finalRuntime(task.state, task.timing.totalMs) : undefined;
+    } catch {
+      // The task may belong to a session that has since been replaced.
+      return undefined;
+    }
+  }
+
   private registerUserCommands(): void {
     if (!isRecord(this.input.pi) || typeof this.input.pi.registerCommand !== "function") return;
     const pi = this.input.pi;
@@ -987,13 +1000,21 @@ export class ExecutionToolManager {
       if (legacyMode !== undefined && legacyMode !== "clean" && legacyMode !== "anyhow") {
         throw new Error("mode must be clean or anyhow");
       }
-      return this.controller.forceMerge({
-        executionId,
-        taskId,
-        mergeAnyhow: legacyMode === "anyhow",
-        instructionId: `user-force-merge-${randomUUID()}`,
-        actor: "user",
-      });
+      const instructionId = `user-force-merge-${randomUUID()}`;
+      try {
+        return await this.controller.forceMerge({
+          executionId,
+          taskId,
+          mergeAnyhow: legacyMode === "anyhow",
+          instructionId,
+          actor: "user",
+        });
+      } catch (error) {
+        // #228: a merge that got as far as landing was in the live view, and
+        // this notice is all that reports it left.
+        const runtime = this.failedMergeRuntime(executionId, taskId, instructionId);
+        throw runtime ? new Error(`${messageOf(error)}\nRuntime: ${runtime}`, { cause: error }) : error;
+      }
     });
     register("subtask-mark-clean", "Validate resolved conflict markers and resume queued landings.", async () => this.controller.markClean({ actor: "user" }));
     this.commandsRegistered = true;
@@ -1846,7 +1867,7 @@ export class ExecutionToolManager {
           ? [
             ...(target.note ? [`Note: ${target.note}`] : []),
             ...failureScopeLines(target, snapshot!),
-            formatInspectionForModel(`Durable execution state for ${target.executionId} (scoped to this request's target):`, snapshot!.inspection, true, normalized.action === "inspect"),
+            formatInspectionForModel(`Durable execution state for ${target.executionId} (scoped to this request's target):`, snapshot!.inspection, true, normalized.action === "inspect", normalized.action === "interrupt" || normalized.action === "force_merge"),
           ]
           : [`No scoped durable snapshot: ${target.reason}. A failure never replays unrelated executions; retry with the exact executionId${normalized.taskId ? ` and taskId ${normalized.taskId}` : ""} returned by SubtasksStart/SubtasksAdd, or inspect a known taskId for its durable record.`]),
       ].join("\n");
@@ -2362,10 +2383,10 @@ function backgroundResult(
     summary += `\nGroup aggregate for this synchronous landing, folded into this result instead of a separate completion notification:\n${inspection.completionAggregate}`;
   }
   if (addendum) summary += `\n${addendum}`;
-  return result(formatInspectionForModel(summary, inspection, action === "inspect", action === "inspect"), { action, ...inspection }, isError);
+  return result(formatInspectionForModel(summary, inspection, action === "inspect", action === "inspect", action === "interrupt" || action === "force_merge"), { action, ...inspection }, isError);
 }
 
-function formatInspectionForModel(summary: string, inspection: BackgroundInspection, includeTiming = false, includeExecutor = false): string {
+function formatInspectionForModel(summary: string, inspection: BackgroundInspection, includeTiming = false, includeExecutor = false, includeFinalRuntime = false): string {
   const lines = [summary];
   if (includeTiming) {
     const scheduling = inspection.scheduling;
@@ -2388,6 +2409,11 @@ function formatInspectionForModel(summary: string, inspection: BackgroundInspect
     if (includeExecutor) {
       // #821: recorded identity only, so no config is passed to the shared label.
       lines.push(`  executor: ${clipPlain(executorDisplayLabel(task, undefined, inspection.kind), EXECUTOR_LABEL_MAX_CHARS)}`);
+    }
+    if (includeFinalRuntime) {
+      // #228: this result can stand in for the notice of a task it settled.
+      const runtime = finalRuntime(task.state, task.timing.totalMs);
+      if (runtime) lines.push(`  runtime: ${runtime}`);
     }
     if (includeTiming) {
       lines.push(`  timing (ms): total ${task.timing.totalMs}; queued ${task.timing.queueMs}; capture ${task.timing.captureMs}; execution ${task.timing.executionMs}; review ${task.timing.reviewMs}; landing ${task.timing.landingMs}`);

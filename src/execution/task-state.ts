@@ -314,6 +314,11 @@ export function transitionTaskState(task: BackgroundTaskRecord, next: Background
   return previous;
 }
 
+/**
+ * #228: `totalMs` is the one runtime every surface shows (live view, notices,
+ * SubtasksInspect, SubtasksWatch). It is the time the task was active, queued
+ * time included, so time spent stopped before a continuation never counts.
+ */
 export function taskTiming(task: BackgroundTaskRecord, now = Date.now()): BackgroundTaskTimingSummary {
   const timing = ensureTimingAccumulator(task);
   const totals = {
@@ -324,12 +329,22 @@ export function taskTiming(task: BackgroundTaskRecord, now = Date.now()): Backgr
     landingMs: timing.landingMs,
   };
   if (isActiveTaskState(task.state)) accumulateStateDuration(totals, task.state, timing.stateEnteredAt, now);
-  const terminalAt = !isActiveTaskState(task.state) ? Date.parse(timing.terminalAt ?? task.updatedAt) : now;
-  const createdAt = Date.parse(task.createdAt);
   return {
     ...totals,
-    totalMs: Number.isFinite(createdAt) && Number.isFinite(terminalAt) ? Math.max(0, terminalAt - createdAt) : 0,
+    totalMs: totals.queueMs + totals.captureMs + totals.executionMs + totals.reviewMs + totals.landingMs,
   };
+}
+
+/**
+ * #228: a task restored in an active state was saved by a process that then
+ * ended. Count it up to that last save and restart its clock now, so the time
+ * the application was closed is not runtime.
+ */
+export function excludeDowntime(task: BackgroundTaskRecord, lastSavedAt: string, restoredAt = new Date().toISOString()): void {
+  if (!isActiveTaskState(task.state)) return;
+  const timing = ensureTimingAccumulator(task);
+  accumulateStateDuration(timing, task.state, timing.stateEnteredAt, lastSavedAt);
+  timing.stateEnteredAt = restoredAt;
 }
 
 function emptyTimingAccumulator(stateEnteredAt: string): BackgroundTaskTimingAccumulator {

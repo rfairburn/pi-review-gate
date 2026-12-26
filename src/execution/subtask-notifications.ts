@@ -30,6 +30,7 @@ import {
   clipActivity,
   isActiveTaskState,
   isInterruptibleTaskState,
+  taskTiming,
   type BackgroundActivityEvent,
   type BackgroundCaptureRejection,
   type BackgroundTaskKind,
@@ -37,6 +38,7 @@ import {
   type BackgroundTaskState,
 } from "./task-state";
 import { executorDisplayLabel } from "./subtask-widget";
+import { formatElapsed as formatRuntime } from "../background-shell/jobs";
 import { movedModelStatus } from "./model-selection";
 import { isWorkerReviewEvidenceWarning } from "./review-evidence-warning";
 
@@ -357,6 +359,29 @@ export function completionGroupAggregateLines(
   return lines;
 }
 
+/**
+ * #228: the final runtime, for whatever reports that a task left the live view.
+ * Undefined while the task is still in the view, and when an old record holds
+ * no timing at all.
+ */
+export function finalRuntime(state: BackgroundTaskState, totalMs: number): string | undefined {
+  return !isActiveTaskState(state) && totalMs > 0 ? formatRuntime(totalMs) : undefined;
+}
+
+/** The `Runtime:` line for {@linkcode finalRuntime}, or no line. */
+export function finalRuntimeLines(state: BackgroundTaskState, totalMs: number): string[] {
+  const runtime = finalRuntime(state, totalMs);
+  return runtime ? [`Runtime: ${runtime}`] : [];
+}
+
+/** {@linkcode finalRuntime} of a task as a tool result's details carry it. */
+export function recordedFinalRuntime(task: Record<string, any> | undefined): string | undefined {
+  const totalMs = task?.timing?.totalMs;
+  return typeof task?.state === "string" && typeof totalMs === "number"
+    ? finalRuntime(task.state as BackgroundTaskState, totalMs)
+    : undefined;
+}
+
 export function formatExecutionEvent(
   group: BackgroundExecutionGroup,
   task: BackgroundTaskRecord,
@@ -375,6 +400,10 @@ export function formatExecutionEvent(
     "",
     `Task: ${task.taskId} · ${title} · ${task.state}`,
   ];
+  // #228: it directly follows the Task line, where the collapsed card looks for
+  // it. A completion always reports a finished run, even when the live task was
+  // already continued by the time this is formatted.
+  lines.push(...finalRuntimeLines(kind === "completion" ? subtaskSuccessState(group.kind) : task.state, taskTiming(task).totalMs));
   const movedModel = movedModelStatus(task);
   if (movedModel) lines.push(`Model: ${movedModel}`);
   // Method/fallback warnings are durable outcome content, not optional
@@ -498,7 +527,7 @@ export function formatWatchEvent(inspections: SubtaskWatchInspectionSnapshot[], 
       lines.push(`- ${task.taskId} · ${task.definition.title} · ${task.state} · ${executorDisplayLabel(task, config, inspection.kind)}`);
       const movedModel = movedModelStatus(task);
       if (movedModel) lines.push(`  model: ${movedModel}`);
-      lines.push(`  elapsed ${formatElapsed(task.timing.totalMs)}; last recorded activity ${formatElapsedSince(lastAt, now)}; controls: inspect yes, steer yes (live ${live?.steer === true ? "yes" : "no"}), interrupt ${isInterruptibleTaskState(task.state) ? "yes" : "no"}`);
+      lines.push(`  elapsed ${formatRuntime(task.timing.totalMs)}; last recorded activity ${formatElapsedSince(lastAt, now)}; controls: inspect yes, steer yes (live ${live?.steer === true ? "yes" : "no"}), interrupt ${isInterruptibleTaskState(task.state) ? "yes" : "no"}`);
       lines.push(lastActivity
         ? `  recent: ${lastActivity.phase} · ${clipActivity(lastActivity.message, 240)}`
         : "  recent: no recorded activity yet");
@@ -553,6 +582,8 @@ export interface WakeFailureDiagnostic {
   revision: number;
   taskId: string;
   taskState: BackgroundTaskState;
+  /** #228: final runtime; absent while the task is still active. */
+  runtime?: string;
   /** Bounded wake content (notice text); never the raw unbounded string. */
   message: string;
   groupSummary: { taskCount: number; settled: number; active: number };
@@ -619,6 +650,7 @@ export function buildWakeFailureDiagnostic(input: WakeFailureDiagnosticInput): W
     revision: group.revision,
     taskId: task.taskId,
     taskState: live.state,
+    runtime: finalRuntime(live.state, taskTiming(live).totalMs),
     message: boundDiagnosticText(content, WAKE_FAILURE_MAX_SUMMARY) ?? "",
     groupSummary: {
       taskCount: group.totalTaskCount ?? group.tasks.length,
@@ -837,6 +869,7 @@ export function formatWakeFailurePreamble(diagnostic: WakeFailureDiagnostic): st
     `Task ${diagnostic.taskId} requires recovery attention at state ${diagnostic.taskState.toUpperCase()} in ${diagnostic.kind} execution ${diagnostic.executionId} (revision ${diagnostic.revision}).`,
     `Execution progress: ${diagnostic.groupSummary.settled}/${diagnostic.groupSummary.taskCount} task(s) ${successVerb}, ${diagnostic.groupSummary.active} active.`,
   ];
+  if (diagnostic.runtime) lines.push(`Runtime: ${diagnostic.runtime}`);
   if (diagnostic.message) lines.push(`Notice: ${diagnostic.message}`);
   if (diagnostic.summary) lines.push(`Summary: ${diagnostic.summary}`);
   if (diagnostic.error) lines.push(`Error: ${diagnostic.error}`);

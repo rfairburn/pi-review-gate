@@ -21,8 +21,8 @@
  * result with the model origin, never a user label.
  */
 import type { BackgroundInspection } from "./background-controller";
-import type { BackgroundTaskKind } from "./task-state";
-import { capNotificationText } from "./subtask-notifications";
+import type { BackgroundTaskKind, BackgroundTaskState } from "./task-state";
+import { capNotificationText, finalRuntimeLines } from "./subtask-notifications";
 import { redactSensitiveText } from "../redaction";
 
 export const SUBTASK_INTERRUPT_FEEDBACK_CUSTOM_TYPE = "pi-review-subtask-interrupt";
@@ -72,7 +72,9 @@ export interface InterruptSettlement {
   mergeDetail?: string;
   /** Interrupt-phase activity recorded at or after this request's command. */
   evidence: string[];
-  state: string;
+  state: BackgroundTaskState;
+  /** #228: total runtime recorded so far. */
+  runtimeMs: number;
   summary?: string;
   durabilityWarning?: string;
   requestError?: string;
@@ -166,6 +168,7 @@ export function interruptSettlementOf(input: {
     ...(mergeDetail ? { mergeDetail } : {}),
     evidence,
     state: task.state,
+    runtimeMs: task.timing.totalMs,
     ...(task.summary ? { summary: task.summary } : {}),
     ...(input.inspection.durabilityWarning ? { durabilityWarning: input.inspection.durabilityWarning } : {}),
     ...(input.requestError ? { requestError: input.requestError } : {}),
@@ -238,6 +241,7 @@ export function formatUserInterruptSettlementFeedback(settlement: InterruptSettl
     ...(settlement.durabilityWarning ? [clip(settlement.durabilityWarning, 500)] : []),
     ...settlementLines(settlement),
     `Current task state: ${settlement.state}.${outcome}`,
+    ...finalRuntimeLines(settlement.state, settlement.runtimeMs),
   ];
   if (settlement.requestError) lines.push(`Request error: ${clip(settlement.requestError, 400)}`);
   return {

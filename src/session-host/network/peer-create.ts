@@ -586,8 +586,9 @@ export interface PeerCreateController {
  * - `invalid-request`: the destination handle could not be represented.
  * - `target-unavailable`: no current connected destination with its exact pin and
  *   identity; nothing connects, pairs, or retries on its behalf.
- * - `busy`: a create/spawn (or other owner request) or another refresh is in
- *   flight on that destination; nothing was queued.
+ * - `busy`: a create/spawn (or other owner request) is in flight on that
+ *   destination; nothing was queued. A refresh already in flight is not `busy`:
+ *   a second request shares its result.
  */
 export type PeerNativeTargetsRefreshNotSentReason =
 	| "capability-unsupported"

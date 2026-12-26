@@ -79,6 +79,7 @@ import {
 import {
   appendActivity,
   cloneTask,
+  excludeDowntime,
   isActiveTaskState,
   isArchivableTaskState,
   isInPlaceKind,
@@ -137,6 +138,8 @@ import type { WaveLifecycleDeps } from "./wave-task-lifecycle";
 import {
   captureRejectionSummary,
   completionGroupAggregateLines,
+  finalRuntime,
+  finalRuntimeLines,
   isToolResultConfirmedCompletionWake,
   type SubtaskWakeActor,
   type SubtaskWakeKind,
@@ -257,6 +260,8 @@ export interface BackgroundMarkCleanAggregate {
   taskId: string;
   /** Group aggregate lines built by the shared completion formatter. */
   aggregate: string;
+  /** #228: the landed task's final runtime; absent when none was recorded. */
+  runtime?: string;
 }
 
 export interface BackgroundMarkCleanResult {
@@ -2688,6 +2693,7 @@ export class BackgroundExecutionController {
           });
         }
         for (const task of group.tasks) {
+          excludeDowntime(task, group.updatedAt);
           // #781: a non-settled task that names a durable recovery path must
           // still have that path. Execute work keeps its existing full
           // re-authentication; research work has no execute-wave checkpoint
@@ -5776,10 +5782,15 @@ export class BackgroundExecutionController {
           // path — folding the aggregate into this result never leaves a stale
           // checkpoint armed or queued for this group.
           this.wakes.suppressWake(task, "completion", { group: group!, task }, "replaced");
+          const runtime = finalRuntime(task.state, taskTiming(task).totalMs);
           completionAggregates.push({
             executionId: group!.executionId,
             taskId: task.taskId,
-            aggregate: this.completionAggregateFor(group!, task),
+            ...(runtime ? { runtime } : {}),
+            aggregate: [
+              ...finalRuntimeLines(task.state, taskTiming(task).totalMs),
+              this.completionAggregateFor(group!, task),
+            ].join("\n"),
           });
         } else {
           await this.wake(task, "completion", `Task ${task.taskId} conflict resolution was validated and landed.`);
@@ -6182,9 +6193,14 @@ export class BackgroundExecutionController {
     const resource = queued.group.scheduledWorkerResourceId!;
     const message = `Scheduled task ${queued.group.scheduledTaskId ?? queued.group.executionId} cannot run: pinned worker resource ${resource} no longer resolves in /review-settings. The due occurrence was skipped; fix the entry or its worker choice, and inspect the active tasks before re-dispatching.`;
     let failed = 0;
+    // #228: how long each skipped task was queued. More than one can be, once
+    // tasks were added to the scheduled group.
+    const runtimes: string[] = [];
     for (const task of queued.group.tasks) {
       if (task.state !== "queued") continue;
       transitionTask(queued.group, task, "failed", "unavailable");
+      const runtime = finalRuntime(task.state, taskTiming(task).totalMs);
+      if (runtime) runtimes.push(`Runtime: ${runtime} · ${task.taskId}`);
       task.error = message;
       task.summary = message;
       this.addActivity(task, "scheduled_route_failure", message);
@@ -6196,7 +6212,7 @@ export class BackgroundExecutionController {
     }
     if (failed > 0) {
       try {
-        await this.input.notify?.(`review gate: ${message}`);
+        await this.input.notify?.([`review gate: ${message}`, ...runtimes].join("\n"));
       } catch {
         // Best-effort; the failure is already recorded durably.
       }

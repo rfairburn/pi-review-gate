@@ -3871,6 +3871,11 @@
       "triage": "b",
       "reason": "The only Windows branch sets USERPROFILE as the homedir source."
     },
+    "tests/subtask-continuation-review-row.test.ts": {
+      "triage": "a",
+      "reason": "The live row's segments across a continuation, and the collapsed line, run natively.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/subtask-evidence.test.ts": {
       "triage": "a",
       "reason": "The artifact-root escape refusal now plants its outside tree with the shared directory-link helper - a real junction on win32, where unprivileged default directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the controller's refusal of an artifact root escaping its wave root before any context read is proven through a genuine directory link natively. The file's leaf file-symlink cases stay in the Linux full suite.",
@@ -3914,6 +3919,11 @@
           ]
         }
       ]
+    },
+    "tests/subtask-runtime.test.ts": {
+      "triage": "a",
+      "reason": "The subtask runtime on every surface, the width-aware live rows, and the repaint timer run natively.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/subtasks-inspect-executor-label.test.ts": {
       "triage": "a",

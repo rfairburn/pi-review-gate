@@ -81,6 +81,7 @@
  */
 import { isActiveTaskState, type BackgroundTaskState } from "./task-state";
 import { requestedModelStatus } from "./model-selection";
+import { recordedFinalRuntime } from "./subtask-notifications";
 import { readToolProtectionRefusal } from "../tool-protection/display";
 import { visibleTerminalText } from "../tool-result-text";
 import {
@@ -1299,6 +1300,12 @@ function firstNonEmpty(values: Array<string | undefined>, fallback: string): str
 // outcomes only
 // ---------------------------------------------------------------------------
 
+/** #228: how long a task that left the live view ran. */
+function renderFinalRuntime(lines: LineBuilder, task: Record<string, any> | undefined): void {
+  const runtime = recordedFinalRuntime(task);
+  if (runtime) lines.add(`Runtime: ${runtime}`);
+}
+
 function renderInterrupt(lines: LineBuilder, details: Record<string, any>, args: Record<string, any> | undefined): void {
   const task = taskForRequest(details, args);
   const command = matchingCommand(details, args);
@@ -1324,6 +1331,7 @@ function renderInterrupt(lines: LineBuilder, details: Record<string, any>, args:
   } else {
     lines.add("Workspace changes: not landed");
   }
+  renderFinalRuntime(lines, task);
   if (isRecord(task?.bundle)) {
     lines.add(
       `Recovery: retained checkpoint available (operation ${stringOr(task.bundle.operationId, "?")}, revision ${count(task.bundle.expectedRevision)})`,
@@ -1384,6 +1392,7 @@ function renderForceMerge(lines: LineBuilder, details: Record<string, any>, args
   } else {
     lines.add("Result: not established by this record", "muted");
   }
+  renderFinalRuntime(lines, task);
   if (typeof task?.summary === "string" && task.summary.trim()) {
     lines.add(`Authoritative outcome: ${task.summary.trim()}`);
   }
@@ -1415,6 +1424,10 @@ function renderMarkClean(lines: LineBuilder, details: Record<string, any>): void
   }
   const paths = Array.isArray(details.paths) ? details.paths.filter((entry: unknown) => typeof entry === "string" && entry.trim()) : [];
   lines.add(`Validated paths: ${paths.length > 0 ? paths.join(", ") : "(none)"}`);
+  const landed = Array.isArray(details.completionAggregates) ? details.completionAggregates.filter(isRecord) : [];
+  for (const entry of landed) {
+    if (typeof entry.runtime === "string") lines.add(`Landed: ${stringOr(entry.taskId, "?")} · Runtime: ${entry.runtime}`);
+  }
   // The acknowledgement does not name the validated workspaces; the actual
   // operation data (the resolved conflict-marker paths) is exposed instead of
   // guessing a workspace identity.
@@ -1453,6 +1466,9 @@ function renderErrorResult(lines: LineBuilder, toolName: string, details: Record
       if (!isRecord(inspection)) continue;
       lines.add(`execution ${stringOr(inspection.executionId, "?")} (${stringOr(inspection.kind, "?")}) · revision ${count(inspection.revision)} · updated ${stringOr(inspection.updatedAt, "?")}`);
       renderTasks(lines, inspection);
+      if (details.action === "interrupt" || details.action === "force_merge") {
+        renderFinalRuntime(lines, taskForRequest(inspection, details));
+      }
       renderConflictGate(lines, inspection.conflictGate);
     }
   }

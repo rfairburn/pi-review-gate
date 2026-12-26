@@ -294,21 +294,29 @@ function buildCompactWidgetLine(snapshot: SubtaskWidgetSnapshot): WidgetLine {
   const head = `⟳ ${liveCount} background subtask${liveCount === 1 ? "" : "s"} — `;
   if (snapshot.conflictPaths) return `${head}CRITICAL conflict: ${snapshot.conflictPaths.join(", ")}`;
   const named = [...snapshot.tasks].sort(compareSubtaskRows).slice(0, SHORT_LINE_COMPACT_LIMIT);
-  const line = (count: number, titleWidth: number): string => head + [
-    ...named.slice(0, count).map((task) => `${clipToWidth(task.title, titleWidth)} (${task.state === "queued"
-      ? task.queuedExecutorAssigned ? "queued: executor assigned/startup" : "queued: executor capacity wait"
-      : task.state}, ${formatElapsed(task.runtimeMs)})`),
+  const stateLabel = (task: SubtaskWidgetTaskSnapshot, brief: boolean): string => task.state !== "queued" || brief
+    ? task.state
+    : task.queuedExecutorAssigned ? "queued: executor assigned/startup" : "queued: executor capacity wait";
+  const line = (count: number, titleWidth: number, brief = false): string => head + [
+    ...named.slice(0, count).map((task) =>
+      `${clipToWidth(task.title, titleWidth)} (${stateLabel(task, brief)}, ${formatElapsed(task.runtimeMs)})`),
     ...(liveCount > count ? [`+${liveCount - count} more`] : []),
   ].join(", ");
   // #228: every task the line names keeps its state and runtime. Long titles
-  // shorten first, and then fewer tasks are named.
+  // shorten first, then fewer tasks are named, then the reason a task is
+  // queued goes. A terminal too narrow even for that gets the runtime first,
+  // so the cut never reaches it.
   return (width) => {
     const complete = line(named.length, Infinity);
     if (visibleLineWidth(complete) <= width) return complete;
-    let count = named.length;
-    while (count > 1 && visibleLineWidth(line(count, MIN_TITLE_WIDTH)) > width) count -= 1;
-    const titleWidth = largestFitting(width, (candidate) => visibleLineWidth(line(count, candidate)) <= width);
-    return clipToWidth(line(count, Math.max(MIN_TITLE_WIDTH, titleWidth)), width);
+    for (const brief of [false, true]) {
+      for (let count = named.length; count > 0; count -= 1) {
+        if (visibleLineWidth(line(count, MIN_TITLE_WIDTH, brief)) > width) continue;
+        return line(count, largestFitting(width, (candidate) => visibleLineWidth(line(count, candidate, brief)) <= width), brief);
+      }
+    }
+    const first = named[0];
+    return clipToWidth(first ? `⟳ ${liveCount} · ${formatElapsed(first.runtimeMs)} · ${first.state} · ${first.title}` : head, width);
   };
 }
 

@@ -1372,7 +1372,9 @@ position:
   from the reviewer segment and is never evidence of who is working.
 - The compact indicator line shows only the title, state, and runtime of up to
   three tasks, as in `Diagnose full-suite hang (running, 12m34s)`. When it does
-  not fit, it shortens the titles and then names fewer tasks. Full reviewer and
+  not fit, it shortens the titles, then names fewer tasks, and then shows
+  `queued` without the reason. On a very narrow terminal it shows only the
+  first task, with the runtime before its state and title. Full reviewer and
   command history remains available through `SubtasksInspect`.
 
 #### Runtime

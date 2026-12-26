@@ -374,6 +374,14 @@ export function finalRuntimeLines(state: BackgroundTaskState, totalMs: number): 
   return runtime ? [`Runtime: ${runtime}`] : [];
 }
 
+/** {@linkcode finalRuntime} of a task as a tool result's details carry it. */
+export function recordedFinalRuntime(task: Record<string, any> | undefined): string | undefined {
+  const totalMs = task?.timing?.totalMs;
+  return typeof task?.state === "string" && typeof totalMs === "number"
+    ? finalRuntime(task.state as BackgroundTaskState, totalMs)
+    : undefined;
+}
+
 export function formatExecutionEvent(
   group: BackgroundExecutionGroup,
   task: BackgroundTaskRecord,

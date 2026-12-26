@@ -21,6 +21,8 @@ import {
   formatWakeFailureDiagnostic,
   formatWakeFailurePreamble,
 } from "../src/execution/subtask-notifications";
+import { renderSubtaskResultCollapsed } from "../src/execution/subtask-result-collapsed";
+import { renderSubtaskResultExpanded } from "../src/execution/subtask-result-expanded";
 import { createSubtaskLiveView, renderSubtaskWidget, type SubtaskWidgetTaskSnapshot } from "../src/execution/subtask-widget";
 import {
   isActiveTaskState,
@@ -233,6 +235,28 @@ test("a narrow collapsed line shortens titles and then names fewer tasks, never 
   assert.match(viewAt(130, false, ...tasks)[0]!, /… \(running, 12m34s\), .*… \(running, 12m34s\), .*… \(running, 12m34s\)$/);
 });
 
+test("a queued or landing task keeps its runtime on a narrow collapsed line", () => {
+  const states: Partial<SubtaskWidgetTaskSnapshot>[] = [
+    { state: "queued" },
+    { state: "queued", queuedExecutorAssigned: true },
+    { state: "waiting_to_land" },
+  ];
+  for (const state of states) {
+    for (const count of [1, 3]) {
+      const tasks = Array.from({ length: count }, (_, index) =>
+        snapshotTask({ ...state, taskId: `task-${index}`, title: "Preserve completion receipts" }));
+      for (let width = 200; width >= 30; width -= 1) {
+        const line = viewAt(width, false, ...tasks)[0]!;
+        assert.ok(visibleLineWidth(line) <= width, `${width}: ${line}`);
+        assert.match(line, /\b12m34s\b/, `${width}: ${line}`);
+      }
+    }
+  }
+  const waiting = snapshotTask({ state: "queued", title: "Preserve completion receipts" });
+  assert.match(viewAt(100, false, waiting)[0]!, /\(queued: executor capacity wait, 12m34s\)$/);
+  assert.match(viewAt(70, false, waiting)[0]!, /\(queued, 12m34s\)$/, "the reason goes before the runtime does");
+});
+
 // ── Repainting without task events ───────────────────────────────────────────
 
 /** A TUI host whose mounted component is read back after each tick. */
@@ -402,4 +426,35 @@ test("collapsed completion card shows the runtime and ignores one quoted in a re
   assert.doesNotMatch(card(content), /9h59m/);
   // Notifications recorded before this change have no producer runtime line.
   assert.doesNotMatch(card(content.replace("\nRuntime: 12m34s", "")), /runtime/i);
+});
+
+// ── Tool result cards ────────────────────────────────────────────────────────
+
+/** One result's card, collapsed and expanded. */
+function resultCards(details: Record<string, unknown>, args: Record<string, unknown> = {}, isError = false): string[] {
+  const theme = { bold: (text: string) => text, fg: (_color: string, text: string) => text };
+  const value = { content: [{ type: "text", text: "result" }], details, isError };
+  return [renderSubtaskResultCollapsed, renderSubtaskResultExpanded].map((render) =>
+    (render(value, {}, theme, { args }) as { render(width: number): string[] }).render(200).join("\n"));
+}
+
+test("the card of a call that stopped or landed a task shows its final runtime", () => {
+  const args = { taskId: "task-1" };
+  const recorded = (state: string) => ({ taskId: "task-1", state, definition: { title: "Work" }, timing: { totalMs: 754_000 } });
+  for (const [action, state] of [["interrupt", "interrupted"], ["interrupt", "landed"], ["force_merge", "landed"], ["force_merge", "conflicted"]] as const) {
+    for (const card of resultCards({ action, executionId: "exec-1", kind: "execute", tasks: [recorded(state)] }, args)) {
+      assert.equal(card.match(/Runtime: 12m34s/g)?.length, 1, `${action} ${state}: ${card}`);
+    }
+  }
+  for (const card of resultCards({ action: "interrupt", executionId: "exec-1", kind: "execute", tasks: [recorded("running")] }, args)) {
+    assert.doesNotMatch(card, /Runtime:/, "the task is still in the live view");
+  }
+  for (const card of resultCards({
+    action: "force_merge", diagnostic: "merge failed", taskId: "task-1",
+    executions: [{ executionId: "exec-1", kind: "execute", tasks: [recorded("paused_recoverable")] }],
+  }, args, true)) assert.equal(card.match(/Runtime: 12m34s/g)?.length, 1, card);
+  for (const card of resultCards({
+    cleared: true, paths: ["a.txt"],
+    completionAggregates: [{ executionId: "exec-1", taskId: "task-1", aggregate: "Runtime: 12m34s", runtime: "12m34s" }],
+  })) assert.match(card, /task-1.* · Runtime: 12m34s/);
 });

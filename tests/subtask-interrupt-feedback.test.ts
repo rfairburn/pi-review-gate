@@ -264,9 +264,16 @@ async function harness(scope: OwnedScope, label: string, options: HarnessOptions
     notices,
     feedback: () => sent.filter((entry) => entry.message.customType === SUBTASK_INTERRUPT_FEEDBACK_CUSTOM_TYPE),
     slash: (args: string) => handlers.get("subtask-interrupt")!(args, ctx),
+    command: (name: string, args: string) => handlers.get(name)!(args, ctx),
+    /** The registered tool's own card for a result, collapsed and expanded. */
+    cards: (name: string, result: unknown, args: unknown) => [false, true].map((expanded) =>
+      (tools.find((candidate) => candidate.name === name)!.renderResult(result, { expanded, isPartial: false }, CARD_THEME, { args }) as { render(width: number): string[] })
+        .render(200).join("\n")),
     tool: (name: string) => tools.find((candidate) => candidate.name === name)!.execute as (id: string, params: unknown, signal?: unknown, update?: unknown, ctx?: unknown) => Promise<Record<string, any>>,
   };
 }
+
+const CARD_THEME = { bold: (text: string) => text, fg: (_color: string, text: string) => text };
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 
@@ -466,6 +473,20 @@ test("#191 /subtask-interrupt merge that throws after an acknowledged stop repor
   assert.match(settled, /Request error: injected conflict materialization failure/);
   assert.equal(h.feedback().at(-1)!.message.details?.merge, "failed");
   assert.equal(h.sent.filter((entry) => entry.message.customType === "pi-review-subtask-event").length, 0, "no landing wake");
+
+  // #228: a direct force-merge that fails after it started landing takes the
+  // row away again, and only its own error can say how long the task ran.
+  await h.command("subtask-force-merge", `${executionId} ${taskId}`);
+  assert.equal(h.notices.at(-1)?.level, "error");
+  assert.match(h.notices.at(-1)!.message, /failed: injected conflict materialization failure\nRuntime: \d+s$/);
+  const args = { executionId, taskId };
+  const failed = await h.tool("SubtasksForceMerge")("model-force-merge-throws", args, undefined, undefined, {});
+  assert.equal(failed.isError, true);
+  assert.match(failed.content[0].text, /^  runtime: \d+s$/m);
+  for (const card of h.cards("SubtasksForceMerge", failed, args)) assert.match(card, /Runtime: \d+s/);
+  await h.command("subtask-force-merge", `${executionId} task-unknown`);
+  assert.equal(h.notices.at(-1)?.level, "error");
+  assert.doesNotMatch(h.notices.at(-1)!.message, /Runtime:/, "a merge that never started gives no runtime");
 }));
 
 test("#191 /subtask-interrupt cancelling a force-merge that waits for source access reports the cancellation, not a merge", () => withHarness("pending-merge", async (h) => {
@@ -640,6 +661,7 @@ test("#191 model SubtasksInterrupt keeps its model origin and queues no user fee
   assert.match(text, /Interrupt settlement for this request \(origin: model SubtasksInterrupt call; task task-[^;]+; mode interrupt_as_failure\):/);
   assert.match(text, /Stop: acknowledged\./);
   assert.match(text, /^  runtime: \d+s$/m, "#228: the direct result gives the final runtime");
+  for (const card of h.cards("SubtasksInterrupt", result, { executionId, taskId, interruptMode: "interrupt_as_failure" })) assert.match(card, /Runtime: \d+s/);
   assert.doesNotMatch(text, /interrupted by user|User intent/);
   assert.equal(h.feedback().length, 0, "no human-command feedback for a model action");
 

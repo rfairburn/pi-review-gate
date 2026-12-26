@@ -138,6 +138,7 @@ import type { WaveLifecycleDeps } from "./wave-task-lifecycle";
 import {
   captureRejectionSummary,
   completionGroupAggregateLines,
+  finalRuntime,
   finalRuntimeLines,
   isToolResultConfirmedCompletionWake,
   type SubtaskWakeActor,
@@ -259,6 +260,8 @@ export interface BackgroundMarkCleanAggregate {
   taskId: string;
   /** Group aggregate lines built by the shared completion formatter. */
   aggregate: string;
+  /** #228: the landed task's final runtime; absent when none was recorded. */
+  runtime?: string;
 }
 
 export interface BackgroundMarkCleanResult {
@@ -5771,9 +5774,11 @@ export class BackgroundExecutionController {
           // path — folding the aggregate into this result never leaves a stale
           // checkpoint armed or queued for this group.
           this.wakes.retireWakeWatch(task, "completion", { group: group!, task });
+          const runtime = finalRuntime(task.state, taskTiming(task).totalMs);
           completionAggregates.push({
             executionId: group!.executionId,
             taskId: task.taskId,
+            ...(runtime ? { runtime } : {}),
             aggregate: [
               ...finalRuntimeLines(task.state, taskTiming(task).totalMs),
               this.completionAggregateFor(group!, task),
@@ -6180,9 +6185,13 @@ export class BackgroundExecutionController {
     const resource = queued.group.scheduledWorkerResourceId!;
     const message = `Scheduled task ${queued.group.scheduledTaskId ?? queued.group.executionId} cannot run: pinned worker resource ${resource} no longer resolves in /review-settings. The due occurrence was skipped; fix the entry or its worker choice, and inspect the active tasks before re-dispatching.`;
     let failed = 0;
+    // #228: the time each skipped task was queued. A scheduled group holds one
+    // task unless more were added to it.
+    const runtimes: string[] = [];
     for (const task of queued.group.tasks) {
       if (task.state !== "queued") continue;
       transitionTaskState(task, "failed");
+      runtimes.push(...finalRuntimeLines(task.state, taskTiming(task).totalMs));
       task.error = message;
       task.summary = message;
       this.addActivity(task, "scheduled_route_failure", message);
@@ -6194,7 +6203,7 @@ export class BackgroundExecutionController {
     }
     if (failed > 0) {
       try {
-        await this.input.notify?.(`review gate: ${message}`);
+        await this.input.notify?.([`review gate: ${message}`, ...runtimes].join("\n"));
       } catch {
         // Best-effort; the failure is already recorded durably.
       }

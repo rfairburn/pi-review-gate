@@ -132,6 +132,7 @@ test("settings removal of a queued scheduled task's pinned resource notifies the
     const userNotices = ui.slice(uiBefore);
     assert.equal(userNotices.length, 1, "exactly one user-visible notice");
     assert.match(userNotices[0]!, /^review gate: Scheduled task nightly cannot run: pinned worker resource pinned/);
+    assert.match(userNotices[0]!, /\nRuntime: \d+s$/, "#228: the notice says how long the task was queued");
     assert.deepEqual(model.slice(modelBefore), [], "no model message, wake, steer, follow-up, or turn");
     assert.equal((await launched()).includes("scheduled"), false, "no executor started for the unrunnable occurrence");
     assert.equal(controller.groups.size, 2, "no automatic re-route, replacement, or retry");

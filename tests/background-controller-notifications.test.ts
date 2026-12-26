@@ -891,6 +891,7 @@ test("#117 model-actor mark-clean suppresses the completion wake and folds in th
       assert.ok(outcome.completionAggregates![0]!.aggregate.includes(`Execution ${started.executionId} COMPLETE: 1/1 tasks landed.`));
       assert.ok(outcome.completionAggregates![0]!.aggregate.includes("All requested task outputs have landed; aggregate verification is now appropriate."));
       assert.match(outcome.completionAggregates![0]!.aggregate, /^Runtime: \d+s\n/, "#228: the direct result gives the final runtime");
+      assert.match(outcome.completionAggregates![0]!.runtime ?? "", /^\d+s$/, "#228: the card reads it from its own field");
       assert.equal(completionEvents(messages).length, 0, "no completion notification follows a model-confirmed validated landing");
     } finally {
       await scenario.cleanup();

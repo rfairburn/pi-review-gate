@@ -412,8 +412,9 @@ interface PinnedThemeFiles {
  * The same directory is byte-identical in the published Pi 1.10.0 package.
  * Pi 1.11.0 ships the same `dark.json`, `light.json` and `theme.js`; only
  * `theme-controller.js` there changed (it redraws after a failed theme load).
+ * The whole directory is byte-identical in the published Pi 1.12.0 package.
  */
-const PI_THEME_PARITY_AUDITED_VERSIONS: readonly string[] = Object.freeze(["1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0", "1.11.0"]);
+const PI_THEME_PARITY_AUDITED_VERSIONS: readonly string[] = Object.freeze(["1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0"]);
 
 /** Read the pinned installed Pi package's built-in theme files (read-only). */
 function pinnedPiThemeFiles(): PinnedThemeFiles | { reason: string } {
@@ -469,11 +470,12 @@ test("the copied tokens and every converted sidebar foreground match real Pi 1.5
   // The copy names Pi v1.5.0 as its authored source (PI_THEME_COLOR_PROVENANCE).
   // A newer pinned runtime is accepted only while its shipped built-in theme
   // files are audited for this copy: Pi 1.5.1's, 1.5.2's, 1.6.0's, 1.6.1's,
-  // 1.7.0's, 1.8.0's, 1.9.1's, 1.10.0's and 1.11.0's `dist/modes/interactive/theme/
-  // dark.json` and `light.json` are byte-identical to v1.5.0's, so the authored
-  // provenance and the copied strings stay unchanged while the parity below
-  // still runs against the runtime actually installed. Any other installed
-  // release fails closed until its theme files are audited.
+  // 1.7.0's, 1.8.0's, 1.9.1's, 1.10.0's, 1.11.0's and 1.12.0's
+  // `dist/modes/interactive/theme/dark.json` and `light.json` are byte-identical
+  // to v1.5.0's, so the authored provenance and the copied strings stay
+  // unchanged while the parity below still runs against the runtime actually
+  // installed. Any other installed release fails closed until its theme files
+  // are audited.
   assert.ok(PI_THEME_PARITY_AUDITED_VERSIONS.includes(resolved.packageVersion),
     `the vendored colour copy is audited for Pi ${PI_THEME_PARITY_AUDITED_VERSIONS.join(" and ")}, not the installed Pi ${resolved.packageVersion}`);
 

@@ -252,8 +252,10 @@ const CLIPBOARD_COMMANDS = ["pbcopy", "xclip", "xsel", "wl-copy", "termux-clipbo
  * 1.10.0's. The CLI still bundles `_InteractiveMode.handleCopyCommand` (now in
  * `chunk-MQWENWES.js`) and the startup intro is still off. This covers only the
  * copy path: 1.11.0's rendering and interactive-mode code differ.
+ * The published Pi 1.12.0 packages keep those files byte-identical to 1.11.0's;
+ * the bundled `_InteractiveMode.handleCopyCommand` moved to `chunk-I52WLI6L.js`.
  */
-const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0", "1.11.0"] as const;
+const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0"] as const;
 
 /**
  * The exact public `@earendil-works/pi-tui` release this package declares for its

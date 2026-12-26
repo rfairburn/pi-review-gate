@@ -461,7 +461,7 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 			if (contentEnabled && protocols.has(CONTENT_SUBPROTOCOL)) return CONTENT_SUBPROTOCOL;
 			return false;
 		},
-		// ws 8.22.0 supports closeTimeout; the pinned @types/ws 8.18.2 does not declare it.
+		// ws 8.23.4 supports closeTimeout; the pinned @types/ws 8.18.2 does not declare it.
 		closeTimeout: bounds.closeTimeoutMs,
 	} as WebSocket.ServerOptions & { closeTimeout: number });
 	// The routes transport has its own server only so it can carry the 4-byte

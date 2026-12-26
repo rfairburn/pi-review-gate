@@ -651,7 +651,8 @@ def signal_child(sig):
 
 def terminate_child():
     """Bounded SIGTERM->SIGKILL escalation against the child's own process
-    group, then a confirmed waitpid reap (survives SIGHUP/SIGTERM ignores)."""
+    group (or the child alone before that group exists), then a confirmed
+    waitpid reap (survives SIGHUP/SIGTERM ignores)."""
     if child_exit[0] is not None:
         return
     for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -1085,7 +1086,8 @@ test("forced PTY timeout: a SIGHUP/SIGTERM-ignoring owned child is killed, reape
   // Phase D: the same setup failure while the child is still in the driver's own
   // process group, as it is between fork and setsid (#1313). This child never
   // leaves that group, so the order is fixed instead of raced: cleanup must reap
-  // the child without signalling the driver.
+  // the child without signalling the driver. Its alarm only bounds its life if
+  // that cleanup ever regresses.
   {
     const forkCall = "pid, master = pty.fork()\n";
     const setupCall = 'fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))';
@@ -1093,7 +1095,7 @@ test("forced PTY timeout: a SIGHUP/SIGTERM-ignoring owned child is killed, reape
     assert.equal(PTY_DRIVER_SOURCE.split(setupCall).length, 2, "one setup call to replace in the driver source");
     const sharedGroupPath = join(sandbox, "driver-shared-group.py");
     await writeFile(sharedGroupPath, PTY_DRIVER_SOURCE
-      .replace(forkCall, "master, _ = os.openpty()\npid = os.fork()\nif pid == 0:\n    signal.pause()\n")
+      .replace(forkCall, "master, _ = os.openpty()\npid = os.fork()\nif pid == 0:\n    signal.alarm(60)\n    signal.pause()\n")
       .replace(setupCall, 'raise RuntimeError("shared group: %s" % (os.getpgid(pid) == os.getpgrp()))'));
     const resultPath = join(sandbox, "result-d.json");
     const sidecar = join(sandbox, "child-pid.txt");

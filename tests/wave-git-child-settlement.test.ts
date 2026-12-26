@@ -97,11 +97,11 @@ test("#1306 interrupted wave Git child: worktree creation has exited before its 
 });
 
 /**
- * Kill the `nth` Git command containing `words` as Node's own time limit does,
+ * Kill the `nth` Git command matching `words` as Node's own time limit does,
  * with no abort, but let the kill have no effect and shorten the wait for the
  * exit. Returns the Git commands started after that.
  */
-function stickWhenStarted(t: TestContext, words: string, nth = 1): { later: string[]; closed: () => Promise<unknown> } {
+function stickWhenStarted(t: TestContext, words: string | RegExp, nth = 1): { later: string[]; closed: () => Promise<unknown> } {
   let stuck: ChildProcess | undefined;
   let seen = 0;
   const later: string[] = [];
@@ -117,7 +117,7 @@ function stickWhenStarted(t: TestContext, words: string, nth = 1): { later: stri
     const command = (options.args ?? []).join(" ");
     if (stuck !== undefined) later.push(command);
     const result = spawn.call(this, options);
-    if (stuck === undefined && command.includes(words) && ++seen === nth) {
+    if (stuck === undefined && (typeof words === "string" ? command.includes(words) : words.test(command)) && ++seen === nth) {
       stuck = this;
       closed = new Promise((resolve) => this.once("close", resolve));
       queueMicrotask(() => this.kill("SIGTERM"));
@@ -218,7 +218,7 @@ for (const saveFails of [false, true]) {
         routes: { execute: [{ resourceId: "default" }], research: [] },
       },
     });
-    const { closed } = stickWhenStarted(t, "/workers/");
+    const { closed } = stickWhenStarted(t, / refs\/\S+\/workers\//);
     const result = await executeWave({
       cwd: source, artifactDir: artifacts, maxWorkers: 1, config,
       tasks: [{ title: "adds", instructions: "add a file", acceptanceCriteria: [] }],

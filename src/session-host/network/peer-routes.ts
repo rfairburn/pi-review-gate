@@ -58,6 +58,7 @@
  */
 
 import { createPublicKey } from "node:crypto";
+import { logApplicationEvent, type ApplicationEvent } from "../application-events";
 import { MAX_PEER_DESTINATIONS } from "../peer-destination-id";
 import {
 	SESSION_PEER_TIMEOUT_MS,
@@ -91,6 +92,7 @@ import {
 } from "./peer-messaging";
 import { isWellFormedPeerKey, peerKeyFromSpki, type PeerKey } from "./identity";
 import type { PeerByteChannel, PeerChannelClose } from "./channel";
+import { relayedSendOutcome, type NetworkEventReason } from "./network-events";
 
 /** Payload bound per message; identical to the legacy message bound. */
 export const PEER_ROUTE_MAX_PAYLOAD_BYTES = DEFAULT_PEER_TRANSPORT_BOUNDS.maxWebSocketMessageBytes;
@@ -212,6 +214,11 @@ interface Conn {
 	readonly sentReach: Map<string, Conn>;
 	/** Spoke side: origins this hub currently announces as messaging-reachable. */
 	readonly recvReach: Set<string>;
+	/**
+	 * Last short-lived end or refusal of each view on this connection. A view that
+	 * keeps failing the same way stays visible once and then drops to debug.
+	 */
+	readonly viewEnds: Map<string, NetworkEventReason>;
 }
 
 interface Outbound {
@@ -244,6 +251,8 @@ interface Inbound {
 	readonly controller: AbortController | null;
 	timer: ReturnType<typeof setTimeout> | null;
 	done: boolean;
+	/** Hub leg of a session message only: its stable id and when it arrived. */
+	readonly relayedSend: { readonly messageId: string; readonly receivedAt: number } | null;
 }
 
 interface Stream {
@@ -262,6 +271,10 @@ interface Stream {
 	resolveClosed: (info: PeerChannelClose) => void;
 	readonly closed: Promise<PeerChannelClose>;
 	channel: PeerByteChannel | null;
+	readonly openedAt: number;
+	/** Payload this host carried, counted on the viewer's leg of a relayed view only. */
+	relayedFrames: number;
+	relayedBytes: number;
 }
 
 interface RouteEntry {
@@ -279,6 +292,20 @@ const NORMAL: PeerChannelClose = Object.freeze({ code: 1000, reason: "" });
 const REMOTE_CLOSED: PeerChannelClose = Object.freeze({ code: 1000, reason: "remote closed" });
 const TRANSPORT_LOST: PeerChannelClose = Object.freeze({ code: 1006, reason: "transport closed" });
 const HANDLER_FAILED: PeerChannelClose = Object.freeze({ code: 1011, reason: "handler failed" });
+
+/** A view that lived this long was working, so its end starts a new incident. */
+const SETTLED_VIEW_MS = 60_000;
+
+function viewKey(stream: Stream): string {
+	return `${stream.kind}:${stream.lane}:${stream.target}`;
+}
+
+function viewEndReason(info: PeerChannelClose): NetworkEventReason {
+	if (info === REMOTE_CLOSED) return "peer-closed";
+	if (info === TRANSPORT_LOST) return "disconnected";
+	if (info === REVOKED) return "rejected";
+	return info === HANDLER_FAILED ? "error" : "closed";
+}
 
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
@@ -526,6 +553,7 @@ export class PeerRoutes {
 			inbound: new Map(),
 			sentReach: new Map(),
 			recvReach: new Set(),
+			viewEnds: new Map(),
 		};
 		this.#run(() => {
 			this.#conns.add(conn);
@@ -762,10 +790,23 @@ export class PeerRoutes {
 			for (const [keyId, previous] of conn.sentAds) {
 				if (desired.get(keyId)?.provider === previous.provider) continue;
 				conn.sentAds.delete(keyId);
+				logApplicationEvent({
+					event: "network.route", outcome: "removed", previous: "relay", current: "unavailable",
+					reason: desired.has(keyId) ? "route-change" : previous.provider.dropped ? "disconnected" : "removed",
+					peerId: conn.remote.keyId, ownerId: keyId, relayId: this.#options.ownKey.keyId,
+				});
 				this.#sendControl(conn, { type: "remove", keyId });
 			}
 			for (const [keyId, ad] of desired) {
-				if (conn.sentAds.get(keyId)?.label === ad.label) continue;
+				const advertised = conn.sentAds.get(keyId);
+				if (advertised?.label === ad.label) continue;
+				// A new label for the same path is not a route change.
+				if (!advertised) {
+					logApplicationEvent({
+						event: "network.route", outcome: "sent", reason: "propagation", current: "relay",
+						peerId: conn.remote.keyId, ownerId: keyId, relayId: this.#options.ownKey.keyId,
+					});
+				}
 				conn.sentAds.set(keyId, ad);
 				this.#sendControl(conn, { type: "add", keyId, label: ad.label });
 			}
@@ -794,9 +835,13 @@ export class PeerRoutes {
 			}
 		}
 		let changed = false;
-		for (const id of [...this.#routes.keys()]) {
+		for (const [id, entry] of [...this.#routes]) {
 			if (desired.has(id)) continue;
 			this.#routes.delete(id);
+			this.#logRoute(entry.route, {
+				outcome: "removed", previous: entry.route.via ? "relay" : "direct", current: "unavailable",
+				reason: this.#closed ? "shutdown" : entry.provider.dropped ? "disconnected" : "removed",
+			});
 			changed = true;
 		}
 		for (const [id, next] of desired) {
@@ -818,6 +863,9 @@ export class PeerRoutes {
 			});
 			const entry: RouteEntry = { route, provider: next.provider, label: next.label };
 			this.#routes.set(id, entry);
+			this.#logRoute(route, existing
+				? { outcome: "changed", current: next.via ? "relay" : "direct", reason: "route-change" }
+				: { outcome: "received", previous: "unavailable", current: next.via ? "relay" : "direct", reason: "propagation" });
 			changed = true;
 		}
 		if (changed) {
@@ -1140,6 +1188,10 @@ export class PeerRoutes {
 		inbound.timer = null;
 		if (inbound.conn.inbound.get(inbound.id) === inbound) inbound.conn.inbound.delete(inbound.id);
 		if (inbound.forward) this.#discardOutbound(inbound.forward);
+		if (inbound.relayedSend) {
+			const { messageId, receivedAt } = inbound.relayedSend;
+			this.#logRelayedSend(inbound.conn, inbound.forwardTarget, messageId, receivedAt, response);
+		}
 		const controller = inbound.controller;
 		if (abort && controller && !controller.signal.aborted) {
 			// Abort listeners may re-enter; notify after this pass applies.
@@ -1175,10 +1227,10 @@ export class PeerRoutes {
 		try {
 			sent = conn.raw.send(frame(PEER_MESSAGING_STREAM_ID, bytes));
 		} catch {
-			this.#fail(conn);
+			this.#fail(conn, "write-failed");
 			return;
 		}
-		void Promise.resolve(sent).catch(() => this.#run(() => this.#fail(conn)));
+		void Promise.resolve(sent).catch(() => this.#run(() => this.#fail(conn, "write-failed")));
 	}
 
 	#onMessaging(conn: Conn, payload: Buffer): void {
@@ -1277,6 +1329,7 @@ export class PeerRoutes {
 			controller,
 			timer: null,
 			done: false,
+			relayedSend: null,
 		};
 		conn.inbound.set(id, inbound);
 		inbound.timer = setTimeout(() => this.#run(() => this.#abandonInbound(inbound)), this.#messageTimeoutMs);
@@ -1312,12 +1365,18 @@ export class PeerRoutes {
 		request: SessionPeerRequest,
 		answer: (response: SessionPeerResponse) => void,
 	): void {
+		const messageId = request.type === "send" ? request.envelope.messageId : null;
+		const receivedAt = performance.now();
+		const refuse = (response: SessionPeerResponse): void => {
+			if (messageId !== null) this.#logRelayedSend(conn, target, messageId, receivedAt, response);
+			answer(response);
+		};
 		if (target === this.#options.ownKey.keyId || target === conn.remote.keyId) {
-			return answer(peerMessagingFailure(request.type, false, "refused"));
+			return refuse(peerMessagingFailure(request.type, false, "refused"));
 		}
 		const toHostId = this.#hostIdOf(target);
 		if (!peerMessagingRequestBound(request, this.#hostIdOf(conn.remote.keyId), toHostId)) {
-			return answer(peerMessagingFailure(request.type, false, "refused"));
+			return refuse(peerMessagingFailure(request.type, false, "refused"));
 		}
 		const outConn = conn.sentReach.get(target);
 		if (
@@ -1326,11 +1385,11 @@ export class PeerRoutes {
 			conn.inbound.size >= PEER_MESSAGING_MAX_PENDING ||
 			outConn.outbound.size >= PEER_MESSAGING_MAX_PENDING
 		) {
-			return answer(peerMessagingFailure(request.type, false));
+			return refuse(peerMessagingFailure(request.type, false));
 		}
 		const outId = outConn.nextRequestId;
 		const bytes = encodePeerMessagingRequest(outId, "", conn.remote.keyId, request);
-		if (!bytes) return answer(peerMessagingFailure(request.type, false));
+		if (!bytes) return refuse(peerMessagingFailure(request.type, false));
 		outConn.nextRequestId = outId + 1;
 		const inbound: Inbound = {
 			conn,
@@ -1342,6 +1401,7 @@ export class PeerRoutes {
 			controller: null,
 			timer: null,
 			done: false,
+			relayedSend: messageId === null ? null : { messageId, receivedAt },
 		};
 		const outbound: Outbound = {
 			conn: outConn,
@@ -1364,6 +1424,82 @@ export class PeerRoutes {
 		);
 	}
 
+	// --------------------------------------------------------- observations
+
+	#logRoute(route: PeerRoute, change: Omit<ApplicationEvent, "event">): void {
+		logApplicationEvent({
+			event: "network.route", ...change, peerId: (route.via ?? route.key).keyId,
+			ownerId: route.key.keyId, relayId: route.via?.keyId,
+		});
+	}
+
+	/** The same owner and relay ids identify one view on the viewer, the hub, and the owner. */
+	#viewIds(conn: Conn, kind: StreamKind, target: string): ApplicationEvent {
+		const own = this.#options.ownKey.keyId;
+		const peerId = conn.remote.keyId;
+		switch (kind) {
+			case "route-reverse":
+				return { event: "network.route", current: "direct", peerId, ownerId: peerId };
+			case "accepted-reverse":
+				return { event: "network.route", current: "direct", peerId, ownerId: own };
+			case "route-learned":
+				return { event: "network.relay", current: "relay", peerId, ownerId: target, relayId: peerId };
+			case "accepted-forwarded":
+				return { event: "network.relay", current: "relay", peerId, ownerId: own, relayId: peerId };
+			case "relay-in":
+			case "relay-out":
+				return { event: "network.relay", current: "relay", peerId, ownerId: target, relayId: own };
+		}
+	}
+
+	/** Record one short end or refusal; true when the previous one was the same. */
+	#repeatsViewEnd(conn: Conn, key: string, reason: NetworkEventReason): boolean {
+		const repeated = conn.viewEnds.get(key) === reason;
+		// The remote chooses targets; bound what one connection can make us remember.
+		if (conn.viewEnds.size >= 2 * PEER_ROUTE_MAX_ADS_PER_CONNECTION) conn.viewEnds.clear();
+		conn.viewEnds.set(key, reason);
+		return repeated;
+	}
+
+	#logViewOpened(stream: Stream): void {
+		// Both legs of a relayed view open and end together; the viewer's leg reports them.
+		if (stream.kind === "relay-out") return;
+		logApplicationEvent({
+			...this.#viewIds(stream.conn, stream.kind, stream.target),
+			// Terminal views follow the operator's selection; rosters are the lifecycle.
+			level: stream.lane === "content" || stream.conn.viewEnds.has(viewKey(stream)) ? "debug" : "info",
+			outcome: stream.kind === "relay-in" ? "forwarded" : stream.kind.startsWith("accepted-") ? "accepted" : "started",
+		});
+	}
+
+	#logViewClosed(stream: Stream, info: PeerChannelClose): void {
+		if (stream.kind === "relay-out") return;
+		const reason = this.#closed ? "shutdown" : viewEndReason(info);
+		const durationMs = performance.now() - stream.openedAt;
+		const key = viewKey(stream);
+		let repeated = false;
+		if (durationMs < SETTLED_VIEW_MS) repeated = this.#repeatsViewEnd(stream.conn, key, reason);
+		else stream.conn.viewEnds.delete(key);
+		const quiet = repeated || (stream.lane === "content" && (reason === "closed" || reason === "peer-closed"));
+		logApplicationEvent({
+			...this.#viewIds(stream.conn, stream.kind, stream.target),
+			level: quiet ? "debug" : reason === "error" ? "warn" : "info",
+			outcome: "disconnected", current: "closed", reason, durationMs,
+			...(stream.kind === "relay-in" ? { count: stream.relayedFrames, bytes: stream.relayedBytes } : {}),
+		});
+	}
+
+	/** A hub is the only host that sees why a relayed session message stopped with it. */
+	#logRelayedSend(conn: Conn, target: string, messageId: string, receivedAt: number, response: SessionPeerResponse): void {
+		const outcome = relayedSendOutcome(response);
+		logApplicationEvent({
+			event: "network.relay", kind: "agent", outcome,
+			level: outcome === "accepted" || outcome === "delivered" ? "info" : "warn",
+			peerId: conn.remote.keyId, ownerId: target, relayId: this.#options.ownKey.keyId,
+			correlationId: messageId, durationMs: performance.now() - receivedAt,
+		});
+	}
+
 	// ------------------------------------------------------------ transport
 
 	#sendControl(conn: Conn, message: object): void {
@@ -1377,15 +1513,22 @@ export class PeerRoutes {
 		try {
 			sent = conn.raw.send(bytes);
 		} catch {
-			this.#fail(conn);
+			this.#fail(conn, "write-failed");
 			return;
 		}
 		// Control state must never diverge: a lost control frame ends the transport.
-		void Promise.resolve(sent).catch(() => this.#run(() => this.#fail(conn)));
+		void Promise.resolve(sent).catch(() => this.#run(() => this.#fail(conn, "write-failed")));
 	}
 
 	/** Fatal protocol or transport failure: drop all routing state, close the raw transport. */
-	#fail(conn: Conn): void {
+	#fail(conn: Conn, reason: "invalid" | "write-failed" = "invalid"): void {
+		if (!conn.dropped) {
+			// The transport then closes normally, so only this names the real cause.
+			logApplicationEvent({
+				event: "network.route", level: "warn", outcome: "failed", reason, peerId: conn.remote.keyId,
+				ownerId: conn.dialer ? conn.remote.keyId : this.#options.ownKey.keyId,
+			});
+		}
 		this.#dropConn(conn);
 		void conn.raw.close().catch(() => undefined);
 	}
@@ -1511,9 +1654,17 @@ export class PeerRoutes {
 			return;
 		}
 		conn.lastRemoteId = open.id;
-		const refuse = (): void => this.#sendControl(conn, { type: "close", id: open.id });
+		const refuse = (reason: NetworkEventReason = "rejected"): void => {
+			const kind: StreamKind = open.target !== "" ? "relay-in" : open.forwarded ? "accepted-forwarded" : "accepted-reverse";
+			const repeated = this.#repeatsViewEnd(conn, `refused:${kind}:${open.lane}:${open.target}`, reason);
+			logApplicationEvent({
+				...this.#viewIds(conn, kind, open.target), level: repeated ? "debug" : "warn",
+				outcome: "rejected", current: "unavailable", reason,
+			});
+			this.#sendControl(conn, { type: "close", id: open.id });
+		};
 		if (!this.#hasStreamCapacity(conn, open.lane)) {
-			refuse();
+			refuse("entry-limit");
 			return;
 		}
 		if (open.target === "") {
@@ -1533,9 +1684,10 @@ export class PeerRoutes {
 		// live grants and origin eligibility are still rechecked below.
 		if (open.forwarded || !this.#settings.relayHostsEnabled || !this.#peerMayView(conn)) return refuse();
 		const origin = conn.sentAds.get(open.target)?.provider;
-		if (!origin || !this.#originUsable(origin) || !this.#hasStreamCapacity(origin, open.lane)) return refuse();
+		if (!origin || !this.#originUsable(origin)) return refuse("unavailable");
+		if (!this.#hasStreamCapacity(origin, open.lane)) return refuse("entry-limit");
 		const outId = this.#allocateId(origin);
-		if (outId === null) return refuse();
+		if (outId === null) return refuse("entry-limit");
 		const inbound = this.#createStream(conn, open.id, open.lane, "relay-in", open.target);
 		const outbound = this.#createStream(origin, outId, open.lane, "relay-out", "");
 		inbound.partner = outbound;
@@ -1570,8 +1722,12 @@ export class PeerRoutes {
 			resolveClosed,
 			closed,
 			channel: null,
+			openedAt: performance.now(),
+			relayedFrames: 0,
+			relayedBytes: 0,
 		};
 		conn.streams.set(id, stream);
+		this.#logViewOpened(stream);
 		return stream;
 	}
 
@@ -1617,6 +1773,9 @@ export class PeerRoutes {
 				this.#closeStream(stream, true, TRANSPORT_LOST);
 				return;
 			}
+			const viewerLeg = stream.kind === "relay-in" ? stream : partner;
+			viewerLeg.relayedFrames += 1;
+			viewerLeg.relayedBytes += payload.length;
 			this.#sendFrame(partner, payload).catch(() =>
 				this.#run(() => this.#closeStream(stream, true, TRANSPORT_LOST)),
 			);
@@ -1683,6 +1842,7 @@ export class PeerRoutes {
 		stream.pendingBytes = 0;
 		if (notifyRemote && !stream.conn.dropped) this.#sendControl(stream.conn, { type: "close", id: stream.id });
 		stream.resolveClosed(info);
+		this.#logViewClosed(stream, info);
 		const partner = stream.partner;
 		stream.partner = null;
 		if (partner) {

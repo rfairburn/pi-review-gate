@@ -382,6 +382,7 @@ export function createNativeReviewLaneOwner(
           readonly subscribeEvidenceSettings: typeof subscribeEvidenceSettings;
         } = {
           backend,
+          rowId: input.rowId,
           workspace: input.workspace,
           checkpointAgentDir: input.checkpointAgentDir,
           readConfig,

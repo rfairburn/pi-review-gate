@@ -125,8 +125,16 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { logApplicationEvent } from "../application-events";
 import type { PeerByteChannel } from "./channel";
 import type { PeerKey } from "./identity";
+import {
+  ownerFailureReason,
+  propagationLevel,
+  stalenessReason,
+  viewerFailureReason,
+  type NetworkEventReason,
+} from "./network-events";
 import type { OwnerCloseRequest, PeerCloseResult } from "./peer-close";
 import type { OwnerRecoverRequest, PeerRecoverResult } from "./peer-recover";
 import {
@@ -742,6 +750,7 @@ type ViewerState = "awaiting_ack" | "ready" | "subscribed" | "failed" | "detache
 
 interface PartialTransfer {
   readonly transferId: string;
+  readonly startedAt: number;
   readonly hostRunId: string;
   readonly revision: number;
   readonly totalRows: number;
@@ -856,6 +865,7 @@ class ViewerBinding implements RosterBridgeViewer {
   #detach: (() => void) | null = null;
   #state: ViewerState = "awaiting_ack";
   #subscriptionId: string | null = null;
+  #subscribedAt = 0;
   #transfer: PartialTransfer | null = null;
   #firstSnapshot: Deferred<RosterBridgeProjection> | null = null;
   /**
@@ -2839,6 +2849,7 @@ class ViewerBinding implements RosterBridgeViewer {
     if (this.#state !== "ready") return Promise.reject(new RosterBridgeViewerError("not-ready"));
     const subscriptionId = randomUUID();
     this.#subscriptionId = subscriptionId;
+    this.#subscribedAt = performance.now();
     // A fresh subscription is the only boundary at which another owner run may be
     // adopted; the pin is set by the first accepted snapshot of this subscription.
     this.#subscriptionRun = null;
@@ -3110,6 +3121,7 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#subscriptionRun = frame.hostRunId;
     this.#transfer = {
       transferId: frame.transferId,
+      startedAt: performance.now(),
       hostRunId: frame.hostRunId,
       revision: frame.revision,
       totalRows: frame.totalRows,
@@ -3185,6 +3197,7 @@ class ViewerBinding implements RosterBridgeViewer {
       ids.add(row.id);
       bytes += Buffer.byteLength(JSON.stringify(row), "utf8");
       if (bytes > this.#bounds.maxSnapshotBytes) {
+        transfer.bytes = bytes;
         this.#abandonSubscription("transfer-failed", new RosterBridgeViewerError("transfer-failed"));
         return;
       }
@@ -3227,6 +3240,14 @@ class ViewerBinding implements RosterBridgeViewer {
     const rows = Object.freeze([...transfer.rows]);
     this.#transfer = null;
     this.#clearTransferTimers();
+    const first = this.#lastComplete?.subscriptionId !== subscriptionId;
+    const durationMs = performance.now() - transfer.startedAt;
+    logApplicationEvent({
+      event: "network.roster", outcome: "received", ...this.#rosterIds(transfer),
+      ...propagationLevel(first, rows.length !== this.#projection.rows.length),
+      entries: rows.length, bytes: transfer.bytes, durationMs,
+      ...(first ? { waitMs: transfer.startedAt - this.#subscribedAt } : {}),
+    });
     this.#lastComplete = { hostRunId: transfer.hostRunId, revision: transfer.revision, subscriptionId };
     // The owner's advertised native catalog commits here and nowhere else: it
     // belongs to these exact rows, this run, and this revision. An unnegotiated
@@ -3273,7 +3294,8 @@ class ViewerBinding implements RosterBridgeViewer {
     if (this.#state === "subscribed") {
       // The owner ended the subscription on its own side and retired its watch, so
       // no unsubscribe is owed for it and no barrier blocks a later resync.
-      this.#abandonSubscription(reason, new RosterBridgeViewerError(wireCodeToViewerError(code)), "owner-confirmed");
+      this.#abandonSubscription(reason, new RosterBridgeViewerError(wireCodeToViewerError(code)), "owner-confirmed",
+        ownerFailureReason(code));
       return;
     }
     if (this.#projection.revision !== null) this.#setProjection({ state: "stale", reason });
@@ -3290,9 +3312,33 @@ class ViewerBinding implements RosterBridgeViewer {
     reason: RosterBridgeStalenessReason,
     error: RosterBridgeViewerError,
     kind: "local-failure" | "owner-confirmed" = "local-failure",
+    // A timeout or failed write is more specific than the projection's own reason.
+    observed: NetworkEventReason = error.code === "timeout" || error.code === "send-failed"
+      ? viewerFailureReason(error.code) : stalenessReason(reason),
   ): void {
+    if (this.#state === "subscribed") {
+      const transfer = this.#transfer;
+      logApplicationEvent({
+        event: "network.roster", level: "warn", outcome: "failed", reason: observed, ...this.#rosterIds(transfer),
+        durationMs: performance.now() - (transfer?.startedAt ?? this.#subscribedAt),
+        ...(transfer === null ? {} : {
+          entries: transfer.rows.length, omitted: transfer.totalRows - transfer.rows.length,
+          bytes: transfer.bytes, limitBytes: this.#bounds.maxSnapshotBytes,
+        }),
+      });
+    }
     void this.#beginRetirement(kind, error, reason);
     if (this.#state === "subscribed") this.#state = "ready";
+  }
+
+  /** The owner logs the same transfer, subscription, run, and revision for what it sent. */
+  #rosterIds(transfer: PartialTransfer | null) {
+    return {
+      ownerId: this.#channel.peerKey.keyId, parentId: this.#subscriptionId ?? undefined,
+      ...(transfer === null ? {} : {
+        correlationId: transfer.transferId, hostRunId: transfer.hostRunId, revision: transfer.revision,
+      }),
+    };
   }
 
   /** Keep the last rows and say plainly that they are no longer authoritative. */

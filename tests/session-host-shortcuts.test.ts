@@ -142,7 +142,7 @@ test("missing host shortcut file selects defaults without creating the file; sav
   }
 });
 
-test("invalid existing host shortcut JSON is refused and preserved; legacy override cannot create a conflicting save", () => {
+test("invalid saved host shortcuts use defaults without overwriting the file", () => {
   const agentDir = agentDirectory();
   try {
     const dir = join(agentDir, "session-host");
@@ -151,12 +151,22 @@ test("invalid existing host shortcut JSON is refused and preserved; legacy overr
     const original = '{"version":1,"toggle":"f8","returnToMain":"f8"}\n';
     writeFileSync(path, original, "utf8");
     const result = readHostShortcutConfig(agentDir);
-    assert.equal(result.status, "unavailable");
-    if (result.status === "unavailable") {
-      assert.match(result.message, /left untouched/);
-      assert.match(result.message, /different shortcut chords/);
-    }
+    assert.deepEqual(result, {
+      status: "loaded",
+      bindings: DEFAULT_HOST_SHORTCUTS,
+      shortcutWarning: "Invalid saved host shortcuts; using defaults. Correct and save.",
+    });
     assert.equal(readFileSync(path, "utf8"), original);
+
+    const malformed = "{not json";
+    writeFileSync(path, malformed, "utf8");
+    const malformedResult = readHostShortcutConfig(agentDir);
+    assert.equal(malformedResult.status, "unavailable");
+    if (malformedResult.status === "unavailable") {
+      assert.match(malformedResult.message, /left untouched/);
+      assert.match(malformedResult.message, /malformed JSON/);
+    }
+    assert.equal(readFileSync(path, "utf8"), malformed);
 
     rmSync(path);
     for (const [returnToMain, legacyToggle] of [

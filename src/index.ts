@@ -95,6 +95,8 @@ import {
 } from "./message-expansion";
 import { prewarmPiAgentPeer } from "./peer-prewarm";
 import { observeChatSubmissions } from "./native-editor-bridge";
+import { createPromptTiming } from "./activation/prompt-timing";
+import { describeCapture, observeReviewPhase } from "./review-observation";
 import { warmNativeExpansionHost } from "./presentation-hints";
 import {
   EXECUTOR_TOOL_CATALOG_ENV,
@@ -548,6 +550,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   let localUiTarget: unknown = pi;
   executionTools = new ExecutionToolManager({
     pi,
+    applicationSession: () => ({ backend: "pi", conversationId: state.checkpointScope?.sessionId }),
     config,
     state,
     cwd: () => currentCwd,
@@ -628,8 +631,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     config, state, cwd: () => currentCwd, persist: () => sessionPersistence.persist(), warn: warnPrimaryEvidence,
     reviewActive: () => reviewCancellation.current() !== undefined,
   });
+  const promptTiming = createPromptTiming(() => state.checkpointScope?.sessionId);
   const reviewTurn = createReviewTurnCoordinator({
     pi,
+    prompts: promptTiming,
     state,
     config,
     scopedModels: () => currentScopedModels,
@@ -827,9 +832,14 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
       // During agent_settled Pi can defer the ordinary input event until
       // the review returns. Observe submission without sending the text again.
       await observeChatSubmissions(context, () => sessionEpoch === restoreSessionEpoch,
-        () => { if (sessionActive) reviewTurn.noteUserInput(); }).catch(() => undefined);
+        (text) => {
+          if (!sessionActive) return;
+          promptTiming.editorSubmitted(text);
+          reviewTurn.noteUserInput();
+        }).catch(() => undefined);
     }
     await sessionPersistence.awaitSaveTail();
+    promptTiming.reset();
     nativeToolPreflight.reset();
     sessionActive = true;
     currentCwd = extractCwd(args, currentCwd);
@@ -933,9 +943,12 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
               // Arm immediately on restart, before another turn can edit the
               // workspace; never reuse any verdict or evidence from the old
               // window. before_agent_start will attach its exchange baseline.
-              const captured = await captureReviewCheckpoint(currentCwd, `window-${state.nextReviewWindowId}-${randomUUID()}`, {
+              const captured = await observeReviewPhase({
+                observation: promptTiming.arming(), event: "review.capture", reason: "restore",
+                describe: (value) => describeCapture(value, undefined),
+              }, () => captureReviewCheckpoint(currentCwd, `window-${state.nextReviewWindowId}-${randomUUID()}`, {
                 scope: state.checkpointScope, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs,
-              });
+              }));
               const timedOut = captured.status !== "ok" && reviewCaptureTimeoutDetail(captured) !== undefined;
               if (captured.status !== "ok" && !timedOut) throw new Error(`checkpoint capture failed (${captured.reason})`);
               // A capture that only ran out of time damages nothing, so it takes
@@ -1136,10 +1149,12 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   registerHook(pi, "input", async (...args) => {
     currentCwd = extractCwd(args, currentCwd);
     const source = extractInputSource(args);
+    const text = extractInputText(args);
+    promptTiming.submitted(text, source === "extension" ? "extension" : isSessionPeerPrompt(text) ? "agent"
+      : source === "interactive" || source === "user" ? "user" : "other");
     if (source === "extension") {
       return;
     }
-    const text = extractInputText(args);
     // Pi reports interactive input as `interactive` (`user` on legacy hosts).
     // RPC and extension-originated messages alone do not prove user direction.
     const userPrompt = (source === "interactive" || source === "user") && !!text.trim();
@@ -1149,13 +1164,14 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
       const reviewSequence = userPrompt ? pendingCapSequence(window) : undefined;
       state.queuedUserInputsDuringReview.push(queued);
       const deliverySequence = state.pendingModelDeliveries.filter((delivery) => delivery.kind === "queued_user_input").length + 1;
-      queueModelDelivery(state, {
+      const delivery = queueModelDelivery(state, {
         deliveryId: `queued-user-input:${state.reviewWindow?.id ?? "window"}:${deliverySequence}`,
         kind: "queued_user_input",
         ...(reviewSequence !== undefined && window ? { cappedUserPrompt: { windowId: window.id, reviewSequence } } : {}),
         channel: "follow_up",
         message: queued,
       });
+      promptTiming.held(delivery);
       // #1220: confirmed user input, typed or explicitly queued, prevents or
       // interrupts only an unfinished automatic review. It stays held above
       // for one ordered release; peer and automation input never interrupt.
@@ -1227,6 +1243,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     agentStart: registerObservabilityHook("agent_start", () => {
       try {
         orchestratorTurnTracker.agentRunStarted();
+        promptTiming.runStarted();
       } catch {
         // Observability must never break a run.
       }
@@ -1243,7 +1260,9 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // review baseline and deferred-tool authorization before that message's
     // model request, and fails closed on any arming error.
     messageStart: registerObservabilityHook("message_start", (...args: unknown[]) => {
-      executionTools.observeReviewWake((args[0] as { message?: unknown } | undefined)?.message);
+      const message = (args[0] as { message?: unknown } | undefined)?.message;
+      executionTools.observeReviewWake(message);
+      if (isUserMessage(message)) promptTiming.userMessage(userMessageText(message));
       return reviewTurn.onMessageStart(args);
     }),
   };
@@ -1264,8 +1283,15 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
    * discriminator (Pi <= 1.1) or "user" keeps the full prompt path.
    */
   registerHook(pi, "before_agent_start", async (...args) => {
-    const armed = await reviewTurn.armAgentRun(args);
-    if (armed === "blocked") throw new Error(`review gate: fresh checkpoint restart failed (${checkpointRestartBlocked}); repair and restart before review`);
+    if (isCustomMessageRunStart(args)) promptTiming.customRun();
+    else promptTiming.accepted(promptOfRunStart(args));
+    try {
+      const armed = await reviewTurn.armAgentRun(args);
+      if (armed === "blocked") throw new Error(`review gate: fresh checkpoint restart failed (${checkpointRestartBlocked}); repair and restart before review`);
+    } catch (error) {
+      promptTiming.refused();
+      throw error;
+    }
     if (isCustomMessageRunStart(args)) return undefined;
     const authorizedToolGuidance = deferredTools.startupGuidance();
     const completionGuidance = config.youShouldKnow?.enabled !== false
@@ -1471,6 +1497,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     : pi;
   registerCommands({
     pi: commandHost,
+    prompts: promptTiming,
     cwd: () => currentCwd,
     config,
     getConfig: () => materializeReviewConfig(config, currentScopedModels),
@@ -1486,7 +1513,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // and the activity it would clear, to it.
     releaseQueuedUserInputs: async () => {
       if (state.reviewActivityToken !== undefined) return;
-      await releaseQueuedUserInputs(pi, state, () => sessionActive, () => sessionPersistence.persist(), config);
+      await releaseQueuedUserInputs(pi, state, () => sessionActive, () => sessionPersistence.persist(), config, promptTiming);
     },
     // The coordinator question-pause preparation (verbatim move): it holds
     // the settlement input hold, steers the model to pause, and waits for
@@ -1727,6 +1754,24 @@ function isCustomMessageRunStart(args: unknown[]): boolean {
   const event = args[0];
   return typeof event === "object" && event !== null
     && (event as { messageType?: unknown }).messageType === "custom";
+}
+
+/** The run's prompt text when the host supplies it; used only to join hooks. */
+function promptOfRunStart(args: unknown[]): string | undefined {
+  const prompt = (args[0] as { prompt?: unknown } | undefined)?.prompt;
+  return typeof prompt === "string" ? prompt : undefined;
+}
+
+function isUserMessage(message: unknown): message is { role: "user"; content?: unknown } {
+  return typeof message === "object" && message !== null && (message as { role?: unknown }).role === "user";
+}
+
+function userMessageText({ content }: { content?: unknown }): string | undefined {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const text = content.flatMap((part: unknown) => typeof part === "object" && part !== null
+    && typeof (part as { text?: unknown }).text === "string" ? [(part as { text: string }).text] : []);
+  return text.length > 0 ? text.join("") : undefined;
 }
 
 function hasNestedToolCallParent(args: unknown[]): boolean {

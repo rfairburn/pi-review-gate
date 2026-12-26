@@ -110,7 +110,7 @@ Basic controls only; bounded native Kitty PNG rendering targets direct Ghostty
 Unsupported image display uses native-style text where metadata is available.
 Physical Ghostty acceptance remains pending; see docs/session-host-alpha.md.
 Native image/model input behavior stays native. Host toggle/roster-return shortcuts default
-to alt+left/alt+right and can be configured in session-host/keybindings.json. Parent startup session overrides
+to alt+left/alt+right and can be configured alongside logging in session-host/settings.json. Parent startup session overrides
 (--continue/-c, --resume/-r, --session, --session-id, --fork, --session-dir,
 --no-session, PI_CODING_AGENT_SESSION_DIR) are not accepted: every instance
 starts a new native conversation using Pi's normal session storage. Every

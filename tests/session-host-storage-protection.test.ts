@@ -1476,6 +1476,7 @@ test("startup: one consent repairs private host state but not agent ancestors or
 	const executable = path.join(hooks, "codex-review-hook");
 	const unknown = path.join(routes, "other.json");
 	const files = [path.join(stateDir, "roster.json"), path.join(routes, "a".repeat(32) + ".json"),
+		path.join(stateDir, "application.jsonl"), path.join(stateDir, "application.jsonl.17"),
 		path.join(stateDir, "terminal-diagnostics.jsonl.1"), path.join(stateDir, "native-mcp-server-name.json")];
 	for (const file of [...files, executable, unknown]) {
 		writeFileSync(file, "opaque");
@@ -1538,11 +1539,16 @@ test("startup: failed chmod, unverifiable repair and linked state never admit th
 
 test("startup (Windows fixtures): repair broad DACLs, accept private inheritance under a protected root, never inspect ancestors", async t => {
 	const { agentDir, stateDir } = agentFixture(t);
+	// The host enumerates variable rotation names before the DACL probe.
+	mkdirSync(stateDir, { mode: 0o700 });
+	const segment = path.join(stateDir, "application.jsonl.7");
+	writeFileSync(segment, "opaque");
 	const roster = path.join(stateDir, "roster.json");
 	const lock = path.join(stateDir, "host-coordination.lock");
 	const host = fakeWindowsHost({
 		[stateDir]: fakeObject("dir", 1, true),
 		[roster]: fakeObject("file", 2, true),
+		[segment]: fakeObject("file", 6, true),
 		[lock]: { ...fakeObject("file", 3, false), protectedDacl: false, links: 2 },
 		[path.join(stateDir, "native-mcp-server-name.json")]: { ...fakeObject("file", 5, false), links: 2 },
 	});
@@ -1550,7 +1556,7 @@ test("startup (Windows fixtures): repair broad DACLs, accept private inheritance
 	assert.equal(await preflightHostStorage(agentDir, async () => false, probe), "declined");
 	assert.equal(host.requests.some(req => req.op === "repair"), false);
 	assert.equal(await preflightHostStorage(agentDir, async () => true, probe), "ready");
-	assert.deepEqual(host.requests.filter(req => req.op === "repair").map(req => req.path), [stateDir, roster]);
+	assert.deepEqual(host.requests.filter(req => req.op === "repair").map(req => req.path), [stateDir, roster, segment]);
 	assert.equal(await preflightHostStorage(agentDir, async () => assert.fail("already private"), probe), "ready");
 	for (const req of host.requests.filter(req => req.op === "inspect")) {
 		for (const target of req.targets as string[]) assert.ok(target === stateDir || target.startsWith(stateDir + path.sep));

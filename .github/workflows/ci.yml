@@ -915,7 +915,7 @@ jobs:
       # with no forced termination. That title's apostrophe is matched
       # with the literal \x27 regex escape so the selection survives the
       # manifest contract's quote-stripping tokenizer while staying
-      # exactly anchored. The filter selects exactly the four titles
+      # exactly anchored. The filter selects exactly the five titles
       # declared for this file in .github/windows-test-coverage.json; the
       # rest of the file stays in the Linux full suite.
       - name: Written New Session clone form on local and remote hosts, and native keybindings notice states
@@ -925,6 +925,7 @@ jobs:
           --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$"
           --test-name-pattern="^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$"
           --test-name-pattern="^remote New checks the workspace in Main\x27s real owner before publishing any row$"
+          --test-name-pattern="^legacy toggle conflicts open the shortcut editor with safe defaults$"
           dist-test/tests/session-host-main.test.js
       # #833: two clone/workspace cases plus four native-CLI stop-ladder and
       # missing-workspace cases from session-host-native-cli-instances.test.ts
@@ -3595,6 +3596,8 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: npm run build:test
+      - name: Session host application logging (macOS)
+        run: node --test --test-concurrency=3 dist-test/tests/session-host-application-*.test.js
       - name: Tool protection override queue and nested Pi calls (macOS)
         timeout-minutes: 3
         env:

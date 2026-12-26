@@ -17,11 +17,11 @@
  */
 import type { ExecutorPoolLease } from "./executor-pool";
 import type { BackgroundExecutionGroup } from "./background-group-store";
+import { stoppedReason, transitionTask } from "./application-log";
 import {
   isStoppedForExit,
   stateFromContinuationProgress,
   stateFromWaveProgress,
-  transitionTaskState,
   type BackgroundTaskRecord,
   type BackgroundTaskState,
 } from "./task-state";
@@ -117,7 +117,7 @@ export async function runWaveTaskFresh(
   let landingGuard = preTaskSnapshot;
   await deps.steering.prestart(group, task);
   task.generation += 1;
-  const priorState = transitionTaskState(task, "capturing");
+  const priorState = transitionTask(group, task, "capturing", "initial");
   deps.activity.add(task, "capturing", "Capturing an independent task base from current main.");
   await deps.persistence.save(group);
   const activation = stateTransitionNotice(task, priorState, task.state);
@@ -188,7 +188,7 @@ export async function runWaveTaskFresh(
         reason: `Task ${task.taskId} requires immediate conflict resolution.`,
       };
       deps.gates.install(conflictGate);
-      transitionTaskState(task, "conflicted");
+      transitionTask(group, task, "conflicted");
       deps.activity.add(task, "conflicted", `Conflicts materialized in ${materialized.paths.join(", ")}.`);
       await deps.persistence.save(group);
       await deps.persistence.publishAssociations();
@@ -224,7 +224,7 @@ export async function runWaveTaskFresh(
     await deps.bookkeeping.tolerate(task, "parent checkpoint", async () => {
       await deps.ledger.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, paths, { executionId: group.executionId, taskId: task.taskId }, landedReviewStatus(task));
     });
-    transitionTaskState(task, "landed");
+    transitionTask(group, task, "landed", worker?.status === "no_changes" ? "no-changes" : undefined);
     const completionSnapshot = transitionEventSnapshot(group, task);
     deps.indicator.update();
     let persisted: PersistedGroupRevision | undefined;
@@ -248,7 +248,7 @@ export async function runWaveTaskFresh(
     // its gate is then already removed. Never regress that resolved landing
     // back to conflicted — the durable landed outcome stays authoritative.
     if (task.state !== "landed") {
-      transitionTaskState(task, "conflicted");
+      transitionTask(group, task, "conflicted");
       // #25 multi-target: this task's own gate, never another target's.
       const conflictGate = deps.gates.gateForTask(group.executionId, task.taskId);
       task.summary = conflictGate
@@ -256,13 +256,13 @@ export async function runWaveTaskFresh(
         : "Landing conflict could not be materialized automatically; inspect full diagnostics before modifying main.";
     }
   } else if (result.phase === "aborted") {
-    transitionTaskState(task, task.interruptionMode ? "interrupted" : "paused_recoverable");
+    transitionTask(group, task, task.interruptionMode ? "interrupted" : "paused_recoverable", task.interruptionMode ? "interrupted" : "cancelled");
     task.summary = task.interruptionMode
       ? `Executor acknowledged ${task.interruptionMode}.`
       : "Executor stopped with a recoverable checkpoint.";
     await deps.steering.acknowledgeInterrupt(task);
   } else {
-    transitionTaskState(task, worker?.bundle ? "paused_recoverable" : "failed");
+    transitionTask(group, task, worker?.bundle ? "paused_recoverable" : "failed", stoppedReason(worker?.status, "landing"));
     await deps.wake.wake(task, "failure", `Task ${task.taskId} failed: ${task.error ?? task.summary ?? "unknown failure"}`);
   }
   preserveWorkerEvidenceWarnings(task);
@@ -307,7 +307,7 @@ export async function runWaveTaskContinuation(
   }
   task.pendingContinuation = undefined;
   task.generation += 1;
-  const priorState = transitionTaskState(task, "running");
+  const priorState = transitionTask(group, task, "running", "follow-up");
   command.status = "delivered";
   command.deliveredAt = new Date().toISOString();
   const inPlace = command.inPlace === true;
@@ -406,7 +406,7 @@ export async function runWaveTaskContinuation(
       await deps.bookkeeping.tolerate(task, "parent checkpoint", async () => {
         await deps.ledger.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, paths, { executionId: group.executionId, taskId: task.taskId }, landedReviewStatus(task));
       });
-      transitionTaskState(task, "landed");
+      transitionTask(group, task, "landed", result.lifecycle?.status === "no_changes" ? "no-changes" : undefined);
       const completionSnapshot = transitionEventSnapshot(group, task);
       deps.indicator.update();
       let persisted: PersistedGroupRevision | undefined;
@@ -428,7 +428,7 @@ export async function runWaveTaskContinuation(
       // Same settlement race as runFresh: never regress a task that markClean
       // already landed while the continuation was still settling.
       if (task.state !== "landed") {
-        transitionTaskState(task, "conflicted");
+        transitionTask(group, task, "conflicted");
         // #25 multi-target: this task's own gate, never another target's.
         const conflictGate = deps.gates.gateForTask(group.executionId, task.taskId);
         task.summary = conflictGate
@@ -436,7 +436,7 @@ export async function runWaveTaskContinuation(
           : "Continuation landing conflict could not be materialized automatically; inspect full diagnostics.";
       }
     } else {
-      transitionTaskState(task, result.lifecycle?.status === "cancelled" ? "interrupted" : "paused_recoverable");
+      transitionTask(group, task, result.lifecycle?.status === "cancelled" ? "interrupted" : "paused_recoverable", stoppedReason(result.lifecycle?.status, "landing"));
       task.summary = result.lifecycle?.summary ?? result.inspection.record.state;
       task.error = result.lifecycle?.error;
       if (task.state !== "interrupted") await deps.wake.wake(task, "failure", `Task ${task.taskId} continuation stopped: ${task.error ?? task.summary}`);
@@ -497,7 +497,7 @@ function activateConflictGate(
     reason,
   };
   deps.gates.install(gate);
-  transitionTaskState(task, "conflicted");
+  transitionTask(group, task, "conflicted");
   return gate;
 }
 
@@ -526,7 +526,7 @@ export function waveProgress(group: BackgroundExecutionGroup, task: BackgroundTa
   // transition — an in-flight shutdown may already have stopped this task, and
   // a notice must not resurrect it as running.
   const next = isDispatchCapture || update.subtask?.attention === true ? undefined : stateFromWaveProgress(update);
-  const previous = next ? transitionTaskState(task, next) : task.state;
+  const previous = next ? transitionTask(group, task, next) : task.state;
   if (!next) task.updatedAt = new Date().toISOString();
   const warning = update.subtask?.reviewEvidenceWarning;
   if (warning?.scope === "worktree" && warning.method === "tool-only-fallback") {
@@ -572,7 +572,7 @@ export function waveContinuationProgress(group: BackgroundExecutionGroup, task: 
     && (update.subtaskId === undefined || update.subtaskId === task.taskId),
   );
   const next = isDispatchCapture || update.attention === true ? undefined : stateFromContinuationProgress(update);
-  const previous = next ? transitionTaskState(task, next) : task.state;
+  const previous = next ? transitionTask(group, task, next) : task.state;
   const warning = update.reviewEvidenceWarning;
   if (warning?.scope === "worktree" && warning.method === "tool-only-fallback") void deps.notify(warning.message);
   // #1063: continuation progress reaches the same shared review-status

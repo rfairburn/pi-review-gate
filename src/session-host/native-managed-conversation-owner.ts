@@ -138,6 +138,8 @@ export interface NativeManagedConversationOwnerOptions {
   readonly run: NativeMcpLaneRunScope;
   /** The lane's row, backend, canonical workspace, and bound conversation. */
   readonly identity: NativeManagedToolOwnerIdentity;
+  /** Diagnostic runtime row, not the durable slot used by identity.rowId. */
+  readonly instanceId?: string;
   /** Trusted host state root for the owner association store. */
   readonly stateRoot: string;
   /** Host settings source for every saved-snapshot read. */
@@ -186,6 +188,7 @@ export function createNativeManagedConversationOwner(options: NativeManagedConve
   const actions = watchDeliveryCurrent === undefined ? OWNER_ACTIONS : OWNER_ACTIONS_WITH_WATCH;
   // Bind every host input once, so later caller mutation changes nothing.
   const { rowId, backend, workspace, conversationId } = options.identity;
+  const sessionId = options.instanceId;
   const identity: NativeManagedToolOwnerIdentity = Object.freeze({ rowId, backend, workspace, conversationId });
   const settings: PersistedReviewGateSource = Object.freeze({
     env: Object.freeze({ ...options.settings.env }),
@@ -240,6 +243,7 @@ export function createNativeManagedConversationOwner(options: NativeManagedConve
         // #682: this owner's controller drives its own per-owner census (never
         // the process-global Pi registry), read by the host's row projection.
         hostActivityCensus: true,
+        applicationSession: () => ({ backend, sessionId, conversationId }),
         // #682: Pi workers and Pi model reviewers launch through the host's
         // verified executable (runtime only, never persisted).
         admittedPiCommand: executable,

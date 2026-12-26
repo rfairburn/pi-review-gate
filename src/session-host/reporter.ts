@@ -29,6 +29,9 @@
  *   questions".
  * - Every failure path degrades to unknown (null) or silence; native
  *   operation, hook results, and UI forwarding are never changed.
+ * - Application events are forwarded only when the bootstrap advertises support,
+ *   from a bounded outbox that yields to every control and status frame and
+ *   reports its own drops; they never alter a status or its sequence.
  * - Owned-work counts come only from the process-local owned-activity registry,
  *   which stays inert without a valid bootstrap. Counts are unknown (null)
  *   until every expected source has registered and none is uncertain; a
@@ -64,9 +67,12 @@ import {
   stageSessionHostPayload,
   type StagedSessionHostPayload,
 } from "./payload";
+import { observeApplicationEvents, type ObservedEvent } from "./application-events";
 import {
   HOST_BOOTSTRAP_ENV,
   ACTIVITY_CENSUS_CAPABILITY,
+  APPLICATION_EVENTS_MODE,
+  isReceivingApplicationEvent,
   MAX_NATIVE_SESSION_NAME_LENGTH,
   MAX_STATUS_FRAME_BYTES,
   decodeFrame,
@@ -257,6 +263,27 @@ function discardOutstandingSpawnPayloads(): void {
     }
   }
   owned.clear();
+}
+
+/** Diagnostics waiting for an idle connection; the oldest is dropped (and counted) beyond this. */
+const MAX_PENDING_APPLICATION_EVENTS = 256;
+const APPLICATION_EVENT_OUTBOX_KEY = Symbol.for("pi-review-gate.session-host.application-event-outbox.v1");
+
+interface ApplicationEventOutbox {
+  readonly instanceId: string;
+  readonly events: ObservedEvent[];
+  /** Events dropped since the host was last told about a loss. */
+  lost: number;
+}
+
+/** Process-global, so events and losses still pending at a /reload reach the host from the next incarnation. */
+function applicationEventOutbox(instanceId: string): ApplicationEventOutbox {
+  const scope = globalThis as Record<PropertyKey, unknown>;
+  const existing = scope[APPLICATION_EVENT_OUTBOX_KEY] as ApplicationEventOutbox | undefined;
+  if (existing?.instanceId === instanceId) return existing;
+  const outbox: ApplicationEventOutbox = { instanceId, events: [], lost: 0 };
+  scope[APPLICATION_EVENT_OUTBOX_KEY] = outbox;
+  return outbox;
 }
 
 const DEFAULT_RECONNECT_DELAY_MS = 1_000;
@@ -781,6 +808,12 @@ function createReporter(
   const MAX_CONCURRENT_RENAME_REQUESTS = 4;
   const MAX_RECENT_RENAME_REQUEST_IDS = 64;
 
+  /** Absent unless this host advertised that it decodes diagnostic frames. */
+  const applicationEvents = bootstrap.applicationEvents === APPLICATION_EVENTS_MODE
+    ? applicationEventOutbox(bootstrap.instanceId)
+    : undefined;
+  let unsubscribeApplicationEvents: (() => void) | undefined;
+
   const cancelPendingStoredUserRefresh = (): void => {
     if (!pendingStoredUserRefresh) return;
     clearImmediate(pendingStoredUserRefresh);
@@ -979,11 +1012,64 @@ function createReporter(
     return sequence;
   };
 
+  /**
+   * Sends pending diagnostics only while this process has nothing buffered on
+   * the connection, so a control or status frame queues behind at most one of
+   * them. Every completed write calls this again.
+   */
+  const pumpApplicationEvents = (): void => {
+    const target = socket;
+    if (!applicationEvents || !active || !target || connecting) return;
+    while (!target.destroyed && !drainPending && target.writableLength === 0) {
+      const lost = applicationEvents.lost;
+      const event: ObservedEvent | undefined = lost > 0
+        ? { event: "log.dropped", level: "warn", reason: "transport", count: lost, observedAt: Date.now() }
+        : applicationEvents.events.shift();
+      if (!event) return;
+      applicationEvents.lost = 0;
+      const restoreLoss = (): void => { applicationEvents.lost += lost || 1; };
+      try {
+        target.write(encodeFrame({
+          version: 1,
+          type: "application_event",
+          instanceId: bootstrap.instanceId,
+          generation: bootstrap.generation,
+          event,
+        }), (error) => {
+          if (error) restoreLoss();
+          else pumpApplicationEvents();
+        });
+      } catch {
+        restoreLoss();
+        return;
+      }
+    }
+  };
+
+  const releaseApplicationEvents = (): void => {
+    unsubscribeApplicationEvents?.();
+    unsubscribeApplicationEvents = undefined;
+  };
+
+  const subscribeApplicationEvents = (): void => {
+    releaseApplicationEvents();
+    if (!applicationEvents) return;
+    unsubscribeApplicationEvents = observeApplicationEvents((event) => {
+      if (isReceivingApplicationEvent()) return;
+      applicationEvents.events.push(event);
+      if (applicationEvents.events.length > MAX_PENDING_APPLICATION_EVENTS) {
+        applicationEvents.events.shift();
+        applicationEvents.lost += 1;
+      }
+      pumpApplicationEvents();
+    });
+  };
+
   const tryWriteFrame = (frame: string): boolean => {
     if (!socket) return false;
     let written: boolean;
     try {
-      written = socket.write(frame);
+      written = socket.write(frame, pumpApplicationEvents);
     } catch {
       // A synchronous write failure means the connection is gone; close it
       // rather than waiting for a drain that may never happen.
@@ -2798,6 +2884,7 @@ function createReporter(
     nativeSessionId = undefined;
     nativeSession = null;
     active = true;
+    subscribeApplicationEvents();
     busy = null;
     // The decorator only observes future setWidget calls and nothing queries
     // an already-present panel: pending presence is unknown until the first
@@ -2837,6 +2924,7 @@ function createReporter(
     sessionGeneration += 1;
     cancelPendingStoredUserRefresh();
     active = false;
+    releaseApplicationEvents();
     currentContext = undefined;
     questionPanelContext = undefined;
     nativeSession = null;

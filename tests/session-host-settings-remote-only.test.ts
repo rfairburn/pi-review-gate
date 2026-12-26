@@ -198,7 +198,8 @@ function otherActionTypes(actions: readonly SidebarAction[], allowed: string): s
 
 /** The session-host settings scope Main owns under this agent directory. */
 function hostStateEntries(agentDir: string): string[] {
-  return readdirSync(join(agentDir, "session-host")).sort();
+  // Operational logs can appear asynchronously and are not settings writes.
+  return readdirSync(join(agentDir, "session-host")).filter(name => name !== "application.jsonl").sort();
 }
 
 function agentRootEntries(agentDir: string): string[] {

@@ -45,6 +45,9 @@ import { automaticReviewFailureNotice, reviewerFailureNotice } from "../review-f
 import { createReviewAbortController, type ReviewAbortHandle } from "./review-abort";
 import { AutomaticReviewInput } from "../review-user-input";
 import { beginOwnedReviewActivity, endOwnedReviewActivity, registerReviewActivitySource } from "./review-activity";
+import { describeCapture, observeReviewPhase, type ReviewObservation, type ReviewPhaseResult } from "../review-observation";
+import { logApplicationEvent } from "../session-host/application-events";
+import type { PromptTiming } from "./prompt-timing";
 
 // Owned-work observation for native session cards: the review source is
 // registered at module load so a session with no active automatic review can
@@ -122,6 +125,8 @@ export interface ReviewTurnDependencies {
   /** Reassert the captured deferred-tool authorization boundary. */
   reapplyDeferredTools: () => void;
   cancellation: ReviewCancellationCoordinator;
+  /** Timing evidence only; absent, no prompt or review phase is recorded. */
+  prompts?: PromptTiming;
   orchestratorTurns: Pick<ScheduledOrchestratorTurnTracker,
     "hasRunsInFlight" | "noteMessageObserved" | "noteMessageArmingFailed">;
 }
@@ -517,9 +522,12 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     let captureRejection: { error: unknown } | undefined;
     if (!existing) {
       try {
-        captured = await captureReviewCheckpoint(deps.cwd(), `window-${deps.state.reviewWindow?.id ?? 0}-${randomUUID()}`, {
+        captured = await observeReviewPhase({
+          observation: deps.prompts?.arming(), event: "review.capture", reason: "initial", signal,
+          describe: (value) => describeCapture(value, signal),
+        }, () => captureReviewCheckpoint(deps.cwd(), `window-${deps.state.reviewWindow?.id ?? 0}-${randomUUID()}`, {
           scope: deps.state.checkpointScope, signal, reviewCaptureTimeoutMs: deps.config.reviewCaptureTimeoutMs,
-        });
+        }));
       } catch (error) {
         // Proven cancellation keeps its own identity; nothing is recorded.
         if (signal?.aborted) throw error;
@@ -683,6 +691,27 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
   };
 
   const onAgentSettled = async (args: unknown[], isCurrentSession = deps.isSessionActive): Promise<void> => {
+    const observation = deps.prompts?.beginReview();
+    const startedAt = performance.now();
+    // What this settlement did with the review. The reviewers' own answer is
+    // `review.settle`, and is not repeated here.
+    let disposition: ReviewPhaseResult = { outcome: "unknown", reason: "other" };
+    try {
+      await settleAgentRun(args, isCurrentSession, observation, (outcome, reason, level) => {
+        disposition = { outcome, reason, ...(level ? { level } : {}) };
+      });
+    } finally {
+      if (observation) {
+        deps.prompts?.reviewCompleted(observation);
+        logApplicationEvent({ ...observation, event: "review.complete", durationMs: performance.now() - startedAt, ...disposition });
+      }
+    }
+  };
+
+  const settleAgentRun = async (
+    args: unknown[], isCurrentSession: () => boolean, observation: ReviewObservation | undefined,
+    settledAs: (outcome: ReviewPhaseResult["outcome"], reason: ReviewPhaseResult["reason"], level?: ReviewPhaseResult["level"]) => void,
+  ): Promise<void> => {
     // #1079: captured before any await, so a run armed after this point is newer.
     const settlementRunGeneration = agentRunGeneration;
     const noticeTarget = extractContext(args) ?? deps.pi;
@@ -708,6 +737,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       const entryExchange = input.window.activeExchange;
       const outcome = await collectPausedReviewExchange({
         ...input,
+        observation,
         isActive: isCurrentSession,
         deferCompletion: () => agentRunGeneration !== settlementRunGeneration,
         takeCarriedUsage: () => {
@@ -722,7 +752,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       && deps.state.reviewActivityToken === ownedReviewToken;
     const releaseInputIfOwned = async (): Promise<void> => {
       if (ownsReviewActivity()) {
-        await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist(), deps.config);
+        await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist(), deps.config, deps.prompts);
       }
     };
     try {
@@ -740,6 +770,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       agentRunActive = false;
       deps.observeCwd(args);
       if (deps.checkpointRestartBlocked()) {
+        settledAs("blocked", "not-ready", "error");
         await sendNoticeUnlessItThrows(noticeTarget,
           `review gate: review blocked (${deps.checkpointRestartBlocked()}); repair and restart before review`);
         return;
@@ -769,6 +800,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       if (pausedForReviewerQuestion) {
         // /ask-reviewer waits for this exact model settlement boundary, without
         // closing or suspending the browser. Web effects may continue.
+        settledAs("skipped", "question");
         const window = deps.state.reviewWindow;
         const pausePolicy = primaryEvidencePolicy(deps.config, deps.state);
         if (window && window === reviewDisabledWindow && !window.baseline
@@ -805,6 +837,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
               // not asked against a moving workspace, whatever the settlement
               // returned: another owner may have completed the exchange and
               // left it nothing to settle (#1138).
+              settledAs("deferred", "superseded");
               releaseReviewerQuestionPauseWaiters(new ReviewerQuestionSupersededError());
               return;
             }
@@ -818,6 +851,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       }
       const window = deps.state.reviewWindow;
       if (!window) {
+        settledAs("skipped", "missing", "debug");
         return;
       }
       if (window === reviewDisabledWindow) {
@@ -826,12 +860,14 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           // #491: explicit-Off review-disabled turn. Close without review on
           // every settlement path (no background deferral or reviewer), so the
           // next fresh prompt opens a new window and tries a snapshot again.
+          settledAs("unavailable", "capture", "warn");
           clearReviewCheckpointFailure(window);
           closeReviewWindow(deps.state);
           return;
         }
       }
       if (!primaryEnabled) {
+        settledAs(runAborted ? "aborted" : "skipped", runAborted ? "interrupted" : "disabled");
         // Automatic primary review is off (issue #175): no reviewer runs at
         // settlement. Nothing is deferred on background readiness — there is no
         // automatic review for active background work to block — and the window
@@ -883,8 +919,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       // Set before the check yields, so a job that settles meanwhile still wakes.
       if (admittedBackground.running.length > 0) backgroundReviewDeferred = true;
       const ready = await readiness.check();
-      if (!isCurrentSession()) return;
+      if (!isCurrentSession()) { settledAs("stale", "session-changed"); return; }
       if (!ready) {
+        settledAs("deferred", "not-ready");
         await sendNotice(noticeTarget, readiness.notice(missingWakeGuidance));
         if (admittedBackground.running.length > 0 && !deps.backgroundShell()) {
           scheduleBackgroundCompletion(noticeTarget);
@@ -893,14 +930,15 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         // #1220: no review starts, so input that redirected this settlement is
         // not kept waiting for a later one.
         if (reviewInput?.interrupted && !deps.state.reviewInProgress && deps.state.reviewActivityToken === undefined) {
-          await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist(), deps.config);
+          await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist(), deps.config, deps.prompts);
         }
         return;
       }
-      if (deps.state.reviewWindow !== window) return;
+      if (deps.state.reviewWindow !== window) { settledAs("stale", "replaced"); return; }
       backgroundReviewDeferred = false;
       pendingNativeCompletionRevision = undefined;
       if (!window.baseline) {
+        settledAs("unavailable", "missing");
         closeReviewWindow(deps.state);
         return;
       }
@@ -911,6 +949,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       const reviewBefore = window.baseline;
       const reviewConfig = window.reviewConfig ?? freezeReviewWindowConfig(deps.state, deps.config, deps.scopedModels());
       if (!reviewConfig.enabled && !deps.config.enabled) {
+        settledAs("skipped", "disabled");
         closeReviewWindow(deps.state, true);
         return;
       }
@@ -919,9 +958,11 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         // its baseline survive for the next turn, exactly as before.
         deps.state.reviewInProgress = false;
         deps.state.queuedUserInputsDuringReview = [];
+        settledAs("aborted", "interrupted");
         return;
       }
       if (deps.state.reviewsPaused) {
+        settledAs("skipped", "disabled");
         await settlePausedExchange({
           queuedCheckpointFailure: reviewCheckpointFailureFor(window),
           notify: deps.warnEvidenceMethod,
@@ -940,10 +981,11 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         // #1220: the user already redirected this settlement. No reviewer
         // starts and nothing is recorded; the window keeps its baseline and
         // evidence, so the held input's turn is reviewed with this work.
+        settledAs("skipped", "user");
         reviewInput.close();
         if (!deps.state.reviewInProgress && deps.state.reviewActivityToken === undefined) {
           await sendNoticeWhileSessionActive(noticeTarget, USER_INPUT_PREVENTED_NOTICE, isCurrentSession);
-          await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist(), deps.config);
+          await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist(), deps.config, deps.prompts);
         }
         return;
       }
@@ -992,6 +1034,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         throw error;
       }
       if (!deps.isSessionActive()) {
+        settledAs("stale", "session-changed");
         deps.state.reviewInProgress = false;
         reviewAbort.cleanup();
         if (activeReviewAbort === reviewAbort) activeReviewAbort = undefined;
@@ -1031,6 +1074,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       const queuedCheckpointFailure = reviewCheckpointFailureFor(window);
       try {
         output = await runReview({
+          observation,
           evidencePolicy: reviewEvidencePolicy,
           readiness,
           // #758: automatic Primary settlement is a supported Pi Primary flow,
@@ -1081,6 +1125,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         }).finally(carryUncompletedUsage);
       } catch (error) {
         if (!isCurrentSession()) {
+          settledAs("stale", "session-changed");
           return;
         }
         await releaseInputIfOwned();
@@ -1102,9 +1147,12 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       }
 
       if (!isCurrentSession()) {
+        settledAs("stale", "session-changed");
         await output.releaseReviewedBaseline?.();
         return;
       }
+      // Until a later boundary says otherwise, the run ended with no verdict to record.
+      settledAs("skipped", "settlement");
       // A cancellation that landed during status cleanup wins over every
       // no-change, no-invocation and consumption path below.
       const cancelled = reviewAbort.signal.aborted || output.result?.error === "aborted";
@@ -1125,6 +1173,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
        * work against a fresh capture.
        */
       const discardForBackground = async (notify = true): Promise<void> => {
+        settledAs("deferred", "not-ready");
         await output?.releaseReviewedBaseline?.();
         if (!isCurrentSession()) return;
         const releasedInput = deps.state.queuedUserInputsDuringReview.length > 0;
@@ -1159,6 +1208,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         return;
       }
       if (!isCurrentSession()) {
+        settledAs("stale", "session-changed");
         await output.releaseReviewedBaseline?.();
         return;
       }
@@ -1168,6 +1218,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
 
       if (!output.changed && !cancelled) {
         if (!ownsSettledExchange()) {
+          settledAs("stale", "replaced");
           // Newer work owns this window now. Nothing is closed, cleared, or
           // consumed; queued input is released only while this turn still owns
           // review activity.
@@ -1243,16 +1294,19 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           // #1220: interrupted, not cancelled. No verdict is recorded, the
           // window keeps the outstanding evidence, and the held input is
           // released once, in order.
+          settledAs("aborted", "user");
           if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget, USER_INPUT_INTERRUPTED_NOTICE);
           await releaseInputIfOwned();
           return;
         }
         if (reviewAbort.getReason() !== "escape" && reviewAbort.getReason() !== "manual") {
           // A reviewer returning aborted is not proof that the user cancelled.
+          settledAs("aborted", "interrupted", "warn");
           if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget, automaticReviewFailureNotice({ kind: "interrupted" }));
           await releaseInputIfOwned();
           return;
         }
+        settledAs("cancelled", "user");
         await reviewAbort.notifyCancellation();
         if (!ownsReviewActivity()) return;
         deps.state.reviewInProgress = false;
@@ -1284,6 +1338,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           if (delivery.kind === "queued_user_input" && delivery.status === "queued") {
             delivery.status = "cancelled";
             delivery.diagnostic = "The review was explicitly cancelled before this queued input was released.";
+            deps.prompts?.released(delivery, "cancelled");
           }
         }
         deps.state.queuedUserInputsDuringReview.splice(0);
@@ -1356,6 +1411,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             return undefined;
           }
           if (!isCurrentSession()) {
+            settledAs("stale", "session-changed");
             await details.output.releaseReviewedBaseline?.();
             return undefined;
           }
@@ -1367,6 +1423,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             // nothing. Its reviewed baseline was never reachable from state, so
             // this run still owns its release; queued input is not held hostage
             // to a verdict that no longer belongs to the window.
+            settledAs("stale", "replaced");
             await details.output.releaseReviewedBaseline?.();
             await sendNoticeWhileSessionActive(noticeTarget,
               "review gate: automatic review result was not recorded because its exchange changed",
@@ -1377,6 +1434,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           if (reviewInput?.interrupted) {
             // #1220: input confirmed after the reviewer returned but before the
             // verdict recorded still interrupts. Nothing is recorded or sent.
+            settledAs("aborted", "user");
             await details.output.releaseReviewedBaseline?.();
             if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget, USER_INPUT_INTERRUPTED_NOTICE);
             await releaseInputIfOwned();
@@ -1387,6 +1445,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           reviewInput?.close();
           recordReviewTransmissionPass(details);
           recorded = true;
+          settledAs("succeeded", "completion");
           responseExchange = window.activeExchange;
           onRecorded?.();
           // Publish the pending message with the verdict, not after the UI notice.
@@ -1542,7 +1601,8 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       // Last boundary for the automatic hook only. A genuine error racing
       // cancellation is still a failure; never turn it into a cancellation,
       // retry delivery, or certify work here.
-      if (!isCurrentSession()) return;
+      if (!isCurrentSession()) { settledAs("stale", "session-changed"); return; }
+      settledAs("failed", recorded ? "completion" : "error", "error");
       const notice = automaticReviewFailureNotice({
         kind: "failure", recorded, retryAt: "a later turn",
         snapshotFailureFallback: primaryEvidencePolicy(deps.config).snapshotFailureFallback,

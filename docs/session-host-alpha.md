@@ -289,7 +289,7 @@ On Linux and macOS this means `0700` for directories and the executable hook,
 and `0600` for data files. Windows uses private access lists. The check covers
 the roster, ownership and coordination files, appearance and shortcuts,
 Network storage, MCP name, Claude attachment routes, managed associations,
-stable Codex hook and terminal diagnostics. It does not change the Pi agent
+stable Codex hook, terminal diagnostics and application log segments. It does not change the Pi agent
 directory, unknown entries, review checkpoints or worker output. An ordinary
 POSIX umask of `0002` is supported. Repair cannot undo earlier exposure of
 secrets such as a peer private key.
@@ -297,7 +297,7 @@ secrets such as a peer private key.
 ### Sidebar Settings and themes
 
 The sidebar's **Settings** entry appears above **Quit host** and groups
-**Theme**, **Network**, and **Host shortcuts**. Network and Host shortcuts open
+**Theme**, **Network**, **Host shortcuts**, and **Logging**. Network and Host shortcuts open
 their existing controls as submenus rather than separate roster actions; their
 permissions, defaults, and session routing are unchanged. Back returns from a
 submenu to Settings, and closing Settings returns to the roster.
@@ -366,11 +366,130 @@ windows without changing a running reviewer's inputs. No hidden Pi session or re
 Coverage, exit semantics, tool-inventory limits, and boundaries are owned by
 [Sidebar review-gate settings](settings.md#sidebar-review-gate-settings-disk-only).
 
+### Host application log
+
+Each sidebar host writes one local, chronological JSON Lines stream to
+`<agentDir>/session-host/application.jsonl` on Linux, macOS and Windows.
+`<agentDir>` is the native Pi agent directory (`PI_CODING_AGENT_DIR`, normally
+`~/.pi/agent`). The host that owns this directory writes the file, not each
+child or each viewer. No viewer or log upload is needed. This is separate from
+[terminal parser diagnostics](#terminal-parser-diagnostics).
+
+Open **Settings → Logging** to save changes and apply them immediately. The
+following example shows the defaults in `session-host/settings.json`:
+
+```json
+{
+  "version": 1,
+  "logging": { "level": "info", "fileMiB": 10, "files": 5 }
+}
+```
+
+| Saved setting | Environment override at host launch | Meaning |
+| --- | --- | --- |
+| `level` | `PI_REVIEW_GATE_SESSION_HOST_LOG_LEVEL` | `off`, `error`, `warn`, `info` (default), `debug`; each includes more severe events |
+| `fileMiB` | `PI_REVIEW_GATE_SESSION_HOST_LOG_FILE_MIB` | Positive whole MiB per file |
+| `files` | `PI_REVIEW_GATE_SESSION_HOST_LOG_FILES` | Positive whole number of files **including** the active file |
+
+Overrides win per field, including after an edit, and are not saved. An invalid
+or empty override refuses startup and identifies the variable to fix. An
+invalid effective logging field in a readable settings file disables logging
+and opens the editor with a warning. Correct it and save to enable logging.
+Changing these settings does not change the separate terminal diagnostic log.
+
+Before a line would exceed the file budget, the active file rotates to `.1`,
+the previous `.1` to `.2`, and so on, losing the oldest segment first. By
+default this retains up to about 50 MiB per host, not a fixed number of days.
+Lowering `files` prunes excess segments on the next write. Turning logging
+off leaves existing files in place.
+
+After an interrupted write, the writer checks the end of a recognized active
+log before appending. It preserves complete records, including a final JSON
+value missing only its newline, and drops a torn final fragment. This does
+not repair earlier corruption or change the host's directory ownership checks.
+
+All levels use operational metadata only. Names, paths, raw prompts, answers,
+conversation text, credentials, tool contents and free-form errors do not
+belong in this log. Identifiers are opaque: compare them for equality rather
+than interpreting them as display names. Treat the files as private: timings,
+activity patterns and stable identifiers can still reveal relationships.
+
+#### Tracing an incident from the files
+
+Read the highest numbered segment first, then `.1`, then the active file.
+For example, in the host state directory with the default retention, this
+prints selected fields in file order (omit segments that do not exist):
+
+```sh
+jq -c 'select(.event) | {time,event,level,sessionId,correlationId,reason,outcome,durationMs}' \
+  application.jsonl.4 application.jsonl.3 application.jsonl.2 application.jsonl.1 application.jsonl
+```
+
+Start with the time window and `run` (one writer lifetime; changing retention
+or re-enabling logging can start a new one). Filter on `sessionId` (the host
+row) and follow `correlationId` across phases. Use `conversationId` where
+available to follow provider identity across row replacements. `time` is the
+writer timestamp; `observedAt` is the event source's Unix time in milliseconds.
+Compare durations within operations rather than assuming clocks on different
+machines agree. An operation or wait of at least one second is marked `slow`;
+`event-loop.delay` reports at least 250 ms of excess delay on a one-second host
+timer. Neither measurement imposes an application timeout.
+
+- **Roster after reboot:** find the last successful `roster.save` and check
+  for later failures, then compare the next `roster.restore`. `roster.fit`
+  means entries were omitted to fit, not that the resulting save failed.
+  Compare `bytes` with `limitBytes` and local entry counts with their limit.
+- **Waiting to unknown:** follow `question.answer` and `status.change` for the
+  same row. Compare `previous`, `current` and `reason`: loss of observation
+  or a disconnect does not prove the agent stopped or the answer was lost.
+- **Slow prompt:** compare `prompt.submit`, `prompt.queue`, `prompt.accept`
+  and `prompt.start` with the previous `review.capture`, `review.compare`,
+  `review.invoke`, `review.settle` and `review.complete`. Check which operation
+  was still outstanding, rather than attributing the whole gap to model startup.
+  In Pi, `parentId` links a review to its prompt and `previousId` links delayed
+  input to a review. If the hooks cannot be matched, no wait is inferred.
+  Claude Code and Codex use the provider turn when available; `executionId`
+  distinguishes hooks and `parentId` links reviewer invocations to the hook.
+  A forwarded prompt means the hook released it, not that processing began.
+  `review.settle` records the assessment; `review.complete` records what the
+  caller did with it, not another verdict. A native `review.handoff` is the
+  broker's separate observation of feedback transport, not a read receipt.
+- **Stale relay:** match peer and route identifiers in the owner, relay and
+  viewer logs. Check disconnect, retry, route changes and `network.roster`
+  on each host. A reconnect or a forwarded frame is not proof that the viewer
+  received and applied a fresh roster.
+- **Missing callback:** follow `executionId` and `taskId` from launch through
+  review and landing, then examine callback attempts, outcomes and misses.
+  `sent-unconfirmed` means a native sender accepted a message, `turn-started`
+  that Codex reported placement. Neither is a read receipt. For tracked Pi outcomes,
+  `callback.receipt` with `delivered` proves injection into the transcript,
+  not processing. `unknown` means injection was not confirmed before tracking
+  ended; it is not a confirmed miss.
+  For native callbacks, follow `callback.recovery` by `correlationId`. A
+  Codex `paused` transition requires evidence of the user's interrupt. A
+  different loss can change that same episode to `disconnected`, retaining
+  its missed count. `recovered` ends the episode; it does not replay events.
+
+This is best-effort evidence, not the durable recovery record. Early failures
+before directory ownership, provider events not exposed to the host, events
+lost during transport or writer overload, and a crash before flush can leave
+holes. Check for `log.dropped` (transport or writer change), `dropped` (writer
+backlog), `event-omitted` (oversized record), filtering and rotation before
+interpreting an absence. Writer headers and totals can appear at any enabled
+level. `host.stop` precedes the final flush and directory release; it cannot
+confirm either. A storage failure warns and disables the writer for that host
+run. No event is evidence of raw keystrokes or hidden provider processing.
+
 ### Host shortcut configuration
 
-The host's two existing keyboard actions have independent bindings. Their
-dedicated private JSON file is `<agentDir>/session-host/keybindings.json`, under
-the same native Pi agent directory used by the roster. It is separate from Pi's
+The host's two keyboard actions have independent bindings. They share
+`<agentDir>/session-host/settings.json` with [Logging](#host-application-log),
+under the same native Pi agent directory used by the roster. If this file is
+absent the host still reads the old `session-host/keybindings.json`. Saving
+shortcuts or logging writes the new file and retires the validated legacy file.
+If both exist, `settings.json` wins. A successful save still retires the old
+file if it is valid and unchanged; unreadable, unsafe, invalid or changed
+shadow files are left alone. The file is separate from Pi's
 native `<agentDir>/keybindings.json`, workspace/project keybindings,
 `/review-settings`, and review-gate configuration. A missing host file uses
 defaults without creating the file: `toggle` is `alt+left`, and `returnToMain`
@@ -403,16 +522,20 @@ Equivalent modifier order/case is canonicalized, and legacy aliases recognized a
 same packet by Pi's pinned matcher are refused too (for example, `ctrl+-`/`ctrl+_` and
 `alt+f`/`alt+right`).
 Omitting an action in a version-1 file keeps that action's default; there are no aliases
-for actions and no disabling value. An invalid, unreadable, oversized, symlinked, or
-otherwise unsafe existing file refuses host startup with an actionable diagnostic and
-is left untouched, even when `--sidebar-key` is supplied.
+for actions and no disabling value. Invalid saved chords or overlapping bindings
+select the default pair and open the editor with a warning so you can correct them.
+If both sections need correction, Logging opens first. Malformed JSON, an
+unrecognized file schema, an unreadable, oversized, symlinked or otherwise unsafe
+file still requires manual repair: the host refuses startup rather than overwrite
+settings it cannot read safely.
 
 The existing `--sidebar-key` option remains a legacy toggle-only override. It
 uses the same supported-key validation and takes precedence over the file's
 `toggle` value. The editor identifies the override explicitly; Save still writes
 the configured toggle, while the command-line override remains effective for
-that run. If the override and configured return chord collide, startup and Save
-refuse the pair rather than choosing an action by precedence. No additional
+that run. If the override and configured return chord collide at startup, the
+host warns and uses the default pair instead of applying the override. Save
+refuses a conflict with an active override. No additional
 command-line options are introduced.
 
 Bindings change only the existing host actions. The toggle keeps its two-step
@@ -4383,8 +4506,9 @@ it actually owns. An unconfirmed local settlement is reported and keeps
 agent-directory ownership; shutdown never waits for a remote receipt and never
 stops a remote session or remote work. Native Pi configuration, credentials,
 conversations, and unknown files are preserved, not removed as part of host
-shutdown. Apart from deliberate Saved-file deletion, Host shortcuts and sidebar
-theme saves, explicit network actions that save settings or trust, and the
+shutdown. Apart from deliberate Saved-file deletion, host settings and sidebar
+theme saves, the [host application log](#host-application-log), explicit
+network actions that save settings or trust, and the
 bounded terminal diagnostics log (written only after a diagnostic, see
 [Terminal parser diagnostics](#terminal-parser-diagnostics)), the persistent
 roster and ownership record are the only session-host files changed by a normal

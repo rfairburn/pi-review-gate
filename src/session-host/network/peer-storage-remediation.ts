@@ -1109,7 +1109,7 @@ function summarize(supported: boolean, targets: readonly PeerStorageTargetAssess
 
 /**
  * Metadata only. Inspect each level before naming children, and enumerate only
- * the two stores with generated document names. Never recurse through arbitrary
+ * stores with generated document names. Never recurse through arbitrary
  * profiles, native launch workspaces, output, or unrecognized directory entries.
  */
 function startupPlan(agentDir: string, probe: PeerStorageRemediationProbe): PlannedTarget[] {
@@ -1150,7 +1150,7 @@ function startupPlan(agentDir: string, probe: PeerStorageRemediationProbe): Plan
 	if (present(peerDir)) entries.push({ ...state, parent: peerDir });
 	if (present(preferencesDir)) entries.push({ ...document, parent: preferencesDir });
 	for (const name of ["roster.json", "host-ownership.json", "host-coordination.lock", "appearance.json",
-		"keybindings.json", "native-mcp-server-name.json", "terminal-diagnostics.jsonl",
+		"keybindings.json", "settings.json", "native-mcp-server-name.json", "terminal-diagnostics.jsonl",
 		"terminal-diagnostics.jsonl.1", "terminal-diagnostics.jsonl.2"]) {
 		entries.push({
 			...child(0, name, "file", name === "native-mcp-server-name.json"),
@@ -1158,6 +1158,7 @@ function startupPlan(agentDir: string, probe: PeerStorageRemediationProbe): Plan
 		});
 	}
 	for (const [parent, pattern] of [
+		[0, /^application\.jsonl(?:\.[1-9][0-9]*)?$/u],
 		[routes, /^[0-9a-f]{32}(?:\.seed)?\.json$/u], [associations, /^[0-9a-f]{64}\.json$/u],
 	] as const) {
 		if (!present(parent)) continue;

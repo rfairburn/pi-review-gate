@@ -156,11 +156,16 @@ test("a Network pane opened through Settings closes through Settings to the rost
     assert.equal(selectedRosterEntry(driver.currentText(), SIDEBAR_COLUMNS)?.label, "Quit host",
       `the walk selected the written Quit row\n${driver.currentText()}`);
     assert.equal(settingsSubmenuOnScreen(driver.currentText()), false, "no Settings row survived the walk");
-    let exitCode: number | undefined;
-    void harness.result.then((code) => { exitCode = code; });
     harness.terminal.emitInput(ENTER);
-    for (let turn = 0; turn < 8 && exitCode === undefined; turn += 1) await nextTurn();
-    assert.equal(exitCode, 0, "Enter on the written Quit row made Main exit by itself");
+    // The host drains its application log before releasing ownership, so
+    // completion depends on real IO, not a fixed number of event-loop turns.
+    let deadline: NodeJS.Timeout | undefined;
+    try {
+      const exitCode = await Promise.race([harness.result, new Promise<undefined>(resolve => {
+        deadline = setTimeout(() => resolve(undefined), 10_000);
+      })]);
+      assert.equal(exitCode, 0, "Enter on the written Quit row made Main exit by itself");
+    } finally { clearTimeout(deadline); }
   } finally {
     assert.equal(await closeWithSignal(harness), 0, "Main exits cleanly");
   }

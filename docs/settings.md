@@ -757,7 +757,7 @@ finishes with its original inputs before its window changes.
   environment values, literal arguments, and the config file path do not.
 - **Persisted settings only.** Process-only controls are neither offered nor saved here, so they
   never become saved defaults or live controls; Pi's own settings, authentication, models,
-  keybindings, and extensions and the sidebar's own Theme, Network, and Host shortcuts are
+  keybindings, and extensions and the sidebar's own Theme, Network, Host shortcuts, and Logging are
   untouched.
 - **Tool-name lists are configuration-only metadata.** The deny and audit pickers build their
   inventory from the shared registration constants and the selected host's Pi tool metadata, never from

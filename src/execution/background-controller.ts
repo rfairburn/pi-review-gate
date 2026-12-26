@@ -87,7 +87,6 @@ import {
   newTask,
   salvageEvidenceRequiresRetention,
   taskTiming,
-  transitionTaskState,
   workerRouteKeyForKind,
   type BackgroundActivityEvent,
   type BackgroundCommandRecord,
@@ -112,6 +111,7 @@ import {
 import { deriveGroupConfig, resolveGroupRoute } from "./scheduled-group-config";
 import { ParentCheckpointLedger, type ParentReviewHost, type ParentCheckpointSaveResult } from "./parent-checkpoint-ledger";
 import { WakeDelivery, type ManagedNativeEventSink } from "./wake-delivery";
+import { bindApplicationSession, logTaskEvent, logTasksAdmitted, readApplicationSession, transitionTask, type ApplicationSessionReader } from "./application-log";
 import { SubtaskIndicator } from "./subtask-indicator";
 import { runResearchContinuation, runResearchFresh, researchWorktree } from "./research-task-lifecycle";
 import { assertWorktreeBelongsToRepo, requireResearchContinuationCheckpoint, requireUnchangedResearchWorkspace } from "./wave-worker";
@@ -622,6 +622,8 @@ interface BackgroundControllerInput {
    * one-shot Watch events (see ManagedNativeEventSink). Pi hosts never pass it.
    */
   nativeEventSink?: ManagedNativeEventSink;
+  /** #1309: the owning conversation's ids for application-log correlation only. */
+  applicationSession?: ApplicationSessionReader;
   /**
    * #682: host-only per-owner activity census (see HostActivityCensus). When
    * true, this controller's existing census is driven through a host-local
@@ -1199,6 +1201,7 @@ export class BackgroundExecutionController {
       pi: () => this.input.pi,
       notify: (message) => this.input.notify?.(message),
       nativeEventSink: () => this.input.nativeEventSink,
+      applicationSession: () => readApplicationSession(this.input.applicationSession),
       faults: () => this.input.faults,
       groupOf: (taskId) => [...this.groups.values()].find((group) => group.tasks.some((candidate) => candidate.taskId === taskId)),
       schedulingSnapshot: (group, releasingTask) => this.schedulingSnapshot(group, releasingTask),
@@ -2634,6 +2637,7 @@ export class BackgroundExecutionController {
         const restored = await readGroup(root);
         if (!restoreIsCurrent()) return;
         const group = restored.group;
+        bindApplicationSession(group, this.input.applicationSession);
         // #25: session identity is anchored to the parent session's directory
         // at creation time, independently of the selected execution target.
         if (resolve(this.sessionCwdOf(group)) !== resolve(this.input.cwd())) {
@@ -2764,14 +2768,14 @@ export class BackgroundExecutionController {
               // dispatchable on an unverified recovery path: the pending
               // instruction and every reference are preserved for inspection.
               if (task.state === "stopped_for_application_exit" || task.state === "queued") {
-                transitionTaskState(task, "paused_recoverable");
+                transitionTask(group, task, "paused_recoverable", "invalid");
                 task.summary = "Restart checkpoint verification failed; inspect before any executor is resumed."
                   + (task.pendingContinuation !== undefined ? " The pending continuation instruction is preserved." : "");
               }
             }
           }
           if (task.state === "stopped_for_application_exit" && task.result?.taskResults[0]?.acceptedCommitSha) {
-            transitionTaskState(task, "paused_recoverable");
+            transitionTask(group, task, "paused_recoverable", "restore");
             task.summary = "Accepted checkpoint retained after restart; inspect and force-merge without rerunning the executor.";
           } else if (task.state === "stopped_for_application_exit" && task.bundle
             && await this.restoreAdmittedInPlaceContinuation(group, task, gatedTaskIds, (reason) => {
@@ -2803,7 +2807,7 @@ export class BackgroundExecutionController {
               status: "queued",
               createdAt: new Date().toISOString(),
             });
-            transitionTaskState(task, "queued");
+            transitionTask(group, task, "queued", "restore");
             task.summary = "Exact parent conversation restored; durable continuation queued automatically.";
             task.updatedAt = new Date().toISOString();
           } else if (task.state === "stopped_for_application_exit" && isInPlaceKind(group.kind) && task.inplaceResult?.session) {
@@ -2823,15 +2827,15 @@ export class BackgroundExecutionController {
               status: "queued",
               createdAt: new Date().toISOString(),
             });
-            transitionTaskState(task, "queued");
+            transitionTask(group, task, "queued", "restore");
             task.summary = "Exact parent conversation restored; in-place continuation queued automatically.";
             task.updatedAt = new Date().toISOString();
           } else if (task.state === "stopped_for_application_exit" && !task.waveRoot) {
-            transitionTaskState(task, "queued");
+            transitionTask(group, task, "queued", "restore");
             task.summary = "Exact parent conversation restored; undispatched task queued automatically.";
             task.updatedAt = new Date().toISOString();
           } else if (isActiveTaskState(task.state) && task.state !== "queued") {
-            transitionTaskState(task, "paused_recoverable");
+            transitionTask(group, task, "paused_recoverable", "lost");
             task.summary = "The prior application ended without a verified clean shutdown; inspect writer ownership before continuing.";
             task.updatedAt = new Date().toISOString();
           }
@@ -3271,6 +3275,8 @@ export class BackgroundExecutionController {
     // cancels its tasks.
     if (!effectGuardCurrent(effectGuard)) return abandonStart(EFFECT_GUARD_START_REVOKED);
     this.groups.set(executionId, group);
+    bindApplicationSession(group, this.input.applicationSession);
+    logTasksAdmitted(group, group.tasks);
     this.assignReservations(group.tasks, reserved);
     // Issue #222: register the launch-notice gate before the group becomes
     // schedulable, so even a task that settles while this start call is still
@@ -3472,6 +3478,7 @@ export class BackgroundExecutionController {
       throw error;
     }
     group.tasks.push(...created);
+    logTasksAdmitted(group, created);
     this.assignReservations(created, reserved);
     group.totalTaskCount = (group.totalTaskCount ?? group.tasks.length - created.length) + created.length;
     group.updatedAt = new Date().toISOString();
@@ -4070,7 +4077,7 @@ export class BackgroundExecutionController {
         status: "queued",
         createdAt: new Date().toISOString(),
       });
-      transitionTaskState(task, "queued");
+      transitionTask(group, task, "queued", "follow-up");
       this.addActivity(task, "continue", `In-place continuation admitted (${input.instructionId}): the same workspace is reused without a captured base or checkpoint; prior writes remain.`);
       await this.save(group);
       void this.pump();
@@ -4124,7 +4131,7 @@ export class BackgroundExecutionController {
       status: "queued",
       createdAt: new Date().toISOString(),
     });
-    transitionTaskState(task, "queued");
+    transitionTask(group, task, "queued", "follow-up");
     await this.save(group);
     void this.pump();
     return this.inspect(group.executionId, task.taskId);
@@ -4180,7 +4187,7 @@ export class BackgroundExecutionController {
       status: "queued",
       createdAt: new Date().toISOString(),
     });
-    transitionTaskState(task, "queued");
+    transitionTask(group, task, "queued", "follow-up");
     this.addActivity(task, "continue", `Explicit in-place continuation admitted (${input.instructionId}); the retained worktree is reused without a verified checkpoint.`);
     await this.save(group);
     void this.pump();
@@ -4237,7 +4244,7 @@ export class BackgroundExecutionController {
       this.assertInPlaceTaskGates(group, task, restoreGatedTaskIds);
     } catch (error) {
       onRefused(messageOf(error));
-      transitionTaskState(task, "paused_recoverable");
+      transitionTask(group, task, "paused_recoverable", "invalid");
       task.summary = "Admitted in-place continuation could not be re-verified after restart; the original instruction is preserved. Inspect before any resume.";
       this.addActivity(task, "recovery", `In-place continuation re-verification refused after restart: ${messageOf(error)}`);
       task.updatedAt = new Date().toISOString();
@@ -4246,7 +4253,7 @@ export class BackgroundExecutionController {
       );
       return true;
     }
-    transitionTaskState(task, "queued");
+    transitionTask(group, task, "queued", "restore");
     task.summary = "Exact parent conversation restored; admitted in-place continuation re-verified and re-queued.";
     task.updatedAt = new Date().toISOString();
     this.addActivity(task, "recovery", `Admitted in-place continuation ${pending.instructionId} re-verified after restart and re-queued unchanged.`);
@@ -4638,12 +4645,13 @@ export class BackgroundExecutionController {
           settledArchivedCount: 0,
         };
         this.groups.set(group.executionId, group);
+        bindApplicationSession(group, this.input.applicationSession);
       }
       const task = newTask(definition);
       task.taskId = inspection.bundle.taskId;
       task.bundle = { ...inspection.bundle };
       task.waveRoot = inspection.bundle.waveRoot;
-      transitionTaskState(task, "paused_recoverable");
+      transitionTask(group, task, "paused_recoverable", "recovery");
       task.summary = `Adopted durable operation ${inspection.bundle.operationId} for triage-style continuation.`;
       this.addActivity(task, "recovery", task.summary);
       group.tasks.push(task);
@@ -4849,7 +4857,7 @@ export class BackgroundExecutionController {
         pending.error = "Task was interrupted before executor startup.";
       }
       this.failUndeliveredContinuation(task, "Task was interrupted before the queued continuation was dispatched to an executor.");
-      transitionTaskState(task, "interrupted");
+      transitionTask(group, task, "interrupted", "interrupted");
       task.summary = input.mode === "interrupt_with_merge"
         ? "Interrupted before executor startup; there was no task checkpoint to merge."
         : "Interrupted before executor startup; the source workspace is unchanged.";
@@ -5388,7 +5396,7 @@ export class BackgroundExecutionController {
       pending.acquired = true;
       command.status = "delivered";
       command.deliveredAt = new Date().toISOString();
-      transitionTaskState(task, "waiting_to_land");
+      transitionTask(group, task, "waiting_to_land", "recovery");
       this.addActivity(task, "force_merge", source.kind === "checkpoint"
         ? `Force-merge requested from ${commitSha}. This is a mechanical landing attempt; manual inspection of the main workspace is required afterward in every outcome.`
         : source.kind === "forced_checkpoint"
@@ -5446,7 +5454,7 @@ export class BackgroundExecutionController {
         };
         this.setConflictGate(conflictGate);
         pending.gateChanges.created.push(conflictGate);
-        transitionTaskState(task, "conflicted");
+        transitionTask(group, task, "conflicted", "conflict");
         const salvageConflictNote = source.kind === "salvage" && source.supersededCheckpoint
           ? `this snapshot supersedes the verified checkpoint ${source.supersededCheckpoint.ref} but carries no review behind it`
           : source.kind === "salvage"
@@ -5480,7 +5488,7 @@ export class BackgroundExecutionController {
         const inspection = this.inspect(group.executionId, task.taskId);
         return warnings.length ? { ...inspection, durabilityWarning: warnings.join("\n") } : inspection;
       }
-      transitionTaskState(task, "landing");
+      transitionTask(group, task, "landing", "recovery");
       landingGuard = await this.landingParentGuard(group.cwd, preTaskSnapshot) ?? (preTaskSnapshot instanceof Map ? undefined : preTaskSnapshot);
       const landing = await executeWaveLanding(plan, capture);
       if (landing.status !== "landed") throw new Error(`Force-merge landing ended in ${landing.status}.`);
@@ -5516,7 +5524,7 @@ export class BackgroundExecutionController {
         await this.completeLandedBookkeeping(task, "salvage provenance", () =>
           recordSalvageProvenanceIncident(task, salvageProvenance));
       }
-      transitionTaskState(task, "landed");
+      transitionTask(group, task, "landed", "recovery");
       await this.completeLandedBookkeeping(task, "durable save", () => this.save(group), "landed", recordWarning);
       await this.completeLandedBookkeeping(task, "association publish", () => this.publishAssociations(), "landed", recordWarning);
       // #117: a model tool call's direct result already confirms this
@@ -5527,7 +5535,7 @@ export class BackgroundExecutionController {
         // #117 review fix: suppression removes only the notification. The
         // actionable-completion watch housekeeping still runs so a stale
         // checkpoint can never fire after this direct-result-confirmed landing.
-        this.wakes.retireWakeWatch(task, "completion", { group, task });
+        this.wakes.suppressWake(task, "completion", { group, task }, "replaced");
         completionAggregate = this.completionAggregateFor(group, task);
       } else {
         await this.completeLandedBookkeeping(task, "completion wake", () =>
@@ -5567,7 +5575,7 @@ export class BackgroundExecutionController {
         this.addActivity(task, "force_merge", task.summary);
         task.error = undefined;
       } else {
-        if (task.state !== "conflicted" && task.state !== "landed") transitionTaskState(task, "paused_recoverable");
+        if (task.state !== "conflicted" && task.state !== "landed") transitionTask(group, task, "paused_recoverable", "error");
         task.error = messageOf(error);
       }
       await this.save(group);
@@ -5702,7 +5710,7 @@ export class BackgroundExecutionController {
       const group = this.groups.get(gate.executionId);
       const task = group?.tasks.find((candidate) => candidate.taskId === gate.taskId);
       if (task) {
-        transitionTaskState(task, "landed");
+        transitionTask(group!, task, "landed", "conflict");
         task.summary = "Conflict resolution was validated and marked landed.";
         task.updatedAt = new Date().toISOString();
         try {
@@ -5773,7 +5781,7 @@ export class BackgroundExecutionController {
           // #117 review fix: same watch housekeeping as the delivered wake
           // path — folding the aggregate into this result never leaves a stale
           // checkpoint armed or queued for this group.
-          this.wakes.retireWakeWatch(task, "completion", { group: group!, task });
+          this.wakes.suppressWake(task, "completion", { group: group!, task }, "replaced");
           const runtime = finalRuntime(task.state, taskTiming(task).totalMs);
           completionAggregates.push({
             executionId: group!.executionId,
@@ -5863,9 +5871,9 @@ export class BackgroundExecutionController {
   }
 
   async shutdown(): Promise<void> {
-    this.wakes.clearReviewWakes();
+    this.wakes.clearReviewWakes("shutdown");
     this.shuttingDown = true;
-    this.wakes.clearWatches();
+    this.wakes.clearWatches("shutdown");
     // Quiesce force-merges that are waiting for source workspace access so
     // shutdown cannot hang behind another mutation or conflict gate.
     for (const pending of this.pendingForceMerges.values()) {
@@ -5876,7 +5884,7 @@ export class BackgroundExecutionController {
     for (const group of this.groups.values()) {
       for (const task of group.tasks) {
         if (!isActiveTaskState(task.state)) continue;
-        transitionTaskState(task, "stopped_for_application_exit");
+        transitionTask(group, task, "stopped_for_application_exit", "shutdown");
         task.summary = this.runtimes.has(task.taskId)
           ? "Stopping executor for application shutdown."
           : "Queued task stopped before dispatch for application shutdown.";
@@ -6190,7 +6198,7 @@ export class BackgroundExecutionController {
     const runtimes: string[] = [];
     for (const task of queued.group.tasks) {
       if (task.state !== "queued") continue;
-      transitionTaskState(task, "failed");
+      transitionTask(queued.group, task, "failed", "unavailable");
       const runtime = finalRuntime(task.state, taskTiming(task).totalMs);
       if (runtime) runtimes.push(`Runtime: ${runtime} · ${task.taskId}`);
       task.error = message;
@@ -6199,7 +6207,7 @@ export class BackgroundExecutionController {
       await this.save(queued.group);
       // Wake housekeeping without delivery: a one-shot watch on this group
       // must not later carry the invalidation to the model either.
-      this.wakes.retireWakeWatch(task, "failure", { group: queued.group, task });
+      this.wakes.suppressWake(task, "failure", { group: queued.group, task }, "notice");
       failed += 1;
     }
     if (failed > 0) {
@@ -6354,6 +6362,14 @@ export class BackgroundExecutionController {
     // registration, lease lifecycle, and handleLaunchRejection terminalization.
     // The optional lifecycleRunner seam substitutes only the runner itself.
     const startedAt = new Date().toISOString();
+    const queuedAt = task.stateHistory?.at(-1)?.at;
+    logTaskEvent(group, task, {
+      event: "subtask.launch",
+      outcome: "started",
+      reason: task.pendingContinuation ? "follow-up" : "initial",
+      count: this.active,
+      waitMs: queuedAt === undefined ? undefined : Math.max(0, Date.parse(startedAt) - Date.parse(queuedAt)),
+    });
     const lifecycle = this.input.lifecycleRunner
       ? this.input.lifecycleRunner(group, task, abort, lease)
       : group.kind === "research"
@@ -6397,6 +6413,7 @@ export class BackgroundExecutionController {
     // bookkeeping failure (finding 2): the landing already happened. This check
     // takes precedence over a concurrently pending interruption mode, which
     // interrupt() leaves set until the launch promise settles.
+    const stateBefore = task.state;
     const preserved = task.state === "landed" || task.state === "reported" || task.state === "conflicted";
     // #815: an owned capture child whose close was never confirmed is a real
     // process-settlement failure, not a settled cancellation. Record it on the
@@ -6421,20 +6438,20 @@ export class BackgroundExecutionController {
     } else if (task.interruptionMode && !closeUnconfirmed) {
       this.failUndeliveredSteering(task, "Task was interrupted before the queued steering instruction was delivered.");
       this.failUndeliveredContinuation(task, "Task was interrupted before the queued continuation was dispatched to an executor.");
-      transitionTaskState(task, "interrupted");
+      transitionTask(group, task, "interrupted", "interrupted");
       task.error = undefined;
       task.summary = `Executor acknowledged ${task.interruptionMode} during startup or capture; its writer is quiesced.`;
       this.addActivity(task, "interrupt", task.summary);
     } else {
       this.failUndeliveredSteering(task, "Task failed before the queued steering instruction was delivered.");
       this.failUndeliveredContinuation(task, "Task failed before the queued continuation was dispatched to an executor.");
-      if (task.state !== "stopped_for_application_exit") transitionTaskState(task, "failed");
+      const rejection = task.state === "stopped_for_application_exit" ? undefined : waveCaptureEntryRejectionOf(error);
+      if (task.state !== "stopped_for_application_exit") transitionTask(group, task, "failed", rejection ? "rejected" : "error");
       task.error = messageOf(error);
       // #467: a typed source-entry rejection happens inside isolated capture,
       // before any worker exists. Record its exact cause and path from the
       // typed error so recovery names them; it is an expected task outcome,
       // never a controller failure, and nothing is retried or replaced here.
-      const rejection = task.state === "failed" ? waveCaptureEntryRejectionOf(error) : undefined;
       if (rejection) {
         task.captureRejection = { code: "source_entry_rejected", ...rejection };
         task.summary = captureRejectionSummary(task.captureRejection);
@@ -6442,6 +6459,10 @@ export class BackgroundExecutionController {
       } else {
         task.summary = `Background controller failure: ${task.error}`;
       }
+    }
+    // No transition reports this failure when the earlier outcome is kept.
+    if (task.state === stateBefore) {
+      logTaskEvent(group, task, { event: "subtask.state", level: "warn", current: task.state, outcome: "unchanged", reason: "error" });
     }
     task.updatedAt = new Date().toISOString();
     try {

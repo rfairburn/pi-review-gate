@@ -103,6 +103,8 @@ export type NativeCallbackDeliveryHealthReport =
     readonly since: number;
     readonly until: number;
     readonly undelivered: number;
+    /** The episode ended as a pause, without escalating to an outage. */
+    readonly paused?: true;
   };
 
 export interface NativeCallbackDeliveryHealth {
@@ -382,7 +384,8 @@ export function createNativeCallbackDeliveryHealth(options: NativeCallbackDelive
     if (ended === undefined) return;
     episode = undefined;
     const until = now();
-    emit({ kind: "restored", since: ended.since, until, undelivered: ended.undelivered });
+    emit({ kind: "restored", since: ended.since, until, undelivered: ended.undelivered,
+      ...(ended.paused ? { paused: true as const } : {}) });
     if (ended.modelTold || ended.undelivered > 0 || ended.earlier !== undefined) {
       restored = { since: ended.since, until, undelivered: ended.undelivered, paused: ended.paused, earlier: ended.earlier };
     }

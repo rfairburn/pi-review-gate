@@ -253,6 +253,7 @@ import {
   normalizeHostShortcutKey,
   type HostShortcutBindings,
 } from "./host-shortcuts";
+import { validateLogging, type LoggingSettings } from "./application-settings";
 import {
   terminalDiagnosticsFailurePhrase,
   type TerminalDiagnosticsWarningView,
@@ -767,6 +768,8 @@ export type SidebarAction =
       readonly requestId: number;
       readonly bindings: HostShortcutBindings;
     }
+  /** Ask Main to persist these validated defaults; environment overrides are never included. */
+  | { readonly type: "logging-save"; readonly requestId: number; readonly logging: LoggingSettings }
   /**
    * One deliberate appearance choice (#613). It asks Main to persist the
    * selection in the host's OWN per-native-agent settings file; the sidebar
@@ -916,6 +919,10 @@ export interface SidebarControllerOptions {
   /** Stored editor values; distinct from an active legacy toggle override. */
   readonly configuredShortcuts?: HostShortcutBindings;
   readonly legacyToggleOverride?: boolean;
+  /** Saved logging defaults. Settings offers its Logging editor only when supplied. */
+  readonly logging?: LoggingSettings;
+  /** Environment values in effect over the saved defaults: shown, never saved. */
+  readonly loggingOverrides?: Partial<LoggingSettings>;
   /** Main disables persistence UI only when no canonical native agent dir exists. */
   readonly settingsAvailable?: boolean;
   /**
@@ -2235,11 +2242,11 @@ function sameCreateWorkspaceIntent(
  * current form and the field's last render is still this exact frame.
  */
 interface DisplayedFormTextField {
-  readonly formKind: "new" | "edit" | "shortcuts" | "peer-field" | "review-settings";
+  readonly formKind: "new" | "edit" | "shortcuts" | "logging" | "peer-field" | "review-settings";
   readonly formGeneration: number;
   /** A review-settings edit's view revision (#653): a notice reflowing the pane revokes the frame. */
   readonly reviewSettingsViewRevision?: number;
-  /** Which editor slot was active (shortcut index, network purpose, or review-settings open). */
+  /** Which editor slot was active (shortcut index, logging field, network purpose, or review-settings open). */
   readonly slot: string;
   readonly field: SessionHostTextField;
   readonly cols: number;
@@ -2470,8 +2477,15 @@ interface DisplayedSettingsRows {
   readonly entries: readonly DisplayedSettingsRow[];
 }
 
-/** The three grouped Settings entry points; each reuses an existing pane. */
-type SettingsRowKey = "theme" | "network" | "shortcuts" | "reviewSettings";
+/** The grouped Settings entry points; each opens its own pane. */
+type SettingsRowKey = "theme" | "network" | "shortcuts" | "reviewSettings" | "logging";
+
+/** The Logging editor's fields in drawn and Tab order. */
+const LOGGING_FIELDS: readonly { readonly key: keyof LoggingSettings; readonly label: string }[] = [
+  { key: "level", label: "Level" },
+  { key: "fileMiB", label: "MiB per file" },
+  { key: "files", label: "Files" },
+];
 
 /** The form-slot panes. */
 type SidebarFormKind =
@@ -2479,6 +2493,7 @@ type SidebarFormKind =
   | "edit"
   | "saved"
   | "shortcuts"
+  | "logging"
   | "peer"
   | "peer-field"
   | "settings"
@@ -3912,6 +3927,21 @@ function cardStatusSegments(item: SessionStatusFacts): CardStatusSegment[] {
   return parts;
 }
 
+/** Log the card's actual classification, never its rendered text or title. */
+export function applicationStatus(item: SessionStatusFacts): NonNullable<import("./application-events").ApplicationEvent["current"]> {
+  switch (cardStatusSegments(item)[0]?.role) {
+    case "statusWaiting": return "waiting";
+    case "statusStarting": return "starting";
+    case "statusRunning": return "running";
+    case "statusBackground": return "background";
+    case "statusIdle": return "idle";
+    case "statusExited": return "exited";
+    case "statusError": return "error";
+    case null: return "unsupported";
+    default: return "unknown";
+  }
+}
+
 /** The complete plaintext status row; this remains the single source of truth. */
 function cardStatusText(item: SessionStatusFacts): string {
   return cardStatusSegments(item).map((segment) => `${segment.label}${segment.value}`).join(" | ");
@@ -5172,6 +5202,20 @@ export class SidebarController {
   private shortcutDraft: { toggle: string; returnToMain: string } = { ...DEFAULT_HOST_SHORTCUTS };
   private shortcutFieldIndex: 0 | 1 = 0;
   private pendingShortcutSave: { readonly requestId: number } | undefined;
+  /** Why the stored shortcuts need correcting; kept until a save succeeds. */
+  private shortcutWarning: string | undefined;
+  /** Saved logging defaults, as Main last reported them; undefined offers no editor. */
+  private loggingSettings: LoggingSettings | undefined;
+  private readonly loggingOverrides: Partial<LoggingSettings>;
+  private loggingDraft: Record<keyof LoggingSettings, string> = { level: "", fileMiB: "", files: "" };
+  private loggingFieldIndex = 0;
+  /**
+   * The one write Main has not answered yet. It outlives a cancelled editor, so
+   * a save that still succeeds is what the next open shows.
+   */
+  private pendingLoggingSave: { readonly requestId: number } | undefined;
+  /** Why the stored logging settings need correcting; kept until a save succeeds. */
+  private loggingWarning: string | undefined;
   /**
    * The application-owned appearance (#613). It is the host's own choice: it
    * never reads, follows, or writes Pi's theme, and it changes nothing outside
@@ -5499,6 +5543,8 @@ export class SidebarController {
     this.returnToMainLabel = toggleDisplayName(this.returnToMainKey);
     this.legacyToggleOverride = options.legacyToggleOverride === true;
     this.settingsAvailable = options.settingsAvailable ?? false;
+    this.loggingSettings = this.settingsAvailable ? options.logging : undefined;
+    this.loggingOverrides = options.loggingOverrides ?? {};
     this.themeId = options.theme === undefined ? DEFAULT_SIDEBAR_THEME : parseSidebarThemeId(options.theme);
     this.palette = sidebarPaletteFor(this.themeId);
     this.themeNoticeValue = options.themeNotice === undefined
@@ -7489,6 +7535,7 @@ export class SidebarController {
       return this.newFormActiveSlot === "workspace" ? "new" : `new:${this.newFormActiveSlot}`;
     }
     if (this.formKind === "shortcuts") return `shortcut:${this.shortcutFieldIndex}`;
+    if (this.formKind === "logging") return `logging:${this.loggingFieldIndex}`;
     if (this.formKind === "peer-field") return `peer:${this.peerFieldTarget?.purpose ?? ""}`;
     if (this.formKind === "review-settings") return `review-settings:${this.reviewSettingsSession?.id ?? ""}`;
     return this.formKind ?? "";
@@ -7518,8 +7565,8 @@ export class SidebarController {
     // row can place the caret and take the keyboard. Forms outside the New
     // form keep their single-slot behavior: each capture replaces the list.
     if (formKind !== "new") this.formTextFieldDisplays = [];
-    if (formKind !== "new" && formKind !== "edit" && formKind !== "shortcuts" && formKind !== "peer-field"
-      && formKind !== "review-settings") return;
+    if (formKind !== "new" && formKind !== "edit" && formKind !== "shortcuts" && formKind !== "logging"
+      && formKind !== "peer-field" && formKind !== "review-settings") return;
     if (visibleWidth(prefix) !== prefixWidth || drawnRows < 1 || frame.lines.length < drawnRows) return;
     // The mouse methods are optional: a field without them stays keyboard-only.
     if (typeof field.mouseFrameKey !== "function" || typeof field.handleMouse !== "function") return;
@@ -7578,7 +7625,8 @@ export class SidebarController {
       || this.formGeneration !== shown.formGeneration
       || (shown.formKind !== "new" && this.formTextFieldSlot() !== shown.slot)) return false;
     if (this.pendingCreate !== undefined || this.pendingRename !== undefined
-      || this.pendingShortcutSave !== undefined || this.formHostPicker !== undefined) return false;
+      || this.pendingShortcutSave !== undefined || this.formHostPicker !== undefined
+      || (this.formKind === "logging" && this.pendingLoggingSave !== undefined)) return false;
     // A review-settings value (#653) is a caret target only while its own open
     // edit still owns this exact field generation.
     if (shown.formKind === "review-settings" && (!this.reviewSettingsTextOwnsField()
@@ -9087,6 +9135,7 @@ export class SidebarController {
       case "new":
       case "edit":
       case "shortcuts":
+      case "logging":
         this.abandonForm();
         this._focus = "sidebar";
         this.onInvalidate?.();
@@ -9501,6 +9550,10 @@ export class SidebarController {
     if (this.formKind === "shortcuts") {
       this.invalidateFormPanePresentations();
       return this.renderHostShortcutPane(cols, rows);
+    }
+    if (this.formKind === "logging") {
+      this.invalidateFormPanePresentations();
+      return this.renderLoggingPane(cols, rows);
     }
     if (this.formKind === "settings") {
       this.invalidateFormPanePresentations();
@@ -10799,6 +10852,10 @@ export class SidebarController {
       if (!isKeyRelease(data) && !isKeyRepeat(data)) this.switchShortcutField();
       return;
     }
+    if (this.formKind === "logging" && matchesKey(data, "tab")) {
+      if (!isKeyRelease(data) && !isKeyRepeat(data)) this.switchLoggingField();
+      return;
+    }
     if (this.formKind === "peer-field" && matchesKey(data, "tab")) {
       // A network field editor holds exactly one field: Tab cycles nothing here
       // and is consumed rather than inserted into the value or forwarded.
@@ -10810,7 +10867,10 @@ export class SidebarController {
     // New or Edit, hide the roster, or reach the child. Only a fresh press
     // cancels; the field's own completion-list Escape precedence is intact.
     if (matchesKey(data, "escape") && isKeyRepeat(data)) return;
-    if (this.pendingCreate || this.pendingRename || this.pendingShortcutSave) {
+    // The Enter that opened this editor, or whose save was refused, never saves by being held.
+    if (this.formKind === "logging" && isKeyRepeat(data) && this.formMatchesSubmit(data)) return;
+    if (this.pendingCreate || this.pendingRename || this.pendingShortcutSave
+      || (this.formKind === "logging" && this.pendingLoggingSave)) {
       // The configured cancel binding still abandons a pending New/Edit form;
       // a held repeat never cancels a pending Edit rename (existing rule).
       if (this.formMatchesCancel(data)
@@ -13570,7 +13630,8 @@ export class SidebarController {
 
   /** True when at least one grouped Settings entry point is available. */
   private settingsEntryAvailable(): boolean {
-    return this.settingsAvailable || this.peerUiSnapshot !== undefined || this.reviewSettingsHost !== undefined;
+    return this.settingsAvailable || this.peerUiSnapshot !== undefined || this.reviewSettingsHost !== undefined
+      || this.loggingSettings !== undefined;
   }
 
   /**
@@ -13597,6 +13658,7 @@ export class SidebarController {
     // #653: the LOCAL review settings follow Main's port alone — never a
     // selected session, a remote row, or a child count.
     if (this.reviewSettingsHost !== undefined) rows.push({ key: "reviewSettings", text: "Review settings" });
+    if (this.loggingSettings !== undefined) rows.push({ key: "logging", text: "Logging" });
     return rows;
   }
 
@@ -13811,6 +13873,10 @@ export class SidebarController {
         return;
       case "reviewSettings":
         this.openReviewSettingsPane();
+        return;
+      case "logging":
+        this.openLoggingForm();
+        this.settingsPaneReturn = true;
         return;
       default:
         return;
@@ -15667,6 +15733,31 @@ export class SidebarController {
     this.formError = undefined;
   }
 
+  /**
+   * Shows and focuses the Host shortcuts editor directly, for Main to call when
+   * the stored shortcuts could not be used and defaults are active. `warning`
+   * must not quote the stored values; it stays in the editor until a save
+   * succeeds. Escape returns to the roster. Does nothing when shortcuts cannot
+   * be saved.
+   */
+  openShortcutSettings(warning: string): void {
+    if (!this.settingsAvailable) return;
+    this.shortcutWarning = sanitizeBounded(warning, ERROR_TEXT_MAX_CODEPOINTS);
+    this.showForCorrection();
+    this.openHostShortcutForm();
+  }
+
+  /** Clears the way for an editor Main opens itself: a visible pane, no other form, Back to the roster. */
+  private showForCorrection(): void {
+    if (!this._visible) {
+      this._visible = true;
+      this.emit({ type: "visibility", visible: true });
+    }
+    this.abandonForm();
+    this.pendingSavedOpen = undefined;
+    this.settingsPaneReturn = false;
+  }
+
   private openHostShortcutForm(): void {
     this.forgetDisplayedRoster();
     this.disposeFormField();
@@ -15690,6 +15781,7 @@ export class SidebarController {
     const effectiveToggle = this.legacyToggleOverride ? this.toggleKey : configured.toggle;
     assertHostShortcutsDistinct(effectiveToggle, configured.returnToMain);
     this.pendingShortcutSave = undefined;
+    this.shortcutWarning = undefined;
     this.configuredShortcuts = configured;
     if (!this.legacyToggleOverride) {
       this.toggleKey = configured.toggle;
@@ -15745,6 +15837,110 @@ export class SidebarController {
     this.emit({ type: "host-shortcuts-save", requestId, bindings });
   }
 
+  /**
+   * Shows and focuses the Logging editor directly, for Main to call when the
+   * stored settings could not be used. `warning` must not quote the stored
+   * values; it stays in the editor until a save succeeds. Escape returns to the
+   * roster. Does nothing when no logging settings were supplied.
+   */
+  openLoggingSettings(warning?: string, shortcutWarning?: string): void {
+    if (this.loggingSettings === undefined) return;
+    if (warning !== undefined) this.loggingWarning = sanitizeBounded(warning, ERROR_TEXT_MAX_CODEPOINTS);
+    if (shortcutWarning !== undefined) this.shortcutWarning = sanitizeBounded(shortcutWarning, ERROR_TEXT_MAX_CODEPOINTS);
+    this.showForCorrection();
+    this.openLoggingForm();
+  }
+
+  private openLoggingForm(): void {
+    const saved = this.loggingSettings;
+    if (saved === undefined) return;
+    this.forgetDisplayedRoster();
+    this.formKind = "logging";
+    this.loggingDraft = { level: saved.level, fileMiB: String(saved.fileMiB), files: String(saved.files) };
+    this.loggingFieldIndex = 0;
+    this.formError = undefined;
+    this.noticeError = undefined;
+    this._focus = "form";
+    this.createLoggingField();
+  }
+
+  private createLoggingField(): void {
+    this.createFormField(this.loggingDraft[LOGGING_FIELDS[this.loggingFieldIndex].key]);
+  }
+
+  private keepLoggingField(): void {
+    if (this.formField) this.loggingDraft[LOGGING_FIELDS[this.loggingFieldIndex].key] = this.formField.getValue();
+  }
+
+  private switchLoggingField(): void {
+    if (this.pendingLoggingSave !== undefined) return;
+    this.keepLoggingField();
+    this.loggingFieldIndex = (this.loggingFieldIndex + 1) % LOGGING_FIELDS.length;
+    this.formError = undefined;
+    this.createLoggingField();
+  }
+
+  private submitLoggingForm(): void {
+    if (this.pendingLoggingSave !== undefined) return;
+    this.keepLoggingField();
+    const whole = (text: string): number => /^\d+$/.test(text.trim()) ? Number(text) : NaN;
+    let logging: LoggingSettings;
+    try {
+      logging = validateLogging({
+        level: this.loggingDraft.level.trim(),
+        fileMiB: whole(this.loggingDraft.fileMiB),
+        files: whole(this.loggingDraft.files),
+      });
+    } catch (error) {
+      // Name the drawn field and put the keyboard on it.
+      let message = error instanceof Error ? error.message : "Logging settings are invalid";
+      const refused = LOGGING_FIELDS.findIndex(({ key }) => message.startsWith(`logging.${key} `));
+      if (refused >= 0) {
+        const { key, label } = LOGGING_FIELDS[refused];
+        message = label + message.slice(`logging.${key}`.length);
+        this.loggingFieldIndex = refused;
+      }
+      this.formError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
+      this.createLoggingField();
+      return;
+    }
+    const requestId = this.nextRequestId++;
+    this.pendingLoggingSave = { requestId };
+    this.formError = undefined;
+    // The save hands focus on, so the held submit key's repeat/release must not reach the child.
+    const submitKey = this.formInputSubmitKey;
+    if (submitKey !== undefined) this.claimHeldAction((data) => matchesKey(data, submitKey));
+    this.emit({ type: "logging-save", requestId, logging });
+  }
+
+  /**
+   * Main saved these defaults. Returns false for any request but the
+   * outstanding one. An editor cancelled meanwhile stays closed and focus stays
+   * where the operator moved it.
+   */
+  completeLoggingSave(requestId: number, logging: LoggingSettings): boolean {
+    if (this.pendingLoggingSave?.requestId !== requestId) return false;
+    this.pendingLoggingSave = undefined;
+    this.loggingSettings = logging;
+    this.loggingWarning = undefined;
+    if (this.formKind === "logging") {
+      this.abandonForm();
+      this.formError = undefined;
+      if (this._focus === "form") this._focus = "sidebar";
+    }
+    this.onInvalidate?.();
+    return true;
+  }
+
+  /** A refused write keeps the saved defaults and leaves an open editor's draft to correct. */
+  failLoggingSave(requestId: number, message: string): void {
+    if (this.pendingLoggingSave?.requestId !== requestId) return;
+    this.pendingLoggingSave = undefined;
+    if (this.formKind !== "logging") return;
+    this.formError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
+    this.createLoggingField();
+  }
+
   private createFormField(initialText: string): void {
     this.disposeFormField();
     // A refused submit rebuilds the workspace field so the next Enter is a
@@ -15768,7 +15964,7 @@ export class SidebarController {
     const kind: SidebarFieldFactoryOptions["kind"] = this.formKind === "review-settings"
       ? "text"
       : this.formKind === "edit"
-        || this.formKind === "shortcuts" || this.formKind === "peer-field"
+        || this.formKind === "shortcuts" || this.formKind === "logging" || this.formKind === "peer-field"
         ? "name"
         : this.formKind === "new" && this.newFormHostIsRemote()
           ? "plain"
@@ -15790,6 +15986,7 @@ export class SidebarController {
           this.stepNewFormFocus("workspace", 1);
         }
         else if (this.formKind === "shortcuts") this.submitHostShortcutForm();
+        else if (this.formKind === "logging") this.submitLoggingForm();
         else if (this.formKind === "peer-field") this.submitPeerField(submission);
         else if (this.formKind === "review-settings") this.settleReviewSettingsText(submission.value);
       },
@@ -16199,7 +16396,9 @@ export class SidebarController {
       this.closePeerFieldForm();
       return;
     }
-    const backToSettings = this.settingsPaneReturn && this.formKind === "shortcuts";
+    const backToSettings = this.settingsPaneReturn
+      && (this.formKind === "shortcuts" || this.formKind === "logging");
+    const pendingShortcutCorrection = this.formKind === "logging" && !backToSettings && this.shortcutWarning;
     this.abandonForm();
     // New and Edit cancellations are both LOCAL: return to the VISIBLE roster
     // without hiding and without forwarding anything to the child. The active
@@ -16209,6 +16408,10 @@ export class SidebarController {
     // does not bubble into the roster's Escape-hide or leak into the child as
     // native input; a fresh roster Escape still hides (existing semantics).
     this.formEscapeClaimed = true;
+    if (pendingShortcutCorrection) {
+      this.openHostShortcutForm();
+      return;
+    }
     if (backToSettings) {
       // Cancel still cancels: no save is emitted and the active chords stay in
       // force. Only the return target changes, because the operator entered
@@ -19763,48 +19966,94 @@ export class SidebarController {
     cols: number,
     rows: number,
   ): { lines: string[]; cursor?: { column: number; row: number } } {
-    const header = " Host shortcuts ";
+    return this.renderTabbedFieldPane({
+      header: " Host shortcuts ",
+      context: [
+        "Separate from native Pi keybindings; terminal/OS delivery may vary.",
+        ...(this.legacyToggleOverride
+          ? [`Legacy --sidebar-key override active: ${this.toggleLabel}`]
+          : []),
+      ],
+      fields: [
+        { label: "Toggle (stored)", value: this.shortcutDraft.toggle },
+        { label: "Return to Main", value: this.shortcutDraft.returnToMain },
+      ],
+      active: this.shortcutFieldIndex,
+      errors: [this.shortcutWarning, this.formError].filter((text) => text !== undefined),
+      saving: this.pendingShortcutSave === undefined ? undefined : " Saving host shortcuts... ",
+    }, cols, rows);
+  }
+
+  private renderLoggingPane(
+    cols: number,
+    rows: number,
+  ): { lines: string[]; cursor?: { column: number; row: number } } {
+    const overrides = LOGGING_FIELDS.flatMap(({ key, label }) =>
+      this.loggingOverrides[key] === undefined ? [] : [`${label} ${this.loggingOverrides[key]}`]);
+    return this.renderTabbedFieldPane({
+      header: " Logging ",
+      context: [
+        "Level: off, error, warn, info or debug.",
+        "Files includes the active one.",
+        ...(overrides.length === 0 ? [] : [`Environment overrides in effect (not saved): ${overrides.join(", ")}`]),
+      ],
+      fields: LOGGING_FIELDS.map(({ key, label }) => ({ label, value: this.loggingDraft[key] })),
+      active: this.loggingFieldIndex,
+      errors: [this.loggingWarning, this.formError].filter((text) => text !== undefined),
+      saving: this.pendingLoggingSave === undefined ? undefined : " Saving logging settings... ",
+    }, cols, rows);
+  }
+
+  /** Labeled values with one live editor; Tab moves it, and the other rows show their drafts. */
+  private renderTabbedFieldPane(
+    pane: {
+      readonly header: string;
+      readonly context: readonly string[];
+      readonly fields: readonly { readonly label: string; readonly value: string }[];
+      readonly active: number;
+      /** Hidden while `saving` has the status row. */
+      readonly errors: readonly string[];
+      readonly saving: string | undefined;
+    },
+    cols: number,
+    rows: number,
+  ): { lines: string[]; cursor?: { column: number; row: number } } {
     const footerLines = wrapHintLines([
       `${this.formHints.submit} Save`,
       `${this.formHints.cancel} Cancel`,
       "tab switch field",
     ], cols);
-    const contextLines = wrapHintLines([
-      "Separate from native Pi keybindings; terminal/OS delivery may vary.",
-      ...(this.legacyToggleOverride
-        ? [`Legacy --sidebar-key override active: ${this.toggleLabel}`]
-        : []),
-    ], cols);
-    const errorLines = this.formError === undefined ? [] : wrapHintLines([`! ${this.formError}`], cols);
+    const contextLines = wrapHintLines(pane.context, cols);
+    const errorLines = pane.saving !== undefined || pane.errors.length === 0 ? [] : wrapHintLines(pane.errors.map((error) => `! ${error}`), cols);
     if (!this.formField || footerLines === undefined || contextLines === undefined || errorLines === undefined
-      || visibleWidth(header) > cols) return this.renderTooSmall(cols, rows);
+      || visibleWidth(pane.header) > cols) return this.renderTooSmall(cols, rows);
 
-    const togglePrefix = this.shortcutFieldIndex === 0 ? "> Toggle (stored): " : "  Toggle (stored): ";
-    const returnPrefix = this.shortcutFieldIndex === 1 ? "> Return to Main: " : "  Return to Main: ";
-    const inactivePrefix = this.shortcutFieldIndex === 0 ? returnPrefix : togglePrefix;
-    const inactiveValue = this.shortcutFieldIndex === 0 ? this.shortcutDraft.returnToMain : this.shortcutDraft.toggle;
-    const inactivePrefixWidth = Math.min(visibleWidth(inactivePrefix), cols - 1);
-    const inactiveLines = wrapHintLines([inactiveValue], Math.max(1, cols - inactivePrefixWidth));
-    if (inactiveLines === undefined) return this.renderTooSmall(cols, rows);
+    // The active field's rows are filled in once the others leave it a budget.
+    const fieldRows: string[][] = [];
+    for (const [index, { label, value }] of pane.fields.entries()) {
+      if (index === pane.active) {
+        fieldRows.push([]);
+        continue;
+      }
+      const prefix = `  ${label}: `;
+      const prefixWidth = Math.min(visibleWidth(prefix), cols - 1);
+      const valueLines = wrapHintLines([value], Math.max(1, cols - prefixWidth));
+      if (valueLines === undefined) return this.renderTooSmall(cols, rows);
+      fieldRows.push(valueLines.map((line, row) =>
+        wrapRow(`${row === 0 ? prefix : " ".repeat(prefixWidth)}${line}`, cols)));
+    }
 
-    const fixedRows = 1 + contextLines.length + inactiveLines.length + 1 + 1 + errorLines.length + footerLines.length;
+    const fixedRows = 1 + contextLines.length + fieldRows.flat().length + 1 + 1 + errorLines.length + footerLines.length;
     const activeRows = rows - fixedRows;
     if (activeRows < 1) return this.renderTooSmall(cols, rows);
-    const activePrefix = this.shortcutFieldIndex === 0 ? togglePrefix : returnPrefix;
+    const activePrefix = `> ${pane.fields[pane.active].label}: `;
     const activePrefixWidth = Math.min(visibleWidth(activePrefix), cols - 1);
     const fieldWidth = Math.max(1, cols - activePrefixWidth);
     const fieldFrame = this.formField.render(fieldWidth, activeRows);
     if (!fieldFrame.cursor.visible || fieldFrame.lines.length === 0) return this.renderTooSmall(cols, rows);
 
-    const lines = [wrapRow(header, cols, this.paint("header"))];
-    for (const contextLine of contextLines) lines.push(wrapRow(contextLine, cols, this.paint("secondary")));
-    const inactiveRows = inactiveLines.map((line, index) => wrapRow(
-      `${index === 0 ? inactivePrefix : " ".repeat(inactivePrefixWidth)}${line}`,
-      cols,
-    ));
     // The active editor's label sits beside its editable body row, exactly like
-    // the inactive sibling row above/below it, whose label already sits beside
-    // its value text.
+    // the inactive sibling rows, whose labels sit beside their value text.
     const activeRowsToDraw = labeledFieldRows(
       fieldFrame,
       Math.min(activeRows, fieldFrame.lines.length),
@@ -19813,27 +20062,25 @@ export class SidebarController {
       cols,
     );
     if (activeRowsToDraw === undefined) return this.renderTooSmall(cols, rows);
-    const toggleRows = this.shortcutFieldIndex === 0 ? activeRowsToDraw : inactiveRows;
-    const returnRows = this.shortcutFieldIndex === 1 ? activeRowsToDraw : inactiveRows;
-    lines.push(...toggleRows, ...returnRows);
+    const fieldRow = 1 + contextLines.length + fieldRows.slice(0, pane.active).flat().length;
+    fieldRows[pane.active] = activeRowsToDraw;
+    const lines = [wrapRow(pane.header, cols, this.paint("header"))];
+    for (const contextLine of contextLines) lines.push(wrapRow(contextLine, cols, this.paint("secondary")));
+    lines.push(...fieldRows.flat());
     this.captureFormTextFieldDisplay(
       this.formField,
       fieldFrame,
       activePrefix,
       activePrefixWidth,
-      1 + contextLines.length + (this.shortcutFieldIndex === 0 ? 0 : toggleRows.length),
+      fieldRow,
       activeRowsToDraw.length,
       cols,
       rows,
     );
-    const savePending = this.pendingShortcutSave !== undefined;
-    const status = savePending
-      ? " Saving host shortcuts... "
-      : errorLines.length === 0 ? "" : errorLines[0];
+    const status = pane.saving ?? errorLines[0] ?? "";
     lines.push(wrapRow(status, cols,
-      savePending ? this.paint("secondary") : errorLines.length > 0 ? this.paint("error") : undefined));
+      pane.saving !== undefined ? this.paint("secondary") : errorLines.length > 0 ? this.paint("error") : undefined));
     for (const errorLine of errorLines.slice(1)) lines.push(wrapRow(errorLine, cols, this.paint("error")));
-    const fieldRow = 1 + contextLines.length + (this.shortcutFieldIndex === 0 ? 0 : toggleRows.length);
     lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
     for (const footerLine of footerLines) lines.push(wrapRow(footerLine, cols, this.paint("hint")));
     return {

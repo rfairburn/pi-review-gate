@@ -1,5 +1,8 @@
 import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
+import { HostApplicationLog } from "./application-log";
+import { logApplicationEvent, type ApplicationEvent } from "./application-events";
+import { DEFAULT_LOGGING, loggingOverrides, readLoggingSettings, type LoggingSettings } from "./application-settings";
 import { EventEmitter } from "node:events";
 import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -169,6 +172,7 @@ import {
 } from "./host-shortcuts";
 import {
   readHostShortcutConfig,
+  writeHostLoggingConfig,
   writeHostShortcutConfig,
   type HostShortcutConfigReadResult,
 } from "./host-shortcuts-store";
@@ -217,6 +221,7 @@ import {
 } from "./saved-sessions";
 import { deleteSavedSessionFile, type SavedSessionDeletionResult } from "./saved-deletion";
 import {
+  applicationStatus,
   SidebarController,
   createPlainOwnerWorkspaceField,
   CREATE_ON_PEER_OTHER_RUN_NOTICE,
@@ -1138,6 +1143,7 @@ interface MainDependencies {
    */
   readonly openHostState: (options: { agentDir: string; hostId: string }) => HostStateOpenResult;
   readonly readHostShortcutConfig: (agentDir: string) => HostShortcutConfigReadResult;
+  readonly writeHostLoggingConfig: typeof writeHostLoggingConfig;
   readonly writeHostShortcutConfig: (
     agentDir: string,
     bindings: HostShortcutBindings,
@@ -1869,6 +1875,7 @@ function productionDependencies(): MainDependencies {
     deleteSavedFile: deleteSavedSessionFile,
     openHostState: openProductionHostState,
     readHostShortcutConfig,
+    writeHostLoggingConfig,
     writeHostShortcutConfig,
     readAppearanceConfig,
     writeAppearanceConfig,
@@ -1899,6 +1906,7 @@ export async function runSessionHost(options: SessionHostOptions): Promise<numbe
 
 async function runSessionHostController(snapshot: HostSnapshot, dependencies: MainDependencies): Promise<number> {
   let packageRoot: string;
+  let logOverrides: Partial<LoggingSettings>;
   let relativeConfigOverride: ManagedConfigOverrideRelativeResolution | undefined;
   try {
     // Windows environment names are case-insensitive. Normalize and reject
@@ -1908,6 +1916,11 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       ...snapshot,
       env: snapshotNativeEnvironment(snapshot.env, dependencies.platform),
     };
+    try { logOverrides = loggingOverrides(snapshot.env); }
+    catch (error) {
+      safeReport(dependencies, error instanceof Error ? error.message : "Session host refused: invalid logging override.");
+      return 1;
+    }
     // Issue #653: a nonempty relative PI_REVIEW_GATE_CONFIG is resolved ONCE
     // against this host's startup directory, so every managed session (New,
     // SessionSpawn, and every other create from this snapshot) reads the same
@@ -1966,12 +1979,16 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let cleanupFailure = false;
   let shortcutStartupDiagnosticReported = false;
   let configuredHostShortcuts: HostShortcutBindings = DEFAULT_HOST_SHORTCUTS;
+  let configuredLogging = DEFAULT_LOGGING;
+  let loggingWarning: string | undefined;
+  let applicationLog: HostApplicationLog | undefined;
   let effectiveHostShortcuts: HostShortcutBindings = DEFAULT_HOST_SHORTCUTS;
   let hostShortcutAgentDir: string | undefined;
   /** The host's own resolved appearance and any bounded read-refusal notice. */
   let configuredAppearance: SidebarAppearance = DEFAULT_SIDEBAR_APPEARANCE;
   let appearanceNotice: string | undefined;
-  const legacyToggleOverride = snapshot.toggleKey !== undefined;
+  let legacyToggleOverride = snapshot.toggleKey !== undefined;
+  let shortcutWarning: string | undefined;
   /**
    * This host's native provider hosting, resolved once from the operator's
    * already-normalized review-gate configuration: the targets the New form may
@@ -4719,9 +4736,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    * Announce a full roster (#1292). The header notice stays for as long as
    * anything is left out; the bell and the sidebar notice repeat each time more is.
    */
-  function noteRosterOmissions(omissions: RosterOmissions): void {
+  function noteRosterOmissions(omissions: RosterOmissions, diagnostics?: ApplicationEvent): void {
     const before = rosterOmissions ?? { inactive: 0, active: 0 };
     if (before.active === omissions.active && before.inactive === omissions.inactive) return;
+    if (diagnostics) logApplicationEvent(diagnostics);
     const total = omissions.active + omissions.inactive;
     rosterOmissions = total === 0 ? undefined : omissions;
     if (omissions.active > before.active || total > before.active + before.inactive) {
@@ -4764,8 +4782,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     }
     forgetExpiredPlacements();
     const { roster: full, inactive } = buildRosterProjection();
-    const { roster: projection, omitted } = fitRosterToLimits(full, inactive);
-    noteRosterOmissions(omitted);
+    const { roster: projection, omitted, diagnostics } = fitRosterToLimits(full, inactive);
+    noteRosterOmissions(omitted, diagnostics);
     const serialized = JSON.stringify(projection);
     // The durable document already holds exactly this state.
     if (serialized === lastPersistedRoster) {
@@ -4882,8 +4900,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     entry: Pick<RosterRecord, "sessionId" | "workspace" | "persistence" | "backend" | "nativeTargetId"
       | "nativeConversationId" | "claudeAttachLaunchId">,
     catalog: SavedSessionCatalog | undefined,
-  ): { readonly createOptions: CreateInstanceOptions | undefined; readonly reason: string } {
+  ): { readonly createOptions: CreateInstanceOptions | undefined; readonly reason: string; readonly cause: ApplicationEvent["reason"] } {
     let createOptions: CreateInstanceOptions | undefined;
+    let cause: ApplicationEvent["reason"] = "unavailable";
     let reason = "This conversation is unavailable";
     const entrySessionId = entry.sessionId;
     // A remembered native row (#277) is restarted only from its OWN remembered
@@ -4902,17 +4921,23 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       const restoreTargetId = nativeCliRestoreTargetId(entry.backend, targetId);
       const workspace = canonicalExistingDirectory(entry.workspace);
       if (conversationId === undefined || !isNativeConversationId(conversationId)) {
+        cause = "missing";
         reason = `This remembered ${provider} session has no known conversation; it was not restarted`;
       } else if (targetId === undefined || !isNativeCliTargetId(targetId)) {
+        cause = "no-target";
         reason = `This remembered ${provider} session has no known launch target; it was not restarted`;
       } else if (nativeCliLaunch === undefined) {
+        cause = "unsupported";
         reason = `This host cannot start ${provider} sessions; this conversation was not restarted`;
       } else if (restoreTargetId === undefined
         || findRemoteNativeCliTarget(definedNativeCliTargets(), entry.backend, restoreTargetId) === null) {
+        cause = "no-target";
         reason = `This conversation's ${provider} launch target is no longer configured; it was not restarted`;
       } else if (workspace === undefined) {
+        cause = "storage";
         reason = "This conversation's recorded workspace is unavailable; it was not restarted";
       } else if (entry.backend === "codex" && codexConversationOpen(conversationId)) {
+        cause = "conflict";
         reason = "This Codex conversation is already open in this host";
       } else {
         createOptions = {
@@ -4925,7 +4950,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           ...(entry.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: entry.claudeAttachLaunchId }),
         };
       }
-      return { createOptions, reason };
+      return { createOptions, reason, cause };
     }
     // The remembered workspace is part of the contract: a conversation whose
     // current header resolves elsewhere is never silently launched there.
@@ -4935,12 +4960,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       : (catalog?.rows.filter((row) => row.id === entrySessionId) ?? []);
     const row = matching[0];
     if (entrySessionId === undefined) {
+      cause = "missing";
       reason = "This remembered session never reported a conversation; it was not restarted";
     } else if (catalog === undefined) {
+      cause = "read-failed";
       reason = "The saved conversation list is unavailable; this conversation was not restarted";
     } else if (matching.length > 1) {
+      cause = "conflict";
       reason = "More than one saved conversation matches this session; it was not restarted";
     } else if (row === undefined) {
+      cause = catalog.issueCount !== 0 ? "incomplete" : "missing";
       reason = catalog.issueCount !== 0
         ? "The saved conversation list is incomplete; this conversation was not restarted"
         : entry.persistence === "unsaved"
@@ -4949,14 +4978,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     } else {
       const admitted = hostService.admitSavedConversation(catalog, row);
       if (admitted.status === "refused") {
+        cause = "rejected";
         reason = `This conversation could not be revalidated: ${savedRefusalNotice(admitted.reason)}`;
       } else if (rememberedWorkspace === undefined || rememberedWorkspace !== admitted.admission.workspace) {
+        cause = "storage";
         reason = "This conversation's recorded workspace changed; it was not restarted";
       } else {
         createOptions = { workspace: admitted.admission.workspace, savedSession: admitted.admission };
       }
     }
-    return { createOptions, reason };
+    return { createOptions, reason, cause };
   }
 
   /**
@@ -5033,7 +5064,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       const slotId = decision.entry.slotId;
       const record = roster.getLocal(slotId);
       if (record === undefined) continue;
+      const restore = { event: "session.restore", correlationId: slotId, backend: decision.entry.backend ?? "pi",
+        conversationId: decision.entry.nativeConversationId ?? decision.entry.sessionId } as const;
       if (decision.createOptions === undefined) {
+        logApplicationEvent({ ...restore, level: "warn", outcome: "skipped", reason: decision.cause });
         record.rowId = undefined;
         record.unavailableReason = decision.reason;
         scheduleAutoRetry(slotId);
@@ -5042,6 +5076,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // Memory only: this slot's next row reopens a saved conversation, so its
       // settlement before proof is presented as unavailable, not as a plain exit.
       record.restoreAttempted = true;
+      const started = performance.now();
+      logApplicationEvent({ ...restore, outcome: "started" });
       const createOptions = decision.createOptions;
       // #953: ONLY this automatic restoration of one exact remembered Claude
       // conversation opts into the bounded startup-restore wait, and it carries
@@ -5062,6 +5098,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
               settle();
               return;
             }
+            logApplicationEvent({ ...restore, sessionId: live.rowId, outcome: "deferred", current: "waiting", reason: "restore" });
             live.restoreWaiting = true;
             settle();
             // Only this one row's drawn state changed; it keeps its position,
@@ -5096,12 +5133,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // still standing here for it: a waiting row's eventual outcome updates
       // only its own row.
       const settled = created.then(
-        () => {
+        (sessionId) => {
+          // Creation settled; this is not proof of the provider's conversation identity.
+          logApplicationEvent({ ...restore, sessionId, outcome: "accepted", durationMs: performance.now() - started });
           clearWaiting();
           return "settled" as const;
         },
         () => {
           const live = roster.getLocal(slotId);
+          logApplicationEvent({ ...restore, sessionId: live?.rowId, level: "error", outcome: "failed", reason: "launch",
+            durationMs: performance.now() - started });
           if (live !== undefined && live.rowId === undefined) {
             live.unavailableReason = "This conversation could not be started; it was not replaced";
           }
@@ -11177,6 +11218,28 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         }
         return;
       }
+      case "logging-save": {
+        if (!sidebar) return;
+        if (!hostShortcutAgentDir) {
+          sidebar.failLoggingSave(action.requestId, "Host settings are unavailable");
+          scheduleRedraw();
+          return;
+        }
+        try {
+          dependencies.writeHostLoggingConfig(hostShortcutAgentDir, action.logging);
+          configuredLogging = action.logging;
+          const correcting = loggingWarning !== undefined;
+          loggingWarning = undefined;
+          applicationLog?.configure({ ...configuredLogging, ...logOverrides });
+          if (sidebar.completeLoggingSave(action.requestId, configuredLogging) && correcting && shortcutWarning) {
+            sidebar.openShortcutSettings(shortcutWarning);
+          }
+        } catch {
+          sidebar.failLoggingSave(action.requestId, "Logging settings could not be saved; previous settings remain active");
+        }
+        scheduleRedraw();
+        return;
+      }
       case "host-shortcuts-save": {
         if (!sidebar) return;
         if (hostShortcutAgentDir === undefined) {
@@ -11199,6 +11262,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           };
           assertHostShortcutsDistinct(effective.toggle, effective.returnToMain);
           configuredHostShortcuts = saved;
+          shortcutWarning = undefined;
           effectiveHostShortcuts = effective;
           sidebar.completeHostShortcutSave(action.requestId, saved);
           reconcileLayout(true);
@@ -11529,13 +11593,22 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         }
       }
 
-      removeOuterListeners();
       let failed = runtimeFailure || cleanupFailure || forcedCount > 0 || remainingCount > 0;
       // Exclusive agent-directory ownership is released only when owned shutdown
       // settled: a positively settled manager result or live-state answer, and no
       // owned process still unconfirmed. Unknown or absent child state (every
       // query unavailable) keeps ownership held (fail closed) so a later host
       // refuses instead of racing children that may still be running.
+      if (applicationLog) {
+        // The last observable boundary precedes the writer flush and ownership release.
+        logApplicationEvent({ event: "host.stop", outcome: failed ? "failed" : "started",
+          level: failed ? "error" : "info", reason: runtimeFailure ? "runtime" : "shutdown", count: remainingCount });
+        const closed = await applicationLog.close();
+        if (!closed.settled) {
+          ownedStateSettled = false;
+          failed = true;
+        }
+      }
       if (hostState !== undefined) {
         if (remainingCount === 0 && ownedStateSettled && peerNetworkSettled && nativeManagedSettled) {
           let released = false;
@@ -11553,6 +11626,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           safeReport(dependencies, ROSTER_RETAINED_MESSAGE);
         }
       }
+      // Keep repeated shutdown signals handled until the last owned IO and
+      // directory release have settled. Listener cleanup can itself fail.
+      removeOuterListeners();
+      failed ||= runtimeFailure || cleanupFailure;
       if (failed && !shortcutStartupDiagnosticReported) {
         const details = forcedCount > 0 || remainingCount > 0
           ? `Session host shutdown: ${forcedCount} owned process(es) required forced termination; ${remainingCount} remain unconfirmed.`
@@ -11562,6 +11639,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       finishRun(failed ? 1 : 0);
     }).catch(() => {
       // A final controller-level guard: no rejected teardown promise escapes.
+      void applicationLog?.close().catch(() => undefined);
       cleanupFailure = true;
       removeOuterListeners();
       if (!shortcutStartupDiagnosticReported) safeReport(dependencies, GENERIC_FAILURE_MESSAGE);
@@ -11629,6 +11707,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       }
       if (readResult.status === "unavailable") throw new HostShortcutStartupFailure(readResult.message);
       configuredHostShortcuts = normalizeHostShortcutBindings(readResult.bindings);
+      shortcutWarning = readResult.shortcutWarning;
+      const logging = readLoggingSettings(readResult.logging, logOverrides);
+      configuredLogging = logging.draft;
+      loggingWarning = logging.warning;
       // The host's own appearance (#613) lives in the same per-agent
       // session-host scope. Absence selects the documented default without
       // creating a file. Unlike keybindings, an unreadable appearance file
@@ -11674,9 +11756,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       assertHostShortcutsDistinct(effectiveToggle, returnToMain);
       effectiveHostShortcuts = { toggle: effectiveToggle, returnToMain };
     } catch {
-      throw new HostShortcutStartupFailure(
-        "Session host refused: the effective toggle and return-to-Main shortcuts conflict or are unsupported. Fix the host settings or --sidebar-key value before restarting.",
-      );
+      // A valid override can collide with a saved chord. Never let one key
+      // own two actions; keep the editor reachable with a known-good pair.
+      shortcutWarning = "Host shortcuts conflict with --sidebar-key; using defaults. Correct and save.";
+      effectiveHostShortcuts = DEFAULT_HOST_SHORTCUTS;
+      legacyToggleOverride = false;
     }
     // Global roster and single-host ownership (issue 331): acquire exclusive
     // ownership of the canonical Pi agent directory and read the persisted
@@ -11699,6 +11783,17 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         return await runFinished;
       }
       hostState = opened.state;
+      applicationLog = new HostApplicationLog(hostState.agentDir, () => {
+        const message = "Session host application log unavailable; events may be missing.";
+        if (sidebar && !shutdownRequested) { sidebar.showError(message); scheduleRedraw(); }
+        else safeReport(dependencies, message);
+      });
+      if (!loggingWarning) applicationLog.configure({ ...configuredLogging, ...logOverrides });
+      logApplicationEvent({ event: "host.start", outcome: "started", correlationId: hostState.hostId });
+      logApplicationEvent({ event: "roster.restore", correlationId: hostState.hostId,
+        ...(hostState.problem !== undefined ? { level: "error", outcome: "failed", reason: "read-failed" } as const
+          : hostState.roster ? { outcome: "succeeded", entries: hostState.roster.entries.length } as const
+          : { outcome: "empty", reason: "missing" } as const) });
       initializeRosterRecords(opened.state.roster);
       if (opened.state.roster !== undefined && opened.state.problem === undefined) {
         pruneCommittedRosterAssociations();
@@ -11860,6 +11955,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       configuredShortcuts: configuredHostShortcuts,
       legacyToggleOverride,
       settingsAvailable: hostShortcutAgentDir !== undefined,
+      logging: hostShortcutAgentDir === undefined ? undefined : configuredLogging,
+      loggingOverrides: logOverrides,
       // The host's own palette; never Pi's saved theme and never a child's.
       theme: configuredAppearance.theme,
       ...(appearanceNotice === undefined ? {} : { themeNotice: appearanceNotice }),
@@ -12156,6 +12253,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       packageRoot,
       piExecutable: pi.file,
       statusRegistrar: statusRegistrar(broker),
+      applicationStatus,
       nativeSetup: sessionSetup.nativeSetup,
       profileRegistry: sessionSetup.profileRegistry,
       args: snapshot.args,
@@ -12280,6 +12378,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     terminalStartAttempted = true;
     terminal.start(handleTerminalInput, handleTerminalResize);
     terminalStarted = true;
+    if (loggingWarning) sidebar.openLoggingSettings(loggingWarning, shortcutWarning);
+    else if (shortcutWarning) sidebar.openShortcutSettings(shortcutWarning);
     syncRosterAndSchedule();
     reconcileLayout(false);
     startupComplete = true;

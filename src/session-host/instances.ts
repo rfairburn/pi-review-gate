@@ -15,6 +15,7 @@ import {
 	readClaudeConversationContinuation,
 	type WindowsClaudeTranscriptIdentity,
 } from "./native-claude-continuation";
+import { logApplicationEvent, type ApplicationEvent } from "./application-events";
 import { observeClaudeAttachmentStatus, type ClaudeAttachmentForegroundStatus } from "./native-claude-attachment-status";
 import type { NativeClaudeAttachWindowsDaemonInbox } from "./native-claude-attach-routing-store";
 
@@ -2153,6 +2154,12 @@ export interface InstanceManagerOptions {
 	/** Called with an instance id whenever that row changed (frontend hook). */
 	onChange?: (instanceId: string) => void;
 	/**
+	 * The sidebar's own status classification, for the application log only. The
+	 * host injects it so the log states what the card shows without this module
+	 * loading the UI; absent, the log states the row's lifecycle instead.
+	 */
+	applicationStatus?: (view: NativeInstanceView) => ApplicationState;
+	/**
 	 * Bounded xterm diagnostics from one row's terminal surface (#428), after
 	 * its parse step. Payload-free of child bytes; exceptions are contained.
 	 */
@@ -2505,6 +2512,10 @@ interface ManagedInstance {
 	workspace: string;
 	agentDir: string;
 	lifecycle: InstanceLifecycle;
+	/** Monotonic start of this row, for logged durations only. */
+	readonly createdAtMs: number;
+	/** What the application log last stated for this row; no other code reads it. */
+	loggedStatus?: { readonly agent: ApplicationState; readonly input: ApplicationState | undefined };
 	/**
 	 * The creation's explicit backend, or undefined for an unrecorded (Pi) row.
 	 * Only ever `claude`/`codex` here: a Pi row keeps the unchanged launch path and
@@ -4330,6 +4341,53 @@ const PUBLIC_INSTANCE_ERRORS = {
 
 type InstanceErrorCode = keyof typeof PUBLIC_INSTANCE_ERRORS;
 
+type ApplicationState = NonNullable<ApplicationEvent["current"]>;
+type ApplicationReason = NonNullable<ApplicationEvent["reason"]>;
+
+/** The application log's closed cause for each public row error. */
+const LOGGED_ERROR_REASONS: Readonly<Record<InstanceErrorCode, ApplicationReason>> = {
+	launchPreparation: "not-ready",
+	codexNamedStartup: "not-ready",
+	ptySetup: "launch",
+	outputParsing: "invalid",
+	queryReply: "write-failed",
+	ptyRead: "read-failed",
+	ptyResize: "runtime",
+	surfaceResize: "runtime",
+	ptyPause: "backpressure",
+	ptyResume: "backpressure",
+};
+
+const LOGGED_CLONE_REASONS: Readonly<Record<CloneFailureReason, ApplicationReason>> = {
+	destination: "storage",
+	git: "transport",
+	timeout: "timeout",
+	cancelled: "cancelled",
+};
+
+const LOGGED_RESTORE_REASONS: Readonly<Record<NativeClaudeDaemonRestoreError["reason"], ApplicationReason>> = {
+	"managed-route-unavailable": "unavailable",
+	"inventory-unavailable": "read-failed",
+	"workspace-mismatch": "invalid",
+	"interactive-session-open": "conflict",
+	"inventory-cleanup-unconfirmed": "incomplete",
+};
+
+/** The input half of a live card's status; a finished row states no input fact. */
+function loggedInputState(view: NativeInstanceView): ApplicationState | undefined {
+	if (view.lifecycle !== "starting" && view.lifecycle !== "alive") return undefined;
+	if (isNativeCategoryUnsupported(view.statusSupport, "input")) return "unsupported";
+	if (view.pendingInput === true || view.inputSurface) return "pending";
+	return view.pendingInput === false ? "clear" : "unknown";
+}
+
+/** Which fact an accepted observation lacked when it left the card unknown. */
+function missingStatusFact(view: NativeInstanceView): ApplicationReason {
+	if (view.busy === null) return "busy-unknown";
+	if (view.pendingInput === null && !isNativeCategoryUnsupported(view.statusSupport, "input")) return "input-unknown";
+	return "counts-unknown";
+}
+
 /**
  * Size of the owner-private per-incarnation secret of one hosted provider child.
  * It matches the native CLI scope family's minimum key material and is never
@@ -4873,6 +4931,7 @@ export class InstanceManager {
 	readonly #getSupportedKeyboardFlags?: () => number;
 	readonly #graphicsBudget: TerminalGraphicsBudget;
 	readonly #onChange?: (instanceId: string) => void;
+	readonly #applicationStatus?: (view: NativeInstanceView) => ApplicationState;
 	readonly #onTerminalDiagnostic?: (instanceId: string, event: TerminalDiagnosticEvent) => void;
 	readonly #onNativeClipboard?: (instanceId: string, event: NativeClipboardEvent) => void;
 	readonly #onNativeCliClipboard?: (instanceId: string, event: NativeCliClipboardEvent) => void;
@@ -5016,6 +5075,7 @@ export class InstanceManager {
 		this.#getSupportedKeyboardFlags = options.getSupportedKeyboardFlags;
 		this.#graphicsBudget = options.graphicsBudget ?? createTerminalGraphicsBudget();
 		this.#onChange = options.onChange;
+		this.#applicationStatus = options.applicationStatus;
 		this.#onTerminalDiagnostic = options.onTerminalDiagnostic;
 		this.#onNativeClipboard = options.onNativeClipboard;
 		this.#onNativeCliClipboard = options.onNativeCliClipboard;
@@ -5206,44 +5266,167 @@ export class InstanceManager {
 			// Claude row, an unproved Codex row, and an exited row read no scope at all and
 			// so publish no token.
 			const nameSelection = this.#nativeNameSelectionToken(record, this.#readOwnedCodexNameScope(record));
-			const view: NativeInstanceView & { exitCode?: number; error?: string } = {
-				id: record.id,
-				label: record.label,
-				...(record.backend === undefined ? {} : { backend: record.backend }),
+			views.push(Object.freeze({
+				...this.#view(record),
 				...(nameSelection === undefined ? {} : { nativeNameSelection: nameSelection }),
-				nativeSession: record.nativeSession ? Object.freeze(nativeSessionForPresentation(record.nativeSession)) : null,
-				...(record.lastNativeSession ? { lastNativeSession: Object.freeze(nativeSessionForPresentation(record.lastNativeSession)) } : {}),
-				workspace: record.workspace,
-				agentDir: record.agentDir,
-				lifecycle: record.lifecycle,
-				...(record.cloneFailure === undefined ? {} : { cloneFailure: record.cloneFailure }),
-				// One component's exit never makes this row "gone": the row stays live while
-				// either its TUI handle or its owned backend remains unsettled.
-				hasLiveProcess: Boolean((record.pty && !record.ptyExited)
-					|| ownsUnsettledCodexBackend(record)),
-				busy: record.busy,
-				pendingInput: record.pendingInput,
-				inputSurface: record.inputSurface,
-				backgroundTasks: record.backgroundTasks,
-				backgroundShells: record.backgroundShells,
-				activeTasks: this.#projectedActiveTasks(record),
-				activeShells: record.activeShells,
-				activity: Object.freeze([...record.activity]),
-				...(record.nativeStatusSupport === undefined
-					? {}
-					: { statusSupport: record.nativeStatusSupport }),
-				...(record.callbackDelivery === undefined ? {} : { callbackDelivery: record.callbackDelivery }),
-				...(record.claudeRestoreProblem === undefined ? {} : { claudeRestoreProblem: record.claudeRestoreProblem }),
-			};
-			if (record.exitCode !== undefined) {
-				view.exitCode = record.exitCode;
-			}
-			if (record.error !== undefined) {
-				view.error = record.error;
-			}
-			views.push(Object.freeze(view));
+			}));
 		}
 		return views;
+	}
+
+	/** One row's current facts. A pure read: only {@linkcode list} mints the peer selection proof. */
+	#view(record: ManagedInstance): NativeInstanceView {
+		const view: NativeInstanceView & { exitCode?: number; error?: string } = {
+			id: record.id,
+			label: record.label,
+			...(record.backend === undefined ? {} : { backend: record.backend }),
+			nativeSession: record.nativeSession ? Object.freeze(nativeSessionForPresentation(record.nativeSession)) : null,
+			...(record.lastNativeSession ? { lastNativeSession: Object.freeze(nativeSessionForPresentation(record.lastNativeSession)) } : {}),
+			workspace: record.workspace,
+			agentDir: record.agentDir,
+			lifecycle: record.lifecycle,
+			...(record.cloneFailure === undefined ? {} : { cloneFailure: record.cloneFailure }),
+			// One component's exit never makes this row "gone": the row stays live while
+			// either its TUI handle or its owned backend remains unsettled.
+			hasLiveProcess: Boolean((record.pty && !record.ptyExited)
+				|| ownsUnsettledCodexBackend(record)),
+			busy: record.busy,
+			pendingInput: record.pendingInput,
+			inputSurface: record.inputSurface,
+			backgroundTasks: record.backgroundTasks,
+			backgroundShells: record.backgroundShells,
+			activeTasks: this.#projectedActiveTasks(record),
+			activeShells: record.activeShells,
+			activity: Object.freeze([...record.activity]),
+			...(record.nativeStatusSupport === undefined
+				? {}
+				: { statusSupport: record.nativeStatusSupport }),
+			...(record.callbackDelivery === undefined ? {} : { callbackDelivery: record.callbackDelivery }),
+			...(record.claudeRestoreProblem === undefined ? {} : { claudeRestoreProblem: record.claudeRestoreProblem }),
+		};
+		if (record.exitCode !== undefined) {
+			view.exitCode = record.exitCode;
+		}
+		if (record.error !== undefined) {
+			view.error = record.error;
+		}
+		return view;
+	}
+
+	/** Write one session record to the application log, with this row's own identities. */
+	#logSession(record: ManagedInstance, event: ApplicationEvent): void {
+		logApplicationEvent({
+			backend: record.backend ?? "pi",
+			sessionId: record.id,
+			conversationId: record.nativeConversationId ?? record.knownNativeSessionId,
+			...event,
+		});
+	}
+
+	/**
+	 * Log this row's status and input transitions with the cause of the change just
+	 * applied. Called where those facts change, never for terminal output, and it
+	 * writes nothing when neither moved. Both records of one change share `revision`.
+	 */
+	#logStatus(record: ManagedInstance, cause: ApplicationReason, outcome?: ApplicationEvent["outcome"]): void {
+		try {
+			const view = this.#view(record);
+			const agent = this.#applicationStatus?.(view) ?? view.lifecycle;
+			const input = loggedInputState(view);
+			const previous = record.loggedStatus;
+			record.loggedStatus = { agent, input };
+			// The first statement is `session.create` itself.
+			if (previous === undefined) return;
+			const observed = cause === "reporter" || cause === "native-observation" || cause === "refresh";
+			const common = { event: "status.change", outcome, revision: record.statusRevision } as const;
+			if (previous.agent !== agent) {
+				this.#logSession(record, {
+					...common, kind: "agent", previous: previous.agent, current: agent,
+					reason: observed && agent === "unknown" ? missingStatusFact(view) : cause,
+				});
+			}
+			if (previous.input !== undefined && input !== undefined && previous.input !== input) {
+				this.#logSession(record, {
+					...common, kind: "input", previous: previous.input, current: input,
+					reason: observed && input === "pending" && view.pendingInput !== true ? "input-surface" : cause,
+				});
+			}
+		} catch {
+			// Diagnostics never determine a row's state.
+		}
+	}
+
+	/** The one place a wired child makes its row live. */
+	#markAlive(record: ManagedInstance): void {
+		record.lifecycle = "alive";
+		this.#logSession(record, {
+			event: "session.start", outcome: "succeeded", reason: "launch",
+			durationMs: performance.now() - record.createdAtMs,
+		});
+		this.#logStatus(record, "launch");
+	}
+
+	/** Log a launch that ended in an error row; a stop before any child is a cancellation. */
+	#logLaunchFailure(record: ManagedInstance, reason: ApplicationReason): void {
+		const stopped = record.pty !== undefined ? undefined
+			: this.#stopping || this.#disposed ? "shutdown"
+				: record.stopAdmissionClosed ? "user" : undefined;
+		const cause = stopped ?? reason;
+		const cancelled = cause === "cancelled" || stopped !== undefined;
+		this.#logSession(record, {
+			event: "session.start", level: cancelled ? "info" : "error",
+			outcome: cancelled ? "cancelled" : "failed", reason: cause,
+			durationMs: performance.now() - record.createdAtMs,
+		});
+		this.#logStatus(record, cause);
+	}
+
+	/** Log the child's own exit, separating a requested stop from an exit nobody asked for. */
+	#logExit(record: ManagedInstance): void {
+		const failed = record.lifecycle === "error";
+		const stopped = this.#stopping ? "shutdown" : record.stopAdmissionClosed ? "user" : undefined;
+		const outcome = failed ? "failed"
+			: stopped !== undefined ? (record.sigkillSent ? "aborted" : "cancelled")
+				: record.exitCode === undefined ? "unknown"
+					: record.exitCode === 0 ? "succeeded" : "failed";
+		this.#logSession(record, {
+			event: "session.exit", level: outcome === "failed" ? "error" : "info", outcome,
+			reason: failed ? "error" : stopped ?? "exit",
+			exitCode: record.exitCode, durationMs: performance.now() - record.createdAtMs,
+		});
+		this.#logStatus(record, "exit");
+	}
+
+	/**
+	 * Log an accepted conversation identity: first proof, return after a lost
+	 * observation (`held` false), or a different conversation.
+	 */
+	#logIdentity(record: ManagedInstance, previousId: string | undefined, held: boolean, restored: boolean): void {
+		const id = record.nativeConversationId ?? record.knownNativeSessionId;
+		if (id === previousId && held) return;
+		const event = { event: "session.identity", revision: record.statusRevision } as const;
+		if (restored) this.#logSession(record, { ...event, outcome: "accepted", reason: "restore" });
+		else if (id === previousId) this.#logSession(record, { ...event, outcome: "recovered", reason: "recovery" });
+		else if (previousId === undefined) {
+			this.#logSession(record, {
+				...event, outcome: "accepted", reason: isNativeCliRow(record) ? "native-observation" : "reporter",
+			});
+		} else this.#logSession(record, { ...event, previousId, outcome: "changed", reason: "identity-change" });
+	}
+
+	/** Debug only: a source may offer the same refused identity again on every read. */
+	#logIdentityRejection(record: ManagedInstance, conversationId: string): void {
+		this.#logSession(record, {
+			event: "session.identity", level: "debug", conversationId, previousId: record.nativeConversationId,
+			outcome: "rejected", reason: "identity-change", revision: record.statusRevision,
+		});
+	}
+
+	#logIdentityLoss(record: ManagedInstance, previousId: string | undefined, reason: ApplicationReason): void {
+		this.#logSession(record, {
+			event: "session.identity", level: "warn", conversationId: undefined, previousId,
+			outcome: "unavailable", reason, revision: record.statusRevision,
+		});
 	}
 
 	/**
@@ -5620,6 +5803,7 @@ export class InstanceManager {
 			workspace,
 			agentDir: "",
 			lifecycle: "starting",
+			createdAtMs: performance.now(),
 			...(options.backend === undefined ? {} : { backend }),
 			...(isNativeCliBackend(backend)
 				? {
@@ -5674,6 +5858,12 @@ export class InstanceManager {
 			exitWaiters: [],
 		};
 		this.#records.set(id, record);
+		this.#logSession(record, {
+			event: "session.create", current: "starting", outcome: "started",
+			reason: claudeAttachLaunchId !== undefined ? "attach"
+				: nativeResumeConversationId !== undefined || savedSession !== undefined ? "restore" : "create",
+		});
+		this.#logStatus(record, "create");
 		this.#safeChanged(id);
 		const launch = this.#launchInstance(record, {
 			workspace,
@@ -6881,6 +7071,10 @@ export class InstanceManager {
 		// reports. This is what publishes a first token with no title change at all, and
 		// withdraws it the moment the proof stops being this row's current one.
 		this.#nativeNameSelectionToken(record, this.#readOwnedCodexNameScope(record));
+		if (record.statusRevision === 1) {
+			this.#logSession(record, { event: "session.attach", outcome: "connected", reason: "native-observation" });
+		}
+		this.#logStatus(record, "native-observation");
 		this.#safeChanged(record.id);
 		return nativeStatusAccepted();
 	}
@@ -6918,6 +7112,7 @@ export class InstanceManager {
 		// status snapshot. Once it can no longer track conversation switches, its
 		// last proved identity cannot remain a current restart target. A run that
 		// never confirmed its restore keeps the admitted id for retry instead.
+		const lostConversationId = record.nativeConversationLive === true ? record.nativeConversationId : undefined;
 		if (record.nativeConversationLive === true) {
 			record.nativeConversationLive = false;
 			// The proved conversation is no longer something this generation can
@@ -6928,12 +7123,17 @@ export class InstanceManager {
 		// Retiring the generation is part of the accepted invalidation, not a later step:
 		// no callback of this generation — submit or invalidate — can land after it.
 		record.nativeStatusObserverGeneration += 1;
+		record.statusRevision += 1;
+		// Logged before the lane is revoked: that abort re-enters this row's managed
+		// activity notice, which would otherwise claim this change as its own.
+		this.#logSession(record, { event: "session.attach", level: "warn", outcome: "disconnected", reason: "observer-lost" });
+		if (lostConversationId !== undefined) this.#logIdentityLoss(record, lostConversationId, "observer-lost");
+		this.#logStatus(record, "observer-lost");
 		record.nativeStatusRun?.reviewLane?.captureLifetime?.abort();
 		// That generation was the MCP lane's only proof source (#682), and the Claude
 		// inbox slot's too.
 		this.#revokeNativeMcpLane(record.nativeStatusRun?.mcpLane);
 		this.#revokeClaudeInbox(record.nativeStatusRun?.claudeInbox);
-		record.statusRevision += 1;
 		// #903: this generation can no longer prove a live name scope, so the row's
 		// ephemeral peer token goes with it before the notice below republishes the row.
 		this.#nativeNameSelectionToken(record, this.#readOwnedCodexNameScope(record));
@@ -7517,6 +7717,7 @@ export class InstanceManager {
 				return false;
 			}
 			record.nativeConversationLive = false;
+			this.#logIdentityLoss(record, record.nativeConversationId, "lost");
 			// An observed identity loss ends this run's MCP lane for good (#682), except
 			// the observer's own withdrawal inside an accepted `/clear` end dispatch.
 			this.#noteNativeMcpConversationLoss(record, run);
@@ -7536,6 +7737,7 @@ export class InstanceManager {
 			// with it; the publish below carries the row's new effective text.
 			this.#withdrawNativeConversationTitle(record);
 			delete record.nativeConversationId;
+			this.#logStatus(record, "identity-change");
 			this.#safeChanged(record.id);
 			return true;
 		}
@@ -7545,14 +7747,17 @@ export class InstanceManager {
 		const namedStartupId = record.nativeCodexBackend?.observationSource?.namedStartupConversationId;
 		if (namedStartupId !== undefined && record.nativeConversationConfirmed !== true && conversationId !== namedStartupId
 			&& !this.#nativeCodexExactResumeSuccessorIdentity(record, run, conversationId)) {
+			this.#logIdentityRejection(record, conversationId);
 			return false;
 		}
 		const expected = record.nativeResumeConversationId;
 		if (expected !== undefined && record.nativeConversationConfirmed !== true && conversationId !== expected
 			&& !this.#nativeCodexExactResumeSuccessorIdentity(record, run, conversationId)) {
+			this.#logIdentityRejection(record, conversationId);
 			return false;
 		}
 		const firstProof = record.nativeConversationConfirmed !== true;
+		const held = record.nativeConversationLive === true;
 		record.nativeConversationConfirmed = true;
 		record.nativeConversationLive = true;
 		run.endedClaudeConversationId = undefined;
@@ -7577,6 +7782,7 @@ export class InstanceManager {
 			windowsDispatch.acceptedConversationId = conversationId;
 		}
 		if (record.nativeConversationId === conversationId) {
+			this.#logIdentity(record, conversationId, held, firstProof && conversationId === expected);
 			if (firstProof && record.claudeAttachRouting?.attached !== true) this.#safeChanged(record.id);
 			return true;
 		}
@@ -7584,7 +7790,10 @@ export class InstanceManager {
 		// carried describes a conversation this row no longer runs, and carrying it
 		// over would name this row after a foreign conversation.
 		this.#withdrawNativeConversationTitle(record);
+		const previousId = record.nativeConversationId;
 		record.nativeConversationId = conversationId;
+		this.#logIdentity(record, previousId, held, false);
+		this.#logStatus(record, "identity-change");
 		this.#safeChanged(record.id);
 		return true;
 	}
@@ -11223,6 +11432,7 @@ async #ensureNativeReviewDirectoryAsync(
 		this.#noteNativeMcpLaneStarts(run);
 		for (const record of this.#records.values()) {
 			if (record.nativeStatusRun?.mcpLane?.scope?.runScope === run) {
+				this.#logStatus(record, "status-update");
 				this.#safeChanged(record.id);
 				return;
 			}
@@ -13970,6 +14180,7 @@ async #ensureNativeReviewDirectoryAsync(
 			record.activeTasks = null;
 			record.activeShells = null;
 			record.activity = [];
+			this.#logStatus(record, "shutdown");
 			this.#disposeDataListener(record);
 			if ((record.pty && !record.ptyExited) || ownsUnsettledCodexBackend(record)) {
 				// Preserve existing teardown for a live PTY or an unsettled Codex backend.
@@ -14251,7 +14462,7 @@ async #ensureNativeReviewDirectoryAsync(
 				// registration is returning; never revive its row.
 				this.#disposeDataListener(record);
 			} else if (markAlive && record.lifecycle === "starting") {
-				record.lifecycle = "alive";
+				this.#markAlive(record);
 			}
 		}
 		return true;
@@ -14293,6 +14504,7 @@ async #ensureNativeReviewDirectoryAsync(
 		const namedStartupTitle = options.backend === "codex" ? options.initialRequest?.title : undefined;
 		const preparationError = namedStartupTitle === undefined ? "launchPreparation" : "codexNamedStartup";
 		let daemonRestoreError: NativeClaudeDaemonRestoreError["reason"] | undefined;
+		let refusedOwnedProfile = false;
 		try {
 			// 1. The selected workspace is the only setup fact this row needs: an
 			// existing absolute directory, canonicalized. No provider configuration,
@@ -14511,7 +14723,10 @@ async #ensureNativeReviewDirectoryAsync(
 				throw new Error("session-host: the native CLI launch provider returned an unsupported marked Windows descriptor");
 			}
 			if (outcome.kind !== "provided") {
-				if (outcome.kind === "failed") daemonRestoreError = outcome.daemonRestoreError;
+				if (outcome.kind === "failed") {
+					daemonRestoreError = outcome.daemonRestoreError;
+					refusedOwnedProfile = outcome.refusedOwnedProfile;
+				}
 				// The typed owned-profile refusal is mapped HERE, to one fixed existing row
 				// error and nothing else: the provider's exception object, its message, the
 				// configured profile spelling, its path, and its arguments never reach the row,
@@ -14686,6 +14901,7 @@ async #ensureNativeReviewDirectoryAsync(
 					// bounded graceful owned stop rather than leaving an untracked process.
 					record.error = publicInstanceError("ptySetup");
 					record.lifecycle = "error";
+					this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
 					if (!record.exitDisposable && !record.ptyExited) {
 						try {
 							record.exitDisposable = pty.onExit((event) => this.#onPtyExit(record, event));
@@ -14724,6 +14940,7 @@ async #ensureNativeReviewDirectoryAsync(
 				this.#abandonNativeInitialPrompt(record);
 				record.error = publicInstanceError(namedStartupTitle === undefined ? "ptySetup" : preparationError);
 				record.lifecycle = "error";
+				this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
 				this.#releaseRegistration(record);
 				this.#releaseProfile(record);
 				this.#safeChanged(record.id);
@@ -14757,6 +14974,8 @@ async #ensureNativeReviewDirectoryAsync(
 			record.claudeRestoreProblem = daemonRestoreError;
 			record.error = publicInstanceError(preparationError);
 			record.lifecycle = "error";
+			this.#logLaunchFailure(record, daemonRestoreError !== undefined ? LOGGED_RESTORE_REASONS[daemonRestoreError]
+				: refusedOwnedProfile ? "unsupported" : LOGGED_ERROR_REASONS[preparationError]);
 			this.#releaseRegistration(record);
 			this.#releaseProfile(record);
 			this.#safeChanged(record.id);
@@ -14772,6 +14991,7 @@ async #ensureNativeReviewDirectoryAsync(
 		const lane = run.mcpLane;
 		const state = lane?.claudeContinuity;
 		if (lane === undefined || state === undefined || !run.activated || run.retired) return;
+		this.#logSession(record, { event: "session.attach", outcome: "started", reason: "attach" });
 		// The exact inventoried daemon job and its authenticated persisted route
 		// supply the restore boundary; attaching does not fire a fresh Claude hook.
 		this.#routeNativeHookEvent(record, run, {
@@ -14838,6 +15058,7 @@ async #ensureNativeReviewDirectoryAsync(
 				record.claudeDaemonForeground = status;
 				if (route.attached && status.busy !== null && record.claudeAttachMcpProved !== true) {
 					record.claudeAttachMcpProved = true;
+					this.#logSession(record, { event: "session.attach", outcome: "succeeded", reason: "attach" });
 					const delegate = this.#nativeMcpLane?.delegate;
 					const restore = delegate?.restoreAttachedClaude;
 					if (restore !== undefined) {
@@ -14849,6 +15070,7 @@ async #ensureNativeReviewDirectoryAsync(
 				if (record.pendingInput === null || record.pendingInput === previous?.pendingInput || (route.attached && status.pendingInput !== null)) {
 					record.pendingInput = status.pendingInput;
 				}
+				this.#logStatus(record, status.busy === null && status.pendingInput === null ? "unavailable" : "refresh");
 				this.#safeChanged(record.id);
 			},
 		}).catch(() => undefined);
@@ -14883,6 +15105,7 @@ async #ensureNativeReviewDirectoryAsync(
 				record.cloneFailure = reason;
 				record.error = cloneFailureNotice(reason);
 				record.lifecycle = "error";
+				this.#logLaunchFailure(record, LOGGED_CLONE_REASONS[reason]);
 				record.nativeCliLaunchPending = false;
 				this.#releaseRegistration(record);
 				this.#releaseProfile(record);
@@ -15124,7 +15347,7 @@ async #ensureNativeReviewDirectoryAsync(
 						// handle and never revive its row.
 						this.#disposeDataListener(record);
 					} else if (record.lifecycle === "starting") {
-						record.lifecycle = "alive";
+						this.#markAlive(record);
 					}
 				}
 			} catch {
@@ -15134,6 +15357,7 @@ async #ensureNativeReviewDirectoryAsync(
 					// an untracked running process behind an error row.
 					record.error = publicInstanceError("ptySetup");
 					record.lifecycle = "error";
+					this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
 					if (!record.exitDisposable && !record.ptyExited) {
 						try {
 							record.exitDisposable = pty.onExit((event) => this.#onPtyExit(record, event));
@@ -15166,6 +15390,7 @@ async #ensureNativeReviewDirectoryAsync(
 				// including the saved-session reservation (no child ever existed).
 				record.error = publicInstanceError("ptySetup");
 				record.lifecycle = "error";
+				this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
 				stagedStartup?.discard();
 				this.#releaseRegistration(record);
 				this.#releaseProfile(record);
@@ -15182,6 +15407,7 @@ async #ensureNativeReviewDirectoryAsync(
 			// saved-session reservation (if any) is released with it.
 			record.error = publicInstanceError("launchPreparation");
 			record.lifecycle = "error";
+			this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.launchPreparation);
 			if (record.pty === undefined) stagedStartup?.discard();
 			this.#releaseRegistration(record);
 			this.#releaseProfile(record);
@@ -15325,6 +15551,7 @@ async #ensureNativeReviewDirectoryAsync(
 		this.#releaseNativeInitialPrompt(record);
 		record.savedReservation = undefined;
 		this.#resolveExitWaiters(record);
+		this.#logExit(record);
 		this.#safeChanged(record.id);
 		// Flush the queued child bytes so the retained last frame is the
 		// complete final one before the row freezes.
@@ -15364,6 +15591,9 @@ async #ensureNativeReviewDirectoryAsync(
 		this.#closeStartupInput(record, false);
 		record.statusRevision += 1;
 		const previousKnownSessionId = record.knownNativeSessionId;
+		const previousSessionId = record.nativeSession?.sessionId;
+		const savedSessionId = record.savedReservation?.sessionId;
+		let identityLoss: ApplicationReason = "invalid";
 		record.busy = update && typeof update.busy === "boolean" ? update.busy : null;
 		record.pendingInput = update && typeof update.pendingInput === "boolean" ? update.pendingInput : null;
 		record.inputSurface = update?.inputSurface === true;
@@ -15376,6 +15606,7 @@ async #ensureNativeReviewDirectoryAsync(
 			const next = validatedNativeSession(update?.nativeSession);
 			const previous = record.lastNativeSession ?? record.nativeSession;
 			if (next === null) {
+				identityLoss = "missing";
 				record.nativeSession = null;
 				record.currentNativeSessionFile = undefined;
 				record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
@@ -15383,6 +15614,7 @@ async #ensureNativeReviewDirectoryAsync(
 				const { currentFile, ...nextSession } = next;
 				if (previous && (nextSession.epoch < previous.epoch
 					|| (nextSession.sessionId !== previous.sessionId && nextSession.epoch <= previous.epoch))) {
+					identityLoss = "stale";
 					record.nativeSession = null;
 					record.currentNativeSessionFile = undefined;
 					record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
@@ -15424,6 +15656,14 @@ async #ensureNativeReviewDirectoryAsync(
 			record.activityRefreshEpisodeOpen = false;
 		}
 		this.#noteActivityObservation(record);
+		if (record.statusRevision === 1) {
+			this.#logSession(record, { event: "session.attach", outcome: "connected", reason: "reporter" });
+		}
+		if (record.nativeSession !== null) {
+			this.#logIdentity(record, previousKnownSessionId, previousSessionId !== undefined,
+				previousKnownSessionId === undefined && record.nativeSession.sessionId === savedSessionId);
+		} else if (previousSessionId !== undefined) this.#logIdentityLoss(record, previousSessionId, identityLoss);
+		this.#logStatus(record, "reporter");
 		this.#safeChanged(record.id);
 		this.#maybeRequestFreshActivity(record, registration);
 	}
@@ -15498,6 +15738,7 @@ async #ensureNativeReviewDirectoryAsync(
 		record.activeTasks = null;
 		record.activeShells = null;
 		record.activity = [];
+		this.#logStatus(record, "activity-refresh", result.status);
 		this.#safeChanged(record.id);
 		// A dropped/timed-out automatic reply is a bounded recovery event: retry
 		// within the same per-episode attempt budget instead of waiting for a
@@ -15543,6 +15784,8 @@ async #ensureNativeReviewDirectoryAsync(
 		record.activeShells = null;
 		record.activity = [];
 		record.statusRevision += 1;
+		this.#logSession(record, { event: "session.attach", outcome: "recovered", reason: "reconnected" });
+		this.#logStatus(record, "reconnected");
 		this.#safeChanged(record.id);
 		record.activityRefreshAttempts = 0;
 		record.activityRefreshEpisodeOpen = true;
@@ -15567,9 +15810,13 @@ async #ensureNativeReviewDirectoryAsync(
 		record.activityRefreshAttempts = 0;
 		record.activityRefreshEpisodeOpen = false;
 		record.activity = [];
+		const lostSessionId = record.nativeSession?.sessionId;
 		record.nativeSession = null;
 		record.currentNativeSessionFile = undefined;
 		record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
+		this.#logSession(record, { event: "session.attach", level: "warn", outcome: "disconnected", reason: "disconnected" });
+		if (lostSessionId !== undefined) this.#logIdentityLoss(record, lostSessionId, "disconnected");
+		this.#logStatus(record, "disconnected");
 		this.#safeChanged(record.id);
 	}
 
@@ -15592,6 +15839,7 @@ async #ensureNativeReviewDirectoryAsync(
 		}
 		record.error = publicInstanceError(errorCode);
 		record.lifecycle = "error";
+		this.#logStatus(record, LOGGED_ERROR_REASONS[errorCode], "failed");
 		if (record.pty && !this.#stopping) {
 			// A fatal display error while the PTY is alive must not leave an
 			// untracked running process behind an error row: initiate a
@@ -15811,6 +16059,7 @@ async #ensureNativeReviewDirectoryAsync(
 		killMs: number,
 		alreadyRequested = false,
 	): Promise<boolean> {
+		const startedAtMs = performance.now();
 		// Register the actual-exit waiter before making any public request: a
 		// synchronous PTY exit inside shutdown() must win over its acknowledgement.
 		const graceExit = this.#waitForExit(record, graceMs);
@@ -15897,7 +16146,15 @@ async #ensureNativeReviewDirectoryAsync(
 		} catch {
 			// Contained: truthfully reported below if the child never settles.
 		}
-		return this.#waitForExit(record, killMs);
+		const exited = await this.#waitForExit(record, killMs);
+		if (!exited) {
+			this.#logSession(record, {
+				event: "session.exit", level: "error", outcome: "timeout",
+				reason: this.#stopping ? "shutdown" : record.lifecycle === "error" ? "error" : "user",
+				durationMs: performance.now() - startedAtMs,
+			});
+		}
+		return exited;
 	}
 
 	/** Bounded stopping pass over owned children, sharing any existing stop ladder. */

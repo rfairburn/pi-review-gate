@@ -2631,7 +2631,7 @@ test("#1292 a full roster is announced and leaves out inactive entries before ac
   try {
     // The ended sessions stand first, so list position alone would keep them.
     const association = { slotId: "ended-2", backend: "claude" as const, conversationId: "11111111-2222-4333-8444-555555555555", workspace: cwd };
-    mkdirSync(sessionHostStateDir(agentDir), { recursive: true });
+    mkdirSync(sessionHostStateDir(agentDir), { recursive: true, mode: 0o700 });
     assert.deepEqual(await writeNativeManagedAssociations(sessionHostStateDir(agentDir), association, { waveRoots: [], bundles: [] }), { status: "published", revision: 1 });
     const associationExists = () => existsSync(nativeManagedAssociationPath(sessionHostStateDir(agentDir), association));
     const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {

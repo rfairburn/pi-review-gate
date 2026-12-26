@@ -28,7 +28,9 @@
  *   settles every remaining waiter so nothing can hang.
  */
 
+import { randomUUID } from "node:crypto";
 import { isRecord } from "../record-guard";
+import { logApplicationEvent, type ApplicationEvent } from "../session-host/application-events";
 
 export type QuestionMode = "async" | "sync";
 
@@ -128,6 +130,11 @@ export type RegisterNoticeResult =
   | { ok: true; notice: PendingNotice }
   | { ok: false; reason: "unavailable" | "identity-mismatch" | "invalid" | "feature-disabled"; message: string };
 
+/** Timing evidence for one pending item. No question or answer text enters it. */
+type ItemEvent = Pick<ApplicationEvent, "outcome" | "reason" | "level" | "durationMs" | "waitMs"> & {
+  event: "question.open" | "question.answer" | "question.decline";
+};
+
 interface Waiter {
   resolve: (result: SyncWaitResult) => void;
   signal?: AbortSignal;
@@ -137,6 +144,8 @@ interface Waiter {
 export class UserQuestionController {
   private readonly pending = new Map<string, PendingUserInput>();
   private readonly waiters = new Map<string, Waiter>();
+  /** When each item opened. IDs restart per session, so records are the key. */
+  private readonly opened = new WeakMap<PendingUserInput, { correlationId: string; at: number }>();
   /** Prevents reentrant More details requests for the same live notice. */
   private readonly noticeDetailsInFlight = new Map<string, PendingNotice>();
   private readonly stateListeners = new Set<() => void>();
@@ -181,7 +190,7 @@ export class UserQuestionController {
       settleWaiter(waiter, { outcome: "settled" });
     }
     this.waiters.clear();
-    this.pending.clear();
+    this.abandonPending("session-changed");
     this.noticeDetailsInFlight.clear();
     this.nextId = 1;
     this.nextNoticeId = 1;
@@ -197,7 +206,7 @@ export class UserQuestionController {
       settleWaiter(waiter, { outcome: "settled" });
     }
     this.waiters.clear();
-    this.pending.clear();
+    this.abandonPending("shutdown");
     this.noticeDetailsInFlight.clear();
     this.currentIdentity = undefined;
     this.notifyState();
@@ -274,6 +283,7 @@ export class UserQuestionController {
       sessionIdentity: this.currentIdentity,
     };
     this.pending.set(id, record);
+    this.open(record);
     this.notifyState();
     return { ok: true, question: record };
   }
@@ -324,6 +334,7 @@ export class UserQuestionController {
     };
     this.nextNoticeId += 1;
     this.pending.set(notice.id, notice);
+    this.open(notice);
     this.notifyState();
     return { ok: true, notice };
   }
@@ -369,12 +380,15 @@ export class UserQuestionController {
       if (!waiter) {
         // No waiting tool call can receive this answer (the wait was
         // interrupted before it could settle). Never claim delivery.
+        this.log(record, { event: "question.answer", outcome: "rejected", reason: "no-target", level: "warn", waitMs: this.waited(record) });
         return { status: "rejected", empty: this.pending.size === 0 };
       }
+      this.log(record, { event: "question.answer", outcome: "delivered", reason: "answer", waitMs: this.waited(record) });
       settleWaiter(waiter, { outcome: "answered", answer, wasChoice });
       this.waiters.delete(id);
       return { status: "delivered", empty: this.pending.size === 0 };
     }
+    this.log(record, { event: "question.answer", outcome: "accepted", reason: "answer", waitMs: this.waited(record) });
     void this.deliverAsyncAnswer(record, answer, source);
     return { status: "delivered", empty: this.pending.size === 0 };
   }
@@ -390,6 +404,7 @@ export class UserQuestionController {
       return { status: "rejected", empty: this.pending.size === 0 };
     }
     this.remove(id);
+    this.log(record, { event: "question.decline", outcome: "declined", reason: "decline", waitMs: this.waited(record) });
     if (record.mode === "sync") {
       const waiter = this.waiters.get(id);
       if (waiter) {
@@ -405,6 +420,7 @@ export class UserQuestionController {
     const record = this.pending.get(id);
     if (!record || !isPendingNotice(record) || !this.belongsToCurrentSession(record)) return false;
     this.remove(id);
+    this.log(record, { event: "question.decline", outcome: "removed", reason: "notice", waitMs: this.waited(record) });
     return true;
   }
 
@@ -427,17 +443,24 @@ export class UserQuestionController {
 
     const epoch = this.sessionEpoch;
     this.noticeDetailsInFlight.set(id, record);
+    let requestedAt: number | undefined;
+    let delivery: Pick<ItemEvent, "outcome" | "reason" | "level"> = { outcome: "stale", reason: "session-changed", level: "warn" };
     try {
       const message = formatNoticeDetailsDelivery(record);
       // Consume as soon as this exact live selection is accepted. Even a
       // missing host sender or a failing idle probe must not resurrect it.
       if (!this.remove(id, record)) return false;
+      requestedAt = performance.now();
+      this.log(record, { event: "question.answer", outcome: "accepted", reason: "notice", waitMs: this.waited(record) });
       if (this.sessionEpoch !== epoch || this.currentIdentity !== record.sessionIdentity
         || this.pending.has(id) || !this.isSessionBound(record.sessionIdentity)) return false;
 
       const host = this.deps.pi as Partial<QuestionMessageHost> | undefined;
       const send = isRecord(host) ? host.sendUserMessage : undefined;
-      if (typeof send !== "function") return false;
+      if (typeof send !== "function") {
+        delivery = { outcome: "unavailable", reason: "sender-unavailable", level: "warn" };
+        return false;
+      }
       if (this.sessionEpoch !== epoch || this.currentIdentity !== record.sessionIdentity
         || this.pending.has(id) || !this.isSessionBound(record.sessionIdentity)) return false;
 
@@ -450,10 +473,15 @@ export class UserQuestionController {
       } else {
         await send.call(host, message);
       }
+      delivery = { outcome: "sent", reason: "notice" };
       return true;
     } catch {
+      delivery = { outcome: "failed", reason: "delivery-failed", level: "warn" };
       return false;
     } finally {
+      if (requestedAt !== undefined) {
+        this.log(record, { event: "question.answer", ...delivery, durationMs: performance.now() - requestedAt });
+      }
       if (this.noticeDetailsInFlight.get(id) === record) this.noticeDetailsInFlight.delete(id);
     }
   }
@@ -481,6 +509,7 @@ export class UserQuestionController {
           // the list and panel cannot present a dead [waiting] row whose
           // answer could never reach the model.
           this.remove(id);
+          this.logInterrupted(record);
           settleWaiter(waiter, { outcome: "interrupted" });
           return;
         }
@@ -488,6 +517,7 @@ export class UserQuestionController {
         waiter.onAbort = () => {
           this.waiters.delete(id);
           this.remove(id);
+          this.logInterrupted(record);
           settleWaiter(waiter, { outcome: "interrupted" });
         };
         signal.addEventListener("abort", waiter.onAbort, { once: true });
@@ -498,6 +528,36 @@ export class UserQuestionController {
   // ------------------------------------------------------------------
   // Internals
   // ------------------------------------------------------------------
+
+  private open(record: PendingUserInput): void {
+    this.opened.set(record, { correlationId: randomUUID(), at: performance.now() });
+    this.log(record, { event: "question.open", reason: isPendingNotice(record) ? "notice" : "question" });
+  }
+
+  private waited(record: PendingUserInput): number | undefined {
+    const at = this.opened.get(record)?.at;
+    return at === undefined ? undefined : performance.now() - at;
+  }
+
+  private log(record: PendingUserInput, event: ItemEvent): void {
+    logApplicationEvent({
+      backend: "pi", conversationId: conversationIdOf(record.sessionIdentity),
+      correlationId: this.opened.get(record)?.correlationId, parentId: record.toolCallId,
+      kind: isPendingNotice(record) ? "attention" : "input", ...event,
+    });
+  }
+
+  /** The wait ended without the user acting, which is not a decline. */
+  private logInterrupted(record: PendingUserInput): void {
+    this.log(record, { event: "question.answer", outcome: "aborted", reason: "interrupted", waitMs: this.waited(record) });
+  }
+
+  private abandonPending(reason: "session-changed" | "shutdown"): void {
+    for (const record of this.pending.values()) {
+      this.log(record, { event: "question.answer", outcome: "cancelled", reason, waitMs: this.waited(record) });
+    }
+    this.pending.clear();
+  }
 
   private belongsToCurrentSession(record: PendingUserInput): boolean {
     return this.currentIdentity !== undefined && record.sessionIdentity === this.currentIdentity;
@@ -530,24 +590,37 @@ export class UserQuestionController {
   ): void {
     const host = this.deps.pi as Partial<QuestionMessageHost> | undefined;
     const send = isRecord(host) ? host.sendUserMessage : undefined;
-    if (typeof send !== "function") return;
+    if (typeof send !== "function") {
+      this.log(record, { event: "question.answer", outcome: "unavailable", reason: "sender-unavailable", level: "warn" });
+      return;
+    }
     // Recheck identity at delivery time: the send must reach the session that
     // asked the question, never a session the user switched to meanwhile.
-    if (!this.belongsToCurrentSession(record)) return;
+    if (!this.belongsToCurrentSession(record)) {
+      this.log(record, { event: "question.answer", outcome: "stale", reason: "session-changed", level: "warn" });
+      return;
+    }
+    const startedAt = performance.now();
     const message = formatAnswerDelivery(record.question, answer);
     void (async () => {
+      let sent = false;
       try {
         const idle = source?.isIdle ? source.isIdle() : true;
         if (!idle) {
           // Ordinary non-interrupting steering while busy; never an abort.
           await send(message, { deliverAs: "steer" });
+          sent = true;
           return;
         }
         // Idle: the supported normal delivery path (immediate send, new turn).
         await send(message);
+        sent = true;
       } catch {
         // Delivery failure is reported by the host's own error surface; the
         // question is already out of the pending set and nothing is retried.
+      } finally {
+        this.log(record, { event: "question.answer", durationMs: performance.now() - startedAt,
+          ...(sent ? { outcome: "sent", reason: "answer" } : { outcome: "failed", reason: "delivery-failed", level: "warn" }) });
       }
     })();
   }
@@ -597,6 +670,17 @@ function unavailableMessage(): string {
 
 function isObjectIdentity(value: unknown): value is object {
   return typeof value === "object" && value !== null;
+}
+
+/** Pi's own session ID, read only as a join key. A stale host may throw. */
+function conversationIdOf(identity: object): string | undefined {
+  try {
+    const { getSessionId } = identity as { getSessionId?: unknown };
+    const id: unknown = typeof getSessionId === "function" ? getSessionId.call(identity) : undefined;
+    return typeof id === "string" ? id : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function isPendingNotice(record: PendingUserInput): record is PendingNotice {

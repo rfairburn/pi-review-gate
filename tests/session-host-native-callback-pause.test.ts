@@ -21,6 +21,7 @@ import test from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 
 import type { ManagedNativeEvent } from "../src/execution/wake-delivery";
+import { observeApplicationEvents, type ObservedEvent } from "../src/session-host/application-events";
 import {
   InstanceManager,
   type CreateInstanceOptions,
@@ -413,6 +414,10 @@ async function codexFixture(t: Hooks) {
   // The production lane over a synthetic owner that only answers Inspect.
   const endpoints = new Map<string, NativeMcpToolEndpoint>();
   const reports: NativeCallbackDeliveryHealthReport[] = [];
+  const callbacks: ObservedEvent[] = [];
+  t.after(observeApplicationEvents(event => {
+    if (event.event.startsWith("callback.")) callbacks.push(event);
+  }));
   let sink: ((event: ManagedNativeEvent) => void | Promise<void>) | undefined;
   let manager: InstanceManager | undefined;
   let lane: NativeManagedHostLane | undefined;
@@ -579,7 +584,7 @@ async function codexFixture(t: Hooks) {
   const send = sink;
 
   return {
-    manager: owned, id, app, tui, reports, startTurn, endTurn, inspect, facts,
+    manager: owned, id, app, tui, reports, callbacks, startTurn, endTurn, inspect, facts,
     /** Press Esc: the TUI's own interrupt request, then the provider's interrupted terminal. */
     interrupt: async (id?: string) => {
       await rpc("turn/interrupt", { threadId: THREAD, turnId: `turn-${turn}` }, id);
@@ -620,6 +625,16 @@ test("#1060 Codex fixture: two results missed after Esc show a pause, continuing
   assert.equal(codex.reports.at(-1)!.kind, "restored");
   await quiet();
   assert.deepEqual(codex.writes(), [], "continuing replays neither missed result");
+  const episode = codex.callbacks.filter(event => event.event === "callback.recovery");
+  assert.deepEqual(episode.map(event => [event.previous, event.current, event.outcome, event.reason, event.level]), [
+    ["connected", "paused", "paused", "user-interrupted", "info"],
+    ["paused", "connected", "recovered", "recovery", "info"],
+  ]);
+  assert.ok(episode[0].correlationId);
+  assert.equal(episode[0].correlationId, episode[1].correlationId);
+  assert.equal(episode[1].missed, 2);
+  assert.deepEqual(codex.callbacks.filter(event => event.event === "callback.missed").map(event => event.reason),
+    ["user-interrupted", "user-interrupted"]);
 
   const [result, notice, ...rest] = await codex.inspect();
   assert.equal(result, "inspected");
@@ -645,6 +660,8 @@ test("#1060 Codex fixture: a stop nobody proved the user asked for stays an outa
   assert.equal(codex.loss(), "stop-unknown");
   await assert.rejects(codex.deliver("missed"), /no current verified callback sender/);
   assert.deepEqual(codex.card(), { state: "degraded", undelivered: 1 });
+  assert.deepEqual(codex.callbacks.filter(event => event.event === "callback.recovery" && event.current !== "connected")
+    .map(event => [event.current, event.reason]), [["disconnected", "turn-interrupted"], ["disconnected", "stop-unknown"]]);
   assert.deepEqual(codex.writes(), []);
 });
 
@@ -685,6 +702,10 @@ test("#1060 Codex fixture: a sender that is really gone is an outage, also when 
   const last = codex.reports.slice(-2);
   assert.deepEqual(last.map((report) => report.kind), ["degraded", "undelivered"]);
   assert.deepEqual(last.map(nativeCallbackDeliveryStateOf), [{ state: "degraded", undelivered: 1 }, { state: "degraded", undelivered: 2 }]);
+  const episode = codex.callbacks.filter(event => event.event === "callback.recovery");
+  assert.deepEqual(episode.map(event => [event.previous, event.current]), [["connected", "paused"], ["paused", "disconnected"]]);
+  assert.equal(episode[1].missed, 1);
+  assert.equal(episode[0].correlationId, episode[1].correlationId);
   assert.deepEqual(codex.writes(), []);
 });
 
@@ -699,6 +720,8 @@ test("#1060 Codex fixture: Esc while a callback is connecting is the same pause 
   open();
   await attempt;
   assert.deepEqual(codex.card(), { state: "paused", undelivered: 1 });
+  assert.deepEqual(codex.callbacks.filter(event => event.event === "callback.missed")
+    .map(event => [event.outcome, event.reason]), [["missed", "user-interrupted"]]);
   assert.deepEqual(codex.writes(), []);
   await codex.startTurn();
   await waitFor(() => codex.card() === undefined, 4000);

@@ -11,6 +11,7 @@ import { constants as fsConstants, type BigIntStats } from "node:fs";
 import { lstat, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
+import { TextDecoder } from "node:util";
 
 import { ensureHostStateDir } from "./roster-store";
 import type {
@@ -66,6 +67,8 @@ export interface PrivateRotatingJsonlWriterOptions {
 	readonly reconcileOnOpen?: boolean;
 	/** Application rotation also enumerates and prunes excess owned segments. */
 	readonly pruneExcessOnRotation?: boolean;
+	/** Application logs only: repair an interrupted final record when reopening. */
+	readonly repairInterruptedTail?: boolean;
 }
 
 /** Truthful settlement outcome shared by terminal and application writers. */
@@ -123,9 +126,13 @@ interface NumberedSegment {
 	readonly index: number;
 }
 
+type InterruptedTailRepair =
+	| { readonly kind: "truncate"; readonly truncateSize: number }
+	| { readonly kind: "newline" };
+
 /**
- * One active descriptor and one bounded asynchronous queue. No record body is
- * inspected here: producers are responsible for the operational-only schema.
+ * One active descriptor and one bounded asynchronous queue. Tail repair checks
+ * JSON syntax only; producers are responsible for the operational-only schema.
  */
 export class PrivateRotatingJsonlWriter {
 	private readonly options: PrivateRotatingJsonlWriterOptions;
@@ -463,10 +470,43 @@ export class PrivateRotatingJsonlWriter {
 				if (stats.size === 0n || !(await this.recognizedHead(handle))) {
 					throw new LogFailure("unrecognized-log-file");
 				}
+				const tailRepair = this.options.repairInterruptedTail === true
+					? await this.inspectInterruptedTail(handle, stats.size)
+					: undefined;
 				if (this.options.reconcileOnOpen === true) await this.reconcileRetention(path);
+				let activeSize = Number(stats.size);
+				if (tailRepair?.kind === "truncate") {
+					// Windows append handles lack FILE_WRITE_DATA, which truncation needs.
+					let repair: FileHandle;
+					try {
+						repair = await open(path, fsConstants.O_RDWR
+							| (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+					} catch {
+						throw new LogFailure("open-failed");
+					}
+					try {
+						await this.assertActivePathAndDescriptor(path, repair, stats);
+						await repair.truncate(tailRepair.truncateSize);
+					} catch (error) {
+						throw error instanceof LogFailure ? error : new LogFailure("write-failed");
+					} finally {
+						try { await repair.close(); } catch { /* the append handle remains authoritative */ }
+					}
+					activeSize = tailRepair.truncateSize;
+				} else if (tailRepair?.kind === "newline" && activeSize < this.maxFileBytes) {
+					// A full file rotates unchanged before writeRecord appends anything.
+					await this.assertActivePathAndDescriptor(path, handle, stats);
+					try {
+						const { bytesWritten } = await handle.write(Buffer.from("\n"), 0, 1);
+						if (bytesWritten !== 1) throw new Error("no progress");
+					} catch {
+						throw new LogFailure("write-failed");
+					}
+					activeSize += 1;
+				}
 				this.handle = handle;
 				this.activeIdentity = { dev: stats.dev, ino: stats.ino };
-				this.activeSize = Number(stats.size);
+				this.activeSize = activeSize;
 			} catch (error) {
 				try { await handle.close(); } catch { /* preserve the refusal */ }
 				throw error instanceof LogFailure ? error : new LogFailure("open-failed");
@@ -505,6 +545,89 @@ export class PrivateRotatingJsonlWriter {
 			return buffer.subarray(0, bytesRead).toString("utf8").startsWith(prefix);
 		} catch {
 			return false;
+		}
+	}
+
+	private async readAt(handle: FileHandle, buffer: Buffer, position: number): Promise<number> {
+		let total = 0;
+		while (total < buffer.length) {
+			const { bytesRead } = await handle.read(buffer, total, buffer.length - total, position + total);
+			if (bytesRead <= 0) break;
+			total += bytesRead;
+		}
+		return total;
+	}
+
+	/**
+	 * Inspect only the bounded tail needed for one writer record. A newline
+	 * terminates intact history. Without one, valid JSON is preserved and gets
+	 * its missing separator; an invalid unterminated fragment is the only thing
+	 * eligible for truncation. If the bound cannot cover that fragment, refuse
+	 * rather than guessing at a record boundary.
+	 */
+	private async inspectInterruptedTail(handle: FileHandle, size: bigint): Promise<InterruptedTailRepair | undefined> {
+		if (size <= 0n || size > BigInt(Number.MAX_SAFE_INTEGER)) throw new LogFailure("open-failed");
+		const fileSize = Number(size);
+		const lastByte = Buffer.allocUnsafe(1);
+		if (await this.readAt(handle, lastByte, fileSize - 1) !== 1) throw new LogFailure("open-failed");
+		if (lastByte[0] === 0x0a) return undefined;
+
+		// maxLineBytes includes the writer's newline, so one additional byte
+		// also lets us see the preceding record boundary for a maximal tail.
+		const tailBound = this.maxLineBytes === Number.MAX_SAFE_INTEGER
+			? Number.MAX_SAFE_INTEGER
+			: this.maxLineBytes + 1;
+		const windowBytes = Math.min(fileSize, tailBound);
+		const windowStart = fileSize - windowBytes;
+		const buffer = Buffer.allocUnsafe(windowBytes);
+		if (await this.readAt(handle, buffer, windowStart) !== windowBytes) {
+			throw new LogFailure("open-failed");
+		}
+		const lastNewline = buffer.lastIndexOf(0x0a);
+		let fragmentStart: number;
+		let fragment: Buffer;
+		if (lastNewline < 0) {
+			if (windowStart !== 0) throw new LogFailure("open-failed");
+			fragmentStart = 0;
+			fragment = buffer;
+		} else {
+			fragmentStart = windowStart + lastNewline + 1;
+			fragment = buffer.subarray(lastNewline + 1);
+		}
+
+		let text: string;
+		try {
+			text = new TextDecoder("utf-8", { fatal: true }).decode(fragment);
+		} catch {
+			return { kind: "truncate", truncateSize: fragmentStart };
+		}
+		try {
+			JSON.parse(text);
+			return { kind: "newline" };
+		} catch {
+			return { kind: "truncate", truncateSize: fragmentStart };
+		}
+	}
+
+	/** The path and the already verified descriptor must still be the same file. */
+	private async assertActivePathAndDescriptor(path: string, handle: FileHandle, initial: BigIntStats): Promise<void> {
+		let pathStats: BigIntStats;
+		let descriptorStats: BigIntStats;
+		try {
+			pathStats = await lstat(path, { bigint: true });
+			descriptorStats = await handle.stat({ bigint: true });
+		} catch {
+			throw new LogFailure("unsafe-log-path");
+		}
+		if (!safeFileStats(pathStats) || !privateFileMode(pathStats)
+			|| !safeFileStats(descriptorStats) || !privateFileMode(descriptorStats)
+			|| pathStats.dev !== initial.dev || pathStats.ino !== initial.ino
+			|| descriptorStats.dev !== initial.dev || descriptorStats.ino !== initial.ino
+			|| pathStats.dev !== descriptorStats.dev || pathStats.ino !== descriptorStats.ino) {
+			throw new LogFailure("unsafe-log-path");
+		}
+		if (pathStats.size !== descriptorStats.size || descriptorStats.size !== initial.size) {
+			throw new LogFailure("unrecognized-log-file");
 		}
 	}
 

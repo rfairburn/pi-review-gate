@@ -304,6 +304,8 @@ export class ApplicationLogWriter {
 			onStatus: options.onStatus,
 			reconcileOnOpen: true,
 			pruneExcessOnRotation: true,
+			// Only application logs repair an interrupted final record.
+			repairInterruptedTail: true,
 			header: (segment) => ({ event: "host-run", level: "info", segment }),
 			dropped: (count) => ({ event: "dropped", level: "warn", count, reason: "writer-backlog" }),
 			closeRecord: (totals) => ({

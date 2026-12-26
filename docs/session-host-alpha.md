@@ -400,6 +400,14 @@ Changing these settings does not change the separate terminal diagnostic log.
 Before a line would exceed the file budget, the active file rotates to `.1`,
 the previous `.1` to `.2`, and so on, losing the oldest segment first. By
 default this retains up to about 50 MiB per host, not a fixed number of days.
+Lowering `files` prunes excess segments on the next write. Turning logging
+off leaves existing files in place.
+
+After an interrupted write, the writer checks the end of a recognized active
+log before appending. It preserves complete records, including a final JSON
+value missing only its newline, and drops a torn final fragment. This does
+not repair earlier corruption or change the host's directory ownership checks.
+
 All levels use operational metadata only. Names, paths, raw prompts, answers,
 conversation text, credentials, tool contents and free-form errors do not
 belong in this log. Identifiers are opaque: compare them for equality rather

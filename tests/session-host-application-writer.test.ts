@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -64,6 +65,15 @@ function writer(dir: string, retainedFiles = 3): ApplicationLogWriter {
 		maxFileBytes: SMALL_FILE_BYTES,
 		maxLineBytes: SMALL_LINE_BYTES,
 		retainedFiles,
+		now: () => 0,
+	});
+}
+
+function roomyWriter(dir: string): ApplicationLogWriter {
+	return new ApplicationLogWriter({
+		agentDir: dir,
+		maxFileBytes: APPLICATION_LOG_MAX_FILE_BYTES,
+		maxLineBytes: SMALL_LINE_BYTES,
 		now: () => 0,
 	});
 }
@@ -357,6 +367,174 @@ test("a very large retention count does not drive a config-sized rotation loop",
 		await assertClosed(log);
 		assert.ok(applicationNames(dir).length >= 1);
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("application restart removes only a torn final fragment", async () => {
+	const dir = agentDir();
+	try {
+		const seed = roomyWriter(dir);
+		appendMany(seed, 2, 1);
+		await assertClosed(seed);
+		const path = ApplicationLogWriter.pathFor(dir);
+		const intact = readFileSync(path, "utf8");
+		const torn = `{"schema":${JSON.stringify(APPLICATION_LOG_SCHEMA)},"event":"host.start"`;
+		writeFileSync(path, `${intact}${torn}`);
+
+		const restarted = roomyWriter(dir);
+		restarted.appendEvent(event(3));
+		await assertClosed(restarted);
+		const raw = readFileSync(path, "utf8");
+		assert.ok(raw.startsWith(intact), "all intact bytes remain before restart evidence");
+		assert.equal(raw.includes(torn), false, "only the incomplete fragment is removed");
+		const entries = lines(path);
+		assert.deepEqual(entries.filter((entry) => entry.event === "lifecycle").map((entry) => entry.sequence), [1, 2, 3]);
+		assert.ok(entries.filter((entry) => entry.event === "host-run").length >= 2);
+		assert.ok(raw.endsWith("\n"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("application restart preserves valid final JSON missing only its newline", async () => {
+	const dir = agentDir();
+	try {
+		const seed = roomyWriter(dir);
+		seed.appendEvent(event(1));
+		await assertClosed(seed);
+		const path = ApplicationLogWriter.pathFor(dir);
+		const intact = readFileSync(path, "utf8");
+		assert.ok(intact.endsWith("\n"));
+		const unterminated = intact.slice(0, -1);
+		writeFileSync(path, unterminated);
+
+		const restarted = roomyWriter(dir);
+		restarted.appendEvent(event(2));
+		await assertClosed(restarted);
+		const raw = readFileSync(path, "utf8");
+		assert.ok(raw.startsWith(`${unterminated}\n`), "the valid record and its separator are retained");
+		const entries = lines(path);
+		assert.deepEqual(entries.filter((entry) => entry.event === "lifecycle").map((entry) => entry.sequence), [1, 2]);
+		assert.ok(entries.filter((entry) => entry.event === "host-run-end").length >= 2);
+		assert.ok(raw.endsWith("\n"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a full application segment missing only its newline rotates unchanged", async () => {
+	const dir = agentDir();
+	try {
+		const seed = writer(dir);
+		seed.appendEvent(event(1));
+		await assertClosed(seed);
+		const path = ApplicationLogWriter.pathFor(dir);
+		const intact = readFileSync(path, "utf8").trimEnd();
+		const full = intact.replace(/\n(?=[^\n]+$)/, `${" ".repeat(SMALL_FILE_BYTES - Buffer.byteLength(intact))}\n`);
+		assert.equal(Buffer.byteLength(full), SMALL_FILE_BYTES);
+		writeFileSync(path, full);
+		const restarted = writer(dir);
+		restarted.appendEvent(event(2));
+		await assertClosed(restarted);
+		assert.equal(readFileSync(`${path}.1`, "utf8"), full);
+		assert.ok(lines(`${path}.1`).some((entry) => entry.sequence === 1));
+		assert.ok(lines(path).some((entry) => entry.sequence === 2));
+		assert.ok(lstatSync(path).size <= SMALL_FILE_BYTES);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("application tail repair stays parseable and bounded through rotation", async () => {
+	const dir = agentDir();
+	try {
+		const seed = writer(dir, 3);
+		appendMany(seed, 30);
+		await assertClosed(seed);
+		const active = ApplicationLogWriter.pathFor(dir);
+		const torn = `{"schema":${JSON.stringify(APPLICATION_LOG_SCHEMA)},"event":"host.start"`;
+		writeFileSync(active, `${readFileSync(active, "utf8")}${torn}`);
+
+		const restarted = writer(dir, 3);
+		appendMany(restarted, 80, 1000);
+		await assertClosed(restarted);
+		const names = applicationNames(dir);
+		assert.ok(names.length > 1 && names.length <= 3, "retention remains bounded");
+		const sequences: number[] = [];
+		for (const name of [...names].reverse()) {
+			const path = join(stateDir(dir), name);
+			assert.ok(lstatSync(path).size <= SMALL_FILE_BYTES, `${name} stays within its bound`);
+			const raw = readFileSync(path, "utf8");
+			assert.equal(raw.includes(torn), false);
+			for (const entry of lines(path)) {
+				if (entry.event === "lifecycle") sequences.push(entry.sequence as number);
+			}
+		}
+		assert.deepEqual(sequences, [...sequences].sort((a, b) => a - b), "oldest segment is read first");
+		assert.ok(sequences.some((sequence) => sequence >= 1000), "restart records survive rotation");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("application restart does not repair an unrecognized active file", async () => {
+	const dir = agentDir();
+	try {
+		mkdirSync(stateDir(dir), { mode: 0o700 });
+		const path = ApplicationLogWriter.pathFor(dir);
+		const foreign = `{"schema":"foreign","event":"host.start"`;
+		writeFileSync(path, foreign, { mode: 0o600 });
+		const log = writer(dir, 3);
+		log.appendEvent(event(1));
+		assert.deepEqual(await log.close(), {
+			settled: true,
+			flushed: false,
+			status: "failed",
+			failure: "unrecognized-log-file",
+		});
+		assert.equal(readFileSync(path, "utf8"), foreign);
+		assert.deepEqual(applicationNames(dir), [APPLICATION_LOG_FILENAME]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("application tail repair preserves private-file checks", async () => {
+	const dir = agentDir();
+	const path = ApplicationLogWriter.pathFor(dir);
+	let madeAccessible = false;
+	try {
+		const seed = roomyWriter(dir);
+		seed.appendEvent(event(1));
+		await assertClosed(seed);
+		const torn = `{"schema":${JSON.stringify(APPLICATION_LOG_SCHEMA)},"event":"host.start"`;
+		writeFileSync(path, `${readFileSync(path, "utf8")}${torn}`);
+		if (process.platform !== "win32") {
+			chmodSync(path, 0o644);
+			madeAccessible = true;
+		}
+		const before = readFileSync(path, "utf8");
+		const restarted = roomyWriter(dir);
+		restarted.appendEvent(event(2));
+		const closed = await restarted.close();
+		if (process.platform === "win32") {
+			// Windows uses its ACL boundary rather than POSIX mode bits; still run
+			// the recognized restart path instead of skipping this test there.
+			assert.deepEqual(closed, { settled: true, flushed: true, status: "ok" });
+			assert.ok(lines(path).some((entry) => entry.sequence === 2));
+		} else {
+			assert.deepEqual(closed, {
+				settled: true,
+				flushed: false,
+				status: "failed",
+				failure: "unsafe-log-path",
+			});
+			assert.equal(readFileSync(path, "utf8"), before);
+			assert.equal(lstatSync(path).mode & 0o777, 0o644);
+		}
+	} finally {
+		if (madeAccessible) chmodSync(path, 0o600);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

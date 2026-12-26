@@ -18,8 +18,8 @@ import { readDetachedWorktreeFacts } from "./worktree-facts";
 export interface CandidateReviewPatch {
   /** Deterministic list of changed paths (NUL-safe Git output). */
   changedPaths: string[];
-  /** Git's status for each changed path; present only when requested. */
-  changedFiles?: Array<{ path: string; status: "added" | "modified" | "deleted" }>;
+  /** Git's status and binary detection for each changed path; present only when requested. */
+  changedFiles?: Array<{ path: string; status: "added" | "modified" | "deleted"; binary: boolean }>;
   /** The review patch text (may be truncated). */
   patch: string;
   /** Whether the patch was truncated due to maxPatchBytes. */
@@ -949,7 +949,7 @@ export async function buildCandidateReviewPatch(
   baseCommit: string,
   candidateCommit: string,
   maxPatchBytes: number,
-  options: { timeoutMs?: number; signal?: AbortSignal; includeStatus?: boolean } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal; includeFiles?: boolean } = {},
 ): Promise<CandidateReviewPatch> {
   if (!Number.isInteger(maxPatchBytes) || maxPatchBytes < 0) {
     throw new Error(`Invalid maxPatchBytes: ${maxPatchBytes}. Must be a finite non-negative integer.`);
@@ -979,9 +979,32 @@ export async function buildCandidateReviewPatch(
   return withReviewEvidenceDeadline(
     options.timeoutMs,
     options.signal,
-    (signal) => acquireCandidateReviewPatch(repoPath, baseCommit, candidateCommit, maxPatchBytes, signal, options.includeStatus === true),
+    (signal) => acquireCandidateReviewPatch(repoPath, baseCommit, candidateCommit, maxPatchBytes, signal, options.includeFiles === true),
     (timeout) => new CandidateReviewPatchAcquisitionFailure("candidate_review_patch", "capture_timeout", timeout),
   );
+}
+
+/**
+ * Parse `git diff --raw --numstat -z --no-renames`: every raw record
+ * (":<modes> <ids> <status>" NUL path) comes first, then one
+ * "<added>\t<deleted>\t<path>" record per path, with "-" counts for binary.
+ */
+function parseChangedFiles(output: string): NonNullable<CandidateReviewPatch["changedFiles"]> {
+  const fields = output.split("\0").filter(Boolean);
+  const files = new Map<string, NonNullable<CandidateReviewPatch["changedFiles"]>[number]>();
+  let index = 0;
+  for (; fields[index]?.startsWith(":"); index += 2) {
+    const status = fields[index]!.slice(fields[index]!.lastIndexOf(" ") + 1);
+    const path = fields[index + 1];
+    if (path === undefined) throw new Error("git diff returned a changed-file record without its path.");
+    files.set(path, { path, status: status === "A" ? "added" : status === "D" ? "deleted" : "modified", binary: false });
+  }
+  for (; index < fields.length; index++) {
+    const binary = /^-\t-\t([\s\S]+)$/.exec(fields[index]!);
+    const file = binary ? files.get(binary[1]!) : undefined;
+    if (file) file.binary = true;
+  }
+  return [...files.values()];
 }
 
 async function acquireCandidateReviewPatch(
@@ -990,12 +1013,12 @@ async function acquireCandidateReviewPatch(
   candidateCommit: string,
   maxPatchBytes: number,
   signal: AbortSignal,
-  includeStatus: boolean,
+  includeFiles: boolean,
 ): Promise<CandidateReviewPatch> {
   // Obtain deterministic changed paths with NUL-safe Git output.
   // Use --no-renames to match the review patch behavior.
-  const listChanges = (format: "--name-only" | "--name-status"): Promise<string> => gitOutBuffer(
-    ["diff", format, "-z", "--no-renames", baseCommit, candidateCommit],
+  const listed = await gitOutBuffer(
+    ["diff", ...(includeFiles ? ["--raw", "--numstat"] : ["--name-only"]), "-z", "--no-renames", baseCommit, candidateCommit],
     repoPath,
     signal,
   ).catch((error: unknown) => {
@@ -1010,23 +1033,9 @@ async function acquireCandidateReviewPatch(
     }
     throw error;
   });
-  const changedPaths = (await listChanges("--name-only"))
-    .split("\0")
-    .filter(Boolean)
-    .sort();
+  const changedFiles = includeFiles ? parseChangedFiles(listed) : undefined;
+  const changedPaths = (changedFiles?.map((file) => file.path) ?? listed.split("\0").filter(Boolean)).sort();
   checkReviewCaptureSignal(signal);
-  let changedFiles: CandidateReviewPatch["changedFiles"];
-  if (includeStatus) {
-    // `--name-status -z` alternates status and path; without renames, every
-    // status other than A and D (M, T) modifies an existing path.
-    const fields = (await listChanges("--name-status")).split("\0");
-    changedFiles = [];
-    for (let index = 0; index + 1 < fields.length; index += 2) {
-      const status = fields[index];
-      changedFiles.push({ path: fields[index + 1]!, status: status === "A" ? "added" : status === "D" ? "deleted" : "modified" });
-    }
-    checkReviewCaptureSignal(signal);
-  }
 
   // Build the diff using a streaming collector that bounds the retained patch
   // to maxPatchBytes while counting total bytes (avoids materializing large diffs).

@@ -341,7 +341,7 @@ export async function buildReviewTransmission(
  * definition, workspace disclosure, and the hard candidate workspace-validity
  * criterion for the reviewer (subtask review only).
  */
-export function buildReviewRequest(task: WaveWorkerTask, toolOnly: boolean): string {
+export function buildReviewRequest(task: WaveWorkerTask, toolOnly: boolean, exactPatchOnly = false): string {
   const lines = [
     "Review the candidate changes against the following bounded task:",
     "",
@@ -370,8 +370,11 @@ export function buildReviewRequest(task: WaveWorkerTask, toolOnly: boolean): str
   lines.push(
     "",
     "Workspace snapshot disclosure:",
-    "The isolated snapshot contains tracked files and non-ignored untracked files.",
-    "Git-ignored files are not present in this snapshot.",
+    ...(exactPatchOnly
+      ? ["No workspace snapshot from before execution exists. The candidate commit contains tracked files and non-ignored untracked files.",
+        "Git-ignored files are not present in the candidate commit or its patch."]
+      : ["The isolated snapshot contains tracked files and non-ignored untracked files.",
+        "Git-ignored files are not present in this snapshot."]),
     "",
     "Candidate workspace validity (hard criterion):",
     "Durability invariant: a task without a verified candidate cannot be reviewed or landed; this is separate from the review evidence method.",
@@ -492,12 +495,12 @@ async function runCandidateReview(
     try {
       const patch = await buildCandidateReviewPatch(
         capture.repositoryPath, capture.baseCommit, candidate.commitSha, maxPatchBytes,
-        { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal, includeStatus: baseSnapshotFailure !== undefined },
+        { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal, includeFiles: baseSnapshotFailure !== undefined },
       );
       exactChange = { changedPaths: patch.changedPaths, patch: patch.patch, truncated: patch.truncated, omitted: patch.omitted };
       if (baseSnapshotFailure) {
         exactChangeOnly = {
-          changes: (patch.changedFiles ?? []).map((change) => ({ ...change, binary: false, oversized: false, diffOmittedReason: "content_not_captured_see_candidate_patch" })),
+          changes: (patch.changedFiles ?? []).map((change) => ({ ...change, oversized: false, diffOmittedReason: "content_not_captured_see_candidate_patch" })),
           notice: `${missingSnapshotNotice(baseSnapshotFailure)} The exact patch from the wave base commit to the candidate commit is supplied${patch.truncated ? ", truncated at the configured size limit" : ""}. No workspace snapshot comparison is available, so changes that are not in the candidate commit, such as Git-ignored files, are visible only through retained tool observations.`,
         };
       }
@@ -541,10 +544,15 @@ async function runCandidateReview(
   // Evidence is acquired, or the fallback candidate is re-verified: only now
   // does this attempt become a numbered review cycle (#803).
   onReviewReady();
-  if (exactChangeOnly) onUpdate?.(`Isolated worktree task ${taskId}, assessment ${assessmentSequence}: ${exactChangeOnly.notice}`);
+  if (exactChangeOnly) {
+    // Retained so the final task result names the missing snapshot too.
+    recordReviewEvidenceNote(evidence, `Isolated worktree review: ${exactChangeOnly.notice}`);
+    await persistObservedToolEvidence(evidence, artifactDir);
+    onUpdate?.(`Isolated worktree task ${taskId}, assessment ${assessmentSequence}: ${exactChangeOnly.notice}`);
+  }
   const output = await runReview({
     cwd: worktreeRoot,
-    request: buildReviewRequest(task, policy.toolOnly || evidenceCaptureFailure !== undefined),
+    request: buildReviewRequest(task, policy.toolOnly || evidenceCaptureFailure !== undefined, exactChangeOnly !== undefined),
     before: baseSnapshot,
     config: frozenConfig,
     evidence,

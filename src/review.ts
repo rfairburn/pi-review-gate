@@ -3494,7 +3494,7 @@ function isUnavailableEvidence(value: object): value is UnavailableEvidence {
 const WORKSPACE_CHANGES_NOT_ASSESSED = "(workspace changes not assessed; snapshot evidence unavailable)";
 
 /** Later-exchange patch placeholder when only the cumulative exact patch exists (#1286). */
-const EXCHANGE_DELTA_NOT_MEASURED = "(this response's own workspace delta was not measured; the review's submitted patch covers the complete change from the base commit)";
+const EXCHANGE_DELTA_NOT_MEASURED = "(this response's own workspace delta was not measured; the review's submitted patch starts at the base commit)";
 
 /** A bounded reason token from a typed outcome; anything else is `fallback`. */
 function boundedEvidenceReason(reason: unknown, fallback = "unknown"): string {

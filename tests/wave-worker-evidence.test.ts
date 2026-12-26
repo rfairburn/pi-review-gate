@@ -958,6 +958,7 @@ for (const fallback of [false, true]) {
         await observedWrite(request, "EXACT-SCRIPT\n");
         // No tool observation reports this file; only the commit patch shows it.
         await writeFile(join(request.cwd, "UNOBSERVED"), "UNOBSERVED-CONTENT\n");
+        await writeFile(join(request.cwd, "IMAGE"), Buffer.from([0, 1, 2, 0, 255]));
       });
       const messages: string[] = [], warnings: string[] = [];
       const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(fallback) }, config: cfg,
@@ -974,11 +975,14 @@ for (const fallback of [false, true]) {
       assert.doesNotMatch(input!.request, /Tools only \(snapshot-failure fallback\)\. Snapshot evidence/);
       const metadata = JSON.parse(await readFile(join(reviewOutput.invocationDir!, "metadata.json"), "utf8"));
       assert.equal(metadata.exactSnapshotReviewed, false, "the missing snapshot is never certified");
-      assert.deepEqual(metadata.exactChangedPaths, ["SCRIPT", "UNOBSERVED"]);
-      const files = JSON.parse(await readFile(join(reviewOutput.invocationDir!, "changed-files.json"), "utf8")) as Array<{ path: string; status: string; reviewRole: string }>;
-      assert.deepEqual(files.map(({ path, status, reviewRole }) => [path, status, reviewRole]), [
-        ["SCRIPT", "modified", "submitted_workspace_change"], ["UNOBSERVED", "added", "submitted_workspace_change"],
+      assert.deepEqual(metadata.exactChangedPaths, ["IMAGE", "SCRIPT", "UNOBSERVED"]);
+      const files = JSON.parse(await readFile(join(reviewOutput.invocationDir!, "changed-files.json"), "utf8")) as Array<{ path: string; status: string; binary: boolean; reviewRole: string }>;
+      assert.deepEqual(files.map(({ path, status, binary, reviewRole }) => [path, status, binary, reviewRole]), [
+        ["IMAGE", "added", true, "submitted_workspace_change"], ["SCRIPT", "modified", false, "submitted_workspace_change"],
+        ["UNOBSERVED", "added", false, "submitted_workspace_change"],
       ], "committed changes are submitted changes, never side effects");
+      assert.doesNotMatch(input!.request, /The isolated snapshot contains/);
+      assert.match(result.summary, missingBase, "the final task result names the missing snapshot");
       assert.deepEqual(warnings, [], "no fallback ran");
       assert.ok(messages.some((message) => missingBase.test(message)), "progress discloses the missing snapshot");
       assert.match(adapter.feedback[1]!, missingBase, "the worker is told as well");
@@ -1035,6 +1039,26 @@ test("#1286 each later round tries the exact patch again after an expired base s
     assert.match(inputs[3]!.patch, /\+LATE-CONTENT/);
     const exchange = await readFile(join(result.reviewCycles[1]!.reviewOutput.bundleDir!, "exchanges", "0002", "submitted.patch"), "utf8");
     assert.match(exchange, /own workspace delta was not measured/);
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#1286 a truncated patch with a deleted file is disclosed after an expired base snapshot", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root); expireBaseSnapshot(cfg); cfg.maxPatchBytes = 200;
+    installAdapter(async (request, turn) => {
+      if (turn !== 1) return;
+      await rm(join(request.cwd, "SCRIPT"));
+      await writeFile(join(request.cwd, "LONG"), "long line\n".repeat(200));
+    });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    const { reviewOutput } = result.reviewCycles[0]!;
+    assert.match(reviewOutput.evidenceCoverageNotice!, /is supplied, truncated at the configured size limit\./);
+    const [input] = await proof(f.root);
+    assert.ok(Buffer.byteLength(input!.patch) <= 200);
+    const files = JSON.parse(await readFile(join(reviewOutput.invocationDir!, "changed-files.json"), "utf8")) as Array<{ path: string; status: string }>;
+    assert.deepEqual(files.map(({ path, status }) => [path, status]), [["LONG", "added"], ["SCRIPT", "deleted"]], "every changed path is listed although the patch is cut");
   } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
 });
 

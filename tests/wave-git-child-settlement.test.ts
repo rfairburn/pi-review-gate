@@ -19,6 +19,7 @@ import test, { type TestContext } from "node:test";
 import { settleWritingChild } from "../src/capture";
 import { normalizeConfig } from "../src/config";
 import { isCleanupUnconfirmed, killedChildUnconfirmed } from "../src/checkpoint/errors";
+import { setDurableWriteFaultInjectionForTesting } from "../src/execution/durable-write";
 import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
 import { identifyWorkBeyondCheckpoint } from "../src/execution/force-merge-salvage";
 import { continueOperation, inspectOperation, reconcileAbandonedOperation } from "../src/execution/operation-actions";
@@ -489,6 +490,50 @@ test("#1349 a task record saved while its worktree is removed is not overwritten
   const left = await record();
   assert.equal(left.state, "failed_critical");
   assert.equal(left.revision, wave.taskResults[0]!.bundle!.expectedRevision + 2);
+});
+
+test("#1349 a wave settles beside a stuck save of its task record and keeps the unconfirmed executor stop", async (t) => {
+  const { source: cwd, artifacts: artifactDir } = await fixture(t);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let recordPath: string | undefined;
+  t.after(() => { release(); setDurableWriteFaultInjectionForTesting(undefined); });
+  setDurableWriteFaultInjectionForTesting(async (stage, path) => {
+    if (recordPath !== undefined || stage !== "after_rename" || basename(path) !== "operation.json") return;
+    const saved = JSON.parse(readFileSync(path, "utf8")) as { owner?: { childExitedAt?: string } };
+    if (saved.owner?.childExitedAt === undefined) return;
+    recordPath = path;
+    await gate;
+  });
+  // The executor changes nothing, so its worktree is clean and is removed.
+  const script = "process.stdin.resume().on('end', () => { console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Done.' })) })";
+  const config = normalizeConfig({
+    enabled: false,
+    externalAgents: { idle: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", script] } } },
+    execution: {
+      workerResources: { default: { selection: { source: "external", id: "idle" }, maxConcurrent: 1 } },
+      routes: { execute: [{ resourceId: "default" }], research: [] },
+    },
+  });
+  const running = executeWave({ cwd, artifactDir, maxWorkers: 1, config, tasks: [{ title: "idle", instructions: "change nothing", acceptanceCriteria: [] }] });
+  let timer: NodeJS.Timeout | undefined;
+  const settled = await Promise.race([
+    running.then(() => true),
+    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 45_000); }),
+  ]);
+  clearTimeout(timer);
+  release();
+  const result = await running;
+  assert.ok(recordPath, "the save after the executor's exit was held");
+  assert.equal(settled, true, "the wave waited for the stuck save");
+  await assert.rejects(access(join(result.waveRoot, "workers", result.taskResults[0]!.taskId)), { code: "ENOENT" }, "the clean worktree was removed");
+  let record = await readOperationRecord(recordPath);
+  for (let i = 0; i < 100 && record.state !== "failed_critical"; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    record = await readOperationRecord(recordPath);
+  }
+  assert.equal(record.state, "failed_critical");
+  assert.ok(record.incidents.some(({ stage, resolvedAt }) => stage === "executor_shutdown" && !resolvedAt));
 });
 
 test("a continuation holds the source lease until its landing has finished", async (t) => {

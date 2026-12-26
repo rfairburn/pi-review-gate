@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, type ChildProcessByStdio } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,11 +18,12 @@ import test, { type TestContext } from "node:test";
 import { normalizeConfig } from "../src/config";
 import { isCleanupUnconfirmed, settleAll, GitCheckpointError } from "../src/checkpoint/errors";
 import { runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "../src/checkpoint/run-git";
+import { BackgroundExecutionController } from "../src/execution/background-controller";
 import { createLandingEolBatch } from "../src/execution/landing-eol-batch";
 import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
 import { createCommitWithParent } from "../src/execution/wave-commits";
 import { continueOperation } from "../src/execution/operation-actions";
-import { createReattachmentBundle, readOperationRecord } from "../src/execution/operation-record";
+import { createIncident, createReattachmentBundle, markUnconfirmedCleanup, readOperationRecord, withLiveGit, writeOperationRecord } from "../src/execution/operation-record";
 import { executeWave } from "../src/execution/wave-controller";
 import { executeWaveLanding, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase } from "../src/execution/wave-repository";
@@ -31,6 +32,8 @@ import {
   advanceGitCheckpoint, armGitCheckpoint, compareGitCheckpoints, compareToGitCheckpoint, releaseGitCheckpointPin, type GitCheckpointOptions,
 } from "../src/git-checkpoint";
 import { runReview } from "../src/review";
+import { createState } from "../src/state";
+import { waitFor } from "./helpers/background-controller-fixtures";
 import { holdGit } from "./helpers/held-git";
 import { reportedTeardown } from "./helpers/reported-teardown";
 
@@ -389,21 +392,134 @@ const workerConfig = (script: string) => normalizeConfig({
   },
 });
 
-test("#1321 a continuation reports a stuck commit-tree even when saving its record fails", async (t) => {
+/** A finished one-task wave whose task can be continued; each turn adds a file. */
+async function landedWave(t: TestContext) {
   const { root } = await repository(t);
   const artifactDir = join(root, "..", "artifacts");
   await mkdir(artifactDir);
   const config = workerConfig("require('fs').writeFileSync('added-' + process.pid + '.txt', 'added')");
   const wave = await executeWave({ cwd: root, artifactDir, maxWorkers: 1, config, tasks: [{ title: "adds", instructions: "add a file", acceptanceCriteria: [] }] });
+  assert.equal(wave.landing?.status, "landed");
   const record = await readOperationRecord(wave.taskResults[0]!.operationRecord!);
+  const next = () => continueOperation({ bundle: createReattachmentBundle(record, wave.waveRoot), instructions: "add another file", instructionId: "next", config });
+  return { wave, record, next };
+}
+
+for (const { name, words, blocked = [] } of [
+  { name: "is not followed by the review", words: /^git commit-tree / },
+  { name: "is reported when saving its record fails", words: /^git commit-tree /, blocked: ["operation.json"] },
+  { name: "before its turn is reported when releasing the wave fails", words: / worktree add /, blocked: ["../../wave-owner.json"] },
+]) test(`#1321 a stuck Git child of a continuation ${name}`, async (t) => {
+  const { wave, record, next } = await landedWave(t);
   const { later, closed } = holdGit(t, { test: (command) => {
-    if (!command.startsWith("git commit-tree ")) return false;
-    blockSaves(record.artifactDir, ["operation.json"]);
+    if (!words.test(command)) return false;
+    blockSaves(join(wave.waveRoot, "artifacts", record.taskId), blocked);
     return true;
   } });
-  const error = await continueOperation({ bundle: createReattachmentBundle(record, wave.waveRoot), instructions: "add another file", instructionId: "next", config })
-    .then(() => assert.fail("a stuck commit cannot succeed"), (reason: unknown) => reason);
+  const error = await next().then(() => assert.fail("a stuck Git child cannot succeed"), (reason: unknown) => reason);
   assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+});
+
+test("#1321 saving an older copy of a record does not hide the stuck Git child of the current run", async (t) => {
+  const { record } = await landedWave(t);
+  const stuck = (message: string, occurredAt: string) => ({
+    ...markUnconfirmedCleanup(createIncident({
+      attempt: 1, generation: 1, cause: "workspace_error", stage: "checkpointing", message, retryable: false,
+    }), new GitCheckpointError(message, "cleanup_unconfirmed")),
+    occurredAt,
+  });
+  const since = "2026-01-02T00:00:00.000Z";
+  record.incidents = [stuck("an earlier child", "2026-01-01T00:00:00.000Z")];
+  await writeOperationRecord(record);
+  const saveFailure = new Error("the save failed");
+  assert.equal(withLiveGit(record.artifactDir, since, saveFailure), saveFailure, "an earlier run's child is not this run's");
+  await writeOperationRecord({ ...record, incidents: [...record.incidents, stuck("the current child", "2026-01-03T00:00:00.000Z")] });
+  await writeOperationRecord(record);
+  const error = withLiveGit(record.artifactDir, since, saveFailure);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.match(error.message, /the current child.*the save failed/);
+});
+
+test("#1321 a wave reports a stuck landing even when releasing the wave fails", async (t) => {
+  const { root, git } = await repository(t);
+  const artifactDir = join(root, "..", "artifacts");
+  await mkdir(artifactDir);
+  git("checkout", "--", ".");
+  let waveRoot = "";
+  const { closed } = holdGit(t, { test: (command) => {
+    if (!/^git checkout-index /.test(command)) return false;
+    blockSaves(waveRoot, ["wave-owner.json"]);
+    return true;
+  } });
+  const error = await executeWave({
+    cwd: root, artifactDir, maxWorkers: 1, tasks: [{ title: "adds", instructions: "add a file", acceptanceCriteria: [] }],
+    config: workerConfig("require('fs').writeFileSync('added.txt', 'added\\n')"),
+    onProgress: (update) => { waveRoot = update.waveRoot ?? waveRoot; },
+  }).then((result) => assert.fail(JSON.stringify(result.landing)), (reason: unknown) => reason);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  await closed();
+});
+
+test("#1321 a wave whose manifest cannot be saved still reports a stuck commit-tree and keeps its worktree", async (t) => {
+  const { root } = await repository(t);
+  const artifactDir = join(root, "..", "artifacts");
+  await mkdir(artifactDir);
+  let commits = 0, waveRoot = "", worktree = "";
+  const { later, closed } = holdGit(t, { test: (command) => {
+    if (!command.startsWith("git commit-tree ") || (commits += 1) !== 2) return false;
+    worktree = join(waveRoot, "workers", readdirSync(join(waveRoot, "workers"))[0]!);
+    blockSaves(waveRoot, ["wave-manifest.json"]);
+    return true;
+  } });
+  const error = await executeWave({
+    cwd: root, artifactDir, maxWorkers: 1, config: workerConfig(""), tasks: [{ title: "nothing", instructions: "noop", acceptanceCriteria: [] }],
+    onProgress: (update) => { waveRoot = update.waveRoot ?? waveRoot; },
+  }).then((result) => assert.fail(JSON.stringify(result)), (reason: unknown) => reason);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.ok(existsSync(worktree), "the worktree Git may still be using is kept");
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+});
+
+test("#1321 a research task with a stuck commit-tree is not inspected beside it and can be continued", async (t) => {
+  const { root } = await repository(t);
+  // Only the managed CLIs run research: a Codex app server whose turn adds a file.
+  // Windows starts Node with the adapter's own `app-server` argument, so the script has that name.
+  const windows = process.platform === "win32", executor = join(root, windows ? "app-server" : "codex.cjs");
+  writeFileSync(executor, [
+    "#!/usr/bin/env node",
+    "const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\\n');",
+    "require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => { const { id, method } = JSON.parse(line);",
+    "if (method === 'initialize') send({ id, result: { userAgent: 'test-codex' } });",
+    "if (method === 'thread/start') send({ id, result: { thread: { id: 'thread-1' } } });",
+    "if (method !== 'turn/start') return;",
+    "require('node:fs').writeFileSync('added.txt', 'added');",
+    "send({ id, result: { turn: { id: 'turn-1' } } });",
+    "const items = [{ type: 'agentMessage', text: 'Found it.' }];",
+    "setImmediate(() => { send({ method: 'item/completed', params: { item: items[0] } });",
+    "send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items } } }); }); });",
+  ].join("\n"), { mode: 0o755 });
+  const config = normalizeConfig({
+    externalAgents: { worker: { adapter: "codex-cli", command: windows ? process.execPath : executor, execution: {} } },
+    execution: {
+      workerResources: { default: { selection: { source: "external", id: "worker" }, maxConcurrent: 1 } },
+      routes: { execute: [], research: [{ resourceId: "default" }] },
+    },
+  });
+  const controller = new BackgroundExecutionController({ pi: {}, config, state: createState(), cwd: () => root });
+  t.after(async () => {
+    await controller.shutdown().catch(() => undefined);
+    await controller.detach().catch(() => undefined);
+  });
+  let commits = 0;
+  const { later, closed } = holdGit(t, { test: (command) => command.startsWith("git commit-tree ") && (commits += 1) === 2 });
+  const group = await controller.start([{ title: "reads", instructions: "read", acceptanceCriteria: ["done"] }], "research");
+  const task = () => controller.inspect(group.executionId, group.tasks[0]!.taskId).tasks[0]!;
+  await waitFor(() => ["failed", "paused_recoverable", "reported"].includes(task().state));
+  assert.match(task().error ?? "", /cleanup_unconfirmed/);
+  assert.ok(task().bundle, "it keeps what a continuation needs");
   assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
   await closed();
 });

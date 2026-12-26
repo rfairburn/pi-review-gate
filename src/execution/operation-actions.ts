@@ -37,6 +37,7 @@ import {
   operationRecordPath,
   readOperationRecord,
   releaseOperationOwner,
+  stopOnLiveGit,
   withLiveGit,
   writeOperationRecord,
   type ExecutionIncident,
@@ -595,7 +596,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     await restoreObservedToolEvidence(evidence, record.artifactDir, recoveryWorktree.worktreeRoot, {
       required: task.reviewEvidencePolicy?.toolOnly === true || task.reviewEvidencePolicy?.snapshotFailureFallback === true,
     });
-    continued = await resumeWaveWorker({
+    continued = await stopOnLiveGit(record.artifactDir, () => resumeWaveWorker({
     evidence,
     taskId: record.taskId,
     task,
@@ -615,7 +616,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     onLiveControl: publishLiveControl,
     onUpdate: (update) => input.onUpdate?.(update),
     ...(inPlace ? { inPlace: true } : {}),
-    });
+    }));
     await captureObservedToolPathAfterStates(evidence, recoveryWorktree.worktreeRoot, {
       maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
     });
@@ -799,6 +800,12 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     landing,
     ...(worktreeWarning ? { worktreeWarning } : {}),
   };
+  } catch (error) {
+    await releaseContinuationOwner().catch((releaseError: unknown) => {
+      // A failed release must not replace the only report of a possibly live child.
+      if (!isCleanupUnconfirmed(error)) throw releaseError;
+    });
+    throw error;
   } finally {
     await releaseContinuationOwner();
   }

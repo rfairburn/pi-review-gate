@@ -26,6 +26,7 @@ import {
   type BackgroundTaskState,
 } from "./task-state";
 import { stateTransitionNotice } from "./subtask-notifications";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import type { ContinuationProgressUpdate } from "./types";
 import { type ConflictGate as BackgroundConflictGate } from "./conflict-gate-store";
 import { executeWave, type WaveProgressUpdate } from "./wave-controller";
@@ -469,6 +470,9 @@ export async function runWaveTaskContinuation(
   } catch (error) {
     command.status = "failed";
     command.error = messageOf(error);
+    // Recorded now, because a failed save below would replace this error.
+    const runtime = deps.live.runtime(task.taskId);
+    if (runtime && isCleanupUnconfirmed(error)) runtime.captureCloseUnconfirmed = messageOf(error);
     throw error;
   } finally {
     preserveWorkerEvidenceWarnings(task);
@@ -490,7 +494,9 @@ export async function runWaveTaskContinuation(
 function recordUnconfirmedCleanup(task: BackgroundTaskRecord, deps: WaveLifecycleDeps): void {
   const worker = task.result?.taskResults[0];
   const runtime = deps.live.runtime(task.taskId);
-  if (worker?.cleanupUnconfirmed && runtime) runtime.captureCloseUnconfirmed = worker.error ?? worker.summary;
+  if (!worker?.cleanupUnconfirmed || !runtime) return;
+  const incident = worker.incidents?.filter((candidate) => candidate.cleanupUnconfirmed && !candidate.resolvedAt).at(-1);
+  runtime.captureCloseUnconfirmed = incident?.cleanupUnconfirmed ?? worker.error ?? worker.summary;
 }
 
 function preserveWorkerEvidenceWarnings(task: BackgroundTaskRecord): void {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { GitCheckpointError, isCleanupUnconfirmed } from "../checkpoint/errors";
 import { atomicWrite } from "./durable-write";
 import type { ExecutorSession } from "./types";
@@ -453,7 +453,7 @@ const liveGitIncidents = new Map<string, ExecutionIncident>();
 
 /** The Git child an operation reported as possibly live since `since`, whether or not that was saved. */
 export function liveGitSince(artifactDir: string, since: string): string | undefined {
-  const incident = liveGitIncidents.get(artifactDir);
+  const incident = liveGitIncidents.get(resolve(artifactDir));
   return incident && incident.occurredAt >= since ? incident.cleanupUnconfirmed : undefined;
 }
 
@@ -464,13 +464,35 @@ export function withLiveGit(artifactDir: string, since: string, error: unknown):
   return new GitCheckpointError(`${live}; then: ${error instanceof Error ? error.message : String(error)}`, "cleanup_unconfirmed");
 }
 
+/**
+ * Run one executor turn whose caller goes on to use Git. A child the turn may
+ * have left live stops the caller there; `stopped` still receives the result.
+ */
+export async function stopOnLiveGit<T>(artifactDir: string, turn: () => Promise<T>, stopped?: (result: T) => void): Promise<T> {
+  const since = new Date().toISOString();
+  let result: T;
+  try {
+    result = await turn();
+  } catch (error) {
+    throw withLiveGit(artifactDir, since, error);
+  }
+  const live = liveGitSince(artifactDir, since);
+  if (live) {
+    stopped?.(result);
+    throw new GitCheckpointError(live, "cleanup_unconfirmed");
+  }
+  return result;
+}
+
 const operationWriteTails = new Map<string, Promise<void>>();
 
 export async function writeOperationRecord(record: OperationRecord): Promise<void> {
   record.revision += 1;
   record.updatedAt = new Date().toISOString();
   const live = record.incidents.filter((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt).at(-1);
-  if (live) liveGitIncidents.set(record.artifactDir, live);
+  const known = liveGitIncidents.get(resolve(record.artifactDir));
+  // An older snapshot of the record never hides a newer child.
+  if (live && !(known && known.occurredAt > live.occurredAt)) liveGitIncidents.set(resolve(record.artifactDir), live);
   const path = operationRecordPath(record.artifactDir);
   const body = `${JSON.stringify(record, null, 2)}\n`;
   const previous = operationWriteTails.get(path) ?? Promise.resolve();

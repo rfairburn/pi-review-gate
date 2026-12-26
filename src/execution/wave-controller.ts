@@ -11,7 +11,7 @@ import {
   type ReviewGateConfig,
 } from "../config";
 import type { WaveCaptureHooks, WaveCaptureResult } from "./wave-repository";
-import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed } from "../checkpoint/errors";
 import { captureWaveBase, discoverWaveSource, isWaveChildCloseUnconfirmedError, WaveCaptureError } from "./wave-repository";
 import {
   createWorkerWorktree,
@@ -842,6 +842,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   }, 5_000);
   waveOwnerHeartbeat.unref?.();
   let completedResult: WaveResult | undefined;
+  let unconfirmed: Error | undefined;
   try {
     await input.onWaveCreated?.(waveRoot);
 
@@ -1113,6 +1114,8 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       });
       await queueManifestWrite(buildManifest(waveId, "working", capture, taskResults, undefined, undefined, undefined, undefined, handles, taskExecutorInfo, taskReviewCycles, taskCandidateCommits));
     } catch (err) {
+      // A failed manifest save never replaces the report of a possibly live Git child.
+      if (results.get(item.taskId)?.cleanupUnconfirmed) return;
       // Worker threw unexpectedly — record as executor_error.
       const result: WaveWorkerLifecycleResult = {
         status: "executor_error",
@@ -1786,12 +1789,20 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   } finally {
     releaseSourceMutation();
   }
+  } catch (error) {
+    // A failed save after a worker reported a possibly live Git child must not hide that report.
+    const stuck = [...results.values()].find((result) => result.cleanupUnconfirmed);
+    if (isCleanupUnconfirmed(error)) unconfirmed = error;
+    else if (stuck) unconfirmed = new GitCheckpointError(`${stuck.error ?? stuck.summary}; then: ${error instanceof Error ? error.message : String(error)}`, "cleanup_unconfirmed");
+    throw unconfirmed ?? error;
   } finally {
     clearInterval(waveOwnerHeartbeat);
     await waveHeartbeatTail;
     try {
       await releaseWaveOwner(waveRoot, waveOwner);
     } catch (error) {
+      // It must not replace the only report of a possibly live Git child.
+      if (unconfirmed) throw unconfirmed;
       if (completedResult?.landing?.status !== "landed") throw error;
       (completedResult.infrastructureWarnings ??= []).push(landingSaveWarning("wave owner release", error));
     }

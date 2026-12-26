@@ -136,7 +136,7 @@ export interface NativeCallbackDiagnosticFields {
 	/** Fixed kebab-case code, at most 64 characters. */
 	readonly reason?: string;
 	readonly event?: "task" | "watch";
-	/** Whether the record counts toward an announced degraded episode. */
+	/** Whether the record counts toward an announced outage or pause. */
 	readonly episode?: boolean;
 	readonly undelivered?: number;
 	/** ISO-8601 times. */

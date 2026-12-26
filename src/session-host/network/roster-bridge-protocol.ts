@@ -389,7 +389,7 @@ export const ROSTER_BRIDGE_CREATE_WORKSPACE_LANES: readonly string[] = Object.fr
  * #822: the optional per-row callback-health field. A viewer offers it when it
  * decodes and renders the row's `callbackDelivery` state; an owner that
  * acknowledges it carries that state on a row only while the row's managed
- * subtask callback channel is degraded. Display metadata only: it grants
+ * subtask callback channel is degraded or paused. Display metadata only: it grants
  * nothing, and a viewer that never negotiated it keeps the exact legacy rows.
  */
 export const ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY = "roster-callback-health-v1";

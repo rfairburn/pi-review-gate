@@ -157,8 +157,8 @@ data class RemoteSessionMetadata(
      */
     val backend: SessionBackend? = null,
     /**
-     * The owner's degraded callback-delivery state (#822), present only while the
-     * owner reports a degraded episode on a channel that negotiated
+     * The owner's callback-delivery state (#822), present only while the
+     * owner reports an outage or a pause on a channel that negotiated
      * [RosterWire.CALLBACK_HEALTH_CAPABILITY]. Absence is never "callbacks work".
      */
     val callbackDelivery: RemoteCallbackDelivery? = null,

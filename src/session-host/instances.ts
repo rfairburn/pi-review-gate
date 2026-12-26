@@ -1042,8 +1042,8 @@ export interface NativeInstanceView {
 	 */
 	readonly statusSupport?: NativeStatusSupportMap;
 	/**
-	 * #822: present only while this row's managed-subtask callback channel is in a
-	 * degraded episode; absence is never a claim that callbacks work.
+	 * #822: present only while this row's managed-subtask callback channel is
+	 * degraded or paused (#1060); absence is never a claim that callbacks work.
 	 */
 	readonly callbackDelivery?: NativeCallbackDeliveryState;
 	/** True only while this manager still owns a PTY without a confirmed exit. */
@@ -2587,7 +2587,7 @@ interface ManagedInstance {
 	activeTasks: number | null;
 	activeShells: number | null;
 	/**
-	 * #822: the row's degraded callback-delivery state. It belongs to the exact MCP
+	 * #822: the row's callback-delivery state, degraded or paused. It belongs to the exact MCP
 	 * conversation scope that was current when it was set, and is cleared when that
 	 * scope ends (a proved /clear, /resume, or Codex successor root) or the run ends.
 	 */
@@ -8055,12 +8055,12 @@ export class InstanceManager {
 	}
 
 	/**
-	 * #822: set (or, with `undefined`, clear) one hosted provider row's degraded
-	 * callback-delivery state, shown on its session card and carried to viewers that
+	 * #822: set (or, with `undefined`, clear) one hosted provider row's
+	 * callback-delivery state (degraded or paused), shown on its session card and carried to viewers that
 	 * negotiated it. A state is taken only by a native CLI row whose live run has a
 	 * current MCP conversation scope, and it is bound to that exact scope: when the
 	 * scope ends (a proved /clear, /resume, or Codex successor root) the state is
-	 * cleared, so a successor conversation never inherits its predecessor's outage.
+	 * cleared, so a successor conversation never inherits its predecessor's state.
 	 * An unknown, Pi, or ended row is left unchanged. A change notifies like any row
 	 * fact; an identical state notifies nothing. Never throws.
 	 */
@@ -11282,7 +11282,7 @@ async #ensureNativeReviewDirectoryAsync(
 	}
 
 	/**
-	 * #822: a degraded card state belongs to one conversation scope; when that scope
+	 * #822: a callback card state belongs to one conversation scope; when that scope
 	 * ends, the row's card returns to normal (and viewers are notified). Never throws.
 	 */
 	#clearCallbackDeliveryOfScope(scope: OwnedNativeMcpLaneScope): void {

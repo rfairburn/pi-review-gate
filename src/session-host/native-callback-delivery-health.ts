@@ -9,8 +9,8 @@
  *
  * This tracker turns those losses into disclosure. It adds no delivery path:
  * nothing here sends, queues, resends, or summarizes a missed event, and no
- * fallback channel exists. It only tracks one hold's degraded episodes and says
- * so, to three readers:
+ * fallback channel exists. It only tracks one hold's outages and pauses and
+ * says so, to three readers:
  *
  * - the private diagnostics log: every undelivered or uncertain event, and each
  *   episode's start and end, with a fixed reason code;
@@ -22,7 +22,7 @@
  *
  * Rules:
  * - Only a channel that was observed working (a current sender, or a send that
- *   reached the endpoint) can degrade. A hold that never had one made no
+ *   reached the endpoint) can start an episode. A hold that never had one made no
  *   promise: its Start/Add results already said delivery is unavailable, so its
  *   failures are logged but not announced.
  * - An episode starts when that channel is observed missing, or when an event
@@ -42,7 +42,7 @@
  * - An unknown outcome is never counted as a miss and never starts an episode:
  *   it may have been delivered. It is logged only.
  * - Events of a run that is no longer current are logged only: they belong to a
- *   torn-down owner, not to a degraded channel.
+ *   torn-down owner, not to a channel in an episode.
  *
  * Pure: no IO, timers, or globals. The caller supplies the clock and the sink.
  */
@@ -78,7 +78,7 @@ export type NativeCallbackDeliveryHealthReport =
   | {
     /**
      * One event was positively not delivered. `episode` is true when it counts
-     * toward a degraded episode (and so is announced); false when it is only
+     * toward an outage or pause (and so is announced); false when it is only
      * logged (a channel that never worked, or a run that is no longer current).
      */
     readonly kind: "undelivered";
@@ -139,7 +139,7 @@ export interface NativeCallbackDeliveryHealth {
   noteSent(): void;
   /**
    * The model-facing notice for the next managed tool result, or undefined: the
-   * degraded notice on every call while an episode lasts, then the restored
+   * outage or pause notice on every call while an episode lasts, then the restored
    * notice once (only when the model was told about the episode or it missed
    * events).
    */

@@ -154,10 +154,11 @@
  * attempt's outcome to it, and every proved listing and every proved managed or
  * session tool call of a held run observes the sink's `current` predicate. A channel that was
  * observed working and is then missing, or that positively fails an event,
- * starts a degraded episode: the host's `onCallbackDelivery` receives each
- * report (for its private diagnostics log and sidebar notice), and the tool
- * result carries the tracker's model notice. This adds no delivery path:
- * nothing is queued, resent, or summarized, and no fallback channel exists.
+ * starts an episode, an outage or a pause (#1060): the host's
+ * `onCallbackDelivery` receives each report (for its private diagnostics log and
+ * sidebar notice), and the tool result carries the tracker's model notice. This
+ * adds no delivery path: nothing is queued, resent, or summarized, and no
+ * fallback channel exists.
  *
  * Managed activity projection. The lane's optional `activity` view
  * ({@linkcode NativeMcpLaneActivity}) reports each exact held run's managed task

@@ -7,9 +7,9 @@
  * that negotiated it; an earlier viewer is sent `degraded`, the lane's first
  * agreed state.
  *
- * A row carries this only while its managed-subtask callback channel is in a
- * lost-delivery episode (see ./native-callback-delivery-health). Absence means "not
- * degraded, or not reported": it is never a claim that callbacks work, and a
+ * A row carries this only while its managed-subtask callback channel is degraded
+ * or paused (see ./native-callback-delivery-health). Absence means "neither, or
+ * not reported": it is never a claim that callbacks work, and a
  * viewer that never negotiated the roster capability simply never sees it. The
  * state carries only a fixed word and a bounded count — no reason code, event
  * content, endpoint, or credential — so it is safe to show to any viewer that

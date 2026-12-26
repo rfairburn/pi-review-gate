@@ -128,8 +128,8 @@ object RosterWire {
     /**
      * Optional capability for the owner's per-row callback-health field (#822).
      * Acknowledged, a row may carry the optional `callbackDelivery` object while
-     * that row's managed-subtask callback channel is degraded; a row without it is
-     * the normal row. It has no dependency, adds no frame, and grants nothing:
+     * that row's managed-subtask callback channel is degraded or paused; a row without
+     * it is the normal row. It has no dependency, adds no frame, and grants nothing:
      * display metadata only. Unacknowledged, a row carrying the field is a
      * protocol violation, never a fact to silently drop.
      */

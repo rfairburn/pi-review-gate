@@ -1806,7 +1806,7 @@ function toSidebarItem(view: NativeInstanceView): SidebarItem {
     // The row's own declared applicability, carried only when the row declared
     // something. This host never declares a category unreportable on a row's behalf.
     ...(view.statusSupport === undefined ? {} : { statusSupport: view.statusSupport }),
-    // #822: the row's degraded callback-delivery state, only while degraded.
+    // #822: the row's callback-delivery state, only while degraded or paused.
     ...(view.callbackDelivery === undefined ? {} : { callbackDelivery: view.callbackDelivery }),
     activity: view.activity,
     nativeSession,

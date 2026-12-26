@@ -7,7 +7,7 @@ import io.github.rfairburn.pireviewgate.core.protocol.roster.*
  *
  * The synthetic owner reports no callback-delivery episode, so every row expects
  * the optional `callbackDelivery` field to be absent even when the channel
- * negotiated `roster-callback-health-v1`; a degraded state would be a mismatch.
+ * negotiated `roster-callback-health-v1`; any reported state would be a mismatch.
  */
 object MetadataMatrix {
     fun expected(index: Int, host: AcceptanceHost): List<RemoteSessionMetadata> {

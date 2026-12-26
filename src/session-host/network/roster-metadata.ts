@@ -165,8 +165,8 @@ export interface RemoteSessionMetadata {
    */
   readonly statusSupport?: NativeStatusSupportMap;
   /**
-   * #822: the owner row's degraded callback-delivery state, present only while
-   * that row's managed-subtask callback channel is degraded AND the peer
+   * #822: the owner row's callback-delivery state, present only while that row's
+   * managed-subtask callback channel is degraded or paused AND the peer
    * negotiated the callback-health capability. It carries a fixed word and a
    * bounded count only. Absence is the legacy row and never a claim that
    * callbacks work; a malformed value is a malformed row.
@@ -201,7 +201,7 @@ export interface RemoteSessionMetadataProjectionOptions {
    */
   readonly statusSupport?: boolean;
   /**
-   * #822: carry the owner row's degraded callback-delivery state. The owner sets
+   * #822: carry the owner row's callback-delivery state. The owner sets
    * this only for a peer that negotiated the callback-health capability; absent
    * or false keeps the legacy row shape exactly.
    */
@@ -341,7 +341,7 @@ function readStatusSupport(value: unknown): NativeStatusSupportMap | undefined {
 }
 
 /**
- * #822: the row's degraded callback-delivery state, honest absence, or a malformed row.
+ * #822: the row's callback-delivery state, honest absence, or a malformed row.
  * #1060: an earlier viewer refuses the whole page for any state but `degraded`, so
  * without `pause` an owner sends `paused` as `degraded` with the same count.
  */

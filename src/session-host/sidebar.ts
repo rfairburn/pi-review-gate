@@ -402,7 +402,7 @@ export interface SidebarItem {
   readonly statusSupport?: NativeStatusSupportMap;
   /**
    * #822: present only while the row's managed-subtask callback channel is
-   * degraded. The card shows it as one extra line under the background counts.
+   * degraded or paused. The card shows it as one extra line under the background counts.
    */
   readonly callbackDelivery?: NativeCallbackDeliveryState;
 }
@@ -4006,7 +4006,7 @@ function sanitizeCount(value: unknown): number | null {
  * never invent a not-applicable claim the owner did not state.
  */
 /**
- * #822: the row's degraded callback-delivery state, or honest absence. A
+ * #822: the row's callback-delivery state, or honest absence. A
  * malformed value is dropped rather than guessed; it can only hide the line.
  */
 function callbackDeliveryOf(value: unknown): NativeCallbackDeliveryState | undefined {
@@ -4404,7 +4404,7 @@ function copyPeerRosterRow(value: unknown): PeerRosterRow | null {
     // unknown rendering, and nothing here ever declares a category unreportable on
     // an owner's behalf.
     ...copyStatusSupportFields(source.statusSupport),
-    // #822: the owner's degraded callback-delivery state, only when it sent one.
+    // #822: the owner's callback-delivery state, only when it sent one.
     ...copyCallbackDeliveryFields(source.callbackDelivery),
     // #922: the recovery its owner confirmed, and the durable slot a recovered row keeps.
     ...(isSavedRowRecovery(source.recovery) ? { recovery: source.recovery } : {}),
@@ -10020,7 +10020,7 @@ export class SidebarController {
 
   /**
    * Rendered height of one entry: local cards are 3/5 rows, remote cards 4/6,
-   * actions 1. A card whose row reports degraded callbacks (#822) is one row
+   * actions 1. A card whose row reports callbacks down or paused (#822) is one row
    * taller, expanded or collapsed.
    */
   private entryHeight(entry: SidebarEntry | undefined): number {
@@ -10149,7 +10149,7 @@ export class SidebarController {
     }
     if (entry.kind === "item" && entry.item !== undefined) {
       // #912: activation is bound to the offer the operator actually SAW. Equal
-      // height is not proof of an equal card — a degraded-callback line can be
+      // height is not proof of an equal card — a callback line can be
       // replaced by the Retry line at the same expanded height — so whenever
       // either snapshot offers Retry, the drawn entry must still be the current
       // one. A withdrawn offer never falls through to ordinary activation, and
@@ -13475,7 +13475,7 @@ export class SidebarController {
 
   /**
    * #822: the card's callback line, directly under the background counts and at
-   * their indent, or nothing when the row is not degraded. The `callbacks ` label
+   * their indent, or nothing when the row has no such state. The `callbacks ` label
    * stays on the neutral canvas like every card label; only the value takes the
    * same `statusError` role as `error` and a 7+ activity count. A pause the user
    * chose (#1060) is not a fault, so its value takes the quiet `statusIdle` role.

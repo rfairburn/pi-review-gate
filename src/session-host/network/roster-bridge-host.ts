@@ -985,8 +985,8 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       }
       if (capability === ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY) {
         // #822: display metadata only, and this owner can always honour it: a row
-        // carries the state exactly while its callback channel is degraded and
-        // omits it otherwise. It grants nothing and states nothing about the viewer.
+        // carries the state exactly while its callback channel is degraded or paused
+        // and omits it otherwise. It grants nothing and states nothing about the viewer.
         return true;
       }
       if (capability === ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY) {
@@ -3702,7 +3702,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       // and it is copied exactly: a row whose observer declared nothing omits the
       // field, so a viewer keeps its unchanged unknown rendering for that row.
       const carryStatusSupport = this.#capabilities.includes(ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY);
-      // #822: the degraded callback state rides only its own negotiated lane.
+      // #822: the callback state rides only its own negotiated lane.
       const carryCallbackDelivery = this.#capabilities.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY);
       const carryCallbackPause = this.#capabilities.includes(ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY);
       const carryRecovery = this.#capabilities.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY);

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
@@ -151,6 +151,14 @@ export interface OperationRecord {
   state: OperationState;
   worktreeRoot: string;
   effectiveCwd: string;
+  /**
+   * #1332: saved before the worktree is recreated from the checkpoint and
+   * cleared only once it holds the checkpoint. While set, the folder may lack
+   * checkpointed work and is never used as it is.
+   */
+  incompleteWorktree?: {
+    startedAt: string;
+  };
   artifactDir: string;
   adapter?: string;
   model?: string;
@@ -495,13 +503,32 @@ function isOperationRecord(value: unknown): value is OperationRecord {
     && (record.instructions === undefined || Array.isArray(record.instructions));
 }
 
+/**
+ * #1332: exists from before the first Git command of a worktree recreation until
+ * every one is known to have exited. It is a file of its own, so a host stop, a
+ * failed save or the cleanup of the worktree folder cannot lose it.
+ */
+export function worktreeGitMarkerPath(record: Pick<OperationRecord, "artifactDir">): string {
+  return join(record.artifactDir, "worktree-git-running.txt");
+}
+
+/** #1332: nothing may be created in, or removed from, a folder that Git may still be writing. */
+export async function incompleteWorktreeRefusal(record: OperationRecord): Promise<string | undefined> {
+  if (!record.incompleteWorktree) return undefined;
+  const marker = worktreeGitMarkerPath(record);
+  const present = await lstat(marker).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
+  if (!present) return undefined;
+  return `Recreating the worktree ${record.worktreeRoot} did not finish, and its Git command may still be running. Make sure no Git process uses that folder, delete the file ${marker}, and continue again; the worktree is then recreated from the verified checkpoint.`;
+}
+
 export async function buildOperationDiagnostics(record: OperationRecord, waveRoot: string): Promise<OperationDiagnostics> {
   const critical = record.state === "failed_critical";
   const cancelled = record.state === "cancelled";
   const completed = record.state === "completed" || record.state === "landed";
   const recoverable = Boolean(record.checkpoint?.verified) && !critical;
   const ownership = operationOwnershipStatus(record);
-  const canContinue = recoverable && !ownership.processAlive;
+  const worktreeRefusal = await incompleteWorktreeRefusal(record);
+  const canContinue = recoverable && !ownership.processAlive && worktreeRefusal === undefined;
   const inventory = await artifactInventory(record.artifactDir);
   return {
     version: 1,
@@ -542,15 +569,16 @@ export async function buildOperationDiagnostics(record: OperationRecord, waveRoo
       blockedActions: [
         { action: "steer", reason: ownership.status === "live" ? "The executor is live, but foreground adapters do not yet accept steering." : "No live executor process owns this foreground operation." },
         ...(ownership.processAlive ? [{ action: "continue", reason: ownership.message }] : []),
+        ...(worktreeRefusal ? [{ action: "continue", reason: worktreeRefusal }] : []),
         ...(!recoverable && !completed ? [{ action: "continue", reason: "A verified checkpoint and safe resumable state are required." }] : []),
       ],
       recommendedAction: completed
         ? "No recovery is required."
         : ownership.processAlive
           ? "Inspect again after the recorded writer exits; do not start another writer."
-          : recoverable
+          : worktreeRefusal ?? (recoverable
             ? "Call inspect, then continue with the current bundle."
-            : "Inspect the retained artifacts before choosing a manual recovery path.",
+            : "Inspect the retained artifacts before choosing a manual recovery path."),
     },
     disclosure: {
       rawStreamsInlined: false,

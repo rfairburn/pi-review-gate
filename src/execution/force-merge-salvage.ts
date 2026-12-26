@@ -204,7 +204,8 @@ export async function captureSalvageSource(
 ): Promise<ForceMergeLandingSource> {
   const capture = await readWaveCaptureRecord(task.waveRoot!);
   const worktreeStat = await stat(record.worktreeRoot).catch(() => undefined);
-  if (worktreeStat?.isDirectory()) {
+  // #1332: a worktree that was never fully recreated holds no worker work.
+  if (worktreeStat?.isDirectory() && !record.incompleteWorktree) {
     // The retained worktree is this task's own checkout (identity-checked
     // against the private repository); sibling tasks cannot claim it.
     const candidate = await salvageWorktreeCandidate(capture, task.taskId, record.title, record.worktreeRoot);
@@ -284,7 +285,7 @@ export async function identifyWorkBeyondCheckpoint(
   const checkpointTree = await treeShaOf(repoPath, checkpoint.commitSha);
 
   const worktreeStat = await stat(record.worktreeRoot).catch(() => undefined);
-  if (!worktreeStat?.isDirectory()) return { kind: "none" };
+  if (!worktreeStat?.isDirectory() || record.incompleteWorktree) return { kind: "none" };
   const snapshot = await captureWorktreeSnapshot(capture, record.worktreeRoot);
   if (snapshot.finalTree === checkpointTree) return { kind: "none" };
   const candidateTree = await buildAttributedCandidateTree(capture, snapshot.finalTree, snapshot.classification);

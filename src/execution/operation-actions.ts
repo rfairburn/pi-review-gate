@@ -25,9 +25,11 @@ import { executeWaveLanding, inspectLandingRecoveryManifests, planWaveLanding, r
 import { readWaveCaptureRecord, type WaveCaptureResult } from "./wave-repository";
 import { runWaveWorkerLifecycle, type WaveWorkerLifecycleResult } from "./wave-worker-lifecycle";
 import { createTaskInstructionEvidenceRecorder, persistTaskDefinition, resumeWaveWorker, synchronizeTaskAndOperationToolCatalog, type WaveWorkerResult, type WaveWorkerTask } from "./wave-worker";
-import { createWorkerWorktree, pinCommit, removeWorktree, worktreeCleanupWarning, type WorkerWorktree } from "./wave-worktrees";
+import { createWorkerWorktree, discardIncompleteWorktree, pinCommit, removeWorktree, worktreeCleanupWarning, type WorkerWorktree } from "./wave-worktrees";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import {
+  incompleteWorktreeRefusal,
+  worktreeGitMarkerPath,
   createReattachmentBundle,
   createIncident,
   markUnconfirmedCleanup,
@@ -114,14 +116,14 @@ export interface OperationInspection {
  * lease is not continuable even when its checkpoint verifies: an unrecorded
  * writer may still own the worktree.
  */
-function strictContinuationStateRefusal(record: OperationRecord): string | undefined {
+async function strictContinuationStateRefusal(record: OperationRecord): Promise<string | undefined> {
   if (record.state === "failed_critical") {
     return `Operation state ${record.state} cannot be continued automatically.`;
   }
   if (["running", "compacting", "retrying"].includes(record.state) && !record.owner) {
     return "Operation predates durable writer ownership and may still have an unrecorded writer; automatic continuation is blocked.";
   }
-  return undefined;
+  return incompleteWorktreeRefusal(record);
 }
 
 export async function inspectOperation(bundle: ReattachmentBundle): Promise<OperationInspection> {
@@ -143,7 +145,7 @@ export async function inspectOperation(bundle: ReattachmentBundle): Promise<Oper
   const canReconcileAbandonedWriter = activeState
     && Boolean(record.owner)
     && (ownership.status === "dead" || ownership.status === "released");
-  const stateRefusal = strictContinuationStateRefusal(record);
+  const stateRefusal = await strictContinuationStateRefusal(record);
   const canContinue = !ownership.processAlive
     && !waveProcessAlive
     && (!activeLandingRecovery || landingRecoveryManifests.every((recovery) => recovery.verified))
@@ -445,7 +447,7 @@ export async function continueOperation(input: {
   if (ownership.processAlive) {
     throw new Error(`Operation still has a live or uncertain writer. ${ownership.message} Inspect again before continuing.`);
   }
-  const stateRefusal = strictContinuationStateRefusal(record);
+  const stateRefusal = await strictContinuationStateRefusal(record);
   if (stateRefusal !== undefined) throw new Error(stateRefusal);
   if (record.state === "running" || record.state === "compacting" || record.state === "retrying") {
     record = await reconcileAbandonedOperation(record, waveRoot);
@@ -893,18 +895,40 @@ async function ensureRecoveryWorktree(
   record: OperationRecord,
   signal?: AbortSignal,
 ): Promise<WorkerWorktree> {
-  const existing = await fs.lstat(record.worktreeRoot).catch(() => undefined);
-  if (existing?.isDirectory() && !existing.isSymbolicLink()) {
+  // Only a missing folder may be recreated: a failed creation removes what is there.
+  const existing = await fs.lstat(record.worktreeRoot).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  const incomplete = record.incompleteWorktree !== undefined;
+  // A retained worktree may hold uncommitted executor work, so it is used as it
+  // is, unless an earlier recreation of it never finished (#1332).
+  if (!incomplete && existing?.isDirectory() && !existing.isSymbolicLink()) {
     return { worktreeRoot: record.worktreeRoot, effectiveCwd: record.effectiveCwd };
   }
   if (!record.checkpoint?.verified) throw new Error("Cannot recreate worker without a verified recovery checkpoint.");
-  const worktree = await createWorkerWorktree(capture, record.taskId, signal);
-  await settleWritingChild(promisify(execFile)("git", ["reset", "--hard", record.checkpoint.commitSha], {
-    cwd: worktree.worktreeRoot,
-    env: { ...process.env, ...GIT_ENV },
-    timeout: 30_000,
-    signal,
-  }));
+  record.incompleteWorktree = { startedAt: new Date().toISOString() };
+  await writeOperationRecord(record);
+  const gitMarker = worktreeGitMarkerPath(record);
+  await fs.writeFile(gitMarker, `Git may still be using ${record.worktreeRoot}. Delete this file only when no Git process uses that folder.\n`);
+  let worktree: WorkerWorktree;
+  try {
+    if (incomplete) await discardIncompleteWorktree(capture, record.taskId);
+    worktree = await createWorkerWorktree(capture, record.taskId, signal);
+    await settleWritingChild(promisify(execFile)("git", ["reset", "--hard", record.checkpoint.commitSha], {
+      cwd: worktree.worktreeRoot,
+      env: { ...process.env, ...GIT_ENV },
+      timeout: 30_000,
+      signal,
+    }));
+  } catch (error) {
+    // If the marker stays, the folder stays refused, which is safe; the original
+    // error is what matters here.
+    if (!isCleanupUnconfirmed(error)) await fs.rm(gitMarker, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await fs.rm(gitMarker, { force: true });
+  delete record.incompleteWorktree;
   record.worktreeRoot = worktree.worktreeRoot;
   record.effectiveCwd = worktree.effectiveCwd;
   await writeOperationRecord(record);
@@ -1113,6 +1137,9 @@ export async function verifyInPlaceContinuation(input: {
   }
   // ── Exact retained managed worktree ──
   const worktreeRoot = record.worktreeRoot;
+  if (record.incompleteWorktree) {
+    throw new Error(`${IN_PLACE_REFUSED} recreating the worktree ${worktreeRoot} never finished, so it may lack checkpointed work.`);
+  }
   const entry = await fs.lstat(worktreeRoot).catch(() => undefined);
   if (!entry) {
     throw new Error(`${IN_PLACE_REFUSED} the retained worktree ${worktreeRoot} no longer exists. In-place continuation never recreates, copies, resets, checks out, or cleans a worktree. Restore the folder at that exact path, retire this task and start a replacement with SubtasksAdd, or use SubtasksForceMerge only if a surviving verified checkpoint or snapshot ref still exists.`);
@@ -1222,7 +1249,7 @@ export async function reconcileAbandonedOperation(record: OperationRecord, waveR
     await verifyRecoveryCheckpoint(waveRoot, record, capture);
   }
   const worktree = await fs.lstat(record.worktreeRoot).catch(() => undefined);
-  if (!worktree?.isDirectory() || worktree.isSymbolicLink()) {
+  if (!worktree?.isDirectory() || worktree.isSymbolicLink() || record.incompleteWorktree) {
     if (!record.checkpoint?.verified) {
       throw new Error("The abandoned executor worktree is missing and no verified checkpoint can recover it.");
     }

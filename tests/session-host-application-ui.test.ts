@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { LoggingSettings } from "../src/session-host/application-settings";
+import { createSessionHostTextField } from "../src/session-host/field-editor";
 import { SidebarController, type SidebarAction, type SidebarControllerOptions } from "../src/session-host/sidebar";
 
 const DOWN = "\x1b[B";
@@ -250,6 +251,26 @@ test("Logging honors configured Cancel and Submit chords in both menu levels", (
   assert.deepEqual(host.saves().map((save) => save.logging), [
     { ...SAVED, level: "debug" },
   ]);
+});
+
+test("Logging numeric editors keep the field factory's Cancel and Submit chords and hints", () => {
+  const host = open({
+    createTextField: ({ initialText }) => ({
+      field: createSessionHostTextField({ kind: "name", initialText }),
+      matchesCancel: data => data === "\x18",
+      matchesSubmit: data => data === "\x13",
+      hints: { submit: "ctrl+s", cancel: "ctrl+x", complete: "tab", clear: "ctrl+c", externalEditor: "ctrl+g" },
+    }),
+  });
+  openEditor(host);
+  host.send(TAB, ...set("25"));
+  assert.match(host.text(), /ctrl\+s save/);
+  assert.match(host.text(), /ctrl\+x cancel/);
+  host.send("\x18");
+  assert.ok(host.pane().includes("> Logging"), host.text());
+  assert.deepEqual(host.saves(), []);
+  host.send(ENTER, TAB, TAB, ...set("3"), "\x13");
+  assert.deepEqual(host.saves().map(save => save.logging), [{ ...SAVED, files: 3 }]);
 });
 
 test("an invalid numeric value is refused on its own field and can be corrected", () => {

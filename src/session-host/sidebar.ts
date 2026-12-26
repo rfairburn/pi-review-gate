@@ -16055,9 +16055,8 @@ export class SidebarController {
       this.configureLoggingKeybindings();
       return;
     }
+    // The field factory supplies the numeric editor's effective chords and hints.
     this.createFormField(this.loggingDraft[state.row]);
-    // Logging's menu and its native field share the configured host chords.
-    this.configureLoggingKeybindings();
   }
 
   private keepLoggingField(): void {

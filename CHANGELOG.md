@@ -15,6 +15,195 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.404]
+
+- Correct a code comment about refreshing a remote host's available agents.
+
+  It said a refresh is refused as busy while another refresh is running. The
+  second request shares the first one's result instead. Only the comment
+  changed; behavior is the same.
+
+- Show `callbacks paused · N missed` instead of a red `callbacks down` after you
+  press Esc in a managed Codex conversation. The line clears as soon as you
+  continue. Missed results are not replayed; use `SubtasksInspect` to see them.
+  Lost connections and stops the host cannot attribute to you still show
+  `callbacks down`, and the diagnostics log now names the exact reason. Paired
+  hosts, relayed hosts and the Android client show the pause too when both sides
+  have this version; otherwise a pause still shows there as before (#1060).
+
+  A `callbacks down` line caused only by a missing sender, for Claude Code as
+  well as Codex, can now clear when the host sees the sender return instead of
+  waiting for the next managed tool call or successful send. A failed send still
+  needs a later successful one.
+
+- Run the local full test suite with more test files at once on machines with
+  enough CPUs: three quarters of the logical CPUs, at least 4 and at most 12.
+  `PI_TEST_CONCURRENCY` sets another number. CI keeps its own fixed limits.
+- Fix three tests that failed on a busy machine because of their own timing. One
+  gave a capture 30 ms that earlier steps could use up, and two allowed a cleanup
+  lock only 200 ms of slack. Product code is unchanged.
+
+- Start fewer Git processes in the local tests. Landing, checkpoint, worker and
+  controller tests copy the first repository a file builds instead of rebuilding
+  it, and three release test files reuse repeated Git object reads and writes.
+  One full case in each of those release files still makes every Git call.
+- Give a session host reporter test and three checkpoint tests time limits that a
+  busy machine can meet.
+  Product code is unchanged.
+
+- Make the Windows tests much faster by sending their file permission checks to
+  one PowerShell process per test file instead of starting a new one for every
+  check. The checks still run the product's own scripts against real files, and
+  a new test compares both ways. The permission helper's own tests, and at least
+  one case or file for each protected area, still start a process per check as
+  the product does. Product code is unchanged.
+
+  Most sidebar roster cases, and native launch cases about arguments or injected
+  failures, now use the light Windows policy that checks object types. Two
+  shell and wave cases get a longer limit for a slow first start.
+
+- Fix a test that could fail by chance in Windows CI after #1287. It compares
+  the order of protection checks between two runs of the native Claude
+  attach-route store. One run used an instant stand-in check, so two directory
+  changes could share a timestamp and the store then correctly skipped a repeat
+  check. That run uses the real Windows protection check again (#1182).
+
+- Run only one of several identical calls that a `codemode` script starts at once,
+  even when another extension delays one in the middle. Two could run before if
+  the arguments were not an object, or differed only by a common conversion, such
+  as `5` and `"5"`.
+
+  - The message for a blocked repeat made by a tool that the script called now
+    names that tool, instead of describing the repeat as the script's own call.
+  - A test comment about the tool-protection override deadline is corrected
+    (#1206). Its timing is unchanged.
+
+- Fix timing races in the native session tests that could fail unrelated
+  changes. These are test-only fixes; no relay or acquisition behavior changes.
+
+  - Three Codex relay tests could start a byte comparison before the previous
+    frame had reached the fake TUI: the id-bearing frame, unreadable terminal,
+    and invalid `turn/start` envelope tests. They now wait for that whole frame
+    first. The comparisons are as strict as before. The retired turn test
+    measured the same way, so its wait could end early; it has the same fix.
+  - The Claude test that keeps running work across `/clear`, `/resume`,
+    compaction, and a new transcript now waits for reads of both the old and new
+    transcripts before it checks the counts.
+
+- Recover a remote host's session list when it goes stale but its connection stays
+  open. Before, a relayed host could stay `[stale]` on every viewer after the
+  relay itself was showing it as current again.
+
+  An owner under heavy load can end one viewer's roster subscription without
+  closing the stream. Nothing asked for it again. The viewer now requests a fresh
+  roster after 1 second, then at longer intervals up to 30 seconds. This covers
+  direct, reverse and relayed hosts.
+
+  - A reverse or relayed route whose new roster stream fails is retried on the
+    same delays instead of being abandoned. Its last rows stay visible as stale.
+  - Retries stop when the route is withdrawn or access is refused. No connection
+    is opened, and no launch or other action is replayed.
+
+- Correct two code comments about refreshing a remote host's session list.
+
+  They said nothing is retried after a failed refresh. Since stale rosters
+  began recovering on their own, a later read-only roster request may be
+  scheduled. Only the comments changed; behavior is the same.
+
+- Fix settings changes being lost on Windows when another program was reading
+  the config file at the moment of the save. The save now tries the final
+  rename up to five times, 50 ms apart, checking before each try that the
+  write is still allowed. A save that still fails reports the error and leaves
+  the old settings in place. This also covers the saved "already run" mark of a
+  one-time scheduled task.
+
+- Fix finished background commands that could stay "running" on Windows when
+  another program was reading the job's record as the job ended. The helper
+  that tracks the job now keeps trying to write the final record for about ten
+  seconds before it exits. This mainly affected PowerShell 7 from the Microsoft
+  Store, where such a job could hold up a review and keep one of the eight job
+  slots.
+
+- Clear defunct entries from the saved session roster, and keep saving running
+  sessions when it is full.
+
+  The sidebar saved the position of every remote card it had ever shown. Those
+  entries built up until they could block every later save.
+
+  - A remote card's position is removed once its session is gone: at once when the
+    owner removes it while connected, or after the owner has been connected for 15
+    minutes without it. Losing or restarting a host still keeps the order, unless
+    it stays away for 30 days.
+  - Relayed hosts keep the same identity across connections, so their cards now
+    keep their order too. Entries left by the old changing identities are cleared.
+  - The limit on `roster.json` is now 1 MiB instead of 64 KiB. Older hosts cannot
+    read a roster larger than 64 KiB.
+  - A full roster no longer blocks the save. Inactive entries are left out before
+    active ones. The header, a sidebar notice, and the terminal bell announce it.
+    This also covers the limit of 64 local sessions.
+
+- Fix ways a finished Claude background shell or task could stay shown as running.
+  If Claude wrote a new session's transcript while Review Gate was finding it
+  missing, or an agent start with no usable id arrived first, Review Gate watched
+  the new file but didn't read what it already held. After a switch to a new
+  conversation, such as `/clear`, the check of that conversation could move the
+  reader past a completion it hadn't applied.
+- Keep a session idle when the rest of a `/clear` command's own records arrive
+  while Review Gate is checking the new conversation.
+- Fix four Claude transcript tests that failed on a busy machine. Three didn't wait
+  for reads already under way, and one replaced a file that Windows still had open.
+
+- Run the Claude test that keeps running work across `/clear`, `/resume`,
+  compaction, and a new transcript on Windows. It ran only on Linux, so a
+  Windows-only failure would have gone unnoticed. This changes CI test selection
+  only; the test and its expected counts are unchanged.
+
+- Trace sidebar incidents across sessions and hosts in rotating, metadata-only
+  JSON Lines logs. Change logging levels and retention in Settings or override
+  them through the environment. Host shortcuts migrate to the shared settings
+  file on save; invalid saved bindings open for correction with safe defaults.
+
+- Fix a race that could fail the forced PTY timeout test on unrelated changes.
+  This is a test-only fix.
+
+  The test's Python driver could clean up a child that had not yet moved to its
+  own process group. It then signalled its own group and killed itself. It now
+  signals only the child's own group, or just the child before that group
+  exists. The test also covers a child that is still in the driver's group.
+
+- Show how long each background subtask has been running. Every row in the
+  expanded live view now starts with the runtime and state, such as
+  `12m34s · running · execute · Diagnose full-suite hang · provider/model`, and
+  the collapsed line gives the runtime of each task it names. The time uses the
+  same format as `ShellStart` jobs and keeps advancing when no new activity
+  arrives.
+
+  Runtime and state stay visible on a narrow terminal. A row that does not fit
+  drops the last command, then the reviewers, then the model's provider prefix,
+  and then shortens the title.
+
+  When a task leaves the list, its notification gives the final runtime, whether
+  it completed, failed, conflicted, or paused. A direct tool result that
+  replaces the notification gives it too.
+
+- Count only the time a subtask was active. Queued time counts. Time it was
+  stopped before `SubtasksContinue`, and time the application was closed, does
+  not. The totals in `SubtasksInspect` and `SubtasksWatch` previously included
+  that time and now match the live view.
+
+- Show which worker has each task in `SubtasksInspect` text, for Pi and for
+  native Claude and Codex conversations. Until now it named a worker only for
+  tasks started on a chosen model. For the rest, an orchestrating model had to
+  wait for a `SubtasksWatch` checkpoint or read task files.
+
+  The new `executor:` line uses the same order as `SubtasksWatch` and the live
+  widget, including after a failover: the model the worker reported, then the
+  recorded selection, then the recorded entry ID. A task with none of these
+  shows `executor pending`. `SubtasksInspect` limits the label to 200
+  characters and never takes it from current settings. A task with only an entry
+  ID can therefore read differently in `SubtasksWatch` and the widget, which
+  still look that ID up in settings.
+
 ## [0.1.0-dev.403]
 
 - Choose the Host in terminal New Session from a searchable list. Press Enter on

@@ -259,6 +259,37 @@ test("POSIX direct-child fallback reports failed group signaling", { skip: proce
   }
 });
 
+test("a second termination attempt after the tree already ended keeps the settlement confirmed", async () => {
+  const controller = new AbortController();
+  let descendant = 0;
+  const result = await runPromptProcess({
+    command: process.execPath,
+    args: ["-e", [
+      "const {spawn}=require('node:child_process');",
+      "spawn(process.execPath,['-e','console.log(process.pid);setInterval(()=>{},1000)'],{stdio:['ignore','inherit','inherit']});",
+      "setInterval(()=>{},1000);",
+    ].join("")],
+    cwd: process.cwd(),
+    prompt: "abort tree",
+    timeoutMs: 30_000,
+    // The second attempt is due before Node can report the exit the first caused.
+    terminationEscalationMs: 0,
+    signal: controller.signal,
+    onStdoutChunk: (chunk) => {
+      descendant ||= Number(chunk);
+      controller.abort();
+    },
+  });
+  assert.equal(result.aborted, true);
+  assert.equal(result.terminationError, undefined);
+  assert.equal(result.processSettlement, "confirmed");
+  assert.ok(descendant > 0);
+  // POSIX keeps a killed orphan's PID until init reaps it.
+  const gone = () => { try { process.kill(descendant, 0); return false; } catch { return true; } };
+  for (const deadline = Date.now() + 10_000; !gone() && Date.now() < deadline;) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.throws(() => process.kill(descendant, 0), { code: "ESRCH" }, "the descendant ended with its tree");
+});
+
 test("POSIX abort escalates after the leader exits while a descendant holds stdio open", { skip: process.platform === "win32" }, async () => {
   const controller = new AbortController();
   let groupId: number | undefined;

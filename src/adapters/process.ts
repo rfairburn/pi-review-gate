@@ -557,10 +557,17 @@ export async function runPromptProcess(input: {
       if (forceKillTimer) {
         return;
       }
+      let windowsTreeEnded = false;
       const attemptTermination = (signal: NodeJS.Signals) => {
+        // A successful taskkill /T /F already ended the whole tree. A busy host
+        // can reach the second attempt before Node reports that exit, and it
+        // would only turn the missing process into uncertain cleanup. Nothing
+        // is confirmed until the close event arrives.
+        if (windowsTreeEnded) return;
         try {
           const failure = terminateProcessTree(proc, signal);
           if (failure) terminationError = joinDiagnostics(terminationError, failure);
+          else windowsTreeEnded = process.platform === "win32";
         } catch (error) {
           // Keep callback/timer termination fail-closed even if the shared
           // helper itself encounters an unexpected synchronous exception.

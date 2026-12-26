@@ -3210,8 +3210,9 @@ test("#857: a declared clone reaches the handler exactly, relays only fixed reas
 });
 
 test("#857: only a clone waits on the longer clone deadline, and its expiry is unknown, never retried", async () => {
-  brokerTest.setSpawnTimeoutForTests(30);
-  brokerTest.setCloneSpawnTimeoutForTests(250);
+  // Long enough for a busy machine to read each request before its deadline.
+  brokerTest.setSpawnTimeoutForTests(1_000);
+  brokerTest.setCloneSpawnTimeoutForTests(2_000);
   try {
     const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
     let calls = 0;
@@ -3236,7 +3237,7 @@ test("#857: only a clone waits on the longer clone deadline, and its expiry is u
     await waitFor(() => replies.length === 2);
     assert.equal(replies[1]!.outcome, "unknown");
     assert.equal(Object.hasOwn(replies[1]!, "cloneFailure"), false, "a lost clone outcome is unknown, never a guessed reason");
-    assert.ok(Date.now() - started >= 200, "the clone waited on its own deadline");
+    assert.ok(Date.now() - started >= 1_900, "the clone waited on its own deadline");
     assert.equal(calls, 2, "each request invoked the handler once");
     await disposeBroker(broker);
   } finally {

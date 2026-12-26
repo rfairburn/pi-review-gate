@@ -9,7 +9,7 @@
  */
 import { logApplicationEvent, type ApplicationEvent } from "./session-host/application-events";
 import { reviewCaptureTimeoutDetail } from "./review-checkpoint-failure";
-import type { ReviewRunOutput } from "./review";
+import type { AskReviewerOutput, ReviewRunOutput } from "./review";
 import type { ReviewResult } from "./schema";
 
 /** Identity shared by every phase of one review operation. */
@@ -93,7 +93,7 @@ const withoutReview: Record<NonNullable<ReviewRunOutput["noReviewReason"]>, Revi
   window_changed_while_waiting: { outcome: "stale", reason: "replaced" },
 };
 
-export function describeReviewOutput(output: ReviewRunOutput, signal: AbortSignal | undefined): ReviewPhaseResult {
+export function describeReviewOutput(output: ReviewRunOutput | AskReviewerOutput, signal: AbortSignal | undefined): ReviewPhaseResult {
   if (output.result) return describeReviewerResult(output.result, signal);
   if (signal?.aborted) return cancelled;
   if (output.noReviewReason) return withoutReview[output.noReviewReason];

@@ -75,6 +75,7 @@ async function entrypoint(t: TestContext, options: { tui?: boolean; hold?: boole
   delete process.env.PI_REVIEW_GATE_DISABLED;
 
   const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
+  const commands = new Map<string, (args: string, ctx: unknown) => unknown>();
   const sent: string[] = [];
   const editors: FakeBridgeEditor[] = [];
   const bridge = createBridgeUi({ keybindings: fakeKeybindingsManager(), drivers: [] });
@@ -84,6 +85,7 @@ async function entrypoint(t: TestContext, options: { tui?: boolean; hold?: boole
   }
   const ui = { ...(options.tui ? bridge.ui : {}), notify() {} };
   const pi = {
+    registerCommand(name: string, spec: { handler: (args: string, ctx: unknown) => unknown }) { commands.set(name, spec.handler); },
     on(name: string, handler: (...args: unknown[]) => unknown) { hooks.set(name, [...(hooks.get(name) ?? []), handler]); },
     notify() {}, ui,
     sendUserMessage(message: string) { sent.push(message); },
@@ -104,9 +106,28 @@ async function entrypoint(t: TestContext, options: { tui?: boolean; hold?: boole
   await writeFile(join(dir, "SECRET-file.ts"), "after\n", "utf8");
   await trigger(hooks, "agent_end", { cwd: dir, ui }, ctx);
   const settling = trigger(hooks, "agent_settled", { cwd: dir, ui }, ctx);
-  return { dir, events, hooks, ctx, sent, editors, settling, input, run, reviewing: () => waitForFile(started),
+  return { dir, events, hooks, commands, ctx, sent, editors, settling, input, run, reviewing: () => waitForFile(started),
     letReviewerFinish: () => writeFile(release, "go", "utf8") };
 }
+
+test("#1309 manual Pi reviews and reviewer questions use the same correlated phases without command text", async t => {
+  const e = await entrypoint(t);
+  await e.settling;
+  for (const name of ["ask-reviewer", "ask-reviewer-interactive", "review-now"]) {
+    if (name === "review-now") {
+      await e.input(SECOND, "interactive");
+      await e.run(SECOND);
+      await writeFile(join(e.dir, "SECRET-file.ts"), "changed again\n");
+    }
+    e.events.length = 0;
+    await e.commands.get(name)!("SECRET question", e.ctx);
+    const complete = finished(e.events, "review.complete");
+    assert.equal(complete.outcome, "passed", name);
+    assert.equal(finished(e.events, "review.settle").correlationId, complete.correlationId);
+    assert.equal(finished(e.events, "review.invoke").correlationId, complete.correlationId);
+    assertOperationalOnly(e.events, e.dir);
+  }
+});
 
 test("#1309 a Pi turn's review phases share one operation and separate settlement from the next start", async (t) => {
   const e = await entrypoint(t);

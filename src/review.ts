@@ -305,6 +305,7 @@ export interface PausedExchangeInput {
 }
 
 export interface AskReviewerInput {
+  observation?: ReviewObservation;
   evidencePolicy?: ReviewEvidencePolicy;
   /** See {@linkcode ReviewRunInput.queuedCheckpointFailure}; never consumed by a question. */
   queuedCheckpointFailure?: string;
@@ -1481,7 +1482,14 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
  * refused — with nothing read, written, or launched — and can be retried once the
  * owner settles.
  */
-export async function runAskReviewer(input: AskReviewerInput): Promise<AskReviewerOutput> {
+export function runAskReviewer(input: AskReviewerInput): Promise<AskReviewerOutput> {
+  return observeReviewPhase({
+    observation: input.observation, event: "review.settle", reason: "question", startLevel: "info", signal: input.signal,
+    describe: (output) => describeReviewOutput(output, input.signal),
+  }, () => runAskReviewerWithOwnership(input));
+}
+
+async function runAskReviewerWithOwnership(input: AskReviewerInput): Promise<AskReviewerOutput> {
   const ownedWindow = input.window;
   if (!ownedWindow) return runAskReviewerCore(input);
   const release = claimPiReviewWindow(ownedWindow);
@@ -1509,6 +1517,7 @@ async function runAskReviewerCore(input: AskReviewerInput): Promise<AskReviewerO
   let collected: CurrentChanges | UnavailableEvidence;
   try {
     collected = await collectCurrentChanges({
+      observation: input.observation,
       cwd: input.cwd,
       checkpointScope: input.checkpointScope,
       before: input.before,
@@ -1611,6 +1620,7 @@ async function runAskReviewerSettled(input: AskReviewerInput, collected: Current
     signal: input.signal,
     reviewSequence,
     kind: "reviewer question",
+    observation: input.observation,
     notify: input.notify,
     onUpdate: input.onUpdate,
   });

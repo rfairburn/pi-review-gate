@@ -17,7 +17,7 @@ import {
   type ReviewGateState,
   type ReviewBaseline,
 } from "./state";
-import { ReviewerQuestionSupersededError, runAskReviewer, runReview } from "./review";
+import { ReviewerQuestionSupersededError, runAskReviewer, runReview, type AskReviewerOutput, type ReviewRunOutput } from "./review";
 import { primaryEvidencePolicy, evidenceMethodNotice, latchPrimarySnapshotFallback, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, TOOLS_ONLY_LABEL } from "./review-evidence";
 import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor, snapshotFallbackWarning } from "./review-checkpoint-failure";
 import { sendPrimaryEvidenceWarning } from "./activation/primary-evidence";
@@ -29,6 +29,9 @@ import { createReviewTransmissionMessage, deliverReviewTransmission, type Review
 import { dispatchModelDelivery, isNotificationDeliveryKind, queueModelDelivery } from "./durable-delivery";
 import { editNativeTextField, type NativeTextFieldUi } from "./native-text-field";
 import { routeForegroundEscape } from "./foreground-escape";
+import type { PromptTiming } from "./activation/prompt-timing";
+import { logApplicationEvent } from "./session-host/application-events";
+import { describeReviewOutput } from "./review-observation";
 
 export interface RegisterCommandsInput {
   pi: unknown;
@@ -43,6 +46,7 @@ export interface RegisterCommandsInput {
   prepareReviewerQuestion?: (commandName: string, ctx: unknown) => Promise<void | ReviewGateState["reviewWindow"]>;
   onStateChanged?: () => void | Promise<void>;
   releaseQueuedUserInputs?: () => Promise<void>;
+  prompts?: Pick<PromptTiming, "released">;
   /**
    * #758: tracked background writers that must reach an idle transition before a
    * manual review may adopt a forward-only replacement basis for a lost Git
@@ -103,6 +107,18 @@ export function registerCommands(input: RegisterCommandsInput): void {
   });
   const isSessionActive = input.isSessionActive ?? (() => true);
   const currentConfig = () => input.getConfig?.() ?? input.config;
+  // A command run finishes when it returns a result to its handler. This
+  // does not imply the result was later saved, accepted or sent to a model.
+  const commandReview = () => {
+    const observation = { backend: "pi" as const, conversationId: input.state.checkpointScope?.sessionId, correlationId: randomUUID() };
+    const started = performance.now();
+    function complete(output: ReviewRunOutput | AskReviewerOutput | undefined, signal?: AbortSignal): void {
+      const result = output ? describeReviewOutput(output, signal)
+        : { outcome: signal?.aborted ? "cancelled" as const : "failed" as const, level: "warn" as const };
+      logApplicationEvent({ ...observation, event: "review.complete", durationMs: performance.now() - started, ...result });
+    }
+    return { observation, complete };
+  };
   const sendCommandNotice = (ctx: unknown, message: string): Promise<void> =>
     isSessionActive() ? sendNotice(ctx, message) : Promise.resolve();
 
@@ -160,7 +176,9 @@ export function registerCommands(input: RegisterCommandsInput): void {
         return;
       }
       const windows = [input.state.reviewWindow, input.state.lastQuestionWindow];
+      const held = input.state.pendingModelDeliveries.filter(item => item.kind === "queued_user_input" && item.status === "queued");
       clearReviewState(input.state);
+      for (const item of held) input.prompts?.released(item, "cancelled");
       await Promise.all(windows.map((window) => removeTransientWindowBundle(window)));
       await sendCommandNotice(
         ctx,
@@ -236,10 +254,12 @@ export function registerCommands(input: RegisterCommandsInput): void {
       const boundExchange = window.activeExchange;
       const boundExchangeCount = window.exchanges.length;
       const activityAtStart = input.workspaceActivity?.();
+      const trace = commandReview();
       try {
         const activityNotice = activityAtStart && manualReviewActivityNotice(activityAtStart);
         if (activityNotice) await sendCommandNotice(ctx, activityNotice);
         output = await runReview({
+          observation: trace.observation,
           evidencePolicy: primaryEvidencePolicy(input.config, input.state),
           // #758: this is a supported Pi Primary flow, so a proven loss of the
           // window's live-armed Git before-state may settle as the bounded
@@ -277,6 +297,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
           onInvocationPrepared: () => input.onStateChanged?.(),
         });
       } finally {
+        trace.complete(output, reviewSignal);
         await statusTracker.clear({ immediate: reviewSignal?.aborted, signal: reviewSignal });
         reviewAbort.cleanup();
         settleCommandReview();
@@ -705,8 +726,10 @@ export function registerCommands(input: RegisterCommandsInput): void {
         getResult: () => output?.result,
       });
       const reviewSignal = combineAbortSignals(extractSignal([ctx]), reviewAbort.signal);
+      const trace = commandReview();
       try {
         output = await runAskReviewer({
+          observation: trace.observation,
           evidencePolicy: disabledWindow
             ? { scope: "primary", toolOnly: false, snapshotFailureFallback: false }
             : primaryEvidencePolicy(input.config, input.state),
@@ -731,6 +754,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
           onInvocationPrepared: () => input.onStateChanged?.(),
         });
       } finally {
+        trace.complete(output, reviewSignal);
         await statusTracker.clear({ immediate: reviewSignal?.aborted, signal: reviewSignal });
         reviewAbort.cleanup();
         settleCommandReview();

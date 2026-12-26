@@ -1497,6 +1497,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     : pi;
   registerCommands({
     pi: commandHost,
+    prompts: promptTiming,
     cwd: () => currentCwd,
     config,
     getConfig: () => materializeReviewConfig(config, currentScopedModels),

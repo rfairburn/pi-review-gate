@@ -6,6 +6,8 @@ import type { LoggingSettings } from "../src/session-host/application-settings";
 import { SidebarController, type SidebarAction, type SidebarControllerOptions } from "../src/session-host/sidebar";
 
 const DOWN = "\x1b[B";
+const LEFT = "\x1b[D";
+const RIGHT = "\x1b[C";
 const ENTER = "\r";
 const ENTER_REPEAT = "\x1b[13;1:2u";
 const ENTER_RELEASE = "\x1b[13;1:3u";
@@ -54,6 +56,31 @@ function openEditor(host: Host): void {
 
 const set = (value: string): string[] => [CLEAR, ...value];
 
+function controlCell(host: Host, text: string): { column: number; row: number } {
+  const lines = host.pane();
+  const row = lines.findIndex((line) => line.includes(text));
+  assert.ok(row >= 0, `no drawn control ${JSON.stringify(text)}:\n${lines.join("\n")}`);
+  return { column: lines[row]!.indexOf(text) + 1, row };
+}
+
+function clickAt(host: Host, column: number, row: number): boolean {
+  void host.pane();
+  return host.controller.captureMousePresentation().activateFormRowAt(column, row, COLS, ROWS);
+}
+
+function clickControl(host: Host, text: string): boolean {
+  const at = controlCell(host, text);
+  return clickAt(host, at.column, at.row);
+}
+
+function clickField(host: Host, prefix: string, offset: number): boolean {
+  const lines = host.pane();
+  const row = lines.findIndex((line) => line.includes(prefix));
+  assert.ok(row >= 0, `no drawn field ${JSON.stringify(prefix)}:\n${lines.join("\n")}`);
+  const start = lines[row]!.indexOf(prefix) + prefix.length;
+  return clickAt(host, start + offset, row);
+}
+
 test("Settings lists Logging last, and only when logging settings are supplied", () => {
   const host = open({ reviewSettings: { open: async () => {} } });
   host.send(DOWN, ENTER);
@@ -79,7 +106,7 @@ test("editing all three fields saves one validated value and shows it on the nex
   const host = open();
   openEditor(host);
   assert.match(host.text(), /> Level: info[^]*  MiB per file: 10\n  Files: 5/);
-  host.send(...set("debug"), TAB, ...set("25"), TAB, ...set("3"), ENTER);
+  host.send(LEFT, RIGHT, RIGHT, TAB, ...set("25"), TAB, ...set("3"), ENTER);
   const logging: LoggingSettings = { level: "debug", fileMiB: 25, files: 3 };
   assert.deepEqual(host.saves(), [{ type: "logging-save", requestId: 1, logging }]);
   assert.match(host.text(), /Saving logging settings/);
@@ -96,7 +123,7 @@ test("editing all three fields saves one validated value and shows it on the nex
 test("Escape cancels back to Settings, then the roster, and discards the draft", () => {
   const host = open();
   openEditor(host);
-  host.send(...set("error"), ESC);
+  host.send(RIGHT, ESC);
   assert.ok(host.pane().includes("> Logging"), host.text());
   host.send(ENTER);
   assert.match(host.text(), /> Level: info/);
@@ -106,9 +133,40 @@ test("Escape cancels back to Settings, then the roster, and discards the draft",
   assert.deepEqual(host.actions, []);
 });
 
+test("Logging selector honors a remapped Cancel chord without a hidden level editor", () => {
+  const manager = {
+    matches(data: string, action: string): boolean {
+      if (action === "app.interrupt") return data === "\x18";
+      if (action === "tui.input.submit") return data === ENTER;
+      return false;
+    },
+    getDefinition(action: string): unknown {
+      return action === "tui.input.submit" ? {} : undefined;
+    },
+    getKeys(action: string): readonly string[] {
+      if (action === "app.interrupt") return ["ctrl+x"];
+      if (action === "tui.input.submit") return ["enter"];
+      return [];
+    },
+  };
+  const host = open({
+    reviewSettings: {
+      open: async () => {},
+      loadKeybindings: () => ({ manager, run: <T>(operation: () => T): T => operation() }),
+    },
+  });
+  openEditor(host);
+  host.send(RIGHT, ESC);
+  assert.match(host.text(), /> Level: debug/);
+  host.send("\x18");
+  assert.ok(host.pane().includes("> Logging"), host.text());
+  host.send(ENTER);
+  assert.match(host.text(), /> Level: info/);
+  assert.deepEqual(host.saves(), []);
+});
+
 test("an invalid value is refused on its own field and can be corrected", () => {
   for (const [index, value, message] of [
-    [0, "loud", /! Level must be off, error, warn, info or debug/],
     [1, "0", /! MiB per file must be a positive whole number/],
     [1, "1.5", /! MiB per file must be a positive whole number/],
     [2, "-1", /! Files must be a positive safe integer/],
@@ -121,9 +179,10 @@ test("an invalid value is refused on its own field and can be corrected", () => 
     host.send(TAB, ENTER);
     assert.deepEqual(host.saves(), [], value);
     assert.match(host.pane().join(" ").replace(/\s+/g, " "), message);
-    host.send(...set(index === 0 ? "warn" : "7"), ENTER);
+    host.send(...set("7"), ENTER);
+    const correction = index === 1 ? { fileMiB: 7 } : { files: 7 };
     assert.deepEqual(host.saves().map((save) => save.logging), [
-      { ...SAVED, ...[{ level: "warn" }, { fileMiB: 7 }, { files: 7 }][index] },
+      { ...SAVED, ...correction },
     ]);
   }
 });
@@ -131,7 +190,7 @@ test("an invalid value is refused on its own field and can be corrected", () => 
 test("a failed save keeps the draft open with its sanitized reason and can be retried", () => {
   const host = open();
   openEditor(host);
-  host.send(...set("off"), ENTER);
+  host.send(RIGHT, RIGHT, ENTER);
   host.controller.failLoggingSave(1, "not \x1b[31msaved");
   assert.match(host.text(), /! not .*saved/);
   assert.match(host.text(), /> Level: off/);
@@ -157,7 +216,7 @@ test("environment overrides are shown but never drafted or saved", () => {
 test("only the outstanding request settles, and a cancelled editor stays closed", () => {
   const host = open();
   openEditor(host);
-  host.send(...set("warn"), ENTER);
+  host.send(LEFT, ENTER);
   assert.equal(host.controller.completeLoggingSave(99, SAVED), false);
   host.controller.failLoggingSave(99, "stale failure");
   assert.match(host.text(), /Saving logging settings/);
@@ -197,24 +256,81 @@ test("the editor's keys, pastes and held Enter never reach the child", () => {
   assert.deepEqual(toggled.actions, [{ type: "visibility", visible: false }]);
 });
 
-test("a click opens Logging and places the caret; a pending save or the next field refuses it", () => {
+test("Logging mouse controls select, place numeric carets, save, and reopen", () => {
   const host = open();
   host.send(DOWN, ENTER);
-  const click = (column: number, row: number, map = host.controller.captureMousePresentation()): boolean =>
-    map.activateFormRowAt(column, row, COLS, ROWS);
-  assert.equal(click(3, host.pane().indexOf("  Logging")), true);
-  const row = host.pane().findIndex((line) => line.startsWith("> Level: info"));
-  const drawn = host.controller.captureMousePresentation();
-  assert.equal(click("> Level: ".length, row, drawn), true);
-  host.controller.handleInput("x");
-  assert.match(host.text(), /> Level: xinfo/);
-  host.send("\x7f", TAB);
-  assert.equal(click("> Level: ".length, row, drawn), false);
-  void host.pane();
+  assert.equal(clickControl(host, "Logging"), true);
+  assert.match(host.text(), /> Level: info/);
+  assert.equal(clickControl(host, "[<]"), true);
+  assert.match(host.text(), /> Level: warn/);
+  assert.equal(clickControl(host, "[>]"), true);
+  assert.match(host.text(), /> Level: info/);
+  assert.equal(clickControl(host, "[>]"), true);
+  assert.match(host.text(), /> Level: debug/);
+
+  // Click after the first MiB digit and before the only Files digit. The
+  // submitted values prove that the native editor received those carets.
+  assert.equal(clickField(host, "  MiB per file: ", 1), true);
+  host.send("9");
+  // Clicking the already-active editor uses the same native caret route.
+  assert.equal(clickField(host, "> MiB per file: ", 3), true);
+  host.send("0");
+  assert.equal(clickField(host, "  Files: ", 0), true);
+  host.send("3");
+  assert.equal(clickControl(host, "[Save]"), true);
+  const logging: LoggingSettings = { level: "debug", fileMiB: 1900, files: 35 };
+  assert.deepEqual(host.saves(), [{ type: "logging-save", requestId: 1, logging }]);
+  assert.equal(host.controller.completeLoggingSave(1, logging), true);
+
+  host.controller.openLoggingSettings();
+  assert.match(host.text(), /> Level: debug/);
+  assert.match(host.text(), /MiB per file: 1900/);
+  assert.match(host.text(), /Files: 35/);
+});
+
+test("Logging mouse Cancel discards the draft and reopens saved values", () => {
+  const host = open();
+  host.send(DOWN, ENTER);
+  assert.equal(clickControl(host, "Logging"), true);
+  assert.equal(clickControl(host, "[>]"), true);
+  assert.equal(clickField(host, "  MiB per file: ", 2), true);
+  host.send("9");
+  assert.match(host.text(), /MiB per file: 109/);
+  assert.equal(clickControl(host, "[Cancel]"), true);
+  assert.deepEqual(host.saves(), []);
+
+  host.controller.openLoggingSettings();
+  assert.match(host.text(), /> Level: info/);
+  assert.match(host.text(), /MiB per file: 10/);
+  assert.match(host.text(), /Files: 5/);
+});
+
+test("Logging pointer targets refuse stale frames and pending saves", () => {
+  const host = open();
+  openEditor(host);
+  const levelLines = host.pane();
+  const levelRow = levelLines.findIndex((line) => line.includes("[>]"));
+  assert.ok(levelRow >= 0);
+  const levelColumn = levelLines[levelRow]!.indexOf("[>]") + 1;
+  const stale = host.controller.captureMousePresentation();
+  host.controller.handleInput(RIGHT);
+  assert.equal(stale.activateFormRowAt(levelColumn, levelRow, COLS, ROWS), false);
+  assert.match(host.text(), /> Level: debug/);
+
   host.send(ENTER);
-  const active = host.pane().findIndex((line) => line.startsWith("> MiB per file"));
-  assert.equal(click("> MiB per file: ".length, active), false);
   assert.equal(host.saves().length, 1);
+  const savingLines = host.pane();
+  const saveRow = savingLines.findIndex((line) => line.includes("[Save]"));
+  assert.ok(saveRow >= 0);
+  const saveColumn = savingLines[saveRow]!.indexOf("[Save]") + 1;
+  const pending = host.controller.captureMousePresentation();
+  assert.equal(pending.activateFormRowAt(saveColumn, saveRow, COLS, ROWS), false);
+  const numericRow = savingLines.findIndex((line) => line.includes("  MiB per file: "));
+  assert.ok(numericRow >= 0);
+  const numericColumn = savingLines[numericRow]!.indexOf("  MiB per file: ") + "  MiB per file: ".length;
+  assert.equal(pending.activateFormRowAt(numericColumn, numericRow, COLS, ROWS), false);
+  assert.equal(host.saves().length, 1, "a pending save accepts no second pointer action");
+  assert.equal(host.controller.completeLoggingSave(1, { ...SAVED, level: "debug" }), true);
 });
 
 test("openLoggingSettings shows a sanitized startup warning until a save succeeds", () => {

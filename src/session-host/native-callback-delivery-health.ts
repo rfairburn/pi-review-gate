@@ -14,8 +14,8 @@
  *
  * - the private diagnostics log: every undelivered or uncertain event, and each
  *   episode's start and end, with a fixed reason code;
- * - the human: one sidebar notice when an episode starts, an updated count for
- *   each event it misses, and one notice when the channel works again;
+ * - the human: a line on the row's session card while an episode lasts, with an
+ *   updated count for each event it misses;
  * - the model: a short notice appended to every managed tool result while the
  *   episode lasts, then once more, after it ends, to say how many events were
  *   missed and that they are not resent.
@@ -61,7 +61,7 @@ export type NativeCallbackDeliveryHealthReport =
     /** The channel was observed missing, or an event was not delivered, after it had worked. */
     readonly kind: "degraded";
     readonly reason: string;
-    /** When this tracker observed the loss (epoch ms). */
+    /** When this tracker observed the loss, or the pause that turned into it (epoch ms). */
     readonly since: number;
     /** When the manager recorded the binding ending, if it did (epoch ms). */
     readonly lostAt?: number;
@@ -114,9 +114,10 @@ export interface NativeCallbackDeliveryHealth {
   /**
    * Record whether the run's sender is current right now. Only a caller that has
    * already proved the run current and its row still on the hold's slot calls
-   * this; `loss` is read only when a new episode starts. A current sender arms
-   * the tracker and ends an episode opened by absence alone, never one in which
-   * a current sender's send failed.
+   * this; `loss` is read only to start an episode or while a pause is open, which
+   * any other reason turns into an outage. A current sender arms the tracker and
+   * ends an episode opened by absence alone, never one in which a current
+   * sender's send failed.
    */
   observe(current: boolean, loss: () => NativeCallbackSenderLoss): void;
   /**
@@ -139,8 +140,8 @@ export interface NativeCallbackDeliveryHealth {
   noteSent(): void;
   /**
    * The model-facing notice for the next managed tool result, or undefined: the
-   * outage or pause notice on every call while an episode lasts, then the restored
-   * notice once (only when the model was told about the episode or it missed
+   * outage or pause notice on every call while an episode lasts, then the notice
+   * that it ended once (only when the model was told about the episode or it missed
    * events).
    */
   modelNotice(): string | undefined;
@@ -167,12 +168,12 @@ function isoOf(epochMs: number): string {
   }
 }
 
-/** Unread misses of earlier episodes and the bounds of the outages that contributed them. */
+/** Unread misses of earlier episodes and the bounds of the episodes that contributed them. */
 export interface NativeCallbackEarlierMisses {
   readonly since: number;
   readonly until: number;
   readonly undelivered: number;
-  /** The window covers more than one miss-bearing outage, not one continuous one. */
+  /** The window covers more than one miss-bearing episode, not one continuous one. */
   readonly spansMultipleOutages?: true;
   /** Every miss in the window came from a pause after the user's interrupt (#1060). */
   readonly pausesOnly?: true;
@@ -225,7 +226,7 @@ export function nativeCallbackResumedModelNotice(
   return `Subtask callbacks to this conversation work again. While they were paused after the user's interrupt (${isoOf(since)} to ${isoOf(until)}), ${missed}.${earlierSentence(earlier)}${check}`;
 }
 
-/** The one-shot model notice after an episode ends. */
+/** The one-shot model notice after an outage ends. */
 export function nativeCallbackRestoredModelNotice(
   since: number,
   until: number,
@@ -260,9 +261,9 @@ interface Restored extends NativeCallbackEarlierMisses {
 }
 
 /**
- * The unread history after one more recovery: a missless outage leaves the
+ * The unread history after one more episode ended: one without misses leaves the
  * existing window unchanged; a miss-bearing one extends it and, when combined
- * with an earlier one, marks it as spanning several outages.
+ * with an earlier one, marks it as spanning several episodes.
  */
 function foldEarlier(restored: Restored | undefined): NativeCallbackEarlierMisses | undefined {
   if (restored === undefined) return undefined;

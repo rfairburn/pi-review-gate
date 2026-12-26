@@ -156,7 +156,7 @@
  * observed working and is then missing, or that positively fails an event,
  * starts an episode, an outage or a pause (#1060): the host's
  * `onCallbackDelivery` receives each report (for its private diagnostics log and
- * sidebar notice), and the tool result carries the tracker's model notice. This
+ * the row's session card), and the tool result carries the tracker's model notice. This
  * adds no delivery path: nothing is queued, resent, or summarized, and no
  * fallback channel exists.
  *

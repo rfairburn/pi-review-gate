@@ -103,10 +103,13 @@ async function fixture(): Promise<DeviceLiveFixture> {
       return browser;
     },
     async close() {
-      await manager.shutdown();
-      if (browser) await browser.close().catch(() => undefined);
-      await new Promise<void>((resolve) => started.server.close(() => resolve()));
-      await rm(workspaceRoot, { recursive: true, force: true });
+      try {
+        await manager.shutdown();
+      } finally {
+        if (browser) await browser.close().catch(() => undefined);
+        await new Promise<void>((resolve) => started.server.close(() => resolve()));
+        await rm(workspaceRoot, { recursive: true, force: true });
+      }
     },
   };
 }

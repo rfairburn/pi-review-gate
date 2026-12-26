@@ -1728,8 +1728,11 @@ test("real browser form listeners require confirmation before any background dis
     await new Promise<void>((resolve) => setTimeout(resolve, 100));
     assert.equal(autosaves, 0, "direct, delegated, and keyboard listeners never run before UI approval");
   } finally {
-    await manager.shutdown();
-    await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    try {
+      await manager.shutdown();
+    } finally {
+      await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    }
   }
 });
 
@@ -1753,8 +1756,11 @@ test("real credential-form detection matches autocomplete tokens case-insensitiv
     const ref = (await manager.snapshot(opened.session, opened.tab, 2_000)).snapshot.match(/button "Sign in"[^\n]*\[ref=([^\]]+)\]/)![1];
     await assert.rejects(manager.click(opened.session, opened.tab, ref, async () => true), /model credential submission is disabled/);
   } finally {
-    await manager.shutdown();
-    await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    try {
+      await manager.shutdown();
+    } finally {
+      await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    }
   }
 });
 
@@ -1787,8 +1793,11 @@ test("real BrowserType appends despite an existing caret at the start", async ()
     assert.doesNotMatch(after.snapshot, /head/);
     assert.doesNotMatch(after.snapshot, /headtail/);
   } finally {
-    await manager.shutdown();
-    await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    try {
+      await manager.shutdown();
+    } finally {
+      await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    }
   }
 });
 
@@ -1906,8 +1915,11 @@ test("real BrowserInspect uses computed accessibility semantics without invoking
     assert.equal(requests.some((request) => request.startsWith("/probe-")), false);
     await manager.close(opened.session);
   } finally {
-    await manager.shutdown();
-    await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    try {
+      await manager.shutdown();
+    } finally {
+      await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    }
   }
 });
 
@@ -1987,8 +1999,11 @@ test("real Chromium follows a public redirect only through the pinned broker dia
     assert.equal(closed.alreadyClosed, true);
     assert.ok(closed.broker && closed.broker.connections >= 2);
   } finally {
-    await manager.shutdown();
-    await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    try {
+      await manager.shutdown();
+    } finally {
+      await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    }
   }
 });
 
@@ -2046,8 +2061,11 @@ test("real Chromium loads data/blob images and valid downloadable fonts", async 
     assert.equal(requests.includes("/font.ttf"), true, "valid custom font transfers through the broker");
     await manager.close(opened.session);
   } finally {
-    await manager.shutdown();
-    await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    try {
+      await manager.shutdown();
+    } finally {
+      await new Promise<void>((resolve, reject) => origin.close((error) => error ? reject(error) : resolve()));
+    }
   }
 });
 

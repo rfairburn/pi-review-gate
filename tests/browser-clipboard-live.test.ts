@@ -74,10 +74,13 @@ async function fixture(): Promise<ClipboardFixture> {
       return browser;
     },
     async close() {
-      await manager.shutdown();
-      if (browser) await browser.close().catch(() => undefined);
-      await Promise.all([a.server, b.server].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-      await rm(workspaceRoot, { recursive: true, force: true });
+      try {
+        await manager.shutdown();
+      } finally {
+        if (browser) await browser.close().catch(() => undefined);
+        await Promise.all([a.server, b.server].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+        await rm(workspaceRoot, { recursive: true, force: true });
+      }
     },
   };
 }

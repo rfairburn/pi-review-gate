@@ -62,8 +62,11 @@ test("interactive navigation exceeds former host, request, navigation and action
     assert.ok(closed.broker!.connections > 256);
     assert.ok(closed.broker!.ledgerDropped > 0);
   } finally {
-    await manager.shutdown();
-    await origin.close();
+    try {
+      await manager.shutdown();
+    } finally {
+      await origin.close();
+    }
   }
   assert.equal(manager.activeSessionCount(), 0);
 });

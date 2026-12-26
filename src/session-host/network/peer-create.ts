@@ -609,7 +609,8 @@ export type PeerNativeTargetsRefreshNotSentReason =
  * - `not-sent`: positively nothing was requested.
  * - `failed`: a resubscribe was requested and no complete fresh observation could
  *   be committed for the same destination facts (deadline, refusal, loss, or a
- *   replacement). The observation is then not current; nothing is retried.
+ *   replacement). The observation is then not current. This request is not
+ *   retried; a later read-only roster request may be scheduled separately.
  */
 export type PeerNativeTargetsRefreshResult =
 	| { readonly kind: "refreshed"; readonly hostRunId: string }

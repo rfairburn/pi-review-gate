@@ -4744,7 +4744,8 @@ class OwnedPeerCoordinator implements
 		}
 		if (projection === null) {
 			// The connection exists but its metadata view is not current; it is never
-			// replaced by a fabricated empty roster, and nothing is retried here.
+			// replaced by a fabricated empty roster. This refresh reports failure
+			// rather than waiting; a later read-only roster request may be scheduled.
 			runtime.message = HOST_MESSAGE.metadataUnavailable;
 			this.#emit();
 			this.#scheduleRosterRecovery(runtime, destinationEpoch, viewer);

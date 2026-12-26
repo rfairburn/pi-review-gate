@@ -2055,6 +2055,8 @@ export async function executeWaveLanding(
         // Not empty.
       }
     }
+    // A Git child that may still be running is not an ordinary failed landing.
+    if (isCleanupUnconfirmed(err)) throw err;
     return {
       status: "rolled_back",
       appliedPaths: [],

@@ -98,6 +98,7 @@ import {
   createReattachmentBundle,
   buildOperationDiagnostics,
   createIncident,
+  markUnconfirmedCleanup,
   readOperationRecord,
   writeOperationRecord,
   type ExecutionIncident,
@@ -878,6 +879,34 @@ async function writeResult(artifactDir: string, result: WaveWorkerLifecycleResul
   );
 }
 
+/**
+ * Publish a failure. A killed Git child that may still be running is first
+ * recorded as an incident, which an interrupt after a restart reads, and a
+ * failed save never replaces the only report of it.
+ */
+async function writeFailedResult(artifactDir: string, result: WaveWorkerLifecycleResult, error: unknown, stage: string): Promise<void> {
+  if (!isCleanupUnconfirmed(error)) return writeResult(artifactDir, result);
+  try {
+    const operation = await readOperationRecord(join(artifactDir, "operation.json"));
+    operation.incidents.push(markUnconfirmedCleanup(createIncident({
+      attempt: operation.attempts.length,
+      generation: operation.generation,
+      cause: "workspace_error",
+      stage,
+      message: error.message,
+      retryable: false,
+    }), error));
+    await writeOperationRecord(operation);
+  } catch {
+    // The result below still carries the error.
+  }
+  try {
+    await writeResult(artifactDir, result);
+  } catch {
+    throw error;
+  }
+}
+
 async function appendEvidenceDisclosure(artifactDir: string, result: WaveWorkerLifecycleResult): Promise<void> {
   try {
     const value = JSON.parse(await readFile(join(artifactDir, "observed-tool-evidence.json"), "utf8")) as {
@@ -1629,7 +1658,7 @@ export async function runWaveWorkerLifecycle(
           reviewCycles,
           artifactDir: resolvedArtifactDir,
         };
-        await writeResult(resolvedArtifactDir, result);
+        await writeFailedResult(resolvedArtifactDir, result, error, "reviewing");
         return result;
       }
     } finally {
@@ -2295,7 +2324,7 @@ export async function runWaveWorkerLifecycle(
           ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
           reviewCycles, artifactDir: resolvedArtifactDir,
         };
-        await writeResult(resolvedArtifactDir, result);
+        await writeFailedResult(resolvedArtifactDir, result, error, "finalizing");
         return result;
       }
       const partialReviewerFailure = hasPartialReviewerFailure(reviewOutput.reviewerResults);

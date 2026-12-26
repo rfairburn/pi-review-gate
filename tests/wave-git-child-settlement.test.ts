@@ -10,7 +10,8 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, type ChildProcessByStdio, type PromiseWithChild } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { access, mkdir, mkdtemp, readdir, realpath, writeFile } from "node:fs/promises";
+import { mkdirSync } from "node:fs";
+import { access, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -20,7 +21,7 @@ import { normalizeConfig } from "../src/config";
 import { isCleanupUnconfirmed } from "../src/checkpoint/errors";
 import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
 import { executeWave } from "../src/execution/wave-controller";
-import { gitCatFileBlob, planWaveLanding } from "../src/execution/wave-landing";
+import { executeWaveLanding, gitCatFileBlob, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase, discoverWaveSource } from "../src/execution/wave-repository";
 import { createWorkerWorktree, pinCommit, removeWorktree } from "../src/execution/wave-worktrees";
 import { reportedTeardown } from "./helpers/reported-teardown";
@@ -128,6 +129,7 @@ type Captured = Awaited<ReturnType<typeof captureWaveBase>>;
 const unconfirmed: Array<{ name: string; words: string; nth?: number; run: (base: Captured, source: string, artifacts: string) => Promise<unknown> }> = [
   { name: "worktree creation keeps the worktree", words: "worktree add", run: (base) => createWorkerWorktree(base, "task-0") },
   { name: "a ref lookup is not an absent ref", words: "rev-parse --verify refs/pi-review-gate/waves", run: (base) => pinCommit(base, base.baseCommit, { type: "integration" }) },
+  { name: "a stuck ref creation is not looked up again", words: "update-ref", run: (base) => pinCommit(base, base.baseCommit, { type: "integration" }) },
   { name: "a landing plan does not continue without HEAD", words: "rev-parse HEAD", run: async (base, source) => {
     await pinCommit(base, base.baseCommit, { type: "integration" });
     return planWaveLanding(base, base.baseCommit, source);
@@ -173,6 +175,66 @@ test("#1306 unconfirmed wave Git child: cleaning up a failed worktree creation s
   assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
   await closed();
 });
+
+test("#1306 unconfirmed wave Git child: a landing stopped before it changed anything is not reported as rolled back", async (t) => {
+  const { source, artifacts } = await fixture(t);
+  const base = await capture(source, artifacts);
+  const { worktreeRoot } = await createWorkerWorktree(base, "task-0");
+  await writeFile(join(worktreeRoot, "added.txt"), "added\n");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@t.invalid", ...args], { cwd: worktreeRoot, encoding: "utf8" }).trim();
+  git("add", ".");
+  git("commit", "-qm", "added");
+  const commit = git("rev-parse", "HEAD");
+  await pinCommit(base, commit, { type: "integration" });
+  const plan = await planWaveLanding(base, commit, source);
+  const before = await readdir(source);
+  const { later, closed } = stickWhenStarted(t, "config --get-regexp");
+  const error = await executeWaveLanding(plan, base).then((result) => assert.fail(`landing settled as ${result.status}`), (reason: unknown) => reason);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  assert.deepEqual(await readdir(source), before, "nothing landed and no staged file is left");
+  await closed();
+});
+
+for (const saveFails of [false, true]) {
+  test(`#1306 unconfirmed wave Git child: a stuck final pin is recorded${saveFails ? " even when the result cannot be saved" : " for a later interrupt"}`, async (t) => {
+    const { source, artifacts } = await fixture(t);
+    const agent = (script: string) => ["-e", `process.stdin.resume().on('end', () => { ${script} })`];
+    const config = normalizeConfig({
+      enabled: true, youShouldKnow: { enabled: false },
+      review: { primaryEnabled: true, subtaskEnabled: true, primaryReviewers: [], subtaskReviewers: [{ source: "external", id: "pass" }] },
+      externalAgents: {
+        write: { adapter: "run-as-binary", command: process.execPath, execution: {
+          protocol: "pi-review-executor-jsonl-v1", args: agent("require('fs').writeFileSync('added.txt', 'added'); console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Added.' }))"),
+        } },
+        pass: { adapter: "generic-cli", command: process.execPath, review: {
+          args: agent("console.log(JSON.stringify({ verdict: 'pass', summary: 'ok', findings: [] }))"),
+        } },
+      },
+      execution: {
+        workerResources: { default: { selection: { source: "external", id: "write" }, maxConcurrent: 1 } },
+        routes: { execute: [{ resourceId: "default" }], research: [] },
+      },
+    });
+    const { closed } = stickWhenStarted(t, "/workers/");
+    const result = await executeWave({
+      cwd: source, artifactDir: artifacts, maxWorkers: 1, config,
+      tasks: [{ title: "adds", instructions: "add a file", acceptanceCriteria: [] }],
+      onProgress: ({ taskStatuses, waveRoot }) => {
+        // A directory where the result file belongs makes saving it fail.
+        if (saveFails && waveRoot) for (const { taskId } of taskStatuses ?? []) {
+          mkdirSync(join(waveRoot, "artifacts", taskId, "result.json"), { recursive: true });
+        }
+      },
+    });
+    const task = result.taskResults[0]!;
+    assert.match(task.error ?? "", /cleanup_unconfirmed/, JSON.stringify(task));
+    assert.equal(task.cleanupUnconfirmed, true);
+    const operation = JSON.parse(await readFile(join(result.waveRoot, "artifacts", task.taskId, "operation.json"), "utf8")) as { incidents: Array<{ cleanupUnconfirmed?: string; resolvedAt?: string }> };
+    assert.ok(operation.incidents.some((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt), "the operation record tells a restarted session");
+    await closed();
+  });
+}
 
 test("#1306 a finished wave keeps its outcome and warns when its worktree cleanup is unconfirmed", async (t) => {
   const { source, artifacts } = await fixture(t);

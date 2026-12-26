@@ -603,6 +603,8 @@ export async function pinCommit(
   try {
     await gitCmd(["update-ref", refName, commitSha, await zeroShaFor(repoPath)], repoPath, {}, signal);
   } catch (error) {
+    // Never look the ref up beside a child that may still be creating it.
+    if (isCleanupUnconfirmed(error)) throw error;
     // Another writer may have created the ref concurrently; accept only the
     // exact same SHA, otherwise fail closed (or rethrow when the ref was
     // never created, e.g. a lock or permission failure).

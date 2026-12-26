@@ -889,6 +889,12 @@ back a sibling. A completed landing immediately frees capacity, and
 `SubtasksAdd` can top the execution group back up. The landed changes remain
 uncommitted; source HEAD, index, staging state, and stash are preserved.
 
+If a record cannot be saved after a successful landing, the task still reports
+`landed` with a warning. The parent checkpoint update still runs. The saved
+record may be stale; inspect the workspace rather than repeating the landing.
+Cancelling a continued task during an integration or landing retry delay stops
+the wait without another attempt and keeps the accepted candidate recoverable.
+
 **Automatic review layers**: the review around landing is configured per layer
 in `/review-settings` (see
 [Review layers](configuration.md#review-layers-and-the-legacy-activereviewers-import)).
@@ -982,6 +988,11 @@ another target's block. After resolving the files, use `SubtasksMarkClean`; it
 verifies that markers are gone in every outstanding gate before clearing any of
 them, checkpoints each resolution (only for gates on the parent session's own
 workspace), clears the gates, and wakes queued landings.
+
+If a conflicting edit appears only at the final workspace recheck, the task
+does not write markers or change the workspace. Its failure notification gives
+the final runtime and recovery guidance. Use `SubtasksInspect` to inspect the
+candidate and conflict before continuing; there is no gate to clear.
 
 **Interrupt and force merge**: `SubtasksInterrupt` explicitly chooses failure or
 merge disposition. A normal cancellation uses `interrupt_as_failure`;
@@ -1290,6 +1301,11 @@ and `REPORTED` for research tasks and in-place tasks that settled in place —
 other than the synchronous tool-confirmed landings described below, while
 ordinary `RUNNING` and `REVIEWING` transitions remain passive UI telemetry;
 noisy mode additionally wakes on those two interactive states.
+
+If a live worker reports cancellation without an explicit interrupt, the
+orchestrator receives a failure notification with runtime and recovery steps.
+Explicit interrupts still return their result directly, and application
+shutdown does not send a cancellation wake.
 
 An attention notice also wakes the orchestrator in both modes. It reports a
 task that is still running but cannot settle for a verified reason. Today, the

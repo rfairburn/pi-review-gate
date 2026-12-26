@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { atomicWrite } from "./durable-write";
+import { landingSaveWarning } from "./landing-bookkeeping";
 import {
   DEFAULT_EXECUTION_RETRY_POLICY,
   DEFAULT_MAX_WORKERS,
@@ -46,7 +47,7 @@ import { ExecutorPoolScheduler, type ExecutorPoolLease } from "./executor-pool";
 import { acquireWaveOwner, heartbeatWaveOwner, releaseWaveOwner } from "./wave-owner";
 import { sourceMutationCoordinator } from "./source-mutation-lease";
 import { validateSafeId } from "./wave-validation";
-import { computeRetryDelay } from "./retry-delay";
+import { computeRetryDelay, waitForRetry } from "./retry-delay";
 
 // ── public input / result contract ───────────────────────────────────────────
 
@@ -413,20 +414,7 @@ async function retryInfrastructure<T>(
       retries += 1;
       const delay = computeRetryDelay(policy.baseDelayMs, policy.maxDelayMs, policy.jitter, retries);
       if (delay > 0) {
-        await new Promise<void>((resolvePromise, reject) => {
-          const finish = () => {
-            signal?.removeEventListener("abort", abort);
-            resolvePromise();
-          };
-          const timer = setTimeout(finish, delay);
-          const abort = () => {
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", abort);
-            reject(signal?.reason instanceof Error ? signal.reason : new Error("Infrastructure retry cancelled."));
-          };
-          if (signal?.aborted) abort();
-          else signal?.addEventListener("abort", abort, { once: true });
-        });
+        await waitForRetry(delay, signal);
       }
     }
   }
@@ -853,6 +841,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     waveHeartbeatTail = waveHeartbeatTail.then(() => heartbeatWaveOwner(waveRoot, waveOwner)).catch(() => undefined);
   }, 5_000);
   waveOwnerHeartbeat.unref?.();
+  let completedResult: WaveResult | undefined;
   try {
     await input.onWaveCreated?.(waveRoot);
 
@@ -1758,7 +1747,10 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     taskExecutorInfo,
     taskReviewCycles,
     taskCandidateCommits,
-  ));
+  )).catch((error: unknown) => {
+    if (landingResult.status !== "landed") throw error;
+    manifestPersistenceWarning = landingSaveWarning("wave manifest", error);
+  });
 
   // Cleanup clean worktrees including integration worktree.
   worktreeCleanupError = await cleanupWorktrees(handles, capture, integrationWorktree);
@@ -1777,7 +1769,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     activity: [landingMessage],
   });
 
-  return {
+  completedResult = {
     ...infrastructureWarnings(),
     waveId,
     waveRoot,
@@ -1787,13 +1779,19 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     integration: integrationOutcome,
     landing: landingOutcome,
   };
+  return completedResult;
   } finally {
     releaseSourceMutation();
   }
   } finally {
     clearInterval(waveOwnerHeartbeat);
     await waveHeartbeatTail;
-    await releaseWaveOwner(waveRoot, waveOwner);
+    try {
+      await releaseWaveOwner(waveRoot, waveOwner);
+    } catch (error) {
+      if (completedResult?.landing?.status !== "landed") throw error;
+      (completedResult.infrastructureWarnings ??= []).push(landingSaveWarning("wave owner release", error));
+    }
   }
 }
 

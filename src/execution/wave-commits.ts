@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { WaveCaptureResult } from "./wave-repository";
 import { settleReadOnlyChild } from "../capture";
-import { KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
+import { isCleanupUnconfirmed, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
 import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
@@ -999,8 +999,9 @@ function parseChangedFiles(output: string): CandidateReviewPatch["changedFiles"]
 
 /**
  * Paths Git treats as binary between two verified commits, or undefined when
- * the budget expires. This compares file contents, so it has its own budget and
- * runs only for a review without a snapshot comparison (#1286).
+ * Git cannot say: a missing label never costs a review the patch it already has.
+ * This compares file contents, so it has its own budget and runs only for a
+ * review without a snapshot comparison (#1286).
  */
 export async function listCandidateBinaryPaths(
   repoPath: string, baseCommit: string, candidateCommit: string, budget: { timeoutMs?: number; signal?: AbortSignal } = {},
@@ -1011,8 +1012,10 @@ export async function listCandidateBinaryPaths(
       (timeout) => new CandidateReviewPatchAcquisitionFailure("candidate_changed_paths", "capture_timeout", timeout));
     return new Set(output.split("\0").filter((record) => record.startsWith("-\t-\t")).map((record) => record.slice(4)));
   } catch (error) {
-    if (error instanceof CandidateReviewPatchAcquisitionFailure) return undefined;
-    throw error;
+    // A Git child that may still be running is never hidden.
+    if (isCleanupUnconfirmed(error)) throw error;
+    budget.signal?.throwIfAborted();
+    return undefined;
   }
 }
 

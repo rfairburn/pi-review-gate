@@ -1221,6 +1221,25 @@ test("#1286 a response is measured again once the round before it had both snaps
   } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
 });
 
+test("#1286 a failed binary listing is disclosed and never costs the exact patch", async () => {
+  const f = await fixture();
+  try {
+    const list = waveCommits.listCandidateBinaryPaths;
+    const missing = "0".repeat(40), base = f.capture.baseCommit;
+    assert.deepEqual(await list(f.capture.repositoryPath, base, base), new Set());
+    assert.equal(await list(f.capture.repositoryPath, base, missing), undefined, "a Git failure is no answer, not an error");
+    const reason = new Error("stopped");
+    await assert.rejects(list(f.capture.repositoryPath, base, base, { signal: AbortSignal.abort(reason) }), (error) => error === reason);
+    const cfg = config(f.root); expireSettlement(cfg, [2]);
+    mock.method(waveCommits, "listCandidateBinaryPaths", async () => undefined);
+    installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "UNLABELLED\n"); });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(false) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    assert.match(result.reviewCycles[0]!.reviewOutput.evidenceCoverageNotice!, /Git could not identify binary files, so none are marked as binary/);
+    assert.match((await proof(f.root))[0]!.patch, /\+UNLABELLED/);
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
 test("#1286 a review alias moved during an expired settlement snapshot blocks the review", async () => {
   const f = await fixture();
   try {

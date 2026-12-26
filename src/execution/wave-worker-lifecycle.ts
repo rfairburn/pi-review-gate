@@ -512,7 +512,7 @@ async function runCandidateReview(
           { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal });
         return {
           changes: patch.changedFiles.map((change) => ({ ...change, binary: binary?.has(change.path) === true, oversized: false, diffOmittedReason: "content_not_captured_see_candidate_patch" })),
-          notice: `${missing} The exact patch from the wave base commit to the candidate commit is supplied${patch.truncated ? ", truncated at the configured size limit" : ""}. No workspace snapshot comparison is available, so changes that are not in the candidate commit, such as Git-ignored files, are visible only through retained tool observations.${binary ? "" : " Git ran out of time identifying binary files, so none are marked as binary."}`,
+          notice: `${missing} The exact patch from the wave base commit to the candidate commit is supplied${patch.truncated ? ", truncated at the configured size limit" : ""}. No workspace snapshot comparison is available, so changes that are not in the candidate commit, such as Git-ignored files, are visible only through retained tool observations.${binary ? "" : " Git could not identify binary files, so none are marked as binary."}`,
         };
       };
       if (baseSnapshotFailure) exactChangeOnly = await exactChangeWithout(missingSnapshotNotice(baseSnapshotFailure));

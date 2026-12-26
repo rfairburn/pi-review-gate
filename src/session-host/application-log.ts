@@ -84,6 +84,7 @@ export class HostApplicationLog {
     if (!settings || this.failed) return;
     // Time in a state or the lifetime of a session, channel or view isn't latency.
     const lifetime = event.event === "session.exit" || event.event === "subtask.state"
+      || event.event === "callback.recovery"
       || (event.event.startsWith("network.") && event.outcome === "disconnected");
     const slow = !lifetime && ((event.durationMs ?? 0) >= 1000 || (event.waitMs ?? 0) >= 1000);
     const level: ApplicationLevel = slow && priority[event.level] > priority.warn ? "warn" : event.level;

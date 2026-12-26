@@ -34,18 +34,23 @@ test("the host log projects metadata only, correlates child and owner, filters l
     log.configure({ ...DEFAULT_LOGGING, level: "warn" });
     logApplicationEvent({ event: "session.exit", durationMs: 60000 });
     logApplicationEvent({ event: "subtask.state", durationMs: 60000 });
+    logApplicationEvent({ event: "callback.recovery", previous: "paused", outcome: "recovered", durationMs: 60000 });
     logApplicationEvent({ event: "network.route", outcome: "disconnected", durationMs: 60000 });
     logApplicationEvent({ event: "network.relay", level: "debug", outcome: "disconnected", durationMs: 60000 });
     logApplicationEvent({ event: "review.compare", durationMs: 999 });
     logApplicationEvent({ event: "review.compare", durationMs: 1000 });
     log.configure({ ...DEFAULT_LOGGING, level: "debug" });
     logApplicationEvent({ event: "session.attach", level: "debug" });
+    logApplicationEvent({ event: "callback.recovery", previous: "paused", outcome: "recovered", durationMs: 1000 });
   } finally { await log.close(); }
   assert.deepEqual(warnings, []);
   const rows = lines(file);
   assert.ok(!JSON.stringify(rows).includes(secret));
   const events = rows.filter(r => r.observedAt !== undefined);
-  assert.deepEqual(events.map(r => r.event), ["session.create", "prompt.accept", "review.compare", "session.attach"]);
+  assert.deepEqual(events.map(r => r.event), ["session.create", "prompt.accept", "review.compare", "session.attach", "callback.recovery"]);
+  assert.equal(events[4].level, "info");
+  assert.equal(events[4].durationMs, 1000);
+  assert.equal(events[4].slow, undefined);
   assert.equal(events[0].sessionId, applicationId(secret));
   assert.equal(events[1].sessionId, events[0].sessionId);
   assert.equal(events[1].correlationId, events[0].correlationId);

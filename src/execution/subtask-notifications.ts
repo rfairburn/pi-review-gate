@@ -40,6 +40,7 @@ import {
 import { executorDisplayLabel } from "./subtask-widget";
 import { formatElapsed as formatRuntime } from "../background-shell/jobs";
 import { movedModelStatus } from "./model-selection";
+import type { RestoreRecoveryRoute } from "./operation-actions";
 import { isWorkerReviewEvidenceWarning } from "./review-evidence-warning";
 import { LANDING_SAVE_WARNING } from "./landing-bookkeeping";
 
@@ -699,31 +700,63 @@ export function buildWakeFailureDiagnostic(input: WakeFailureDiagnosticInput): W
 }
 
 /**
- * #1337: why a restore paused a task, and what its owner can do next. The
- * variable detail comes last, so bounding the notice never cuts the step.
+ * #1337: whether the task's accepted result is what the restart interrupted. A
+ * continuation keeps the earlier result until it settles, so an acceptance that
+ * predates a follow-up says nothing about the interrupted work.
+ */
+function acceptedResultIsCurrent(task: BackgroundTaskRecord): boolean {
+  if (!task.result?.taskResults[0]?.acceptedCommitSha || task.pendingContinuation !== undefined) return false;
+  if (!task.commands.some((command) => command.action === "continue")) return true;
+  const interrupted = task.stateHistory?.filter((entry) => isActiveTaskState(entry.state)).at(-1)?.state;
+  return interrupted === "accepted" || interrupted === "waiting_to_land" || interrupted === "landing";
+}
+
+/**
+ * #1337: why a restore paused a task, and what its owner can do next. `route`
+ * is the recovery its saved operation was found to accept. The variable detail
+ * comes last, so bounding the notice never cuts the step.
  */
 export function restorePauseNotice(
   group: Pick<BackgroundExecutionGroup, "kind">,
   task: BackgroundTaskRecord,
-  cause: { kind: "stopped" | "lost" | "adopted"; inPlaceContinuation?: boolean; unverified?: string },
+  cause: {
+    kind: "stopped" | "lost" | "adopted";
+    route?: RestoreRecoveryRoute;
+    inPlaceContinuation?: boolean;
+    unverified?: string;
+  },
 ): string {
-  const accepted = group.kind === "execute" && Boolean(task.result?.taskResults[0]?.acceptedCommitSha);
+  const accepted = group.kind === "execute" && acceptedResultIsCurrent(task);
   const reason = cause.kind === "lost"
     ? "Restore paused this task because the previous application ended without a verified clean shutdown while it was active."
     : cause.kind === "adopted"
       ? "Restore recovered this task from its saved operation and paused it for your decision."
       : cause.unverified !== undefined
         ? "Restore paused this task because its saved recovery state could not be verified."
-        : "Restore paused this task because its accepted checkpoint has not landed.";
+        : accepted
+          ? "Restore paused this task because its accepted checkpoint has not landed."
+          : "Restore paused this task because it was stopped during a follow-up to an accepted checkpoint.";
+  // A continuation takes new instructions, so an interrupted one is repeated.
+  const followUp = task.pendingContinuation !== undefined || task.commands.some((command) => command.action === "continue")
+    ? " Repeat the interrupted follow-up in its instructions." : "";
   let step: string;
-  if (cause.unverified !== undefined) {
-    step = `Next: use SubtasksInspect and fix the problem below, then use SubtasksContinue${cause.inPlaceContinuation ? " with inPlace: true" : ""}, which verifies recovery again before any worker runs. If it cannot be fixed, start a replacement with SubtasksAdd. Any pending instruction is kept.`;
+  if (cause.route === "landing_recovery") {
+    step = `Next: use SubtasksInspect to check the unfinished landing, then SubtasksContinue, which recovers that landing before any worker runs.${followUp}`;
+  } else if (cause.route === "in_place") {
+    step = `Next: no saved checkpoint can be used, but the worker's files remain. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true to resume there, or SubtasksForceMerge to salvage them unreviewed.${followUp}`;
+  } else if (cause.route === "salvage") {
+    step = "Next: the worker cannot be resumed, but its files remain. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed, or start a replacement with SubtasksAdd.";
+  } else if (cause.unverified !== undefined) {
+    const otherwise = group.kind === "execute" && task.waveRoot !== undefined
+      ? "If it cannot be fixed, SubtasksForceMerge may still salvage the worker's files; otherwise start a replacement with SubtasksAdd."
+      : "If it cannot be fixed, start a replacement with SubtasksAdd.";
+    step = `Next: use SubtasksInspect and fix the problem below, then use SubtasksContinue${cause.inPlaceContinuation ? " with inPlace: true" : ""}, which verifies recovery again before any worker runs.${followUp} ${otherwise}`;
   } else if (accepted) {
     step = "Next: use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again.";
   } else if (group.kind === "inplace") {
-    step = "Next: use SubtasksInspect to confirm that no worker is still writing, then SubtasksContinue to resume in the same workspace. Earlier writes remain there.";
+    step = `Next: use SubtasksInspect to confirm that no worker is still writing, then SubtasksContinue to resume in the same workspace. Earlier writes remain there.${followUp}`;
   } else if (task.waveRoot !== undefined) {
-    step = "Next: use SubtasksInspect to confirm that no worker is still writing and check the saved checkpoint, then SubtasksContinue to resume from it.";
+    step = `Next: use SubtasksInspect to confirm that no worker is still writing and check the saved checkpoint, then SubtasksContinue to resume from it.${followUp}`;
   } else {
     step = "Next: use SubtasksInspect to confirm that no worker is still writing. No work was captured to resume, so start a replacement with SubtasksAdd if you still need it.";
   }
@@ -745,7 +778,7 @@ function workerRecoveryActions(
   }
   if (live.bundle) {
     suggestedActions.push(live.restoreRecoveryUnverified === true
-      ? `After fixing the reported recovery problem, SubtasksContinue (executionId ${group.executionId}, taskId ${task.taskId}); it verifies recovery again before any worker runs`
+      ? `After fixing the reported recovery problem, SubtasksContinue (executionId ${group.executionId}, taskId ${task.taskId}); it verifies recovery again before any worker runs. If no checkpoint can be verified, inPlace: true resumes in the retained worktree when that is intact`
       : `SubtasksContinue (executionId ${group.executionId}, taskId ${task.taskId}) to resume from the durable checkpoint`);
     if (group.kind === "execute" && live.waveRoot !== undefined && !isActiveTaskState(live.state)) {
       suggestedActions.push(`SubtasksForceMerge (executionId ${group.executionId}, taskId ${task.taskId}) to land the checkpoint mechanically, or salvage an identified snapshot of the worker's retained work when no verified checkpoint exists; manual workspace inspection is still required afterward`);

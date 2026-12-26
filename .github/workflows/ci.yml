@@ -1449,6 +1449,11 @@ jobs:
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^an accepted checkpoint paused by restore is reported once and lands with the step it names$"
           --test-name-pattern="^a legacy operation adopted by restore is reported once, and one adopted by Continue is not$"
+          --test-name-pattern="^restore after a crash during a follow-up names Continue, not the earlier accepted checkpoint$"
+          --test-name-pattern="^restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint$"
+          --test-name-pattern="^restore after an interrupted landing names Continue, which recovers the landing first$"
+          --test-name-pattern="^a crash in the first worker turn with evidence fallback On is reported with salvage, which lands the interrupted edit$"
+          --test-name-pattern="^a crash in the first worker turn with evidence fallback Off is reported with in-place continuation, which finishes the work$"
           dist-test/tests/background-accepted-recovery.test.js
       # #833: the early-rejection case proves the worker base-snapshot
       # capture child is genuinely in flight when the abort lands. POSIX

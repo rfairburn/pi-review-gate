@@ -94,6 +94,7 @@ function recoverableStopFixture() {
     "Validate real Main focus, native settings/editor, and owned terminal restoration in a PTY",
     "paused_recoverable",
     {
+      waveRoot: "/tmp/fixture-wave-root",
       bundle: { waveRoot: "/tmp/fixture-wave-root" },
       executorEntryId: "exec-entry-fixture",
       error: "No progress detected.",

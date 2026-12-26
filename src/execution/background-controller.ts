@@ -60,7 +60,7 @@ import {
 } from "./model-selection";
 import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
-import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, verifyInPlaceContinuation, verifyRecoveryCheckpoint } from "./operation-actions";
+import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, restoreRecoveryRoute, verifyInPlaceContinuation, verifyRecoveryCheckpoint } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
 import { createReattachmentBundle, operationOwnershipStatus, operationRecordPath, readOperationRecord } from "./operation-record";
 import { resolveArtifactRoot } from "./evidence/sources";
@@ -2844,7 +2844,10 @@ export class BackgroundExecutionController {
           // #1337: every branch above that newly pauses a task owes its owner
           // one notice. The group save below records that together with the pause.
           if (task.state === "paused_recoverable" && savedState !== "paused_recoverable") {
+            const recoveryBundle = group.kind === "execute" && !gatedTaskIds.has(task.taskId)
+              ? task.bundle ?? await resolveUnverifiedForceMergeBundle(task).catch(() => undefined) : undefined;
             task.restorePauseNotice = restorePauseNotice(group, task, {
+              ...(recoveryBundle ? { route: await restoreRecoveryRoute(recoveryBundle) } : {}),
               kind: savedState === "stopped_for_application_exit" || savedState === "queued" ? "stopped" : "lost",
               inPlaceContinuation: hasQueuedInPlaceContinuation(task),
               ...(task.restoreRecoveryUnverified === true
@@ -3057,18 +3060,19 @@ export class BackgroundExecutionController {
   /**
    * #1337: tell the owner about each task a restore paused. The host calls this
    * once it can deliver and its tools are ready, which is later than the restore
-   * itself. Each marker is claimed before its one send, so overlapping calls
-   * send nothing twice; the save then keeps later restores silent. A stop before
-   * that save can repeat a notice, but never lose one.
+   * itself; `ready` is asked again before each send. Each marker is claimed
+   * before its one send, so overlapping calls send nothing twice; the save then
+   * keeps later restores silent. A stop before that save can repeat a notice. A
+   * send the host refuses is reported like any other failed wake, not retried.
    */
-  async deliverRestoreNotices(): Promise<void> {
+  async deliverRestoreNotices(ready: () => boolean = () => true): Promise<void> {
     const attached = (group: BackgroundExecutionGroup): boolean => !this.shuttingDown && this.detaching === 0
       && this.activeOwnerRestore === undefined && this.groups.get(group.executionId) === group;
     for (const group of [...this.groups.values()]) {
       let claimed = false;
       for (const task of [...group.tasks]) {
         const notice = task.restorePauseNotice;
-        if (notice === undefined || !attached(group)) continue;
+        if (notice === undefined || !attached(group) || !ready()) continue;
         delete task.restorePauseNotice;
         claimed = true;
         await this.wake(task, "failure", notice).catch(() => undefined);
@@ -4626,6 +4630,7 @@ export class BackgroundExecutionController {
         throw new Error("Application shutdown or controller detach is in progress.");
       }
       const inspection = await inspectOperation(bundle);
+      const route = restoring ? await restoreRecoveryRoute(bundle) : undefined;
       if (this.shuttingDown || this.detaching > 0 || this.detachEpoch !== adoptionEpoch) {
         throw new Error("Application shutdown or controller detach began while the execution bundle was being adopted.");
       }
@@ -4698,7 +4703,7 @@ export class BackgroundExecutionController {
       transitionTask(group, task, "paused_recoverable", "recovery");
       task.summary = `Adopted durable operation ${inspection.bundle.operationId} for triage-style continuation.`;
       this.addActivity(task, "recovery", task.summary);
-      if (restoring) task.restorePauseNotice = restorePauseNotice(group, task, { kind: "adopted" });
+      if (restoring) task.restorePauseNotice = restorePauseNotice(group, task, { kind: "adopted", ...(group.kind === "execute" ? { route } : {}) });
       group.tasks.push(task);
       // Adoption into an existing execution adds to its unsettled population,
       // so the shared admission cap applies here; only adoption into a fresh

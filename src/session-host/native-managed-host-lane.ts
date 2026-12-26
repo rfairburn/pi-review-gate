@@ -1670,9 +1670,10 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
    */
   const deliverRestoreNotices = (run: NativeMcpLaneRunScope, rowId: string, slotId: string, delivery: RunDelivery): void => {
     try {
-      const manager = restoredManagers.get(run);
-      if (manager === undefined || !runCurrent(run) || slotOf(rowId) !== slotId || !delivery.current()) return;
-      void manager.deliverRestoreNotices().catch(() => undefined);
+      // Asked only when a notice is owed: any other run gains no sender read
+      // that its delivery tracker did not make.
+      const ready = (): boolean => runCurrent(run) && slotOf(rowId) === slotId && delivery.current();
+      void restoredManagers.get(run)?.deliverRestoreNotices(ready).catch(() => undefined);
     } catch {
       // Delivery is observational; it never affects the row.
     }

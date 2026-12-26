@@ -896,13 +896,18 @@
     },
     "tests/background-accepted-recovery.test.ts": {
       "triage": "a",
-      "reason": "A real accepted checkpoint and an adopted operation report their restore pause natively; the accepted one then lands with the step its notice names.",
+      "reason": "Real accepted, adopted, continued and crashed operations report their restore pause natively, and each step a notice names is accepted.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "^an accepted checkpoint paused by restore is reported once and lands with the step it names$",
-            "^a legacy operation adopted by restore is reported once, and one adopted by Continue is not$"
+            "^a legacy operation adopted by restore is reported once, and one adopted by Continue is not$",
+            "^restore after a crash during a follow-up names Continue, not the earlier accepted checkpoint$",
+            "^restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint$",
+            "^restore after an interrupted landing names Continue, which recovers the landing first$",
+            "^a crash in the first worker turn with evidence fallback On is reported with salvage, which lands the interrupted edit$",
+            "^a crash in the first worker turn with evidence fallback Off is reported with in-place continuation, which finishes the work$"
           ]
         }
       ]

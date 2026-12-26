@@ -146,6 +146,7 @@ function stickWhenStarted(t: TestContext, words: string | RegExp, nth = 1): { la
 
 type Captured = Awaited<ReturnType<typeof captureWaveBase>>;
 const unconfirmed: Array<{ name: string; words: string; nth?: number; run: (base: Captured, source: string, artifacts: string) => Promise<unknown> }> = [
+  { name: "a stuck repository probe is not asked again", words: "rev-parse --show-toplevel", run: (_, source) => discoverWaveSource(source) },
   { name: "worktree creation keeps the worktree", words: "worktree add", run: (base) => createWorkerWorktree(base, "task-0") },
   { name: "a ref lookup is not an absent ref", words: "rev-parse --verify refs/pi-review-gate/waves", run: (base) => pinCommit(base, base.baseCommit, { type: "integration" }) },
   { name: "a stuck ref creation is not looked up again", words: "update-ref", run: (base) => pinCommit(base, base.baseCommit, { type: "integration" }) },

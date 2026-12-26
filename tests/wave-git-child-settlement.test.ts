@@ -68,7 +68,12 @@ const capture = (source: string, artifactDir: string, signal?: AbortSignal) =>
 
 const interruptions: Array<{ name: string; words: string; run: (source: string, artifacts: string, signal: AbortSignal) => Promise<unknown> }> = [
   { name: "repository probe", words: "rev-parse --show-toplevel", run: (source, _, signal) => discoverWaveSource(source, signal) },
-  { name: "HEAD probe", words: "rev-parse --verify HEAD^{commit}", run: (source, _, signal) => discoverWaveSource(source, signal) },
+  // HEAD is asked about on its own only when the repository probe could not name its commit.
+  { name: "HEAD probe", words: "rev-parse --verify HEAD^{commit}", run: (source, _, signal) => {
+    const unborn = join(source, "unborn");
+    execFileSync("git", ["init", "-q", unborn]);
+    return discoverWaveSource(unborn, signal);
+  } },
   { name: "source listing", words: "ls-files", run: capture },
   { name: "line-ending probe", words: "config --get-regexp", run: (source, _, signal) => readCheckoutEolConfig(source, signal) },
   { name: "private clone", words: "clone", run: capture },

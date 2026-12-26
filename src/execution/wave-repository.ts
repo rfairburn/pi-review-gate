@@ -244,13 +244,13 @@ interface HeadInfo {
 async function probeGitWithHead(cwd: string, signal?: AbortSignal): Promise<GitProbeResult | undefined> {
   let stdout: string;
   try {
-    ({ stdout } = await execFileAsync(
+    ({ stdout } = await settleReadOnlyChild(execFileAsync(
       "git",
       ["rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir", "HEAD^{commit}"],
       { cwd, env: { ...process.env, ...GIT_ENV }, timeout: 10_000, signal },
-    ));
+    )));
   } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw error;
+    if (signal?.aborted || isAbortError(error) || isCleanupUnconfirmed(error)) throw error;
     return undefined;
   }
   const [topLevel, commonDir, gitDir, headCommit, ...rest] = stdout.trim().split(/\r?\n/);

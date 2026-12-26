@@ -5,7 +5,8 @@
   next continuation used the unfinished worktree, and its landing deleted the files
   landed earlier while still reporting success. An unfinished worktree is now
   recorded, removed and recreated from the checkpoint. If Git may still be running
-  in it, the continuation is refused and names the folder to check and delete.
+  in it, or the application stopped before that was known, the continuation is
+  refused and names the folder to check and delete.
 
   A worktree left locked by a stopped `git worktree add` no longer blocks creating
   it again.

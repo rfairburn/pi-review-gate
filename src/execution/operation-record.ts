@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
@@ -158,8 +158,12 @@ export interface OperationRecord {
    */
   incompleteWorktree?: {
     startedAt: string;
-    /** Why a Git command may still be using the folder. */
-    cleanupUnconfirmed?: string;
+    /**
+     * Saved once every Git command of the failed recreation is known to have
+     * exited. Until then one may still be using the folder, also after a host
+     * stop or a failed save.
+     */
+    gitExited?: true;
   };
   artifactDir: string;
   adapter?: string;
@@ -505,13 +509,22 @@ function isOperationRecord(value: unknown): value is OperationRecord {
     && (record.instructions === undefined || Array.isArray(record.instructions));
 }
 
+/** #1332: nothing may be created in, or removed from, a folder that Git may still be writing. */
+export async function incompleteWorktreeRefusal(record: OperationRecord): Promise<string | undefined> {
+  if (!record.incompleteWorktree || record.incompleteWorktree.gitExited) return undefined;
+  const present = await lstat(record.worktreeRoot).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
+  if (!present) return undefined;
+  return `Recreating the worktree ${record.worktreeRoot} did not finish, and its Git command may still be running. Make sure no Git process uses that folder, delete the folder, and continue again; it is then recreated from the verified checkpoint.`;
+}
+
 export async function buildOperationDiagnostics(record: OperationRecord, waveRoot: string): Promise<OperationDiagnostics> {
   const critical = record.state === "failed_critical";
   const cancelled = record.state === "cancelled";
   const completed = record.state === "completed" || record.state === "landed";
   const recoverable = Boolean(record.checkpoint?.verified) && !critical;
   const ownership = operationOwnershipStatus(record);
-  const canContinue = recoverable && !ownership.processAlive;
+  const worktreeRefusal = await incompleteWorktreeRefusal(record);
+  const canContinue = recoverable && !ownership.processAlive && worktreeRefusal === undefined;
   const inventory = await artifactInventory(record.artifactDir);
   return {
     version: 1,
@@ -552,15 +565,16 @@ export async function buildOperationDiagnostics(record: OperationRecord, waveRoo
       blockedActions: [
         { action: "steer", reason: ownership.status === "live" ? "The executor is live, but foreground adapters do not yet accept steering." : "No live executor process owns this foreground operation." },
         ...(ownership.processAlive ? [{ action: "continue", reason: ownership.message }] : []),
+        ...(worktreeRefusal ? [{ action: "continue", reason: worktreeRefusal }] : []),
         ...(!recoverable && !completed ? [{ action: "continue", reason: "A verified checkpoint and safe resumable state are required." }] : []),
       ],
       recommendedAction: completed
         ? "No recovery is required."
         : ownership.processAlive
           ? "Inspect again after the recorded writer exits; do not start another writer."
-          : recoverable
+          : worktreeRefusal ?? (recoverable
             ? "Call inspect, then continue with the current bundle."
-            : "Inspect the retained artifacts before choosing a manual recovery path.",
+            : "Inspect the retained artifacts before choosing a manual recovery path."),
     },
     disclosure: {
       rawStreamsInlined: false,

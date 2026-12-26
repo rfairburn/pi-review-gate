@@ -27,6 +27,7 @@ import { createTaskInstructionEvidenceRecorder, persistTaskDefinition, resumeWav
 import { createWorkerWorktree, discardIncompleteWorktree, pinCommit, removeWorktree, worktreeCleanupWarning, type WorkerWorktree } from "./wave-worktrees";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import {
+  incompleteWorktreeRefusal,
   createReattachmentBundle,
   createIncident,
   markUnconfirmedCleanup,
@@ -120,12 +121,7 @@ async function strictContinuationStateRefusal(record: OperationRecord): Promise<
   if (["running", "compacting", "retrying"].includes(record.state) && !record.owner) {
     return "Operation predates durable writer ownership and may still have an unrecorded writer; automatic continuation is blocked.";
   }
-  // #1332: nothing may be created in, or removed from, a folder Git may still be writing.
-  if (record.incompleteWorktree?.cleanupUnconfirmed
-    && await fs.lstat(record.worktreeRoot).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT")) {
-    return `Recreating the worktree ${record.worktreeRoot} did not finish, and its Git command may still be running (${record.incompleteWorktree.cleanupUnconfirmed}). Make sure no Git process uses that folder, delete the folder, and continue again; it is then recreated from the verified checkpoint.`;
-  }
-  return undefined;
+  return incompleteWorktreeRefusal(record);
 }
 
 export async function inspectOperation(bundle: ReattachmentBundle): Promise<OperationInspection> {
@@ -888,7 +884,11 @@ async function ensureRecoveryWorktree(
   record: OperationRecord,
   signal?: AbortSignal,
 ): Promise<WorkerWorktree> {
-  const existing = await fs.lstat(record.worktreeRoot).catch(() => undefined);
+  // Only a missing folder may be recreated: a failed creation removes what is there.
+  const existing = await fs.lstat(record.worktreeRoot).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
   const incomplete = record.incompleteWorktree !== undefined;
   // A retained worktree may hold uncommitted executor work, so it is used as it
   // is, unless an earlier recreation of it never finished (#1332).
@@ -909,9 +909,10 @@ async function ensureRecoveryWorktree(
       signal,
     }));
   } catch (error) {
-    if (isCleanupUnconfirmed(error)) {
-      record.incompleteWorktree.cleanupUnconfirmed = error.message;
-      // A failed save must not replace the only report of a possibly live child.
+    if (!isCleanupUnconfirmed(error)) {
+      record.incompleteWorktree.gitExited = true;
+      // Without this the folder stays refused, so a failed save is safe and must
+      // not replace the original error.
       await writeOperationRecord(record).catch(() => undefined);
     }
     throw error;

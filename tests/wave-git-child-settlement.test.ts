@@ -22,7 +22,7 @@ import { isCleanupUnconfirmed, killedChildUnconfirmed } from "../src/checkpoint/
 import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
 import { identifyWorkBeyondCheckpoint } from "../src/execution/force-merge-salvage";
 import { continueOperation, inspectOperation } from "../src/execution/operation-actions";
-import { createReattachmentBundle, readOperationRecord } from "../src/execution/operation-record";
+import { buildOperationDiagnostics, createReattachmentBundle, readOperationRecord, writeOperationRecord } from "../src/execution/operation-record";
 import { sourceMutationCoordinator } from "../src/execution/source-mutation-lease";
 import { executeWave } from "../src/execution/wave-controller";
 import { executeWaveLanding, gitCatFileBlob, planWaveLanding } from "../src/execution/wave-landing";
@@ -292,20 +292,21 @@ test("#1306 unconfirmed wave Git child: an interrupted reset of a recreated work
 
 const landedFiles = async (cwd: string) => (await readdir(cwd)).filter((name) => name.startsWith("added-")).sort();
 
-for (const crashed of [false, true]) {
-  test(`#1332 a continuation after ${crashed ? "a crash while adding" : "an interrupted reset of"} its worktree keeps the files landed earlier`, async (t) => {
+for (const interrupted of ["add", "reset", "locked add"] as const) {
+  test(`#1332 a continuation after an interrupted ${interrupted} of its worktree keeps the files landed earlier`, async (t) => {
     const { cwd, wave, record, next } = await landedWave(t);
     const [first] = await landedFiles(cwd);
     const abort = new AbortController();
-    abortWhenStarted(t, "reset --hard", abort);
+    abortWhenStarted(t, interrupted === "add" ? "worktree add" : "reset --hard", abort);
     await assert.rejects(next("interrupted", abort.signal));
     const left = await record();
-    if (crashed) {
+    assert.ok(left.incompleteWorktree, "the unfinished recreation is recorded");
+    if (interrupted === "locked add") {
       // What a killed `git worktree add` leaves: no .git file and a locked registration.
       const admin = execFileSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: left.worktreeRoot, encoding: "utf8" }).trim();
       await writeFile(join(admin, "locked"), "initializing\n");
       await rm(join(left.worktreeRoot, ".git"));
-    } else {
+    } else if (interrupted === "reset") {
       const task = { taskId: left.taskId, waveRoot: wave.waveRoot } as Parameters<typeof identifyWorkBeyondCheckpoint>[0];
       assert.deepEqual(await identifyWorkBeyondCheckpoint(task, left, left.checkpoint!), { kind: "none" }, "a force-merge does not take the folder for retained work");
     }
@@ -332,6 +333,29 @@ test("#1332 a worktree that Git may still be adding is refused until its folder 
   await assert.rejects(next("refused"), (reason: Error) => reason.message.includes(worktreeRoot) && /may still be running/.test(reason.message));
   await access(worktreeRoot);
   await rm(worktreeRoot, { recursive: true });
+  assert.equal((await next("again")).landing?.status, "landed");
+  assert.equal((await landedFiles(cwd)).length, 2);
+});
+
+test("#1332 a host stop before Git's exit was recorded refuses the folder until it is gone", async (t) => {
+  const { cwd, wave, record, next } = await landedWave(t);
+  const abort = new AbortController();
+  abortWhenStarted(t, "reset --hard", abort);
+  await assert.rejects(next("interrupted", abort.signal));
+  // Only what was saved before Git started survives the stop, or a failed save.
+  const stopped = await record();
+  stopped.incompleteWorktree = { startedAt: stopped.incompleteWorktree!.startedAt };
+  await writeOperationRecord(stopped);
+  const inspection = await inspectOperation(createReattachmentBundle(await record(), wave.waveRoot));
+  assert.deepEqual(inspection.safeActions, ["inspect"]);
+  const { recovery } = await buildOperationDiagnostics(await record(), wave.waveRoot);
+  assert.deepEqual(recovery.safeActions, ["inspect"], "diagnostics agree with the inspection");
+  const blocked = (actions: Array<{ action: string; reason: string }>) => actions.find(({ action }) => action === "continue")?.reason;
+  assert.match(blocked(recovery.blockedActions) ?? "", /may still be running/);
+  assert.equal(blocked(recovery.blockedActions), blocked(inspection.blockedActions));
+  await assert.rejects(next("refused"), /may still be running/);
+  await access(stopped.worktreeRoot);
+  await rm(stopped.worktreeRoot, { recursive: true });
   assert.equal((await next("again")).landing?.status, "landed");
   assert.equal((await landedFiles(cwd)).length, 2);
 });

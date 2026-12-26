@@ -136,6 +136,8 @@ async function openParent(t: TestContext, harness: Harness, options: Options): P
   const settingsFile = join(agentDir, "review-gate.json");
   const saved = {
     enabled: true, executorTimeoutMs: 30_000,
+    // Room for a busy machine; the case about the limit sets its own.
+    reviewCaptureTimeoutMs: 60_000,
     review: {
       primaryReviewers: [{ source: "external" as const, id: "reviewer" }],
       subtaskReviewers: options.reviewed ? [{ source: "external" as const, id: "reviewer" }] : [],

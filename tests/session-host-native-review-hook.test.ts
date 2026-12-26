@@ -3318,6 +3318,11 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
     assert.equal(pids.length, 5, "one local reviewer ran for each reviewed window");
     for (const pid of pids) {
       assert.ok(Number.isSafeInteger(pid) && pid > 0);
+      // Its verdict can arrive while the process is still exiting.
+      for (const deadline = Date.now() + 30_000; Date.now() < deadline;) {
+        try { process.kill(pid, 0); } catch { break; }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
       assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the detached local reviewer exited");
     }
   } finally {

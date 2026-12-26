@@ -227,7 +227,9 @@ for (const mode of MODES) {
         () => writeFile(join(s!.ws, directory, "index.ts"), "updated\n"));
       await s.respond(() => redirect("src"));
       assert.equal(await s.reviews(), 2, "the unchanged root index.ts cannot hide a change in src");
-      assert.match(await s.prompt(2), evidenceCallLine("bash", join("src", "index.ts"), " risks=shell_redirection:"));
+      // A captured change is named as the patch names it, with "/" on every platform.
+      const changed = mode.primaryToolOnly ? join("src", "index.ts") : "src/index.ts";
+      assert.match(await s.prompt(2), evidenceCallLine("bash", changed, " risks=shell_redirection:"));
       await writeFile(join(s.outside, "index.ts"), "updated\n");
       await s.respond(() => redirect("../outside"));
       assert.equal(await s.reviews(), 3, "an outside write needs no content change");

@@ -26,6 +26,8 @@ import { isEligibleReviewCaptureFailure } from "../src/review-evidence";
 const fsp = createRequire(__filename)("node:fs/promises") as typeof import("node:fs/promises");
 const posixOnly = { skip: process.platform === "win32", timeout: 30_000 };
 const BUDGET = 1_500;
+/** For cases whose capture must reach its last step before the deadline. */
+const LATE_BUDGET = 6_000;
 
 interface Fixture { base: string; root: string; temp: string; scope: ReviewCheckpointScope }
 
@@ -169,11 +171,11 @@ for (const kind of ["git", "raw"] as const) {
     let published = false;
     t.mock.method(fsp, "rename", (async (from: string, to: string) => {
       await real(from, to);
-      if (basename(to) === "record.json") { published = existsSync(to); blockFor(BUDGET); }
+      if (basename(to) === "record.json") { published = existsSync(to); blockFor(LATE_BUDGET); }
     }) as typeof fsp.rename);
-    const result = await captureReviewCheckpoint(root, "late", { scope, reviewCaptureTimeoutMs: BUDGET });
+    const result = await captureReviewCheckpoint(root, "late", { scope, reviewCaptureTimeoutMs: LATE_BUDGET });
     assert.equal(published, true);
-    assertTimedOut(result);
+    assertTimedOut(result, LATE_BUDGET);
     if (kind === "git") { assert.equal(pins(root), ""); assert.deepEqual(await arms(root), []); }
     else assert.deepEqual(await generations(scope), []);
   });
@@ -183,9 +185,9 @@ for (const kind of ["git", "raw"] as const) {
     const real = fsp.rename;
     t.mock.method(fsp, "rename", (async (from: string, to: string) => {
       await real(from, to);
-      if (basename(to) === "record.json") { await writeFile(to, "replaced"); blockFor(BUDGET); }
+      if (basename(to) === "record.json") { await writeFile(to, "replaced"); blockFor(LATE_BUDGET); }
     }) as typeof fsp.rename);
-    const result: Outcome = await captureReviewCheckpoint(root, "late", { scope, reviewCaptureTimeoutMs: BUDGET });
+    const result: Outcome = await captureReviewCheckpoint(root, "late", { scope, reviewCaptureTimeoutMs: LATE_BUDGET });
     assert.equal(result.reason, "cleanup_unconfirmed", JSON.stringify(result));
     assert.equal(isEligibleReviewCaptureFailure(result), false);
   });

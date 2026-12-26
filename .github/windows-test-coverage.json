@@ -1330,6 +1330,19 @@
         }
       ]
     },
+    "tests/primary-invocation-eligibility.test.ts": {
+      "triage": "a",
+      "reason": "#1283: tool evidence names a path the native way, captured changes use the patch spelling; both are checked natively.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^#754 Primary Tools only: cd && checks the changed directory and keeps outside writes eligible$",
+            "^#754 Primary Tools [+] workspace: cd && checks the changed directory and keeps outside writes eligible$"
+          ]
+        }
+      ]
+    },
     "tests/process-telemetry.test.ts": {
       "triage": "a",
       "reason": "Unskipped cases run real runPromptProcess children through the Windows termination path (no process group, L345); POSIX-group cases skip on win32.",
@@ -1353,6 +1366,31 @@
           "filter": [
             "^CLI tool-stage failures publish their static stage code and never echo tool output$",
             "^CLI sign success publishes no annotation and still produces exactly the three public assets$"
+          ]
+        }
+      ]
+    },
+    "tests/release-package.test.ts": {
+      "triage": "a",
+      "reason": "#1283: GNU tar on a Windows PATH reads a drive letter as a remote host, so tarball verification runs natively.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^tarball verification rejects unexpected and secret-shaped contents$"
+          ]
+        }
+      ]
+    },
+    "tests/release-publish.test.ts": {
+      "triage": "a",
+      "reason": "#1283: the release build packs and verifies its tarball natively.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^a failing install smoke prevents the artifact build from returning publishable assets$",
+            "^the production artifact build smoke-verifies the exact tarball before returning publishable assets$"
           ]
         }
       ]
@@ -2900,7 +2938,8 @@
             "^#770 auto-compaction preserves the observed transcript-confirmed idle foreground with an in-pane resumed conversation\\x27s row fields$",
             "^#770 auto-compaction at the start of a turn, with a prompt row written before PreCompact, keeps it running until it settles$",
             "^#770 auto-compaction at the start of a turn, with a prompt row written after PreCompact, keeps it running until it settles$",
-            "^#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn$"
+            "^#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn$",
+            "^#1281 idle compaction under a new prompt id keeps the row idle$"
           ]
         }
       ]
@@ -3430,7 +3469,8 @@
             "^state roots are resolved through symlinks before anything is created$",
             "^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$",
             "^initialization failure preserves a concurrently substituted config symlink$",
-            "^prepare creates a private profile with the byte-exact zero-model default config$"
+            "^prepare creates a private profile with the byte-exact zero-model default config$",
+            "^FIFO config pathnames "
           ]
         },
         {
@@ -3546,6 +3586,18 @@
         {
           "job": "session-host-alpha.yml#windows-acceptance",
           "filter": "full"
+        }
+      ]
+    },
+    "tests/session-host-roster-store.test.ts": {
+      "triage": "a",
+      "reason": "#1283: Windows has no FIFO files, so a folder stands at the roster and ownership paths; the refusal is checked natively.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^a FIFO roster or ownership record is refused promptly instead of blocking the host$"
+          ]
         }
       ]
     },

@@ -813,7 +813,8 @@ async function withHarness(label: string, options: HarnessOptions, body: (harnes
     if (!current.isDirectory() || current.dev !== receipt.dev || current.ino !== receipt.ino || realpathSync.native(root) !== root) {
       throw new Error(`fixture root ownership changed: ${root}`);
     }
-    rmSync(root, { recursive: true, force: false });
+    // Windows can hold an exited child's working directory a moment longer.
+    rmSync(root, { recursive: true, force: false, maxRetries: 20, retryDelay: 100 });
   };
   let harness: Harness;
   try {

@@ -253,7 +253,12 @@ function runBoundedChild(script: string): { timedOut: boolean; stdout: string } 
 }
 
 /** Create a named pipe; platforms without mkfifo are covered by the other unsafe-entry cases. */
+/** Windows has no FIFO files, and Git's mkfifo only pretends to make one. A
+ * folder is what can stand at a record's pathname there without being a file. */
+const WINDOWS = process.platform === "win32";
+
 function makeFifo(path: string): boolean {
+  if (WINDOWS) { mkdirSync(path); return true; }
   return spawnSync("mkfifo", [path], { encoding: "utf8", timeout: 10_000 }).status === 0;
 }
 
@@ -267,7 +272,8 @@ test("a FIFO roster or ownership record is refused promptly instead of blocking 
       t.skip("mkfifo is unavailable on this platform");
       return;
     }
-    assert.equal(lstatSync(rosterStorePath(agentDir)).isFIFO(), true);
+    const isKept = () => { const entry = lstatSync(rosterStorePath(agentDir)); return WINDOWS ? entry.isDirectory() : entry.isFIFO(); };
+    assert.equal(isKept(), true);
     const roster = runBoundedChild(`
       const { readRosterStore } = require(__STORE__);
       process.stdout.write(JSON.stringify(readRosterStore(${JSON.stringify(agentDir)})));
@@ -276,7 +282,7 @@ test("a FIFO roster or ownership record is refused promptly instead of blocking 
     const result = JSON.parse(roster.stdout) as { status: string; reason?: string };
     assert.equal(result.status, "unavailable");
     assert.match(result.reason ?? "", /not a regular file/);
-    assert.equal(lstatSync(rosterStorePath(agentDir)).isFIFO(), true, "the FIFO is preserved, never opened or removed");
+    assert.equal(isKept(), true, "the FIFO is preserved, never opened or removed");
 
     // The ownership record is read with the same never-blocking rule: a host
     // whose own record was replaced by a FIFO reports an unconfirmed release.
@@ -291,7 +297,8 @@ test("a FIFO roster or ownership record is refused promptly instead of blocking 
       if (opened.status !== "opened") { process.stdout.write("open-refused"); process.exit(0); }
       const path = store.hostOwnershipPath(agentDir);
       fs.unlinkSync(path);
-      spawnSync("mkfifo", [path]);
+      if (process.platform === "win32") fs.mkdirSync(path);
+      else spawnSync("mkfifo", [path]);
       process.stdout.write(JSON.stringify({ released: opened.state.release() }));
     `);
     assert.equal(released.timedOut, false, "releasing ownership must never block on a replaced record");

@@ -11,12 +11,14 @@
 // First: it must see the launch functions before the store's imports do.
 import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { linkSync, lstatSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import {
   NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME,
   createNativeClaudeAttachSeed,
+  nativeClaudeAttachSeedPath,
   readNativeClaudeAttachRoute,
   readNativeClaudeAttachRouteForLaunch,
   writeNativeClaudeAttachRoute,
@@ -96,35 +98,48 @@ test("real Windows: a replacement private state root is refused even when the or
     return assert.fail(`timed out waiting for ${what}`);
   };
   // The read proves the state root and the store directory (now awaited) and
-  // then opens its seed reader. Because the awaited proofs hold the exact
-  // handle open across the policy call, the state-root rename can briefly
-  // find the path busy; it retries until a handle-free gap between the read's
-  // observations lets the replacement land: the state root path then names
+  // then looks up its seed. It is held at that lookup, where it has no handle
+  // open, until the replacement has landed, so it can never finish first. The
+  // renames still retry, because another program can briefly hold a path. The
+  // state root path then names
   // another genuinely private directory, and the original store directory,
   // keeping its identity, has been moved into it. The read is registered with
   // the owned root in the same synchronous turn as its start.
+  const seedPath = nativeClaudeAttachSeedPath(stateRoot, seed.launchId)!;
+  const fsp = createRequire(__filename)("node:fs/promises") as typeof import("node:fs/promises");
+  const realLstat = fsp.lstat;
+  let held = false;
+  let releaseRead!: () => void;
+  const replaced = new Promise<void>((resolve) => { releaseRead = resolve; });
+  t.mock.method(fsp, "lstat", (async (...args: Parameters<typeof realLstat>) => {
+    if (args[0] === seedPath && !held) { held = true; await replaced; }
+    return realLstat(...args);
+  }) as typeof realLstat);
   const pending = trackFixtureOperation(root, readNativeClaudeAttachRouteForLaunch(stateRoot, seed.launchId, {}, storage(policy)));
-  await waitFor(() => beforeSwap.includes(`dir:${stateRoot}`) && beforeSwap.includes(`dir:${directory}`),
-    "the state root and store directory were proven before the swap");
   const displaced = join(ancestor, "displaced-root");
-  await renameFixtureDirectoryWhenMovable(stateRoot, displaced);
-  // The replacement has begun: the recorded split moves to `afterSwap` from
-  // here, so every proof of the read's remaining path is judged against the
-  // replacement root.
-  swapped = true;
-  createFixtureDirectory(stateRoot);
-  const movedStore = join(displaced, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME);
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      renameSync(movedStore, directory);
-      break;
-    } catch (error) {
-      // The read may be observing the store directory right now; the move
-      // lands in the next handle-free gap.
-      if ((error as { code?: string }).code !== "EPERM" || attempt >= 1000) throw error;
-      await new Promise((resolve) => { setTimeout(resolve, 2); });
+  try {
+    await waitFor(() => held, "the read to reach its seed lookup");
+    assert.ok(beforeSwap.includes(`dir:${stateRoot}`) && beforeSwap.includes(`dir:${directory}`),
+      "the state root and store directory were proven before the swap");
+    await renameFixtureDirectoryWhenMovable(stateRoot, displaced);
+    // The replacement has begun: the recorded split moves to `afterSwap` from
+    // here, so every proof of the read's remaining path is judged against the
+    // replacement root.
+    swapped = true;
+    createFixtureDirectory(stateRoot);
+    const movedStore = join(displaced, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        renameSync(movedStore, directory);
+        break;
+      } catch (error) {
+        // The read may be observing the store directory right now; the move
+        // lands in the next handle-free gap.
+        if ((error as { code?: string }).code !== "EPERM" || attempt >= 1000) throw error;
+        await new Promise((resolve) => { setTimeout(resolve, 2); });
+      }
     }
-  }
+  } finally { releaseRead(); }
   const read = await pending;
 
   assert.deepEqual(read, { status: "unavailable", reason: "changed-while-reading" });

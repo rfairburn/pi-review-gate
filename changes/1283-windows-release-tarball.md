@@ -1,0 +1,1 @@
+- Release builds now work on Windows when Git's `tar` is first on `PATH`, and the check that installs the packed release allows more time for a cold npm install.

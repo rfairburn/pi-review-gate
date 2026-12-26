@@ -26,6 +26,7 @@ import {
   type RecoveryPathEntry,
 } from "../src/execution/wave-landing";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 /** Generate the artifact key for a path (same as controller). */
 function artifactKey(path: string): string {
@@ -125,11 +126,7 @@ test("wave-landing recovery — process death after backup rename recovers to ex
   const artifactDir = await mkTmp("pi-wl-rec-backup-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-backup-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file-a.txt"), "original-a\n", "utf8");
-    await writeFile(join(sourceDir, "file-b.txt"), "original-b\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file-a.txt": "original-a\n", "file-b.txt": "original-b\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -243,10 +240,7 @@ test("wave-landing recovery — planned phase with backup present restores from 
   const artifactDir = await mkTmp("pi-wl-rec-planned-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-planned-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file.txt"), "original\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file.txt": "original\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -648,10 +642,7 @@ test("wave-landing recovery — path-escaping manifest is rejected", async () =>
   const artifactDir = await mkTmp("pi-wl-rec-escape-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-escape-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file.txt": "content\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -770,10 +761,7 @@ test("wave-landing recovery — wrong root identity is rejected", async () => {
   const artifactDir = await mkTmp("pi-wl-rec-wrongroot-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-wrongroot-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file.txt": "content\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -784,10 +772,7 @@ test("wave-landing recovery — wrong root identity is rejected", async () => {
 
     // Create a different directory to use as wrong source root.
     const wrongDir = await mkTmp("pi-wl-rec-wrongdir-");
-    await git(["init", "--quiet"], wrongDir);
-    await writeFile(join(wrongDir, "file.txt"), "content\n", "utf8");
-    await git(["add", "."], wrongDir);
-    await git(["commit", "--quiet", "-m", "init"], wrongDir);
+    await createCommittedRepository(wrongDir, { "file.txt": "content\n" });
 
     const manifestPath = join(artifactDir, "wrongroot.json");
     await writeFile(manifestPath, JSON.stringify({
@@ -859,10 +844,7 @@ test("wave-landing recovery — completed manifest cleanup does not roll back la
   const artifactDir = await mkTmp("pi-wl-rec-completed-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-completed-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file.txt"), "original\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file.txt": "original\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -951,10 +933,7 @@ test("wave-landing recovery — rolled_back manifest cleanup does not delete use
   const artifactDir = await mkTmp("pi-wl-rec-rolledback-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-rolledback-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file.txt"), "original\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file.txt": "original\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1043,10 +1022,7 @@ test("wave-landing recovery — transitions are atomic and idempotent", async ()
   const artifactDir = await mkTmp("pi-wl-rec-idempotent-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-idempotent-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file.txt"), "original\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file.txt": "original\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1543,11 +1519,7 @@ test("wave-landing recovery — crafted valid-root manifest with victim backup/t
   const artifactDir = await mkTmp("pi-wl-rec-crafted-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-crafted-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "readme\n", "utf8");
-    await writeFile(join(sourceDir, "victim.txt"), "precious data\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "readme\n", "victim.txt": "precious data\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1629,11 +1601,7 @@ test("wave-landing recovery — crafted manifest with originalState present cann
   const artifactDir = await mkTmp("pi-wl-rec-crafted-present-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-crafted-present-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "readme\n", "utf8");
-    await writeFile(join(sourceDir, "victim.txt"), "precious data\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "readme\n", "victim.txt": "precious data\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1724,11 +1692,7 @@ test("wave-landing recovery — manual_required preserves temp artifacts for dia
   const artifactDir = await mkTmp("pi-wl-rec-manual-preserve-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-manual-preserve-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file-a.txt"), "original-a\n", "utf8");
-    await writeFile(join(sourceDir, "file-b.txt"), "original-b\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file-a.txt": "original-a\n", "file-b.txt": "original-b\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -2085,11 +2049,7 @@ test("wave-landing recovery — unsigned manifest (no auth key) is rejected", as
   const artifactDir = await mkTmp("pi-wl-rec-unsigned-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-unsigned-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "readme\n", "utf8");
-    await writeFile(join(sourceDir, "victim.txt"), "precious data\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "readme\n", "victim.txt": "precious data\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -2172,11 +2132,7 @@ test("wave-landing recovery — tampered manifest (wrong auth tag) is rejected",
   const artifactDir = await mkTmp("pi-wl-rec-tampered-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-tampered-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "readme\n", "utf8");
-    await writeFile(join(sourceDir, "victim.txt"), "precious data\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "readme\n", "victim.txt": "precious data\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,

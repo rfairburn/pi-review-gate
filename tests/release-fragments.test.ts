@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { copyReleaseFixtureTree, loadReleaseModule, projectRoot } from "./helpers/release-scripts";
+import { copyReleaseFixtureTree, loadReleaseModule, projectRoot, reuseGitObjectAnswers, withEveryGitCall } from "./helpers/release-scripts";
 import type { ChangelogModule } from "./helpers/release-scripts";
 import {
   BASE_CHANGELOG,
@@ -36,6 +36,7 @@ interface FragmentsModule {
   pendingFragmentCount(o: { repoRoot: string; base: string }): number;
 }
 
+reuseGitObjectAnswers();
 const fragments = loadReleaseModule<FragmentsModule>("fragments.cjs");
 const changelog = loadReleaseModule<ChangelogModule>("changelog.cjs");
 
@@ -85,7 +86,7 @@ function baseRepo(root: string): string {
 // Fold
 // ---------------------------------------------------------------------------
 
-test("fold inserts the exact raw fragment section, removes exactly the fragments, and preserves every other entry", () => {
+test("fold inserts the exact raw fragment section, removes exactly the fragments, and preserves every other entry", () => withEveryGitCall(() => {
   withRepo((root) => {
     baseRepo(root);
     commitFiles(root, { "changes/b-second.md": B, "changes/a-first.md": A }, "fragments");
@@ -117,7 +118,7 @@ test("fold inserts the exact raw fragment section, removes exactly the fragments
     assert.deepEqual(fragments.verifyReleaseFold({ repoRoot: root, base, target: result.target, n: 5 }), { notesSha256: result.notesSha256 });
     assert.equal(checkoutState(root), before, "verification never touches HEAD, refs, index, or worktree");
   });
-});
+}));
 
 test("a base without fragments folds to null", () => {
   withRepo((root) => {

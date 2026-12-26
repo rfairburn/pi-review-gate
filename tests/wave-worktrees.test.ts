@@ -16,6 +16,7 @@ import {
   workerRefName,
   integrationRefName,
 } from "../src/execution/wave-worktrees";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 const execFileAsync = promisify(execFile);
 
@@ -108,11 +109,7 @@ function nextTurn(): Promise<void> {
 // Helper: create a committed source repo and capture it.
 async function setupCapture(artifactDir: string, extraSetup?: (dir: string) => Promise<void>): Promise<{ sourceDir: string; capture: WaveCaptureResult }> {
   const sourceDir = await mkTmp("pi-wt-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await writeFile(join(sourceDir, "app.js"), "console.log('hi');\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n", "app.js": "console.log('hi');\n" });
   if (extraSetup) {
     await extraSetup(sourceDir);
   }
@@ -660,11 +657,7 @@ test("worktrees — ignored files are detected as dirty", async () => {
   const artifactDir = await mkTmp("pi-wt-ignored-");
   try {
     const sourceDir = await mkTmp("pi-wt-ignored-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-    await writeFile(join(sourceDir, ".gitignore"), "*.log\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "# hello\n", ".gitignore": "*.log\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,

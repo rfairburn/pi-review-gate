@@ -32,6 +32,7 @@ import {
 } from "../src/execution/wave-landing";
 import { plantDirectoryLink } from "./helpers/directory-link";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 const execFileAsync = promisify(execFile);
 
@@ -76,10 +77,7 @@ async function setupLanding(
   integration: WaveIntegrationSuccess;
 }> {
   const sourceDir = await mkTmp("pi-wl-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   const capture = await captureWaveBase({
     cwd: sourceDir,
@@ -367,10 +365,7 @@ test("wave-landing — symlink action", async (t) => {
   const artifactDir = await mkTmp("pi-wl-symlink-");
   try {
     const sourceDir = await mkTmp("pi-wl-symlink-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "target.txt"), "target content\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "target.txt": "target content\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -411,10 +406,7 @@ test("wave-landing execute — escaping symlink is rejected at candidate normali
   try {
     const sourceDir = await mkTmp("pi-wl-escape-sym-src-");
     const outsideDir = await mkTmp("pi-wl-escape-sym-out-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "target.txt"), "target content\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "target.txt": "target content\n" });
 
     const markerPath = join(outsideDir, "marker.txt");
     await writeFile(markerPath, "secret\n", "utf8");
@@ -980,10 +972,7 @@ test("wave-landing — delete already applied when file already removed from sou
   const artifactDir = await mkTmp("pi-wl-del-applied-");
   try {
     const sourceDir = await mkTmp("pi-wl-del-applied-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "to-delete.txt"), "will be deleted\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "to-delete.txt": "will be deleted\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1129,10 +1118,7 @@ test("wave-landing — no changes wave produces empty plan", async () => {
   const artifactDir = await mkTmp("pi-wl-noc-");
   try {
     const sourceDir = await mkTmp("pi-wl-noc-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1162,10 +1148,7 @@ test("wave-landing — delete path with local drift is a conflict", async () => 
   const artifactDir = await mkTmp("pi-wl-del-drift-");
   try {
     const sourceDir = await mkTmp("pi-wl-del-drift-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "to-delete.txt"), "will be deleted\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "to-delete.txt": "will be deleted\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1345,10 +1328,7 @@ test("wave-landing — repeated ancestor segment names with symlinked inner ance
   const artifactDir = await mkTmp("pi-wl-repeated-anc-");
   try {
     const sourceDir = await mkTmp("pi-wl-repeated-anc-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "readme\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "readme\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1395,10 +1375,7 @@ test("wave-landing — external symlink file compared by raw target, not resolve
   const artifactDir = await mkTmp("pi-wl-ext-sym-");
   try {
     const sourceDir = await mkTmp("pi-wl-ext-sym-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "readme\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "readme\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1614,10 +1591,7 @@ test("wave-landing — wrong source root is rejected", async () => {
   const artifactDir = await mkTmp("pi-wl-wrong-root-");
   try {
     const sourceDir = await mkTmp("pi-wl-wrong-root-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -1628,10 +1602,7 @@ test("wave-landing — wrong source root is rejected", async () => {
 
     // Create a different directory to use as wrong source root.
     const wrongDir = await mkTmp("pi-wl-wrong-dir-");
-    await git(["init", "--quiet"], wrongDir);
-    await writeFile(join(wrongDir, "readme.md"), "# hello\n", "utf8");
-    await git(["add", "."], wrongDir);
-    await git(["commit", "--quiet", "-m", "init"], wrongDir);
+    await createCommittedRepository(wrongDir, { "readme.md": "# hello\n" });
 
     // Integrate with empty selection (no changes).
     const result = await integrateWave(capture, []);
@@ -1656,10 +1627,7 @@ test("wave-landing — symlink alias to different root is rejected", async () =>
   try {
     // Create the actual source directory.
     const actualSourceDir = await mkTmp("pi-wl-sym-alias-actual-");
-    await git(["init", "--quiet"], actualSourceDir);
-    await writeFile(join(actualSourceDir, "readme.md"), "# hello\n", "utf8");
-    await git(["add", "."], actualSourceDir);
-    await git(["commit", "--quiet", "-m", "init"], actualSourceDir);
+    await createCommittedRepository(actualSourceDir, { "readme.md": "# hello\n" });
 
     // Create a symlink that points to the actual source.
     const symlinkDir = await mkTmp("pi-wl-sym-link-");
@@ -1680,10 +1648,7 @@ test("wave-landing — symlink alias to different root is rejected", async () =>
 
     // Create a completely different directory.
     const differentDir = await mkTmp("pi-wl-different-");
-    await git(["init", "--quiet"], differentDir);
-    await writeFile(join(differentDir, "readme.md"), "# hello\n", "utf8");
-    await git(["add", "."], differentDir);
-    await git(["commit", "--quiet", "-m", "init"], differentDir);
+    await createCommittedRepository(differentDir, { "readme.md": "# hello\n" });
 
     // Try to plan with a different source root — should be rejected.
     await assert.rejects(
@@ -1940,10 +1905,7 @@ test("wave-landing execute — symlink fidelity", async (t) => {
   const artifactDir = await mkTmp("pi-wl-exec-symlink-");
   try {
     const sourceDir = await mkTmp("pi-wl-exec-symlink-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "target.txt"), "target content\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "target.txt": "target content\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -2313,11 +2275,7 @@ test("wave-landing execute — concurrent destination modification triggers reco
   const artifactDir = await mkTmp("pi-wl-exec-concurrent-");
   try {
     const sourceDir = await mkTmp("pi-wl-exec-concurrent-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file-a.txt"), "a\n", "utf8");
-    await writeFile(join(sourceDir, "file-b.txt"), "b\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file-a.txt": "a\n", "file-b.txt": "b\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -2449,11 +2407,7 @@ test("wave-landing execute — late abort after final path application rolls bac
   const artifactDir = await mkTmp("pi-wl-exec-lateabort-");
   try {
     const sourceDir = await mkTmp("pi-wl-exec-lateabort-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "file-a.txt"), "a\n", "utf8");
-    await writeFile(join(sourceDir, "file-b.txt"), "b\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "file-a.txt": "a\n", "file-b.txt": "b\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,

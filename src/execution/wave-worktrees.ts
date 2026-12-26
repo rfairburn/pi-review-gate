@@ -459,9 +459,29 @@ export async function createIntegrationWorktree(
  * registration.
  */
 async function cleanupIncompleteWorktree(repoPath: string, worktreeRoot: string): Promise<void> {
-  await gitCmd(["worktree", "remove", "--force", worktreeRoot], repoPath).catch(ignoreConfirmedFailure);
+  // Git keeps a worktree locked while it adds it, so one stopped then needs the
+  // second --force. Without its .git file it can only be unregistered once its
+  // folder is gone, and pruning skips it while it is locked.
+  const unregister = () => gitCmd(["worktree", "remove", "--force", "--force", worktreeRoot], repoPath)
+    .then(() => true, (error: unknown) => { ignoreConfirmedFailure(error); return false; });
+  const removed = await unregister();
   await fs.rm(worktreeRoot, { recursive: true, force: true }).catch(() => {});
+  if (!removed) await unregister();
   await gitCmd(["worktree", "prune"], repoPath).catch(ignoreConfirmedFailure);
+}
+
+/** Remove a worker worktree whose recreation never finished, so that it can be created again. */
+export async function discardIncompleteWorktree(capture: WaveCaptureResult, taskId: string): Promise<void> {
+  validateSafeId(taskId, "taskId");
+  const worktreeRoot = join(capture.waveRoot, "workers", taskId);
+  await gitWorktreeCoordinator.run(capture.repositoryPath, undefined, async () => {
+    await assertCreationPathUnderWaveRoot(worktreeRoot, capture.waveRoot);
+    await cleanupIncompleteWorktree(capture.repositoryPath, worktreeRoot);
+    // Never create a worktree over leftovers.
+    if (await fs.lstat(worktreeRoot).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT")) {
+      throw new Error(`The incomplete worktree ${worktreeRoot} could not be removed. Close anything that uses it, then continue again.`);
+    }
+  });
 }
 
 /** Best-effort Git cleanup may fail, but must stop beside a child that may still be live. */

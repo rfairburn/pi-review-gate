@@ -386,6 +386,12 @@ genuinely unlanded recovery checkpoints are preserved for exact-session restart.
 worktrees are removed after completion; dirty or conflicted worktrees are preserved for
 diagnosis ([Delegated execution](delegated-execution.md#landing-and-source-preservation)).
 
+If a continued task's worktree is missing, it is recreated from the verified
+checkpoint. A recreation that did not finish is recorded, and that folder is never
+used as it is: the next continuation removes it and starts again. If Git may still
+be running in it, the continuation is refused and names the folder. Once no Git
+process uses the folder, delete it and continue again.
+
 ## Explicit salvage of worker work without a checkpoint
 
 Some failed tasks never produce an ordinary verified checkpoint: the executor

@@ -151,6 +151,16 @@ export interface OperationRecord {
   state: OperationState;
   worktreeRoot: string;
   effectiveCwd: string;
+  /**
+   * #1332: saved before the worktree is recreated from the checkpoint and
+   * cleared only once it holds the checkpoint. While set, the folder may lack
+   * checkpointed work and is never used as it is.
+   */
+  incompleteWorktree?: {
+    startedAt: string;
+    /** Why a Git command may still be using the folder. */
+    cleanupUnconfirmed?: string;
+  };
   artifactDir: string;
   adapter?: string;
   model?: string;

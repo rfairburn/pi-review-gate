@@ -23,6 +23,7 @@ import { renderSubtaskEventCollapsed, setPiTuiHost } from "../src/message-expans
 import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 const captureModule = require("../src/capture") as typeof import("../src/capture");
+const reviewEvidence = require("../src/review-evidence") as typeof import("../src/review-evidence");
 const waveCommits = require("../src/execution/wave-commits") as typeof import("../src/execution/wave-commits");
 const factory = require("../src/execution/adapters/factory") as typeof import("../src/execution/adapters/factory");
 const exec = promisify(execFile);
@@ -491,7 +492,7 @@ async function diffRefusal(root: string, tamper?: { ref: string; to: string }, h
   const holdLines = hold
     ? `if [ "$1" = rev-parse ] && [ "$2" = --verify ] && [ -f '${refused}' ] && [ ! -f '${release}' ]; then case "$3" in */review-candidates/*) : > '${held}'; while [ ! -f '${release}' ]; do sleep 0.05; done;; esac; fi\n`
     : "";
-  await writeFile(join(bin, "git"), `#!/bin/sh\n${holdLines}if [ "$1" = diff ] && [ "$2" = --raw ] && [ "$3" = --numstat ] && [ "$4" = -z ] && [ -f '${marker}' ]; then ${tamperLine}: > '${refused}'; exec '${process.execPath}' -e "process.stdout.write('x'.repeat(70*1024*1024))"; fi\nexec '${original}' "$@"\n`); await chmod(join(bin, "git"), 0o755);
+  await writeFile(join(bin, "git"), `#!/bin/sh\n${holdLines}if [ "$1" = diff ] && [ "$2" = --raw ] && [ "$3" = -z ] && [ "$4" = --no-renames ] && [ -f '${marker}' ]; then ${tamperLine}: > '${refused}'; exec '${process.execPath}' -e "process.stdout.write('x'.repeat(70*1024*1024))"; fi\nexec '${original}' "$@"\n`); await chmod(join(bin, "git"), 0o755);
   process.env.PATH = `${bin}:${process.env.PATH}`;
   return marker;
 }
@@ -903,7 +904,7 @@ async function diffHang(root: string) {
   const original = (await exec("which", ["git"])).stdout.trim();
   const bin = join(root, "bin"); await mkdir(bin);
   const marker = join(root, "hang-evidence"), pids = join(root, "hung-pids"); await writeFile(marker, "yes");
-  await writeFile(join(bin, "git"), `#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = --raw ] && [ "$3" = --numstat ] && [ "$4" = -z ] && [ -f '${marker}' ]; then echo $$ >> '${pids}'; exec '${process.execPath}' -e "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"; fi\nexec '${original}' "$@"\n`);
+  await writeFile(join(bin, "git"), `#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = --raw ] && [ "$3" = -z ] && [ "$4" = --no-renames ] && [ -f '${marker}' ]; then echo $$ >> '${pids}'; exec '${process.execPath}' -e "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"; fi\nexec '${original}' "$@"\n`);
   await chmod(join(bin, "git"), 0o755);
   process.env.PATH = `${bin}:${process.env.PATH}`;
   return { marker, hung: async () => (await readFile(pids, "utf8")).trim().split("\n").map(Number) };
@@ -1103,23 +1104,20 @@ test("#1286 a moved review alias blocks before the exact patch is built", async 
   } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
 });
 
-/** Expire the chosen workspace snapshots: 1 precedes execution, later ones settle a review. Patches keep a budget a loaded machine cannot exhaust. */
-function expireSettlement(cfg: ReviewGateConfig, expired: number[], onExpiry?: () => Promise<unknown>): () => number {
-  const snapshot = captureModule.createWorkspaceSnapshot, build = waveCommits.buildCandidateReviewPatch; let captures = 0;
-  cfg.reviewCaptureTimeoutMs = 2_000;
-  mock.method(waveCommits, "buildCandidateReviewPatch", (...[repo, base, candidate, limit, budget]: Parameters<typeof build>) =>
-    build(repo, base, candidate, limit, { ...budget, timeoutMs: 60_000 }));
-  mock.method(captureModule, "createWorkspaceSnapshot", async (cwd: string, options: Parameters<typeof snapshot>[1]) => {
-    if (!expired.includes(++captures)) return snapshot(cwd, options);
-    await onExpiry?.();
-    return new Promise((_done, reject) => {
-      const stop = () => reject(options.signal!.reason);
-      if (options.signal!.aborted) stop(); else options.signal!.addEventListener("abort", stop, { once: true });
-    });
+/** Expire the chosen workspace snapshots: 1 precedes execution, later ones settle a review. Everything else gets a budget a loaded machine cannot exhaust. */
+function expireSettlement(cfg: ReviewGateConfig, expired: number[], beforeExpiry?: () => Promise<unknown>): () => number {
+  const snapshot = captureModule.createWorkspaceSnapshot, acquire = reviewEvidence.acquireReviewWorkspaceSnapshot; let captures = 0;
+  cfg.reviewCaptureTimeoutMs = 60_000;
+  mock.method(reviewEvidence, "acquireReviewWorkspaceSnapshot", async (...[cwd, config, ...rest]: Parameters<typeof acquire>) => {
+    if (!expired.includes(captures + 1)) return acquire(cwd, config, ...rest);
+    await beforeExpiry?.();
+    return acquire(cwd, { ...config, reviewCaptureTimeoutMs: 60 }, ...rest);
   });
+  mock.method(captureModule, "createWorkspaceSnapshot", (cwd: string, options: Parameters<typeof snapshot>[1]) => !expired.includes(++captures) ? snapshot(cwd, options)
+    : new Promise((_done, reject) => options.signal!.addEventListener("abort", () => reject(options.signal!.reason), { once: true })));
   return () => captures;
 }
-const missingSettlement = /worktree review snapshot from after execution is missing \(settlement_capture: capture_timeout; Review checkpoint capture timed out after 2000 ms\)/;
+const missingSettlement = /worktree review snapshot from after execution is missing \(settlement_capture: capture_timeout; Review checkpoint capture timed out after 60 ms\)/;
 
 for (const fallback of [false, true]) {
   test(`#1286 an expired settlement snapshot still supplies the exact patch with fallback ${fallback ? "On" : "Off"}`, async () => {
@@ -1201,8 +1199,25 @@ test("#1286 each round after an expired settlement snapshot captures again", asy
     assert.match(inputs[3]!.patch, /\+LATE-CONTENT/);
     // The first review has no response of its own, so response N precedes review N + 1.
     const responses = await Promise.all(["0001", "0002", "0003"].map((response) => readFile(join(outputs[3]!.bundleDir!, "exchanges", response, "submitted.patch"), "utf8")));
-    assert.deepEqual(responses.map((patch) => /own workspace delta was not measured/.test(patch)), [true, false, true]);
-    assert.match(responses[1]!, /\+SETTLE-3/);
+    assert.deepEqual(responses.map((patch) => /own workspace delta was not measured/.test(patch)), [true, true, true],
+      "a response is never credited with earlier work");
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#1286 a response is measured again once the round before it had both snapshots", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root), binaries = mock.method(waveCommits, "listCandidateBinaryPaths"); expireSettlement(cfg, [2]); cfg.maxCorrectionCycles = 3;
+    cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REVIEW_NEEDS_CHANGES: "1" };
+    installAdapter(async (request, turn) => { if (turn <= 3) await observedWrite(request, `MEASURED-${turn}\n`); });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    assert.equal(binaries.mock.callCount(), 1, "rounds with both snapshots run no extra content comparison");
+    const responses = await Promise.all(["0001", "0002"].map((response) => readFile(join(result.reviewCycles[2]!.reviewOutput.bundleDir!, "exchanges", response, "submitted.patch"), "utf8")));
+    assert.match(responses[0]!, /own workspace delta was not measured/);
+    assert.match(responses[1]!, /-MEASURED-2\n\+MEASURED-3/);
+    assert.match(await readFile(join(result.reviewCycles[2]!.reviewOutput.bundleDir!, "exchanges", "0001", "side-effects.patch"), "utf8"), /no captured side-effect changes/,
+      "committed work is not relabelled as a side effect");
   } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
 });
 

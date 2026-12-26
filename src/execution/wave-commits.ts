@@ -18,8 +18,8 @@ import { readDetachedWorktreeFacts } from "./worktree-facts";
 export interface CandidateReviewPatch {
   /** Deterministic list of changed paths (NUL-safe Git output). */
   changedPaths: string[];
-  /** Git's status and binary detection for each changed path. */
-  changedFiles: Array<{ path: string; status: "added" | "modified" | "deleted"; binary: boolean }>;
+  /** Git's status for each changed path. */
+  changedFiles: Array<{ path: string; status: "added" | "modified" | "deleted" }>;
   /** The review patch text (may be truncated). */
   patch: string;
   /** Whether the patch was truncated due to maxPatchBytes. */
@@ -984,27 +984,36 @@ export async function buildCandidateReviewPatch(
   );
 }
 
-/**
- * Parse `git diff --raw --numstat -z --no-renames`: every raw record
- * (":<modes> <ids> <status>" NUL path) comes first, then one
- * "<added>\t<deleted>\t<path>" record per path, with "-" counts for binary.
- */
+/** Parse `git diff --raw -z --no-renames`: ":<modes> <ids> <status>" NUL path, per changed path. */
 function parseChangedFiles(output: string): CandidateReviewPatch["changedFiles"] {
   const fields = output.split("\0").filter(Boolean);
-  const files = new Map<string, CandidateReviewPatch["changedFiles"][number]>();
-  let index = 0;
-  for (; fields[index]?.startsWith(":"); index += 2) {
+  const files: CandidateReviewPatch["changedFiles"] = [];
+  for (let index = 0; index < fields.length; index += 2) {
     const status = fields[index]!.slice(fields[index]!.lastIndexOf(" ") + 1);
     const path = fields[index + 1];
-    if (path === undefined) throw new Error("git diff returned a changed-file record without its path.");
-    files.set(path, { path, status: status === "A" ? "added" : status === "D" ? "deleted" : "modified", binary: false });
+    if (!fields[index]!.startsWith(":") || path === undefined) throw new Error("git diff returned a malformed changed-file record.");
+    files.push({ path, status: status === "A" ? "added" : status === "D" ? "deleted" : "modified" });
   }
-  for (; index < fields.length; index++) {
-    const binary = /^-\t-\t([\s\S]+)$/.exec(fields[index]!);
-    const file = binary ? files.get(binary[1]!) : undefined;
-    if (file) file.binary = true;
+  return files;
+}
+
+/**
+ * Paths Git treats as binary between two verified commits, or undefined when
+ * the budget expires. This compares file contents, so it has its own budget and
+ * runs only for a review without a snapshot comparison (#1286).
+ */
+export async function listCandidateBinaryPaths(
+  repoPath: string, baseCommit: string, candidateCommit: string, budget: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<Set<string> | undefined> {
+  try {
+    const output = await withReviewEvidenceDeadline(budget.timeoutMs, budget.signal,
+      (signal) => gitOutBuffer(["diff", "--numstat", "-z", "--no-renames", baseCommit, candidateCommit], repoPath, signal),
+      (timeout) => new CandidateReviewPatchAcquisitionFailure("candidate_changed_paths", "capture_timeout", timeout));
+    return new Set(output.split("\0").filter((record) => record.startsWith("-\t-\t")).map((record) => record.slice(4)));
+  } catch (error) {
+    if (error instanceof CandidateReviewPatchAcquisitionFailure) return undefined;
+    throw error;
   }
-  return [...files.values()];
 }
 
 async function acquireCandidateReviewPatch(
@@ -1017,7 +1026,7 @@ async function acquireCandidateReviewPatch(
   // Obtain deterministic changed paths with NUL-safe Git output.
   // Use --no-renames to match the review patch behavior.
   const listed = await gitOutBuffer(
-    ["diff", "--raw", "--numstat", "-z", "--no-renames", baseCommit, candidateCommit],
+    ["diff", "--raw", "-z", "--no-renames", baseCommit, candidateCommit],
     repoPath,
     signal,
   ).catch((error: unknown) => {

@@ -31,6 +31,7 @@ import {
 } from "./wave-worker";
 import {
   buildCandidateReviewPatch,
+  listCandidateBinaryPaths,
   CandidateReviewPatchAcquisitionFailure,
   pinReviewCycleCandidate,
   reviewCycleAliasRefName,
@@ -497,7 +498,7 @@ async function runCandidateReview(
   const policy = normalizeWorkerReviewEvidencePolicy(task.reviewEvidencePolicy, "worktree");
   let exactChange: ExactChangeInput | undefined;
   let exactChangeOnly: ReviewRunInput["exactChangeOnly"];
-  let exactChangeWithout: ((missing: string) => ExactChangeOnly) | undefined;
+  let exactChangeWithout: ((missing: string) => Promise<ExactChangeOnly>) | undefined;
   let evidenceCaptureFailure: ReviewEvidenceCaptureFailure | undefined;
   if (!policy.toolOnly) {
     try {
@@ -506,11 +507,15 @@ async function runCandidateReview(
         { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal },
       );
       exactChange = { changedPaths: patch.changedPaths, patch: patch.patch, truncated: patch.truncated, omitted: patch.omitted };
-      exactChangeWithout = (missing) => ({
-        changes: patch.changedFiles.map((change) => ({ ...change, oversized: false, diffOmittedReason: "content_not_captured_see_candidate_patch" })),
-        notice: `${missing} The exact patch from the wave base commit to the candidate commit is supplied${patch.truncated ? ", truncated at the configured size limit" : ""}. No workspace snapshot comparison is available, so changes that are not in the candidate commit, such as Git-ignored files, are visible only through retained tool observations.`,
-      });
-      if (baseSnapshotFailure) exactChangeOnly = exactChangeWithout(missingSnapshotNotice(baseSnapshotFailure));
+      exactChangeWithout = async (missing) => {
+        const binary = await listCandidateBinaryPaths(capture.repositoryPath, capture.baseCommit, candidate.commitSha,
+          { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal });
+        return {
+          changes: patch.changedFiles.map((change) => ({ ...change, binary: binary?.has(change.path) === true, oversized: false, diffOmittedReason: "content_not_captured_see_candidate_patch" })),
+          notice: `${missing} The exact patch from the wave base commit to the candidate commit is supplied${patch.truncated ? ", truncated at the configured size limit" : ""}. No workspace snapshot comparison is available, so changes that are not in the candidate commit, such as Git-ignored files, are visible only through retained tool observations.${binary ? "" : " Git ran out of time identifying binary files, so none are marked as binary."}`,
+        };
+      };
+      if (baseSnapshotFailure) exactChangeOnly = await exactChangeWithout(missingSnapshotNotice(baseSnapshotFailure));
     } catch (error) {
       // Only a typed acquisition-stage refusal can reach the shared fallback
       // hook. Never catch verification, construction, or the reviewer here.
@@ -575,7 +580,7 @@ async function runCandidateReview(
       // The candidate or alias may have moved while the capture ran (#803).
       await verifyReviewCycleIdentity(capture, taskId, aliasRef, candidate);
       signal?.throwIfAborted();
-      const exact = exactChangeWithout(missingSettlementSnapshotNotice(failure));
+      const exact = await exactChangeWithout(missingSettlementSnapshotNotice(failure));
       await discloseExactChangeOnly(exact);
       return { ...exact, request: buildReviewRequest(task, false, "after") };
     }),

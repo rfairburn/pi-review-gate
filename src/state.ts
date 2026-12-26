@@ -43,7 +43,8 @@ export type ReviewFeedbackDisposition =
  */
 export type ReviewBaseline =
   | { kind: "tool"; cwd: string; capturedAt: string; fallback?: true }
-  | { kind: "snapshot"; snapshot: WorkspaceSnapshot }
+  /** `exchangeUnmeasured`: earlier responses are not in this snapshot, so it cannot show one response's own delta (#1286). */
+  | { kind: "snapshot"; snapshot: WorkspaceSnapshot; exchangeUnmeasured?: true }
   | { kind: "git"; descriptor: GitCheckpointDescriptor; cwd: string; capturedAt: string }
   | { kind: "checkpoint"; descriptor: ReviewCheckpointDescriptor; cwd: string; capturedAt: string; toolOnlyHistory?: true };
 

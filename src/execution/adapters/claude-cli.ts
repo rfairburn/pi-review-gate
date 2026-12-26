@@ -489,9 +489,11 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
     const beginControlShutdown = (): void => {
       finished = true;
       input.close();
+      // End the owned tree before anything can kill only its root: aborting the
+      // spawn signal does, and Windows cannot find the descendants afterwards.
+      void shutDownOwnedProcess();
       closeQuerySession();
       abortController.abort();
-      void shutDownOwnedProcess();
       settleNow?.();
     };
     const timeout = setTimeout(() => {

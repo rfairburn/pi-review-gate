@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { Options, Query } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import { CodexExecutorAdapter } from "../src/execution/adapters/codex-cli";
@@ -15,7 +15,7 @@ import type { ExecutorLiveControl } from "../src/execution/types";
 // Node reports the exit the first one caused. The whole tree is already gone,
 // so that attempt must not turn finished cleanup into uncertain cleanup.
 
-const skip = process.platform !== "win32";
+const options = { skip: process.platform !== "win32", timeout: 60_000 };
 /** Longer than the two seconds between the attempts. */
 const FREEZE_MS = 2_300;
 /** Stays alive, never answers, and ends by itself if a failed test leaves it. */
@@ -24,7 +24,9 @@ const SILENT_WORKER = "process.stdin.resume();setTimeout(()=>process.exit(0),300
 /**
  * Freeze the event loop once, right after the first successful taskkill and the
  * synchronous code that schedules the second attempt. The second attempt is
- * then due before the exit can be observed, exactly as on a busy host.
+ * then due before the exit can be observed, as on a busy host. Each test starts
+ * its teardown from setImmediate, because Node runs due timers straight after
+ * that phase, before it looks for exited children again.
  */
 async function withFrozenFirstKill(body: () => Promise<void>): Promise<void> {
   const childProcess = require("node:child_process") as typeof import("node:child_process");
@@ -59,19 +61,21 @@ async function withWorker(body: (fixture: { root: string; worker: string; artifa
   }
 }
 
-test("a late second taskkill keeps a stopped Pi worker's cleanup certain", { skip }, () => withWorker(async ({ root, worker }) => {
+test("a late second taskkill keeps a stopped Pi worker's cleanup certain", options, () => withWorker(async ({ root, worker }) => {
   const rpc = new PiRpc(spawn(process.execPath, [worker], { cwd: root }), new BackgroundProcessReadiness(), () => undefined);
+  await new Promise((resolve) => setImmediate(resolve));
   rpc.terminate();
   const close = await rpc.waitForCloseBounded(20_000);
   assert.equal(close.closeObserved, true);
   assert.equal(rpc.terminationError, undefined);
 }));
 
-test("a late second taskkill keeps a failed Pi compaction's cleanup certain", { skip }, () => withWorker(async ({ root, worker, artifactDir }) => {
+test("a late second taskkill keeps a failed Pi compaction's cleanup certain", options, () => withWorker(async ({ root, worker, artifactDir }) => {
   const session = join(root, "session.jsonl");
   await writeFile(session, JSON.stringify({ type: "session", version: 3, id: "compaction", cwd: root }) + "\n");
+  const controller = new AbortController();
   let exits = 0;
-  await assert.rejects(new PiExecutorAdapter({ model: "provider/model", admittedCommand: worker, timeoutMs: 500 }).run({
+  await assert.rejects(new PiExecutorAdapter({ model: "provider/model", admittedCommand: worker, timeoutMs: 25_000 }).run({
     cwd: root,
     prompt: "never delivered",
     artifactDir,
@@ -79,16 +83,18 @@ test("a late second taskkill keeps a failed Pi compaction's cleanup certain", { 
     session: { adapter: "pi-model", id: "compaction", file: session },
     recovery: { kind: "compaction", compactBeforePrompt: true },
     executorToolCatalog: { allowedToolCatalog: ["read"], initialActiveTools: ["read"] },
+    signal: controller.signal,
+    onProcessStart: () => { setImmediate(() => controller.abort()); },
     onProcessExit: () => { exits += 1; },
   }), (error: Error) => {
-    assert.match(error.message, /Explicit executor compaction recovery failed/);
+    assert.match(error.message, /operation was aborted/);
     assert.doesNotMatch(error.message, /[Tt]ermination|taskkill|uncertain/);
     return true;
   });
   assert.equal(exits, 1, "the observed exit is still reported");
 }));
 
-test("a late second taskkill keeps a cancelled Codex worker's cleanup certain", { skip }, () => withWorker(async ({ root, worker, artifactDir }) => {
+test("a late second taskkill keeps a cancelled Codex worker's cleanup certain", options, () => withWorker(async ({ root, worker, artifactDir }) => {
   const controller = new AbortController();
   let exits = 0;
   const result = await new CodexExecutorAdapter({
@@ -99,7 +105,7 @@ test("a late second taskkill keeps a cancelled Codex worker's cleanup certain", 
     artifactDir,
     turn: 1,
     signal: controller.signal,
-    onProcessStart: () => { setTimeout(() => controller.abort(), 100); },
+    onProcessStart: () => { setImmediate(() => controller.abort()); },
     onProcessExit: () => { exits += 1; },
   });
   assert.equal(result.aborted, true);
@@ -107,13 +113,12 @@ test("a late second taskkill keeps a cancelled Codex worker's cleanup certain", 
   assert.equal(exits, 1, "a certain cleanup publishes the worker's exit");
 }));
 
-test("a late second taskkill keeps an interrupted Claude worker's shutdown verified", { skip }, () => withWorker(async ({ root, worker, artifactDir }) => {
+test("a late second taskkill keeps an interrupted Claude worker's shutdown verified", options, () => withWorker(async ({ root, worker, artifactDir }) => {
   let publish!: (control: ExecutorLiveControl) => void;
   const control = new Promise<ExecutorLiveControl>((resolve) => { publish = resolve; });
   let end!: () => void;
-  const closed = new Promise<void>((resolve) => { end = resolve; });
-  const query = ((params: { options: Options }) => {
-    const { options } = params;
+  const interrupted = new Promise<void>((resolve) => { end = resolve; });
+  const query = (({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => {
     options.spawnClaudeCodeProcess!({
       command: options.pathToClaudeCodeExecutable!,
       args: [],
@@ -121,10 +126,15 @@ test("a late second taskkill keeps an interrupted Claude worker's shutdown verif
       env: { ...process.env },
       signal: options.abortController!.signal,
     });
-    const messages = (async function* () { await closed; })();
+    // Pull the prompt, which is what makes live control available.
+    void prompt[Symbol.asyncIterator]().next();
+    const messages = (async function* () {
+      await interrupted;
+      yield { type: "result", subtype: "error_during_execution", is_error: true, errors: [], terminal_reason: "aborted_streaming", session_id: "session", uuid: "result" };
+    })();
     return Object.assign(messages, {
       initializationResult: async () => ({ commands: [], agents: [], output_style: "", available_output_styles: [], models: [], account: {} }),
-      interrupt: async () => ({ still_queued: [] }),
+      interrupt: async () => { end(); return { still_queued: [] }; },
       close: () => end(),
     }) as unknown as Query;
   }) as unknown as typeof import("@anthropic-ai/claude-agent-sdk")["query"];
@@ -141,7 +151,9 @@ test("a late second taskkill keeps an interrupted Claude worker's shutdown verif
     onLiveControl: (live) => { if (live) publish(live); },
     onProcessExit: () => { exits += 1; },
   });
-  const acknowledgement = await (await control).interrupt();
+  const live = await control;
+  await new Promise((resolve) => setImmediate(resolve));
+  const acknowledgement = await live.interrupt();
   assert.match(acknowledgement.message, /owned Claude process shutdown verified\.$/);
   await run;
   assert.equal(exits, 1, "a verified shutdown publishes the worker's exit");

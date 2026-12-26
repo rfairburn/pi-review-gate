@@ -108,8 +108,8 @@ function liveSeam(kind: BackgroundTaskKind, title: string) {
   const row = () => {
     indicator.render();
     const frame = frames.at(-1) ?? [];
-    const line = frame.find((candidate) => candidate.startsWith(`  ${kind} · `)) ?? frame[1] ?? "";
-    return line.replace(/ · runtime \d+s(?= · |$)/, " · runtime 0s");
+    const line = frame.find((candidate) => candidate.split(" · ")[2] === kind) ?? frame[1] ?? "";
+    return line.replace(/^  \d+s · /, "  0s · ");
   };
   return { task, group, waveDeps, inPlaceDeps, row };
 }
@@ -157,7 +157,7 @@ test("a real continuation lifecycle keeps phase, reviewers, and command receipt 
     phase: "reviewing", message: "review cycle 1", reviewers: ["earlier-reviewer"], reviewCycle: 1,
   }), waveDeps);
   assert.equal(task.state, "reviewing");
-  assert.equal(row(), "  execute · Continue review [reviewing] · executor-model · runtime 0s · reviewers earlier-reviewer (reviewing)");
+  assert.equal(row(), "  0s · reviewing · execute · Continue review · executor-model · reviewers earlier-reviewer (reviewing)");
 
   waveProgress(group, task, waveWorker(task.taskId, { phase: "correcting", message: "correcting findings" }), waveDeps);
   assert.equal(task.state, "running");
@@ -177,12 +177,12 @@ test("a real continuation lifecycle keeps phase, reviewers, and command receipt 
   assert.equal(row(), "  No active background subtasks.");
 
   // Continue: the generation bumps and the command is delivered. While the
-  // executor works there is NO reviewer segment and NO [reviewing] state —
+  // executor works there is NO reviewer segment and NO reviewing state —
   // the old retained record must not be republished.
   startContinuation(task, "continue-1");
   waveContinuationProgress(group, task, { phase: "executing", message: "continuation turn 1", subtaskId: task.taskId }, waveDeps);
   assert.equal(task.state, "running");
-  assert.equal(row(), "  execute · Continue review [running] · executor-model · runtime 0s · continue delivered");
+  assert.equal(row(), "  0s · running · execute · Continue review · executor-model · continue delivered");
 
   // A renewed review with its own reviewers reaches the row through the real
   // continuation handler: the acceptance line.
@@ -190,7 +190,7 @@ test("a real continuation lifecycle keeps phase, reviewers, and command receipt 
     phase: "reviewing", message: "review cycle 1", reviewers: ["current-reviewer"], reviewCycle: 1, subtaskId: task.taskId,
   }, waveDeps);
   assert.equal(task.state, "reviewing");
-  assert.equal(row(), "  execute · Continue review [reviewing] · executor-model · runtime 0s · reviewers current-reviewer (reviewing) · continue delivered");
+  assert.equal(row(), "  0s · reviewing · execute · Continue review · executor-model · reviewers current-reviewer (reviewing) · continue delivered");
   assert.equal(task.reviewStatus?.generation, task.generation);
   assert.equal(task.reviewStatus?.reviewCycle, 1);
   assert.deepEqual(task.reviewStatus?.reviewers, ["current-reviewer"]);
@@ -320,7 +320,7 @@ test("research progress never creates review status and its row never grows a re
   assert.ok(!row().includes("reviewers"), row());
 });
 
-test("the compact indicator line stays title-and-state only", () => {
+test("the compact indicator line shows title, state, and runtime only", () => {
   const { task, group, waveDeps } = liveSeam("execute", "Compact row");
   const compactIndicator = new SubtaskIndicator({
     config: () => config,
@@ -336,5 +336,5 @@ test("the compact indicator line stays title-and-state only", () => {
   transitionTaskState(task, "running");
   waveProgress(group, task, waveWorker(task.taskId, { phase: "reviewing", message: "review cycle 1", reviewers: ["reviewer-a"], reviewCycle: 1 }), waveDeps);
   compactIndicator.render();
-  assert.deepEqual(lines, ["⟳ 1 background subtask — Compact row (reviewing)"]);
+  assert.deepEqual(lines, ["⟳ 1 background subtask — Compact row (reviewing, 0s)"]);
 });

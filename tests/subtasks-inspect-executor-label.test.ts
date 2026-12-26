@@ -72,16 +72,14 @@ function widgetLabel(inspection: BackgroundInspection, config: ReviewGateConfig)
     expanded: true,
     tasks: [{
       kind: inspection.kind, taskId: task.taskId, title: task.definition.title, state: task.state,
-      createdAt: task.createdAt, updatedAt: task.updatedAt, queuedExecutorAssigned: false,
+      createdAt: task.createdAt, updatedAt: task.updatedAt, runtimeMs: task.timing.totalMs, queuedExecutorAssigned: false,
       executorEntryId: task.executorEntryId, executorSelection: task.executorSelection, executorModel: task.executorModel,
     }],
     recent: [],
   }, config);
-  const line = createSubtaskLiveView(rendered.lines).render(400).find((candidate) => candidate.startsWith(`  ${inspection.kind} · `));
+  const line = createSubtaskLiveView(rendered.lines).render(400).find((candidate) => candidate.split(" · ")[2] === inspection.kind);
   assert.ok(line);
-  const [label, runtime] = line.trimEnd().split(" · ").slice(-2);
-  assert.match(runtime!, /^runtime /);
-  return label!;
+  return line.split(" · ").at(-1)!;
 }
 
 test("SubtasksInspect names the recorded executor with the watch and widget precedence", async () => {

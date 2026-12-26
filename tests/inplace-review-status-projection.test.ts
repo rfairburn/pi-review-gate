@@ -150,7 +150,7 @@ function inPlaceSeam(kind: BackgroundTaskKind = "inplace", config = projectionCo
     group,
     deps,
     frames,
-    line: () => frames.at(-1)!.find((row) => row.startsWith(`  ${kind} · `)) ?? "",
+    line: () => frames.at(-1)!.find((row) => row.split(" · ")[2] === kind) ?? "",
   };
 }
 
@@ -165,7 +165,7 @@ test("in-place reviewing progress projects the emitted reviewer labels into the 
   assert.equal(statusWhileRunning, undefined, "a non-review phase must not create review status");
   assert.equal(task.state, "running");
   const runningLine = line();
-  assert.match(runningLine, /^  inplace · in-place review row \[running\] · \S/);
+  assert.match(runningLine, /^  \d+s · running · inplace · in-place review row · \S/);
   assert.ok(!runningLine.includes("reviewers"), runningLine);
 
   // Reviewing: the labels the in-place coordinator emits for its frozen
@@ -181,7 +181,7 @@ test("in-place reviewing progress projects the emitted reviewer labels into the 
   assert.equal(task.reviewStatus?.phase, "reviewing");
   assert.ok(task.reviewStatus?.activity.includes("review cycle 1 over the recorded workspace delta"));
   const reviewingLine = line();
-  assert.match(reviewingLine, /^  inplace · in-place review row \[reviewing\] · \S/);
+  assert.match(reviewingLine, /^  \d+s · reviewing · inplace · in-place review row · \S/);
   assert.ok(reviewingLine.endsWith(" · reviewers reviewer-a (reviewing)"), reviewingLine);
 
   // The row's executor identity segment is untouched by the review projection.
@@ -271,7 +271,7 @@ test("an in-place reviewer segment never relabels the immutable executor identit
   });
   const { frames, render } = indicatorCapture(group, task, staleConfig);
   const deps = syntheticDeps(render, staleConfig);
-  const line = () => frames.at(-1)!.find((row) => row.startsWith("  inplace · ")) ?? "";
+  const line = () => frames.at(-1)!.find((row) => row.split(" · ")[2] === "inplace") ?? "";
 
   inPlaceProgress(group, task, { phase: "reviewing", message: "review cycle 1", reviewers: ["reviewer-a"] }, deps);
   const rendered = line();
@@ -287,7 +287,7 @@ test("an in-place row with no executor identity yet still exposes its reviewers"
   const { task, group, deps, line } = inPlaceSeam();
   inPlaceProgress(group, task, { phase: "reviewing", message: "review cycle 1", reviewers: ["reviewer-a"] }, deps);
   const rendered = line();
-  assert.ok(rendered.startsWith("  inplace · in-place review row [reviewing] · executor pending"), rendered);
+  assert.ok(/^  \d+s · reviewing · inplace · in-place review row · executor pending/.test(rendered), rendered);
   assert.ok(rendered.endsWith(" · reviewers reviewer-a (reviewing)"), rendered);
 });
 
@@ -358,7 +358,7 @@ test("research progress semantics are unchanged while the shared row stays kind-
   render();
   const inplace = inPlaceSeam();
   inPlaceProgress(inplace.group, inplace.task, { phase: "reviewing", message: "review cycle 1", reviewers: ["gpt-5-mini (low)"] }, inplace.deps);
-  const researchRow = frames.at(-1)!.find((row) => row.startsWith("  research · ")) ?? "";
+  const researchRow = frames.at(-1)!.find((row) => row.split(" · ")[2] === "research") ?? "";
   assert.ok(researchRow.endsWith(" · reviewers gpt-5-mini (low) (reviewing)"), researchRow);
   // Identical reviewer segment for both kinds (task state differs only because
   // research progress keeps its own existing state mapping).
@@ -430,7 +430,7 @@ async function widgetRowsFor(prefix: "execute" | "inplace"): Promise<string[]> {
       if (typeof content !== "function") return;
       const rendered = (content as () => { render(width: number): string[] })().render(400);
       frames.push(rendered);
-      const row = rendered.find((line) => line.startsWith(`  ${prefix} · 314 row [`));
+      const row = rendered.find((line) => line.includes(` · ${prefix} · 314 row · `));
       if (row) rows.push(row);
     } } };
     instance = new BackgroundExecutionController({ pi: {}, config, state: createState(), cwd: () => scratch });
@@ -454,7 +454,7 @@ test("an in-place task and an execute task expose the same reviewer segment on t
   const inplace = await widgetRowsFor("inplace");
   const execute = await widgetRowsFor("execute");
 
-  const reviewingOf = (rows: string[]) => rows.filter((row) => row.includes("[reviewing] · "));
+  const reviewingOf = (rows: string[]) => rows.filter((row) => row.includes(" · reviewing · "));
   const inplaceReviewing = reviewingOf(inplace);
   const executeReviewing = reviewingOf(execute);
   assert.ok(inplaceReviewing.length > 0, `no in-place reviewing widget row was captured: ${JSON.stringify(inplace)}`);
@@ -467,12 +467,12 @@ test("an in-place task and an execute task expose the same reviewer segment on t
 
   // The two rows differ only in the kind token: everything after it is the
   // shared presentation.
-  const stripKind = (line: string) => line.replace(/^  \w+ · /, "");
+  const stripKind = (line: string) => line.replace(/^  \d+s · (\w+) · \w+ · /, "$1 · ");
   assert.equal(stripKind(inplaceReviewing.at(-1)!), stripKind(executeReviewing.at(-1)!));
 
   // Before any review activity starts, no row carries a reviewer segment: the
   // running in-place executor presentation is unchanged.
-  const beforeReview = (rows: string[]) => rows.slice(0, rows.findIndex((row) => row.includes("[reviewing] · ")));
+  const beforeReview = (rows: string[]) => rows.slice(0, rows.findIndex((row) => row.includes(" · reviewing · ")));
   for (const rows of [inplace, execute]) {
     const early = beforeReview(rows);
     assert.ok(early.length > 0, `no pre-review widget row was captured: ${JSON.stringify(rows)}`);
@@ -482,7 +482,7 @@ test("an in-place task and an execute task expose the same reviewer segment on t
   // The executor identity segment evolves identically for both kinds (recorded
   // selection, then the model the invocation reports) and the review
   // projection never invents or relabels an executor inside it.
-  const executorSegment = (line: string) => line.split(" · ")[2] ?? "";
+  const executorSegment = (line: string) => line.split(" · ")[4] ?? "";
   const inplaceSegments = [...new Set(inplace.map(executorSegment))];
   const executeSegments = [...new Set(execute.map(executorSegment))];
   assert.deepEqual(inplaceSegments, executeSegments);

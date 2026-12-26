@@ -41,6 +41,7 @@ import { redactSensitiveText } from "../redaction";
 import { renderSubtaskResultCollapsed } from "./subtask-result-collapsed";
 import { renderSubtaskResultExpanded } from "./subtask-result-expanded";
 import {
+  finalRuntime,
   completionNotificationGuidanceLine,
   lifecycleWakeGuidanceLine,
   notificationDeliveryUnavailableProse,
@@ -2359,10 +2360,10 @@ function backgroundResult(
     summary += `\nGroup aggregate for this synchronous landing, folded into this result instead of a separate completion notification:\n${inspection.completionAggregate}`;
   }
   if (addendum) summary += `\n${addendum}`;
-  return result(formatInspectionForModel(summary, inspection, action === "inspect", action === "inspect"), { action, ...inspection }, isError);
+  return result(formatInspectionForModel(summary, inspection, action === "inspect", action === "inspect", action === "interrupt" || action === "force_merge"), { action, ...inspection }, isError);
 }
 
-function formatInspectionForModel(summary: string, inspection: BackgroundInspection, includeTiming = false, includeExecutor = false): string {
+function formatInspectionForModel(summary: string, inspection: BackgroundInspection, includeTiming = false, includeExecutor = false, includeFinalRuntime = false): string {
   const lines = [summary];
   if (includeTiming) {
     const scheduling = inspection.scheduling;
@@ -2385,6 +2386,11 @@ function formatInspectionForModel(summary: string, inspection: BackgroundInspect
     if (includeExecutor) {
       // #821: recorded identity only, so no config is passed to the shared label.
       lines.push(`  executor: ${clipPlain(executorDisplayLabel(task, undefined, inspection.kind), EXECUTOR_LABEL_MAX_CHARS)}`);
+    }
+    if (includeFinalRuntime) {
+      // #228: this result can stand in for the notice of a task it settled.
+      const runtime = finalRuntime(task.state, task.timing.totalMs);
+      if (runtime) lines.push(`  runtime: ${runtime}`);
     }
     if (includeTiming) {
       lines.push(`  timing (ms): total ${task.timing.totalMs}; queued ${task.timing.queueMs}; capture ${task.timing.captureMs}; execution ${task.timing.executionMs}; review ${task.timing.reviewMs}; landing ${task.timing.landingMs}`);

@@ -9,9 +9,9 @@
  */
 import { resolvedExternalAgent, resolvedWorkerResource, resolvedWorkerRoute, type ExecutorSelection, type ReviewGateConfig } from "../config";
 import { formatElapsed } from "../background-shell/jobs";
+import { visibleLineWidth } from "../presentation-hints";
 import {
   clipActivity,
-  taskRuntimeMs,
   type BackgroundActivityEvent,
   type BackgroundTaskKind,
   type BackgroundTaskState,
@@ -67,11 +67,12 @@ export interface SubtaskWidgetTaskSnapshot {
   title: string;
   state: BackgroundTaskState;
   updatedAt: string;
-  /** Immutable creation time, and the start of the row's elapsed runtime
-   *  (#228). Fixed-row ordering keys on this, never on
+  /** Immutable creation time. Fixed-row ordering keys on this, never on
    *  `updatedAt` (which every progress, command-receipt, and phase change
    *  bumps) — see the fixed-row ordering rule on `compareSubtaskRows`. */
   createdAt: string;
+  /** Total runtime when the snapshot was taken (#228). */
+  runtimeMs: number;
   executorEntryId?: string;
   /** Authoritative selection of the executor actually serving this task. */
   executorSelection?: ExecutorSelection;
@@ -106,16 +107,26 @@ export interface SubtaskWidgetRender {
    *  gate). A mode change is a genuine re-mount; same-mode updates are
    *  applied to the mounted component in place. */
   mode?: SubtaskWidgetMode;
-  /** The fixed-view lines for the current mode (empty when clearing). */
+  /** The complete fixed-view lines for the current mode (empty when clearing),
+   *  for hosts that take plain text and do their own clipping. */
   lines: string[];
+  /** The same lines arranged for a terminal width: runtime and state are kept
+   *  and the other segments are shortened or dropped to make room (#228). */
+  fit(width: number): string[];
 }
+
+/** One line, or one that arranges itself for a width. */
+type WidgetLine = string | ((width: number) => string);
+
+/** Fixed lines, or lines arranged for each render width. */
+export type SubtaskLiveViewLines = readonly string[] | ((width: number) => string[]);
 
 /** The mounted live-view component the indicator updates in place. */
 export interface SubtaskLiveView {
   render(width: number): string[];
   invalidate(): void;
   /** Replace the rendered lines without re-mounting the widget. */
-  setLines(lines: readonly string[]): void;
+  setLines(lines: SubtaskLiveViewLines): void;
   /** Called by the host when the widget is replaced or removed. */
   dispose(): void;
 }
@@ -126,15 +137,18 @@ export interface SubtaskLiveView {
  * its key is replaced or cleared) and re-mount on the next render.
  */
 export function createSubtaskLiveView(
-  lines: readonly string[],
+  lines: SubtaskLiveViewLines,
   onDispose?: () => void,
 ): SubtaskLiveView {
-  let current = [...lines];
+  let current = lines;
   const view: SubtaskLiveView = {
-    render: (width) => current.map((line) => clipWidgetLine(line, Math.max(1, width))),
+    render: (width) => {
+      const room = Math.max(1, width);
+      return (typeof current === "function" ? current(room) : current).map((line) => clipToWidth(line, room));
+    },
     invalidate() {},
     setLines(next) {
-      current = [...next];
+      current = next;
     },
     dispose() {
       onDispose?.();
@@ -149,21 +163,17 @@ export function createSubtaskLiveView(
  * line, or no mode when nothing is active and no conflict gate exists. Both
  * modes mount as one live component that later renders update in place, so
  * neither the expanded rows nor the compact line re-enters Pi's below-editor
- * widget stack on every progress update. `now` is the instant the expanded
- * rows' elapsed runtimes are measured at (#228).
+ * widget stack on every progress update.
  */
-export function renderSubtaskWidget(
-  snapshot: SubtaskWidgetSnapshot,
-  config: ReviewGateConfig,
-  now = Date.now(),
-): SubtaskWidgetRender {
-  if (snapshot.expanded) {
-    return { mode: "expanded", lines: buildExpandedWidgetLines(snapshot, config, now) };
-  }
-  if (snapshot.tasks.length === 0 && !snapshot.conflictPaths) {
-    return { lines: [] };
-  }
-  return { mode: "compact", lines: [buildCompactWidgetLine(snapshot)] };
+export function renderSubtaskWidget(snapshot: SubtaskWidgetSnapshot, config: ReviewGateConfig): SubtaskWidgetRender {
+  if (snapshot.expanded) return widgetRender("expanded", buildExpandedWidgetLines(snapshot, config));
+  if (snapshot.tasks.length === 0 && !snapshot.conflictPaths) return widgetRender(undefined, []);
+  return widgetRender("compact", [buildCompactWidgetLine(snapshot)]);
+}
+
+function widgetRender(mode: SubtaskWidgetMode | undefined, lines: WidgetLine[]): SubtaskWidgetRender {
+  const fit = (width: number): string[] => lines.map((line) => typeof line === "string" ? line : line(width));
+  return { ...(mode ? { mode } : {}), lines: fit(Infinity), fit };
 }
 
 /**
@@ -180,20 +190,16 @@ function compareSubtaskRows(left: SubtaskWidgetTaskSnapshot, right: SubtaskWidge
   return byCreatedAt !== 0 ? byCreatedAt : left.taskId.localeCompare(right.taskId);
 }
 
-function buildExpandedWidgetLines(snapshot: SubtaskWidgetSnapshot, config: ReviewGateConfig, now: number): string[] {
+function buildExpandedWidgetLines(snapshot: SubtaskWidgetSnapshot, config: ReviewGateConfig): WidgetLine[] {
   const liveCount = snapshot.tasks.length;
   const activeTasks = [...snapshot.tasks].sort(compareSubtaskRows);
   const shown = activeTasks.slice(0, SHORT_LINE_EXPANDED_LIMIT);
-  const lines = [
+  const lines: WidgetLine[] = [
     `⟳ ${liveCount} active background subtask${liveCount === 1 ? "" : "s"} — expanded live view (/subtasks-view to collapse)`,
   ];
   if (snapshot.conflictPaths) lines.push(`CRITICAL conflict: ${snapshot.conflictPaths.join(", ")}`);
   if (shown.length === 0) lines.push("  No active background subtasks.");
-  for (const task of shown) {
-    const reviewers = reviewSegment(task);
-    const latestCommand = task.latestCommand ? ` · ${task.latestCommand.action} ${task.latestCommand.status}` : "";
-    lines.push(`  ${task.kind} · ${task.title} [${task.state}] · ${executorDisplayLabel(task, config, task.kind)} · runtime ${formatElapsed(taskRuntimeMs(task, now))}${reviewers}${latestCommand}`);
-  }
+  for (const task of shown) lines.push((width) => expandedRow(task, config, width));
   if (activeTasks.length > shown.length) lines.push(`  … ${activeTasks.length - shown.length} additional active task${activeTasks.length - shown.length === 1 ? "" : "s"} omitted`);
   const recent = snapshot.recent;
   lines.push("  Recent activity (10 newest events across all tasks):");
@@ -208,6 +214,28 @@ function buildExpandedWidgetLines(snapshot: SubtaskWidgetSnapshot, config: Revie
     lines.push(`    ${title} · ${event.phase} · ${clipActivity(message)}`);
   }
   return lines;
+}
+
+/** Shortest title a crowded line keeps before something else has to give. */
+const MIN_TITLE_WIDTH = 12;
+
+/**
+ * One expanded row (#228). Runtime and state lead, so the right edge can never
+ * hide them. When the rest does not fit, the command receipt goes first, then
+ * the reviewers, then the model's provider prefix, and then the title shortens.
+ */
+function expandedRow(task: SubtaskWidgetTaskSnapshot, config: ReviewGateConfig, width: number): string {
+  const head = `  ${formatElapsed(task.runtimeMs)} · ${task.state} · ${task.kind} · `;
+  const model = executorDisplayLabel(task, config, task.kind);
+  const shortModel = ` · ${model.slice(model.lastIndexOf("/") + 1) || model}`;
+  const reviewers = reviewSegment(task);
+  const latestCommand = task.latestCommand ? ` · ${task.latestCommand.action} ${task.latestCommand.status}` : "";
+  for (const tail of [` · ${model}${reviewers}${latestCommand}`, ` · ${model}${reviewers}`, ` · ${model}`, shortModel]) {
+    const row = `${head}${task.title}${tail}`;
+    if (visibleLineWidth(row) <= width) return row;
+  }
+  const titleRoom = width - visibleLineWidth(head) - visibleLineWidth(shortModel);
+  return clipToWidth(`${head}${clipToWidth(task.title, Math.max(MIN_TITLE_WIDTH, titleRoom))}${shortModel}`, width);
 }
 
 /**
@@ -261,20 +289,45 @@ function withoutOwningTaskIdPrefix(message: string, taskId: string): string {
   return rest.trim() ? rest : message;
 }
 
-function buildCompactWidgetLine(snapshot: SubtaskWidgetSnapshot): string {
+function buildCompactWidgetLine(snapshot: SubtaskWidgetSnapshot): WidgetLine {
   const liveCount = snapshot.tasks.length;
-  const ordered = [...snapshot.tasks].sort(compareSubtaskRows);
-  const detail = snapshot.conflictPaths
-    ? `CRITICAL conflict: ${snapshot.conflictPaths.join(", ")}`
-    : [
-        ...ordered.slice(0, SHORT_LINE_COMPACT_LIMIT).map((task) => `${task.title} (${task.state === "queued"
-          ? task.queuedExecutorAssigned ? "queued: executor assigned/startup" : "queued: executor capacity wait"
-          : task.state})`),
-        ...(snapshot.tasks.length > SHORT_LINE_COMPACT_LIMIT ? [`+${snapshot.tasks.length - SHORT_LINE_COMPACT_LIMIT} more`] : []),
-      ].join(", ");
-  return `⟳ ${liveCount} background subtask${liveCount === 1 ? "" : "s"} — ${detail}`;
+  const head = `⟳ ${liveCount} background subtask${liveCount === 1 ? "" : "s"} — `;
+  if (snapshot.conflictPaths) return `${head}CRITICAL conflict: ${snapshot.conflictPaths.join(", ")}`;
+  const named = [...snapshot.tasks].sort(compareSubtaskRows).slice(0, SHORT_LINE_COMPACT_LIMIT);
+  const line = (count: number, titleWidth: number): string => head + [
+    ...named.slice(0, count).map((task) => `${clipToWidth(task.title, titleWidth)} (${task.state === "queued"
+      ? task.queuedExecutorAssigned ? "queued: executor assigned/startup" : "queued: executor capacity wait"
+      : task.state}, ${formatElapsed(task.runtimeMs)})`),
+    ...(liveCount > count ? [`+${liveCount - count} more`] : []),
+  ].join(", ");
+  // #228: every task the line names keeps its state and runtime. Long titles
+  // shorten first, and then fewer tasks are named.
+  return (width) => {
+    const complete = line(named.length, Infinity);
+    if (visibleLineWidth(complete) <= width) return complete;
+    let count = named.length;
+    while (count > 1 && visibleLineWidth(line(count, MIN_TITLE_WIDTH)) > width) count -= 1;
+    const titleWidth = largestFitting(width, (candidate) => visibleLineWidth(line(count, candidate)) <= width);
+    return clipToWidth(line(count, Math.max(MIN_TITLE_WIDTH, titleWidth)), width);
+  };
 }
 
-function clipWidgetLine(value: string, width: number): string {
-  return value.length <= width ? value : `${value.slice(0, Math.max(1, width - 1))}…`;
+/** Cut a line to a number of terminal cells, marking the cut. */
+function clipToWidth(value: string, width: number): string {
+  if (visibleLineWidth(value) <= width) return value;
+  const characters = [...value];
+  const cut = (length: number): string => `${characters.slice(0, length).join("")}…`;
+  return cut(largestFitting(characters.length, (length) => visibleLineWidth(cut(length)) <= width));
+}
+
+/** Largest value in [0, max] that satisfies a predicate true up to some point. */
+function largestFitting(max: number, fits: (value: number) => boolean): number {
+  let low = 0;
+  let high = max;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(middle)) low = middle;
+    else high = middle - 1;
+  }
+  return low;
 }

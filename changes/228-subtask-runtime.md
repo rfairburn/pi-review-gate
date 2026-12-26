@@ -1,10 +1,19 @@
-- Show how long each background subtask has been running. Every task row in the
-  expanded live view now has an elapsed runtime after the model, such as
-  `runtime 12m34s`, in the same format as `ShellStart` jobs. The task's
-  completion notification reports the final total, so it stays visible after the
-  row disappears.
+- Show how long each background subtask has been running. Every row in the
+  expanded live view now starts with the runtime and state, such as
+  `12m34s · running · execute · Diagnose full-suite hang · provider/model`, and
+  the collapsed line gives the runtime of each task it names. The time uses the
+  same format as `ShellStart` jobs and keeps advancing when no new activity
+  arrives.
 
-  The runtime starts when the task first appears and includes queued time. It
-  keeps advancing when no new activity arrives, and worker turns, reviews, and
-  continuations don't restart it. The compact line, activity lines, and
-  failure notifications are unchanged.
+  Runtime and state stay visible on a narrow terminal. A row that does not fit
+  drops the last command, then the reviewers, then the model's provider prefix,
+  and then shortens the title.
+
+  When a task leaves the list, its notification gives the final runtime, whether
+  it completed, failed, conflicted, or paused. A direct tool result that
+  replaces the notification gives it too.
+
+- Count only the time a subtask was active. Queued time counts. Time it was
+  stopped before `SubtasksContinue`, and time the application was closed, does
+  not. The totals in `SubtasksInspect` and `SubtasksWatch` previously included
+  that time and now match the live view.

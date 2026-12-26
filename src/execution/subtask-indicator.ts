@@ -9,7 +9,7 @@
  */
 import type { ReviewGateConfig } from "../config";
 import type { BackgroundExecutionGroup } from "./background-group-store";
-import { isActiveTaskState, type BackgroundActivityEvent, type BackgroundTaskRecord } from "./task-state";
+import { isActiveTaskState, type BackgroundActivityEvent, type BackgroundTaskRecord, taskTiming } from "./task-state";
 import {
   createSubtaskLiveView,
   renderSubtaskWidget,
@@ -19,8 +19,8 @@ import {
 
 const SUBTASK_WIDGET_KEY = "review-gate-subtasks";
 
-/** How often mounted expanded rows repaint their elapsed runtime without any
- *  task event (#228); the same cadence as the background shell line. */
+/** How often the mounted view repaints its elapsed runtimes without any task
+ *  event (#228); the same cadence as the background shell line. */
 const RUNTIME_REPAINT_MS = 5_000;
 
 /** The TUI handle Pi passes to the widget component factory. */
@@ -58,7 +58,7 @@ export class SubtaskIndicator {
    */
   private mounted: { mode: SubtaskWidgetMode; view: SubtaskLiveView; tui: WidgetTuiHandle } | undefined;
 
-  /** Runs only while the expanded view is mounted with active tasks (#228). */
+  /** Runs only while a view is mounted with active tasks (#228). */
   private runtimeTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(source: SubtaskIndicatorSource, initialExpanded: boolean) {
@@ -98,11 +98,11 @@ export class SubtaskIndicator {
    * groups — and never traverses settled history or detached groups.
    */
   render(): void {
-    // Any path that does not leave live expanded rows mounted, including a
-    // throw, ends with the runtime repaint stopped.
+    // Any path that does not leave live tasks mounted, including a throw, ends
+    // with the runtime repaint stopped.
     let ticking = false;
     try {
-      ticking = this.renderWidget() > 0 && this.mounted?.mode === "expanded";
+      ticking = this.renderWidget() > 0 && this.mounted !== undefined;
     } finally {
       if (!ticking) this.stopRuntimeTimer();
       else if (!this.runtimeTimer) {
@@ -118,7 +118,7 @@ export class SubtaskIndicator {
   }
 
   /**
-   * Repaint the mounted rows. A view the host removed is left for the next
+   * Repaint the mounted view. A view the host removed is left for the next
    * task event to re-mount, and a replaced session's context throws when read,
    * so neither may escape this timer callback.
    */
@@ -157,6 +157,7 @@ export class SubtaskIndicator {
         state: task.state,
         updatedAt: task.updatedAt,
         createdAt: task.createdAt,
+        runtimeMs: taskTiming(task).totalMs,
         executorEntryId: task.executorEntryId,
         executorSelection: task.executorSelection,
         executorModel: task.executorModel,
@@ -192,14 +193,14 @@ export class SubtaskIndicator {
         } else if (rendered.mode === "compact") {
           ctx.ui.setWidget(SUBTASK_WIDGET_KEY, rendered.lines, { placement: "belowEditor" });
         } else {
-          ctx.ui.setWidget(SUBTASK_WIDGET_KEY, () => createSubtaskLiveView(rendered.lines), { placement: "belowEditor" });
+          ctx.ui.setWidget(SUBTASK_WIDGET_KEY, () => createSubtaskLiveView(rendered.fit), { placement: "belowEditor" });
         }
         return tasks.length;
       }
       if (this.mounted && this.mounted.mode === rendered.mode) {
         // Same mode: repaint the mounted component in place. The widget key
         // stays where it is in the below-editor stack.
-        this.mounted.view.setLines(rendered.lines);
+        this.mounted.view.setLines(rendered.fit);
         this.mounted.tui.requestRender?.();
         return tasks.length;
       }
@@ -213,7 +214,7 @@ export class SubtaskIndicator {
       const mode = rendered.mode;
       let created: SubtaskLiveView | undefined;
       ctx.ui.setWidget(SUBTASK_WIDGET_KEY, (tui?: WidgetTuiHandle) => {
-        created = createSubtaskLiveView(rendered.lines, () => {
+        created = createSubtaskLiveView(rendered.fit, () => {
           // The host replaced or removed the component: forget the mount so
           // the next render re-mounts. During our own re-mount the old
           // component is disposed before this factory runs, so the identity

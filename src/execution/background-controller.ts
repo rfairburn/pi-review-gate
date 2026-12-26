@@ -79,6 +79,7 @@ import {
 import {
   appendActivity,
   cloneTask,
+  excludeDowntime,
   isActiveTaskState,
   isArchivableTaskState,
   isInPlaceKind,
@@ -137,6 +138,7 @@ import type { WaveLifecycleDeps } from "./wave-task-lifecycle";
 import {
   captureRejectionSummary,
   completionGroupAggregateLines,
+  finalRuntimeLines,
   isToolResultConfirmedCompletionWake,
   type SubtaskWakeActor,
   type SubtaskWakeKind,
@@ -2684,6 +2686,7 @@ export class BackgroundExecutionController {
           });
         }
         for (const task of group.tasks) {
+          excludeDowntime(task, group.updatedAt);
           // #781: a non-settled task that names a durable recovery path must
           // still have that path. Execute work keeps its existing full
           // re-authentication; research work has no execute-wave checkpoint
@@ -5771,7 +5774,10 @@ export class BackgroundExecutionController {
           completionAggregates.push({
             executionId: group!.executionId,
             taskId: task.taskId,
-            aggregate: this.completionAggregateFor(group!, task),
+            aggregate: [
+              ...finalRuntimeLines(task.state, taskTiming(task).totalMs),
+              this.completionAggregateFor(group!, task),
+            ].join("\n"),
           });
         } else {
           await this.wake(task, "completion", `Task ${task.taskId} conflict resolution was validated and landed.`);

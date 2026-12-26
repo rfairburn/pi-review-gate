@@ -314,6 +314,11 @@ export function transitionTaskState(task: BackgroundTaskRecord, next: Background
   return previous;
 }
 
+/**
+ * #228: `totalMs` is the one runtime every surface shows (live view, notices,
+ * SubtasksInspect, SubtasksWatch). It is the time the task was active, queued
+ * time included, so time spent stopped before a continuation never counts.
+ */
 export function taskTiming(task: BackgroundTaskRecord, now = Date.now()): BackgroundTaskTimingSummary {
   const timing = ensureTimingAccumulator(task);
   const totals = {
@@ -324,47 +329,22 @@ export function taskTiming(task: BackgroundTaskRecord, now = Date.now()): Backgr
     landingMs: timing.landingMs,
   };
   if (isActiveTaskState(task.state)) accumulateStateDuration(totals, task.state, timing.stateEnteredAt, now);
-  const terminalAt = !isActiveTaskState(task.state) ? Date.parse(timing.terminalAt ?? task.updatedAt) : now;
-  const createdAt = Date.parse(task.createdAt);
   return {
     ...totals,
-    totalMs: Number.isFinite(createdAt) && Number.isFinite(terminalAt) ? Math.max(0, terminalAt - createdAt) : 0,
+    totalMs: totals.queueMs + totals.captureMs + totals.executionMs + totals.reviewMs + totals.landingMs,
   };
 }
 
-type TaskRuntimeSource = Pick<BackgroundTaskRecord, "createdAt" | "updatedAt" | "state" | "stateHistory" | "timingAccumulator">;
-
 /**
- * #228: the one elapsed runtime the live row and the completion notification
- * share. It counts from the task's first appearance and stops when the task
- * leaves the active set, so worker turns and reviews never restart it, and
- * moving between two settled states (a cleared conflict gate) adds nothing.
+ * #228: a task restored in an active state was saved by a process that then
+ * ended. Count it up to that last save and restart its clock now, so the time
+ * the application was closed is not runtime.
  */
-export function taskRuntimeMs(task: TaskRuntimeSource, now = Date.now()): number {
-  return isActiveTaskState(task.state) ? elapsedSinceCreation(task, now) : taskFinalRuntimeMs(task);
-}
-
-/**
- * The runtime at the task's latest settlement. A completion notice can be
- * formatted after the task was already continued, so later active entries are
- * skipped rather than read as a task that is still running.
- */
-export function taskFinalRuntimeMs(task: TaskRuntimeSource): number {
-  const history = task.stateHistory ?? [];
-  let last = history.length - 1;
-  while (last >= 0 && isActiveTaskState(history[last]!.state)) last -= 1;
-  let first = last;
-  while (first > 0 && !isActiveTaskState(history[first - 1]!.state)) first -= 1;
-  if (first > 0) return elapsedSinceCreation(task, Date.parse(history[first]!.at));
-  // No recorded settlement: restoring an old record rebuilds missing history
-  // and timing from the creation time alone, which is not an end time.
-  const terminalAt = task.timingAccumulator?.terminalAt;
-  return elapsedSinceCreation(task, Date.parse(terminalAt && terminalAt !== task.createdAt ? terminalAt : task.updatedAt));
-}
-
-function elapsedSinceCreation(task: TaskRuntimeSource, end: number): number {
-  const elapsed = end - Date.parse(task.createdAt);
-  return Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
+export function excludeDowntime(task: BackgroundTaskRecord, lastSavedAt: string, restoredAt = new Date().toISOString()): void {
+  if (!isActiveTaskState(task.state)) return;
+  const timing = ensureTimingAccumulator(task);
+  accumulateStateDuration(timing, task.state, timing.stateEnteredAt, lastSavedAt);
+  timing.stateEnteredAt = restoredAt;
 }
 
 function emptyTimingAccumulator(stateEnteredAt: string): BackgroundTaskTimingAccumulator {

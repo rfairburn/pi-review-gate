@@ -1319,7 +1319,7 @@ test("host shortcut editor persists F8/F9, applies them immediately, and preserv
   harness.terminal.emitInput(ENTER); // Save through the host-owned form
   await nextTurn();
 
-  const configPath = join(harness.agentDir, "session-host", "keybindings.json");
+  const configPath = join(harness.agentDir, "session-host", "settings.json");
   assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
     version: 1,
     toggle: "f8",
@@ -1390,7 +1390,7 @@ test("legacy --sidebar-key overrides configured toggle and the editor identifies
   harness.terminal.emitInput("f9");
   harness.terminal.emitInput(ENTER);
   await nextTurn();
-  assert.deepEqual(JSON.parse(readFileSync(join(harness.agentDir, "session-host", "keybindings.json"), "utf8")), {
+  assert.deepEqual(JSON.parse(readFileSync(join(harness.agentDir, "session-host", "settings.json"), "utf8")), {
     version: 1,
     toggle: "f8",
     returnToMain: "f9",
@@ -1443,7 +1443,7 @@ test("invalid existing host shortcut file refuses startup even with --sidebar-ke
   assert.ok(harness.reports.some((message) => message.includes("file was left untouched")));
 });
 
-test("legacy toggle override and file return chord aliases are refused at startup", async () => {
+test("legacy toggle conflicts open the shortcut editor with safe defaults", async () => {
   for (const [toggleKey, returnToMain] of [["f9", "f9"], ["ctrl+-", "ctrl+_"], ["ctrl+alt+-", "ctrl+alt+_"], ["alt+f", "alt+right"]] as const) {
     const harness = createHarness({ toggleKey }, {
       readHostShortcutConfig: () => ({
@@ -1451,9 +1451,15 @@ test("legacy toggle override and file return chord aliases are refused at startu
         bindings: { toggle: "f8", returnToMain },
       }),
     });
-    assert.equal(await harness.result, 1, `${toggleKey} / ${returnToMain}`);
-    assert.equal(harness.manager, undefined);
-    assert.ok(harness.reports.some((message) => message.includes("effective toggle and return-to-Main shortcuts conflict")));
+    await ready(harness);
+    try {
+      assert.equal(harness.sidebar?.focus, "form");
+      assert.match(harness.sidebar!.renderForm(100, 24).lines.join(" "), /using defaults/);
+      harness.terminal.emitInput(ALT_LEFT);
+      assert.equal(harness.sidebar?.visible, false);
+    } finally {
+      assert.equal(await closeWithSignal(harness), 0);
+    }
   }
 });
 

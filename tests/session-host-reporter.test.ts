@@ -4908,6 +4908,7 @@ describe("session-host bootstrap preload", () => {
         { relative: "src/session-host/session-backend.js", source: join(__dirname, "..", "src/session-host/session-backend.js") },
         { relative: "src/session-host/peer-destination-id.js", source: join(__dirname, "..", "src/session-host/peer-destination-id.js") },
         { relative: "src/session-host/network/protocol.js", source: join(__dirname, "..", "src/session-host/network/protocol.js") },
+        { relative: "src/session-host/application-events.js", source: join(__dirname, "..", "src/session-host/application-events.js") },
         { relative: "src/session-host/reporter.js", source: join(__dirname, "..", "src/session-host/reporter.js") },
         { relative: "src/session-host/bootstrap-preload.js", source: join(__dirname, "..", "src/session-host/bootstrap-preload.js") },
         { relative: "src/session-host/native-persistence.js", source: join(__dirname, "..", "src/session-host/native-persistence.js") },

@@ -1643,6 +1643,66 @@
         }
       ]
     },
+    "tests/session-host-application-callback.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: callback coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-lifecycle.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: lifecycle coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-log.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: log coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-native.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: native coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-network.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: network coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-pi.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: pi coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-roster.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: roster coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-settings-store.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: settings-store coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-subtasks.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: subtasks coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-transport.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: transport coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-ui.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: ui coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-application-writer.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar host application logging: writer coverage on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
     "tests/session-host-broker.test.ts": {
       "triage": "a",
       "reason": "Real named-pipe case at L746 (skip !== win32); the setPlatformForTests(\"win32\") cases are mocked.",
@@ -1886,8 +1946,8 @@
     "tests/session-host-main.test.ts": {
       "triage": "a",
       "reason": "Submit a local clone with a native Windows path and route a remote clone using Main’s keyboard and frame writer harness. The keybindings-notice case is also selected natively: because a Windows regular-file parent makes a child keybindings.json path read ENOENT — an honestly absent optional file, never POSIX ENOTDIR — its unavailable fixture plants a real directory at the keybindings.json leaf, which the bounded regular-file preflight rejects as unavailable, while the POSIX file-parent shape, the genuine absent and unsupported fixtures, the real-defaults behavior, and teardown stay unchanged. The remote-create case also runs natively: Main's one real peer coordinator answers a loopback-TLS requester under the genuine Windows peer-protection policy, and its real manager checks the workspace — refusing a missing one before any directory, child, or owner row — while the created synthetic-PTY children settle their natural exits through the real manager's registered actual-exit listeners inside the shutdown grace window, with no forced termination. That title's apostrophe is matched with the literal \\x27 regex escape so the selection survives the manifest contract's quote-stripping tokenizer while staying exactly anchored.",
-      "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost", "absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen", "remote New checks the workspace in Main's real owner before publishing any row"],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$", "^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$", "^remote New checks the workspace in Main\\x27s real owner before publishing any row$"] }]
+      "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost", "absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen", "remote New checks the workspace in Main's real owner before publishing any row", "legacy toggle conflicts open the shortcut editor with safe defaults"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$", "^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$", "^remote New checks the workspace in Main\\x27s real owner before publishing any row$", "^legacy toggle conflicts open the shortcut editor with safe defaults$"] }]
     },
     "tests/session-host-native-backend.test.ts": {
       "triage": "c",
@@ -3532,8 +3592,9 @@
       ]
     },
     "tests/session-host-shortcuts.test.ts": {
-      "triage": "b",
-      "reason": "The Windows branch only skips a POSIX mode-bit assertion or a symlink case; the rest is portable."
+      "triage": "a",
+      "reason": "Recover invalid host shortcuts while preserving the saved file on Windows.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": ["^invalid saved host shortcuts use defaults without overwriting the file$"] }]
     },
     "tests/session-host-shutdown.test.ts": {
       "triage": "b",

@@ -730,48 +730,51 @@ test("an accepted checkpoint paused by restore is reported once and lands with t
   }
 });
 
-for (const { name, state, pending, reason } of [
-  { name: "a crash during a follow-up", state: "running", pending: false, reason: /ended without a verified clean shutdown/ },
-  { name: "a clean exit with a follow-up queued", state: "stopped_for_application_exit", pending: true, reason: /stopped during a follow-up to an accepted checkpoint/ },
-] as const) {
-  test(`restore after ${name} names Continue, not the earlier accepted checkpoint`, async () => {
-    const f = await fixture();
-    const messages: SubtaskEventMessage[] = [];
-    const restored = new BackgroundExecutionController({
-      pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
-      config: { ...f.config, execution: { ...f.config.execution!, maxWorkers: 0 } }, state: createState(), cwd: () => f.root,
-    });
-    try {
-      const associations = f.controller.associations();
-      await f.controller.detach();
-      const group = (await readGroup(f.started.root)).group;
-      const task = group.tasks[0]!;
-      assert.ok(task.result?.taskResults[0]?.acceptedCommitSha, "a continuation keeps the earlier accepted result");
-      const command = { instructionId: "follow-up", action: "continue" as const, actor: "model" as const, text: "NEXT_CANDIDATE", createdAt: new Date().toISOString() };
-      task.commands.push({ ...command, status: pending ? "queued" : "delivered" });
-      transitionTaskState(task, "queued");
-      transitionTaskState(task, state);
-      if (pending) task.pendingContinuation = { instructions: command.text, instructionId: command.instructionId };
-      await writeGroupSnapshot(group.root, serializeGroupSnapshot(group, new Map()));
-
-      await restored.restore(associations);
-      await restored.deliverRestoreNotices();
-      assert.equal(restored.inspect(group.executionId, f.taskId).tasks[0]!.state, "paused_recoverable");
-      assert.equal(messages.length, 1);
-      const notice = messages[0]!.content;
-      assert.match(notice, reason);
-      assert.match(notice, /SubtasksContinue to resume from it\. Repeat the interrupted follow-up in its instructions\./);
-      assert.doesNotMatch(notice, /SubtasksForceMerge|has not landed/);
-      const continued = await restored.continueTask({
-        executionId: group.executionId, taskId: f.taskId, actor: "model", instructionId: "repeat", instructions: "NEXT_CANDIDATE",
-      });
-      assert.equal(continued.tasks[0]!.state, "queued", "the named step is accepted");
-    } finally {
-      await restored.detach().catch(() => undefined);
-      await f.cleanup();
-    }
+async function followUpInterrupted({ state, pending, reason }: {
+  state: "running" | "stopped_for_application_exit"; pending: boolean; reason: RegExp;
+}): Promise<void> {
+  const f = await fixture();
+  const messages: SubtaskEventMessage[] = [];
+  const restored = new BackgroundExecutionController({
+    pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
+    config: { ...f.config, execution: { ...f.config.execution!, maxWorkers: 0 } }, state: createState(), cwd: () => f.root,
   });
+  try {
+    const associations = f.controller.associations();
+    await f.controller.detach();
+    const group = (await readGroup(f.started.root)).group;
+    const task = group.tasks[0]!;
+    assert.ok(task.result?.taskResults[0]?.acceptedCommitSha, "a continuation keeps the earlier accepted result");
+    const command = { instructionId: "follow-up", action: "continue" as const, actor: "model" as const, text: "NEXT_CANDIDATE", createdAt: new Date().toISOString() };
+    task.commands.push({ ...command, status: pending ? "queued" : "delivered" });
+    transitionTaskState(task, "queued");
+    transitionTaskState(task, state);
+    if (pending) task.pendingContinuation = { instructions: command.text, instructionId: command.instructionId };
+    await writeGroupSnapshot(group.root, serializeGroupSnapshot(group, new Map()));
+
+    await restored.restore(associations);
+    await restored.deliverRestoreNotices();
+    assert.equal(restored.inspect(group.executionId, f.taskId).tasks[0]!.state, "paused_recoverable");
+    assert.equal(messages.length, 1);
+    const notice = messages[0]!.content;
+    assert.match(notice, reason);
+    assert.match(notice, /SubtasksContinue to resume from it\. Repeat the interrupted follow-up in its instructions\./);
+    assert.doesNotMatch(notice, /SubtasksForceMerge|has not landed/);
+    const continued = await restored.continueTask({
+      executionId: group.executionId, taskId: f.taskId, actor: "model", instructionId: "repeat", instructions: "NEXT_CANDIDATE",
+    });
+    assert.equal(continued.tasks[0]!.state, "queued", "the named step is accepted");
+  } finally {
+    await restored.detach().catch(() => undefined);
+    await f.cleanup();
+  }
 }
+
+test("restore after a crash during a follow-up names Continue, not the earlier accepted checkpoint", () =>
+  followUpInterrupted({ state: "running", pending: false, reason: /ended without a verified clean shutdown/ }));
+
+test("restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint", () =>
+  followUpInterrupted({ state: "stopped_for_application_exit", pending: true, reason: /stopped during a follow-up to an accepted checkpoint/ }));
 
 /** The generic recovery actions could contradict the step that restore checked. */
 function assertOnlyCheckedStep(message: SubtaskEventMessage): void {
@@ -781,10 +784,7 @@ function assertOnlyCheckedStep(message: SubtaskEventMessage): void {
   assert.ok(diagnostic.message.toLowerCase().includes(`next: ${action!.toLowerCase()}`.slice(0, 200)), action);
 }
 
-for (const { name, forged } of [
-  { name: "names Continue, which recovers the landing and finishes", forged: false },
-  { name: "with a forged manifest names no command that would be refused", forged: true },
-]) test(`restore after an interrupted landing ${name}`, async () => {
+async function landingInterrupted(forged: boolean): Promise<void> {
   const f = await fixture();
   const messages: SubtaskEventMessage[] = [];
   const restored = new BackgroundExecutionController({
@@ -839,19 +839,17 @@ for (const { name, forged } of [
     await restored.detach().catch(() => undefined);
     await f.cleanup();
   }
-});
+}
+
+test("restore after an interrupted landing names Continue, which recovers the landing and finishes", () => landingInterrupted(false));
+
+test("restore after an interrupted landing with a forged manifest names no command that would be refused", () => landingInterrupted(true));
 
 const salvageStep = /the worker cannot be resumed, but its files remain\. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed/;
-for (const { name, kind, fallback, retry, followUp = false, step, act } of [
-  { name: "with evidence fallback On names salvage, which lands the interrupted edit", kind: "execute", fallback: true, retry: false, step: salvageStep, act: "salvage" },
-  { name: "with evidence fallback Off names in-place continuation, which finishes the work", kind: "execute", fallback: false, retry: false,
-    step: /no saved checkpoint can be used, but the worker's files remain\. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true/, act: "in-place" },
-  { name: "after a retry names salvage, not the retry checkpoint", kind: "execute", fallback: true, retry: true, step: salvageStep, act: "salvage" },
-  { name: "of an in-place task names a replacement, which finishes the work", kind: "inplace", fallback: true, retry: false,
-    step: /the worker cannot be resumed, but its writes remain in the workspace\. Check them there, then start a replacement with SubtasksAdd/, act: "replace" },
-  { name: "while a follow-up is reviewed names the retained files, not a refused command", kind: "execute", fallback: true, retry: false, followUp: true,
-    step: /neither SubtasksContinue nor SubtasksForceMerge accepts this task's saved state, but its files remain in /, act: "retained" },
-] satisfies { name: string; kind: "execute" | "inplace"; fallback: boolean; retry: boolean; followUp?: boolean; step: RegExp; act: string }[]) test(`a crash ${followUp ? "" : "in the first turn "}${name}`, async () => {
+async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, step, act }: {
+  kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean;
+  step: RegExp; act: "salvage" | "in-place" | "replace" | "retained";
+}): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
   const owned = new Set([root]);
   const messages: SubtaskEventMessage[] = [];
@@ -974,7 +972,28 @@ for (const { name, kind, fallback, retry, followUp = false, step, act } of [
     for (const controller of controllers) { await controller.shutdown().catch(() => undefined); await controller.detach().catch(() => undefined); }
     for (const path of owned) await rm(path, { recursive: true, force: true });
   }
-});
+}
+
+test("a crash in the first turn with evidence fallback On names salvage, which lands the interrupted edit", () =>
+  crashInterrupted({ step: salvageStep, act: "salvage" }));
+
+test("a crash in the first turn with evidence fallback Off names in-place continuation, which finishes the work", () => crashInterrupted({
+  fallback: false, act: "in-place",
+  step: /no saved checkpoint can be used, but the worker's files remain\. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true/,
+}));
+
+test("a crash in the first turn after a retry names salvage, not the retry checkpoint", () =>
+  crashInterrupted({ retry: true, step: salvageStep, act: "salvage" }));
+
+test("a crash in the first turn of an in-place task names a replacement, which finishes the work", () => crashInterrupted({
+  kind: "inplace", act: "replace",
+  step: /the worker cannot be resumed, but its writes remain in the workspace\. Check them there, then start a replacement with SubtasksAdd/,
+}));
+
+test("a crash while a follow-up is reviewed names the retained files, not a refused command", () => crashInterrupted({
+  followUp: true, act: "retained",
+  step: /neither SubtasksContinue nor SubtasksForceMerge accepts this task's saved state, but its files remain in /,
+}));
 
 test("a legacy operation adopted by restore is reported once, and one adopted by Continue is not", async () => {
   const f = await fixture();

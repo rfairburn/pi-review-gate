@@ -1921,7 +1921,7 @@ async function runSingleReviewer(input: {
     }
   }
   const durationMs = Date.now() - startedAt;
-  if (invocation) logApplicationEvent({ ...invocation, durationMs, ...describeReviewerResult(result, input.signal) });
+  if (invocation) logApplicationEvent({ ...invocation, durationMs, ...describeReviewerResult(result) });
   result.telemetry = {
     ...result.telemetry,
     startedAt: startedAtIso,

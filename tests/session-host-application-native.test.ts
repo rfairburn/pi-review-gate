@@ -331,8 +331,9 @@ test("#1309: only the broker's receipt reports feedback as delivered", async t =
   const settle = takeNativeReviewHandoff(verdict);
   assert.ok(settle);
   settle("handed-off");
-  assert.deepEqual([h.last("review.complete").outcome, h.last("review.complete").reason], ["delivered", "transport"]);
-  assert.equal(h.last("review.complete").executionId, h.last("review.settle").executionId);
+  assert.deepEqual(h.of("review.complete").map(e => e.outcome), ["sent"]);
+  assert.deepEqual([h.last("review.handoff").outcome, h.last("review.handoff").reason], ["delivered", "transport"]);
+  assert.equal(h.last("review.handoff").executionId, h.last("review.complete").executionId);
 });
 
 test("#1309: the lane owner supplies the row that groups these events", () => {

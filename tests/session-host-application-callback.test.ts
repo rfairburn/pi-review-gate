@@ -388,7 +388,7 @@ test("Claude managed callback events record attempts, sent-unconfirmed, unknown,
   await sink(event);
   let sent = terminalFor(events, lastAttempt(events, "claude").correlationId);
   assert.equal(sent.event, "callback.delivery");
-  assert.equal(sent.outcome, "sent");
+  assert.equal(sent.outcome, "sent-unconfirmed");
   assert.equal(sent.level, "info");
   assert.equal(sent.reason, undefined);
   assert.equal(sent.kind, "completion");
@@ -448,7 +448,7 @@ test("Claude managed callback events record attempts, sent-unconfirmed, unknown,
   await sink(watchEvent(EXECUTION_WATCH));
   const restoredWatch = terminalFor(events, lastAttempt(events, "claude").correlationId);
   assert.equal(restoredWatch.event, "callback.delivery");
-  assert.equal(restoredWatch.outcome, "sent");
+  assert.equal(restoredWatch.outcome, "sent-unconfirmed");
   assert.equal(restoredWatch.kind, "watch");
   const restorations = events.filter((item) => item.event === "callback.recovery" && item.outcome === "recovered");
   assert.equal(restorations.length, 1);
@@ -500,10 +500,13 @@ test("Codex managed callback events record attempts, sent-unconfirmed, unknown, 
 
   // First event waits for the trusted handoff, then makes one attempt. The wait
   // is real and reported as waitMs only on the terminal record.
-  await sink(event);
-  let sent = terminalFor(events, lastAttempt(events, "codex").correlationId);
+  await Promise.all([sink(event), sink(watchEvent(EXECUTION_WATCH))]);
+  assert.deepEqual(events.filter(item => item.backend === "codex" && item.event !== "callback.recovery").map(item => item.event),
+    ["callback.attempt", "callback.delivery", "callback.attempt", "callback.delivery"],
+    "a second attempt starts only after the first one has settled");
+  const sent = terminalFor(events, events.find(item => item.event === "callback.attempt")?.correlationId);
   assert.equal(sent.event, "callback.delivery");
-  assert.equal(sent.outcome, "sent");
+  assert.equal(sent.outcome, "sent-unconfirmed");
   assert.equal(sent.level, "info");
   assert.equal(sent.kind, "completion");
   assert.equal(Number.isSafeInteger(sent.waitMs), true);
@@ -513,14 +516,13 @@ test("Codex managed callback events record attempts, sent-unconfirmed, unknown, 
   assert.equal(firstAttempt?.waitMs, undefined);
 
   // Watch checkpoint sends through the same pinned sender and carries Watch kind/count/execution metadata.
-  await sink(watchEvent(EXECUTION_WATCH));
   const watchAttempt = lastAttempt(events, "codex");
   assert.equal(watchAttempt.kind, "watch");
   assert.equal(watchAttempt.count, 1);
   assert.equal(watchAttempt.executionId, applicationId(EXECUTION_WATCH));
   const watchSent = terminalFor(events, watchAttempt.correlationId);
   assert.equal(watchSent.event, "callback.delivery");
-  assert.equal(watchSent.outcome, "sent");
+  assert.equal(watchSent.outcome, "sent-unconfirmed");
   assert.equal(watchSent.kind, "watch");
   assert.equal(watchSent.taskId, undefined);
 
@@ -564,7 +566,7 @@ test("Codex managed callback events record attempts, sent-unconfirmed, unknown, 
   await sink(event);
   const restoredSent = terminalFor(events, lastAttempt(events, "codex").correlationId);
   assert.equal(restoredSent.event, "callback.delivery");
-  assert.equal(restoredSent.outcome, "sent");
+  assert.equal(restoredSent.outcome, "sent-unconfirmed");
   let restorations = events.filter((item) => item.event === "callback.recovery" && item.outcome === "recovered");
   assert.equal(restorations.length, 1);
   assert.equal(restorations[0]!.reason, "recovery");

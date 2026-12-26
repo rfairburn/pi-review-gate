@@ -17,7 +17,7 @@ import {
   type ReviewGateState,
   type ReviewBaseline,
 } from "./state";
-import { ReviewerQuestionSupersededError, runAskReviewer, runReview, type AskReviewerOutput, type ReviewRunOutput } from "./review";
+import { ReviewerQuestionSupersededError, runAskReviewer, runReview } from "./review";
 import { primaryEvidencePolicy, evidenceMethodNotice, latchPrimarySnapshotFallback, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, TOOLS_ONLY_LABEL } from "./review-evidence";
 import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor, snapshotFallbackWarning } from "./review-checkpoint-failure";
 import { sendPrimaryEvidenceWarning } from "./activation/primary-evidence";
@@ -29,9 +29,9 @@ import { createReviewTransmissionMessage, deliverReviewTransmission, type Review
 import { dispatchModelDelivery, isNotificationDeliveryKind, queueModelDelivery } from "./durable-delivery";
 import { editNativeTextField, type NativeTextFieldUi } from "./native-text-field";
 import { routeForegroundEscape } from "./foreground-escape";
+import type { ReviewObservation } from "./review-observation";
 import type { PromptTiming } from "./activation/prompt-timing";
-import { logApplicationEvent } from "./session-host/application-events";
-import { describeReviewOutput } from "./review-observation";
+import { logApplicationEvent, type ApplicationEvent } from "./session-host/application-events";
 
 export interface RegisterCommandsInput {
   pi: unknown;
@@ -46,7 +46,7 @@ export interface RegisterCommandsInput {
   prepareReviewerQuestion?: (commandName: string, ctx: unknown) => Promise<void | ReviewGateState["reviewWindow"]>;
   onStateChanged?: () => void | Promise<void>;
   releaseQueuedUserInputs?: () => Promise<void>;
-  prompts?: Pick<PromptTiming, "released">;
+  prompts?: Pick<PromptTiming, "released" | "manualReviewStarted">;
   /**
    * #758: tracked background writers that must reach an idle transition before a
    * manual review may adopt a forward-only replacement basis for a lost Git
@@ -107,17 +107,33 @@ export function registerCommands(input: RegisterCommandsInput): void {
   });
   const isSessionActive = input.isSessionActive ?? (() => true);
   const currentConfig = () => input.getConfig?.() ?? input.config;
-  // A command run finishes when it returns a result to its handler. This
-  // does not imply the result was later saved, accepted or sent to a model.
-  const commandReview = () => {
-    const observation = { backend: "pi" as const, conversationId: input.state.checkpointScope?.sessionId, correlationId: randomUUID() };
-    const started = performance.now();
-    function complete(output: ReviewRunOutput | AskReviewerOutput | undefined, signal?: AbortSignal): void {
-      const result = output ? describeReviewOutput(output, signal)
-        : { outcome: signal?.aborted ? "cancelled" as const : "failed" as const, level: "warn" as const };
-      logApplicationEvent({ ...observation, event: "review.complete", durationMs: performance.now() - started, ...result });
+  // The assessment belongs to review.settle. Only the command knows whether
+  // it used that assessment or discarded it after a cancellation or new turn.
+  const observedCommand = (handler: (args: string, ctx: unknown, trace: {
+    start(): ReviewObservation;
+    disposition(outcome: ApplicationEvent["outcome"], reason: ApplicationEvent["reason"]): void;
+  }) => Promise<void>) => async (args: string, ctx: unknown): Promise<void> => {
+    let observation: ReviewObservation | undefined;
+    let started = 0;
+    let outcome: ApplicationEvent["outcome"] = "skipped";
+    let reason: ApplicationEvent["reason"] = "settlement";
+    try {
+      await handler(args, ctx, {
+        start() {
+          input.prompts?.manualReviewStarted();
+          started = performance.now();
+          return observation = { backend: "pi", conversationId: input.state.checkpointScope?.sessionId, correlationId: randomUUID() };
+        },
+        disposition(result, cause) { outcome = result; reason = cause; },
+      });
+    } catch (error) {
+      outcome = "failed";
+      reason = "error";
+      throw error;
+    } finally {
+      if (observation) logApplicationEvent({ ...observation, event: "review.complete", durationMs: performance.now() - started,
+        outcome, reason, level: outcome === "failed" ? "error" : "info" });
     }
-    return { observation, complete };
   };
   const sendCommandNotice = (ctx: unknown, message: string): Promise<void> =>
     isSessionActive() ? sendNotice(ctx, message) : Promise.resolve();
@@ -209,7 +225,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
 
   registerCommand("review-now", {
     description: "Run pi-review-gate against the current turn baseline.",
-    handler: async (_args: string, ctx: unknown) => {
+    handler: observedCommand(async (_args, ctx, trace) => {
       if (!isSessionActive()) {
         return;
       }
@@ -254,12 +270,11 @@ export function registerCommands(input: RegisterCommandsInput): void {
       const boundExchange = window.activeExchange;
       const boundExchangeCount = window.exchanges.length;
       const activityAtStart = input.workspaceActivity?.();
-      const trace = commandReview();
       try {
         const activityNotice = activityAtStart && manualReviewActivityNotice(activityAtStart);
         if (activityNotice) await sendCommandNotice(ctx, activityNotice);
         output = await runReview({
-          observation: trace.observation,
+          observation: trace.start(),
           evidencePolicy: primaryEvidencePolicy(input.config, input.state),
           // #758: this is a supported Pi Primary flow, so a proven loss of the
           // window's live-armed Git before-state may settle as the bounded
@@ -297,13 +312,13 @@ export function registerCommands(input: RegisterCommandsInput): void {
           onInvocationPrepared: () => input.onStateChanged?.(),
         });
       } finally {
-        trace.complete(output, reviewSignal);
         await statusTracker.clear({ immediate: reviewSignal?.aborted, signal: reviewSignal });
         reviewAbort.cleanup();
         settleCommandReview();
       }
 
       if (!isSessionActive()) {
+        trace.disposition("stale", "session-changed");
         await output.releaseReviewedBaseline?.();
         return;
       }
@@ -341,12 +356,14 @@ export function registerCommands(input: RegisterCommandsInput): void {
       const reportStaleExchange = async (): Promise<void> => {
         if (staleExchangeNoticeSent.sent) return;
         staleExchangeNoticeSent.sent = true;
+        trace.disposition("stale", "superseded");
         if (!baselineHandedOff) await output.releaseReviewedBaseline?.();
         await sendCommandNotice(ctx, "review gate: /review-now finished against a review window whose exchange was armed or completed by newer work; its result was not recorded for that exchange");
       };
       const reportDetachedWindow = async (): Promise<void> => {
         if (!detachedNoticeSent) {
           detachedNoticeSent = true;
+          trace.disposition("stale", "replaced");
           // A reviewed baseline the feedback path already handed to a window
           // belongs to that window; this command never releases it twice.
           if (!baselineHandedOff) await output.releaseReviewedBaseline?.();
@@ -370,6 +387,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
       // A cancellation that landed during status cleanup wins over the
       // no-change close and queued-record consumption.
       if (reviewSignal?.aborted || output.result?.error === "aborted") {
+        trace.disposition("cancelled", "user");
         await output.releaseReviewedBaseline?.();
         await reviewAbort.notifyCancellation();
         return;
@@ -449,6 +467,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
         if (!ownsSettledExchange()) { await reportStaleExchange(); return false; }
         try {
           recordReviewerFeedbackAndArmExchange(input.state, details);
+          trace.disposition("succeeded", "completion");
           // #758: the correction budget and the capped continuation belong to the
           // verdict that actually recorded. A stale verdict rejected above never
           // reaches this line, so it can neither erase a newer exchange's
@@ -525,7 +544,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
         await sendCommandNotice(ctx, failed);
       }
       await input.releaseQueuedUserInputs?.();
-    },
+    }),
   });
 
   registerCommand("review-continue", {
@@ -675,7 +694,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
   });
 
   const askReviewerHandler = (autoSubmit: boolean, commandName: string) =>
-    async (args: string, ctx: unknown) => {
+    observedCommand(async (args, ctx, trace) => {
       if (!isSessionActive()) {
         return;
       }
@@ -726,10 +745,9 @@ export function registerCommands(input: RegisterCommandsInput): void {
         getResult: () => output?.result,
       });
       const reviewSignal = combineAbortSignals(extractSignal([ctx]), reviewAbort.signal);
-      const trace = commandReview();
       try {
         output = await runAskReviewer({
-          observation: trace.observation,
+          observation: trace.start(),
           evidencePolicy: disabledWindow
             ? { scope: "primary", toolOnly: false, snapshotFailureFallback: false }
             : primaryEvidencePolicy(input.config, input.state),
@@ -754,18 +772,19 @@ export function registerCommands(input: RegisterCommandsInput): void {
           onInvocationPrepared: () => input.onStateChanged?.(),
         });
       } finally {
-        trace.complete(output, reviewSignal);
         await statusTracker.clear({ immediate: reviewSignal?.aborted, signal: reviewSignal });
         reviewAbort.cleanup();
         settleCommandReview();
       }
 
       if (!isSessionActive()) {
+        trace.disposition("stale", "session-changed");
         return;
       }
       // A cancellation that lands after the shared question returned (for
       // example during status cleanup) completes as a cancellation first.
       if (reviewSignal?.aborted || output.result?.error === "aborted") {
+        trace.disposition("cancelled", "user");
         await reviewAbort.notifyCancellation();
         return;
       }
@@ -776,11 +795,13 @@ export function registerCommands(input: RegisterCommandsInput): void {
         return;
       }
       if (!output.result) {
+        trace.disposition("failed", "reviewer");
         await sendCommandNotice(ctx, output.error ?? "review gate: reviewer failed");
         return;
       }
 
       if (output.result.verdict === "error" && !hasUsableReviewerAnswer(output.reviewerResults)) {
+        trace.disposition("failed", "reviewer");
         const failed = `review gate: ask-reviewer failed: ${output.result.summary} (${formatTokenUsage(output.result.usage)})`;
         await sendCommandNotice(ctx, output.bundleRetained ? `${failed}, bundle retained at ${output.bundleDir}` : failed);
         return;
@@ -793,6 +814,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
       )}`;
       const submittedPayload = autoSubmit ? payload : await showPrivateReviewerAnswer(ctx, payload);
       if (!isSessionActive()) {
+        trace.disposition("stale", "session-changed");
         return;
       }
       if (typeof submittedPayload === "string" && submittedPayload.trim()) {
@@ -807,11 +829,13 @@ export function registerCommands(input: RegisterCommandsInput): void {
           channel: "steer",
           message: acceptedAnswer,
         }, isSessionActive);
+        trace.disposition("succeeded", "completion");
         return;
       }
+      trace.disposition("removed", "question");
       const cleared = `${formatTokenUsage(output.result.usage)}\nreview gate: reviewer answer cleared`;
       await sendCommandNotice(ctx, output.bundleRetained ? `${cleared}, bundle retained at ${output.bundleDir}` : cleared);
-    };
+    });
 
   registerCommand("ask-reviewer", {
     description: "Ask the configured reviewer a question and steer its answer into the current turn.",

@@ -63,6 +63,8 @@ export interface PromptTiming {
   /** One automatic settlement, correlated with the turn it settles. */
   beginReview(): ReviewObservation & { readonly correlationId: string };
   reviewCompleted(observation: ReviewObservation): void;
+  /** A command supersedes the prior automatic review for correlation only. */
+  manualReviewStarted(): void;
   reset(): void;
 }
 
@@ -205,6 +207,7 @@ export function createPromptTiming(conversationId: () => string | undefined): Pr
     reviewCompleted(observation) {
       if (review && review.id === observation.correlationId) review.completedAt = performance.now();
     },
+    manualReviewStarted() { if (review?.completedAt !== undefined) review = undefined; },
     reset() {
       prompts = [];
       deliveries = new WeakMap();

@@ -117,12 +117,14 @@ test("#1309 manual Pi reviews and reviewer questions use the same correlated pha
     if (name === "review-now") {
       await e.input(SECOND, "interactive");
       await e.run(SECOND);
+      assert.equal(named(e.events, "prompt.start").at(-1)?.previousId, undefined);
       await writeFile(join(e.dir, "SECRET-file.ts"), "changed again\n");
     }
     e.events.length = 0;
     await e.commands.get(name)!("SECRET question", e.ctx);
     const complete = finished(e.events, "review.complete");
-    assert.equal(complete.outcome, "passed", name);
+    assert.equal(complete.outcome, name === "ask-reviewer-interactive" ? "removed" : "succeeded", name);
+    assert.equal(finished(e.events, "review.settle").outcome, "passed", name);
     assert.equal(finished(e.events, "review.settle").correlationId, complete.correlationId);
     assert.equal(finished(e.events, "review.invoke").correlationId, complete.correlationId);
     assertOperationalOnly(e.events, e.dir);
@@ -408,6 +410,9 @@ test("#1309 a review phase records failures without their text and nothing witho
   // An answer that arrived before a cancellation keeps its verdict.
   const result = { reviewerId: "gate", verdict: "needs_changes" as const, summary: "", findings: [] };
   assert.equal(describeReviewOutput({ changed: true, changes: [], result }, AbortSignal.abort()).outcome, "blocked");
+  const failed = { ...result, verdict: "error" as const, error: "reviewer_launch_failed" };
+  assert.deepEqual(describeReviewOutput({ changes: [], result: failed }, AbortSignal.abort()),
+    { outcome: "failed", level: "error", reason: "launch" });
   assert.deepEqual(describeReviewOutput({ changed: true, changes: [], noReviewReason: "snapshot_evidence_unavailable" }, undefined),
     { outcome: "unavailable", reason: "capture", level: "warn" });
 });

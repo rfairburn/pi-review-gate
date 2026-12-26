@@ -63,8 +63,8 @@ export function describeComparison(changes: readonly unknown[]): ReviewPhaseResu
 
 /** The verdict as returned. A later cancellation is reported by the phase that
  * discarded it, never by relabelling a reviewer that had already answered. */
-export function describeReviewerResult(result: ReviewResult, signal: AbortSignal | undefined): ReviewPhaseResult {
-  if (result.error === "aborted" || (signal?.aborted && result.verdict === "error")) return cancelled;
+export function describeReviewerResult(result: ReviewResult): ReviewPhaseResult {
+  if (result.error === "aborted") return cancelled;
   if (result.error === "timeout") return { outcome: "timeout", level: "error" };
   if (result.verdict === "error") {
     return { outcome: "failed", level: "error", ...(result.error === "reviewer_launch_failed" ? { reason: "launch" as const } : {}) };
@@ -94,7 +94,7 @@ const withoutReview: Record<NonNullable<ReviewRunOutput["noReviewReason"]>, Revi
 };
 
 export function describeReviewOutput(output: ReviewRunOutput | AskReviewerOutput, signal: AbortSignal | undefined): ReviewPhaseResult {
-  if (output.result) return describeReviewerResult(output.result, signal);
+  if (output.result) return describeReviewerResult(output.result);
   if (signal?.aborted) return cancelled;
   if (output.noReviewReason) return withoutReview[output.noReviewReason];
   return { outcome: "failed", reason: "invalid", level: "error" };

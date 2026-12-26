@@ -108,8 +108,8 @@ export interface WakeDeliveryEnv {
 
 /**
  * #1309: one Pi callback, or one watched execution of a checkpoint, in the
- * application log. Only Pi delivery is logged here: the host lane that owns a
- * native sink reports that transport's attempts and results itself.
+ * application log. Pre-transport decisions are shared. The host lane that owns
+ * a native sink reports that transport's attempts and results itself.
  */
 interface CallbackTrace {
   readonly session: ApplicationSession | undefined;
@@ -152,7 +152,9 @@ export class WakeDelivery {
    * one.
    */
   readonly launchNoticeGates = new Map<string, Promise<void>>();
-  readonly watches = new Map<string, { timer: ReturnType<typeof setTimeout>; subscription: BackgroundWatchSubscription }>();
+  readonly watches = new Map<string, { timer: ReturnType<typeof setTimeout>; subscription: BackgroundWatchSubscription; correlationId: string }>();
+  /** Follow one arming through batching without adding metadata to the inspection sent to Pi. */
+  private readonly watchIds = new WeakMap<BackgroundInspection, string>();
   pendingWatchInspections: BackgroundInspection[] = [];
   watchDeliveryTimer?: ReturnType<typeof setTimeout>;
   /** #1214: outstanding Pi completion/failure sends, in send order. */
@@ -188,7 +190,7 @@ export class WakeDelivery {
     if (!receipt) return;
     receipt.injected = true;
     // The only proof of delivery: Pi put this exact message in the transcript.
-    this.logCallback(receipt, "callback.delivery", "delivered", { waitMs: Date.now() - receipt.sentAt! });
+    this.logCallback(receipt, "callback.receipt", "delivered", { waitMs: Date.now() - receipt.sentAt! });
   }
 
   /**
@@ -270,16 +272,17 @@ export class WakeDelivery {
     };
     const timer = setTimeout(() => this.queueWatchDelivery(executionId, subscription), afterMs);
     timer.unref?.();
-    this.watches.set(executionId, { timer, subscription });
-    this.logWatch(executionId, "callback.attempt", "deferred", "watch");
+    const correlationId = randomUUID();
+    this.watches.set(executionId, { timer, subscription, correlationId });
+    this.logWatch(executionId, correlationId, "callback.attempt", "deferred", "watch");
     return subscription;
   }
 
   cancelWatch(executionId: string, reason: ApplicationReason): boolean {
     const current = this.watches.get(executionId);
-    if (current || this.pendingWatchInspections.some((inspection) => inspection.executionId === executionId)) {
-      this.logWatch(executionId, "callback.missed", "cancelled", reason);
-    }
+    const pending = this.pendingWatchInspections.find(inspection => inspection.executionId === executionId);
+    const correlationId = current?.correlationId ?? (pending && this.watchIds.get(pending));
+    if (correlationId) this.logWatch(executionId, correlationId, "callback.missed", "cancelled", reason);
     if (current) clearTimeout(current.timer);
     this.watches.delete(executionId);
     this.pendingWatchInspections = this.pendingWatchInspections.filter((inspection) => inspection.executionId !== executionId);
@@ -302,13 +305,14 @@ export class WakeDelivery {
     try {
       inspection = this.env.inspect(executionId);
     } catch {
-      this.logWatch(executionId, "callback.missed", "failed", "missing");
+      this.logWatch(executionId, current.correlationId, "callback.missed", "failed", "missing");
       return;
     }
     if (inspection.activeCount === 0) {
-      this.logWatch(executionId, "callback.missed", "skipped", "superseded");
+      this.logWatch(executionId, current.correlationId, "callback.missed", "skipped", "superseded");
       return;
     }
+    this.watchIds.set(inspection, current.correlationId);
     this.pendingWatchInspections.push(inspection);
     if (this.watchDeliveryTimer) return;
     this.watchDeliveryTimer = setTimeout(() => {
@@ -332,12 +336,12 @@ export class WakeDelivery {
       return;
     }
     const pi = this.env.pi();
+    const traces = inspections.map(inspection => this.trace("watch", inspection.executionId, this.watchIds.get(inspection)!));
     if (!isRecord(pi) || typeof pi.sendMessage !== "function") {
+      for (const trace of traces) this.logCallback(trace, "callback.missed", "unavailable", { reason: "sender-unavailable", level: "warn" });
       await this.env.notify?.(content);
       return;
     }
-    const correlationId = randomUUID();
-    const traces = inspections.map((inspection) => this.trace("watch", inspection.executionId, correlationId));
     this.logAttempts(traces);
     try {
       pi.sendMessage({
@@ -499,6 +503,7 @@ export class WakeDelivery {
     }
     const pi = env.pi();
     if (!isRecord(pi) || typeof pi.sendMessage !== "function") {
+      this.logCallback(trace, "callback.missed", "unavailable", { reason: "sender-unavailable", level: "warn" });
       await env.notify?.(deliveredContent);
       return;
     }
@@ -516,9 +521,9 @@ export class WakeDelivery {
         display: true,
         details: { executionId: eventOwner?.executionId, taskId: eventTask.taskId, state: eventTask.state, diagnostic },
       }, delivery);
-      // Handed to Pi, not proved delivered. A host that already injected it
-      // inside the call has logged the stronger fact.
-      if (!receipt?.injected) this.logSettled([trace], "sent");
+      // Transport acceptance is separate from transcript injection, even
+      // when Pi emits the receipt synchronously inside sendMessage.
+      this.logSettled([trace], "sent");
     } catch (error) {
       this.logSettled([trace], receipt?.injected ? "partial" : "failed", "delivery-failed");
       // A send refused before injection queued nothing. One that injected and
@@ -543,16 +548,14 @@ export class WakeDelivery {
     outcome: ApplicationEvent["outcome"],
     extra: Pick<ApplicationEvent, "reason" | "level" | "waitMs" | "durationMs"> = {},
   ): void {
-    const pi = this.env.pi();
-    if (this.env.nativeEventSink?.() || !isRecord(pi) || typeof pi.sendMessage !== "function") return;
     logApplicationEvent({
       ...trace.session, event, outcome, kind: trace.kind, correlationId: trace.correlationId,
       executionId: trace.executionId, taskId: trace.taskId, current: trace.state, ...extra,
     });
   }
 
-  private logWatch(executionId: string, event: ApplicationEvent["event"], outcome: ApplicationEvent["outcome"], reason: ApplicationReason): void {
-    this.logCallback(this.trace("watch", executionId, executionId), event, outcome, { reason });
+  private logWatch(executionId: string, correlationId: string, event: ApplicationEvent["event"], outcome: ApplicationEvent["outcome"], reason: ApplicationReason): void {
+    this.logCallback(this.trace("watch", executionId, correlationId), event, outcome, { reason });
   }
 
   private logAttempts(traces: readonly CallbackTrace[]): void {

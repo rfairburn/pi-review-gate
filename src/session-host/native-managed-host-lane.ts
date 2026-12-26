@@ -1466,7 +1466,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       // `sent_unconfirmed`: handed to the endpoint; delivery, placement, and
       // acknowledgment are never claimed. An in-flight send can finish after its
       // sender was withdrawn: only the same sender, still current, restores health.
-      log.terminal({ event: "callback.delivery", level: "info", outcome: "sent" });
+      log.terminal({ event: "callback.delivery", level: "info", outcome: "sent-unconfirmed" });
       if (runCurrent(run) && slotOf(rowId) === slotId && currentSender(inbox, rowId, conversationId) === sender) {
         health.noteSent();
       }
@@ -1474,9 +1474,12 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
         const receipt = ManagedReviewContinuations.forRun(run)?.expect(event);
-        const log = beginCallbackAttempt("claude", rowId, conversationId, event);
-        const attempt = tail.then(() => deliver(event, receipt, log)).catch(error => {
-          log.unexpectedFailure();
+        let log: CallbackAttemptLog | undefined;
+        const attempt = tail.then(() => {
+          log = beginCallbackAttempt("claude", rowId, conversationId, event);
+          return deliver(event, receipt, log);
+        }).catch(error => {
+          log?.unexpectedFailure();
           receipt?.failed();
           throw error;
         });
@@ -1576,7 +1579,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       // `sent-unconfirmed` (an accepted steer) or `turn-started` (our queued row
       // started a turn): never a read receipt, placement, or acknowledgment. A
       // reply for a withdrawn sender cannot restore this hold's channel.
-      log.terminal({ event: "callback.delivery", level: "info", outcome: "sent" });
+      log.terminal({ event: "callback.delivery", level: "info", outcome: result.delivery });
       if (result.route === "composed" && result.outcome.route === "idle-queue" && result.outcome.idle.kind === "started") {
         receipt?.placed(result.outcome.idle.turnId);
       }
@@ -1587,9 +1590,12 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
         const receipt = ManagedReviewContinuations.forRun(run)?.expect(event);
-        const log = beginCallbackAttempt("codex", rowId, conversationId, event);
-        const attempt = tail.then(() => deliver(event, receipt, log)).catch(error => {
-          log.unexpectedFailure();
+        let log: CallbackAttemptLog | undefined;
+        const attempt = tail.then(() => {
+          log = beginCallbackAttempt("codex", rowId, conversationId, event);
+          return deliver(event, receipt, log);
+        }).catch(error => {
+          log?.unexpectedFailure();
           receipt?.failed();
           throw error;
         });

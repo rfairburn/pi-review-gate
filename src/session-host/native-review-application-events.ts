@@ -182,7 +182,7 @@ export class NativeReviewTrace {
 
   /** The broker's own receipt for feedback it wrote to the held hook. */
   handoff(result: "not-written" | "uncertain" | "handed-off"): void {
-    this.log("review.complete", { outcome: result === "handed-off" ? "delivered" : result === "uncertain" ? "unknown" : "failed",
+    this.log("review.handoff", { outcome: result === "handed-off" ? "delivered" : result === "uncertain" ? "unknown" : "failed",
       reason: "transport", durationMs: performance.now() - this.receivedAt });
   }
 }

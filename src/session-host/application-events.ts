@@ -10,8 +10,8 @@ const events = [
   "network.connection", "network.route", "network.relay", "network.roster", "network.stale", "network.recovery",
   "roster.restore", "roster.save", "roster.fit",
   "prompt.submit", "prompt.queue", "prompt.accept", "prompt.start",
-  "review.capture", "review.compare", "review.invoke", "review.settle", "review.complete",
-  "subtask.launch", "subtask.state", "callback.attempt", "callback.delivery", "callback.missed", "callback.recovery",
+  "review.capture", "review.compare", "review.invoke", "review.settle", "review.complete", "review.handoff",
+  "subtask.launch", "subtask.state", "callback.attempt", "callback.delivery", "callback.receipt", "callback.missed", "callback.recovery",
 ] as const;
 const levels = ["error", "warn", "info", "debug"] as const;
 const states = [
@@ -24,6 +24,7 @@ const outcomes = [
   "started", "succeeded", "failed", "skipped", "cancelled", "rejected", "unknown", "unavailable", "timeout", "accepted",
   "delivered", "queued", "missed", "recovered", "connected", "disconnected", "sent", "received", "forwarded", "changed",
   "unchanged", "passed", "blocked", "aborted", "partial", "empty", "declined", "deferred", "removed", "stale",
+  "sent-unconfirmed", "turn-started",
 ] as const;
 const reasons = [
   "startup", "shutdown", "runtime", "restore", "create", "launch", "attach", "exit", "error", "timeout", "unavailable",

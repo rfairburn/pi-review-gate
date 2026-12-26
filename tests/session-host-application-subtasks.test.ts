@@ -138,7 +138,7 @@ for (const { kind, final } of [{ kind: "execute", final: "landed" }, { kind: "in
     const outcome = () => outline(events).filter((line) => !line.endsWith("disabled"));
     assert.deepEqual(outcome(), ["callback.attempt started", "callback.delivery sent"]);
     controller.observeReviewWake({ role: "custom", customType: "pi-review-subtask-event", ...sent[0]! });
-    assert.deepEqual(outcome(), ["callback.attempt started", "callback.delivery sent", "callback.delivery delivered"]);
+    assert.deepEqual(outcome(), ["callback.attempt started", "callback.delivery sent", "callback.receipt delivered"]);
     assert.equal(new Set(callbacks(events).filter((event) => event.kind === "completion").map((event) => event.correlationId)).size, 1);
     assertNoContent(events, root, taskId, executionId, "landed.txt");
   });
@@ -168,7 +168,9 @@ test("native transitions carry the row and conversation, and native callbacks ar
   controller.watch(executionId, 60_000);
   await waitFor(() => received.length > 0, 30_000);
   assert.equal(states(events).at(-1)!.current, "landed");
-  assert.deepEqual(callbacks(events), []);
+  assert.deepEqual(outline(events).filter(line => !line.endsWith("disabled")), [
+    "callback.attempt deferred watch", "callback.missed cancelled superseded",
+  ]);
   for (const event of events) {
     assert.deepEqual([event.backend, event.sessionId, event.conversationId], ["claude", applicationId("row-1"), applicationId("native-1")]);
   }
@@ -227,11 +229,25 @@ test("an unproved send is never called delivered: it is recovered by inspection 
   wakes.observeReviewResponse({ role: "toolResult", toolName: "SubtasksInspect", isError: false, details: { action: "inspect", executionId: "exec-1", revision: 1, tasks: [{ taskId: "task-1" }] } });
   wakes.clearReviewWakes();
   await wakes.wake(task, "completion", SECRET);
+  wakes.observeReviewResponse({ role: "assistant", stopReason: "stop" });
   wakes.clearReviewWakes("shutdown");
   assert.deepEqual(outline(events), [
     "callback.attempt started", "callback.delivery sent", "callback.recovery recovered snapshot",
     "callback.attempt started", "callback.delivery sent", "callback.missed unknown shutdown",
   ]);
+  assertNoContent(events);
+});
+
+test("an inline Pi receipt and subsequent send exception are distinct observations, not two delivery outcomes", async t => {
+  const events = observe(t);
+  const task = taskOf("landed");
+  const { wakes } = delivery(task, { pi: () => ({ sendMessage(message: Sent) {
+    wakes.observeReviewWake({ role: "custom", ...message });
+    throw new Error(SECRET);
+  } }) });
+  await wakes.wake(task, "completion", SECRET);
+  assert.deepEqual(outline(events), ["callback.attempt started", "callback.receipt delivered", "callback.delivery partial delivery-failed"]);
+  assert.equal(new Set(callbacks(events).map(event => event.correlationId)).size, 1);
   assertNoContent(events);
 });
 
@@ -244,8 +260,12 @@ test("callbacks that never reach Pi say why, and the original error still propag
   const quiet = delivery(task);
   await quiet.wakes.wake(task, "state", SECRET);
   await quiet.wakes.wake(task, "attention", SECRET);
+  const absent = delivery(task, { pi: () => undefined, applicationSession: () => ({ backend: "codex", sessionId: "row-2" }) });
+  await absent.wakes.wake(task, "completion", SECRET);
   assert.equal(sent.length + quiet.sent.length, 0);
-  assert.deepEqual(outline(events), ["callback.missed failed error", "callback.attempt skipped disabled", "callback.missed skipped superseded"]);
+  assert.deepEqual(outline(events), ["callback.missed failed error", "callback.attempt skipped disabled", "callback.missed skipped superseded",
+    "callback.missed unavailable sender-unavailable"]);
+  assert.equal(events.at(-1)?.backend, "codex");
   assertNoContent(events);
 });
 
@@ -260,6 +280,9 @@ test("a watch logs arming, replacement, delivery, and every reason it can be mis
   wakes.armWatch("exec-1", 60_000);
   wakes.armWatch("exec-1", 1);
   await waitFor(() => sent.length === 1);
+  const ids = callbacks(events).map(event => event.correlationId);
+  assert.ok(ids[0] && ids[2] && ids[0] !== ids[2]);
+  assert.deepEqual(ids, [ids[0], ids[0], ids[2], ids[2], ids[2]]);
   assert.deepEqual(take(), [
     "callback.attempt deferred watch", "callback.missed cancelled replaced", "callback.attempt deferred watch",
     "callback.attempt started", "callback.delivery sent",

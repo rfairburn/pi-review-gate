@@ -1289,7 +1289,7 @@ test("#1200 cancellation during a hanging review patch settles cancelled, never 
 function stickDiff(): number[] {
   const kill = ChildProcess.prototype.kill, timeout = globalThis.setTimeout, bounds: number[] = [];
   mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess, signal?: NodeJS.Signals) {
-    return this.spawnargs.includes("--name-only") ? true : kill.call(this, signal);
+    return this.spawnargs.includes("--raw") ? true : kill.call(this, signal);
   });
   mock.method(globalThis, "setTimeout", ((run: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
     if (ms === 30_000 || !run.toString().includes("killedChildUnconfirmed")) return timeout(run, ms, ...args);

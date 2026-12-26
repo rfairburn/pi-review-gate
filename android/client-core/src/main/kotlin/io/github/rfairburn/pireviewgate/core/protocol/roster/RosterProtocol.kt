@@ -89,6 +89,7 @@ object RosterProtocol {
                 RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY ->
                     RosterWire.createWorkspaceResultDependencyHolds(known)
                 RosterWire.CLONE_WORKSPACE_CAPABILITY -> RosterWire.cloneWorkspaceDependencyHolds(known)
+                RosterWire.CALLBACK_PAUSE_CAPABILITY -> RosterWire.callbackPauseDependencyHolds(known)
                 else -> true
             }
         }

@@ -206,6 +206,12 @@ export interface RemoteSessionMetadataProjectionOptions {
    * or false keeps the legacy row shape exactly.
    */
   readonly callbackDelivery?: boolean;
+  /**
+   * #1060: carry that state's `paused` as it is. The owner sets this only on a
+   * channel that negotiated `roster-callback-pause-v1`; without it a pause is sent
+   * as `degraded` with the same count.
+   */
+  readonly callbackPause?: boolean;
   /** Carry the row's confirmed recovery and its bounded reason (#922). */
   readonly recovery?: boolean;
 }
@@ -336,16 +342,14 @@ function readStatusSupport(value: unknown): NativeStatusSupportMap | undefined {
 
 /**
  * #822: the row's degraded callback-delivery state, honest absence, or a malformed row.
- * #1060: this lane's only agreed state is `degraded`, and an earlier viewer refuses
- * the whole page for any other. So an owner sends its local `paused` as `degraded`
- * with the same count, and the strict decoder still refuses `paused`.
+ * #1060: an earlier viewer refuses the whole page for any state but `degraded`, so
+ * without `pause` an owner sends `paused` as `degraded` with the same count.
  */
-function readCallbackDelivery(value: unknown, strict: boolean): NativeCallbackDeliveryState | undefined {
+function readCallbackDelivery(value: unknown, pause: boolean): NativeCallbackDeliveryState | undefined {
   const read = readNativeCallbackDelivery(value);
   if (read.status === "invalid") invalidRow();
   if (read.status !== "valid") return undefined;
-  if (read.value.state === "degraded") return read.value;
-  if (strict) invalidRow();
+  if (pause || read.value.state === "degraded") return read.value;
   return Object.freeze({ state: "degraded", undelivered: read.value.undelivered });
 }
 
@@ -673,6 +677,7 @@ function buildRow(
     readonly nativeNameSelection: boolean;
     readonly statusSupport: boolean;
     readonly callbackDelivery: boolean;
+    readonly callbackPause: boolean;
     readonly recovery: boolean;
   },
 ): RemoteSessionMetadata {
@@ -688,7 +693,7 @@ function buildRow(
   if (nativeNameSelection !== undefined
     && (backend !== "codex" || !isNativeNameSelection(nativeNameSelection))) invalidRow();
   const statusSupport = carry.statusSupport ? readStatusSupport(ownField(record, "statusSupport")) : undefined;
-  const callbackDelivery = carry.callbackDelivery ? readCallbackDelivery(ownField(record, "callbackDelivery"), rejectUnknownNativeKeys) : undefined;
+  const callbackDelivery = carry.callbackDelivery ? readCallbackDelivery(ownField(record, "callbackDelivery"), carry.callbackPause) : undefined;
   const recovery = carry.recovery ? readRecovery(record) : undefined;
   // Owner side only: the bounded reason a recovery did not complete is shown
   // where the row already shows text. The strict decoder rejects the private key.
@@ -745,6 +750,7 @@ export function toRemoteSessionMetadata(
       nativeNameSelection: options?.nativeNameSelection === true && options?.backend === true,
       statusSupport: options?.statusSupport === true,
       callbackDelivery: options?.callbackDelivery === true,
+      callbackPause: options?.callbackPause === true,
       recovery: options?.recovery === true,
     });
   } catch (error) {
@@ -774,7 +780,7 @@ export function parseRemoteSessionMetadata(value: unknown): RemoteSessionMetadat
     // transfer round-trips; an un-negotiated owner never emits them, and an
     // unknown backend value is still a malformed row rather than a guess.
     return buildRow(record, true, {
-      rosterSlotId: true, backend: true, nativeNameSelection: true, statusSupport: true, callbackDelivery: true,
+      rosterSlotId: true, backend: true, nativeNameSelection: true, statusSupport: true, callbackDelivery: true, callbackPause: true,
       recovery: true,
     });
   } catch {

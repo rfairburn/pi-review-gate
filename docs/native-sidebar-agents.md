@@ -1599,8 +1599,14 @@ counts as a failed send. A pause changes to `callbacks down`, keeping its count,
 when the next missed event or managed tool call finds another cause, so a
 connection lost while the conversation is stopped can still read as paused until
 then. An outage never changes to a pause. Claude Code gives the host no such proof, so
-its rows never show a pause. Viewers on other hosts and the Android client don't
-know the paused state yet and show `callbacks down` with the same count.
+its rows never show a pause.
+
+A paired host's sidebar and the Android client show the same words, directly or
+through a relay, and Android's `Callback delivery` fact says `paused` too. Both
+the host that runs the conversation and the one viewing it need a version that
+knows the paused state. If either is older, that viewer shows a pause as
+`callbacks down` with the same count, or without the line if it is too old to
+show callback state at all. The relay's own version doesn't matter.
 
 Managed top-level Claude Code and Codex sessions can use `SessionPeers` and
 `SessionSend` for [live messages between sessions](session-host-alpha.md#live-messages-between-sessions).

@@ -3,8 +3,9 @@
  *
  * `degraded` is a delivery outage. `paused` (#1060) is the one case where
  * nothing is broken: the user interrupted the conversation, and callbacks wait
- * for them to continue it. `paused` stays on this host: the roster lane was
- * agreed with `degraded` as its only state, so a remote viewer is sent that.
+ * for them to continue it. A remote viewer is sent `paused` only on a channel
+ * that negotiated it; an earlier viewer is sent `degraded`, the lane's first
+ * agreed state.
  *
  * A row carries this only while its managed-subtask callback channel is in a
  * lost-delivery episode (see ./native-callback-delivery-health). Absence means "not

@@ -118,6 +118,17 @@ class SessionCardInteractionTest {
     }
 
     @Test
+    fun `a paused row says paused with the same count text, never down`() {
+        fun paused(undelivered: Long) = ClientUiFixtures.row("a").metadata.copy(
+            callbackDelivery = RemoteCallbackDelivery(RemoteCallbackDeliveryState.PAUSED, undelivered),
+        )
+        assertEquals(SessionCardCallbacks(missed = null, paused = true), sessionCardCallbacks(paused(0L)))
+        assertEquals(SessionCardCallbacks("2", paused = true), sessionCardCallbacks(paused(2L)))
+        assertEquals(SessionCardCallbacks("9999+", paused = true), sessionCardCallbacks(paused(10_000L)))
+        assertEquals(false, sessionCardCallbacks(degraded(2L))?.paused)
+    }
+
+    @Test
     fun `clearing the fact removes the line and leaves the other card facts unchanged`() {
         val base = ClientUiFixtures.row("a", activeTasks = 7L, activeShells = 0L, activity = listOf("tool: read"))
         val down = base.metadata.copy(

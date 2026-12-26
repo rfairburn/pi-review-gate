@@ -35,6 +35,9 @@
     <string name="session_card_callbacks_label">callbacks</string>
     <string name="session_card_callbacks_down">down</string>
     <string name="session_card_callbacks_down_missed">down · %1$s missed</string>
+    <!-- The user interrupted the conversation (#1060): not a fault, so painted like idle. -->
+    <string name="session_card_callbacks_paused">paused</string>
+    <string name="session_card_callbacks_paused_missed">paused · %1$s missed</string>
     <!-- Spoken while a card is being dragged; the drag itself is local until release. -->
     <string name="session_card_dragging">Moving</string>
 </resources>

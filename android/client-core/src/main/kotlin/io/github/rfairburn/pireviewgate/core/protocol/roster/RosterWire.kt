@@ -136,6 +136,14 @@ object RosterWire {
     const val CALLBACK_HEALTH_CAPABILITY: String = "roster-callback-health-v1"
 
     /**
+     * Optional capability for the `paused` state of that field (#1060): the user's own
+     * interrupt, not an outage. It exists only beside [CALLBACK_HEALTH_CAPABILITY] and
+     * is display metadata only. Unacknowledged, an owner sends a pause as `degraded`,
+     * and a row carrying `paused` is a protocol violation.
+     */
+    const val CALLBACK_PAUSE_CAPABILITY: String = "roster-callback-pause-v1"
+
+    /**
      * Optional capability for the owner's per-row Resume/Retry (#922). Acknowledged,
      * a row may carry the optional `recovery` word and the viewer may ask the owner to
      * reopen exactly that row with `recover_request`, answered by one fixed
@@ -164,6 +172,7 @@ object RosterWire {
         CREATE_WORKSPACE_RESULT_CAPABILITY,
         CLONE_WORKSPACE_CAPABILITY,
         CALLBACK_HEALTH_CAPABILITY,
+        CALLBACK_PAUSE_CAPABILITY,
         RECOVER_CAPABILITY,
     )
 
@@ -174,13 +183,19 @@ object RosterWire {
      * create lane (Pi create or native) it can ride on, and the missing-workspace
      * result exists only beside at least one create lane (Pi create or native)
      * whose result it can describe, and the clone choice exists only beside the
-     * create-workspace flag it nests in and a create lane it rides on.
+     * create-workspace flag it nests in and a create lane it rides on, and the
+     * callback pause exists only beside the callback-health field it is a state of.
      */
     fun dependenciesHold(capabilities: Collection<String>): Boolean =
         nativeAvailabilityDependencyHolds(capabilities) &&
             createWorkspaceDependencyHolds(capabilities) &&
             createWorkspaceResultDependencyHolds(capabilities) &&
-            cloneWorkspaceDependencyHolds(capabilities)
+            cloneWorkspaceDependencyHolds(capabilities) &&
+            callbackPauseDependencyHolds(capabilities)
+
+    /** The callback pause is present only beside the callback-health field. */
+    fun callbackPauseDependencyHolds(capabilities: Collection<String>): Boolean =
+        !capabilities.contains(CALLBACK_PAUSE_CAPABILITY) || capabilities.contains(CALLBACK_HEALTH_CAPABILITY)
 
     /** The native availability description is present only beside the native lane. */
     fun nativeAvailabilityDependencyHolds(capabilities: Collection<String>): Boolean =

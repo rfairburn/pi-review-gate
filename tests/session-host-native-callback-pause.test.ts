@@ -205,7 +205,7 @@ test("#1060 card: a pause says paused in the quiet role, never the red of an out
   assert.notEqual(role(line("paused")), role(line("degraded")));
 });
 
-test("#1060 roster: a remote viewer is sent a pause as the agreed degraded state, and paused is refused on the wire", () => {
+test("#1060 roster: a pause is sent as paused only where it was negotiated, and otherwise as the agreed degraded state", () => {
   const view = {
     id: "row-a", label: "Codex", backend: "codex", workspace: "/srv/app", agentDir: "/private", lifecycle: "alive", hasLiveProcess: true,
     busy: false, pendingInput: false, inputSurface: false, nativeSession: null, activity: ["Ready"], activeTasks: 0, activeShells: 0,
@@ -214,7 +214,9 @@ test("#1060 roster: a remote viewer is sent a pause as the agreed degraded state
   const sent = JSON.parse(JSON.stringify(toRemoteSessionMetadata(view, { callbackDelivery: true }))) as Record<string, unknown>;
   assert.deepEqual(sent.callbackDelivery, { state: "degraded", undelivered: 2 });
   assert.deepEqual(parseRemoteSessionMetadata(sent)?.callbackDelivery, { state: "degraded", undelivered: 2 });
-  assert.equal(parseRemoteSessionMetadata({ ...sent, callbackDelivery: { state: "paused", undelivered: 2 } }), null);
+  const negotiated = JSON.parse(JSON.stringify(toRemoteSessionMetadata(view, { callbackDelivery: true, callbackPause: true }))) as Record<string, unknown>;
+  assert.deepEqual(parseRemoteSessionMetadata(negotiated)?.callbackDelivery, { state: "paused", undelivered: 2 });
+  assert.equal("callbackDelivery" in toRemoteSessionMetadata(view, { callbackPause: true }), false, "it only widens the callback-health field");
 });
 
 /* ------------------------------------------------------------------------- *

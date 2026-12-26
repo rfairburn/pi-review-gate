@@ -221,6 +221,7 @@ class RosterNegotiationTest {
                 RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY,
                 RosterWire.CLONE_WORKSPACE_CAPABILITY,
                 RosterWire.CALLBACK_HEALTH_CAPABILITY,
+                RosterWire.CALLBACK_PAUSE_CAPABILITY,
                 RosterWire.RECOVER_CAPABILITY,
             ),
             RosterWire.KNOWN_OPTIONAL_CAPABILITIES,
@@ -229,6 +230,33 @@ class RosterNegotiationTest {
         for (capability in RosterWire.KNOWN_OPTIONAL_CAPABILITIES) {
             assertTrue(capability != RosterWire.REQUIRED_CAPABILITY, "an optional capability must not be the baseline")
         }
+    }
+
+    @Test
+    fun `callback pause is negotiated only beside callback health`() {
+        assertEquals("roster-callback-pause-v1", RosterWire.CALLBACK_PAUSE_CAPABILITY)
+        val both = listOf(RosterWire.CALLBACK_HEALTH_CAPABILITY, RosterWire.CALLBACK_PAUSE_CAPABILITY)
+        fun hello(optional: List<String>) = RosterProtocol.negotiateHello(
+            RosterFrame.Hello(RosterWire.SERVICE, RosterWire.MAJOR, RosterWire.MINOR, listOf(RosterWire.REQUIRED_CAPABILITY) + optional),
+        )
+        assertEquals(RosterNegotiation.Accepted(RosterWire.MAJOR, RosterWire.MINOR, both), hello(both))
+        assertEquals(
+            RosterNegotiation.Accepted(RosterWire.MAJOR, RosterWire.MINOR, emptyList()),
+            hello(listOf(RosterWire.CALLBACK_PAUSE_CAPABILITY)),
+        )
+        fun ack(vararg optional: String) = RosterProtocol.reviewHelloAck(
+            RosterFrame.HelloAck(
+                RosterWire.SERVICE, RosterWire.MAJOR, RosterWire.MINOR, listOf(RosterWire.REQUIRED_CAPABILITY, *optional),
+            ),
+            listOf(RosterWire.REQUIRED_CAPABILITY) + both,
+        )
+        assertTrue(ack(*both.toTypedArray()) is RosterAckVerdict.Accepted)
+        // An earlier owner knows callback health alone.
+        assertTrue(ack(RosterWire.CALLBACK_HEALTH_CAPABILITY) is RosterAckVerdict.Accepted)
+        assertEquals(
+            RosterAckVerdict.Refused(RosterWireErrorCode.PROTOCOL_VIOLATION),
+            ack(RosterWire.CALLBACK_PAUSE_CAPABILITY),
+        )
     }
 
     @Test

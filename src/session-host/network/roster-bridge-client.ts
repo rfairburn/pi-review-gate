@@ -194,6 +194,8 @@ import {
   type RosterBridgeSessionSpawnResultFrame,
   ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR,
   ROSTER_BRIDGE_NATIVE_CAPABILITY,
   ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY,
   ROSTER_BRIDGE_RENAME_CAPABILITY,
@@ -454,6 +456,8 @@ export interface RosterBridgeViewer {
    * older or fake viewers stay representable; absence means not negotiated.
    */
   readonly supportsCallbackHealth?: boolean;
+  /** #1060: the owner acknowledged `paused` as a state of that field. Optional for the same reason. */
+  readonly supportsCallbackPause?: boolean;
   /**
    * True while ANY owner request this viewer submitted (a create of either lane or
    * a prompted spawn, a close, a rename of either lane, or a Saved operation) is
@@ -843,7 +847,7 @@ class ViewerBinding implements RosterBridgeViewer {
   readonly #channel: PeerByteChannel;
   readonly #bounds: RosterBridgeBounds;
   readonly #offeredCapabilities: readonly string[];
-  /** ROSTER_BRIDGE_RECOVER_MINOR exactly when recovery is offered but the hello has no room to name it. */
+  /** The flags of exactly the capabilities offered here because the hello has no room to name them. */
   readonly #offeredMinor: number;
   readonly #listeners = new Set<(projection: RosterBridgeProjection) => void>();
   readonly #diagnostic: (code: RosterBridgeViewerDiagnosticCode, rowCount?: number) => void;
@@ -981,12 +985,22 @@ class ViewerBinding implements RosterBridgeViewer {
     // offered first, and the list is deduplicated: a caller that repeats one must
     // not produce a frame the encoder refuses.
     const offered = [...new Set([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...DEFAULT_OFFERED_CAPABILITIES, ...extra])];
-    // An earlier owner refuses a longer hello, so recovery then moves to the minor.
-    const recoverByMinor = offered.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY)
-      && offered.length > ROSTER_BRIDGE_LEGACY_HELLO_CAPABILITIES;
-    this.#offeredMinor = recoverByMinor ? ROSTER_BRIDGE_RECOVER_MINOR : ROSTER_BRIDGE_MINOR;
-    this.#offeredCapabilities = Object.freeze(recoverByMinor
-      ? offered.filter((capability) => capability !== ROSTER_BRIDGE_RECOVER_CAPABILITY) : offered);
+    // An earlier owner refuses a longer hello, so recovery then moves to the minor,
+    // and the callback pause (#1060) after it if the hello is still too long. An
+    // earlier owner reads any nonzero minor as recovery, so a pause that cannot be
+    // named and has no recovery beside it is not offered: it then shows as `down`.
+    let named = offered;
+    let minor = ROSTER_BRIDGE_MINOR;
+    if (named.length > ROSTER_BRIDGE_LEGACY_HELLO_CAPABILITIES && named.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY)) {
+      named = named.filter((capability) => capability !== ROSTER_BRIDGE_RECOVER_CAPABILITY);
+      minor |= ROSTER_BRIDGE_RECOVER_MINOR;
+    }
+    if (named.length > ROSTER_BRIDGE_LEGACY_HELLO_CAPABILITIES && named.includes(ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY)) {
+      named = named.filter((capability) => capability !== ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY);
+      if (minor !== ROSTER_BRIDGE_MINOR) minor |= ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR;
+    }
+    this.#offeredMinor = minor;
+    this.#offeredCapabilities = Object.freeze(named);
     this.#projection = Object.freeze({
       state: "empty" as RosterBridgeProjectionState,
       rows: Object.freeze([]) as readonly RemoteSessionMetadata[],
@@ -1085,6 +1099,11 @@ class ViewerBinding implements RosterBridgeViewer {
   /** #822: the owner acknowledged the per-row callback-delivery state. */
   get supportsCallbackHealth(): boolean {
     return this.#capabilities.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY);
+  }
+
+  /** #1060: the owner acknowledged `paused` as a state of that field. */
+  get supportsCallbackPause(): boolean {
+    return this.#capabilities.includes(ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY);
   }
 
   get supportsNativeAvailability(): boolean {
@@ -3058,8 +3077,11 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#diagnostic("hello_accepted");
     // The acknowledgement's capability set is what this channel may ever assume.
     // Nothing is enabled by it beyond protocol support, and it is never widened.
-    this.#capabilities = Object.freeze(verdict.minor === ROSTER_BRIDGE_RECOVER_MINOR
-      ? [...verdict.capabilities, ROSTER_BRIDGE_RECOVER_CAPABILITY] : [...verdict.capabilities]);
+    this.#capabilities = Object.freeze([
+      ...verdict.capabilities,
+      ...((verdict.minor & ROSTER_BRIDGE_RECOVER_MINOR) !== 0 ? [ROSTER_BRIDGE_RECOVER_CAPABILITY] : []),
+      ...((verdict.minor & ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR) !== 0 ? [ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY] : []),
+    ]);
     this.#resolveHello();
   }
 
@@ -3136,6 +3158,11 @@ class ViewerBinding implements RosterBridgeViewer {
           return;
         }
       }
+    }
+    if (!this.supportsCallbackPause && frame.rows.some((row) => row.callbackDelivery?.state === "paused")) {
+      // #1060: a state this channel never agreed to is refused the same way.
+      this.#protocolFailure();
+      return;
     }
     if (transfer === null
       || frame.transferId !== transfer.transferId

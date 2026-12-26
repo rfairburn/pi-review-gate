@@ -231,9 +231,9 @@ object RosterMetadataRow {
     }
 
     /**
-     * The owner's degraded callback-delivery state (#822), mirroring the owner's
+     * The owner's callback-delivery state (#822), mirroring the owner's
      * reader. An ABSENT key is the normal row. A present value must be an object
-     * with exactly `state: "degraded"` and a nonnegative safe-integer
+     * with exactly a `state` of `degraded` or `paused` (#1060) and a nonnegative safe-integer
      * `undelivered`; an explicit `null`, extra or missing keys, another state, or a
      * string, boolean, fractional, malformed, or out-of-range count is a malformed
      * row, never honest absence.

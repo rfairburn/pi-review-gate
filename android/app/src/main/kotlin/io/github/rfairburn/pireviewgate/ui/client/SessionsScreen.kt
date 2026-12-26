@@ -1,5 +1,6 @@
 package io.github.rfairburn.pireviewgate.ui.client
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
@@ -855,7 +856,7 @@ private fun SessionCard(
             }
 
             // The desktop card's callback-delivery line (#822), only while the owner
-            // reports a degraded episode; absence is ordinary and draws nothing.
+            // reports an outage or a pause (#1060); absence is ordinary and draws nothing.
             sessionCardCallbacks(row.metadata)?.let { callbacks ->
                 StatusValueChip(callbacksChipText(callbacks, theme))
             }
@@ -1125,18 +1126,23 @@ private fun backgroundChipTexts(
 }
 
 /**
- * The degraded callback-delivery chip: neutral "callbacks" label, then "down" or
+ * The callback-delivery chip: neutral "callbacks" label, then "down" or
  * "down · N missed" painted with the same [SessionStatusRole.ERROR] style as the
  * highest background-count band, so the line reads exactly like the desktop card's.
+ * A pause the user chose (#1060) says "paused" in the quiet [SessionStatusRole.IDLE] style.
  */
 @Composable
 private fun callbacksChipText(callbacks: SessionCardCallbacks, theme: SessionStatusTheme): AnnotatedString =
     sessionStatusChipText(
         stringResource(R.string.session_card_callbacks_label),
-        callbacks.missed?.let { stringResource(R.string.session_card_callbacks_down_missed, it) }
-            ?: stringResource(R.string.session_card_callbacks_down),
-        SessionStatusRole.ERROR.style(theme),
+        callbacks.missed?.let { stringResource(callbacksMissedText(callbacks.paused), it) }
+            ?: stringResource(if (callbacks.paused) R.string.session_card_callbacks_paused else R.string.session_card_callbacks_down),
+        (if (callbacks.paused) SessionStatusRole.IDLE else SessionStatusRole.ERROR).style(theme),
     )
+
+@StringRes
+private fun callbacksMissedText(paused: Boolean): Int =
+    if (paused) R.string.session_card_callbacks_paused_missed else R.string.session_card_callbacks_down_missed
 
 /**
  * The expanded owner facts for one row, beneath the card's still-visible summary.
@@ -1147,7 +1153,7 @@ private fun callbacksChipText(callbacks: SessionCardCallbacks, theme: SessionSta
  * name, and persistence, and the full delivered activity list. Unknown observations
  * and missing native identity or activity are spelled out instead of blanked.
  *
- * A degraded callback-delivery episode (#822) adds one `Callback delivery` fact
+ * A callback outage (#822) or pause (#1060) adds one `Callback delivery` fact
  * with the exact, uncapped missed-event count, including zero; it is derived from
  * the same delivered metadata as the summary chip, which keeps its capped text.
  * Without that fact no row is drawn, and absence never claims callbacks work.
@@ -1176,14 +1182,15 @@ private fun SessionDetails(row: SessionUiState) {
     FactRow(stringResource(R.string.fact_active_tasks), countOrUnknown(metadata.activeTasks))
     FactRow(stringResource(R.string.fact_active_shells), countOrUnknown(metadata.activeShells))
     // The exact delivered count, never the summary chip's 9999+ cap; zero is spelled out.
-    metadata.callbackDelivery
-        ?.takeIf { it.state == RemoteCallbackDeliveryState.DEGRADED }
-        ?.let { delivery ->
-            FactRow(
-                stringResource(R.string.fact_callback_delivery),
-                stringResource(R.string.session_card_callbacks_down_missed, delivery.undelivered.toString()),
-            )
-        }
+    metadata.callbackDelivery?.let { delivery ->
+        FactRow(
+            stringResource(R.string.fact_callback_delivery),
+            stringResource(
+                callbacksMissedText(delivery.state == RemoteCallbackDeliveryState.PAUSED),
+                delivery.undelivered.toString(),
+            ),
+        )
+    }
     FactRow(
         stringResource(R.string.fact_exit_code),
         metadata.exitCode?.let { it.toInt().toString() } ?: stringResource(R.string.value_unknown),

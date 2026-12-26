@@ -43,8 +43,11 @@ import io.github.rfairburn.pireviewgate.core.client.ui.HostConnectionState
 import io.github.rfairburn.pireviewgate.core.client.ui.HostUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.RosterFreshness
 import io.github.rfairburn.pireviewgate.core.client.ui.RosterSnapshot
+import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusRole
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusStyle
+import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusTheme
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionUiState
+import io.github.rfairburn.pireviewgate.core.client.ui.style
 import io.github.rfairburn.pireviewgate.core.hosts.ConfiguredHost
 import io.github.rfairburn.pireviewgate.core.hosts.Endpoint
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
@@ -799,6 +802,43 @@ class SessionCardStatusComponentTest {
         val degradedTexts = cardTexts("Status callbacks-zero")
         assertEquals(ordinary, degradedTexts - "callbacks down")
         assertEquals(1, degradedTexts.count { it == "callbacks down" })
+    }
+
+    /**
+     * A pause the user chose (#1060) says "paused" in the idle style, never the red of an
+     * outage, on the summary chip and in the details; a later outage turns both red.
+     */
+    @Test fun pausedCallbackDeliveryIsQuietAndNeverReadsAsDown() {
+        val id = "callbacks-paused"
+        val base = row(id, activeTasks = 1, activeShells = 0, activity = listOf("Ready"))
+        fun with(state: RemoteCallbackDeliveryState, undelivered: Long) =
+            base.copy(metadata = base.metadata.copy(callbackDelivery = RemoteCallbackDelivery(state, undelivered)))
+        fun inCard(text: String) = compose.onNode(hasText(text) and hasAnyAncestor(card("Status $id")))
+        show(listOf(with(RemoteCallbackDeliveryState.PAUSED, 2)))
+        for (variant in listOf(true, false)) {
+            compose.runOnIdle { dark = variant }
+            compose.waitForIdle()
+            reveal("Status $id")
+            val text = "callbacks paused · 2 missed"
+            val content = inCard(text).assertIsDisplayed().fetchSemanticsNode()
+                .config[SemanticsProperties.Text].single { it.text == text }
+            val span = content.spanStyles.single()
+            assertEquals("paused · 2 missed", content.text.substring(span.start, span.end))
+            val theme = if (variant) SessionStatusTheme.DARK else SessionStatusTheme.LIGHT
+            assertEquals(rgb(SessionStatusRole.IDLE.style(theme).rgb), span.item.color)
+            assertTrue(span.item.color != rgb(SessionStatusRole.ERROR.style(theme).rgb))
+        }
+        inCard("Actions").performClick()
+        compose.onNodeWithText("Show details").performClick()
+        compose.waitForIdle()
+        inCard("Callback delivery").performScrollTo().assertIsDisplayed()
+        inCard("paused · 2 missed").performScrollTo().assertIsDisplayed()
+        assertTrue(cardTexts("Status $id").none { it.contains("down") })
+
+        compose.runOnIdle { shown = listOf(with(RemoteCallbackDeliveryState.DEGRADED, 3)) }
+        compose.waitForIdle()
+        inCard("callbacks down · 3 missed").performScrollTo().assertIsDisplayed()
+        assertTrue(cardTexts("Status $id").none { it.contains("paused ·") })
     }
 
     /**

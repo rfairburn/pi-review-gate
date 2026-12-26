@@ -192,6 +192,8 @@ import {
   ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY,
   ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR,
   ROSTER_BRIDGE_RENAME_CAPABILITY,
   ROSTER_BRIDGE_MAJOR,
   ROSTER_BRIDGE_MINOR,
@@ -987,6 +989,10 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         // omits it otherwise. It grants nothing and states nothing about the viewer.
         return true;
       }
+      if (capability === ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY) {
+        // #1060: one more state of that same field, so never without it.
+        return decision.capabilities.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY);
+      }
       if (capability === ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY) {
         // Observation metadata only, and this owner can always honour it honestly:
         // a row carries a declaration exactly when its own observer made one, and a
@@ -1020,15 +1026,24 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       acknowledged.push(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY);
     }
     // Recovery offered by the hello's minor is acknowledged the same way (#922).
-    const recoverByMinor = frame.minor >= ROSTER_BRIDGE_RECOVER_MINOR
+    const recoverByMinor = (frame.minor & ROSTER_BRIDGE_RECOVER_MINOR) !== 0
       && !acknowledged.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY)
       && typeof this.#options.recoverOwnedSession === "function";
-    this.#capabilities = Object.freeze(recoverByMinor ? [...acknowledged, ROSTER_BRIDGE_RECOVER_CAPABILITY] : acknowledged);
+    // A pause (#1060) is its own flag there, and never without the field it widens.
+    const pauseByMinor = (frame.minor & ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR) !== 0
+      && !acknowledged.includes(ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY)
+      && acknowledged.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY);
+    this.#capabilities = Object.freeze([
+      ...acknowledged,
+      ...(recoverByMinor ? [ROSTER_BRIDGE_RECOVER_CAPABILITY] : []),
+      ...(pauseByMinor ? [ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY] : []),
+    ]);
     this.#sendControl({
       type: "hello_ack",
       service: ROSTER_BRIDGE_SERVICE,
       major: ROSTER_BRIDGE_MAJOR,
-      minor: recoverByMinor ? ROSTER_BRIDGE_RECOVER_MINOR : Math.min(frame.minor, ROSTER_BRIDGE_MINOR),
+      minor: ROSTER_BRIDGE_MINOR | (recoverByMinor ? ROSTER_BRIDGE_RECOVER_MINOR : 0)
+        | (pauseByMinor ? ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR : 0),
       capabilities: Object.freeze([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...acknowledged]),
     });
   }
@@ -3689,6 +3704,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       const carryStatusSupport = this.#capabilities.includes(ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY);
       // #822: the degraded callback state rides only its own negotiated lane.
       const carryCallbackDelivery = this.#capabilities.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY);
+      const carryCallbackPause = this.#capabilities.includes(ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY);
       const carryRecovery = this.#capabilities.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY);
       // Remembered sessions with no process are listed only where a viewer can act
       // on them; every other viewer keeps receiving real rows alone.
@@ -3701,6 +3717,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
           nativeNameSelection: this.#nativeNameNegotiated(),
           statusSupport: carryStatusSupport,
           callbackDelivery: carryCallbackDelivery,
+          callbackPause: carryCallbackPause,
           recovery: carryRecovery,
         },
       ));

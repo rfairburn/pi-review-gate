@@ -912,6 +912,8 @@
             "^a crash while a follow-up to landed work runs names salvage, which keeps the interrupted edit$",
             "^a crash while a follow-up to a run without changes is reviewed names salvage, which lands the edit$",
             "^restore after an interrupted landing of a follow-up says to copy its files before Continue$",
+            "^restore after a crash between accepting and landing a follow-up names salvage, which lands it$",
+            "^a crash that a follow-up worker outlives says to wait, then names salvage, which keeps the edit$",
             "^a crash while a follow-up is reviewed names the retained files, not a refused command$",
             "^restore after an interrupted landing names Continue, which recovers the landing and finishes$",
             "^restore after an interrupted landing with a forged manifest names no command that would be refused$"

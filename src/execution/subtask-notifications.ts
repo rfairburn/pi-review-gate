@@ -733,7 +733,7 @@ export function restorePauseNotice(
   },
 ): RestorePauseNotice {
   const accepted = group.kind === "execute"
-    && (acceptedResultIsCurrent(task) || (cause.kind === "adopted" && cause.route === "accepted"));
+    && (acceptedResultIsCurrent(task) || (cause.kind === "adopted" && (cause.route === "accepted" || cause.route === "accepted_after_landing")));
   const reason = cause.kind === "lost"
     ? "Restore paused this task because the previous application ended without a verified clean shutdown while it was active."
     : cause.kind === "adopted"
@@ -748,9 +748,15 @@ export function restorePauseNotice(
   const last = task.commands.filter((command) => command.action === "continue").at(-1);
   const followUp = !accepted && last !== undefined && last.actor !== "system" && (last.status === "queued" || last.status === "delivered")
     ? " Repeat the interrupted follow-up in its instructions." : "";
+  // A follow-up that had started may have finished, accepted but not landed. A
+  // continuation would take that as landed; one still queued loses nothing.
+  const salvage = cause.route === "salvage" || (cause.route === "accepted_after_landing" && last?.status === "delivered");
   const retained = join(task.waveRoot ?? "", "workers", task.taskId);
   let step: string;
-  if (cause.route === "landing_recovery") {
+  if (cause.route === "live_writer") {
+    // What it leaves behind is unknown; force-merge is safe for all of it.
+    step = "a worker may still be writing. Wait until SubtasksInspect shows that it has stopped, then use SubtasksForceMerge, not SubtasksContinue, to salvage its files unreviewed, or start a replacement with SubtasksAdd.";
+  } else if (cause.route === "landing_recovery") {
     step = `use SubtasksInspect to check the unfinished landing, then SubtasksContinue, which recovers that landing before any worker runs.${followUp}`;
   } else if (cause.route === "landing_recovery_partial") {
     step = `a later landing did not finish. First copy the worker's files out of ${retained}. SubtasksContinue then recovers the landing, but can report success without the newest edits, so compare the workspace with your copy afterwards.`;
@@ -766,7 +772,7 @@ export function restorePauseNotice(
     step = `no saved checkpoint can be used, but the worker's files remain. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true to resume there, or SubtasksForceMerge to salvage them unreviewed.${followUp}`;
   } else if (accepted && cause.unverified === undefined) {
     step = "use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again.";
-  } else if (cause.route === "salvage") {
+  } else if (salvage) {
     step = "the worker cannot be resumed safely, but its files remain. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed, or start a replacement with SubtasksAdd.";
   } else if (cause.unverified !== undefined) {
     const otherwise = group.kind === "execute" && task.waveRoot !== undefined

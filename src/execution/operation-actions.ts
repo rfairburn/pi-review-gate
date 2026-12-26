@@ -1227,12 +1227,12 @@ function requiresSavedToolEvidence(task: WaveWorkerTask): boolean {
 
 /**
  * #1337: the recovery an interrupted task would accept and complete as it
- * stands. `accepted` lands a reviewed checkpoint, `checkpoint` and `in_place`
+ * stands, once any `live_writer` has stopped. `accepted` lands a reviewed checkpoint, `checkpoint` and `in_place`
  * continue the worker, `salvage` can only force-merge its work, `retained` can
  * only be copied by hand, and `replace` has nothing to continue or land.
  */
 export type RestoreRecoveryRoute =
-  | "accepted" | "checkpoint" | "in_place" | "salvage" | "retained" | "replace" | "landing_recovery" | "landing_recovery_partial" | "landing_blocked";
+  | "live_writer" | "accepted" | "accepted_after_landing" | "checkpoint" | "in_place" | "salvage" | "retained" | "replace" | "landing_recovery" | "landing_recovery_partial" | "landing_blocked";
 
 /**
  * Read-only: apply the recovery commands' own checks, so a restore notice names
@@ -1242,7 +1242,7 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
   try {
     const inspection = await inspectOperation(bundle);
     const { record } = inspection;
-    if (inspection.live) return undefined;
+    if (inspection.live) return "live_writer";
     const verified = inspection.checkpointVerification.status === "verified";
     // After an earlier landing, a continuation takes any newer edits as already
     // landed: it can report success without applying them.
@@ -1271,7 +1271,9 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
         // the follow-up's newer checkpoint.
         return "retained";
       }
-      if (accepted && !["running", "compacting", "retrying", "landed"].includes(record.state)) return "accepted";
+      if (accepted && !["running", "compacting", "retrying", "landed"].includes(record.state)) {
+        return newerThanLanded ? "accepted_after_landing" : "accepted";
+      }
       return continuable && evidenceSaved && !newerThanLanded ? "checkpoint" : "salvage";
     }
     if (newerThanLanded) return "salvage";

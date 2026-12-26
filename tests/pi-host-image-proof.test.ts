@@ -639,6 +639,16 @@ def try_reap():
         return True
     return False
 
+def signal_child(sig):
+    """Signal the child's own process group, never this driver's. The group ID
+    is the child's pid once its setsid() has run; until then no such group
+    exists, and getpgid(pid) would name the driver's own group, so only the
+    child itself is signalled. The pid stays reserved until it is reaped."""
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        os.kill(pid, sig)
+
 def terminate_child():
     """Bounded SIGTERM->SIGKILL escalation against the child's own process
     group, then a confirmed waitpid reap (survives SIGHUP/SIGTERM ignores)."""
@@ -646,7 +656,7 @@ def terminate_child():
         return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
-            os.killpg(os.getpgid(pid), sig)
+            signal_child(sig)
         except Exception:
             pass
         deadline = time.time() + 3.0
@@ -1070,5 +1080,37 @@ test("forced PTY timeout: a SIGHUP/SIGTERM-ignoring owned child is killed, reape
     assert.ok(await processGone(result.pid!, 5_000), "owned child verified gone (ESRCH)");
     assert.ok(driver.pid !== undefined && (await processGone(driver.pid, 5_000)), "driver verified gone (ESRCH)");
     console.log(`prg-host-image-proof pty-timeout C: forced setup failure still killed+reaped stubborn child pid ${result.pid} (signal ${result.childExit?.signal}), driver pid ${driver.pid}`);
+  }
+
+  // Phase D: the same setup failure while the child is still in the driver's own
+  // process group, as it is between fork and setsid (#1313). This child never
+  // leaves that group, so the order is fixed instead of raced: cleanup must reap
+  // the child without signalling the driver.
+  {
+    const forkCall = "pid, master = pty.fork()\n";
+    const setupCall = 'fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))';
+    assert.equal(PTY_DRIVER_SOURCE.split(forkCall).length, 2, "one fork to replace in the driver source");
+    assert.equal(PTY_DRIVER_SOURCE.split(setupCall).length, 2, "one setup call to replace in the driver source");
+    const sharedGroupPath = join(sandbox, "driver-shared-group.py");
+    await writeFile(sharedGroupPath, PTY_DRIVER_SOURCE
+      .replace(forkCall, "master, _ = os.openpty()\npid = os.fork()\nif pid == 0:\n    signal.pause()\n")
+      .replace(setupCall, 'raise RuntimeError("shared group: %s" % (os.getpgid(pid) == os.getpgrp()))'));
+    const resultPath = join(sandbox, "result-d.json");
+    const sidecar = join(sandbox, "child-pid.txt");
+    const driver = spawn("python3", [sharedGroupPath, sandbox, resultPath], {
+      stdio: ["ignore", "ignore", "inherit"],
+      detached: true,
+      env: driverEnv({}),
+    });
+    const code = await awaitDriverExit(driver, 20_000, sidecar);
+    assert.equal(code, 1, "driver survives cleaning up a child still in its own process group");
+    const result = JSON.parse(readFileSync(resultPath, "utf8")) as PtyDriverResult;
+    assert.equal(result.ok, false);
+    assert.equal(result.steps.find((step) => step.index === -1)?.error, "shared group: True", "the child shared the driver's group at cleanup");
+    assert.deepEqual(result.childExit, { signaled: true, signal: 15 }, "the exact child took SIGTERM and was reaped via waitpid");
+    assert.ok(result.pid !== undefined && result.pid > 0, "owned child pid tracked");
+    assert.ok(await processGone(result.pid!, 5_000), "owned child verified gone (ESRCH)");
+    assert.ok(driver.pid !== undefined && (await processGone(driver.pid, 5_000)), "driver verified gone (ESRCH)");
+    console.log(`prg-host-image-proof pty-timeout D: child pid ${result.pid} still in the driver's group was reaped alone (signal 15), driver pid ${driver.pid}`);
   }
 });

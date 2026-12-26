@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import test from "node:test";
 import { channel } from "node:diagnostics_channel";
-import { applicationId, logApplicationEvent, receiveApplicationEvent } from "../src/session-host/application-events";
+import { applicationId, logApplicationEvent, observeApplicationEvents, receiveApplicationEvent } from "../src/session-host/application-events";
 import { HostApplicationLog } from "../src/session-host/application-log";
 import { DEFAULT_LOGGING, LOG_ENV, loggingOverrides, readLoggingSettings } from "../src/session-host/application-settings";
 import { closeWithSignal, createHarness, ENTER, FakePeerCoordinator, makeMainTestDirectory, nextTurn, ready } from "./helpers/session-host-main-harness";
@@ -168,7 +168,13 @@ test("host stop records shutdown initiation, not a claim of successful flush or 
       createPeerCoordinator: () => new FakePeerCoordinator(),
     });
     await ready(harness);
-    assert.equal(await closeWithSignal(harness), 0);
+    let handled = false;
+    const detach = observeApplicationEvents(event => {
+      if (event.event === "host.stop") handled = harness.signals.emit("SIGTERM");
+    });
+    try { assert.equal(await closeWithSignal(harness), 0); } finally { detach(); }
+    assert.ok(handled, "a repeated signal remains handled through the final flush");
+    assert.equal(harness.signals.listenerCount("SIGTERM"), 0);
     const stops = lines(join(dir, "session-host", "application.jsonl")).filter(row => row.event === "host.stop");
     assert.deepEqual(stops.map(row => row.outcome), ["started"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }

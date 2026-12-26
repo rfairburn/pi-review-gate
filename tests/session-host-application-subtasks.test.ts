@@ -233,7 +233,7 @@ test("an unproved send is never called delivered: it is recovered by inspection 
   wakes.clearReviewWakes("shutdown");
   assert.deepEqual(outline(events), [
     "callback.attempt started", "callback.delivery sent", "callback.recovery recovered snapshot",
-    "callback.attempt started", "callback.delivery sent", "callback.missed unknown shutdown",
+    "callback.attempt started", "callback.delivery sent", "callback.receipt unknown shutdown",
   ]);
   assertNoContent(events);
 });
@@ -260,8 +260,9 @@ test("callbacks that never reach Pi say why, and the original error still propag
   const quiet = delivery(task);
   await quiet.wakes.wake(task, "state", SECRET);
   await quiet.wakes.wake(task, "attention", SECRET);
-  const absent = delivery(task, { pi: () => undefined, applicationSession: () => ({ backend: "codex", sessionId: "row-2" }) });
-  await absent.wakes.wake(task, "completion", SECRET);
+  const absent = delivery(task, { pi: () => undefined, applicationSession: () => ({ backend: "codex", sessionId: "row-2" }),
+    notify: async () => { throw fault; } });
+  await assert.rejects(absent.wakes.wake(task, "completion", SECRET), error => error === fault);
   assert.equal(sent.length + quiet.sent.length, 0);
   assert.deepEqual(outline(events), ["callback.missed failed error", "callback.attempt skipped disabled", "callback.missed skipped superseded",
     "callback.missed unavailable sender-unavailable"]);

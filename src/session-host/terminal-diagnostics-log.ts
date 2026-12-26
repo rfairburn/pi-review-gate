@@ -123,7 +123,6 @@ export interface TerminalDiagnosticsLogLike {
 	close(): Promise<TerminalDiagnosticsLogCloseResult>;
 }
 
-/** Build/runtime/dependency identity, each field present only when actually known. */
 function boundedField(value: unknown): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const safe = value.replace(/[^\x20-\x7e]/g, "").slice(0, MAX_IDENTITY_FIELD_CHARS);

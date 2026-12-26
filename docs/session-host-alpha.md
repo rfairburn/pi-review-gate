@@ -454,8 +454,9 @@ timer. Neither measurement imposes an application timeout.
   review and landing, then examine callback attempts, outcomes and misses.
   `sent-unconfirmed` means a native sender accepted a message, `turn-started`
   that Codex reported placement. Neither is a read receipt. For tracked Pi outcomes,
-  `callback.receipt` proves injection into the transcript, not processing.
-  An uncertain outcome is not a confirmed miss.
+  `callback.receipt` with `delivered` proves injection into the transcript,
+  not processing. `unknown` means injection was not confirmed before tracking
+  ended; it is not a confirmed miss.
 
 This is best-effort evidence, not the durable recovery record. Early failures
 before directory ownership, provider events not exposed to the host, events

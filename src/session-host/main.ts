@@ -11589,7 +11589,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         }
       }
 
-      removeOuterListeners();
       let failed = runtimeFailure || cleanupFailure || forcedCount > 0 || remainingCount > 0;
       // Exclusive agent-directory ownership is released only when owned shutdown
       // settled: a positively settled manager result or live-state answer, and no
@@ -11623,6 +11622,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           safeReport(dependencies, ROSTER_RETAINED_MESSAGE);
         }
       }
+      // Keep repeated shutdown signals handled until the last owned IO and
+      // directory release have settled. Listener cleanup can itself fail.
+      removeOuterListeners();
+      failed ||= runtimeFailure || cleanupFailure;
       if (failed && !shortcutStartupDiagnosticReported) {
         const details = forcedCount > 0 || remainingCount > 0
           ? `Session host shutdown: ${forcedCount} owned process(es) required forced termination; ${remainingCount} remain unconfirmed.`

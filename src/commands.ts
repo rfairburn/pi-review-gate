@@ -111,6 +111,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
   // it used that assessment or discarded it after a cancellation or new turn.
   const observedCommand = (handler: (args: string, ctx: unknown, trace: {
     start(): ReviewObservation;
+    interrupted(signal: AbortSignal | undefined): void;
     disposition(outcome: ApplicationEvent["outcome"], reason: ApplicationEvent["reason"]): void;
   }) => Promise<void>) => async (args: string, ctx: unknown): Promise<void> => {
     let observation: ReviewObservation | undefined;
@@ -123,6 +124,11 @@ export function registerCommands(input: RegisterCommandsInput): void {
           input.prompts?.manualReviewStarted();
           started = performance.now();
           return observation = { backend: "pi", conversationId: input.state.checkpointScope?.sessionId, correlationId: randomUUID() };
+        },
+        interrupted(signal) {
+          const user = signal?.reason === "escape" || signal?.reason === "manual";
+          outcome = user ? "cancelled" : "aborted";
+          reason = user ? "user" : "interrupted";
         },
         disposition(result, cause) { outcome = result; reason = cause; },
       });
@@ -387,7 +393,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
       // A cancellation that landed during status cleanup wins over the
       // no-change close and queued-record consumption.
       if (reviewSignal?.aborted || output.result?.error === "aborted") {
-        trace.disposition("cancelled", "user");
+        trace.interrupted(reviewSignal);
         await output.releaseReviewedBaseline?.();
         await reviewAbort.notifyCancellation();
         return;
@@ -784,7 +790,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
       // A cancellation that lands after the shared question returned (for
       // example during status cleanup) completes as a cancellation first.
       if (reviewSignal?.aborted || output.result?.error === "aborted") {
-        trace.disposition("cancelled", "user");
+        trace.interrupted(reviewSignal);
         await reviewAbort.notifyCancellation();
         return;
       }

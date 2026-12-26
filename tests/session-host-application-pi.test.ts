@@ -131,6 +131,18 @@ test("#1309 manual Pi reviews and reviewer questions use the same correlated pha
   }
 });
 
+test("#1309 manual Pi review distinguishes a user cancellation from an interrupted command", async t => {
+  const e = await entrypoint(t);
+  await e.settling;
+  for (const reason of ["manual", "SECRET interruption"]) {
+    e.events.length = 0;
+    await e.commands.get("ask-reviewer")!("SECRET question", { ...e.ctx, signal: AbortSignal.abort(reason) });
+    const complete = finished(e.events, "review.complete");
+    assert.deepEqual([complete.outcome, complete.reason], reason === "manual" ? ["cancelled", "user"] : ["aborted", "interrupted"]);
+    assertOperationalOnly(e.events, e.dir);
+  }
+});
+
 test("#1309 a Pi turn's review phases share one operation and separate settlement from the next start", async (t) => {
   const e = await entrypoint(t);
   await e.settling;

@@ -121,6 +121,8 @@ interface CallbackTrace {
   readonly raisedAt: number;
   /** Set immediately before the one transport call. */
   sentAt?: number;
+  /** No transport exists; a fallback notice failure is not a second miss. */
+  unavailable?: boolean;
 }
 
 /**
@@ -226,7 +228,7 @@ export class WakeDelivery {
   /** #1214: drop every receipt when the owning Pi session changes. */
   clearReviewWakes(reason: ApplicationReason = "session-changed"): void {
     for (const receipt of this.reviewWakes) {
-      if (!receipt.injected) this.logCallback(receipt, "callback.missed", "unknown", { reason, level: "warn" });
+      if (!receipt.injected) this.logCallback(receipt, "callback.receipt", "unknown", { reason, level: "warn" });
     }
     this.reviewWakes = [];
   }
@@ -415,7 +417,9 @@ export class WakeDelivery {
       await this.deliverWake(task, kind, content, eventSnapshot, trace);
     } catch (error) {
       // Failed before any transport was called; a transport logs its own result.
-      if (trace.sentAt === undefined) this.logCallback(trace, "callback.missed", "failed", { reason: "error", level: "warn" });
+      if (trace.sentAt === undefined && !trace.unavailable) {
+        this.logCallback(trace, "callback.missed", "failed", { reason: "error", level: "warn" });
+      }
       throw error;
     }
   }
@@ -503,6 +507,7 @@ export class WakeDelivery {
     }
     const pi = env.pi();
     if (!isRecord(pi) || typeof pi.sendMessage !== "function") {
+      trace.unavailable = true;
       this.logCallback(trace, "callback.missed", "unavailable", { reason: "sender-unavailable", level: "warn" });
       await env.notify?.(deliveredContent);
       return;

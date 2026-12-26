@@ -914,6 +914,10 @@ async function ensureRecoveryWorktree(
       // Without this the folder stays refused, so a failed save is safe and must
       // not replace the original error.
       await writeOperationRecord(record).catch(() => undefined);
+    } else {
+      // The refusal lasts until a person deletes the folder, so it must be there
+      // even when the cleanup removed it before its Git command got stuck.
+      await fs.mkdir(record.worktreeRoot, { recursive: true }).catch(() => undefined);
     }
     throw error;
   }

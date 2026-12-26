@@ -337,6 +337,24 @@ test("#1332 a worktree that Git may still be adding is refused until its folder 
   assert.equal((await landedFiles(cwd)).length, 2);
 });
 
+test("#1332 a stuck cleanup of an unfinished worktree still refuses the next continuation", async (t) => {
+  const { cwd, wave, record, next } = await landedWave(t);
+  const abort = new AbortController();
+  abortWhenStarted(t, "reset --hard", abort);
+  await assert.rejects(next("interrupted", abort.signal));
+  // By now the cleanup has already removed the folder that the refusal looks for.
+  const { later, closed } = stickWhenStarted(t, "worktree prune");
+  await assert.rejects(next("stuck"), (error: unknown) => isCleanupUnconfirmed(error));
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+  const inspection = await inspectOperation(createReattachmentBundle(await record(), wave.waveRoot));
+  assert.deepEqual(inspection.safeActions, ["inspect"]);
+  await assert.rejects(next("refused"), /may still be running/);
+  await rm((await record()).worktreeRoot, { recursive: true });
+  assert.equal((await next("again")).landing?.status, "landed");
+  assert.equal((await landedFiles(cwd)).length, 2);
+});
+
 test("#1332 a host stop before Git's exit was recorded refuses the folder until it is gone", async (t) => {
   const { cwd, wave, record, next } = await landedWave(t);
   const abort = new AbortController();

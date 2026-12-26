@@ -479,7 +479,7 @@ export async function discardIncompleteWorktree(capture: WaveCaptureResult, task
     await cleanupIncompleteWorktree(capture.repositoryPath, worktreeRoot);
     // Never create a worktree over leftovers.
     if (await fs.lstat(worktreeRoot).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT")) {
-      throw new Error(`The incomplete worktree ${worktreeRoot} could not be removed. Close anything that uses it, then continue again.`);
+      throw new Error(`The incomplete worktree ${worktreeRoot} could not be removed. Close anything that uses it, or delete it yourself, then continue again.`);
     }
   });
 }

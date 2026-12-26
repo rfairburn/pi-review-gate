@@ -20,6 +20,7 @@ import {
 import type { ReviewGateConfig } from "../src/config";
 import type { WaveWorkerTask } from "../src/execution/wave-worker";
 import { agentCatalog } from "./helpers";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 const execFileAsync = promisify(execFile);
 
@@ -484,10 +485,7 @@ test("an ordinary wave bounds concurrency, refills slots, integrates in declared
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
   const gateDir = await mkTmp("pi-wc-ordinary-gate-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
   const originalHead = await git(["rev-parse", "HEAD"], sourceDir);
   const originalIndex = await git(["ls-files", "--stage"], sourceDir);
 
@@ -615,10 +613,7 @@ test("an ordinary wave bounds concurrency, refills slots, integrates in declared
 test("abort mid-flight stops new starts, settles active workers, skips integration/landing", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   const taskIds = ["task-0", "task-1", "task-2"];
   const controller = new AbortController();
@@ -711,10 +706,7 @@ test("abort mid-flight stops new starts, settles active workers, skips integrati
 test("abort signal passed to workers prevents integration/landing", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   const controller = new AbortController();
   controller.abort();
@@ -746,10 +738,7 @@ test("abort signal passed to workers prevents integration/landing", async () => 
 test("reviewer milestones reach execution activity updates", async () => {
   const artifactDir = await mkTmp("pi-wc-review-progress-art-");
   const sourceDir = await mkTmp("pi-wc-review-progress-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
   const baseConfig = makeConfigWithWritingExecutor();
   const config: ReviewGateConfig = {
     ...baseConfig,
@@ -794,10 +783,7 @@ test("reviewer milestones reach execution activity updates", async () => {
 test("default all-or-nothing: failed worker blocks integration", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   // Use a failing executor for all tasks.
   try {
@@ -837,10 +823,7 @@ test("default all-or-nothing: failed worker blocks integration", async () => {
 test("fresh workers overflow through the ordered executor pool by per-model capacity", async () => {
   const artifactDir = await mkTmp("pi-wc-pool-art-");
   const sourceDir = await mkTmp("pi-wc-pool-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   const writer = (id: string) => ({
     id,
@@ -909,10 +892,7 @@ test("fresh workers overflow through the ordered executor pool by per-model capa
 test("no_changes contributes no commit and integration is no_changes", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   try {
     const result = await executeWave({
@@ -947,10 +927,7 @@ test("no_changes contributes no commit and integration is no_changes", async () 
 test("capture failure propagates as error, not silent abort", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   // Use an invalid waveId to trigger a capture error.
   await assert.rejects(
@@ -973,10 +950,7 @@ test("capture failure propagates as error, not silent abort", async () => {
 test("unstarted tasks are reported as cancelled, not no_changes", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   const controller = new AbortController();
 
@@ -1010,10 +984,7 @@ test("unstarted tasks are reported as cancelled, not no_changes", async () => {
 test("abort after integration skips landing", async () => {
   const artifactDir = await mkTmp("pi-wc-art-");
   const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   const controller = new AbortController();
   let integrationEmitted = false;
@@ -1059,10 +1030,7 @@ test("integration infrastructure error after worktree creation preserves worktre
   try {
     artifactDir = await mkTmp("pi-wc-integration-error-");
     sourceDir = await mkTmp("pi-wc-integration-error-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
     const config = makeConfigWithWritingExecutor();
     const result = await executeWave({
@@ -1105,10 +1073,7 @@ test("integration error before worktree creation omits worktree path via execute
   try {
     artifactDir = await mkTmp("pi-wc-integration-error-pre-");
     sourceDir = await mkTmp("pi-wc-integration-error-pre-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
     const config = makeConfigWithWritingExecutor();
     const result = await executeWave({
@@ -1141,10 +1106,7 @@ test("integration error before worktree creation omits worktree path via execute
 test("wave infrastructure retry draws jitter at zero base without waiting", async () => {
   const artifactDir = await mkTmp("pi-wc-zero-base-retry-");
   const sourceDir = await mkTmp("pi-wc-zero-base-retry-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
   const config = makeConfigWithWritingExecutor();
   config.execution!.retryPolicy = {
     maxRetries: 1,
@@ -1205,10 +1167,7 @@ test("capture consistency exhaustion throws WaveCaptureError with workspace_chan
   const { WaveCaptureError } = await import("../src/execution/wave-repository");
   const artifactDir = await mkTmp("pi-wc-capture-exhaust-");
   const sourceDir = await mkTmp("pi-wc-capture-exhaust-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   try {
     await assert.rejects(
@@ -1253,10 +1212,7 @@ test("in-flight manifest shows truthful statuses: queued/starting, not cancelled
   const artifactDir = await mkTmp("pi-wc-manifest-truth-");
   const sourceDir = await mkTmp("pi-wc-manifest-truth-src-");
   const gateDir = await mkTmp("pi-wc-manifest-truth-gate-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
   let waveRoot: string | undefined;
   const abortController = new AbortController();

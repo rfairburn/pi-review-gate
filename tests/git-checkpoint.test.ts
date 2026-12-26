@@ -29,6 +29,7 @@ import {
 } from "../src/git-checkpoint";
 import { compareReviewCheckpoints } from "../src/review-checkpoint";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 const execFileAsync = promisify(execFile);
 
@@ -189,11 +190,13 @@ after(async () => {
 /** Fresh repo with a committed README and a large clean file. */
 async function initRepo(): Promise<string> {
   const repo = await mkTmp();
-  await git(repo, "init", "-q");
-  await writeFile(join(repo, "README.md"), "# test\n");
-  await writeFile(join(repo, "large-clean.bin"), randomBytes(1024 * 1024));
-  await git(repo, "add", ".");
-  await git(repo, "commit", "-q", "-m", "initial");
+  await buildOrCopyRepository("initial", repo, async () => {
+    await git(repo, "init", "-q");
+    await writeFile(join(repo, "README.md"), "# test\n");
+    await writeFile(join(repo, "large-clean.bin"), randomBytes(1024 * 1024));
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-q", "-m", "initial");
+  });
   return repo;
 }
 

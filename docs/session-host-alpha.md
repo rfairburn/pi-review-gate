@@ -2430,6 +2430,14 @@ capabilities, the most an earlier owner accepts, offers this one through the
 protocol minor version instead, and uses it only when the owner acknowledges it.
 With an earlier owner or viewer the cards look and behave as before.
 
+`roster-callback-pause-v1` lets a paired card say `callbacks paused` for a
+conversation the user interrupted (see
+[native sidebar agents](native-sidebar-agents.md)). It needs
+`roster-callback-health-v1` and is offered the same way: by name when there is
+room, otherwise as the second flag of the minor version, beside recovery. An
+owner sends `paused` only to a viewer it acknowledged this for, and sends
+`degraded` with the same count to any other.
+
 ### Remote native create and provider names
 
 The paired roster channel uses `roster-native-v1` for native owner create and
@@ -4391,7 +4399,9 @@ schema marker `pi-review-gate.session-host.terminal-diagnostics.v1`:
   name, or exception text;
 - `diagnostic` records in the `callback-delivery` category for native subtask
   callbacks: when an episode of lost callback delivery starts
-  (`callback-degraded`) or ends (`callback-restored`), and when one task or
+  (`callback-degraded`) or ends (`callback-restored`), when callbacks pause
+  because the user interrupted a Codex conversation (`callback-paused`, reason
+  `user-interrupted`), and when one task or
   Watch event is not delivered (`callback-undelivered`) or has an uncertain
   outcome (`callback-uncertain`). They carry only time, session-row identifier,
   level, the fixed message identifier, the backend, a fixed reason code, the

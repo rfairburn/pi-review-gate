@@ -49,6 +49,7 @@ import {
   type RosterBridgeCreateRequestFrame,
   type RosterBridgeCreateResultFrame,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
   ROSTER_BRIDGE_RECOVER_CAPABILITY,
 } from "../src/session-host/network/roster-bridge-protocol";
 
@@ -207,6 +208,7 @@ test("create frames are an optional capability that is never offered by default"
       ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
       ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
       ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+      ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
       ROSTER_BRIDGE_RECOVER_CAPABILITY]);
   const decision = negotiateRosterBridgeHello({
     type: "hello",

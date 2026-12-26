@@ -350,6 +350,7 @@ import {
 	ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY,
 	ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY,
 	ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+	ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
 	ROSTER_BRIDGE_RECOVER_CAPABILITY,
 	ROSTER_BRIDGE_RENAME_CAPABILITY,
 	ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
@@ -4111,6 +4112,9 @@ class OwnedPeerCoordinator implements
 					// draws it on the card; an owner that never acknowledges it keeps sending
 					// the exact rows it sent before.
 					ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
+					// #1060: this side also draws that state's `paused`. An owner that never
+					// acknowledges it keeps sending a pause as `degraded`.
+					ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
 					// Destination workspace creation is offered because this side knows the
 					// optional request field. An owner acknowledges it only with its explicit
 					// declaration and beside a creation lane; otherwise this side never sends
@@ -4121,7 +4125,8 @@ class OwnedPeerCoordinator implements
 					// acknowledges it only with its own clone declaration and beside
 					// workspace creation. This is the last identifier that fits the legacy
 					// 16-capability hello bound together with the required one and Close, so
-					// the viewer offers recovery (#922) in the hello's minor instead.
+					// the viewer offers recovery (#922) and the callback pause (#1060) in the
+					// hello's minor instead.
 					ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
 					ROSTER_BRIDGE_RECOVER_CAPABILITY,
 					// The Review-settings lane is offered on its own for the same reason Rename
@@ -4849,7 +4854,8 @@ class OwnedPeerCoordinator implements
 		}
 		if (projection === null) {
 			// The connection exists but its metadata view is not current; it is never
-			// replaced by a fabricated empty roster, and nothing is retried here.
+			// replaced by a fabricated empty roster. This refresh reports failure
+			// rather than waiting; a later read-only roster request may be scheduled.
 			runtime.message = HOST_MESSAGE.metadataUnavailable;
 			this.#emit();
 			this.#scheduleRosterRecovery(runtime, destinationEpoch, viewer);

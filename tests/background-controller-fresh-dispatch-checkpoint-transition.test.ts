@@ -135,6 +135,9 @@ async function writeExecutor(dir: string, expected: string): Promise<string> {
 function reviewedConfig(script: string): ReviewGateConfig {
   return normalizeConfig({
     enabled: true,
+    // The default five seconds has its own tests; a busy machine would only skip
+    // the advances asserted here.
+    reviewCaptureTimeoutMs: 60_000,
     review: {
       activeReviewers: [{ source: "external", id: "passing" }],
       reviewLandedChanges: true,

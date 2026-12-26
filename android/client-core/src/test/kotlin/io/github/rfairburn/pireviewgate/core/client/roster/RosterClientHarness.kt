@@ -34,6 +34,7 @@ internal class RosterClientHarness(
         RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY,
         RosterWire.CLONE_WORKSPACE_CAPABILITY,
         RosterWire.CALLBACK_HEALTH_CAPABILITY,
+        RosterWire.CALLBACK_PAUSE_CAPABILITY,
     ),
     hostId: String = "host-1",
 ) {

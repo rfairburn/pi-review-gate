@@ -1977,6 +1977,11 @@
         ] }
       ]
     },
+    "tests/session-host-native-callback-pause.test.ts": {
+      "triage": "a",
+      "reason": "Every case runs natively: the pause tracker, card, roster and diagnostics cases, and the isolated Codex fixture, whose real manager, relay and callback transport use authenticated IPv4 loopback with a synthetic app-server, PTY and managed owner.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
     "tests/session-host-native-candidate-copy.test.ts": {
       "triage": "a",
       "reason": "Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. The linked-source-ancestor and linked-destination cases plant their directory links with the shared directory-link helper — real junctions on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the copier's refusal of a linked intermediate source ancestor above a real final directory, and of a linked destination root or ancestor without following it, is proven with genuine directory links. The Unicode-permission and existing-leaf-collision cases make the fixture genuinely read-only on win32, independently observe the actual 0444 mode on the pre-copy source and the pre-existing destination, and prove the copied and refused leaves carry exactly that observed mode and the exact bytes with the EEXIST refusal; the file keeps its exact 0751 and 0600 POSIX assertions and makes no ACL claim. The replaced-destination-ancestor case keeps its swap inside the write on POSIX; on win32, where a directory rename is refused while a file inside it has an open handle, the seam performs the real write, closes each real descriptor exactly once, and moves the established ancestor aside and plants a different real directory at the original path only after that written descriptor's close succeeds, still inside tree staging and before the next ancestor verification, with the exact refusal, retained payload, and no publication into the replacement. Only these five titles are scheduled; the file's other cases stay in the Linux full suite.",
@@ -2005,7 +2010,7 @@
     },
     "tests/session-host-native-claude-acquisition.test.ts": {
       "triage": "a",
-      "reason": "The six transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement, and draining the accepted prompt's recorded monitoring reads — whose settled, gap-free commit proves the original file's identity was accepted — so the single rename onto the now-unheld path cannot collide with them. The two local-command cases check that a command's rows are carried across reads by that same file identity, and that genuine work after them still counts. The cases #790 added or changed run too; the others still run in the Linux full suite.",
+      "reason": "The six transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement, and draining the accepted prompt's recorded monitoring reads — whose settled, gap-free commit proves the original file's identity was accepted — so the single rename onto the now-unheld path cannot collide with them. The two local-command cases check that a command's rows are carried across reads by that same file identity, and that genuine work after them still counts. The running-work case checks that work already counted survives each way a session changes its transcript, and that its end is read from the new file. The cases #790 added or changed run too; the others still run in the Linux full suite.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -2017,6 +2022,7 @@
             "^title: a Stop whose barrier sizes a replaced file arms no title read of that replacement$",
             "^replacing the bound transcript file is a gap, not a witness$",
             "^a transcript written just after a read missed it is read without another change$",
+            "^running work survives /clear, /resume, compaction, and a new transcript$",
             "^a completion recorded while a new conversation is checked still settles its job$",
             "^an agent start with no usable id still reads a transcript that just appeared$",
             "^local command: /clear after a turn is idle whenever its own rows arrive \\(#1251\\)$",
@@ -2037,6 +2043,7 @@
         "title: a Stop's queued title rerun never adopts a transcript that replaced the file it was armed for",
         "title: a Stop whose barrier sizes a replaced file arms no title read of that replacement",
         "replacing the bound transcript file is a gap, not a witness",
+        "running work survives /clear, /resume, compaction, and a new transcript",
         "local command: changing /effort at the prompt keeps idle, input, and counts (#1251)",
         "local command: genuine work after /effort still withdraws idle (#1251)"
       ]
@@ -3306,7 +3313,7 @@
     "tests/session-host-peer-routing.test.ts": {
       "triage": "a",
       "via": "tests/session-host-network-peer-state-fixtures.ts",
-      "reason": "Six bounded cases run on Windows. The routing toggle case (#833), and only it, takes the shared recording protection policy, which on Windows performs every mandatory protection operation through the genuine createPeerStatePermissionPolicy() before recording a call or injecting the test's refusal, and stays the existing real POSIX policy elsewhere. Its old class (c) entry described the POSIX fixture policy this file no longer imports, which throws at construction wherever no POSIX owner exists, so no case here that injects it could have run natively before. That case proves the three #788 routing toggles default Off, round-trip independently through their commands, and persist across coordinator reopens, including the mixed state after one toggle turns Off, reading back through the real protected settings document under genuine native protection. Its workflow filter spells the number sign as \\x23, which the anchored pattern resolves back to the literal number sign in the title. Five more anchored titles (#1284) use real loopback TLS coordinators to prove that a roster which goes stale on an open stream recovers, and that withdrawal or a refused grant ends the retries; they check only object types, not Windows protection. Exactly these six anchored titles are scheduled; the rest of this file stays in the Linux full suite.",
+      "reason": "Seven bounded cases run on Windows. The routing toggle case (#833), and only it, takes the shared recording protection policy, which on Windows performs every mandatory protection operation through the genuine createPeerStatePermissionPolicy() before recording a call or injecting the test's refusal, and stays the existing real POSIX policy elsewhere. Its old class (c) entry described the POSIX fixture policy this file no longer imports, which throws at construction wherever no POSIX owner exists, so no case here that injects it could have run natively before. That case proves the three #788 routing toggles default Off, round-trip independently through their commands, and persist across coordinator reopens, including the mixed state after one toggle turns Off, reading back through the real protected settings document under genuine native protection. Its workflow filter spells the number sign as \\x23, which the anchored pattern resolves back to the literal number sign in the title. Five more anchored titles (#1284) use real loopback TLS coordinators to prove that a roster which goes stale on an open stream recovers, and that withdrawal or a refused grant ends the retries. One more (#1060) proves over the same transport that a callback pause reads as paused on a direct and on a relayed card. These six check only object types, not Windows protection. Exactly these seven anchored titles are scheduled; the rest of this file stays in the Linux full suite.",
       "invocations": [
         {
           "job": "ci.yml#windows-launcher",
@@ -3316,7 +3323,8 @@
             "^relayed rosters recover when only the unadvertised link of the relay reconnects$",
             "^a relayed roster replacement with no hello answer is retried and then recovers$",
             "^a waiting relayed roster retry ends when the relay withdraws the host$",
-            "^a direct roster that goes stale on an open connection recovers unless access was refused$"
+            "^a direct roster that goes stale on an open connection recovers unless access was refused$",
+            "^a callback pause reads as paused on a remote card and on a relayed card, and an outage as down$"
           ]
         }
       ],
@@ -3326,7 +3334,8 @@
         "relayed rosters recover when only the unadvertised link of the relay reconnects",
         "a relayed roster replacement with no hello answer is retried and then recovers",
         "a waiting relayed roster retry ends when the relay withdraws the host",
-        "a direct roster that goes stale on an open connection recovers unless access was refused"
+        "a direct roster that goes stale on an open connection recovers unless access was refused",
+        "a callback pause reads as paused on a remote card and on a relayed card, and an outage as down"
       ]
     },
     "tests/session-host-peer-state-permissions-windows-native.test.ts": {

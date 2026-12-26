@@ -389,6 +389,9 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       // #911: the same retained binder's server input fence for this relay
       // generation's bound root; never published.
       callbackServerInput: () => this.#facts.callbackServerInput(),
+      // #1060: whether the current stop is the user's own interrupt; diagnostics only.
+      callbackUserInterrupt: () => this.#facts.callbackUserInterrupt(),
+      onCallbackStopCleared: (listener: () => void) => this.#facts.onCallbackStopCleared(listener),
     });
     this.#abortSignal = signal;
 

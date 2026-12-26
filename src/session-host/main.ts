@@ -267,6 +267,7 @@ import {
   NATIVE_MANAGED_HOST_LANE_SUPPORTED_PLATFORMS,
   type NativeManagedHostLane,
 } from "./native-managed-host-lane";
+import { nativeCallbackDeliveryStateOf } from "./native-callback-delivery-health";
 import { loadReviewSettingsChoices, loadValidatedPiSdkModule } from "./review-settings-catalog";
 import { CLAUDE_INBOX_PROVABLE_PLATFORMS } from "./native-claude-inbox-delivery";
 import { WINDOWS_CLAUDE_CALLBACK_PLATFORM } from "./native-windows-claude-host-composition";
@@ -1811,7 +1812,7 @@ function toSidebarItem(view: NativeInstanceView): SidebarItem {
     // The row's own declared applicability, carried only when the row declared
     // something. This host never declares a category unreportable on a row's behalf.
     ...(view.statusSupport === undefined ? {} : { statusSupport: view.statusSupport }),
-    // #822: the row's degraded callback-delivery state, only while degraded.
+    // #822: the row's callback-delivery state, only while degraded or paused.
     ...(view.callbackDelivery === undefined ? {} : { callbackDelivery: view.callbackDelivery }),
     activity: view.activity,
     nativeSession,
@@ -7388,6 +7389,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
    */
   function noteManagerChanged(id: string | undefined): void {
     if (id !== undefined) {
+      // #1060: a continued conversation clears its own callback line without
+      // waiting for its next managed tool call. This only reads; it sends nothing.
+      nativeManagedLane?.recheckCallbackDelivery?.(id);
       messaging.changed(id);
       const waiters = rowReadinessWaiters.get(id);
       if (waiters !== undefined) {
@@ -12109,10 +12113,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
             // The human sees the episode on the row's own session card (and on
             // every viewer that negotiated it); counts are the episode's own.
             // Uncertain sends and stale-run events change nothing on the card.
-            let state: { readonly state: "degraded"; readonly undelivered: number } | undefined | null = null;
-            if (report.kind === "degraded") state = { state: "degraded", undelivered: 0 };
-            else if (report.kind === "undelivered" && report.episode) state = { state: "degraded", undelivered: report.undelivered };
-            else if (report.kind === "restored") state = undefined;
+            const state = nativeCallbackDeliveryStateOf(report);
             if (state === null || shutdownRequested) return;
             try {
               const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "setNativeCallbackDelivery">>) | undefined;

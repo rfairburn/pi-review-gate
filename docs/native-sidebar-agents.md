@@ -1561,7 +1561,9 @@ that callback delivery is degraded, when it stopped, its reason code, and how
 many events were missed. A later send that reaches the conversation ends the
 episode. A sender that was missing and is current again also ends it, unless a
 send from a current sender failed during the episode: a current sender alone
-never proves that a failed transport recovered. The card line then clears, and
+never proves that a failed transport recovered. For Claude Code and Codex alike,
+the host checks for a returned sender whenever the row changes as well as at each
+managed tool call, so the line can clear without one. The card line then clears, and
 the next tool result says once how many events were missed. Misses from
 earlier outages that the model has not yet been told about are labelled
 separately, with either that outage's own window or the range covering several
@@ -1576,6 +1578,35 @@ reason code in the private
 [diagnostics log](session-host-alpha.md#terminal-parser-diagnostics). `SessionHosts` and
 `SessionSpawn` return direct results only; a successful spawn confirms launch,
 not completion of the child's prompt.
+
+Pressing Esc in a managed Codex conversation is not an outage. The host never
+wakes a conversation you stopped, so outcomes and Watch checkpoints that arrive
+after the interrupt are not delivered. When the host saw your own interrupt
+request and nothing else is wrong, the card says `callbacks paused`, then
+`callbacks paused · N missed`, in the same quiet color as an idle status instead
+of red. The line appears with the first missed event, or when a managed tool
+call finds the conversation stopped. It clears as soon as the host sees your next
+prompt start a turn, without waiting for a tool call. The next managed or session
+tool result then says once how many events were missed. Nothing is replayed:
+ask the conversation to run `SubtasksInspect` to see results that finished while
+it was stopped. The tasks themselves are not affected by the interrupt.
+
+Every other cause stays `callbacks down`: a lost connection, a failed send, or a
+stop the host cannot attribute to you, such as a turn that ended as interrupted
+or failed without your request, or an interrupt followed by a reconnect. If you
+press Esc just as a result is being sent and Codex itself refuses it, that also
+counts as a failed send. A pause changes to `callbacks down`, keeping its count,
+when the next missed event or managed tool call finds another cause, so a
+connection lost while the conversation is stopped can still read as paused until
+then. An outage never changes to a pause. Claude Code gives the host no such proof, so
+its rows never show a pause.
+
+A paired host's sidebar and the Android client show the same words, directly or
+through a relay, and Android's `Callback delivery` fact says `paused` too. Both
+the host that runs the conversation and the one viewing it need a version that
+knows the paused state. If either is older, that viewer shows a pause as
+`callbacks down` with the same count, or without the line if it is too old to
+show callback state at all. The relay's own version doesn't matter.
 
 Managed top-level Claude Code and Codex sessions can use `SessionPeers` and
 `SessionSend` for [live messages between sessions](session-host-alpha.md#live-messages-between-sessions).

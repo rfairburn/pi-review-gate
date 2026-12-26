@@ -316,6 +316,17 @@ class RosterMetadataRowTest {
     }
 
     @Test
+    fun `decodes and round-trips the paused callback-delivery state exactly`() {
+        val text = RosterFixtures.degradedRowJson().replace("\"degraded\"", "\"paused\"")
+        val row = assertNotNull(parse(text))
+        assertEquals(RemoteCallbackDelivery(RemoteCallbackDeliveryState.PAUSED, 3L), row.callbackDelivery)
+        assertEquals(text, RosterMetadataRow.encode(row))
+        for (value in listOf("""{"state":"Paused","undelivered":0}""", """{"state":"paused"}""")) {
+            assertRowRefused(rowWith(""""callbackDelivery":$value"""))
+        }
+    }
+
+    @Test
     fun `an absent callback-delivery key is the normal row and is never written`() {
         val row = assertNotNull(parse(RosterFixtures.rowJson()))
         assertNull(row.callbackDelivery)

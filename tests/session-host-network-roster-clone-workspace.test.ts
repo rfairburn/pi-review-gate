@@ -40,6 +40,7 @@ import {
   ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES,
   ROSTER_BRIDGE_MAJOR,
   ROSTER_BRIDGE_NATIVE_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
   ROSTER_BRIDGE_RECOVER_CAPABILITY,
   ROSTER_BRIDGE_REQUIRED_CAPABILITY,
   ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
@@ -80,9 +81,11 @@ test("roster-clone-workspace-v1 is the one new known capability and the full off
   assert.ok(ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES.includes(ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY));
   assert.equal(new Set(ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES).size, ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES.length);
   // Required + every optional identifier a full hello names is exactly the unchanged
-  // legacy bound; recovery (#922) is why a full hello offers that one by its minor.
+  // legacy bound; that is why a full hello offers recovery (#922) and the callback
+  // pause (#1060) by its minor.
   const everything = [ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES]
-    .filter((capability) => capability !== ROSTER_BRIDGE_RECOVER_CAPABILITY);
+    .filter((capability) => capability !== ROSTER_BRIDGE_RECOVER_CAPABILITY
+      && capability !== ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY);
   assert.equal(DEFAULT_ROSTER_BRIDGE_BOUNDS.maxCapabilities, 16, "the legacy bound itself is not raised");
   assert.equal(everything.length, DEFAULT_ROSTER_BRIDGE_BOUNDS.maxCapabilities, "the whole offer budget is used, not exceeded");
   const hello = { type: "hello", service: ROSTER_BRIDGE_SERVICE, major: ROSTER_BRIDGE_MAJOR, minor: 0, capabilities: everything } as const;

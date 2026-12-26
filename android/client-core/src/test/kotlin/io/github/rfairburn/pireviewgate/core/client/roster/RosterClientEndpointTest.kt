@@ -202,6 +202,46 @@ internal class RosterClientEndpointTest {
     }
 
     @Test
+    fun `an owner that acknowledges the callback pause publishes paused and then degraded`() {
+        val harness = RosterClientHarness(offeredCapabilities = ClientRuntimeConfig.DEFAULT_ROSTER_CAPABILITIES)
+        harness.start()
+        val hello = harness.sends.single().frame as RosterFrame.Hello
+        assertTrue(hello.capabilities.contains(RosterWire.CALLBACK_PAUSE_CAPABILITY))
+        // An earlier owner refuses a hello that names more than 16 capabilities.
+        assertTrue(hello.capabilities.size <= 16, "hello names ${hello.capabilities.size} capabilities")
+        harness.acknowledgeHandshake(CALLBACK_HEALTH_ACK + RosterWire.CALLBACK_PAUSE_CAPABILITY)
+        assertTrue(harness.endpoint.state().supportsCallbackPause)
+        harness.push(harness.endpoint.subscribe())
+
+        val paused = RemoteCallbackDelivery(RemoteCallbackDeliveryState.PAUSED, 2L)
+        harness.publishSnapshot(revision = 1L, rows = listOf(degraded("row-1", 0L).copy(callbackDelivery = paused)))
+        assertEquals(paused, harness.endpoint.state().projection.rows.single().callbackDelivery)
+        harness.publishSnapshot(revision = 2L, rows = listOf(degraded("row-1", 3L)))
+        assertEquals(
+            RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, 3L),
+            harness.endpoint.state().projection.rows.single().callbackDelivery,
+        )
+        assertEquals(0, harness.closeChannelCount)
+    }
+
+    @Test
+    fun `paused on a channel that agreed only to callback health fails the page`() {
+        val harness = RosterClientHarness()
+        harness.start()
+        harness.acknowledgeHandshake(CALLBACK_HEALTH_ACK)
+        assertFalse(harness.endpoint.state().supportsCallbackPause)
+        harness.push(harness.endpoint.subscribe())
+        val subscription = harness.subscriptionId()
+        harness.deliver(RosterFrame.SnapshotBegin(subscription, "t-1", RosterClientHarness.RUN_ID, 1L, 1L, 1L))
+        val paused = RemoteCallbackDelivery(RemoteCallbackDeliveryState.PAUSED, 2L)
+        harness.deliver(
+            RosterFrame.SnapshotPage(subscription, "t-1", 0L, listOf(degraded("row-1", 0L).copy(callbackDelivery = paused))),
+        )
+        assertEquals(1, harness.closeChannelCount)
+        assertEquals(emptyList(), harness.endpoint.state().projection.rows)
+    }
+
+    @Test
     fun `a legacy owner that never acknowledges callback health keeps working with normal rows`() {
         val harness = RosterClientHarness()
         val hello = run {

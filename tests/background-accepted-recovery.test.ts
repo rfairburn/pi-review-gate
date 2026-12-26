@@ -12,6 +12,7 @@ import { inspectOperation } from "../src/execution/operation-actions";
 import { readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
 import { createState } from "../src/state";
 import type { ExecutionAssociationsSnapshot } from "../src/session-state";
+import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 const exec = promisify(execFile);
 const git = async (root: string, ...args: string[]) => (await exec("git", args, { cwd: root })).stdout.trim();
@@ -28,15 +29,17 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 
 async function fixture() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "accepted-recovery-")));
-  await git(root, "init", "-q");
-  // The handoff asserts exact LF file bytes; pin this disposable repo
-  // locally instead of inheriting host Git defaults.
-  await git(root, "config", "--local", "core.autocrlf", "false");
-  await git(root, "config", "user.email", "test@example.com");
-  await git(root, "config", "user.name", "Test");
-  await writeFile(join(root, "base.txt"), "base\n");
-  await git(root, "add", "base.txt");
-  await git(root, "commit", "-qm", "base");
+  await buildOrCopyRepository("base", root, async () => {
+    await git(root, "init", "-q");
+    // The handoff asserts exact LF file bytes; pin this disposable repo
+    // locally instead of inheriting host Git defaults.
+    await git(root, "config", "--local", "core.autocrlf", "false");
+    await git(root, "config", "user.email", "test@example.com");
+    await git(root, "config", "user.name", "Test");
+    await writeFile(join(root, "base.txt"), "base\n");
+    await git(root, "add", "base.txt");
+    await git(root, "commit", "-qm", "base");
+  });
   const head = await git(root, "rev-parse", "HEAD");
   const calls = join(root, "calls.txt");
   const script = [

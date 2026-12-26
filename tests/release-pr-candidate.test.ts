@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { loadReleaseModule, projectRoot } from "./helpers/release-scripts";
+import { loadReleaseModule, projectRoot, reuseGitObjectAnswers, withEveryGitCall } from "./helpers/release-scripts";
 import type { ChangelogModule } from "./helpers/release-scripts";
 import type { FileSpec } from "./helpers/release-fragments-repo";
 import {
@@ -42,6 +42,7 @@ interface Writer {
   write(chunk: string): boolean;
 }
 
+reuseGitObjectAnswers();
 const prc = loadReleaseModule<{
   runPullRequestCheck(options: {
     env: Record<string, string | undefined>;
@@ -738,7 +739,7 @@ test("the release bot's exact backport passes only with verified immutable fold 
     const { record, manifestBytes } = publishedRelease(root, release);
 
     const fetchImpl = provenanceFetch(release, record, manifestBytes);
-    const ok = await runCheck(root, botEvent(base, head), { token: "t", fetchImpl });
+    const ok = await withEveryGitCall(() => runCheck(root, botEvent(base, head), { token: "t", fetchImpl }));
     assert.equal(ok.status, 0, ok.stderr);
     assert.match(ok.stdout, /release bot backport of published b5 .* with verified fold provenance validated as the exact whole-tree backport of the verified base/);
     assert.ok(fetchImpl.calls.every((c) => c.method === "GET"), "read-only");

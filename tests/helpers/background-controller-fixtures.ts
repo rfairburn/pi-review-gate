@@ -20,6 +20,7 @@ import {
 import { normalizeConfig } from "../../src/config";
 import { transitionTaskState } from "../../src/execution/task-state";
 import { createState } from "../../src/state";
+import { buildOrCopyRepository } from "./repository-copies";
 
 const execFileAsync = promisify(execFile);
 
@@ -30,17 +31,19 @@ export async function initGitRepo(
   root: string,
   entries: Record<string, string> = { "base.txt": "base\n" },
 ): Promise<void> {
-  await execFileAsync("git", ["init", "-q"], { cwd: root });
-  await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: root });
-  await execFileAsync("git", ["config", "user.name", "Test"], { cwd: root });
-  const names = Object.keys(entries);
-  for (const [name, content] of Object.entries(entries)) {
-    await writeFile(join(root, name), content, "utf8");
-  }
-  if (names.length > 0) {
-    await execFileAsync("git", ["add", ...names], { cwd: root });
-    await execFileAsync("git", ["commit", "-qm", "base"], { cwd: root });
-  }
+  await buildOrCopyRepository(`base ${JSON.stringify(entries)}`, root, async () => {
+    await execFileAsync("git", ["init", "-q"], { cwd: root });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: root });
+    await execFileAsync("git", ["config", "user.name", "Test"], { cwd: root });
+    const names = Object.keys(entries);
+    for (const [name, content] of Object.entries(entries)) {
+      await writeFile(join(root, name), content, "utf8");
+    }
+    if (names.length > 0) {
+      await execFileAsync("git", ["add", ...names], { cwd: root });
+      await execFileAsync("git", ["commit", "-qm", "base"], { cwd: root });
+    }
+  });
 }
 
 /** `initGitRepo` for fixtures that assert the exact bytes a landing wrote.
@@ -54,9 +57,11 @@ export async function initExecutorFixtureRepo(
   root: string,
   entries: Record<string, string> = { "base.txt": "base\n" },
 ): Promise<void> {
-  await initGitRepo(root, entries);
-  // These fixtures assert the landed LF bytes, not Git's EOL conversion.
-  await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
+  await buildOrCopyRepository(`executor ${JSON.stringify(entries)}`, root, async () => {
+    await initGitRepo(root, entries);
+    // These fixtures assert the landed LF bytes, not Git's EOL conversion.
+    await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
+  });
 }
 
 export async function setupInterruptedMergeTask(

@@ -22,6 +22,7 @@ import {
   CandidateCommit,
 } from "../src/execution/wave-commits";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 const execFileAsync = promisify(execFile);
 
@@ -60,11 +61,7 @@ async function setupCapture(
   extraSetup?: (dir: string) => Promise<void>,
 ): Promise<{ sourceDir: string; capture: WaveCaptureResult }> {
   const sourceDir = await mkTmp("pi-wc-src-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-  await writeFile(join(sourceDir, "app.js"), "console.log('hi');\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+  await createCommittedRepository(sourceDir, { "readme.md": "# hello\n", "app.js": "console.log('hi');\n" });
   if (extraSetup) {
     await extraSetup(sourceDir);
   }
@@ -336,11 +333,7 @@ test("wave-commits — ignored files are excluded from candidate", async () => {
   const artifactDir = await mkTmp("pi-wc-ignored-");
   try {
     const sourceDir = await mkTmp("pi-wc-ignored-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-    await writeFile(join(sourceDir, ".gitignore"), "*.log\ndist/\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "# hello\n", ".gitignore": "*.log\ndist/\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,
@@ -439,10 +432,7 @@ test("wave-commits — foreign worktree is refused before destructive reset", as
 
     // Create a completely separate repo.
     const foreignDir = await mkTmp("pi-wc-foreign-repo-");
-    await git(["init", "--quiet"], foreignDir);
-    await writeFile(join(foreignDir, "foreign.txt"), "foreign\n", "utf8");
-    await git(["add", "."], foreignDir);
-    await git(["commit", "--quiet", "-m", "foreign init"], foreignDir);
+    await createCommittedRepository(foreignDir, { "foreign.txt": "foreign\n" }, "foreign init");
 
     // Attempting to normalize the foreign repo should fail.
     // It may be refused for not being detached HEAD or for wrong common dir.
@@ -470,10 +460,7 @@ test("wave-commits — nested foreign repo under wave root is refused", async ()
 
     // Create a temporary source repo to populate the foreign bare repo.
     const tempSource = await mkTmp("pi-wc-nested-foreign-src-");
-    await git(["init", "--quiet"], tempSource);
-    await writeFile(join(tempSource, "foreign.txt"), "foreign\n", "utf8");
-    await git(["add", "."], tempSource);
-    await git(["commit", "--quiet", "-m", "foreign init"], tempSource);
+    await createCommittedRepository(tempSource, { "foreign.txt": "foreign\n" }, "foreign init");
 
     // Create a foreign bare repo nested under the wave root.
     const nestedForeignRepo = join(capture.waveRoot, "foreign-repo.git");
@@ -523,10 +510,7 @@ test("wave-commits — wrong-base worktree is refused", async () => {
 
     // Create a different capture (different base).
     const otherSourceDir = await mkTmp("pi-wc-wrong-base-src-");
-    await git(["init", "--quiet"], otherSourceDir);
-    await writeFile(join(otherSourceDir, "other.txt"), "other\n", "utf8");
-    await git(["add", "."], otherSourceDir);
-    await git(["commit", "--quiet", "-m", "other init"], otherSourceDir);
+    await createCommittedRepository(otherSourceDir, { "other.txt": "other\n" }, "other init");
 
     const otherCapture = await captureWaveBase({
       cwd: otherSourceDir,
@@ -970,10 +954,7 @@ test("wave-commits — validates staged symlink blob, not worktree symlink", asy
   const outsideDir = await mkTmp("pi-wc-sym-blob-outside-");
   try {
     const sourceDir = await mkTmp("pi-wc-sym-blob-src-");
-    await git(["init", "--quiet"], sourceDir);
-    await writeFile(join(sourceDir, "readme.md"), "# hello\n", "utf8");
-    await git(["add", "."], sourceDir);
-    await git(["commit", "--quiet", "-m", "init"], sourceDir);
+    await createCommittedRepository(sourceDir, { "readme.md": "# hello\n" });
 
     const capture = await captureWaveBase({
       cwd: sourceDir,

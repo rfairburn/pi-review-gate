@@ -32,6 +32,7 @@ import {
 import { isActiveTaskState } from "../src/execution/task-state";
 import { createState } from "../src/state";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { createCommittedRepository } from "./helpers/repository-copies";
 
 const execFileAsync = promisify(execFile);
 
@@ -80,10 +81,7 @@ async function setupTarget(
   extraSetup?: (dir: string) => Promise<void>,
 ): Promise<{ sourceDir: string; capture: WaveCaptureResult }> {
   const sourceDir = await mkTmp("pi-salvage-target-");
-  await git(["init", "--quiet"], sourceDir);
-  await writeFile(join(sourceDir, "base.txt"), "base\n", "utf8");
-  await git(["add", "."], sourceDir);
-  await git(["commit", "--quiet", "-m", "base"], sourceDir);
+  await createCommittedRepository(sourceDir, { "base.txt": "base\n" }, "base");
   if (extraSetup) await extraSetup(sourceDir);
   const capture = await captureWaveBase({
     cwd: sourceDir,

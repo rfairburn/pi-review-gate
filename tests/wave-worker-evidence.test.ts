@@ -20,6 +20,7 @@ import { MAX_OBSERVED_TOOL_EVENTS, recordObservedToolEventEvidence } from "../sr
 import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
 import { collectPausedReviewExchange, runReview } from "../src/review";
 import { renderSubtaskEventCollapsed, setPiTuiHost } from "../src/message-expansion";
+import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 const captureModule = require("../src/capture") as typeof import("../src/capture");
 const factory = require("../src/execution/adapters/factory") as typeof import("../src/execution/adapters/factory");
@@ -70,8 +71,10 @@ async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "wave-evidence-"));
   try {
     const source = join(root, "source"); await mkdir(source);
-    await git(source, "init", "-q"); await writeFile(join(source, "SCRIPT"), "before\n");
-    await git(source, "add", "."); await git(source, "commit", "-qm", "fixture");
+    await buildOrCopyRepository("source", source, async () => {
+      await git(source, "init", "-q"); await writeFile(join(source, "SCRIPT"), "before\n");
+      await git(source, "add", "."); await git(source, "commit", "-qm", "fixture");
+    });
     const capture = await captureWaveBase({ cwd: source, waveId: "evidence-wave", artifactDir: root, maxSnapshotBytes: 1_000_000 });
     const worktree = await createWorkerWorktree(capture, "observed");
     return { root, source, capture, worktree, artifactDir: join(capture.waveRoot, "artifacts", "observed") };

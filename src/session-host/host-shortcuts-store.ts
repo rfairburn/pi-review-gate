@@ -242,6 +242,18 @@ interface LegacyMigrationSnapshot {
   readonly snapshot: FileSnapshot;
 }
 
+/** A shadowed file contributes no settings. Only retire it if it is a valid
+ * legacy configuration and is still the same file after publication. */
+function shadowedLegacy(stateDir: string): LegacyMigrationSnapshot | undefined {
+  const path = join(stateDir, HOST_LEGACY_SHORTCUTS_FILENAME);
+  try {
+    const result = readExistingFileSnapshot(path);
+    if (result.status !== "loaded") return;
+    parseHostShortcutConfig(JSON.parse(result.snapshot.bytes.toString("utf8")));
+    return { path, snapshot: result.snapshot };
+  } catch { return; }
+}
+
 function removeMigratedLegacy(
   migration: LegacyMigrationSnapshot,
   stateDir: string,
@@ -374,5 +386,5 @@ function saveSettings(stateDir: string, stateStats: BigIntStats, update: HostSho
   }
   const document = { ...DEFAULT_HOST_SHORTCUTS, ...existing.document, ...update };
   publishHostSettings(stateDir, stateStats, join(stateDir, HOST_SETTINGS_FILENAME),
-    existing.destination, document, existing.legacyMigration);
+    existing.destination, document, existing.destination ? shadowedLegacy(stateDir) : existing.legacyMigration);
 }

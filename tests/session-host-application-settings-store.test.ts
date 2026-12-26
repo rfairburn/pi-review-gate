@@ -456,7 +456,7 @@ test("environment logging overrides are never persisted by shortcut or logging s
   }
 });
 
-test("both files present: canonical data wins across reads and saves while the legacy file stays untouched", () => {
+test("both files present: canonical data wins and either save retires validated legacy settings", () => {
   const agentDir = newAgentDir();
   const legacyBody = writeStored(agentDir, legacyPath(agentDir), {
     version: 1,
@@ -470,6 +470,8 @@ test("both files present: canonical data wins across reads and saves while the l
     logging: { level: "info", fileMiB: 10, files: 5 },
   });
 
+  assert.equal(readHostShortcutConfig(agentDir).status, "loaded");
+  assert.equal(readFileSync(legacyPath(agentDir), "utf8"), legacyBody);
   writeHostLoggingConfig(agentDir, { level: "debug", fileMiB: 2, files: 2 });
   assert.deepEqual(readStoredJson(settingsPath(agentDir)), {
     version: 1,
@@ -477,8 +479,8 @@ test("both files present: canonical data wins across reads and saves while the l
     returnToMain: "f9",
     logging: { level: "debug", fileMiB: 2, files: 2 },
   });
-  assert.equal(readFileSync(legacyPath(agentDir), "utf8"), legacyBody);
-
+  assert.equal(existsSync(legacyPath(agentDir)), false);
+  writeStored(agentDir, legacyPath(agentDir), legacyBody);
   writeHostShortcutConfig(agentDir, { toggle: "f6", returnToMain: "f7" });
   assert.deepEqual(readStoredJson(settingsPath(agentDir)), {
     version: 1,
@@ -486,8 +488,18 @@ test("both files present: canonical data wins across reads and saves while the l
     returnToMain: "f7",
     logging: { level: "debug", fileMiB: 2, files: 2 },
   });
-  assert.equal(readFileSync(legacyPath(agentDir), "utf8"), legacyBody);
+  assert.equal(existsSync(legacyPath(agentDir)), false);
   assertNoTemporaryEntries(agentDir);
+});
+
+test("a canonical save never retires an invalid shadowed legacy file", () => {
+  const agentDir = newAgentDir();
+  writeStored(agentDir, settingsPath(agentDir), { version: 1, toggle: "f8", returnToMain: "f9" });
+  for (const raw of ["{broken", { version: 1, toggle: "f8", returnToMain: "f8" }, { version: 1, unrelated: true }]) {
+    const body = writeStored(agentDir, legacyPath(agentDir), raw);
+    writeHostLoggingConfig(agentDir, { level: "debug", fileMiB: 2, files: 2 });
+    assert.equal(readFileSync(legacyPath(agentDir), "utf8"), body);
+  }
 });
 
 test("malformed or schema-invalid canonical settings are refused and preserved even when a valid legacy file exists", () => {

@@ -66,9 +66,13 @@ test("Settings lists Logging last, and only when logging settings are supplied",
   assert.doesNotMatch(without.text(), /Logging/);
   without.controller.openLoggingSettings("unused");
   assert.doesNotMatch(without.text(), /Logging|unused/);
+  const unavailable = open({ settingsAvailable: false });
+  unavailable.controller.openLoggingSettings("unavailable");
+  assert.equal(unavailable.controller.focus, "sidebar");
+  assert.deepEqual(unavailable.saves(), []);
 
-  const alone = open({ settingsAvailable: false });
-  openEditor(alone);
+  unavailable.send(DOWN, ENTER);
+  assert.doesNotMatch(unavailable.text(), /Logging/);
 });
 
 test("editing all three fields saves one validated value and shows it on the next open", () => {

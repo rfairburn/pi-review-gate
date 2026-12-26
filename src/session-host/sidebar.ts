@@ -5543,7 +5543,7 @@ export class SidebarController {
     this.returnToMainLabel = toggleDisplayName(this.returnToMainKey);
     this.legacyToggleOverride = options.legacyToggleOverride === true;
     this.settingsAvailable = options.settingsAvailable ?? false;
-    this.loggingSettings = options.logging;
+    this.loggingSettings = this.settingsAvailable ? options.logging : undefined;
     this.loggingOverrides = options.loggingOverrides ?? {};
     this.themeId = options.theme === undefined ? DEFAULT_SIDEBAR_THEME : parseSidebarThemeId(options.theme);
     this.palette = sidebarPaletteFor(this.themeId);
@@ -15842,9 +15842,10 @@ export class SidebarController {
    * values; it stays in the editor until a save succeeds. Escape returns to the
    * roster. Does nothing when no logging settings were supplied.
    */
-  openLoggingSettings(warning?: string): void {
+  openLoggingSettings(warning?: string, shortcutWarning?: string): void {
     if (this.loggingSettings === undefined) return;
     if (warning !== undefined) this.loggingWarning = sanitizeBounded(warning, ERROR_TEXT_MAX_CODEPOINTS);
+    if (shortcutWarning !== undefined) this.shortcutWarning = sanitizeBounded(shortcutWarning, ERROR_TEXT_MAX_CODEPOINTS);
     this.showForCorrection();
     this.openLoggingForm();
   }
@@ -16396,6 +16397,7 @@ export class SidebarController {
     }
     const backToSettings = this.settingsPaneReturn
       && (this.formKind === "shortcuts" || this.formKind === "logging");
+    const pendingShortcutCorrection = this.formKind === "logging" && !backToSettings && this.shortcutWarning;
     this.abandonForm();
     // New and Edit cancellations are both LOCAL: return to the VISIBLE roster
     // without hiding and without forwarding anything to the child. The active
@@ -16405,6 +16407,10 @@ export class SidebarController {
     // does not bubble into the roster's Escape-hide or leak into the child as
     // native input; a fresh roster Escape still hides (existing semantics).
     this.formEscapeClaimed = true;
+    if (pendingShortcutCorrection) {
+      this.openHostShortcutForm();
+      return;
+    }
     if (backToSettings) {
       // Cancel still cancels: no save is emitted and the active chords stay in
       // force. Only the return target changes, because the operator entered

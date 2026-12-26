@@ -5,8 +5,8 @@ import { ApplicationLogWriter } from "./terminal-diagnostics-log";
 const priority = { off: 0, error: 1, warn: 2, info: 3, debug: 4 } as const;
 
 /** The host owns one writer while it holds the agent directory. Switching
- * retention drains the old descriptor before opening another. Never wait on
- * disk in a control or input callback, including during a settings save. */
+ * retention drains the old descriptor before opening another. Emitting an
+ * event or reconfiguring this writer never waits for log IO. */
 export class HostApplicationLog {
   private writer?: ApplicationLogWriter;
   private settings?: LoggingSettings;
@@ -18,6 +18,7 @@ export class HostApplicationLog {
   private lost = 0;
   private failed = false;
   private settled = true;
+  private flushed = true;
 
   constructor(private readonly agentDir: string, private readonly warn: () => void) {}
 
@@ -81,8 +82,9 @@ export class HostApplicationLog {
   private record(event: ObservedEvent): void {
     const settings = this.settings;
     if (!settings || this.failed) return;
-    // Session and connection lifetimes aren't operation latency.
-    const lifetime = event.event === "session.exit" || (event.event === "network.connection" && event.outcome === "disconnected");
+    // Time in a state or the lifetime of a session, channel or view isn't latency.
+    const lifetime = event.event === "session.exit" || event.event === "subtask.state"
+      || (event.event.startsWith("network.") && event.outcome === "disconnected");
     const slow = !lifetime && ((event.durationMs ?? 0) >= 1000 || (event.waitMs ?? 0) >= 1000);
     const level: ApplicationLevel = slow && priority[event.level] > priority.warn ? "warn" : event.level;
     if (priority[level] > priority[settings.level]) return;
@@ -98,9 +100,11 @@ export class HostApplicationLog {
     this.writer = undefined;
     this.draining = writer.close().then(result => {
       this.settled = result.settled;
+      this.flushed = result.flushed;
       if (!result.settled || !result.flushed) this.failure();
     }).catch(() => {
       this.settled = false;
+      this.flushed = false;
       this.failure();
     }).finally(() => {
       this.draining = undefined;
@@ -108,8 +112,9 @@ export class HostApplicationLog {
     });
   }
 
-  /** False means the writer may still be operating on the owned directory. */
-  async close(): Promise<boolean> {
+  /** Only unsettled IO can still touch the owned directory. A failed flush
+   * loses evidence but is not proof the directory remains in use. */
+  async close(): Promise<{ settled: boolean; flushed: boolean }> {
     this.detach();
     // A settings handoff may still own accepted events. Flush them before
     // releasing host ownership, even on an immediate exit after saving.
@@ -117,6 +122,6 @@ export class HostApplicationLog {
     this.settings = undefined;
     this.drain();
     await this.draining;
-    return this.settled;
+    return { settled: this.settled, flushed: this.flushed && !this.failed };
   }
 }

@@ -33,6 +33,9 @@ test("the host log projects metadata only, correlates child and owner, filters l
     channel("pi-review-gate.session-host.application.v1").publish({ ...child, event: secret });
     log.configure({ ...DEFAULT_LOGGING, level: "warn" });
     logApplicationEvent({ event: "session.exit", durationMs: 60000 });
+    logApplicationEvent({ event: "subtask.state", durationMs: 60000 });
+    logApplicationEvent({ event: "network.route", outcome: "disconnected", durationMs: 60000 });
+    logApplicationEvent({ event: "network.relay", level: "debug", outcome: "disconnected", durationMs: 60000 });
     logApplicationEvent({ event: "review.compare", durationMs: 999 });
     logApplicationEvent({ event: "review.compare", durationMs: 1000 });
     log.configure({ ...DEFAULT_LOGGING, level: "debug" });
@@ -67,7 +70,7 @@ test("live retention handoff keeps accepted events and closes the event-loop sam
     logApplicationEvent({ event: "session.start" });
     log.configure({ ...DEFAULT_LOGGING, files: 1, level: "off" });
     logApplicationEvent({ event: "session.exit" });
-  } finally { assert.equal(await log.close(), true); }
+  } finally { assert.deepEqual(await log.close(), { settled: true, flushed: true }); }
   const calls = clock.mock.callCount();
   t.mock.timers.tick(1000);
   assert.equal(clock.mock.callCount(), calls);
@@ -75,6 +78,22 @@ test("live retention handoff keeps accepted events and closes the event-loop sam
   const rows = lines(join(dir, "session-host", "application.jsonl")).filter(r => r.observedAt !== undefined);
   assert.deepEqual(rows.map(r => r.event), ["session.create", "event-loop.delay", "session.start"]);
   assert.equal(rows[1].durationMs, 250);
+});
+
+test("a failed application flush warns but can settle directory ownership", async t => {
+  const dir = makeMainTestDirectory("application-flush");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = join(dir, "session-host");
+  mkdirSync(state, { mode: 0o700 });
+  const file = join(state, "application.jsonl");
+  writeFileSync(file, "not an owned application log", { mode: 0o600 });
+  let warnings = 0;
+  const log = new HostApplicationLog(dir, () => { warnings++; });
+  log.configure(DEFAULT_LOGGING);
+  logApplicationEvent({ event: "host.start" });
+  assert.deepEqual(await log.close(), { settled: true, flushed: false });
+  assert.equal(warnings, 1);
+  assert.equal(readFileSync(file, "utf8"), "not an owned application log");
 });
 
 test("environment overrides win per field and a set but invalid override refuses startup without printing the value", async () => {
@@ -121,6 +140,38 @@ test("invalid saved logging opens correction before writing and a successful sav
   const records = lines(file);
   assert.ok(records.some(r => r.event === "session.exit"));
   assert.ok(!records.some(r => r.event === "session.create"));
+});
+
+test("leaving invalid logging unsaved still exposes the pending shortcut correction", async () => {
+  const harness = createHarness();
+  const state = join(harness.agentDir, "session-host");
+  mkdirSync(state, { mode: 0o700 });
+  const path = join(state, "settings.json");
+  const raw = JSON.stringify({ version: 1, logging: { files: 0 }, toggle: "f8", returnToMain: "f8" });
+  writeFileSync(path, raw, { mode: 0o600 });
+  await ready(harness);
+  try {
+    assert.match(harness.sidebar!.renderForm(120, 30).lines.join(" "), /Logging disabled/);
+    harness.terminal.emitInput("\x1b");
+    await nextTurn();
+    assert.match(harness.sidebar!.renderForm(120, 30).lines.join(" "), /using defaults/);
+    assert.equal(readFileSync(path, "utf8"), raw);
+  } finally { assert.equal(await closeWithSignal(harness), 0); }
+});
+
+test("host stop records shutdown initiation, not a claim of successful flush or release", async () => {
+  const dir = makeMainTestDirectory("application-stop");
+  try {
+    const harness = createHarness({}, {
+      createSessionSetup: () => ({ nativeSetup: true, nativeAgentDir: dir,
+        profileRegistry: { prepare: () => { throw new Error("unexpected session"); } } }),
+      createPeerCoordinator: () => new FakePeerCoordinator(),
+    });
+    await ready(harness);
+    assert.equal(await closeWithSignal(harness), 0);
+    const stops = lines(join(dir, "session-host", "application.jsonl")).filter(row => row.event === "host.stop");
+    assert.deepEqual(stops.map(row => row.outcome), ["started"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("invalid saved shortcut chords start with a warning and a correctable default pair", async () => {

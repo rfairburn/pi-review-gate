@@ -1109,7 +1109,7 @@ function summarize(supported: boolean, targets: readonly PeerStorageTargetAssess
 
 /**
  * Metadata only. Inspect each level before naming children, and enumerate only
- * the two stores with generated document names. Never recurse through arbitrary
+ * stores with generated document names. Never recurse through arbitrary
  * profiles, native launch workspaces, output, or unrecognized directory entries.
  */
 function startupPlan(agentDir: string, probe: PeerStorageRemediationProbe): PlannedTarget[] {
@@ -1158,6 +1158,7 @@ function startupPlan(agentDir: string, probe: PeerStorageRemediationProbe): Plan
 		});
 	}
 	for (const [parent, pattern] of [
+		[0, /^application\.jsonl(?:\.[1-9][0-9]*)?$/u],
 		[routes, /^[0-9a-f]{32}(?:\.seed)?\.json$/u], [associations, /^[0-9a-f]{64}\.json$/u],
 	] as const) {
 		if (!present(parent)) continue;

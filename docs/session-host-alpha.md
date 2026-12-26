@@ -289,7 +289,7 @@ On Linux and macOS this means `0700` for directories and the executable hook,
 and `0600` for data files. Windows uses private access lists. The check covers
 the roster, ownership and coordination files, appearance and shortcuts,
 Network storage, MCP name, Claude attachment routes, managed associations,
-stable Codex hook and terminal diagnostics. It does not change the Pi agent
+stable Codex hook, terminal diagnostics and application log segments. It does not change the Pi agent
 directory, unknown entries, review checkpoints or worker output. An ordinary
 POSIX umask of `0002` is supported. Repair cannot undo earlier exposure of
 secrets such as a peer private key.
@@ -443,14 +443,19 @@ timer. Neither measurement imposes an application timeout.
   Claude Code and Codex use the provider turn when available; `executionId`
   distinguishes hooks and `parentId` links reviewer invocations to the hook.
   A forwarded prompt means the hook released it, not that processing began.
+  `review.settle` records the assessment; `review.complete` records what the
+  caller did with it, not another verdict. A native `review.handoff` is the
+  broker's separate observation of feedback transport, not a read receipt.
 - **Stale relay:** match peer and route identifiers in the owner, relay and
   viewer logs. Check disconnect, retry, route changes and `network.roster`
   on each host. A reconnect or a forwarded frame is not proof that the viewer
   received and applied a fresh roster.
 - **Missing callback:** follow `executionId` and `taskId` from launch through
   review and landing, then examine callback attempts, outcomes and misses.
-  Sender acceptance is not a read receipt. An uncertain outcome is not a
-  confirmed miss.
+  `sent-unconfirmed` means a native sender accepted a message, `turn-started`
+  that Codex reported placement. Neither is a read receipt. For tracked Pi outcomes,
+  `callback.receipt` proves injection into the transcript, not processing.
+  An uncertain outcome is not a confirmed miss.
 
 This is best-effort evidence, not the durable recovery record. Early failures
 before directory ownership, provider events not exposed to the host, events
@@ -458,7 +463,9 @@ lost during transport or writer overload, and a crash before flush can leave
 holes. Check for `log.dropped` (transport or writer change), `dropped` (writer
 backlog), `event-omitted` (oversized record), filtering and rotation before
 interpreting an absence. Writer headers and totals can appear at any enabled
-level. A storage failure warns and disables the writer for that host run. No event is evidence of raw keystrokes or hidden provider processing.
+level. `host.stop` precedes the final flush and directory release; it cannot
+confirm either. A storage failure warns and disables the writer for that host
+run. No event is evidence of raw keystrokes or hidden provider processing.
 
 ### Host shortcut configuration
 
@@ -466,8 +473,10 @@ The host's two keyboard actions have independent bindings. They share
 `<agentDir>/session-host/settings.json` with [Logging](#host-application-log),
 under the same native Pi agent directory used by the roster. If this file is
 absent the host still reads the old `session-host/keybindings.json`. Saving
-shortcuts or logging writes the new file and retires the validated legacy file;
-if both exist, `settings.json` wins. The file is separate from Pi's
+shortcuts or logging writes the new file and retires the validated legacy file.
+If both exist, `settings.json` wins. A successful save still retires the old
+file if it is valid and unchanged; unreadable, unsafe, invalid or changed
+shadow files are left alone. The file is separate from Pi's
 native `<agentDir>/keybindings.json`, workspace/project keybindings,
 `/review-settings`, and review-gate configuration. A missing host file uses
 defaults without creating the file: `toggle` is `alt+left`, and `returnToMain`

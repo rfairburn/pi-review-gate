@@ -11215,7 +11215,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         return;
       }
       case "logging-save": {
-        if (!sidebar || !hostShortcutAgentDir) return;
+        if (!sidebar) return;
+        if (!hostShortcutAgentDir) {
+          sidebar.failLoggingSave(action.requestId, "Host settings are unavailable");
+          scheduleRedraw();
+          return;
+        }
         try {
           dependencies.writeHostLoggingConfig(hostShortcutAgentDir, action.logging);
           configuredLogging = action.logging;
@@ -11592,9 +11597,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // query unavailable) keeps ownership held (fail closed) so a later host
       // refuses instead of racing children that may still be running.
       if (applicationLog) {
-        logApplicationEvent({ event: "host.stop", outcome: failed ? "failed" : "succeeded",
+        // The last observable boundary precedes the writer flush and ownership release.
+        logApplicationEvent({ event: "host.stop", outcome: failed ? "failed" : "started",
           level: failed ? "error" : "info", reason: runtimeFailure ? "runtime" : "shutdown", count: remainingCount });
-        if (!await applicationLog.close()) {
+        const closed = await applicationLog.close();
+        if (!closed.settled) {
           ownedStateSettled = false;
           failed = true;
         }
@@ -11941,7 +11948,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       configuredShortcuts: configuredHostShortcuts,
       legacyToggleOverride,
       settingsAvailable: hostShortcutAgentDir !== undefined,
-      logging: configuredLogging,
+      logging: hostShortcutAgentDir === undefined ? undefined : configuredLogging,
       loggingOverrides: logOverrides,
       // The host's own palette; never Pi's saved theme and never a child's.
       theme: configuredAppearance.theme,
@@ -12367,7 +12374,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     terminalStartAttempted = true;
     terminal.start(handleTerminalInput, handleTerminalResize);
     terminalStarted = true;
-    if (loggingWarning) sidebar.openLoggingSettings(loggingWarning);
+    if (loggingWarning) sidebar.openLoggingSettings(loggingWarning, shortcutWarning);
     else if (shortcutWarning) sidebar.openShortcutSettings(shortcutWarning);
     syncRosterAndSchedule();
     reconcileLayout(false);

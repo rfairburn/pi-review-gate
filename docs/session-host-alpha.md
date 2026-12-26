@@ -457,6 +457,10 @@ timer. Neither measurement imposes an application timeout.
   `callback.receipt` with `delivered` proves injection into the transcript,
   not processing. `unknown` means injection was not confirmed before tracking
   ended; it is not a confirmed miss.
+  For native callbacks, follow `callback.recovery` by `correlationId`. A
+  Codex `paused` transition requires evidence of the user's interrupt. A
+  different loss can change that same episode to `disconnected`, retaining
+  its missed count. `recovered` ends the episode; it does not replay events.
 
 This is best-effort evidence, not the durable recovery record. Early failures
 before directory ownership, provider events not exposed to the host, events

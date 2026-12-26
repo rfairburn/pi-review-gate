@@ -895,6 +895,17 @@ function codexUnknownApplicationReason(result: NativeCodexManagedDeliveryResult)
 function applicationSenderLossReason(reason: string): ApplicationReason {
   if (reason.startsWith("dropped-")) return "lost";
   switch (reason) {
+    case NATIVE_CALLBACK_USER_INTERRUPTED:
+    case "turn-interrupted":
+    case "stop-unknown":
+    case "connection-changed":
+    case "facts-unavailable":
+    case "facts-thread-mismatch":
+    case "server-input-pending":
+    case "activity-unknown":
+    case "version-unproved":
+    case "workspace-unproved":
+      return reason;
     case "no-sender":
     case "unbound":
     case "binding-pending":
@@ -1363,28 +1374,30 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     slotId: string,
     conversationId: string,
   ): NativeCallbackDeliveryHealth => {
-    const recoveryCorrelations = new Map<number, string>();
+    // One open episode per hold. A pause turning into an outage is a
+    // transition within the same episode, not a second loss of the sender.
+    let episodeId: string | undefined;
     return createNativeCallbackDeliveryHealth({
       report: (report) => {
         try {
-          if (report.kind === "degraded") {
-            const correlationId = randomUUID();
-            recoveryCorrelations.set(report.since, correlationId);
+          if (report.kind === "paused" || report.kind === "degraded") {
+            const previous = episodeId === undefined ? "connected" : "paused";
+            episodeId ??= randomUUID();
+            const current = report.kind === "paused" ? "paused" : "disconnected";
             logApplicationEvent({
               event: "callback.recovery",
-              level: "warn",
+              level: report.kind === "paused" ? "info" : "warn",
               backend,
               sessionId: rowId,
               conversationId,
-              correlationId,
-              previous: "connected",
-              current: "disconnected",
-              outcome: "disconnected",
+              correlationId: episodeId,
+              previous, current, outcome: current,
+              missed: report.kind === "degraded" ? report.undelivered : undefined,
               reason: callbackHealthReasonApplicationReason(report.reason),
             });
           } else if (report.kind === "restored") {
-            const correlationId = recoveryCorrelations.get(report.since) ?? randomUUID();
-            recoveryCorrelations.delete(report.since);
+            const correlationId = episodeId;
+            episodeId = undefined;
             logApplicationEvent({
               event: "callback.recovery",
               level: "info",
@@ -1392,7 +1405,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
               sessionId: rowId,
               conversationId,
               correlationId,
-              previous: "disconnected",
+              previous: report.paused ? "paused" : "disconnected",
               current: "connected",
               outcome: "recovered",
               reason: "recovery",
@@ -1558,8 +1571,8 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       if (sender === undefined || (pinned !== undefined && sender !== pinned)) {
         const label = sender === undefined ? loss() : { reason: "sender-replaced" };
         log.terminal({
-          event: "callback.missed", level: "warn", outcome: "missed",
-          reason: sender === undefined ? applicationSenderLossReason(label.reason) : "replaced",
+          event: "callback.missed", level: label.reason === NATIVE_CALLBACK_USER_INTERRUPTED ? "info" : "warn",
+          outcome: "missed", reason: applicationSenderLossReason(label.reason),
         });
         health.noteUndelivered(label, kind, "absent");
         throw new Error("session-host: the Codex run has no current verified callback sender for its root thread; nothing was sent");
@@ -1577,6 +1590,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         // refused the write. That is the same pause as an interrupt seen earlier.
         const stopped = runCurrent(run) && codexStopFenceRefused(result) ? loss() : undefined;
         if (stopped?.reason === NATIVE_CALLBACK_USER_INTERRUPTED) {
+          log.terminal({ event: "callback.missed", level: "info", outcome: "missed", reason: stopped.reason });
           health.noteUndelivered(stopped, kind, "absent");
           throw new Error("session-host: the user interrupted the Codex conversation before the callback was written; nothing is pending");
         }

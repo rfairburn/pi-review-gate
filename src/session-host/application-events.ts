@@ -17,14 +17,14 @@ const levels = ["error", "warn", "info", "debug"] as const;
 const states = [
   "unknown", "starting", "alive", "waiting", "running", "idle", "background", "unsupported", "exited", "error",
   "pending", "clear", "open", "closed", "stale", "fresh", "connected", "disconnected", "direct", "relay", "unavailable",
-  "queued", "capturing", "reviewing", "accepted", "waiting_to_land", "landing", "landed", "reported", "failed",
+  "queued", "capturing", "reviewing", "accepted", "waiting_to_land", "landing", "landed", "reported", "failed", "paused",
   "interrupted", "conflicted", "paused_recoverable", "stopped_for_application_exit",
 ] as const;
 const outcomes = [
   "started", "succeeded", "failed", "skipped", "cancelled", "rejected", "unknown", "unavailable", "timeout", "accepted",
   "delivered", "queued", "missed", "recovered", "connected", "disconnected", "sent", "received", "forwarded", "changed",
   "unchanged", "passed", "blocked", "aborted", "partial", "empty", "declined", "deferred", "removed", "stale",
-  "sent-unconfirmed", "turn-started",
+  "sent-unconfirmed", "turn-started", "paused",
 ] as const;
 const reasons = [
   "startup", "shutdown", "runtime", "restore", "create", "launch", "attach", "exit", "error", "timeout", "unavailable",
@@ -36,6 +36,8 @@ const reasons = [
   "direct", "relay", "route-change", "peer-change", "peer-closed", "transport", "refresh", "snapshot", "propagation",
   "expired", "stale", "recovery", "superseded", "removed", "replaced", "updated", "lost", "closed", "retry", "backpressure",
   "watch", "completion", "failure", "state", "attention", "delivery-failed", "sender-unavailable", "no-target", "session-changed",
+  "user-interrupted", "turn-interrupted", "stop-unknown", "connection-changed", "facts-unavailable", "facts-thread-mismatch",
+  "server-input-pending", "activity-unknown", "version-unproved", "workspace-unproved",
   "executor", "review", "landing", "conflict", "interrupted", "overload", "slow", "other",
 ] as const;
 const labels = { event: events, level: levels, backend: ["pi", "claude", "codex"], previous: states, current: states,

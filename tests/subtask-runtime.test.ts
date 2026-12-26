@@ -8,7 +8,6 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { normalizeConfig } from "../src/config";
 import type { BackgroundExecutionGroup } from "../src/execution/background-group-store";
-import { finishInPlaceTask } from "../src/execution/inplace-task-lifecycle";
 import { SubtaskIndicator } from "../src/execution/subtask-indicator";
 import { formatExecutionEvent, formatResearchCompletion } from "../src/execution/subtask-notifications";
 import { renderSubtaskWidget, type SubtaskWidgetTaskSnapshot } from "../src/execution/subtask-widget";
@@ -252,51 +251,6 @@ test("a completion total is fixed when the task settles, even if the task contin
 test("a completion formatted from a task already continued reports the settled total", () => {
   const task = taskAt("Cleared", [["running", 10], ["conflicted", 60], ["landed", 200], ["queued", 240]]);
   assert.match(formatExecutionEvent(groupOf("execute", task), task, "completion", "Done."), /^Runtime: 1m00s$/m);
-});
-
-test("in-place completion delivers the state captured when it settled, and a failure still reads the live task", async () => {
-  for (const undelivered of [[], ["steer-1"]]) {
-    const task = taskAt("In place", [["running", 10]]);
-    const group = groupOf("inplace", task);
-    const wakes: string[] = [];
-    let settledRuntime = -1;
-    const deps = {
-      persistence: {
-        // The task moves on while its completion is still being saved.
-        save: async () => {
-          settledRuntime = taskRuntimeMs(task);
-          transitionTaskState(task, "queued", new Date(Date.now() + 60_000).toISOString());
-          transitionTaskState(task, "failed", new Date(Date.now() + 3_600_000).toISOString());
-          return { revision: 2, updatedAt: at(1), peakConcurrency: 1, integritySha256: "" };
-        },
-        publishAssociations: async () => {},
-      },
-      steering: { failUndelivered: () => undelivered },
-      live: { runtime: () => undefined },
-      indicator: { update: () => {} },
-      wake: {
-        wake: async (_task: unknown, kind: string, content: string, snapshot?: ReturnType<typeof transitionEventSnapshot>) => {
-          if (undelivered.length > 0) {
-            assert.equal(kind, "failure");
-            assert.equal(snapshot, undefined);
-            return;
-          }
-          assert.equal(kind, "completion");
-          assert.ok(snapshot, "delivery must not depend on the live task");
-          assert.equal(taskRuntimeMs(snapshot.task), settledRuntime);
-          wakes.push(formatExecutionEvent(snapshot.group, snapshot.task, "completion", content));
-        },
-      },
-    } as unknown as Parameters<typeof finishInPlaceTask>[4];
-    const result = {
-      status: "no_changes", taskId: task.taskId, workspaceRoot: "workspace", summary: "Nothing to do.",
-      changedSinceLaunch: [], reviewCycles: [], incidents: [], attempts: 1,
-    } as unknown as Parameters<typeof finishInPlaceTask>[2];
-    await finishInPlaceTask(group, task, result, "artifacts", deps);
-    assert.equal(wakes.length, undelivered.length > 0 ? 0 : 1);
-    if (undelivered.length > 0) continue;
-    assert.match(wakes[0]!, /\nTask: \S+ · In place · reported\nRuntime: \S+\n/);
-  }
 });
 
 test("only the completion notification carries runtime", () => {

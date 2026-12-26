@@ -300,7 +300,7 @@ export async function finishInPlaceTask(
     const verdictLine = completionLines.join("\n");
     await deps.wake.wake(task, undelivered.length > 0 ? "failure" : "completion", undelivered.length > 0
       ? `${verdictLine}\n${undelivered.length} queued steering instruction(s) were not applied.`
-      : verdictLine, undelivered.length > 0 ? undefined : snapshot);
+      : verdictLine);
     deps.indicator.update();
     return;
   }

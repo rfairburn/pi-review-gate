@@ -200,8 +200,10 @@ export async function discoverWaveSource(cwd: string, signal?: AbortSignal): Pro
     };
   }
 
-  const { topLevel, commonDir, gitDir } = gitResult;
-  const headInfo = await probeHead(topLevel, signal);
+  const { topLevel, commonDir, gitDir, headCommit } = gitResult;
+  const headInfo = headCommit === undefined
+    ? await probeHead(topLevel, signal)
+    : { commit: headCommit, unborn: false };
 
   const relativeCwd = normalizeRelative(relative(topLevel, resolvedCwd));
 
@@ -227,6 +229,8 @@ interface GitProbeResult {
   topLevel: string;
   commonDir: string;
   gitDir: string;
+  /** HEAD's commit, when the same process could resolve it. */
+  headCommit?: string;
 }
 
 interface HeadInfo {
@@ -234,7 +238,30 @@ interface HeadInfo {
   unborn: boolean;
 }
 
+/** Ask for the repository locations and HEAD's commit in one process. Undefined
+ * unless Git answered all four on one line each; the separate probes then decide
+ * what is wrong (no repository, an unborn or damaged HEAD, an unusual path). */
+async function probeGitWithHead(cwd: string, signal?: AbortSignal): Promise<GitProbeResult | undefined> {
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync(
+      "git",
+      ["rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir", "HEAD^{commit}"],
+      { cwd, env: { ...process.env, ...GIT_ENV }, timeout: 10_000, signal },
+    ));
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error)) throw error;
+    return undefined;
+  }
+  const [topLevel, commonDir, gitDir, headCommit, ...rest] = stdout.trim().split(/\r?\n/);
+  if (!topLevel || !commonDir || !gitDir || rest.length > 0) return undefined;
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headCommit ?? "")) return undefined;
+  return { topLevel, commonDir: resolve(cwd, commonDir), gitDir: resolve(cwd, gitDir), headCommit };
+}
+
 async function probeGit(cwd: string, signal?: AbortSignal): Promise<GitProbeResult | null> {
+  const combined = await probeGitWithHead(cwd, signal);
+  if (combined) return combined;
   try {
     const { stdout } = await settleReadOnlyChild(execFileAsync(
       "git",

@@ -27,6 +27,8 @@ import {
   type GitCheckpointDescriptor,
   type GitCheckpointReleaseOptions,
 } from "../src/git-checkpoint";
+import { resolveRepo } from "../src/checkpoint/audit";
+import { buildArmedTrees } from "../src/checkpoint/trees";
 import { compareReviewCheckpoints } from "../src/review-checkpoint";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import { buildOrCopyRepository } from "./helpers/repository-copies";
@@ -733,6 +735,11 @@ test("malformed, missing, and mismatched pins fail closed without mutation", asy
   const missing = await compareToGitCheckpoint(repo, encoded);
   assert.equal(missing.status, "failed");
   if (missing.status === "failed") assert.equal(missing.reason, "pin_ref_missing");
+  // A pin that names something other than a commit pins nothing either.
+  await git(repo, "update-ref", ref, (await git(repo, "rev-parse", "HEAD^{tree}")).trim());
+  const notCommit = await compareToGitCheckpoint(repo, encoded);
+  assert.equal(notCommit.status, "failed");
+  if (notCommit.status === "failed") assert.equal(notCommit.reason, "pin_ref_missing");
   await assertUnchanged(before2);
 
   // 3. Pin ref moved to a different commit.
@@ -743,6 +750,15 @@ test("malformed, missing, and mismatched pins fail closed without mutation", asy
   const mismatch = await compareToGitCheckpoint(repo, encoded);
   assert.equal(mismatch.status, "failed");
   if (mismatch.status === "failed") assert.equal(mismatch.reason, "pin_ref_mismatch");
+
+  // 4. The rebuild itself names a base that is gone, rather than a general Git failure.
+  const spec = { timeoutMs: 60_000, maxBytes: 1024 * 1024 };
+  const resolved = await resolveRepo("git", repo, spec);
+  assert.ok(resolved.status === "ok");
+  await assert.rejects(
+    buildArmedTrees("git", resolved.value, { ...decodeGitCheckpointRecord(encoded), base: "1".repeat(40) }, "window-pin", spec),
+    (error: unknown) => error instanceof GitCheckpointError && error.reason === "pin_object_missing",
+  );
 
   // No mutation happened across any of the refused attempts.
   await assertUnchanged(before3);

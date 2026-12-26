@@ -10,6 +10,7 @@ import { KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/er
 import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
+import { readDetachedWorktreeFacts } from "./worktree-facts";
 
 // ── review patch types ───────────────────────────────────────────────────────
 
@@ -641,7 +642,8 @@ export async function normalizeCandidate(
 
   // Verify the supplied path is the Git top-level of the worktree.
   // Resolve Git-reported paths against worktreeRoot before realpath.
-  const topLevel = await gitOut(["rev-parse", "--show-toplevel"], worktreeRoot);
+  const facts = await readDetachedWorktreeFacts((args) => gitOut(args, worktreeRoot));
+  const topLevel = facts?.topLevel ?? await gitOut(["rev-parse", "--show-toplevel"], worktreeRoot);
   const resolvedTopLevel = await fs.realpath(resolve(worktreeRoot, topLevel));
   const resolvedWorktreeRoot = await fs.realpath(worktreeRoot);
   if (resolvedTopLevel !== resolvedWorktreeRoot) {
@@ -651,7 +653,7 @@ export async function normalizeCandidate(
   }
 
   // Verify HEAD is detached (worker worktrees must be detached).
-  const headRef = await gitOut(["symbolic-ref", "--short", "HEAD"], worktreeRoot).catch(() => "");
+  const headRef = facts ? "" : await gitOut(["symbolic-ref", "--short", "HEAD"], worktreeRoot).catch(() => "");
   if (headRef !== "") {
     throw new Error(
       `Worktree at "${worktreeRoot}" is not on a detached HEAD (on branch "${headRef}").`,
@@ -659,7 +661,7 @@ export async function normalizeCandidate(
   }
 
   // Verify the common dir is exactly the private bare repository.
-  const commonDir = await gitOut(["rev-parse", "--git-common-dir"], worktreeRoot);
+  const commonDir = facts?.commonDir ?? await gitOut(["rev-parse", "--git-common-dir"], worktreeRoot);
   const resolvedCommonDir = await fs.realpath(resolve(worktreeRoot, commonDir));
   if (resolvedCommonDir !== resolvedRepoPath) {
     throw new Error(
@@ -670,7 +672,7 @@ export async function normalizeCandidate(
   // ── Preflight: verify worktree base matches capture base ──
   // The worktree may have commits on top (from executor), but we need to
   // verify the base commit is reachable.
-  const currentHead = await gitOut(["rev-parse", "HEAD"], worktreeRoot);
+  const currentHead = facts?.head ?? await gitOut(["rev-parse", "HEAD"], worktreeRoot);
   if (currentHead !== baseCommit) {
     // Check if baseCommit is an ancestor of HEAD.
     try {

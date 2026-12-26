@@ -436,6 +436,7 @@ jobs:
           --test-name-pattern="^title: a Stop whose barrier sizes a replaced file arms no title read of that replacement$"
           --test-name-pattern="^replacing the bound transcript file is a gap, not a witness$"
           --test-name-pattern="^a transcript written just after a read missed it is read without another change$"
+          --test-name-pattern="^running work survives /clear, /resume, compaction, and a new transcript$"
           --test-name-pattern="^a completion recorded while a new conversation is checked still settles its job$"
           --test-name-pattern="^an agent start with no usable id still reads a transcript that just appeared$"
           --test-name-pattern="^local command: /clear after a turn is idle whenever its own rows arrive \(#1251\)$"

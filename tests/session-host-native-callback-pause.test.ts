@@ -138,6 +138,15 @@ test("#1060 tracker: a sender that comes back while a miss is being reported end
   health.noteUndelivered(INTERRUPTED, "task", "absent");
   assert.deepEqual(reports.map((report) => report.kind), ["paused", "undelivered", "restored"]);
   assert.match(health.modelNotice()!, /1 task or Watch event\(s\) were not delivered/);
+
+  // A re-check that cannot read the sender never escapes into the delivery path.
+  const unread: NativeCallbackDeliveryHealthReport[] = [];
+  const failing = createNativeCallbackDeliveryHealth({
+    report: (report) => { unread.push(report); failing.recover(() => { throw new Error("unreadable sender"); }); },
+  });
+  failing.arm();
+  failing.noteUndelivered(INTERRUPTED, "task", "absent");
+  assert.deepEqual(unread.map((report) => report.kind), ["paused", "undelivered"], "the episode stays open");
 });
 
 test("#1060 tracker: an unread earlier pause is named as a pause, and as an outage once an outage is part of it", () => {
@@ -149,7 +158,7 @@ test("#1060 tracker: an unread earlier pause is named as a pause, and as an outa
   missed(INTERRUPTED);
   missed(INTERRUPTED);
   health.noteUndelivered(INTERRUPTED, "task", "absent");
-  assert.match(health.modelNotice()!, /An earlier pause|Earlier pauses within .+ together missed 2 task/);
+  assert.match(health.modelNotice()!, /Earlier pauses within .+ together missed 2 task/);
   health.observe(true, () => INTERRUPTED);
   missed(LOST);
   health.noteUndelivered(INTERRUPTED, "task", "absent");

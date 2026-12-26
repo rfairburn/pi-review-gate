@@ -545,10 +545,12 @@ async function runCandidateReview(
   // does this attempt become a numbered review cycle (#803).
   onReviewReady();
   if (exactChangeOnly) {
-    // Retained so the final task result names the missing snapshot too.
-    recordReviewEvidenceNote(evidence, `Isolated worktree review: ${exactChangeOnly.notice}`);
+    // Retained so the final task result names the missing snapshot too. Later
+    // reviewers and continuations also see it, so it names its own assessment.
+    const notice = `Isolated worktree task ${taskId}, assessment ${assessmentSequence} at ${new Date().toISOString()}: ${exactChangeOnly.notice}`;
+    recordReviewEvidenceNote(evidence, notice);
     await persistObservedToolEvidence(evidence, artifactDir);
-    onUpdate?.(`Isolated worktree task ${taskId}, assessment ${assessmentSequence}: ${exactChangeOnly.notice}`);
+    onUpdate?.(notice);
   }
   const output = await runReview({
     cwd: worktreeRoot,

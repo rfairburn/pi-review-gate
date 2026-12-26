@@ -1042,6 +1042,27 @@ test("#1286 each later round tries the exact patch again after an expired base s
   } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
 });
 
+test("#1286 a patch round followed by a fallback round keeps each notice tied to its assessment", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root); expireBaseSnapshot(cfg); cfg.maxCorrectionCycles = 3;
+    cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REVIEW_NEEDS_CHANGES: "1" };
+    const build = waveCommits.buildCandidateReviewPatch; let attempts = 0;
+    mock.method(waveCommits, "buildCandidateReviewPatch", async (...args: Parameters<typeof build>) => {
+      if (++attempts === 2) throw new waveCommits.CandidateReviewPatchAcquisitionFailure("candidate_review_patch", "capture_timeout");
+      return build(...args);
+    });
+    installAdapter(async (request, turn) => { if (turn <= 3) await observedWrite(request, `TIED-${turn}\n`); });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    assert.deepEqual(result.reviewCycles.map((cycle) => cycle.reviewOutput.evidenceMethod), ["snapshot", "tool-only-fallback", "snapshot"]);
+    const second = (await proof(f.root))[1]!;
+    assert.doesNotMatch(second.patch, /diff --git/);
+    assert.match(second.md, /assessment 1 at [^ ]+: The worktree review snapshot from before execution is missing [^\n]*The exact patch [^\n]* is supplied/);
+    assert.match(second.md, /assessment 2 at [^ ]+: [^\n]*no exact candidate patch is supplied/);
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
 test("#1286 a truncated patch with a deleted file is disclosed after an expired base snapshot", async () => {
   const f = await fixture();
   try {

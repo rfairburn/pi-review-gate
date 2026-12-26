@@ -748,13 +748,16 @@ export function restorePauseNotice(
   const last = task.commands.filter((command) => command.action === "continue").at(-1);
   const followUp = !accepted && last !== undefined && last.actor !== "system" && (last.status === "queued" || last.status === "delivered")
     ? " Repeat the interrupted follow-up in its instructions." : "";
+  const retained = join(task.waveRoot ?? "", "workers", task.taskId);
   let step: string;
   if (cause.route === "landing_recovery") {
     step = `use SubtasksInspect to check the unfinished landing, then SubtasksContinue, which recovers that landing before any worker runs.${followUp}`;
+  } else if (cause.route === "landing_recovery_partial") {
+    step = `a later landing did not finish. First copy the worker's files out of ${retained}. SubtasksContinue then recovers the landing, but can report success without the newest edits, so compare the workspace with your copy afterwards.`;
   } else if (cause.route === "landing_blocked") {
     step = "a landing did not finish and cannot be recovered automatically. Use SubtasksInspect to find its recovery manifest and resolve it before changing the workspace; SubtasksContinue and SubtasksForceMerge are refused until then.";
   } else if (cause.route === "retained") {
-    step = `this task's saved state is inconsistent, so SubtasksContinue and SubtasksForceMerge cannot finish it, but its files remain in ${join(task.waveRoot ?? "", "workers", task.taskId)}. Copy what you need from there, then start a replacement with SubtasksAdd for the rest.`;
+    step = `this task's saved state is inconsistent, so do not rely on SubtasksContinue or SubtasksForceMerge to finish it. Its files remain in ${retained}. Copy what you need from there, then start a replacement with SubtasksAdd for the rest.`;
   } else if (cause.route === "replace") {
     step = group.kind === "inplace"
       ? "the worker cannot be resumed, but its writes remain in the workspace. Confirm that no worker is still writing and check them there, then start a replacement with SubtasksAdd if work remains."

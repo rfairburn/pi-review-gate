@@ -1232,7 +1232,7 @@ function requiresSavedToolEvidence(task: WaveWorkerTask): boolean {
  * only be copied by hand, and `replace` has nothing to continue or land.
  */
 export type RestoreRecoveryRoute =
-  | "accepted" | "checkpoint" | "in_place" | "salvage" | "retained" | "replace" | "landing_recovery" | "landing_blocked";
+  | "accepted" | "checkpoint" | "in_place" | "salvage" | "retained" | "replace" | "landing_recovery" | "landing_recovery_partial" | "landing_blocked";
 
 /**
  * Read-only: apply the recovery commands' own checks, so a restore notice names
@@ -1244,12 +1244,14 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
     const { record } = inspection;
     if (inspection.live) return undefined;
     const verified = inspection.checkpointVerification.status === "verified";
-    const landed = inspection.manifest.landingStatus === "landed";
+    // After an earlier landing, a continuation takes any newer edits as already
+    // landed: it can report success without applying them.
+    const newerThanLanded = inspection.manifest.landingStatus === "landed" && record.state !== "landed";
     const continuable = inspection.safeActions.includes("continue");
     // Force-merge and in-place continuation refuse an unfinished landing; an
     // ordinary continuation recovers a verified one first.
     if (inspection.manifest.sourceWorkspace.disposition === "recovery_required") {
-      return verified && continuable ? "landing_recovery" : "landing_blocked";
+      return !verified || !continuable ? "landing_blocked" : newerThanLanded ? "landing_recovery_partial" : "landing_recovery";
     }
     // Admission does not check the saved tool evidence, but a continuation stops
     // without it. It is saved when a turn ends, retries included, so a crash in
@@ -1269,18 +1271,15 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
         // the follow-up's newer checkpoint.
         return "retained";
       }
-      const interrupted = ["running", "compacting", "retrying"].includes(record.state);
-      if (accepted && !interrupted && record.state !== "landed") return "accepted";
-      // After an earlier landing, a continuation takes the interrupted edits as
-      // already landed: it can report success without applying them.
-      if (interrupted && landed) return "salvage";
-      return continuable && evidenceSaved ? "checkpoint" : "salvage";
+      if (accepted && !["running", "compacting", "retrying", "landed"].includes(record.state)) return "accepted";
+      return continuable && evidenceSaved && !newerThanLanded ? "checkpoint" : "salvage";
     }
+    if (newerThanLanded) return "salvage";
     await verifyInPlaceContinuation({
       waveRoot: inspection.bundle.waveRoot, record,
       capture: await readWaveCaptureRecord(inspection.bundle.waveRoot), manifest: inspection.manifest,
     });
-    return evidenceSaved && !landed ? "in_place" : "salvage";
+    return evidenceSaved ? "in_place" : "salvage";
   } catch {
     return undefined;
   }

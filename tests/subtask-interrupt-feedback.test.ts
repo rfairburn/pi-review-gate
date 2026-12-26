@@ -432,6 +432,7 @@ test("#191 /subtask-interrupt merge orders intent before the completion wake and
   assert.match(settled, /Recorded interrupt activity: Writer quiesced\./);
   assert.match(settled, /Merge: the mechanical merge attempt was acknowledged; the task state is now landed\./);
   assert.match(settled, /Current task state: landed\./);
+  assert.match(settled, /^Runtime: \d+s$/m, "#228: the settlement note gives the final runtime");
   assert.equal(await readFile(join(h.root, "draft.txt"), "utf8"), "worker draft\n");
 }));
 
@@ -638,6 +639,7 @@ test("#191 model SubtasksInterrupt keeps its model origin and queues no user fee
   const text = result.content[0].text as string;
   assert.match(text, /Interrupt settlement for this request \(origin: model SubtasksInterrupt call; task task-[^;]+; mode interrupt_as_failure\):/);
   assert.match(text, /Stop: acknowledged\./);
+  assert.match(text, /^  runtime: \d+s$/m, "#228: the direct result gives the final runtime");
   assert.doesNotMatch(text, /interrupted by user|User intent/);
   assert.equal(h.feedback().length, 0, "no human-command feedback for a model action");
 

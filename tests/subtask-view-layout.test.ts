@@ -61,6 +61,7 @@ function widgetTask(overrides: Partial<SubtaskWidgetTaskSnapshot> = {}): Subtask
     state: "running",
     updatedAt: "2024-01-01T00:00:00.000Z",
     createdAt: "2024-01-01T00:00:00.000Z",
+    runtimeMs: 5_000,
     queuedExecutorAssigned: false,
     ...overrides,
   };
@@ -70,10 +71,15 @@ function expandedLines(snapshot: Parameters<typeof renderSubtaskWidget>[0]): str
   return createSubtaskLiveView(renderSubtaskWidget(snapshot, config).lines).render(400);
 }
 
+/** `  <runtime> · <state> · execute · <title> · …` */
+function isTaskRow(line: string): boolean {
+  return /^  \S+ · \S+ · execute · /.test(line);
+}
+
 function taskRowTitles(lines: string[]): string[] {
   return lines
-    .filter((line) => line.startsWith("  execute · "))
-    .map((line) => line.slice("  execute · ".length).split(" [")[0]!);
+    .filter(isTaskRow)
+    .map((line) => line.split(" · ")[3]!);
 }
 
 /** Visible leading indent with ANSI escapes stripped (the shell line is
@@ -157,7 +163,7 @@ test("compact line lists tasks in createdAt order and stays stable across progre
   ];
   const first = renderSubtaskWidget({ expanded: false, tasks, recent: [] }, config);
   assert.equal(first.mode, "compact");
-  assert.deepEqual(first.lines, ["⟳ 3 background subtasks — Alpha (running), Bravo (running), Charlie (running)"]);
+  assert.deepEqual(first.lines, ["⟳ 3 background subtasks — Alpha (running, 5s), Bravo (running, 5s), Charlie (running, 5s)"]);
   // A progress update (updatedAt bump) and an input re-shuffle change nothing.
   const updated = tasks.map((task) => ({ ...task, updatedAt: at(999) })).reverse();
   assert.deepEqual(renderSubtaskWidget({ expanded: false, tasks: updated, recent: [] }, config).lines, first.lines);
@@ -233,6 +239,8 @@ function taskRecord(taskId: string, createdAt: string): BackgroundTaskRecord {
     updatedAt: createdAt,
     generation: 1,
     commands: [],
+    // Entered in the future, so the rendered runtime is a fixed 0s.
+    timingAccumulator: { queueMs: 0, captureMs: 0, executionMs: 0, reviewMs: 0, landingMs: 0, stateEnteredAt: "2999-01-01T00:00:00.000Z" },
   } as unknown as BackgroundTaskRecord;
 }
 
@@ -342,7 +350,7 @@ test("subtask and shell status lines render at the same column through the mount
   const limited = host.render(SUBTASK_KEY);
   assert.equal(visibleIndent(limited[0]!), 0);
   assert.equal(visibleIndent(host.render(SHELL_KEY)[0]!), 0);
-  assert.ok(limited.filter((line) => line.startsWith("  execute · ")).length === 16);
+  assert.ok(limited.filter(isTaskRow).length === 16);
 
   // Compact mode: the compact line and the shell line share column 0.
   indicator.setExpanded(false);
@@ -380,7 +388,7 @@ test("alternating subtask and shell updates keep both widgets' stack positions",
   // In-place updates are visible without re-setting: a new task renders.
   records.set("task-late", taskRecord("task-late", at(15)));
   indicator.render();
-  const titles = host.render(SUBTASK_KEY).filter((line) => line.startsWith("  execute · "));
+  const titles = host.render(SUBTASK_KEY).filter(isTaskRow);
   assert.equal(titles.length, 3);
   assert.equal(host.setWidgetCalls(SUBTASK_KEY), setsAfterMounts.subtask);
   assert.ok(host.renders > 0, "in-place updates request a re-render through the TUI handle");
@@ -450,7 +458,7 @@ test("rpc and absent-mode compact subtask lines are delivered as string[] on eve
   for (const mode of [null, "rpc"] as const) {
     const host = new FakePiWidgetHost();
     const { indicator, records } = indicatorFor(host, [{ taskId: "task-a", createdAt: at(10) }], false, mode);
-    const compactLine = "⟳ 1 background subtask — Title task-a (running)";
+    const compactLine = "⟳ 1 background subtask — Title task-a (running, 0s)";
     assert.deepEqual(host.lastContent(SUBTASK_KEY), [compactLine], `mode ${String(mode)}: compact line must be a string[]`);
     // Pre-#1064: a genuine setWidget on every render, never an in-place mount.
     const sets = host.setWidgetCalls(SUBTASK_KEY);

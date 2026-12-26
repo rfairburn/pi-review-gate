@@ -38,6 +38,7 @@
  */
 import { isActiveTaskState, type BackgroundTaskState } from "./task-state";
 import { requestedModelStatus } from "./model-selection";
+import { recordedFinalRuntime } from "./subtask-notifications";
 import { readToolProtectionRefusal } from "../tool-protection/display";
 import { visibleTerminalText } from "../tool-result-text";
 import { wrapAtWordBoundaries } from "../tool-result-wrap";
@@ -167,6 +168,7 @@ export const renderSubtaskResultCollapsed: SubtaskCollapsedResultRenderer = (val
     return cardComponent([
       ...headerLines(toolName, "failed"),
       ...bodyLines([`diagnostic: ${stringOr(details?.diagnostic, "(no diagnostic returned)")}`], "error", 2),
+      ...(action === "interrupt" || action === "force_merge" ? runtimeLines(failedTask(details)) : []),
     ], theme);
   }
 
@@ -606,6 +608,18 @@ function instructionCard(action: "continue" | "steer", details: Record<string, a
 // SubtasksInterrupt / SubtasksForceMerge
 // ---------------------------------------------------------------------------
 
+/** #228: the row left the live view, so the card that replaces it says how long it ran. */
+function runtimeLines(task: Record<string, any> | undefined): CardLine[] {
+  const runtime = recordedFinalRuntime(task);
+  return runtime ? bodyLines([`Runtime: ${runtime}`], undefined, 1) : [];
+}
+
+/** The task a failed call targeted, from the state recorded with the failure. */
+function failedTask(details: Record<string, any> | undefined): Record<string, any> | undefined {
+  const execution = Array.isArray(details?.executions) ? details.executions.find(isRecord) : undefined;
+  return execution ? taskForRequest(execution, details) : undefined;
+}
+
 function interruptCard(details: Record<string, any>, args: Record<string, any> | undefined): CardLine[] {
   const task = taskForRequest(details, args);
   const command = matchingCommand(details, args);
@@ -628,6 +642,7 @@ function interruptCard(details: Record<string, any>, args: Record<string, any> |
         ? "interruption pending"
         : stringOr(state, "outcome not established");
   const lines = headerLines("SubtasksInterrupt", `${stringOr(task?.taskId ?? args?.taskId, "?")} · ${outcome}`);
+  lines.push(...runtimeLines(task));
   if (state === "conflicted") {
     lines.push(...bodyLines(["Manual resolution and SubtasksMarkClean required"], "warning", 1));
   }
@@ -645,6 +660,7 @@ function forceMergeCard(details: Record<string, any>, args: Record<string, any> 
         ? "in progress"
         : stringOr(state, "outcome not established");
   const lines = headerLines("SubtasksForceMerge", `${stringOr(task?.taskId ?? args?.taskId, "?")} · ${outcome}`);
+  lines.push(...runtimeLines(task));
   // #126: forced-salvage provenance, when the landing did not use an ordinary
   // verified checkpoint.
   const salvageCommand = matchingCommand(details, args);
@@ -670,6 +686,10 @@ function markCleanCard(details: Record<string, any>): CardLine[] {
     const paths = Array.isArray(details.paths) ? details.paths.filter((entry: unknown) => typeof entry === "string" && entry.trim()) : [];
     const lines = headerLines("SubtasksMarkClean", "conflict gate cleared");
     if (paths.length > 0) lines.push(...bodyLines([paths.join(", ")], undefined, 1));
+    const landed = Array.isArray(details.completionAggregates) ? details.completionAggregates.filter(isRecord) : [];
+    for (const entry of landed) {
+      if (typeof entry.runtime === "string") lines.push(...bodyLines([`${stringOr(entry.taskId, "?")} landed · Runtime: ${entry.runtime}`], undefined, 1));
+    }
     return lines;
   }
   return headerLines("SubtasksMarkClean", "no active conflict gate");

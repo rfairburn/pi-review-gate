@@ -1309,8 +1309,13 @@ tool result already confirms that landing and carries the same group aggregate
 separate completion notification follows for it. Each completion reports the
 COMPLETE verdict or not-yet-complete sibling list, plus the estimated top-off
 opportunity after already-queued work when scheduling information is available.
-Use `SubtasksInspect` for the durable execution revision and task timing rather
-than expecting them in completion notifications. Internal `CAPTURING`,
+Whatever reports that a task left the live view also gives its final runtime
+(see [Runtime](#runtime)): the completion, failure, conflict, or paused
+notification, the settlement note for a user's `/subtask-interrupt`, and the
+direct tool result that replaces a notification for a synchronous landing or an
+interrupt. A notice about a task that is still in the live view does not.
+Use `SubtasksInspect` for the durable execution revision and per-phase task
+timing rather than expecting them in completion notifications. Internal `CAPTURING`,
 `ACCEPTED`, `WAITING_TO_LAND`, and `LANDING` progress remains durable and
 user-visible without starting model turns.
 
@@ -1322,8 +1327,8 @@ This is a global UI preference rather than conversation state. The expanded view
 only active tasks (up to 16), while its combined newest-ten activity feed may
 temporarily retain events from tasks that have already landed.
 
-After `SubtasksContinue` resumes an `execute` task, its row shows `[running]`
-while the executor works and `[reviewing]` when a new review starts, and the
+After `SubtasksContinue` resumes an `execute` task, its row shows `running`
+while the executor works and `reviewing` when a new review starts, and the
 renewed review row shows that cycle's own reviewers. The `continue delivered`
 segment reports command delivery separately. Reviewer details retained from
 the earlier run are never republished as current; that history remains
@@ -1333,9 +1338,19 @@ meaning](#live-status-row-meaning)).
 ### Live status row meaning
 
 Each expanded live-view row renders as
-`kind · title [state] · executor`, optionally followed by a reviewer segment
-and then a command-receipt segment. One rule governs both, for every kind and
-in every lifecycle position:
+`runtime · state · kind · title · executor`, optionally followed by a reviewer
+segment and then a command-receipt segment, for example:
+
+```text
+12m34s · reviewing · execute · Diagnose full-suite hang · provider/model · reviewers reviewer-a (reviewing) · steer queued
+```
+
+Runtime and state come first so that the right edge of the terminal never hides
+them. When a row does not fit, it drops the command receipt, then the
+reviewers, then the provider prefix of the model, and then shortens the title.
+
+One rule governs both optional segments, for every kind and in every lifecycle
+position:
 
 - The reviewer segment `reviewers <labels> (<phase>)` appears only when the
   task's review record belongs to the task's current generation **and** its
@@ -1355,8 +1370,30 @@ in every lifecycle position:
 - The command-receipt segment (`continue delivered`, `steer queued`, …)
   reports only the latest subtask command's delivery state. It is separate
   from the reviewer segment and is never evidence of who is working.
-- The compact indicator line stays title-and-state only; full reviewer and
+- The compact indicator line shows only the title, state, and runtime of up to
+  three tasks, as in `Diagnose full-suite hang (running, 12m34s)`. When it does
+  not fit, it shortens the titles, then names fewer tasks, and then shows
+  `queued` without the reason. On a very narrow terminal it shows only the
+  first task, with the runtime before its state and title. Full reviewer and
   command history remains available through `SubtasksInspect`.
+
+#### Runtime
+
+A subtask has one runtime. The live row, the compact line, notifications, and
+the elapsed time in a `SubtasksWatch` checkpoint all show it in the same format
+as `ShellStart` jobs, and `SubtasksInspect` gives it in milliseconds as the
+timing total.
+
+It is the time the task was active: queued, capturing, running, in review, or
+landing. It does not depend on what is on screen, and a worker turn or a review
+never restarts it. Time the task was stopped does not count. A task that ran for
+ten minutes, waited an hour for `SubtasksContinue`, and then ran for five more
+has a runtime of 15 minutes, and clearing a conflict adds nothing. Time the
+application was closed does not count either. After an unclean exit, the runtime
+resumes from the last state saved before it.
+
+In the interactive TUI, the mounted view advances about every five seconds even
+when no new activity arrives.
 
 Each activity line in the expanded view's recent-activity feed renders as
 `task title · phase · message`.

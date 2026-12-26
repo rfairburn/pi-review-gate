@@ -558,7 +558,7 @@ review: { activeReviewers: [
     // agent default — and never keep labeling it with the original executor
     // after the successor first appears.
     const activeLines = widgetFrames
-      .map((frame) => frame.find((line) => /failover-task \[(running|correcting|reviewing)\]/.test(line)) ?? "")
+      .map((frame) => frame.find((line) => / · (running|correcting|reviewing) · execute · failover-task · /.test(line)) ?? "")
       .filter(Boolean);
     assert.ok(activeLines.length > 0, `expected active widget frames: ${JSON.stringify(widgetFrames.slice(0, 4))}`);
     const successorLines = activeLines.filter((line) => line.includes("exec-b-effective"));
@@ -764,14 +764,14 @@ review: { activeReviewers: [
 
     // While active before failover the task showed its named model...
     const activeLines = widgetFrames
-      .map((frame) => frame.find((line) => /modelless-task \[(running|correcting|reviewing)\]/.test(line)) ?? "")
+      .map((frame) => frame.find((line) => / · (running|correcting|reviewing) · execute · modelless-task · /.test(line)) ?? "")
       .filter(Boolean);
     assert.ok(activeLines.some((line) => /· model-a/.test(line)),
       `expected an active frame showing the original named model: ${JSON.stringify(activeLines)}`);
     // ...and once the model-less successor's executing progress arrives, no
     // active frame may keep displaying the predecessor's model; the label
     // falls back to the successor's own identity (its agent id).
-    const successorLines = activeLines.filter((line) => /modelless-task \[(running|correcting|reviewing)\] · exec-b\b/.test(line));
+    const successorLines = activeLines.filter((line) => / · (running|correcting|reviewing) · execute · modelless-task · exec-b\b/.test(line));
     assert.ok(successorLines.length > 0,
       `no active frame showed the model-less successor's own identity: ${JSON.stringify(activeLines)}`);
     const firstSuccessor = activeLines.indexOf(successorLines[0]!);

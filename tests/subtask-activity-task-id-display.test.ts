@@ -60,6 +60,7 @@ function widgetTask(overrides: Partial<SubtaskWidgetTaskSnapshot> = {}): Subtask
     state: "running",
     updatedAt: "2024-01-01T00:00:00.000Z",
     createdAt: "2024-01-01T00:00:00.000Z",
+    runtimeMs: 754_000,
     executorModel: "gpt-x",
     queuedExecutorAssigned: false,
     ...overrides,
@@ -99,7 +100,7 @@ test("#229 default hides the owning-task prefix and the toggle restores then hid
   // and the active-task row (state and actual executor model) never changes.
   for (const lines of [off, on, offAgain]) {
     assert.ok(lines.some((line) => line.includes(`${EXAMPLE_TITLE} · working ·`)));
-    assert.equal(lines[1], `  execute · ${EXAMPLE_TITLE} [running] · gpt-x`);
+    assert.equal(lines[1], `  12m34s · running · execute · ${EXAMPLE_TITLE} · gpt-x`);
   }
 });
 
@@ -177,8 +178,8 @@ test("#229 each activity line is judged against its own task, across mixed tasks
   const off = expandedLines(recent, defaultConfig, tasks);
   const on = expandedLines(recent, showIdsConfig, tasks);
   for (const lines of [off, on]) {
-    assert.equal(lines[1], "  execute · Diagnose full-suite hang [running] · gpt-x");
-    assert.equal(lines[2], "  execute · Audit search exclusions [reviewing] · claude-external · reviewers reviewer-a (reviewing) · steer queued");
+    assert.equal(lines[1], "  12m34s · running · execute · Diagnose full-suite hang · gpt-x");
+    assert.equal(lines[2], "  12m34s · reviewing · execute · Audit search exclusions · claude-external · reviewers reviewer-a (reviewing) · steer queued");
   }
 });
 
@@ -244,7 +245,8 @@ test("#229 the live panel toggles against the live config while the durable reco
 
   // The task row keeps the durable state and the actual invocation's model.
   for (const lines of [first, second, third]) {
-    assert.equal(lines[1], `  execute · ${EXAMPLE_TITLE} [reviewing] · gpt-x · reviewers reviewer-a (reviewing)`);
+    // The live panel uses the real clock, so only the seconds are normalized.
+    assert.equal(lines[1]!.replace(/^  \d+s · /, "  0s · "), `  0s · reviewing · execute · ${EXAMPLE_TITLE} · gpt-x · reviewers reviewer-a (reviewing)`);
   }
 
   // Canonical record data and identity are untouched by any render.

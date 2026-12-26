@@ -40,6 +40,7 @@ function widgetTask(overrides: Partial<SubtaskWidgetTaskSnapshot> = {}): Subtask
     state: "running" as BackgroundTaskState,
     updatedAt: "2024-01-01T00:00:00.000Z",
     createdAt: "2024-01-01T00:00:00.000Z",
+    runtimeMs: 5_000,
     queuedExecutorAssigned: false,
     ...overrides,
   };
@@ -197,7 +198,7 @@ workerResources: {
     tasks: [widgetTask({ executorEntryId: "external-fake", executorSelection: { source: "external" as const, id: "fake" } })],
     recent: [],
   }, catalogGainedModel);
-  const taskLine = createSubtaskLiveView(rendered.lines).render(400).find((line) => line.startsWith("  execute · "))!;
+  const taskLine = createSubtaskLiveView(rendered.lines).render(400).find((line) => line.startsWith("  5s · running · execute · "))!;
   assert.ok(taskLine.includes("· fake"), taskLine);
   assert.ok(!taskLine.includes("never-served-9"), taskLine);
 
@@ -216,7 +217,7 @@ test("compact widget count stays one per task regardless of executor identity", 
     ],
     recent: [],
   }, config);
-  assert.deepEqual(rendered.lines, ["⟳ 2 background subtasks — One (running), Two (running)"]);
+  assert.deepEqual(rendered.lines, ["⟳ 2 background subtasks — One (running, 5s), Two (running, 5s)"]);
 });
 
 test("renderSubtaskWidget compact view renders queue states, overflow, conflicts, and clearing", () => {
@@ -225,14 +226,14 @@ test("renderSubtaskWidget compact view renders queue states, overflow, conflicts
     tasks: [widgetTask({ state: "queued", queuedExecutorAssigned: false })],
     recent: [],
   }, config);
-  assert.deepEqual(waiting.lines, ["⟳ 1 background subtask — Task one (queued: executor capacity wait)"]);
+  assert.deepEqual(waiting.lines, ["⟳ 1 background subtask — Task one (queued: executor capacity wait, 5s)"]);
 
   const assigned = renderSubtaskWidget({
     expanded: false,
     tasks: [widgetTask({ state: "queued", queuedExecutorAssigned: true })],
     recent: [],
   }, config);
-  assert.deepEqual(assigned.lines, ["⟳ 1 background subtask — Task one (queued: executor assigned/startup)"]);
+  assert.deepEqual(assigned.lines, ["⟳ 1 background subtask — Task one (queued: executor assigned/startup, 5s)"]);
 
   const overflow = renderSubtaskWidget({
     expanded: false,
@@ -244,7 +245,7 @@ test("renderSubtaskWidget compact view renders queue states, overflow, conflicts
     ],
     recent: [],
   }, config);
-  assert.deepEqual(overflow.lines, ["⟳ 4 background subtasks — A (running), B (running), C (running), +1 more"]);
+  assert.deepEqual(overflow.lines, ["⟳ 4 background subtasks — A (running, 5s), B (running, 5s), C (running, 5s), +1 more"]);
 
   const conflict = renderSubtaskWidget({
     expanded: false,
@@ -276,9 +277,9 @@ test("renderSubtaskWidget expanded view orders fixed rows by createdAt, bounds t
   const componentLines = createSubtaskLiveView(rendered.lines).render(400);
   const lines = componentLines.join("\n");
   assert.ok(lines.includes("⟳ 17 active background subtasks — expanded live view (/subtasks-view to collapse)"));
-  const taskLines = componentLines.filter((line) => line.startsWith("  execute · "));
+  const taskLines = componentLines.filter((line) => line.startsWith("  5s · running · execute · "));
   assert.equal(taskLines.length, 16);
-  assert.ok(taskLines[0]!.startsWith("  execute · Task 0 [running] · executor pending"));
+  assert.ok(taskLines[0]!.startsWith("  5s · running · execute · Task 0 · executor pending"));
   assert.ok(lines.includes("  … 1 additional active task omitted"));
   assert.ok(lines.includes("  Recent activity (10 newest events across all tasks):"));
   assert.ok(lines.includes("    Task 0 · running · a long message that is quite long but under the bound"));

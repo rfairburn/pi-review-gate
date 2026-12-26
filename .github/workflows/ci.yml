@@ -2228,6 +2228,11 @@ jobs:
       - name: SubtasksInspect recorded executor label (native)
         timeout-minutes: 3
         run: node --test dist-test/tests/subtasks-inspect-executor-label.test.js
+      # #228: both files run in full: the subtask runtime on every surface, the
+      # width-aware live rows, the repaint timer, and the live row's segments.
+      - name: Subtask elapsed runtime (native)
+        timeout-minutes: 3
+        run: node --test dist-test/tests/subtask-runtime.test.js dist-test/tests/subtask-continuation-review-row.test.js
       # #833: the external-agent catalog rename/edit/delete round-trip runs
       # natively on this Windows runner. The fixture keeps its chmod(0600)
       # setup, and because Windows chmod is advisory for a writable regular

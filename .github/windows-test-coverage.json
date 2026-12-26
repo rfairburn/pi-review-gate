@@ -1210,7 +1210,8 @@
           "job": "ci.yml#windows-launcher",
           "filter": "full",
           "env": {
-            "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1"
+            "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1",
+            "PI_REVIEW_GATE_EXPECT_PI_VERSION": "1.12.0"
           }
         }
       ]
@@ -4302,6 +4303,30 @@
         {
           "job": "ci.yml#windows-shell",
           "filter": "full"
+        }
+      ]
+    },
+    "tests/ci-workflow.test.ts": {
+      "triage": "a",
+      "reason": "Workflow text contract. The case for the pinned Pi install in the Windows launcher job runs there, on a Windows checkout; the other cases still run only on Linux, a gap to close.",
+      "nativeCases": ["native Windows launcher job freshly installs the pinned Pi and requires exact command-path coverage"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": ["^native Windows launcher job freshly installs the pinned Pi and requires exact command-path coverage$"]
+        }
+      ]
+    },
+    "tests/session-host-native-search-parity.test.ts": {
+      "triage": "a",
+      "reason": "Compares the saved-conversation search with the matcher of the installed pinned Pi over real saved files, whose Windows paths are part of the searched text.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": "full",
+          "env": {
+            "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1"
+          }
         }
       ]
     }

@@ -732,7 +732,7 @@ async function runRegistrationSmoke(
   }
 }
 
-test("fresh Pi 1.12.0 install launches through the resolver and registers the candidate without a provider call", { timeout: 180_000 }, async (t) => {
+test("fresh install of the pinned Pi launches through the resolver and registers the candidate without a provider call", { timeout: 180_000 }, async (t) => {
   const runtimeBin = requirePath("PI_REVIEW_GATE_INSTALLED_PI_BIN");
   const agentRoot = requirePath("PI_REVIEW_GATE_INSTALLED_AGENT");
   const candidateEntry = requirePath("PI_REVIEW_GATE_CANDIDATE_ENTRY");

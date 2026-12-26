@@ -118,7 +118,7 @@ const GRAMMAR_QUERIES = [
   "re:", "re:   ", "re:[", "re:(", "RE:node", "re:.*", "re:(?<x>a)(?<x>b)",
 ];
 
-test("the saved-catalog matcher matches and scores exactly like the pinned Pi 1.12.0 native matchSession", (t) => {
+test("the saved-catalog matcher matches and scores exactly like the native matchSession of the pinned Pi", (t) => {
   const native = loadNativeSearch(t);
   if (!native) return;
 
@@ -225,16 +225,12 @@ test("the saved-catalog matcher matches and scores exactly like the pinned Pi 1.
   );
 });
 
-test("native saved search reads synthetic global files through the public SDK and matches the pinned Pi 1.12.0 /resume", async (t) => {
-  const native = loadNativeSearch(t);
-  if (!native) return;
-  const agentPackage = findReferenceAgentDir()!;
-  const piExecutable = join(agentPackage, "dist", "cli.js");
-  const sdk = resolveNativeSessionSdk(piExecutable, { expectedPiVersion: PI_SEARCH_VERSION });
-
-  // Every file and directory below is created exclusively by this test.
-  // Cleanup checks individual creation identities, never recursively scans,
-  // and preserves unknown/replaced entries instead of cleaning a temp prefix.
+/**
+ * One private fixture tree. Cleanup checks individual creation identities, never
+ * recursively scans, and preserves unknown/replaced entries instead of cleaning
+ * a temp prefix.
+ */
+function fixtureTree(t: { after(fn: () => void): void }) {
   const root = realpathSync(mkdtempSync(join(process.cwd(), "node_modules", ".native-search-parity-")));
   const files: Array<{ path: string; dev: bigint; ino: bigint }> = [];
   const directories: Array<{ path: string; dev: bigint; ino: bigint }> = [];
@@ -245,6 +241,12 @@ test("native saved search reads synthetic global files through the public SDK an
   };
   rememberDirectory(root);
   const directory = (path: string): string => { mkdirSync(path, { mode: 0o700 }); return rememberDirectory(path); };
+  const file = (path: string, lines: readonly unknown[]): string => {
+    writeFileSync(path, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, { flag: "wx", mode: 0o600 });
+    const stat = lstatSync(path, { bigint: true });
+    files.push({ path, dev: stat.dev, ino: stat.ino });
+    return path;
+  };
   const sameIdentity = (entry: { path: string; dev: bigint; ino: bigint }, kind: "file" | "directory"): boolean => {
     try {
       const stat = lstatSync(entry.path, { bigint: true });
@@ -259,6 +261,17 @@ test("native saved search reads synthetic global files through the public SDK an
       try { rmdirSync(entry.path); } catch { /* Unknown contents remain untouched. */ }
     }
   });
+  return { root, directory, file };
+}
+
+test("native saved search reads synthetic global files through the public SDK and matches /resume in the pinned Pi", async (t) => {
+  const native = loadNativeSearch(t);
+  if (!native) return;
+  const agentPackage = findReferenceAgentDir()!;
+  const piExecutable = join(agentPackage, "dist", "cli.js");
+  const sdk = resolveNativeSessionSdk(piExecutable, { expectedPiVersion: PI_SEARCH_VERSION });
+
+  const { root, directory, file } = fixtureTree(t);
   const agentDir = directory(join(root, "agent"));
   const sessionsRoot = directory(join(agentDir, "sessions"));
   const workspaces = [directory(join(root, "workspace-alpha")), directory(join(root, "workspace-beta"))];
@@ -288,9 +301,7 @@ test("native saved search reads synthetic global files through the public SDK an
       { type: "message", id: "assistant", parentId: "user", timestamp,
         message: { role: "assistant", content: [{ type: "text", text: entry.text }], timestamp: Date.parse(timestamp) } },
     ];
-    writeFileSync(path, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, { flag: "wx", mode: 0o600 });
-    const stat = lstatSync(path, { bigint: true });
-    files.push({ path, dev: stat.dev, ino: stat.ino });
+    file(path, lines);
   }
   const nativeInfos = (await Promise.all(
     projects.map((project) => sdk.SessionManager.listAll(project) as Promise<SdkSearchRow[]>),
@@ -360,6 +371,149 @@ test("native saved search reads synthetic global files through the public SDK an
   const tieScores = ["tie-newer", "message-only"].map((id) =>
     matchSavedSessionFields(fieldsOf(nativeInput.find((info) => info.id === id)!), parsedTie));
   assert.deepEqual(tieScores[0], tieScores[1], "the two rows named Rollout score the same");
+});
+
+/**
+ * The branded catalog's search equals the pinned Pi 1.12.0 native relevance
+ * search: each field (name, id, complete message text, cwd) is matched
+ * separately, ids and message text match only as exact substrings, names and
+ * the working directory still match fuzzily, and the tier of the best field
+ * dominates the fuzzy score. The explicit per-field semantic cases above
+ * control the fields instead of keeping them under a long fixture path.
+ */
+test("branded saved catalog search matches the native matcher of the pinned Pi", async (t) => {
+  const native = loadNativeSearch(t);
+  if (!native) return;
+
+  const { root, directory, file } = fixtureTree(t);
+  const agentDir = directory(join(root, "agent"));
+  const projectDir = directory(join(directory(join(agentDir, "sessions")), "search-project"));
+  const workspace = directory(join(root, "workspace"));
+  const sourceEntries: Array<Omit<SdkSearchRow, "path">> = [
+    {
+      id: "z-recent",
+      cwd: workspace,
+      name: "Kubernetes rollout",
+      allMessagesText: "Fix retry logic for the background queue\nand deployment errors",
+      modified: new Date("2025-01-10T00:00:00.000Z"),
+    },
+    {
+      id: "a-older",
+      cwd: workspace,
+      name: "SearchIndex migration",
+      allMessagesText: "Implement session catalog   search using matcher",
+      modified: new Date("2025-01-08T00:00:00.000Z"),
+    },
+    {
+      id: "m-oldest",
+      cwd: workspace,
+      name: "Build pipeline",
+      allMessagesText: "Update docs; debug matcher\nwith whitespace",
+      modified: new Date("2025-01-07T00:00:00.000Z"),
+    },
+    {
+      id: "n-middle",
+      cwd: workspace,
+      allMessagesText: "Search tool on migration for the user",
+      modified: new Date("2025-01-09T00:00:00.000Z"),
+    },
+    {
+      id: "named-matcher",
+      cwd: workspace,
+      name: "Matcher triage",
+      allMessagesText: "unrelated notes about the ranking",
+      modified: new Date("2025-01-06T00:00:00.000Z"),
+    },
+    {
+      id: "a1b2c3d4",
+      cwd: workspace,
+      name: "Weekly sync",
+      allMessagesText: "planning the sprint review for the team",
+      modified: new Date("2025-01-05T00:00:00.000Z"),
+    },
+    {
+      id: "boundary-row",
+      cwd: workspace,
+      name: "ZetaFieldTail",
+      allMessagesText: "HeadFieldStart notes for the boundary demo",
+      modified: new Date("2025-01-04T00:00:00.000Z"),
+    },
+  ];
+  const sdkEntries: SdkSearchRow[] = [];
+  for (const [index, entry] of sourceEntries.entries()) {
+    const path = file(join(projectDir, `native-${index}.jsonl`), [
+      { type: "session", version: 3, id: entry.id, timestamp: "2025-01-01T00:00:00.000Z", cwd: entry.cwd },
+      { type: "meta", ...(entry.name !== undefined ? { name: entry.name } : {}) },
+    ]);
+    sdkEntries.push({ ...entry, path });
+  }
+  const catalog = await listSavedSessions({
+    agentDir,
+    listAll: async (sessionDir) => sessionDir === projectDir ? sdkEntries : [],
+  });
+  const byId = new Map(sdkEntries.map((entry) => [entry.id, entry]));
+  const nativeInput = catalog.rows.map((row): NativeSearchSession => {
+    const source = byId.get(row.id)!;
+    return {
+      id: source.id,
+      ...(source.name !== undefined ? { name: source.name } : {}),
+      allMessagesText: source.allMessagesText,
+      cwd: source.cwd,
+      modified: source.modified,
+    };
+  });
+  const queries = [
+    "",
+    "   ",
+    "matcher",
+    'search "catalog   search"',
+    '"DEBUG matcher"',
+    '"background queue and deployment"',
+    "re:DEPLOYMENT",
+    "re:^z-recent",
+    "re:workspace$",
+    "re:.*",
+    "re:",
+    "re:[",
+    'search "catalog search',
+    "RE:deployment",
+    // Pi 1.5 semantics: exact-only ids and message text, fuzzy names and cwd,
+    // and no match across a field boundary.
+    "dpl", "deploy", "abc", "b2c3", "c3d4", "sprint", "planning review",
+    "ZetaFieldTail", "HeadFieldStart", '"ZetaFieldTail HeadFieldStart"',
+    "re:ZetaFieldTail\\s+HeadFieldStart", "re:ZetaFieldTail|HeadFieldStart",
+    "ZetaFieldTail HeadFieldStart", "boundary ranking",
+  ];
+
+  for (const query of queries) {
+    const expected: NativeSearchSession[] = native.filterAndSortSessions(nativeInput, query, "relevance");
+    const actual = searchSavedSessions(catalog, query);
+    assert.deepEqual(actual.map((row) => row.id), expected.map((session) => session.id), `query ${JSON.stringify(query)}`);
+    for (const row of actual) {
+      assert.strictEqual(row, catalog.rows.find((candidate) => candidate.id === row.id),
+        `query ${JSON.stringify(query)} preserves the exact branded row reference`);
+    }
+  }
+
+  // The tier of the best-matching field dominates recency and fuzzy scores:
+  // the named row leads even though it is the oldest "matcher" hit, and a
+  // phrase or regex that would only match by joining two fields matches
+  // nothing, while each field alone still matches.
+  assert.deepEqual(
+    searchSavedSessions(catalog, "matcher").map((row) => row.id).slice(0, 1),
+    ["named-matcher"],
+    "an exact name hit outranks every exact id/message hit regardless of modification time",
+  );
+  assert.deepEqual(searchSavedSessions(catalog, '"ZetaFieldTail HeadFieldStart"'), [],
+    "a quoted phrase never matches across the name/message field boundary");
+  assert.deepEqual(searchSavedSessions(catalog, "re:ZetaFieldTail\\s+HeadFieldStart"), [],
+    "a regular expression never matches across the name/message field boundary");
+  assert.deepEqual(searchSavedSessions(catalog, "ZetaFieldTail").map((row) => row.id), ["boundary-row"],
+    "the name field alone still matches");
+  assert.deepEqual(searchSavedSessions(catalog, "HeadFieldStart").map((row) => row.id), ["boundary-row"],
+    "the message field alone still matches");
+  assert.ok(searchSavedSessions(catalog, "b2c3").map((row) => row.id).includes("a1b2c3d4"),
+    "an id matches as an exact substring");
 });
 
 test("the pinned TUI fuzzy scorer is the scorer of the Pi release being matched", (t) => {

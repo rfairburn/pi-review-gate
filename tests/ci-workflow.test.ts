@@ -2003,7 +2003,7 @@ test("bounded cleanup ownership regressions run natively after the unchanged lau
     "the Windows job budget is exactly 25 minutes");
 });
 
-test("native Windows launcher job freshly installs and requires exact Pi 1.12.0 command-path coverage", () => {
+test("native Windows launcher job freshly installs the pinned Pi and requires exact command-path coverage", () => {
   const job = blockOf(readWorkflow(), "windows-launcher", 2);
   const installStart = job.indexOf("      - name: Install fresh locked Pi runtime (native Windows)");
   const smokeStart = job.indexOf("      - name: Installed Pi command RPC and registration smoke (native Windows)");

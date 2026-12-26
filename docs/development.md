@@ -1807,11 +1807,13 @@ launch proceeds while older bootstrap directories are actually reclaimed.
   sidebar text-field adapter's body-boundary and caret markers — it does that on
   a copy of the returned rows, so nothing writes into a component-owned cached
   array and the drawn frame, caret, and completion rows stay exactly as before.
-- `package.json` overrides linkedom's `htmlparser2` 10 with 12, because the
+- `package.json` overrides linkedom's `htmlparser2` 10 with 11, because the
   `domutils` 3 that 10 needs has known vulnerabilities and no fixed release. npm
   applies overrides only to this checkout's own installs. An install of the
   packed release still gets `htmlparser2` 10 and `npm audit` reports it there;
   linkedom uses only the parser and never calls the affected `domutils` code.
+  Do not move the override to 12 as is: it reads everything after a self-closed
+  `<script/>` or `<style/>` as raw text, which empties valid XHTML pages.
   Remove the override once linkedom accepts a newer `htmlparser2`.
 - The `run-as-binary` executor protocol (`pi-review-executor-jsonl-v1`) is documented in
   [Delegated execution](delegated-execution.md#external-harness-protocol).

@@ -6185,13 +6185,14 @@ export class BackgroundExecutionController {
     const resource = queued.group.scheduledWorkerResourceId!;
     const message = `Scheduled task ${queued.group.scheduledTaskId ?? queued.group.executionId} cannot run: pinned worker resource ${resource} no longer resolves in /review-settings. The due occurrence was skipped; fix the entry or its worker choice, and inspect the active tasks before re-dispatching.`;
     let failed = 0;
-    // #228: the time each skipped task was queued. A scheduled group holds one
-    // task unless more were added to it.
+    // #228: how long each skipped task was queued. More than one can be, once
+    // tasks were added to the scheduled group.
     const runtimes: string[] = [];
     for (const task of queued.group.tasks) {
       if (task.state !== "queued") continue;
       transitionTaskState(task, "failed");
-      runtimes.push(...finalRuntimeLines(task.state, taskTiming(task).totalMs));
+      const runtime = finalRuntime(task.state, taskTiming(task).totalMs);
+      if (runtime) runtimes.push(`Runtime: ${runtime} · ${task.taskId}`);
       task.error = message;
       task.summary = message;
       this.addActivity(task, "scheduled_route_failure", message);

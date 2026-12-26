@@ -112,6 +112,9 @@ test("settings removal of a queued scheduled task's pinned resource notifies the
     const scheduledTaskId = scheduled.tasks[0]!.taskId as string;
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 200));
     assert.equal(controller.inspect(scheduled.executionId, scheduledTaskId).tasks[0].state, "queued", "the occurrence is queued behind the busy pin");
+    // Work added to the still-queued occurrence is skipped with it.
+    await controller.add(scheduled.executionId, [{ title: "added", instructions: "SCHEDULED_SENTINEL", acceptanceCriteria: ["never runs"] }]);
+    const addedTaskId = controller.inspect(scheduled.executionId).tasks[1].taskId as string;
 
     // Settings Save: the pinned resource is removed from the live config, then
     // the production onSaved path re-syncs the execution tools.
@@ -132,7 +135,11 @@ test("settings removal of a queued scheduled task's pinned resource notifies the
     const userNotices = ui.slice(uiBefore);
     assert.equal(userNotices.length, 1, "exactly one user-visible notice");
     assert.match(userNotices[0]!, /^review gate: Scheduled task nightly cannot run: pinned worker resource pinned/);
-    assert.match(userNotices[0]!, /\nRuntime: \d+s$/, "#228: the notice says how long the task was queued");
+    assert.deepEqual(
+      userNotices[0]!.split("\n").slice(1).map((line) => line.replace(/^Runtime: \d+s · /, "")),
+      [scheduledTaskId, addedTaskId],
+      "#228: the notice says how long each skipped task was queued",
+    );
     assert.deepEqual(model.slice(modelBefore), [], "no model message, wake, steer, follow-up, or turn");
     assert.equal((await launched()).includes("scheduled"), false, "no executor started for the unrunnable occurrence");
     assert.equal(controller.groups.size, 2, "no automatic re-route, replacement, or retry");
@@ -142,7 +149,7 @@ test("settings removal of a queued scheduled task's pinned resource notifies the
       controller.add(scheduled.executionId, [{ title: "late", instructions: "SCHEDULED_SENTINEL", acceptanceCriteria: ["never runs"] }]),
       /pinned to worker resource pinned, which the current settings no longer offer for execute tasks; no tasks were added/,
     );
-    assert.equal(controller.inspect(scheduled.executionId).tasks.length, 1, "nothing was attached");
+    assert.equal(controller.inspect(scheduled.executionId).tasks.length, 2, "nothing was attached");
 
     // Positive control: an ordinary pre-start failure (#467 capture rejection)
     // in an unrelated group is still delivered to the model, not the user notice path.

@@ -11,6 +11,7 @@ import { BINARY_SAMPLE_BYTES, looksBinary, compareSnapshots, createPathSnapshot,
 import { RAW_CHECKPOINT_DAMAGE_PREFIX, captureRawReviewCheckpointAfterGitLoss, captureReviewAfterCheckpoint, captureReviewCheckpoint, compareReviewCheckpoints, loadReviewCheckpoint, locallyArmedGitWorkspace, matchesLocallyArmedGitWorkspace, releaseReviewCheckpoint, reviewCheckpointGitAbsenceSync, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type ReviewCheckpointChange, type ReviewCheckpointScope, type ReviewCheckpointState } from "./review-checkpoint";
 import { buildUnifiedPatch, type PatchBuildResult } from "./diff";
 import { buildEvidenceBundle, collectEvidenceChanges, compareToolPathSnapshots, recordReviewEvidenceNote, redactOutsideSnapshot, type EvidenceEvent, type EvidenceState } from "./evidence";
+import { isCleanupUnconfirmed } from "./checkpoint/errors";
 import {
   GitCheckpointError,
   compareGitCheckpoints,
@@ -684,7 +685,7 @@ async function runReviewCore(input: ReviewRunInput): Promise<ReviewRunOutput> {
       // must restore the original bases and release the private capture before
       // its own error is rethrown. After commitment this is a no-op: the
       // recovered owner stays under normal window/persistence ownership.
-      return rethrowAfterRelease(error, async () => { await settled.cancelSettlement!(); });
+      await settled.cancelSettlement();
     }
     throw error;
   } finally {
@@ -1070,9 +1071,7 @@ async function runReviewSettled(
       if (settled.cancelSettlement && isProvenCancellation(input.signal, error)) {
         throw new PreInvocationRecoveryCancelled();
       }
-      if (settled.cancelSettlement) {
-        return rethrowAfterRelease(error, async () => { await settled.cancelSettlement!(); });
-      }
+      await settled.cancelSettlement?.();
       throw error;
     }
   }
@@ -4334,10 +4333,11 @@ async function releaseGitReviewPin(cwd: string, descriptor: GitCheckpointDescrip
  * original error. The cleanup is the shared warning-only release, so the
  * original failure keeps its own identity: a cleanup problem is a warning,
  * never a replacement error and never a silently orphaned record.
+ * Nothing is released while the error says a Git child may still be live.
  * Never returns normally.
  */
 async function rethrowAfterRelease(error: unknown, release?: () => Promise<void>): Promise<never> {
-  await release?.();
+  if (!isCleanupUnconfirmed(error)) await release?.();
   throw error;
 }
 

@@ -393,6 +393,8 @@ function runCommand(command: string, args: readonly string[], options: CommandOp
     let failed = false;
     const kill = (): void => {
       failed = true;
+      // A refused kill reports an `error`, which must not send another.
+      if (bound.started()) return;
       try {
         child.kill("SIGKILL");
       } catch {
@@ -806,6 +808,7 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
     return (scratchPromise ??= (async (): Promise<Scratch | null> => {
       if (closed) return null;
       const info = await readSourceInfo();
+      if (unconfirmed) throw unconfirmed;
       let root: string;
       try {
         root = scratchRoot = await mkdtemp(join(tmpdir(), "prg-eol-"));

@@ -597,6 +597,7 @@ export class ParentCheckpointLedger {
         `advanceReviewCheckpoint refused (capture_timeout): ${messageOf(deadline.signal.reason)}`);
       return true;
     };
+    let unconfirmed = false;
     try {
       for (const old of [oldWindow, oldExchange]) {
         if (updates.has(old.descriptor)) continue;
@@ -636,6 +637,7 @@ export class ParentCheckpointLedger {
         }
         if ((advanced.ok || advanced.aborted) && expired()) return;
         if (!advanced.ok) {
+          unconfirmed = advanced.unconfirmed === true;
           // #803: the review-evidence advance is optional bookkeeping, never a
           // landing or conflict-clearance gate. Abandon the whole optional
           // advance: both BEFORE owners, the evidence/event offsets, and every
@@ -704,6 +706,12 @@ export class ParentCheckpointLedger {
       // advance failure that made this composite unreachable in the first
       // place (or turning tolerated bookkeeping into a landing failure).
       for (const update of updates.values()) {
+        if (unconfirmed && update.descriptor.kind === "git") {
+          // No Git command starts beside the advance's possibly live child.
+          this.reportParentCheckpointCleanupUnconfirmed(faultContext, "releaseReviewCheckpoint",
+            "release was not attempted: a Git process may still be live", update.descriptor.checkpoint.windowId);
+          continue;
+        }
         try {
           // A raw composite is released at the canonical root it was verified
           // against, which is not necessarily the caller's live source path.
@@ -770,7 +778,7 @@ export class ParentCheckpointLedger {
     checkpointId: string,
     context: BackgroundFaultContext,
     signal: AbortSignal,
-  ): Promise<{ ok: true; descriptor: ReviewCheckpointDescriptor } | { ok: false; detail: string; aborted?: boolean }> {
+  ): Promise<{ ok: true; descriptor: ReviewCheckpointDescriptor } | { ok: false; detail: string; aborted?: boolean; unconfirmed?: boolean }> {
     if (old.descriptor.kind === "git") {
       // Root resolution is an independent precondition, so it stays outside the
       // advance boundary. The selector paths are already repository-relative,
@@ -810,7 +818,7 @@ export class ParentCheckpointLedger {
         if (GIT_OWNERSHIP_REASONS.has(advanced.reason) && advanced.verification !== "composite") {
           throw new Error(`Parent Git checkpoint ownership validation failed: ${detail}`);
         }
-        return { ok: false, detail, aborted: advanced.reason === "aborted" };
+        return { ok: false, detail, aborted: advanced.reason === "aborted", unconfirmed: advanced.reason === "cleanup_unconfirmed" };
       }
       return { ok: true, descriptor: { kind: "git", checkpoint: advanced.value.descriptor } };
     }
@@ -844,7 +852,7 @@ export class ParentCheckpointLedger {
     if (advanced.verification === "original-owner") {
       throw new Error(`Parent raw checkpoint ownership validation failed: ${advanced.detail ?? advanced.reason}`);
     }
-    return { ok: false, detail, aborted: advanced.reason === "aborted" };
+    return { ok: false, detail, aborted: advanced.reason === "aborted", unconfirmed: advanced.reason === "cleanup_unconfirmed" };
   }
 
   /** A missing sidecar acknowledgement leaks conservatively; it must not

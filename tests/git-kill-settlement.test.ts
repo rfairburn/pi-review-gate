@@ -15,17 +15,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import test, { type TestContext } from "node:test";
+import { normalizeConfig } from "../src/config";
 import { isCleanupUnconfirmed, settleAll, GitCheckpointError } from "../src/checkpoint/errors";
 import { runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "../src/checkpoint/run-git";
 import { createLandingEolBatch } from "../src/execution/landing-eol-batch";
 import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
 import { createCommitWithParent } from "../src/execution/wave-commits";
+import { executeWave } from "../src/execution/wave-controller";
 import { executeWaveLanding, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase } from "../src/execution/wave-repository";
 import { createWorkerWorktree, pinCommit } from "../src/execution/wave-worktrees";
 import {
   advanceGitCheckpoint, armGitCheckpoint, compareGitCheckpoints, compareToGitCheckpoint, releaseGitCheckpointPin, type GitCheckpointOptions,
 } from "../src/git-checkpoint";
+import { runReview } from "../src/review";
 import { holdGit } from "./helpers/held-git";
 import { reportedTeardown } from "./helpers/reported-teardown";
 
@@ -231,6 +234,8 @@ const checkpointCases: Array<{ name: string; words: RegExp; kept: RegExp; prepar
     } },
   { name: "advance keeps its pin and scratch", words: / read-tree /, kept: /^advanced[\\/]arm-\w+$/,
     prepare: async (root) => { const { descriptor } = await arm(root, "before"); return () => advanceGitCheckpoint(root, descriptor, ["file.txt"], "advanced", options); } },
+  { name: "advance does not look for the pin of a stuck update-ref", words: / update-ref .*advanced/, kept: /record\.json$/,
+    prepare: async (root) => { const { descriptor } = await arm(root, "before"); return () => advanceGitCheckpoint(root, descriptor, ["file.txt"], "advanced", options); } },
   { name: "release keeps the scratch of a pin it may not have deleted", words: / update-ref .*-d /, kept: /record\.json$/,
     prepare: async (root) => {
       const { descriptor } = await arm(root, "before");
@@ -292,6 +297,87 @@ test("#1320 a stuck parent checkpoint check keeps its type for the subtask that 
   assert.ok(isCleanupUnconfirmed(error), String(error));
   assert.match(error.message, /Parent checkpoint guard refused: cleanup_unconfirmed/);
   await closed();
+});
+
+test("#1320 a stuck second parent advance does not release the first one beside it", async (t) => {
+  const { root, git } = await repository(t);
+  const baseline = async (id: string) => ({ kind: "checkpoint" as const, cwd: root, capturedAt: "", descriptor: { kind: "git" as const, checkpoint: (await arm(root, id)).descriptor } });
+  const window = { id: 1, baseline: await baseline("window"), activeExchange: { baseline: await baseline("exchange") }, evidence: { events: [], finalAssistantSummaries: [] }, requestHistory: [] };
+  const warnings: string[] = [];
+  const ledger = new ParentCheckpointLedger({
+    cwd: () => root, state: () => ({ reviewWindow: window }), config: () => normalizeConfig({ review: { reviewLandedChanges: false } }),
+    addActivityContext: (_context: unknown, _phase: string, message: string) => { warnings.push(message); },
+  } as unknown as ConstructorParameters<typeof ParentCheckpointLedger>[0]);
+  const before = new Map([[window.baseline.descriptor, new Set<string>()], [window.activeExchange.baseline.descriptor, new Set<string>()]]);
+  // The exchange's own checkpoint is first named when its advance starts.
+  const { later, closed } = holdGit(t, /\/exchange\b/, 60_000);
+  await ledger.checkpointParent(1, window.baseline as never, before, root, ["file.txt"], {}, { reviewed: true } as never);
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  assert.match(warnings.join("\n"), /release was not attempted: a Git process may still be live/);
+  assert.match(git("for-each-ref", "--format=%(refname)"), /parent-landed-/, "the first advance's pin is kept");
+  await closed();
+});
+
+test("#1320 a stuck review comparison does not release its checkpoint beside it", async (t) => {
+  const { root, git } = await repository(t);
+  const { descriptor } = await arm(root, "before");
+  await writeFile(join(root, "file.txt"), "again\n");
+  const { later, closed } = holdGit(t, / read-tree /, 60_000);
+  const error = await runReview({
+    cwd: root, request: "stuck comparison", config: normalizeConfig({ enabled: true }),
+    before: { kind: "git", descriptor, cwd: root, capturedAt: new Date().toISOString() },
+    evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" },
+  }).then((output) => assert.fail(JSON.stringify(output)), (reason: unknown) => reason);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  assert.equal(git("for-each-ref", "--format=%(refname)").split("\n").filter((ref) => ref.includes("checkpoint")).length, 2, "both pins are kept");
+  await closed();
+});
+
+test("#1321 a wave keeps the worktree a stuck commit-tree runs in", async (t) => {
+  const { root } = await repository(t);
+  const artifactDir = join(root, "..", "artifacts");
+  await mkdir(artifactDir);
+  // An executor that changes nothing leaves a clean worktree, which a finished wave removes.
+  const script = "process.stdin.resume().on('end', () => { console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Done.' })) })";
+  // The first commit-tree records the wave's base, the second the worker's candidate.
+  let commits = 0;
+  const { later, closed } = holdGit(t, { test: (command) => command.startsWith("git commit-tree ") && (commits += 1) === 2 });
+  const result = await executeWave({
+    cwd: root, artifactDir, maxWorkers: 1, tasks: [{ title: "nothing", instructions: "noop", acceptanceCriteria: [] }],
+    config: normalizeConfig({
+      externalAgents: { idle: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", script] } } },
+      execution: {
+        workerResources: { default: { selection: { source: "external", id: "idle" }, maxConcurrent: 1 } },
+        routes: { execute: [{ resourceId: "default" }], research: [] },
+      },
+    }),
+  });
+  const task = result.taskResults[0]!;
+  assert.match(task.error ?? "", /cleanup_unconfirmed/, JSON.stringify(task));
+  assert.ok(existsSync(task.worktree!), "the worktree Git may still be using is kept");
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+});
+
+test("#1321 line-ending conversion sends one kill even when it is refused", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const children: ScriptedChild[] = [];
+  t.mock.method(childProcess, "spawn", (() => {
+    const child = new ScriptedChild();
+    child.refuse = true;
+    children.push(child);
+    return child;
+  }) as unknown as typeof childProcess.spawn);
+  const batch = createLandingEolBatch({ sourceRoot: tmpdir(), config });
+  const outcome = observe(batch.canonical([{ path: "file.txt", bytes: Buffer.from("a\r\n") }]));
+  for (let turn = 0; children.length === 0 && turn < 1_000; turn += 1) await outcome();
+  assert.ok(children.length > 0);
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(children.map(({ kills }) => kills), children.map(() => ["SIGKILL"]));
+  t.mock.timers.tick(BOUND);
+  assert.ok(isCleanupUnconfirmed((await outcome())?.error));
+  await assert.rejects(batch.close(), isCleanupUnconfirmed);
 });
 
 const config = { autocrlf: "", eol: "" };

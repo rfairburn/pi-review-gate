@@ -11,7 +11,7 @@ import type { TestContext } from "node:test";
  * finishes by itself. `started` settles once it is running, and
  * `later` lists the Git commands started after it.
  */
-export function holdGit(t: TestContext, words: RegExp, timeoutMs?: number): { later: string[]; started: Promise<void>; closed: () => Promise<unknown> } {
+export function holdGit(t: TestContext, words: Pick<RegExp, "test">, timeoutMs?: number): { later: string[]; started: Promise<void>; closed: () => Promise<unknown> } {
   let held: ChildProcess | undefined;
   let limited = false;
   let events: Array<() => void> | undefined = [];
@@ -52,5 +52,5 @@ export function holdGit(t: TestContext, words: RegExp, timeoutMs?: number): { la
     }
     return result;
   });
-  return { later, started, closed: () => closed ?? Promise.reject(new Error(`no Git command matched ${words}`)) };
+  return { later, started, closed: () => closed ?? Promise.reject(new Error("no Git command was held")) };
 }

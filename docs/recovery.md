@@ -400,6 +400,13 @@ running, the landing fails with `cleanup_unconfirmed` instead of being retried o
 treating the affected files as unconvertible. The temporary line-ending folder is
 then kept and named in the message; delete it once no Git process uses it.
 
+After any `cleanup_unconfirmed` result, the locks the subtask held are still
+released, and other subtasks can start. Continuing the subtask is also allowed,
+except for the unfinished worktree described above. This keeps one stuck process
+from blocking the repository, but new work can overlap with it. Before you
+continue, check that no Git process is still using the repository or the
+subtask's worktree.
+
 ## Explicit salvage of worker work without a checkpoint
 
 Some failed tasks never produce an ordinary verified checkpoint: the executor

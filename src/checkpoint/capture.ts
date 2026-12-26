@@ -11,7 +11,7 @@ import { copyFile, lstat, open, readlink, rm, stat, utimes } from "node:fs/promi
 import { join } from "node:path";
 
 import { handleStatExact, lstatExact, type ExactFileStat } from "../exact-file-stat";
-import { GitCheckpointError, SettledGitIndexCorruption, fsCodeOf, messageOf, throwIfAborted } from "./errors";
+import { GitCheckpointError, SettledGitIndexCorruption, fsCodeOf, isCleanupUnconfirmed, messageOf, throwIfAborted } from "./errors";
 import { OID_RE_40, OID_RE_64, isSafeRelativePath, sameStatIdentity, statIdentityOf, type GitCheckpointUntrackedEntry, type StatIdentity } from "./record";
 import { isSettledGitIndexCorruption, runGit, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
@@ -78,13 +78,11 @@ export async function captureDiff(
   try {
     out = await runGit(gitPath, root, args, diffSpec);
   } catch (error) {
+    // A child that may still be live keeps the files it may be using.
+    if (indexSnapshot !== undefined && !isCleanupUnconfirmed(error)) await removeIndexCopy(indexSnapshot.copyPath);
     throw error instanceof GitCheckpointError ? error : new GitCheckpointError(messageOf(error), "git_failed");
-  } finally {
-    if (indexSnapshot !== undefined) {
-      await rm(indexSnapshot.copyPath, { force: true }).catch(() => undefined);
-      await rm(`${indexSnapshot.copyPath}.lock`, { force: true }).catch(() => undefined);
-    }
   }
+  if (indexSnapshot !== undefined) await removeIndexCopy(indexSnapshot.copyPath);
   if (out.code !== 0 && out.code !== 1) {
     const Refusal = isSettledGitIndexCorruption(out) ? SettledGitIndexCorruption : GitCheckpointError;
     throw new Refusal(`git diff exited ${out.code}: ${out.stderr}`, "git_failed");
@@ -158,6 +156,12 @@ export async function snapshotIndexTree(
   return treeId;
 }
 
+/** Best-effort removal of a disposable index copy and the lock Git may leave beside it. */
+export async function removeIndexCopy(copyPath: string): Promise<void> {
+  await rm(copyPath, { force: true }).catch(() => undefined);
+  await rm(`${copyPath}.lock`, { force: true }).catch(() => undefined);
+}
+
 /** Read the live index tree through a uniquely named, disposable index copy. */
 export async function snapshotLiveIndexTree(
   gitPath: string,
@@ -166,11 +170,18 @@ export async function snapshotLiveIndexTree(
   spec: GitRunSpec,
 ): Promise<string> {
   const copyPath = join(scratchDir, `index-live-${process.pid}-${randomBytes(6).toString("hex")}`);
+  let unconfirmed = false;
   try {
     return await snapshotIndexTree(gitPath, repo, copyPath, spec);
+  } catch (error) {
+    unconfirmed = isCleanupUnconfirmed(error);
+    throw error;
   } finally {
-    await rm(copyPath, { force: true });
-    await rm(`${copyPath}.lock`, { force: true });
+    // A child that may still be live keeps the files it may be using.
+    if (!unconfirmed) {
+      await rm(copyPath, { force: true });
+      await rm(`${copyPath}.lock`, { force: true });
+    }
   }
 }
 

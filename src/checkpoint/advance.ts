@@ -98,6 +98,10 @@ export async function advanceGitCheckpoint(
     if (publicationUnverified) {
       return { ...result, cleanupUnconfirmed: "cleanup was not confirmed: publication was attempted but the composite owner was not verified; pin and scratch were left untouched" };
     }
+    // #1320: a Git child that may still be live can be using this scratch.
+    if (result.status === "failed" && result.reason === "cleanup_unconfirmed") {
+      return { ...result, cleanupUnconfirmed: "cleanup was not attempted: a Git process may still be live; pin and scratch were left untouched" };
+    }
     return preserveAdvanceFailure(result, async () => {
       const composite = publishedComposite;
       let refused: string | undefined;

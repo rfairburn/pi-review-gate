@@ -1,0 +1,367 @@
+/**
+ * #1320, #1321: a killed Git child is reported only once it has closed.
+ *
+ * If the close is not seen within the bound, the caller gets
+ * `cleanup_unconfirmed`, starts no more Git work, and keeps every folder the
+ * child may be using. The scripted cases drive mock timers to the exact bound;
+ * the others hold back the exit of a real Git process.
+ */
+import assert from "node:assert/strict";
+import childProcess, { execFileSync, type ChildProcessByStdio } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import test, { type TestContext } from "node:test";
+import { isCleanupUnconfirmed, settleAll, GitCheckpointError } from "../src/checkpoint/errors";
+import { runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "../src/checkpoint/run-git";
+import { createLandingEolBatch } from "../src/execution/landing-eol-batch";
+import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
+import { createCommitWithParent } from "../src/execution/wave-commits";
+import { executeWaveLanding, planWaveLanding } from "../src/execution/wave-landing";
+import { captureWaveBase } from "../src/execution/wave-repository";
+import { createWorkerWorktree, pinCommit } from "../src/execution/wave-worktrees";
+import {
+  advanceGitCheckpoint, armGitCheckpoint, compareGitCheckpoints, compareToGitCheckpoint, releaseGitCheckpointPin, type GitCheckpointOptions,
+} from "../src/git-checkpoint";
+import { holdGit } from "./helpers/held-git";
+import { reportedTeardown } from "./helpers/reported-teardown";
+
+const BOUND = 60_000;
+
+// ── scripted children ────────────────────────────────────────────────────────
+
+class ScriptedChild extends EventEmitter {
+  readonly stdout = new EventEmitter();
+  readonly stderr = new EventEmitter();
+  readonly stdin = Object.assign(new EventEmitter(), { write: () => true, end: () => undefined });
+  readonly pid: number | undefined = 4242;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  readonly kills: Array<string | undefined> = [];
+  /** Node reports a refused kill as an `error` event of the running child. */
+  refuse = false;
+  kill(signal?: string): boolean {
+    this.kills.push(signal);
+    if (this.refuse) this.emit("error", Object.assign(new Error("kill EPERM"), { code: "EPERM" }));
+    return !this.refuse;
+  }
+  close(code: number | null = null, signal: NodeJS.Signals | null = "SIGKILL"): void {
+    this.exitCode = code;
+    this.signalCode = signal;
+    this.emit("exit", code, signal);
+    this.emit("close", code, signal);
+  }
+}
+
+/** The settled result, or undefined while the operation is still waiting. */
+function observe(promise: Promise<unknown>): () => Promise<{ error?: unknown; value?: unknown } | undefined> {
+  let settled: { error?: unknown; value?: unknown } | undefined;
+  promise.then((value) => { settled = { value }; }, (error: unknown) => { settled = { error }; });
+  return async () => { await new Promise((resolve) => setImmediate(resolve)); return settled; };
+}
+
+const SPEC: GitRunSpec = { timeoutMs: 5_000, maxBytes: 8 };
+const runners: Array<{ name: string; run: (spec: GitRunSpec) => Promise<GitRunOutput> }> = [
+  { name: "runGit", run: (spec) => runGit("git", tmpdir(), ["version"], spec) },
+  { name: "runGitWithInput", run: (spec) => runGitWithInput("git", tmpdir(), ["apply"], Buffer.from("patch"), spec, {}) },
+];
+const limits: Array<{ name: string; reach: (t: TestContext, child: ScriptedChild) => void; message: RegExp; reason: string }> = [
+  { name: "time limit", reach: (t) => t.mock.timers.tick(5_000), message: /^git \w+ timed out after 5000ms$/, reason: "git_failed" },
+  { name: "output limit", reach: (_, child) => { child.stdout.emit("data", Buffer.alloc(9)); }, message: /^git \w+ output exceeded the 8-byte cap$/, reason: "patch_too_large" },
+];
+
+function scripted(t: TestContext): ScriptedChild {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const child = new ScriptedChild();
+  t.mock.method(childProcess, "spawn", (() => child) as unknown as typeof childProcess.spawn);
+  return child;
+}
+
+for (const { name, run } of runners) {
+  for (const limit of limits) {
+    test(`#1320 ${name} reports its ${limit.name} only after the killed child has closed`, async (t) => {
+      const child = scripted(t);
+      const outcome = observe(run({ ...SPEC, overflowReason: "patch_too_large" }));
+      limit.reach(t, child);
+      assert.deepEqual(child.kills, ["SIGKILL"]);
+      t.mock.timers.tick(BOUND - 1);
+      // Late output and the exit alone neither settle nor reclassify it.
+      child.stdout.emit("data", Buffer.alloc(9));
+      child.emit("exit", null, "SIGKILL");
+      assert.equal(await outcome(), undefined, "still waiting for the close");
+      child.close();
+      const error = (await outcome())?.error;
+      assert.ok(error instanceof GitCheckpointError);
+      assert.match(error.message, limit.message);
+      assert.equal(error.reason, limit.reason);
+      t.mock.timers.tick(BOUND);
+      assert.equal((await outcome())?.error, error);
+      assert.deepEqual(child.kills, ["SIGKILL"], "the child is killed once");
+    });
+
+    test(`#1320 ${name} reports cleanup_unconfirmed at the bound when its ${limit.name} leaves a child that never closes`, async (t) => {
+      const child = scripted(t);
+      const outcome = observe(run({ ...SPEC, overflowReason: "patch_too_large" }));
+      limit.reach(t, child);
+      t.mock.timers.tick(BOUND - 1);
+      assert.equal(await outcome(), undefined, "still waiting just before the bound");
+      t.mock.timers.tick(1);
+      const error = (await outcome())?.error;
+      assert.ok(isCleanupUnconfirmed(error), String(error));
+      assert.match(error.message, /its exit event was not observed/);
+      child.close();
+      assert.equal((await outcome())?.error, error, "a late close changes nothing");
+    });
+  }
+
+  test(`#1320 ${name} does not take a refused kill, or a later cancellation, as the end of the child`, async (t) => {
+    const child = scripted(t);
+    child.refuse = true;
+    const abort = new AbortController();
+    const outcome = observe(run({ ...SPEC, signal: abort.signal }));
+    t.mock.timers.tick(5_000);
+    abort.abort();
+    assert.equal(await outcome(), undefined);
+    child.close();
+    assert.match(String((await outcome())?.error), /timed out after 5000ms/, "the first cause is kept");
+  });
+}
+
+test("#1320 a Git program that cannot be started fails at once", async () => {
+  const missing = join(tmpdir(), "prg-no-such-git");
+  await assert.rejects(runGit(missing, tmpdir(), ["version"], SPEC), { reason: "git_failed", message: /failed to run git: .*ENOENT/ });
+});
+
+test("#1320 settleAll waits for every sibling and reports a possibly live child first", async () => {
+  let finished = false;
+  const slow = new Promise((_, reject) => setTimeout(() => {
+    finished = true;
+    reject(new GitCheckpointError("stuck", "cleanup_unconfirmed"));
+  }, 20));
+  const error = await settleAll([Promise.reject(new Error("ordinary")), slow]).then(() => assert.fail("must reject"), (reason: unknown) => reason);
+  assert.equal(finished, true);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.deepEqual(await settleAll([Promise.resolve(1), Promise.resolve("two")]), [1, "two"]);
+});
+
+/** Node arms `timeout` inside spawn, so a scripted child has to kill itself for it. */
+const commitTree = (child: ScriptedChild) => createCommitWithParent(tmpdir(), "tree", "parent", "message", (_command, _args, { timeout }) => {
+  setTimeout(() => child.kill("SIGTERM"), timeout);
+  return child as unknown as ChildProcessByStdio<Writable, Readable, Readable>;
+});
+
+test("#1321 commit-tree reports cleanup_unconfirmed at the bound when its time limit leaves a child that never closes", async (t) => {
+  const child = scripted(t);
+  child.refuse = true;
+  const outcome = observe(commitTree(child));
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(child.kills, ["SIGTERM"]);
+  t.mock.timers.tick(BOUND - 1);
+  assert.equal(await outcome(), undefined, "still waiting just before the bound");
+  t.mock.timers.tick(1);
+  const error = (await outcome())?.error;
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  child.close(0, null);
+  assert.equal((await outcome())?.error, error, "a late close changes nothing");
+});
+
+test("#1321 commit-tree keeps its ordinary result and errors once the child closes", async (t) => {
+  const stopped = scripted(t), finished = new ScriptedChild();
+  const failure = observe(commitTree(stopped)), success = observe(commitTree(finished));
+  finished.stdout.emit("data", `${"a".repeat(40)}\n`);
+  finished.close(0, null);
+  assert.equal((await success())?.value, "a".repeat(40));
+  t.mock.timers.tick(30_000);
+  stopped.close(null, "SIGTERM");
+  assert.match(String((await failure())?.error), /git commit-tree exited with code null signal SIGTERM/);
+});
+
+// ── real Git ─────────────────────────────────────────────────────────────────
+
+const TIMEOUT = 45_678;
+const options: GitCheckpointOptions = { timeoutMs: TIMEOUT };
+
+async function repository(t: TestContext): Promise<{ root: string; git: (...args: string[]) => string }> {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "prg-git-kill-")));
+  t.after(() => reportedTeardown(base, []));
+  const root = join(base, "source");
+  await mkdir(root);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@t.invalid", ...args], { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q");
+  await writeFile(join(root, "file.txt"), "base\n");
+  await writeFile(join(root, ".gitattributes"), "*.txt text eol=crlf\n");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  await writeFile(join(root, "file.txt"), "changed\n");
+  return { root, git };
+}
+
+const checkpointFiles = (root: string): Promise<string[]> =>
+  readdir(join(root, ".git", "pi-review-gate", "checkpoints"), { recursive: true }).catch(() => []);
+
+async function arm(root: string, id: string) {
+  const armed = await armGitCheckpoint(root, id, options);
+  assert.ok(armed.status === "ok", JSON.stringify(armed));
+  return armed.value;
+}
+
+/** Each stuck command, and the file it may still be using, which must be kept. */
+const checkpointCases: Array<{ name: string; words: RegExp; kept: RegExp; prepare?: (root: string) => Promise<(root: string) => Promise<unknown>> }> = [
+  { name: "arm keeps the index copy of a stuck write-tree", words: / write-tree$/, kept: /index-pre$/ },
+  { name: "arm keeps the index copy of a stuck diff", words: / diff .*--binary$/, kept: /index-pre-diff$/ },
+  { name: "comparing with the live workspace keeps the index copy of a stuck diff", words: / diff .*--name-only -z /, kept: /compare-index-diff-/,
+    prepare: async (root) => { const { encoded } = await arm(root, "before"); return () => compareToGitCheckpoint(root, encoded, options); } },
+  { name: "comparing with the live workspace keeps the index copy of a stuck write-tree", words: / write-tree$/, kept: /index-\d+-/,
+    prepare: async (root) => { const { encoded } = await arm(root, "before"); return () => compareToGitCheckpoint(root, encoded, options); } },
+  { name: "comparing with the live workspace keeps the objects of a stuck hash-object", words: / hash-object /, kept: /compare-clean-/,
+    prepare: async (root) => {
+      const { encoded } = await arm(root, "before");
+      await writeFile(join(root, "file.txt"), "again\n");
+      return () => compareToGitCheckpoint(root, encoded, options, true);
+    } },
+  { name: "comparing two checkpoints keeps their disposable indexes", words: / read-tree /, kept: /^compare-[^\\/]+$/,
+    prepare: async (root) => {
+      const before = (await arm(root, "before")).descriptor;
+      await writeFile(join(root, "file.txt"), "again\n");
+      const after = (await arm(root, "after")).descriptor;
+      return () => compareGitCheckpoints(root, before, after, options);
+    } },
+  { name: "advance keeps its pin and scratch", words: / read-tree /, kept: /^advanced[\\/]arm-\w+$/,
+    prepare: async (root) => { const { descriptor } = await arm(root, "before"); return () => advanceGitCheckpoint(root, descriptor, ["file.txt"], "advanced", options); } },
+  { name: "release keeps the scratch of a pin it may not have deleted", words: / update-ref .*-d /, kept: /record\.json$/,
+    prepare: async (root) => {
+      const { descriptor } = await arm(root, "before");
+      return () => releaseGitCheckpointPin(root, "before", { ...options, expectedBase: descriptor.base, armId: descriptor.armId });
+    } },
+];
+
+for (const { name, words, kept, prepare } of checkpointCases) {
+  test(`#1320 unconfirmed checkpoint Git: ${name}`, async (t) => {
+    const { root } = await repository(t);
+    const run = await prepare?.(root) ?? ((cwd: string) => armGitCheckpoint(cwd, "window", options));
+    const { later, closed } = holdGit(t, words, TIMEOUT);
+    const result = await run(root) as { status: string; reason?: string; detail?: string };
+    assert.equal(result.status, "failed", JSON.stringify(result));
+    assert.equal(result.reason, "cleanup_unconfirmed", JSON.stringify(result));
+    assert.match(result.detail ?? "", /may still be live/);
+    // A sibling started together with the stuck command is not a retry.
+    assert.deepEqual(later.filter((command) => !/ diff-tree /.test(command)), [], "no Git command starts beside a child that may still be live");
+    const files = await checkpointFiles(root);
+    assert.ok(files.some((file) => kept.test(file)), files.join("\n"));
+    await closed();
+  });
+}
+
+test("#1320 unconfirmed checkpoint Git: a stuck cleanup command is reported instead of the failure it was cleaning up after", async (t) => {
+  const { root, git } = await repository(t);
+  const { later, closed } = holdGit(t, / log -g /, TIMEOUT);
+  const result = await armGitCheckpoint(root, "window", { ...options, faultHooks: { betweenPatchCaptures: () => { throw new Error("capture broke"); } } });
+  assert.ok(result.status === "failed", JSON.stringify(result));
+  assert.equal(result.reason, "cleanup_unconfirmed");
+  assert.match(result.detail ?? "", /may still be live.*cleaning up after: .*capture broke.*left untouched/);
+  assert.deepEqual(later, []);
+  assert.ok((await checkpointFiles(root)).some((file) => /arm-\w+$/.test(file)));
+  assert.match(git("for-each-ref", "--format=%(refname)"), /window/, "its pin is kept too");
+  await closed();
+});
+
+test("#1320 a checkpoint command stopped by its limit still cleans up once its child has closed", async (t) => {
+  const { root, git } = await repository(t);
+  const result = await armGitCheckpoint(root, "window", { ...options, maxPatchBytes: 1 });
+  assert.ok(result.status === "failed", JSON.stringify(result));
+  assert.equal(result.reason, "patch_too_large");
+  assert.equal(result.evidenceCaptureFailure, true, "the ordinary snapshot fallback still applies");
+  assert.deepEqual(await checkpointFiles(root), []);
+  assert.doesNotMatch(git("for-each-ref", "--format=%(refname)"), /window/);
+});
+
+test("#1320 a stuck parent checkpoint check keeps its type for the subtask that waits on it", async (t) => {
+  const { root } = await repository(t);
+  const { descriptor } = await arm(root, "parent");
+  const owner = { kind: "git" as const, checkpoint: descriptor };
+  const window = { baseline: { kind: "checkpoint", cwd: root, descriptor: owner } };
+  const ledger = new ParentCheckpointLedger({
+    cwd: () => root, state: () => ({ reviewWindow: window }),
+  } as unknown as ConstructorParameters<typeof ParentCheckpointLedger>[0]);
+  const { closed } = holdGit(t, / cat-file --batch-check/, 60_000);
+  const guard = ledger.landingParentGuard(root, new Map([[owner, new Set<string>()]]));
+  const error = await guard.then(() => assert.fail("a stuck check cannot succeed"), (reason: unknown) => reason);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.match(error.message, /Parent checkpoint guard refused: cleanup_unconfirmed/);
+  await closed();
+});
+
+const config = { autocrlf: "", eol: "" };
+const eolCases: Array<{ name: string; words: RegExp; scratch: boolean }> = [
+  { name: "a source probe", words: /rev-parse --git-path objects/, scratch: false },
+  { name: "scratch creation", words: /^git init /, scratch: true },
+  { name: "an attribute probe", words: / check-attr /, scratch: false },
+  { name: "an index update", words: /^git update-index /, scratch: true },
+  { name: "a rendering", words: /^git checkout-index /, scratch: true },
+];
+
+for (const { name, words, scratch } of eolCases) {
+  test(`#1321 unconfirmed line-ending conversion: ${name} is not a declined path, and its scratch folder is kept`, async (t) => {
+    const { root, git } = await repository(t);
+    const batch = createLandingEolBatch({ sourceRoot: root, config });
+    t.after(() => batch.close().catch(() => undefined));
+    const { later, closed } = holdGit(t, words);
+    const run = () => batch.checkout([{ path: "file.txt", oid: git("rev-parse", "HEAD:file.txt") }]);
+    const error = await run().then((results) => assert.fail(JSON.stringify(results)), (reason: unknown) => reason);
+    assert.ok(isCleanupUnconfirmed(error), String(error));
+    later.length = 0;
+    const refused = await run().then(() => assert.fail("a second call cannot run"), (reason: unknown) => reason);
+    assert.equal(refused, error, "a later call is refused with the same error");
+    assert.deepEqual(later.filter((command) => !command.includes("HEAD:file.txt")), []);
+    await assert.rejects(batch.close(), (reason: unknown) => reason === error);
+    const folder = /the temporary folder (.+) was kept$/.exec(error.message)?.[1];
+    assert.equal(folder !== undefined, scratch, error.message);
+    if (folder !== undefined) {
+      assert.ok(existsSync(folder), "the scratch folder Git may still use is kept");
+      t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+    }
+    await closed();
+  });
+}
+
+test("#1321 closing a line-ending batch does not wait forever for a stuck child", async (t) => {
+  const { root } = await repository(t);
+  const batch = createLandingEolBatch({ sourceRoot: root, config });
+  const { closed, started } = holdGit(t, /rev-parse --git-path objects/);
+  const pending = batch.canonical([{ path: "file.txt", bytes: Buffer.from("a\r\n") }]);
+  await started;
+  await Promise.all([
+    assert.rejects(pending, isCleanupUnconfirmed),
+    assert.rejects(batch.close(), isCleanupUnconfirmed),
+  ]);
+  await closed();
+});
+
+test("#1321 a landing whose line-ending conversion is stuck changes nothing and is not reported as rolled back", async (t) => {
+  const { root, git } = await repository(t);
+  const artifactDir = join(root, "..", "artifacts");
+  await mkdir(artifactDir);
+  git("checkout", "--", ".");
+  const base = await captureWaveBase({ cwd: root, artifactDir, maxSnapshotBytes: 1_000_000 });
+  const { worktreeRoot } = await createWorkerWorktree(base, "task-0");
+  await writeFile(join(worktreeRoot, "added.txt"), "added\n");
+  const worker = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@t.invalid", ...args], { cwd: worktreeRoot, encoding: "utf8" }).trim();
+  worker("add", ".");
+  worker("commit", "-qm", "added");
+  const commit = worker("rev-parse", "HEAD");
+  await pinCommit(base, commit, { type: "integration" });
+  const plan = await planWaveLanding(base, commit, root);
+  const before = await readdir(root);
+  const { later, closed } = holdGit(t, /^git checkout-index /);
+  const error = await executeWaveLanding(plan, base).then((result) => assert.fail(`landing settled as ${result.status}`), (reason: unknown) => reason);
+  assert.ok(isCleanupUnconfirmed(error), String(error));
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  assert.deepEqual(await readdir(root), before, "nothing landed and no staged file is left");
+  const folder = /the temporary folder (.+) was kept$/.exec(error.message)?.[1];
+  assert.ok(folder !== undefined && existsSync(folder), error.message);
+  t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  await closed();
+});

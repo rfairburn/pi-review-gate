@@ -12,6 +12,7 @@ import { RAW_CHECKPOINT_DAMAGE_PREFIX, captureRawReviewCheckpointAfterGitLoss, c
 import { buildUnifiedPatch, type PatchBuildResult } from "./diff";
 import { buildEvidenceBundle, collectEvidenceChanges, compareToolPathSnapshots, recordReviewEvidenceNote, redactOutsideSnapshot, type EvidenceEvent, type EvidenceState } from "./evidence";
 import {
+  GitCheckpointError,
   compareGitCheckpoints,
   loadGitCheckpoint,
   type GitCheckpointDescriptor,
@@ -3754,7 +3755,12 @@ function sameCheckpoint(a: ReviewCheckpointDescriptor, b: ReviewCheckpointDescri
 }
 
 function checkpointFailure(context: string, result: { reason?: string; detail?: string }): Error {
-  return new Error(`review gate: ${context} failed (${result.reason ?? "unknown"}): ${result.detail ?? "checkpoint unavailable"}; refusing snapshot fallback`);
+  return checkpointError(result, `review gate: ${context} failed (${result.reason ?? "unknown"}): ${result.detail ?? "checkpoint unavailable"}; refusing snapshot fallback`);
+}
+
+/** Keeps a possibly live Git child typed, so its review is never retried or reported as a cancellation. */
+function checkpointError(outcome: { reason?: string }, message: string): Error {
+  return outcome.reason === "cleanup_unconfirmed" ? new GitCheckpointError(message, "cleanup_unconfirmed") : new Error(message);
 }
 
 /**
@@ -4309,9 +4315,7 @@ function sameGitDescriptor(a: GitCheckpointDescriptor, b: GitCheckpointDescripto
 function gitReviewFailure(context: string, outcome: { reason?: string; detail?: string }): Error {
   const reason = outcome.reason ? ` (${outcome.reason})` : "";
   const detail = outcome.detail ? `: ${outcome.detail}` : "";
-  return new Error(
-    `review gate: ${context} failed${reason}${detail}; refusing to fall back to a workspace snapshot`,
-  );
+  return checkpointError(outcome, `review gate: ${context} failed${reason}${detail}; refusing to fall back to a workspace snapshot`);
 }
 
 /**

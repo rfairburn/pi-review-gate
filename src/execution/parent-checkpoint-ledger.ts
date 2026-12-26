@@ -23,7 +23,7 @@
  * remains the only caller of its delegation methods for force-merge/mark-clean
  * transactions; wave lifecycle runners consume the same ledger instance.
  */
-import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed } from "../checkpoint/errors";
 import { lstat, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -279,10 +279,10 @@ export class ParentCheckpointLedger {
             recordWorkspace(armed?.root === canonicalSource ? armed : undefined);
             continue;
           }
-          throw new Error(`Parent checkpoint guard refused: ${loaded.reason} ${loaded.detail ?? ""}`);
+          throw parentGuardRefusal(loaded);
         }
         const compared = await compareToGitCheckpoint(checkpointRoot, loaded.value.encoded);
-        if (compared.status !== "ok") throw new Error(`Parent checkpoint guard refused: ${compared.reason} ${compared.detail ?? ""}`);
+        if (compared.status !== "ok") throw parentGuardRefusal(compared);
         changes.set(baseline.descriptor, new Set([
           ...compared.value.trackedChanges.map((change) => change.path),
           ...compared.value.untrackedChanges.map((change) => change.path),
@@ -315,13 +315,13 @@ export class ParentCheckpointLedger {
             recheckRawMetadata.push(guard.recheckMetadata);
             continue;
           }
-          if (guard.kind === "refused") throw new Error(`Parent checkpoint guard refused: ${guard.reason} ${guard.detail}`);
+          if (guard.kind === "refused") throw parentGuardRefusal(guard);
           changes.set(baseline.descriptor, guard.changed);
           recordMode("raw", false);
           recordWorkspace(await observeWorkspaceIdentity(canonicalSource));
         } else {
           const compared = await changedRawCheckpointPaths(sourceRoot, baseline.descriptor, { scope: this.env.state().checkpointScope });
-          if (compared.status !== "ok") throw new Error(`Parent checkpoint guard refused: ${compared.reason} ${compared.detail ?? ""}`);
+          if (compared.status !== "ok") throw parentGuardRefusal(compared);
           changes.set(baseline.descriptor, compared.value);
         }
       }
@@ -348,7 +348,7 @@ export class ParentCheckpointLedger {
             : await loadGitCheckpoint(canonicalSource, descriptor.checkpoint, { signal })
           : await loadReviewCheckpoint(sourceRoot, descriptor, { scope: this.env.state().checkpointScope, signal });
         if (loaded && loaded.status !== "ok") {
-          throw new Error(`Parent checkpoint guard refused: ${loaded.reason} ${loaded.detail ?? ""}`);
+          throw parentGuardRefusal(loaded);
         }
       }
       // Closing consistency check, made with the same wave discovery the capture
@@ -421,7 +421,9 @@ export class ParentCheckpointLedger {
         if (now) combined.set(descriptor, new Set([...paths, ...now]));
       }
       return combined;
-    } catch {
+    } catch (error) {
+      // Nothing has landed yet, so a Git child that may still be live stops here.
+      if (isCleanupUnconfirmed(error)) throw error;
       // Keep checkpointParent's eligibility empty on an uncertain read.
       return undefined;
     }
@@ -954,6 +956,12 @@ function parentChanged(a: FileSnapshot | undefined, b: FileSnapshot | undefined)
   if (!a && !b) return false;
   if (!a || !b) return true;
   return a.content !== b.content || a.sha256 !== b.sha256 || a.isBinary !== b.isBinary;
+}
+
+/** Keeps a possibly live Git child typed, so its task is not reported as cleanly stopped. */
+function parentGuardRefusal(outcome: { reason: string; detail?: string }): Error {
+  const message = `Parent checkpoint guard refused: ${outcome.reason} ${outcome.detail ?? ""}`;
+  return outcome.reason === "cleanup_unconfirmed" ? new GitCheckpointError(message, "cleanup_unconfirmed") : new Error(message);
 }
 
 function messageOf(error: unknown): string {

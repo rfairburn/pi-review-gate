@@ -8,7 +8,7 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, SettledGitRefusal, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, SettledGitRefusal, isCleanupUnconfirmed, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { SCRATCH_SUBDIR, isCanonicalBase64, isSafeRelativePath, oidMatchesFormat, type GitCheckpointDescriptor, type GitCheckpointObjectFormat, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, runGit, runGitWithInput, type GitRunSpec } from "./run-git";
 import { resolveRepo } from "./audit";
@@ -195,6 +195,7 @@ export async function compareGitCheckpoints(
       loadGitCheckpoint(root, beforeDescriptor, options),
       loadGitCheckpoint(root, afterDescriptor, options),
     ]);
+    if (afterLoaded.status === "failed" && afterLoaded.reason === "cleanup_unconfirmed") return afterLoaded;
     if (beforeLoaded.status !== "ok") return beforeLoaded;
     if (afterLoaded.status !== "ok") return afterLoaded;
     const before = beforeLoaded.value.record;
@@ -220,12 +221,15 @@ export async function compareGitCheckpoints(
 
     const beforeTracked = await checkpointTreeEntries(gitPath, repo.root, beforeTrees.armedWorktreeTree, before.objectFormat, spec);
     const afterTracked = await checkpointTreeEntries(gitPath, repo.root, afterTrees.armedWorktreeTree, after.objectFormat, spec);
-    // Both checks settle before either outcome is chosen; a runner rejection
-    // (which never proves its child closed) wins over a settled refusal.
+    // Both checks settle before either outcome is chosen; an unconfirmed child
+    // wins over any other runner rejection, and that over a settled refusal.
     const blobChecks = await Promise.allSettled([
       verifyCheckpointTreeBlobs(gitPath, repo.root, beforeTracked, spec),
       verifyCheckpointTreeBlobs(gitPath, repo.root, afterTracked, spec),
     ]);
+    for (const check of blobChecks) {
+      if (check.status === "rejected" && isCleanupUnconfirmed(check.reason)) throw check.reason;
+    }
     for (const check of blobChecks) {
       if (check.status === "rejected" && !(check.reason instanceof SettledGitRefusal)) throw check.reason;
     }
@@ -311,7 +315,8 @@ export async function compareGitCheckpoints(
     refused = error instanceof SettledGitRefusal;
     result = resultFromError(error);
   } finally {
-    if (scratchDir !== undefined) {
+    // A child that may still be live keeps the files it may be using.
+    if (scratchDir !== undefined && !(result?.status === "failed" && result.reason === "cleanup_unconfirmed")) {
       try {
         await rm(scratchDir, { recursive: true, force: true });
       } catch (error) {

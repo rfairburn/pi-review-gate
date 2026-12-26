@@ -6,14 +6,14 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, SettledGitRefusal, messageOf, throwIfAborted } from "./errors";
+import { GitCheckpointError, SettledGitRefusal, isCleanupUnconfirmed, messageOf, throwIfAborted } from "./errors";
 import { OID_RE_40, OID_RE_64, SCRATCH_SUBDIR, isPathSelected, isSafeRelativePath, type GitCheckpointObjectFormat, type GitCheckpointRecord } from "./record";
 import { ZERO_OID_SHA1, ZERO_OID_SHA256, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
-import { copyIndexForWorktreeDiff } from "./capture";
+import { copyIndexForWorktreeDiff, removeIndexCopy } from "./capture";
 
 // ── Armed tree reconstruction (temp-index based, live index untouched) ───────
 
@@ -245,10 +245,12 @@ export async function worktreeDeltaPaths(gitPath: string, repo: ResolvedRepo, tr
       ...spec, maxBytes: 16 * 1024 * 1024,
       extraEnv: { ...spec.extraEnv, GIT_INDEX_FILE: uniqueCopyPath },
     });
-  } finally {
-    await rm(uniqueCopyPath, { force: true }).catch(() => undefined);
-    await rm(`${uniqueCopyPath}.lock`, { force: true }).catch(() => undefined);
+  } catch (error) {
+    // A child that may still be live keeps the files it may be using.
+    if (!isCleanupUnconfirmed(error)) await removeIndexCopy(uniqueCopyPath);
+    throw error;
   }
+  await removeIndexCopy(uniqueCopyPath);
   if (out.code !== 0 && out.code !== 1) throw new GitCheckpointError(`worktree diff failed: ${out.stderr}`, "git_failed");
   if (out.stderr.trim().length > 0) throw new GitCheckpointError(`worktree diff warned: ${out.stderr}`, "git_warning");
   return out.stdout.toString("utf8").split("\0").filter((p) => p.length > 0);

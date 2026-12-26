@@ -17,6 +17,10 @@
  * stage-0 blob seeded, preserving Git's auto-mode safeguard. `checkout-index`
  * renders checkout bytes and verified raw (`-text`) companions in batches;
  * they live in the scratch tree until close. Uncertain evidence declines.
+ *
+ * A killed child that is not seen to close is not a declined path: the call
+ * rejects with `cleanup_unconfirmed`, the batch starts nothing more, and its
+ * scratch folder is kept and named (#1321).
  */
 
 import { spawn } from "node:child_process";
@@ -27,6 +31,8 @@ import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { boundKilledChild } from "../capture";
+import { GitCheckpointError, isCleanupUnconfirmed, settleAll } from "../checkpoint/errors";
 import type { CheckoutEolConfig } from "./checkout-eol-config";
 
 export type { CheckoutEolConfig } from "./checkout-eol-config";
@@ -105,7 +111,10 @@ export interface LandingEolBatch {
   canonical(inputs: readonly EolCleanInput[]): Promise<EolCleanResult[]>;
   /** What `git checkout` would write, or the raw blob bytes, in input order. */
   checkout(inputs: readonly EolCheckoutInput[]): Promise<EolCheckoutResult[]>;
-  /** Reap children and remove the scratch repository this instance created. */
+  /**
+   * Reap children and remove the scratch repository this instance created.
+   * Rejects with `cleanup_unconfirmed`, keeping it, if a child may still be live.
+   */
   close(): Promise<void>;
 }
 
@@ -357,9 +366,13 @@ interface CommandOptions {
   readonly track?: (child: ChildProcess) => void;
 }
 
-/** Bound output and reap the child on close, even after abort or timeout. */
+/**
+ * Bound output and reap the child on close, even after abort or timeout. The
+ * wait after any kill is bounded too: a child that is not seen to close rejects
+ * with `cleanup_unconfirmed`, never an ordinary failed command.
+ */
 function runCommand(command: string, args: readonly string[], options: CommandOptions): Promise<CommandResult> {
-  return new Promise<CommandResult>((resolve) => {
+  return new Promise<CommandResult>((resolve, reject) => {
     if (options.signal?.aborted) {
       resolve(failedCommand);
       return;
@@ -386,10 +399,19 @@ function runCommand(command: string, args: readonly string[], options: CommandOp
         // Already gone; `close` still decides when the caller is released.
       }
     };
+    const settle = (): void => {
+      clearTimeout(timer);
+      bound.end();
+      options.signal?.removeEventListener("abort", kill);
+    };
+    // Counts every kill, including the one `close()` sends to a tracked child.
+    const bound = boundKilledChild(child, (error) => {
+      settle();
+      reject(error);
+    });
     const timer = setTimeout(kill, TIMEOUT_MS);
     child.once("close", (exitCode) => {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", kill);
+      settle();
       resolve({ ok: !failed && exitCode === 0, stdout: Buffer.concat(chunks), exitCode: failed ? null : exitCode });
     });
 
@@ -698,6 +720,9 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
   let scratchPromise: Promise<Scratch | null> | undefined;
   let sourceInfo: Promise<SourceInfo> | undefined;
   let closePromise: Promise<void> | null = null;
+  let scratchRoot: string | undefined;
+  /** Set once a child may still be live: nothing more runs, and scratch is kept. */
+  let unconfirmed: GitCheckpointError | undefined;
   /** Batches are serialized: the scratch attributes file is shared state. */
   let chain: Promise<unknown> = Promise.resolve();
 
@@ -706,41 +731,45 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
     child.once("close", () => live.delete(child));
   };
 
+  const runOwned = async (args: readonly string[], command: Omit<CommandOptions, "signal" | "track">): Promise<CommandResult> => {
+    if (unconfirmed) throw unconfirmed;
+    if (closed) return failedCommand;
+    try {
+      return await runCommand("git", args, { ...command, signal: options.signal, track });
+    } catch (error) {
+      if (!isCleanupUnconfirmed(error)) throw error;
+      throw unconfirmed ??= scratchRoot === undefined ? error
+        : new GitCheckpointError(`${error.message}; the temporary folder ${scratchRoot} was kept`, error.reason);
+    }
+  };
+
   // The alternates attach only owned stores: the incoming-name overlay, and the
   // object store holding the attribute bytes the shadow view materializes.
   // `view` points Git's own attribute discovery at the owned shadow attribute
   // worktree while keeping the source's `$GIT_DIR`, index, and object stores.
   const sourceProbe = (args: readonly string[], input?: Buffer, alternates: readonly string[] = [],
     view?: AttrView): Promise<CommandResult> =>
-    closed
-      ? Promise.resolve(failedCommand)
-      : runCommand("git", ["-c", "core.fsmonitor=false",
-        // Only the worktree moves into the shadow, so a relative
-        // `core.attributesFile` is re-anchored to the source it names.
-        ...(view?.attributesFile === null || view?.attributesFile === undefined ? []
-          : ["-c", `core.attributesFile=${view.attributesFile}`]),
-        ...(view === undefined ? [] : ["--git-dir", view.gitDir, "--work-tree", view.workTree]),
-        ...args], {
-        cwd: view === undefined ? options.sourceRoot : view.workTree,
-        env: sourceProbeEnv(alternates, view === undefined ? undefined : options.sourceRoot),
-        input,
-        maxOutputBytes: 8 * 1024 * 1024,
-        signal: options.signal,
-        track,
-      });
+    runOwned(["-c", "core.fsmonitor=false",
+      // Only the worktree moves into the shadow, so a relative
+      // `core.attributesFile` is re-anchored to the source it names.
+      ...(view?.attributesFile === null || view?.attributesFile === undefined ? []
+        : ["-c", `core.attributesFile=${view.attributesFile}`]),
+      ...(view === undefined ? [] : ["--git-dir", view.gitDir, "--work-tree", view.workTree]),
+      ...args], {
+      cwd: view === undefined ? options.sourceRoot : view.workTree,
+      env: sourceProbeEnv(alternates, view === undefined ? undefined : options.sourceRoot),
+      input,
+      maxOutputBytes: 8 * 1024 * 1024,
+    });
 
   const scratchRun = (scratch: Scratch, indexFile: string, alternates: readonly string[],
     args: readonly string[], input?: Buffer): Promise<CommandResult> =>
-    closed
-      ? Promise.resolve(failedCommand)
-      : runCommand("git", args, {
-        cwd: scratch.root,
-        env: scratchEnv(scratch, config, indexFile, alternates),
-        input,
-        maxOutputBytes: 8 * 1024 * 1024,
-        signal: options.signal,
-        track,
-      });
+    runOwned(args, {
+      cwd: scratch.root,
+      env: scratchEnv(scratch, config, indexFile, alternates),
+      input,
+      maxOutputBytes: 8 * 1024 * 1024,
+    });
 
   /** The source object store and object format; the store is a read-only alternate. */
   function readSourceInfo(): Promise<SourceInfo> {
@@ -754,7 +783,7 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
         ? lines.map((line): CommandResult => ({ ...combined, stdout: Buffer.from(line, "utf8") }))
         : undefined;
       const [objects, format, info, index, dir] = answers as [CommandResult, CommandResult, CommandResult, CommandResult, CommandResult] | undefined
-        ?? await Promise.all([
+        ?? await settleAll([
           sourceProbe(["rev-parse", "--git-path", "objects"]),
           sourceProbe(["rev-parse", "--show-object-format"]),
           sourceProbe(["rev-parse", "--git-path", "info/attributes"]),
@@ -779,7 +808,7 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
       const info = await readSourceInfo();
       let root: string;
       try {
-        root = await mkdtemp(join(tmpdir(), "prg-eol-"));
+        root = scratchRoot = await mkdtemp(join(tmpdir(), "prg-eol-"));
       } catch {
         return null;
       }
@@ -798,22 +827,19 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
         }
         await writeFile(scratch.emptyFile, Buffer.alloc(0));
         // Do not spawn after close has swept the live child set.
-        const init: CommandResult = closed
-          ? failedCommand
-          : await runCommand("git",
-            ["init", "-q", "--template=", "--initial-branch=eol-batch", `--object-format=${scratch.format}`], {
-              cwd: root,
-              env: scratchEnv(scratch, config, join(scratch.tmp, "init-index"), []),
-              maxOutputBytes: 1024 * 1024,
-              signal: options.signal,
-              track,
-            });
+        const init = await runOwned(
+          ["init", "-q", "--template=", "--initial-branch=eol-batch", `--object-format=${scratch.format}`], {
+            cwd: root,
+            env: scratchEnv(scratch, config, join(scratch.tmp, "init-index"), []),
+            maxOutputBytes: 1024 * 1024,
+          });
         if (!init.ok || closed) {
           await rm(root, { recursive: true, force: true }).catch(() => undefined);
           return null;
         }
         return scratch;
-      } catch {
+      } catch (error) {
+        if (isCleanupUnconfirmed(error)) throw error;
         await rm(root, { recursive: true, force: true }).catch(() => undefined);
         return null;
       }
@@ -868,7 +894,8 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
       }
       return rules;
     } finally {
-      await rm(index, { force: true }).catch(() => undefined);
+      // A child that may still be live keeps the files it may be using.
+      if (!unconfirmed) await rm(index, { force: true }).catch(() => undefined);
     }
   }
 
@@ -1346,7 +1373,8 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
     for (const batch of chunk(todo, MAX_PATHS, ARGV_BUDGET, argvCost)) {
       try {
         for (const [path, facts] of await inspectBatch(batch, attrView, attributesFile, configuredChange)) out.set(path, facts);
-      } catch {
+      } catch (error) {
+        if (isCleanupUnconfirmed(error)) throw error;
         for (const path of batch) out.set(path, blankFacts("index-evidence-incomplete"));
       }
     }
@@ -1505,14 +1533,18 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
           request.detectCrlf ? crlfRules.has(request.rule) : undefined));
       }
       return results;
-    } catch {
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) throw error;
       return declinedAll("batch-failed");
     } finally {
-      await rm(indexFile, { force: true }).catch(() => undefined);
-      for (const name of separators.values()) await rm(join(scratch.root, name), { force: true }).catch(() => undefined);
-      // Inputs are removed at once; verified outputs survive until close.
-      for (const request of askable) {
-        if (!rendered.has(request.synth)) await rm(join(scratch.root, request.synth), { force: true }).catch(() => undefined);
+      // A child that may still be live keeps the files it may be using.
+      if (!unconfirmed) {
+        await rm(indexFile, { force: true }).catch(() => undefined);
+        for (const name of separators.values()) await rm(join(scratch.root, name), { force: true }).catch(() => undefined);
+        // Inputs are removed at once; verified outputs survive until close.
+        for (const request of askable) {
+          if (!rendered.has(request.synth)) await rm(join(scratch.root, request.synth), { force: true }).catch(() => undefined);
+        }
       }
     }
   }
@@ -1607,6 +1639,7 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
           }
           await chain.catch(() => undefined);
           live.clear();
+          if (unconfirmed) throw unconfirmed;
           const scratch = await (scratchPromise ?? Promise.resolve(null));
           if (scratch !== null) await rm(scratch.root, { recursive: true, force: true }).catch(() => undefined);
         })();

@@ -394,6 +394,12 @@ continuation is refused. The message names the folder and a marker file,
 `worktree-git-running.txt`, in the task's artifact directory. Once no Git process
 uses the folder, delete that file and continue again.
 
+A landing also waits up to 60 seconds for a Git process it had to stop while
+converting line endings or creating a commit. If that process may still be
+running, the landing fails with `cleanup_unconfirmed` instead of being retried or
+treating the affected files as unconvertible. The temporary line-ending folder is
+then kept and named in the message; delete it once no Git process uses it.
+
 ## Explicit salvage of worker work without a checkpoint
 
 Some failed tasks never produce an ordinary verified checkpoint: the executor

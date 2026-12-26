@@ -8,7 +8,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 
-import { GitCheckpointError, messageOf, type GitCheckpointFailureReason } from "./errors";
+import { GitCheckpointError, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed, messageOf, type GitCheckpointFailureReason } from "./errors";
 
 // ── Hardened Git execution ───────────────────────────────────────────────────
 
@@ -164,6 +164,10 @@ const STDERR_CAP_BYTES = 8_192;
  * `cwd` with the hardened environment. Resolves with capped raw output and
  * the exit code for any normal termination; rejects with GitCheckpointError
  * only on spawn failure, timeout, byte-cap overflow, or abort.
+ *
+ * A child it has killed is reported only once it has closed. If that is not
+ * seen in time, the rejection is `cleanup_unconfirmed` instead (#1320): the
+ * caller must not retry, or delete a folder the child may be using.
  */
 export function runGit(
   gitPath: string,
@@ -175,6 +179,18 @@ export function runGit(
   // Probe mode reads ambient config with ordinary precedence and applies no
   // -c overrides (they would change the very value being probed).
   const argv = ["--no-pager", "--no-replace-objects", ...(spec.probeConfig ? [] : configArgv(hasAlternateIndex, spec.frozenAutocrlf)), ...args];
+  return runOwnedChild(gitPath, argv, cwd, { ...(spec.probeConfig ? probeEnv() : hardenedEnv()), ...spec.extraEnv }, args, spec);
+}
+
+function runOwnedChild(
+  gitPath: string,
+  argv: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  args: readonly string[],
+  spec: GitRunSpec,
+  input?: Buffer,
+): Promise<GitRunOutput> {
   return new Promise<GitRunOutput>((resolvePromise, reject) => {
     // A signal that is already aborted never spawns: starting an owned child
     // only to kill it would leak a Git writer into the cancelled turn and
@@ -185,11 +201,7 @@ export function runGit(
     }
     let child: ChildProcess;
     try {
-      child = spawn(gitPath, argv, {
-        cwd,
-        env: { ...(spec.probeConfig ? probeEnv() : hardenedEnv()), ...spec.extraEnv },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      child = spawn(gitPath, argv, { cwd, env, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
     } catch (error) {
       reject(new GitCheckpointError(`failed to start git: ${messageOf(error)}`, "git_failed"));
       return;
@@ -198,56 +210,56 @@ export function runGit(
     let stdout = Buffer.alloc(0);
     let stderr = Buffer.alloc(0);
     let settled = false;
-    let timedOut = false;
-    let aborted = false;
+    /** Why the child was killed. The first cause is kept and reported at its close. */
+    let stopped: GitCheckpointError | undefined;
+    let bound: NodeJS.Timeout | undefined;
 
     const finish = (error: GitCheckpointError | null, output?: GitRunOutput): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(bound);
       spec.signal?.removeEventListener("abort", onAbort);
       if (error) reject(error);
       else resolvePromise(output!);
     };
 
-    const kill = (): void => {
+    const stop = (cause: GitCheckpointError): void => {
+      if (settled || stopped) return;
+      stopped = cause;
+      // A cancellation keeps the operation deadline as its bound. Any other
+      // kill replaces that deadline with its own wait.
+      if (cause.reason !== "aborted") {
+        clearTimeout(timer);
+        bound = setTimeout(() => finish(killedChildUnconfirmed(
+          child.exitCode === null && child.signalCode === null ? "exit" : "close")), KILLED_CHILD_SETTLE_MS);
+      }
       try { child.kill("SIGKILL"); } catch { /* already dead */ }
     };
 
     const timer = setTimeout(() => {
-      if (aborted) {
+      if (stopped) {
         // The cancellation kill is already in flight; the operation deadline
         // (never extended here) is up without the child's close event. That is
         // real settlement uncertainty, not the expected cancellation.
         finish(cleanupUnconfirmedError(args, spec.timeoutMs));
         return;
       }
-      timedOut = true;
-      kill();
-      finish(new GitCheckpointError(`git ${args[0] ?? ""} timed out after ${spec.timeoutMs}ms`, "git_failed"));
+      stop(new GitCheckpointError(`git ${args[0] ?? ""} timed out after ${spec.timeoutMs}ms`, "git_failed"));
     }, spec.timeoutMs);
 
-    const onAbort = (): void => {
-      if (settled) return;
-      aborted = true;
-      kill();
-      // The expected cancellation is reported only by the child's close event
-      // below, so a cancelled run never claims settlement while its owned
-      // process could still be writing. The existing operation deadline bounds
-      // that wait; if it expires, the timer reports cleanup uncertainty.
-    };
+    const onAbort = (): void => stop(abortError(args));
     spec.signal?.addEventListener("abort", onAbort, { once: true });
     // Re-check after registration: an abort between the pre-spawn check and
     // this listener would otherwise be lost and the owned child allowed to run.
     if (spec.signal?.aborted) onAbort();
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      // Once cancellation owns settlement, late bytes from an inherited pipe
-      // owner cannot replace the expected abort with an overflow classification.
-      if (settled || aborted) return;
+      // Once a kill owns settlement, late bytes from an inherited pipe owner
+      // cannot replace its cause with an overflow classification.
+      if (settled || stopped) return;
       if (stdout.length + chunk.length > spec.maxBytes) {
-        kill();
-        finish(new GitCheckpointError(
+        stop(new GitCheckpointError(
           `git ${args[0] ?? ""} output exceeded the ${spec.maxBytes}-byte cap`,
           spec.overflowReason ?? "git_failed",
         ));
@@ -263,23 +275,24 @@ export function runGit(
     });
 
     child.on("error", (error) => {
-      finish(new GitCheckpointError(`failed to run git: ${messageOf(error)}`, "git_failed"));
+      const failure = new GitCheckpointError(`failed to run git: ${messageOf(error)}`, "git_failed");
+      // Without a pid no process ever started. Otherwise the error (such as a
+      // refused kill) proves no exit, so the close is still awaited.
+      if (child.pid === undefined) finish(failure);
+      else stop(failure);
     });
 
     child.on("close", (code) => {
-      if (settled || timedOut) return;
-      if (aborted) {
-        // Positive settlement of the killed child: now the cancellation is a
-        // truthful expected outcome.
-        finish(abortError(args));
-        return;
-      }
-      if (code === null) {
-        finish(new GitCheckpointError(`git ${args[0] ?? ""} was killed by a signal`, "git_failed"));
-        return;
-      }
-      finish(null, { stdout, stderr: stderr.toString("utf8"), code });
+      // Positive settlement of a killed child: its cause is now truthful.
+      if (stopped) finish(stopped);
+      else if (code === null) finish(new GitCheckpointError(`git ${args[0] ?? ""} was killed by a signal`, "git_failed"));
+      else finish(null, { stdout, stderr: stderr.toString("utf8"), code });
     });
+
+    if (input !== undefined) {
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(input);
+    }
   });
 }
 
@@ -326,77 +339,5 @@ export async function runGitWithInput(
   const hasAlternateIndex = (typeof spec.extraEnv?.GIT_INDEX_FILE === "string" && spec.extraEnv.GIT_INDEX_FILE.length > 0)
     || (typeof extraEnv.GIT_INDEX_FILE === "string" && extraEnv.GIT_INDEX_FILE.length > 0);
   const argv = ["--no-pager", "--no-replace-objects", ...configArgv(hasAlternateIndex, spec.frozenAutocrlf), ...args];
-  return new Promise<GitRunOutput>((resolvePromise, reject) => {
-    // Never spawn for a signal that is already aborted (see runGit).
-    if (spec.signal?.aborted) {
-      reject(abortError(args));
-      return;
-    }
-    let child: ChildProcess;
-    try {
-      child = spawn(gitPath, argv, { cwd, env: { ...hardenedEnv(), ...spec.extraEnv, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
-    } catch (error) {
-      reject(new GitCheckpointError(`failed to start git: ${messageOf(error)}`, "git_failed"));
-      return;
-    }
-    let stdout = Buffer.alloc(0);
-    let stderr = Buffer.alloc(0);
-    let settled = false;
-    let aborted = false;
-    const finish = (error: GitCheckpointError | null, output?: GitRunOutput): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      spec.signal?.removeEventListener("abort", onAbort);
-      if (error) reject(error);
-      else resolvePromise(output!);
-    };
-    const timer = setTimeout(() => {
-      if (aborted) {
-        finish(cleanupUnconfirmedError(args, spec.timeoutMs));
-        return;
-      }
-      try { child.kill("SIGKILL"); } catch { /* already dead */ }
-      finish(new GitCheckpointError(`git ${args[0] ?? ""} timed out after ${spec.timeoutMs}ms`, "git_failed"));
-    }, spec.timeoutMs);
-    const onAbort = (): void => {
-      if (settled) return;
-      aborted = true;
-      try { child.kill("SIGKILL"); } catch { /* already dead */ }
-      // Reported by the close event below; the operation deadline bounds it.
-    };
-    spec.signal?.addEventListener("abort", onAbort, { once: true });
-    // Close the pre-spawn-check/listener-registration race exactly as runGit
-    // does; a signal that turned aborted meanwhile must still kill its child.
-    if (spec.signal?.aborted) onAbort();
-    child.stdout?.on("data", (chunk: Buffer) => {
-      // As in runGit, cancellation owns settlement; late inherited-pipe bytes
-      // must not turn the abort into an output-overflow failure.
-      if (settled || aborted) return;
-      if (stdout.length + chunk.length > spec.maxBytes) {
-        try { child.kill("SIGKILL"); } catch { /* already dead */ }
-        finish(new GitCheckpointError(
-          `git ${args[0] ?? ""} output exceeded the ${spec.maxBytes}-byte cap`,
-          spec.overflowReason ?? "git_failed",
-        ));
-        return;
-      }
-      stdout = Buffer.concat([stdout, chunk]);
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderr.length < STDERR_CAP_BYTES) stderr = Buffer.concat([stderr, chunk]).subarray(0, STDERR_CAP_BYTES);
-    });
-    child.on("error", (error) => finish(new GitCheckpointError(`failed to run git: ${messageOf(error)}`, "git_failed")));
-    child.on("close", (code) => {
-      if (settled) return;
-      if (aborted) {
-        finish(abortError(args));
-        return;
-      }
-      if (code === null) { finish(new GitCheckpointError(`git ${args[0] ?? ""} was killed by a signal`, "git_failed")); return; }
-      finish(null, { stdout, stderr: stderr.toString("utf8"), code });
-    });
-    child.stdin?.on("error", () => undefined);
-    child.stdin?.end(input);
-  });
+  return runOwnedChild(gitPath, argv, cwd, { ...hardenedEnv(), ...spec.extraEnv, ...extraEnv }, args, spec, input);
 }

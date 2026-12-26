@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { WaveCaptureResult } from "./wave-repository";
-import { settleReadOnlyChild } from "../capture";
+import { boundKilledChild, settleReadOnlyChild } from "../capture";
 import { isCleanupUnconfirmed, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
 import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
@@ -844,6 +844,9 @@ export type GitDiffSpawn = (
  *
  * `spawnGit` is an internal/test seam (see CommitTreeSpawn); production callers
  * always use the real spawn.
+ *
+ * If the time limit kills the child and its close is not seen in time, this
+ * rejects with `cleanup_unconfirmed` (#1321).
  */
 export async function createCommitWithParent(
   worktreeRoot: string,
@@ -881,11 +884,18 @@ export async function createCommitWithParent(
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
+      bound.end();
       reject(error);
     };
+    // spawn's own `timeout` kills through `child.kill`, which this observes.
+    const bound = boundKilledChild(child, fail);
     child.stdout.on("data", (chunk: Buffer | string) => { stdout += chunk; });
     child.stderr.on("data", (chunk: Buffer | string) => { stderr += chunk; });
-    child.on("error", fail);
+    child.on("error", (error) => {
+      // A refused kill proves no exit; its close is still awaited, up to the bound.
+      if (bound.started() && child.pid !== undefined) return;
+      fail(error);
+    });
     child.stdin.on("error", (error: NodeJS.ErrnoException) => {
       if (!stdinError) stdinError = error;
     });
@@ -897,6 +907,7 @@ export async function createCommitWithParent(
     child.on("close", (code, signal) => {
       if (settled) return;
       settled = true;
+      bound.end();
       if (code !== 0 || signal) {
         reject(new Error(`git commit-tree exited with code ${code} signal ${signal}: ${stderr.trim()}`));
         return;

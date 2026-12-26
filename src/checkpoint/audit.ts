@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import { GitCheckpointError, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, messageOf, resultFromError, settleAll, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { isSafeRelativePath } from "./record";
 import { isSettledGitIndexCorruption, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { GitCheckpointOptions } from "./types";
@@ -97,15 +97,10 @@ export async function resolveRepo(
   try {
     // Both children settle before either failure is reported: a cancelled
     // capture must not return while its sibling probe is still closing.
-    const probes = await Promise.allSettled([
+    [gitDirOut, indexPathOut] = await settleAll([
       runGit(gitPath, rootAbs, ["rev-parse", "--absolute-git-dir"], spec),
       runGit(gitPath, rootAbs, ["rev-parse", "--git-path", "index"], spec),
     ]);
-    const failures = probes.flatMap((probe) => probe.status === "rejected" ? [probe.reason as unknown] : []);
-    if (failures.length > 0) {
-      throw failures.find((failure) => failure instanceof GitCheckpointError && failure.reason === "cleanup_unconfirmed") ?? failures[0];
-    }
-    [gitDirOut, indexPathOut] = probes.map((probe) => (probe as PromiseFulfilledResult<GitRunOutput>).value) as [GitRunOutput, GitRunOutput];
   } catch (error) {
     return resultFromError(error);
   }

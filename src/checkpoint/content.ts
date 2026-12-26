@@ -10,7 +10,7 @@ import { lstat, mkdtemp, open, rm } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 
 import { handleStatExact, lstatExact, type ExactFileStat } from "../exact-file-stat";
-import { GitCheckpointError, SettledGitRefusal, fsCodeOf, messageOf } from "./errors";
+import { GitCheckpointError, SettledGitRefusal, fsCodeOf, isCleanupUnconfirmed, messageOf } from "./errors";
 import { sameStatIdentity, statIdentityOf } from "./record";
 import { runGit, runGitWithInput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
@@ -137,6 +137,7 @@ export async function cleanTrackedComparisonBytes(
   // to an owned, disposable object directory; never to the live object store
   // or index. Unchanged paths never enter this function.
   const objects = await mkdtemp(join(scratchDir, "compare-clean-"));
+  let unconfirmed = false;
   try {
     const objectSpec = { ...spec, extraEnv: { ...spec.extraEnv, GIT_OBJECT_DIRECTORY: objects } };
     const out = await runGitWithInput(
@@ -148,7 +149,11 @@ export async function cleanTrackedComparisonBytes(
       throw new GitCheckpointError(`cannot clean tracked path ${path}: ${out.stderr || `hash-object exit ${out.code}`}`, "git_failed");
     }
     return await catFileBlob(gitPath, repo.root, oid, objectSpec);
+  } catch (error) {
+    unconfirmed = isCleanupUnconfirmed(error);
+    throw error;
   } finally {
-    await rm(objects, { recursive: true, force: true });
+    // A child that may still be live keeps the files it may be using.
+    if (!unconfirmed) await rm(objects, { recursive: true, force: true });
   }
 }

@@ -8,18 +8,21 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { normalizeConfig } from "../src/config";
 import type { BackgroundExecutionGroup } from "../src/execution/background-group-store";
+import { finishInPlaceTask } from "../src/execution/inplace-task-lifecycle";
 import { SubtaskIndicator } from "../src/execution/subtask-indicator";
 import { formatExecutionEvent, formatResearchCompletion } from "../src/execution/subtask-notifications";
 import { renderSubtaskWidget, type SubtaskWidgetTaskSnapshot } from "../src/execution/subtask-widget";
 import {
   isActiveTaskState,
   newTask,
+  normalizeTaskHistory,
   taskRuntimeMs,
   transitionTaskState,
   type BackgroundTaskKind,
   type BackgroundTaskRecord,
   type BackgroundTaskState,
 } from "../src/execution/task-state";
+import { transitionEventSnapshot } from "../src/execution/task-lifecycle-helpers";
 import { renderSubtaskEventCollapsed } from "../src/message-expansion";
 
 const config = normalizeConfig({ enabled: true, review: { activeReviewers: [] } });
@@ -85,6 +88,14 @@ test("runtime falls back to recorded end times and never renders an invalid dura
   assert.equal(taskRuntimeMs(legacy, seconds(900)), 42_000);
   assert.equal(taskRuntimeMs({ ...legacy, createdAt: "not a date" }, seconds(900)), 0);
   assert.equal(taskRuntimeMs({ ...legacy, state: "running" }, seconds(-5)), 0, "a clock step backwards");
+});
+
+test("a restored record without state history keeps its recorded end time", () => {
+  const task = taskAt("Restored", [["landed", 42]]);
+  task.stateHistory = undefined;
+  task.timingAccumulator = undefined;
+  normalizeTaskHistory(task);
+  assert.equal(taskRuntimeMs(task, seconds(900)), 42_000);
 });
 
 // ── Expanded live row ────────────────────────────────────────────────────────
@@ -225,6 +236,51 @@ test("completion notification reports the live row's final total for every worke
     assert.deepEqual(lines.slice(0, 4), ["Done.", "", `Task: ${task.taskId} · Finish · ${success}`, "Runtime: 12m34s"], kind);
     assert.ok(lines.some((line) => line.includes("COMPLETE: 1/1")), kind);
   }
+});
+
+test("a completion total is fixed when the task settles, even if the task continues before delivery", () => {
+  const task = taskAt("Continued", [["running", 10], ["landed", 60]]);
+  const snapshot = transitionEventSnapshot(groupOf("execute", task), task);
+  transitionTaskState(task, "queued", at(100));
+  transitionTaskState(task, "failed", at(500));
+  assert.match(formatExecutionEvent(snapshot.group, snapshot.task, "completion", "Done."), /^Runtime: 1m00s$/m);
+});
+
+test("in-place completion delivers the state captured when it settled", async () => {
+  const task = taskAt("In place", [["running", 10]]);
+  const group = groupOf("inplace", task);
+  const wakes: string[] = [];
+  let settledRuntime = -1;
+  const deps = {
+    persistence: {
+      // The task moves on while its completion is still being saved.
+      save: async () => {
+        settledRuntime = taskRuntimeMs(task);
+        transitionTaskState(task, "queued", new Date(Date.now() + 60_000).toISOString());
+        transitionTaskState(task, "failed", new Date(Date.now() + 3_600_000).toISOString());
+        return { revision: 2, updatedAt: at(1), peakConcurrency: 1, integritySha256: "" };
+      },
+      publishAssociations: async () => {},
+    },
+    steering: { failUndelivered: () => [] },
+    live: { runtime: () => undefined },
+    indicator: { update: () => {} },
+    wake: {
+      wake: async (_task: unknown, kind: string, content: string, snapshot?: ReturnType<typeof transitionEventSnapshot>) => {
+        assert.equal(kind, "completion");
+        assert.ok(snapshot, "delivery must not depend on the live task");
+        assert.equal(taskRuntimeMs(snapshot.task), settledRuntime);
+        wakes.push(formatExecutionEvent(snapshot.group, snapshot.task, "completion", content));
+      },
+    },
+  } as unknown as Parameters<typeof finishInPlaceTask>[4];
+  const result = {
+    status: "no_changes", taskId: task.taskId, workspaceRoot: "workspace", summary: "Nothing to do.",
+    changedSinceLaunch: [], reviewCycles: [], incidents: [], attempts: 1,
+  } as unknown as Parameters<typeof finishInPlaceTask>[2];
+  await finishInPlaceTask(group, task, result, "artifacts", deps);
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0]!, /\nTask: \S+ · In place · reported\nRuntime: \S+\n/);
 });
 
 test("only the completion notification carries runtime", () => {

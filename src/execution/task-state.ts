@@ -339,17 +339,17 @@ export function taskTiming(task: BackgroundTaskRecord, now = Date.now()): Backgr
  * moving between two settled states (a cleared conflict gate) adds nothing.
  */
 export function taskRuntimeMs(
-  task: Pick<BackgroundTaskRecord, "createdAt" | "updatedAt" | "state" | "stateHistory" | "timingAccumulator">,
+  task: Pick<BackgroundTaskRecord, "createdAt" | "updatedAt" | "state" | "stateHistory">,
   now = Date.now(),
 ): number {
   let endedAt = now;
   if (!isActiveTaskState(task.state)) {
-    let stoppedAt = task.timingAccumulator?.terminalAt ?? task.updatedAt;
-    for (const transition of [...(task.stateHistory ?? [])].reverse()) {
-      if (isActiveTaskState(transition.state)) break;
-      stoppedAt = transition.at;
-    }
-    endedAt = Date.parse(stoppedAt);
+    const history = task.stateHistory ?? [];
+    let settled = history.length;
+    while (settled > 0 && !isActiveTaskState(history[settled - 1]!.state)) settled -= 1;
+    // Without an active entry before it, the end was never recorded: restoring
+    // an old record rebuilds a missing history from its creation time alone.
+    endedAt = Date.parse((settled > 0 ? history[settled]?.at : undefined) ?? task.updatedAt);
   }
   const elapsed = endedAt - Date.parse(task.createdAt);
   return Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;

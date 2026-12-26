@@ -1309,8 +1309,10 @@ tool result already confirms that landing and carries the same group aggregate
 separate completion notification follows for it. Each completion reports the
 COMPLETE verdict or not-yet-complete sibling list, plus the estimated top-off
 opportunity after already-queued work when scheduling information is available.
-It also carries a `Runtime: 12m34s` line: the final value of the runtime the
-task's live row showed (see [Live status row meaning](#live-status-row-meaning)).
+A delivered completion notification also carries a `Runtime: 12m34s` line: the
+final value of the runtime the task's live row showed (see
+[Live status row meaning](#live-status-row-meaning)). A synchronous landing's
+direct tool result does not.
 Use `SubtasksInspect` for the durable execution revision and per-phase task
 timing rather than expecting them in completion notifications. Internal `CAPTURING`,
 `ACCEPTED`, `WAITING_TO_LAND`, and `LANDING` progress remains durable and
@@ -1341,10 +1343,11 @@ reviewer segment and then a command-receipt segment.
 The runtime is one elapsed total in the same format as `ShellStart` jobs. It
 starts when the task first appears, includes time spent queued, and never
 restarts for a worker turn, a review, or a continuation. In the interactive TUI
-it advances about every five seconds even when no new activity arrives. It stops
-when the task leaves the view, so clearing a conflict later adds nothing. A
-continued task counts on from its first appearance, including the time it was
-stopped.
+it advances about every five seconds even when no new activity arrives. It keeps
+counting while the view is collapsed or the row is past the display limit. It
+stops when the task is no longer active, so clearing a conflict later adds
+nothing. A continued task counts on from its first appearance, including the
+time it was stopped.
 
 One rule governs both optional segments, for every kind and in every lifecycle
 position:

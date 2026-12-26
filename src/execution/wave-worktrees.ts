@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { settleWritingChild } from "../capture";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { WaveCaptureResult } from "./wave-repository";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 
@@ -18,7 +19,10 @@ const zeroShaCache = new Map<string, string>();
 async function zeroShaFor(repoPath: string): Promise<string> {
   const cached = zeroShaCache.get(repoPath);
   if (cached) return cached;
-  const format = await gitOut(["rev-parse", "--show-object-format"], repoPath).catch(() => "sha1");
+  const format = await gitOut(["rev-parse", "--show-object-format"], repoPath).catch((error: unknown) => {
+    if (isCleanupUnconfirmed(error)) throw error;
+    return "sha1";
+  });
   const zero = format.trim() === "sha256" ? SHA256_ZERO_SHA : SHA1_ZERO_SHA;
   zeroShaCache.set(repoPath, zero);
   return zero;
@@ -128,6 +132,12 @@ async function gitOut(
     },
   ));
   return stdout.trim();
+}
+
+/** A ref lookup that failed normally found no ref; an unconfirmed one proves nothing. */
+function absentRef(error: unknown): string {
+  if (isCleanupUnconfirmed(error)) throw error;
+  return "";
 }
 
 // ── shared Git administration coordination ───────────────────────────────────
@@ -372,7 +382,9 @@ export async function createWorkerWorktree(
       await assertUnderWaveRoot(effectiveCwd, waveRoot);
       return { worktreeRoot, effectiveCwd };
     } catch (error) {
-      await cleanupIncompleteWorktree(repoPath, worktreeRoot);
+      // A Git child that may still be live keeps its worktree: removing it, or
+      // running more Git beside it, could corrupt the shared administration.
+      if (!isCleanupUnconfirmed(error)) await cleanupIncompleteWorktree(repoPath, worktreeRoot);
       throw error;
     }
   });
@@ -430,7 +442,9 @@ export async function createIntegrationWorktree(
       await assertUnderWaveRoot(effectiveCwd, waveRoot);
       return { worktreeRoot, effectiveCwd };
     } catch (error) {
-      await cleanupIncompleteWorktree(repoPath, worktreeRoot);
+      // A Git child that may still be live keeps its worktree: removing it, or
+      // running more Git beside it, could corrupt the shared administration.
+      if (!isCleanupUnconfirmed(error)) await cleanupIncompleteWorktree(repoPath, worktreeRoot);
       throw error;
     }
   });
@@ -563,7 +577,7 @@ export async function pinCommit(
     repoPath,
     {},
     signal,
-  ).catch(() => "");
+  ).catch(absentRef);
   if (existingSha !== "") {
     if (existingSha === commitSha) {
       // Idempotent: same SHA already pinned — no-op.
@@ -586,7 +600,7 @@ export async function pinCommit(
       repoPath,
       {},
       signal,
-    ).catch(() => "");
+    ).catch(absentRef);
     if (racedSha === "") {
       throw error;
     }

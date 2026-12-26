@@ -15,6 +15,7 @@
  * process temp directory, stays under a test-owned root removed after each test.
  */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createState } from "../src/state";
 import { parentReviewForRun } from "../src/session-host/native-parent-review";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -1200,6 +1201,15 @@ test("#1306 teardown reports shutdown and detach errors, still removes the root,
   await assert.rejects(reportedTeardown(root, steps), /shutdown\(\) failed: writer still running; detach\(\) failed: save failed$/);
   assert.deepEqual(ran, ["shutdown", "detach"], "one failure does not skip the next step");
   assert.equal(existsSync(root), false);
+
+  // On Windows a live process keeps its working directory from being removed.
+  const held = mkdtempSync(join(realpathSync(tmpdir()), "prg-reported-teardown-"));
+  const holder = spawn(process.execPath, ["-e", "process.stdout.write('ready');setTimeout(() => {}, 600)"], { cwd: held, stdio: ["ignore", "pipe", "inherit"] });
+  const exited = new Promise((resolve) => holder.once("close", resolve));
+  await new Promise((resolve) => holder.stdout.once("data", resolve));
+  await reportedTeardown(held, []);
+  assert.equal(existsSync(held), false, "a directory released late is still removed");
+  await exited;
 });
 
 test("#1214 a review lane's managed version moves when managed work starts or stops being known, never on a re-read", async (t) => {

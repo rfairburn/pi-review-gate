@@ -402,7 +402,8 @@ async function retryInfrastructure<T>(
     try {
       return await invoke(retries);
     } catch (error) {
-      if (signal?.aborted) throw error;
+      // Never start more Git work beside a child that may still be live.
+      if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
       const message = error instanceof Error ? error.message : String(error);
       repeats = priorMessage === message ? repeats + 1 : 1;
       priorMessage = message;
@@ -1392,6 +1393,8 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       };
     }
   } catch (err) {
+    // Neither a settled abort nor an ordinary failure: a Git child may be live.
+    if (isCleanupUnconfirmed(err)) throw err;
     // Infrastructure error — distinct from conflicts.
     // Never mislabel as conflict; always "error".
     // Detect the deterministic integration worktree path without following symlinks.
@@ -1548,6 +1551,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       signal,
     ), signal);
   } catch (err) {
+    if (isCleanupUnconfirmed(err)) throw err;
     if (signal?.aborted) {
       const abortMessage = "Wave aborted during landing planning — nothing landed; source workspace unchanged by this wave";
       emitProgress(onProgress, "aborted", abortMessage, undefined, {
@@ -1715,6 +1719,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   try {
     landingResult = await executeWaveLanding(landingPlan, capture, signal);
   } catch (err) {
+    if (isCleanupUnconfirmed(err)) throw err;
     landingResult = {
       status: "rolled_back",
       appliedPaths: [],

@@ -5,8 +5,8 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { constants, promises as fs, readlink as fsReadlink, Stats } from "node:fs";
 import { dirname, join, sep, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
-import { settleReadOnlyChild } from "../capture";
-import { KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
+import { boundKilledChild, settleReadOnlyChild } from "../capture";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { atomicWrite } from "./durable-write";
 import { isSourceIdentity, sourceIdentitiesEqual, type SourceIdentity } from "./source-identity";
 export type { SourceIdentity } from "./source-identity";
@@ -869,7 +869,7 @@ export async function planWaveLanding(
     repositoryPath,
     signal,
   ).catch((error) => {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
     return null;
   });
 
@@ -1052,7 +1052,7 @@ export async function planWaveLanding(
   try {
     currentHead = await gitOut(["rev-parse", "HEAD"], resolvedSourceRoot, signal);
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
     // Source may not be a Git repo or HEAD may be unborn.
     currentHead = undefined;
   }
@@ -1284,7 +1284,7 @@ export async function executeWaveLanding(
     repositoryPath,
     signal,
   ).catch((error) => {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
     return null;
   });
 
@@ -2098,13 +2098,13 @@ export async function gitCatFileBlob(
     });
 
     const chunks: Buffer[] = [];
+    const bound = boundKilledChild(child, (error) => fail(error));
     let settled = false;
     let interruption: Error | undefined;
-    let bound: NodeJS.Timeout | undefined;
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(bound);
+      bound.end();
       reject(error);
     };
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -2113,7 +2113,6 @@ export async function gitCatFileBlob(
       // An abort is reported here before the killed child has closed.
       if (child.pid === undefined) return fail(error);
       interruption ??= error;
-      bound ??= setTimeout(() => fail(killedChildUnconfirmed("close")), KILLED_CHILD_SETTLE_MS);
     });
     // Settle on "close", not "exit": "exit" can fire before the stdio streams
     // are fully drained, which under load materializes a truncated blob into
@@ -2123,6 +2122,7 @@ export async function gitCatFileBlob(
       if (interruption) return fail(interruption);
       if (settled) return;
       settled = true;
+      bound.end();
       if (code !== 0 || signal) {
         reject(new Error(`git cat-file failed for blob ${blobId} with code ${code} signal ${signal}`));
       } else {

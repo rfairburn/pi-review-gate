@@ -6624,6 +6624,22 @@ async function heldAtPublish(hold: ReturnType<typeof captureHold>, prompt: Promi
   if (early !== undefined) assert.fail(`the prompt ${early} before reaching its baseline publish`);
 }
 
+test("#1304 the baseline publish wait outlasts the old five second limit", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const publish = captureHold();
+  publish.arm();
+  let outcome: unknown;
+  const waiting = heldAtPublish(publish, new Promise(() => undefined)).then(() => { outcome = "reached"; }, (error: unknown) => { outcome = error; });
+  t.mock.timers.tick(60_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(outcome, undefined);
+  const held = publish.seam();
+  await waiting;
+  assert.equal(outcome, "reached");
+  publish.release();
+  await held;
+});
+
 test("#1304 the baseline publish wait shows an early prompt answer at once and allows a slow capture", async () => {
   const publish = captureHold();
   let slowCapture: Promise<void> | undefined;

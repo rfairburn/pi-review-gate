@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, type ChildProcessByStdio, type PromiseWithChild } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readdir, realpath, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -18,9 +18,9 @@ import test, { type TestContext } from "node:test";
 import { settleWritingChild } from "../src/capture";
 import { isCleanupUnconfirmed } from "../src/checkpoint/errors";
 import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
-import { gitCatFileBlob } from "../src/execution/wave-landing";
+import { gitCatFileBlob, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase, discoverWaveSource } from "../src/execution/wave-repository";
-import { createWorkerWorktree } from "../src/execution/wave-worktrees";
+import { createWorkerWorktree, pinCommit } from "../src/execution/wave-worktrees";
 import { reportedTeardown } from "./helpers/reported-teardown";
 
 async function fixture(t: TestContext): Promise<{ source: string; artifacts: string }> {
@@ -91,6 +91,62 @@ test("#1306 interrupted wave Git child: worktree creation has exited before its 
   assert.equal(gone, true, "the killed Git child was still running when the worktree cleanup started");
 });
 
+/**
+ * Kill the `nth` Git command containing `words` as Node's own time limit does,
+ * with no abort, but let the kill have no effect and shorten the wait for the
+ * exit. Returns the Git commands started after that.
+ */
+function stickWhenStarted(t: TestContext, words: string, nth = 1): { later: string[]; closed: () => Promise<unknown> } {
+  let stuck: ChildProcess | undefined;
+  let seen = 0;
+  const later: string[] = [];
+  const prototype = ChildProcess.prototype as unknown as { spawn(options: { args?: string[] }): unknown };
+  const spawn = prototype.spawn, kill = ChildProcess.prototype.kill, timeout = globalThis.setTimeout;
+  t.mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess, signal?: NodeJS.Signals) {
+    return this === stuck ? true : kill.call(this, signal);
+  });
+  t.mock.method(globalThis, "setTimeout", ((run: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    timeout(run, ms === 60_000 && run.toString().includes("killedChildUnconfirmed") ? 0 : ms, ...args)) as typeof setTimeout);
+  let closed: Promise<unknown> = Promise.resolve();
+  t.mock.method(prototype, "spawn", function (this: ChildProcess, options: { args?: string[] }) {
+    const command = (options.args ?? []).join(" ");
+    if (stuck !== undefined) later.push(command);
+    const result = spawn.call(this, options);
+    if (stuck === undefined && command.includes(words) && ++seen === nth) {
+      stuck = this;
+      closed = new Promise((resolve) => this.once("close", resolve));
+      queueMicrotask(() => this.kill("SIGTERM"));
+    }
+    return result;
+  });
+  return { later, closed: () => closed };
+}
+
+type Captured = Awaited<ReturnType<typeof captureWaveBase>>;
+const unconfirmed: Array<{ name: string; words: string; nth?: number; run: (base: Captured, source: string, artifacts: string) => Promise<unknown> }> = [
+  { name: "worktree creation keeps the worktree", words: "worktree add", run: (base) => createWorkerWorktree(base, "task-0") },
+  { name: "a ref lookup is not an absent ref", words: "rev-parse --verify refs/pi-review-gate/waves", run: (base) => pinCommit(base, base.baseCommit, { type: "integration" }) },
+  { name: "a landing plan does not continue without HEAD", words: "rev-parse HEAD", run: async (base, source) => {
+    await pinCommit(base, base.baseCommit, { type: "integration" });
+    return planWaveLanding(base, base.baseCommit, source);
+  } },
+  { name: "a capture does not retry its line-ending recheck", words: "config --get-regexp", nth: 2, run: (_, source, artifacts) => capture(source, artifacts) },
+  { name: "an index command killed for its time limit is bounded", words: "read-tree", run: (_, source, artifacts) => capture(source, artifacts) },
+];
+
+for (const { name, words, nth, run } of unconfirmed) {
+  test(`#1306 unconfirmed wave Git child: ${name}`, async (t) => {
+    const { source, artifacts } = await fixture(t);
+    const base = await capture(source, artifacts);
+    const { later, closed } = stickWhenStarted(t, words, nth);
+    const error = await run(base, source, artifacts).then(() => assert.fail("an unconfirmed exit cannot succeed"), (reason: unknown) => reason);
+    assert.ok(isCleanupUnconfirmed(error), String(error));
+    assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+    if (words === "worktree add") await access(join(base.waveRoot, "workers", "task-0"));
+    await closed();
+  });
+}
+
 /** A started child that never exits by itself. */
 class StuckChild extends EventEmitter {
   readonly pid = 4242;
@@ -132,6 +188,8 @@ test("#1306 an aborted blob read waits for its child to close, within a bound", 
     let error: unknown;
     const settled = gitCatFileBlob("/tmp", "blob", undefined, () => child as unknown as ChildProcessByStdio<Writable, Readable, Readable>)
       .catch((reason: unknown) => { error = reason; });
+    // What an aborted spawn does: signal the child, then report the abort.
+    child.kill("SIGTERM");
     child.emit("error", aborted);
     await turn();
     assert.equal(error, undefined, "the abort report alone proves no close");

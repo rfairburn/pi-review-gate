@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolvedExecutorPool, type ReviewGateConfig } from "../config";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { atomicWrite } from "./durable-write";
 import { createEvidenceState, captureObservedToolPathAfterStates } from "../evidence";
 import { persistObservedToolEvidence, restoreObservedToolEvidence } from "./observed-evidence";
@@ -28,6 +29,7 @@ import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import {
   createReattachmentBundle,
   createIncident,
+  markUnconfirmedCleanup,
   operationOwnershipStatus,
   operationRecordPath,
   readOperationRecord,
@@ -1309,15 +1311,16 @@ async function retryOperationStage<T>(
       const message = error instanceof Error ? error.message : String(error);
       repeats = lastMessage === message ? repeats + 1 : 1;
       lastMessage = message;
-      const retryable = retries < policy.maxRetries && repeats <= policy.maxSameIncidentRepeats;
-      record.incidents.push(createIncident({
+      const retryable = !isCleanupUnconfirmed(error)
+        && retries < policy.maxRetries && repeats <= policy.maxSameIncidentRepeats;
+      record.incidents.push(markUnconfirmedCleanup(createIncident({
         attempt: record.attempts.length + retries + 1,
         generation: record.generation,
         cause,
         stage,
         message,
         retryable,
-      }));
+      }), error));
       record.state = retryable ? "retrying" : "paused_recoverable";
       await writeOperationRecord(record);
       if (!retryable) throw error;

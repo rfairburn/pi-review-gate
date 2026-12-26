@@ -4,8 +4,8 @@ import { promises as fs, readlink as fsReadlink, Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { settleReadOnlyChild, settleWritingChild } from "../capture";
-import { KILLED_CHILD_SETTLE_MS, isCleanupUnconfirmed, killedChildUnconfirmed } from "../checkpoint/errors";
+import { boundKilledChild, settleReadOnlyChild, settleWritingChild } from "../capture";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { coreFilemodeOverrideFor } from "../git-checkpoint";
 import { readCheckoutEolConfig, type CheckoutEolConfig } from "./checkout-eol-config";
 import { atomicWrite } from "./durable-write";
@@ -32,11 +32,10 @@ async function gitSpawn(
     let stdinError: NodeJS.ErrnoException | undefined;
     let settled = false;
     let interruption: Error | undefined;
-    let bound: NodeJS.Timeout | undefined;
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(bound);
+      bound.end();
       reject(error);
     };
     const child = spawn("git", args, {
@@ -47,6 +46,7 @@ async function gitSpawn(
       stdio: ["pipe", "pipe", "pipe"],
     });
 
+    const bound = boundKilledChild(child, fail);
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer | string) => { stdout += chunk; });
@@ -56,7 +56,6 @@ async function gitSpawn(
       // can still hold `cwd`. Only a child that never started settles now.
       if (child.pid === undefined) return fail(error);
       interruption ??= error;
-      bound ??= setTimeout(() => fail(killedChildUnconfirmed("close")), KILLED_CHILD_SETTLE_MS);
     });
     child.stdin.on("error", (error: NodeJS.ErrnoException) => {
       // Commands such as update-index and write-tree do not consume stdin and
@@ -69,6 +68,7 @@ async function gitSpawn(
       if (interruption) return fail(interruption);
       if (settled) return;
       settled = true;
+      bound.end();
       if (code !== 0 || signal) {
         reject(new Error(`git ${args.join(" ")} exited with code ${code} signal ${signal}: ${stderr.trim()}`));
       } else if (stdinError) {
@@ -1396,7 +1396,7 @@ async function verifyCaptureConsistency(
     try {
       currentEolConfig = await readCheckoutEolConfig(reDiscovery.captureRoot, signal);
     } catch (error) {
-      if (signal?.aborted || isAbortError(error)) throw error;
+      if (signal?.aborted || isAbortError(error) || isCleanupUnconfirmed(error)) throw error;
       return {
         consistent: false,
         reason: `source end-of-line configuration became unreadable: ${error instanceof Error ? error.message : String(error)}`,

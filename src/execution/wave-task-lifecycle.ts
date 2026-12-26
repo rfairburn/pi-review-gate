@@ -15,7 +15,9 @@
  * save/error/activity/wake ordering (the continuation pipeline keeps its
  * swallowed persistence errors unchanged).
  */
+import { join } from "node:path";
 import type { ExecutorPoolLease } from "./executor-pool";
+import { createReattachmentBundle, readOperationRecord } from "./operation-record";
 import type { BackgroundExecutionGroup } from "./background-group-store";
 import { stoppedReason, transitionTask } from "./application-log";
 import {
@@ -470,9 +472,14 @@ export async function runWaveTaskContinuation(
   } catch (error) {
     command.status = "failed";
     command.error = messageOf(error);
-    // Recorded now, because a failed save below would replace this error.
-    const runtime = deps.live.runtime(task.taskId);
-    if (runtime && isCleanupUnconfirmed(error)) runtime.captureCloseUnconfirmed = messageOf(error);
+    if (isCleanupUnconfirmed(error)) {
+      // Recorded now, because a failed save below would replace this error.
+      const runtime = deps.live.runtime(task.taskId);
+      if (runtime) runtime.captureCloseUnconfirmed = messageOf(error);
+      // The stopped turn changed the operation record, so the next continuation needs its new revision.
+      const record = await readOperationRecord(join(task.waveRoot!, "artifacts", task.taskId, "operation.json")).catch(() => undefined);
+      if (record) task.bundle = createReattachmentBundle(record, task.waveRoot!);
+    }
     throw error;
   } finally {
     preserveWorkerEvidenceWarnings(task);
@@ -495,7 +502,8 @@ function recordUnconfirmedCleanup(task: BackgroundTaskRecord, deps: WaveLifecycl
   const worker = task.result?.taskResults[0];
   const runtime = deps.live.runtime(task.taskId);
   if (!worker?.cleanupUnconfirmed || !runtime) return;
-  const incident = worker.incidents?.filter((candidate) => candidate.cleanupUnconfirmed && !candidate.resolvedAt).at(-1);
+  // An incident the error does not name belongs to an earlier run.
+  const incident = worker.incidents?.find(({ cleanupUnconfirmed }) => cleanupUnconfirmed && worker.error?.includes(cleanupUnconfirmed));
   runtime.captureCloseUnconfirmed = incident?.cleanupUnconfirmed ?? worker.error ?? worker.summary;
 }
 

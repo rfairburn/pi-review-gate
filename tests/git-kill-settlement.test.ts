@@ -462,28 +462,71 @@ test("#1321 a wave reports a stuck landing even when releasing the wave fails", 
   await closed();
 });
 
-test("#1321 a wave whose manifest cannot be saved still reports a stuck commit-tree and keeps its worktree", async (t) => {
+for (const { name, words, held, file } of [
+  { name: "commit-tree", words: /^git commit-tree /, held: 2, file: "wave-manifest.json" },
+  { name: "commit-tree", words: /^git commit-tree /, held: 2, file: "wave-owner.json" },
+  { name: "worktree removal", words: / worktree remove /, held: 1, file: "wave-owner.json" },
+]) test(`#1321 a wave that cannot save ${file} still reports a stuck ${name}`, async (t) => {
   const { root } = await repository(t);
   const artifactDir = join(root, "..", "artifacts");
   await mkdir(artifactDir);
-  let commits = 0, waveRoot = "", worktree = "";
+  let matches = 0, waveRoot = "", worktree = "";
   const { later, closed } = holdGit(t, { test: (command) => {
-    if (!command.startsWith("git commit-tree ") || (commits += 1) !== 2) return false;
+    if (!words.test(command) || (matches += 1) !== held) return false;
     worktree = join(waveRoot, "workers", readdirSync(join(waveRoot, "workers"))[0]!);
-    blockSaves(waveRoot, ["wave-manifest.json"]);
+    blockSaves(waveRoot, [file]);
     return true;
   } });
   const error = await executeWave({
-    cwd: root, artifactDir, maxWorkers: 1, config: workerConfig(""), tasks: [{ title: "nothing", instructions: "noop", acceptanceCriteria: [] }],
+    cwd: root, artifactDir, maxWorkers: 1, config: workerConfig(name === "commit-tree" ? "" : "process.exitCode = 1"), tasks: [{ title: "nothing", instructions: "noop", acceptanceCriteria: [] }],
     onProgress: (update) => { waveRoot = update.waveRoot ?? waveRoot; },
   }).then((result) => assert.fail(JSON.stringify(result)), (reason: unknown) => reason);
   assert.ok(isCleanupUnconfirmed(error), String(error));
-  assert.ok(existsSync(worktree), "the worktree Git may still be using is kept");
+  if (name === "commit-tree") assert.ok(existsSync(worktree), "the worktree Git may still be using is kept");
   assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
   await closed();
 });
 
-test("#1321 a research task with a stuck commit-tree is not inspected beside it and can be continued", async (t) => {
+test("#1321 a continued task reports a stuck commit-tree when its save fails, and can be continued again", async (t) => {
+  const { root } = await repository(t);
+  const ready = join(root, "..", "ready");
+  const config = workerConfig(`if (require('fs').existsSync(${JSON.stringify(ready)})) require('fs').writeFileSync('added.txt', 'added'); else process.exitCode = 1;`);
+  const controller = new BackgroundExecutionController({ pi: {}, config, state: createState(), cwd: () => root });
+  t.after(async () => {
+    await controller.shutdown().catch(() => undefined);
+    await controller.detach().catch(() => undefined);
+  });
+  const group = await controller.start([{ title: "adds", instructions: "add a file", acceptanceCriteria: ["done"] }]);
+  const taskId = group.tasks[0]!.taskId;
+  const task = () => controller.inspect(group.executionId, taskId).tasks[0]!;
+  const { runtimes } = controller as unknown as { runtimes: Map<string, unknown> };
+  const stopped = () => waitFor(() => !runtimes.has(taskId));
+  const again = (instructionId: string) => controller.continueTask({ executionId: group.executionId, taskId, instructions: "again", instructionId, actor: "model" });
+  await stopped();
+  assert.equal(task().state, "paused_recoverable");
+  writeFileSync(ready, "");
+
+  const saves = controller as unknown as { save(group: unknown): Promise<unknown> };
+  const save = saves.save.bind(controller);
+  let failures = 0;
+  t.mock.method(saves, "save", async (saved: unknown) => {
+    if (task().commands.at(-1)?.status === "failed" && (failures += 1) === 1) throw new Error("the save failed");
+    return save(saved);
+  });
+  const { later, closed } = holdGit(t, /^git commit-tree /);
+  await again("first");
+  await stopped();
+  assert.ok(failures > 0, "the save after the stuck turn failed");
+  assert.match(task().error ?? "", /cleanup_unconfirmed.*the save failed/);
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+
+  await again("second");
+  await stopped();
+  assert.equal(task().state, "landed", task().error);
+});
+
+test("#1321 a research task with a stuck commit-tree is not inspected beside it and keeps its bundle", async (t) => {
   const { root } = await repository(t);
   // Only the managed CLIs run research: a Codex app server whose turn adds a file.
   // Windows starts Node with the adapter's own `app-server` argument, so the script has that name.

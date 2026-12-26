@@ -842,7 +842,15 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   }, 5_000);
   waveOwnerHeartbeat.unref?.();
   let completedResult: WaveResult | undefined;
+  let worktreeCleanupError: Error | undefined;
   let unconfirmed: Error | undefined;
+  // A failed save must not hide a possibly live Git child that a worker or the worktree cleanup reported.
+  const reportUnconfirmed = (error: unknown): Error | undefined => {
+    if (isCleanupUnconfirmed(error)) return error;
+    const stuck = [...results.values()].find((result) => result.cleanupUnconfirmed);
+    const report = stuck ? stuck.error ?? stuck.summary : worktreeCleanupError?.message;
+    return report ? new GitCheckpointError(`${report}; then: ${error instanceof Error ? error.message : String(error)}`, "cleanup_unconfirmed") : undefined;
+  };
   try {
     await input.onWaveCreated?.(waveRoot);
 
@@ -861,7 +869,6 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   const manifestWriter = new SerialWriter<WaveManifest>((manifest) => writeWaveManifest(waveRoot, manifest));
   let nextManifestRevision = 1;
   let manifestPersistenceWarning: string | undefined;
-  let worktreeCleanupError: Error | undefined;
   const queueManifestWrite = (manifest: WaveManifest): Promise<void> => {
     const publication = manifestWriter.write({ ...manifest, revision: nextManifestRevision++ });
     void publication.catch((error: unknown) => {
@@ -1790,10 +1797,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     releaseSourceMutation();
   }
   } catch (error) {
-    // A failed save after a worker reported a possibly live Git child must not hide that report.
-    const stuck = [...results.values()].find((result) => result.cleanupUnconfirmed);
-    if (isCleanupUnconfirmed(error)) unconfirmed = error;
-    else if (stuck) unconfirmed = new GitCheckpointError(`${stuck.error ?? stuck.summary}; then: ${error instanceof Error ? error.message : String(error)}`, "cleanup_unconfirmed");
+    unconfirmed = reportUnconfirmed(error);
     throw unconfirmed ?? error;
   } finally {
     clearInterval(waveOwnerHeartbeat);
@@ -1801,9 +1805,8 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     try {
       await releaseWaveOwner(waveRoot, waveOwner);
     } catch (error) {
-      // It must not replace the only report of a possibly live Git child.
       if (unconfirmed) throw unconfirmed;
-      if (completedResult?.landing?.status !== "landed") throw error;
+      if (completedResult?.landing?.status !== "landed") throw reportUnconfirmed(error) ?? error;
       (completedResult.infrastructureWarnings ??= []).push(landingSaveWarning("wave owner release", error));
     }
   }

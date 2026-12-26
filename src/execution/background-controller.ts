@@ -6431,10 +6431,13 @@ export class BackgroundExecutionController {
     // A later ordinary failure does not settle a child this run already reported.
     const closeUnconfirmed = isWaveChildCloseUnconfirmedError(error) || isCleanupUnconfirmed(error)
       || runtime?.captureCloseUnconfirmed !== undefined;
+    // Nor does it replace the report of that child.
+    const reported = runtime?.captureCloseUnconfirmed, cause = messageOf(error);
+    const message = reported && !cause.includes(reported) ? `${reported}; then: ${cause}` : cause;
     if (preserved) {
       this.failUndeliveredSteering(task, "Task reached a terminal state before the queued steering instruction was delivered; the terminal outcome is preserved.");
       this.failUndeliveredContinuation(task, "Task reached a terminal state before the queued continuation was dispatched to an executor; the terminal outcome is preserved.");
-      task.error = messageOf(error);
+      task.error = message;
       task.summary = `Task ${task.taskId} already reached ${task.state}; a later bookkeeping step failed and the ${task.state} outcome is preserved: ${task.error}`;
       this.addActivity(task, "bookkeeping", task.summary);
     } else if (task.interruptionMode && !closeUnconfirmed) {
@@ -6449,7 +6452,7 @@ export class BackgroundExecutionController {
       this.failUndeliveredContinuation(task, "Task failed before the queued continuation was dispatched to an executor.");
       const rejection = task.state === "stopped_for_application_exit" ? undefined : waveCaptureEntryRejectionOf(error);
       if (task.state !== "stopped_for_application_exit") transitionTask(group, task, "failed", rejection ? "rejected" : "error");
-      task.error = messageOf(error);
+      task.error = message;
       // #467: a typed source-entry rejection happens inside isolated capture,
       // before any worker exists. Record its exact cause and path from the
       // typed error so recovery names them; it is an expected task outcome,

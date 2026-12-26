@@ -1,0 +1,6 @@
+- Show `callbacks paused · N missed` instead of a red `callbacks down` after you
+  press Esc in a managed Codex conversation. The line clears as soon as you
+  continue. Missed results are not replayed; use `SubtasksInspect` to see them.
+  Lost connections and stops the host cannot attribute to you still show
+  `callbacks down`, and the diagnostics log now names the exact reason. Remote
+  viewers and the Android client still show `callbacks down` for a pause (#1060).

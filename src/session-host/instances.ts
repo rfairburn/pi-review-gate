@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { prepareWorkspaceClone } from "./workspace-clone";
 import { cloneFailureNotice, parseWorkspaceCreation, type CloneFailureReason, type WorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
-import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
+import { NATIVE_CALLBACK_USER_INTERRUPTED, readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
 import { spawnSync as nodeSpawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
@@ -2451,6 +2451,19 @@ function codexServerInputClear(
 		if (proof === null || typeof proof !== "object") return false;
 		const { threadId, runId, serverInput } = proof as { threadId?: unknown; runId?: unknown; serverInput?: unknown };
 		return serverInput === "none" && threadId === facts.threadId && runId === facts.runId;
+	} catch {
+		return false;
+	}
+}
+
+/** #1060: whether the user's own interrupt is the proved reason `facts` say stopped. Diagnostics only. */
+function codexUserInterruptProved(
+	reader: NativeCodexTuiRootCallbackFactsReader,
+	facts: { readonly threadId: string; readonly runId: string },
+): boolean {
+	try {
+		const proof = reader.callbackUserInterrupt?.();
+		return proof?.threadId === facts.threadId && proof.runId === facts.runId;
 	} catch {
 		return false;
 	}
@@ -4939,6 +4952,8 @@ export class InstanceManager {
 	readonly #codexCallbackFacts = new WeakMap<OwnedNativeCodexBackendResource, NativeCodexTuiRootCallbackFactsReader>();
 	/** #682 (Codex callback): the one sender of each lane, minted at its first current read. */
 	readonly #codexCallbackSenders = new WeakMap<OwnedNativeMcpLaneScope, NativeCodexCallbackSender>();
+	/** #1060: each sender's own gate check, naming the first gate that fails. Diagnostics only. */
+	readonly #codexCallbackBlocked = new WeakMap<NativeCodexCallbackSender, () => string | undefined>();
 	readonly #shutdownPlatform: NodeJS.Platform;
 	readonly #records = new Map<string, ManagedInstance>();
 	// A clear ends the address even when Claude reuses both UUID and file.
@@ -8066,11 +8081,11 @@ export class InstanceManager {
 				next = read.value;
 			}
 			const previous = record.callbackDelivery;
-			if (record.callbackDeliveryScope === scope && previous?.undelivered === next?.undelivered
-				&& (previous === undefined) === (next === undefined)) return;
+			const same = previous?.state === next?.state && previous?.undelivered === next?.undelivered;
+			if (same && record.callbackDeliveryScope === scope) return;
 			record.callbackDelivery = next;
 			record.callbackDeliveryScope = scope;
-			if ((previous === undefined) === (next === undefined) && previous?.undelivered === next?.undelivered) return;
+			if (same) return;
 			this.#safeChanged(record.id);
 		} catch {
 			// A display fact never escapes into the caller.
@@ -12956,7 +12971,7 @@ async #ensureNativeReviewDirectoryAsync(
 				// Without the owned proof, only the historical workspace path is available.
 			}
 		}
-		this.#captureCodexCallbackFacts(resource, outcome.ready);
+		this.#captureCodexCallbackFacts(record, resource, outcome.ready);
 		return outcome.ready;
 	}
 
@@ -13018,30 +13033,31 @@ async #ensureNativeReviewDirectoryAsync(
 				return null;
 			}
 		};
-		const isCurrent = (): boolean => {
+		// The first failing gate's diagnostic code, or `undefined` while every gate
+		// holds. A stop is read last, so a stop code means nothing else is wrong.
+		const blocked = (): string | undefined => {
 			if (lane.revoked || lane.ownedBackend !== resource || this.#codexCallbackVersions.get(run) !== receipt
 				|| this.#nativeMcpLaneCurrentScope(record, run, lane) !== scope) {
-				return false;
+				return "sender-not-current";
 			}
 			if (handshake !== undefined
 				&& this.#codexHandshakeVersion(run, lane, lane.codexContinuity === true ? undefined : handshake.runId)?.version !== handshake.version) {
-				return false;
+				return "version-unproved";
 			}
 			const facts = readFacts();
-			if (facts === null || facts.threadId !== conversationId) return false;
+			if (facts === null) return "facts-unavailable";
+			if (facts.threadId !== conversationId) return "facts-thread-mismatch";
 			// #911: an operator approval, elicitation, or tool input the provider is
 			// still waiting on for this exact root (or whose closure this relay
 			// generation cannot prove) admits no callback socket, dispatch, or write.
 			// Only the TUI's own matched reply on the same relay generation re-arms
 			// (a reconnect never closes earlier input); this blocks without touching
 			// activity, display, or stop knowledge, and is re-proved at every write edge.
-			if (!codexServerInputClear(reader, facts)) return false;
+			if (!codexServerInputClear(reader, facts)) return "server-input-pending";
 			if (lane.codexContinuity === true) {
 				const selected = nativeCodexRootSelection(resource);
-				if (selected?.connectionId !== facts.runId || facts.userStop !== "none"
-					|| (facts.activity?.state !== "busy" && facts.activity?.state !== "idle")) {
-					return false;
-				}
+				if (selected?.connectionId !== facts.runId) return "connection-changed";
+				if (facts.activity?.state !== "busy" && facts.activity?.state !== "idle") return "activity-unknown";
 				// A recovered relay generation re-proves the workspace with its OWN
 				// fresh root read: the retained conversation identity and the fresh
 				// relay run id alone never re-arm a write. Its idle route also needs
@@ -13051,11 +13067,19 @@ async #ensureNativeReviewDirectoryAsync(
 				if (selected.connectionId !== scope.codexInitialConnection
 					&& !this.#codexRecoveredWorkspaceProved(run, resource, conversationId, facts.runId,
 						selected.selection, facts.activity.state === "idle")) {
-					return false;
+					return "workspace-unproved";
 				}
+				// #1060: only the user's own interrupt request proves an intentional
+				// stop. Any other stop, or an unknown one, blocks just the same.
+				if (facts.userStop !== "none") {
+					if (facts.userStop !== "stopped") return "stop-unknown";
+					return codexUserInterruptProved(reader, facts) ? NATIVE_CALLBACK_USER_INTERRUPTED : "turn-interrupted";
+				}
+				return undefined;
 			}
-			return handshake === undefined || lane.codexContinuity === true || facts.runId === handshake.runId;
+			return handshake === undefined || facts.runId === handshake.runId ? undefined : "connection-changed";
 		};
+		const isCurrent = (): boolean => blocked() === undefined;
 		if (!isCurrent()) return undefined;
 		const identity = resource.identity;
 		const sender: NativeCodexCallbackSender = Object.freeze({
@@ -13112,6 +13136,7 @@ async #ensureNativeReviewDirectoryAsync(
 			},
 		});
 		this.#codexCallbackSenders.set(scope, sender);
+		this.#codexCallbackBlocked.set(sender, blocked);
 		return sender;
 	}
 
@@ -13211,7 +13236,9 @@ async #ensureNativeReviewDirectoryAsync(
 		if (existing === undefined) {
 			return this.#codexCallbackVersions.get(run) === undefined ? { reason: "version-unverified" } : undefined;
 		}
-		return existing.isCurrent() ? undefined : { reason: "sender-not-current" };
+		const blocked = this.#codexCallbackBlocked.get(existing);
+		const reason = blocked === undefined ? "sender-not-current" : blocked();
+		return reason === undefined ? undefined : { reason };
 	}
 
 	/**
@@ -13239,13 +13266,19 @@ async #ensureNativeReviewDirectoryAsync(
 	}
 
 	/** #682 (Codex callback): the ready lease's own callback facts reader, once, when it carries one. */
-	#captureCodexCallbackFacts(resource: OwnedNativeCodexBackendResource, ready: OwnedCodexBackendReady): void {
+	#captureCodexCallbackFacts(record: ManagedInstance, resource: OwnedNativeCodexBackendResource, ready: OwnedCodexBackendReady): void {
 		if (!this.#nativeCodexCallback || ready.tuiRootFacts === undefined) return;
 		try {
 			const reader: unknown = ready.tuiRootCallbackFacts;
 			if (typeof reader === "object" && reader !== null
 				&& typeof (reader as Partial<NativeCodexTuiRootCallbackFactsReader>).callbackFacts === "function") {
-				this.#codexCallbackFacts.set(resource, reader as NativeCodexTuiRootCallbackFactsReader);
+				const facts = reader as NativeCodexTuiRootCallbackFactsReader;
+				this.#codexCallbackFacts.set(resource, facts);
+				// #1060: the user continuing a stopped conversation is a row change, so
+				// the owner re-reads its callback state at once. Nothing is sent.
+				facts.onCallbackStopCleared?.(() => {
+					if (this.#records.get(record.id) === record && record.nativeCodexBackend === resource) this.#safeChanged(record.id);
+				});
 			}
 		} catch {
 			// No reader, no sender.

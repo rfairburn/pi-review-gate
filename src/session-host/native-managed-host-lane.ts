@@ -201,6 +201,7 @@ import {
   type NativeCallbackDeliveryHealth,
   type NativeCallbackDeliveryHealthReport,
 } from "./native-callback-delivery-health";
+import { NATIVE_CALLBACK_USER_INTERRUPTED } from "./native-callback-delivery-state";
 import type {
   NativeCallbackSenderLoss,
   NativeClaudeInboxSender,
@@ -282,6 +283,12 @@ export interface NativeManagedHostLane {
   drain(options?: { readonly signal?: AbortSignal }): Promise<NativeManagedOwnerCustodyDrainResult>;
   /** Existing removed-slot owners must finish their last write before pruning. */
   awaitRemovedSlotHandoffs?(retained: ReadonlySet<string>): Promise<void>;
+  /**
+   * #1060: a row changed, so re-read whether its open lost-callback episode is
+   * over. It can only end one; it starts no episode, sends nothing, and never
+   * wakes or replays. Call it from the manager's change notice. Never throws.
+   */
+  recheckCallbackDelivery?(rowId: string): void;
 }
 
 export type NativeManagedHostLaneResult =
@@ -651,6 +658,16 @@ function senderLoss(
   return { reason: fallback };
 }
 
+/**
+ * #1060: whether a not-delivered attempt was refused by a fence that also closes on
+ * a user stop. Transport failures and provider answers are never that fence.
+ */
+function codexStopFenceRefused(result: Awaited<ReturnType<NativeCodexCallbackSender["deliver"]>>): boolean {
+  if (result.route === "precheck-declined") return result.reason === "not-current" || result.reason === "user-stopped";
+  if (result.route === "transport-unavailable") return result.code === "lease-not-current";
+  return result.outcome.route === "declined" && result.outcome.reason === "user-stopped";
+}
+
 /** #822: which managed event an attempt carried. */
 function eventKindOf(event: ManagedNativeEvent): NativeCallbackDeliveryEvent {
   return event.customType === "pi-review-subtask-watch" ? "watch" : "task";
@@ -990,6 +1007,8 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     readonly delivery?: RunDelivery;
   }
   const holds = new WeakMap<NativeMcpLaneRunScope, Binding>();
+  /** #1060: each runtime row's latest held delivery; dropped at the first check after its run ends. */
+  const rowDeliveries = new Map<string, { readonly run: NativeMcpLaneRunScope; readonly slotId: string; readonly delivery: RunDelivery }>();
   const claudeInbox = bindClaudeInbox(input.claudeInbox);
   const codexCallback = bindCodexCallback(input.codexCallback);
   /** Each held run's managed contribution, keyed by the exact run object. */
@@ -1181,6 +1200,13 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         signal: run.signal,
       });
       if (result.delivery === "not-delivered") {
+        // #1060: the user interrupted after the sender was proved and a stop fence
+        // refused the write. That is the same pause as an interrupt seen earlier.
+        const stopped = runCurrent(run) && codexStopFenceRefused(result) ? loss() : undefined;
+        if (stopped?.reason === NATIVE_CALLBACK_USER_INTERRUPTED) {
+          health.noteUndelivered(stopped, kind, "absent");
+          throw new Error("session-host: the user interrupted the Codex conversation before the callback was written; nothing is pending");
+        }
         const reason = result.route === "precheck-declined"
           ? result.reason
           : result.route === "transport-unavailable"
@@ -1274,6 +1300,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     }
     const binding: Binding = Object.freeze({ rowId, slotId, hold, ...(delivery === undefined ? {} : { delivery }) });
     holds.set(run, binding);
+    if (delivery !== undefined) rowDeliveries.set(rowId, { run, slotId, delivery });
     const unresolved = unresolvedHolds.get(slotId) ?? 0;
     unresolvedHolds.set(slotId, unresolved + 1);
     void hold.handoff.then((outcome) => {
@@ -1346,6 +1373,21 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       return delivery;
     } catch {
       return undefined;
+    }
+  };
+
+  /** #1060: see {@linkcode NativeManagedHostLane.recheckCallbackDelivery}. */
+  const recheckCallbackDelivery = (rowId: string): void => {
+    try {
+      const held = rowDeliveries.get(rowId);
+      if (held === undefined) return;
+      if (!runCurrent(held.run)) {
+        rowDeliveries.delete(rowId);
+        return;
+      }
+      if (slotOf(rowId) === held.slotId) held.delivery.health.recover(held.delivery.current);
+    } catch {
+      // Disclosure is observational; it never affects the row.
     }
   };
 
@@ -1464,7 +1506,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   });
   return {
     status: "armed",
-    host: Object.freeze({ lane, drain: (options?: { readonly signal?: AbortSignal }) => custody.drain(options),
+    host: Object.freeze({ lane, recheckCallbackDelivery, drain: (options?: { readonly signal?: AbortSignal }) => custody.drain(options),
       awaitRemovedSlotHandoffs: custody.awaitRemovedSlotHandoffs }),
   };
 }

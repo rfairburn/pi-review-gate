@@ -1,8 +1,13 @@
 /**
  * #822: the per-row callback-delivery state a session card shows.
  *
+ * `degraded` is a delivery outage. `paused` (#1060) is the one case where
+ * nothing is broken: the user interrupted the conversation, and callbacks wait
+ * for them to continue it. `paused` stays on this host: the roster lane was
+ * agreed with `degraded` as its only state, so a remote viewer is sent that.
+ *
  * A row carries this only while its managed-subtask callback channel is in a
- * degraded episode (see ./native-callback-delivery-health). Absence means "not
+ * lost-delivery episode (see ./native-callback-delivery-health). Absence means "not
  * degraded, or not reported": it is never a claim that callbacks work, and a
  * viewer that never negotiated the roster capability simply never sees it. The
  * state carries only a fixed word and a bounded count — no reason code, event
@@ -10,9 +15,15 @@
  * may already see the row.
  */
 
-/** The one shown state: callbacks to this row's conversation are degraded. */
+/**
+ * #1060: the sender-loss reason that proves an intentional pause: the user's own
+ * interrupt is the only thing keeping the sender from being current.
+ */
+export const NATIVE_CALLBACK_USER_INTERRUPTED = "user-interrupted";
+
+/** The shown state: callbacks to this row's conversation are degraded, or paused by the user. */
 export interface NativeCallbackDeliveryState {
-  readonly state: "degraded";
+  readonly state: "degraded" | "paused";
   /** Task or Watch events not delivered during this episode; a nonnegative safe integer. */
   readonly undelivered: number;
 }
@@ -27,7 +38,7 @@ const KEYS = new Set(["state", "undelivered"]);
 
 /**
  * Reads a foreign value as a callback-delivery state. `undefined` is absence; a
- * plain record with exactly `state: "degraded"` and a nonnegative safe-integer
+ * plain record with exactly a known `state` and a nonnegative safe-integer
  * `undelivered` is valid; anything else (including `null`, extra keys, or a
  * throwing getter) is invalid. Never throws.
  */
@@ -40,19 +51,20 @@ export function readNativeCallbackDelivery(value: unknown): NativeCallbackDelive
     const keys = Object.keys(value);
     if (keys.length !== KEYS.size || keys.some((key) => !KEYS.has(key))) return { status: "invalid" };
     const { state, undelivered } = value as { state?: unknown; undelivered?: unknown };
-    if (state !== "degraded" || typeof undelivered !== "number"
+    if ((state !== "degraded" && state !== "paused") || typeof undelivered !== "number"
       || !Number.isSafeInteger(undelivered) || undelivered < 0) {
       return { status: "invalid" };
     }
-    return { status: "valid", value: Object.freeze({ state: "degraded", undelivered: Math.abs(undelivered) }) };
+    return { status: "valid", value: Object.freeze({ state, undelivered: Math.abs(undelivered) }) };
   } catch {
     return { status: "invalid" };
   }
 }
 
-/** The card line's value text: `down`, or `down · N missed` (capped at 9999+). */
+/** The card line's value text: `down` or `paused`, then `· N missed` when any were (capped at 9999+). */
 export function nativeCallbackDeliveryCardValue(state: NativeCallbackDeliveryState): string {
-  if (state.undelivered === 0) return "down";
+  const word = state.state === "paused" ? "paused" : "down";
+  if (state.undelivered === 0) return word;
   const count = state.undelivered > 9999 ? "9999+" : String(state.undelivered);
-  return `down · ${count} missed`;
+  return `${word} · ${count} missed`;
 }

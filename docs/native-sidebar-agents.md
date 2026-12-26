@@ -1577,6 +1577,29 @@ reason code in the private
 `SessionSpawn` return direct results only; a successful spawn confirms launch,
 not completion of the child's prompt.
 
+Pressing Esc in a managed Codex conversation is not an outage. The host never
+wakes a conversation you stopped, so outcomes and Watch checkpoints that arrive
+after the interrupt are not delivered. When the host saw your own interrupt
+request and nothing else is wrong, the card says `callbacks paused`, then
+`callbacks paused · N missed`, in the same quiet color as an idle status instead
+of red. The line appears with the first missed event, or when a managed tool
+call finds the conversation stopped. It clears as soon as the host sees your next
+prompt start a turn, without waiting for a tool call. The next managed or session
+tool result then says once how many events were missed. Nothing is replayed:
+ask the conversation to run `SubtasksInspect` to see results that finished while
+it was stopped. The tasks themselves are not affected by the interrupt.
+
+Every other cause stays `callbacks down`: a lost connection, a failed send, or a
+stop the host cannot attribute to you, such as a turn that ended as interrupted
+or failed without your request, or an interrupt followed by a reconnect. If you
+press Esc just as a result is being sent and Codex itself refuses it, that also
+counts as a failed send. A pause changes to `callbacks down`, keeping its count,
+when the next missed event or managed tool call finds another cause, so a
+connection lost while the conversation is stopped can still read as paused until
+then. An outage never changes to a pause. Claude Code gives the host no such proof, so
+its rows never show a pause. Viewers on other hosts and the Android client don't
+know the paused state yet and show `callbacks down` with the same count.
+
 Managed top-level Claude Code and Codex sessions can use `SessionPeers` and
 `SessionSend` for [live messages between sessions](session-host-alpha.md#live-messages-between-sessions).
 Inbound delivery uses the current root conversation's native callback channel.

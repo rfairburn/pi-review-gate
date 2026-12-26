@@ -838,6 +838,7 @@ export function terminalDiagnosticsHeaderNotice(view: TerminalDiagnosticsWarning
 /** #822: the fixed message code of each callback-delivery report kind. */
 const CALLBACK_DELIVERY_MESSAGES: Readonly<Record<NativeCallbackDeliveryHealthReport["kind"], { readonly id: string; readonly level: TerminalDiagnosticLevel }>> = {
 	degraded: { id: "callback-degraded", level: "warn" },
+	paused: { id: "callback-paused", level: "info" },
 	undelivered: { id: "callback-undelivered", level: "warn" },
 	uncertain: { id: "callback-uncertain", level: "info" },
 	restored: { id: "callback-restored", level: "info" },
@@ -884,7 +885,7 @@ export function nativeCallbackDiagnosticRecord(
 	}
 	if (report.kind === "undelivered" || report.kind === "uncertain") fields.event = report.event === "watch" ? "watch" : "task";
 	if (report.kind === "undelivered") fields.episode = report.episode === true;
-	if ((report.kind === "undelivered" || report.kind === "restored") && Number.isSafeInteger(report.undelivered)) {
+	if ((report.kind === "undelivered" || report.kind === "restored" || report.kind === "degraded") && Number.isSafeInteger(report.undelivered)) {
 		fields.undelivered = report.undelivered;
 	}
 	const since = callbackIso(report.kind === "uncertain" ? undefined : report.since);

@@ -334,11 +334,19 @@ function readStatusSupport(value: unknown): NativeStatusSupportMap | undefined {
   return read.status === "declared" ? read.support : undefined;
 }
 
-/** #822: the row's degraded callback-delivery state, honest absence, or a malformed row. */
-function readCallbackDelivery(value: unknown): NativeCallbackDeliveryState | undefined {
+/**
+ * #822: the row's degraded callback-delivery state, honest absence, or a malformed row.
+ * #1060: this lane's only agreed state is `degraded`, and an earlier viewer refuses
+ * the whole page for any other. So an owner sends its local `paused` as `degraded`
+ * with the same count, and the strict decoder still refuses `paused`.
+ */
+function readCallbackDelivery(value: unknown, strict: boolean): NativeCallbackDeliveryState | undefined {
   const read = readNativeCallbackDelivery(value);
   if (read.status === "invalid") invalidRow();
-  return read.status === "valid" ? read.value : undefined;
+  if (read.status !== "valid") return undefined;
+  if (read.value.state === "degraded") return read.value;
+  if (strict) invalidRow();
+  return Object.freeze({ state: "degraded", undelivered: read.value.undelivered });
 }
 
 function readLifecycle(value: unknown): InstanceLifecycle {
@@ -680,7 +688,7 @@ function buildRow(
   if (nativeNameSelection !== undefined
     && (backend !== "codex" || !isNativeNameSelection(nativeNameSelection))) invalidRow();
   const statusSupport = carry.statusSupport ? readStatusSupport(ownField(record, "statusSupport")) : undefined;
-  const callbackDelivery = carry.callbackDelivery ? readCallbackDelivery(ownField(record, "callbackDelivery")) : undefined;
+  const callbackDelivery = carry.callbackDelivery ? readCallbackDelivery(ownField(record, "callbackDelivery"), rejectUnknownNativeKeys) : undefined;
   const recovery = carry.recovery ? readRecovery(record) : undefined;
   // Owner side only: the bounded reason a recovery did not complete is shown
   // where the row already shows text. The strict decoder rejects the private key.

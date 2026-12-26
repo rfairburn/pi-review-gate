@@ -13477,12 +13477,13 @@ export class SidebarController {
    * #822: the card's callback line, directly under the background counts and at
    * their indent, or nothing when the row is not degraded. The `callbacks ` label
    * stays on the neutral canvas like every card label; only the value takes the
-   * same `statusError` role as `error` and a 7+ activity count.
+   * same `statusError` role as `error` and a 7+ activity count. A pause the user
+   * chose (#1060) is not a fault, so its value takes the quiet `statusIdle` role.
    */
   private cardCallbackLine(value: unknown, cols: number): string | undefined {
     const state = callbackDeliveryOf(value);
     if (state === undefined) return undefined;
-    return wrapRow(`  callbacks ${this.paint("statusError")}${nativeCallbackDeliveryCardValue(state)}\x1b[0m`, cols);
+    return wrapRow(`  callbacks ${this.paint(state.state === "paused" ? "statusIdle" : "statusError")}${nativeCallbackDeliveryCardValue(state)}\x1b[0m`, cols);
   }
 
   /**

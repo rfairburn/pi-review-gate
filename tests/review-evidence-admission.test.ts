@@ -86,11 +86,7 @@ test("queued Start tasks retain admission policy while Add captures its own curr
     });
 
     await writeFile(releaseGate, "release\\n", "utf8");
-    // One worker lands all three tasks in turn; on native Windows the third landing can pass the default 15s.
-    await waitFor(
-      () => controller!.inspect(started.executionId).activeCount === 0,
-      process.platform === "win32" ? 30_000 : undefined,
-    );
+    await waitFor(() => controller!.inspect(started.executionId).activeCount === 0);
     if (process.platform === "win32") {
       assert.deepEqual(controller.inspect(started.executionId).tasks.map((task) => task.state), ["landed", "landed", "landed"]);
     }

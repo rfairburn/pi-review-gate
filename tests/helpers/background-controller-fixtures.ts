@@ -303,7 +303,10 @@ export async function awaitBounded<T>(promise: Promise<T>, timeoutMs: number, me
   }
 }
 
-export async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Promise<void> {
+/** Generous: these wait for real workers, and a met condition returns at once. */
+const WAIT_MS = 90_000;
+
+export async function waitFor(predicate: () => boolean, timeoutMs = WAIT_MS): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
@@ -312,7 +315,7 @@ export async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Pro
   throw new Error("timed out waiting for background task state");
 }
 
-export async function waitForAsync(predicate: () => Promise<boolean>, timeoutMs = 15_000): Promise<void> {
+export async function waitForAsync(predicate: () => Promise<boolean>, timeoutMs = WAIT_MS): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;

@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { settleWritingChild } from "../capture";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { WaveCaptureResult } from "./wave-repository";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 
@@ -17,7 +19,10 @@ const zeroShaCache = new Map<string, string>();
 async function zeroShaFor(repoPath: string): Promise<string> {
   const cached = zeroShaCache.get(repoPath);
   if (cached) return cached;
-  const format = await gitOut(["rev-parse", "--show-object-format"], repoPath).catch(() => "sha1");
+  const format = await gitOut(["rev-parse", "--show-object-format"], repoPath).catch((error: unknown) => {
+    if (isCleanupUnconfirmed(error)) throw error;
+    return "sha1";
+  });
   const zero = format.trim() === "sha256" ? SHA256_ZERO_SHA : SHA1_ZERO_SHA;
   zeroShaCache.set(repoPath, zero);
   return zero;
@@ -97,7 +102,7 @@ async function gitCmd(
   envOverrides: Record<string, string> = {},
   signal?: AbortSignal,
 ): Promise<void> {
-  await execFileAsync(
+  await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -106,7 +111,7 @@ async function gitCmd(
       timeout: 30_000,
       signal,
     },
-  );
+  ));
 }
 
 /** Run a git command and return stdout. */
@@ -116,7 +121,7 @@ async function gitOut(
   envOverrides: Record<string, string> = {},
   signal?: AbortSignal,
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -125,8 +130,14 @@ async function gitOut(
       timeout: 30_000,
       signal,
     },
-  );
+  ));
   return stdout.trim();
+}
+
+/** A ref lookup that failed normally found no ref; an unconfirmed one proves nothing. */
+function absentRef(error: unknown): string {
+  if (isCleanupUnconfirmed(error)) throw error;
+  return "";
 }
 
 // ── shared Git administration coordination ───────────────────────────────────
@@ -371,7 +382,9 @@ export async function createWorkerWorktree(
       await assertUnderWaveRoot(effectiveCwd, waveRoot);
       return { worktreeRoot, effectiveCwd };
     } catch (error) {
-      await cleanupIncompleteWorktree(repoPath, worktreeRoot);
+      // A Git child that may still be live keeps its worktree: removing it, or
+      // running more Git beside it, could corrupt the shared administration.
+      if (!isCleanupUnconfirmed(error)) await cleanupIncompleteWorktree(repoPath, worktreeRoot);
       throw error;
     }
   });
@@ -429,7 +442,9 @@ export async function createIntegrationWorktree(
       await assertUnderWaveRoot(effectiveCwd, waveRoot);
       return { worktreeRoot, effectiveCwd };
     } catch (error) {
-      await cleanupIncompleteWorktree(repoPath, worktreeRoot);
+      // A Git child that may still be live keeps its worktree: removing it, or
+      // running more Git beside it, could corrupt the shared administration.
+      if (!isCleanupUnconfirmed(error)) await cleanupIncompleteWorktree(repoPath, worktreeRoot);
       throw error;
     }
   });
@@ -444,9 +459,19 @@ export async function createIntegrationWorktree(
  * registration.
  */
 async function cleanupIncompleteWorktree(repoPath: string, worktreeRoot: string): Promise<void> {
-  await gitCmd(["worktree", "remove", "--force", worktreeRoot], repoPath).catch(() => {});
+  await gitCmd(["worktree", "remove", "--force", worktreeRoot], repoPath).catch(ignoreConfirmedFailure);
   await fs.rm(worktreeRoot, { recursive: true, force: true }).catch(() => {});
-  await gitCmd(["worktree", "prune"], repoPath).catch(() => {});
+  await gitCmd(["worktree", "prune"], repoPath).catch(ignoreConfirmedFailure);
+}
+
+/** Best-effort Git cleanup may fail, but must stop beside a child that may still be live. */
+export function ignoreConfirmedFailure(error: unknown): void {
+  if (isCleanupUnconfirmed(error)) throw error;
+}
+
+/** Shown with a finished task: its outcome stands, but its worktree cleanup stopped. */
+export function worktreeCleanupWarning(error: Error): string {
+  return `WARNING: Worktree cleanup stopped because a Git command may still be running: ${error.message}`;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -470,8 +495,9 @@ export async function isWorktreeClean(worktreePath: string): Promise<boolean> {
       worktreePath,
     );
     return status === "";
-  } catch {
+  } catch (error) {
     // If git status fails, treat as not clean.
+    ignoreConfirmedFailure(error);
     return false;
   }
 }
@@ -562,7 +588,7 @@ export async function pinCommit(
     repoPath,
     {},
     signal,
-  ).catch(() => "");
+  ).catch(absentRef);
   if (existingSha !== "") {
     if (existingSha === commitSha) {
       // Idempotent: same SHA already pinned — no-op.
@@ -577,6 +603,8 @@ export async function pinCommit(
   try {
     await gitCmd(["update-ref", refName, commitSha, await zeroShaFor(repoPath)], repoPath, {}, signal);
   } catch (error) {
+    // Never look the ref up beside a child that may still be creating it.
+    if (isCleanupUnconfirmed(error)) throw error;
     // Another writer may have created the ref concurrently; accept only the
     // exact same SHA, otherwise fail closed (or rethrow when the ref was
     // never created, e.g. a lock or permission failure).
@@ -585,7 +613,7 @@ export async function pinCommit(
       repoPath,
       {},
       signal,
-    ).catch(() => "");
+    ).catch(absentRef);
     if (racedSha === "") {
       throw error;
     }

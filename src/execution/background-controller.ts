@@ -6424,11 +6424,13 @@ export class BackgroundExecutionController {
     // awaiting, ahead of the executor operation-record fallback, which cannot
     // exist yet when capture itself failed.
     // #1202: the same holds for a review capture's killed Git child.
-    const closeUnconfirmed = isWaveChildCloseUnconfirmedError(error) || isCleanupUnconfirmed(error);
-    if (closeUnconfirmed) {
-      const runtime = this.runtimes.get(task.taskId);
-      if (runtime) runtime.captureCloseUnconfirmed = messageOf(error);
+    const runtime = this.runtimes.get(task.taskId);
+    if (runtime && (isWaveChildCloseUnconfirmedError(error) || isCleanupUnconfirmed(error))) {
+      runtime.captureCloseUnconfirmed = messageOf(error);
     }
+    // A later ordinary failure does not settle a child this run already reported.
+    const closeUnconfirmed = isWaveChildCloseUnconfirmedError(error) || isCleanupUnconfirmed(error)
+      || runtime?.captureCloseUnconfirmed !== undefined;
     if (preserved) {
       this.failUndeliveredSteering(task, "Task reached a terminal state before the queued steering instruction was delivered; the terminal outcome is preserved.");
       this.failUndeliveredContinuation(task, "Task reached a terminal state before the queued continuation was dispatched to an executor; the terminal outcome is preserved.");

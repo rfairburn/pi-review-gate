@@ -1,4 +1,4 @@
-import { execFile, type PromiseWithChild } from "node:child_process";
+import { execFile, type ChildProcess, type PromiseWithChild } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, type Dirent } from "node:fs";
 import { open, readlink, readdir, realpath } from "node:fs/promises";
@@ -19,33 +19,51 @@ const execFileAsync = promisify(execFile);
  * The wait after a kill is bounded. A child that never confirms its exit rejects
  * with `cleanup_unconfirmed` instead of the interruption that killed it.
  */
-export async function settleReadOnlyChild<T>(running: PromiseWithChild<T>): Promise<T> {
-  const { child } = running;
+export function settleReadOnlyChild<T>(running: PromiseWithChild<T>): Promise<T> {
+  return settleInterruptedChild(running, "SIGKILL");
+}
+
+/**
+ * The same wait for a child that may write. Its first kill already asked it to
+ * stop, so it is left to finish its own cleanup, such as removing a lock file.
+ */
+export function settleWritingChild<T>(running: PromiseWithChild<T>): Promise<T> {
+  return settleInterruptedChild(running);
+}
+
+/**
+ * Bound the wait after a kill. Every kill starts the bound, whoever sends it:
+ * Node also kills for its own time and output limits, and reports nothing until
+ * the child closes. The returned function ends the watch once the child settled.
+ */
+export function boundKilledChild(child: ChildProcess, giveUp: (error: Error) => void): { started(): boolean; end(): void } {
   let bound: NodeJS.Timeout | undefined;
-  let giveUp!: (error: Error) => void;
-  const unconfirmed = new Promise<never>((_, reject) => { giveUp = reject; });
-  // Every kill starts the bound, whoever sends it. `execFile` also kills for its
-  // own timeout and output limit, then stays pending until the child closes, so
-  // neither a rejection nor any other event reports that kill.
   const kill = child.kill;
   child.kill = (signal) => {
     bound ??= setTimeout(() => giveUp(killedChildUnconfirmed(
       child.exitCode === null && child.signalCode === null ? "exit" : "close")), KILLED_CHILD_SETTLE_MS);
     return kill.call(child, signal);
   };
+  return { started: () => bound !== undefined, end: () => { clearTimeout(bound); child.kill = kill; } };
+}
+
+async function settleInterruptedChild<T>(running: PromiseWithChild<T>, reap?: NodeJS.Signals): Promise<T> {
+  const { child } = running;
+  let giveUp!: (error: Error) => void;
+  const unconfirmed = new Promise<never>((_, reject) => { giveUp = reject; });
+  const bound = boundKilledChild(child, giveUp);
   try {
     return await Promise.race([running, unconfirmed]);
   } catch (error) {
     if (!isCleanupUnconfirmed(error)
       && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
       const exited = new Promise<void>((resolveExit) => { child.once("exit", () => resolveExit()); });
-      child.kill("SIGKILL");
+      if (reap !== undefined || !bound.started()) child.kill(reap);
       await Promise.race([exited, unconfirmed]);
     }
     throw error;
   } finally {
-    clearTimeout(bound);
-    child.kill = kill;
+    bound.end();
   }
 }
 

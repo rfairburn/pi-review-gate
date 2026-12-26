@@ -241,6 +241,40 @@ for (const { kind, stage, word } of [
   });
 }
 
+test("#1306 a later ordinary failure does not turn an unconfirmed Git child into a clean interrupt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-capture-close-interrupt-"));
+  const started: string[] = [];
+  let controller!: BackgroundExecutionController;
+  const states: string[] = [];
+  const run = captureCloseUnconfirmedRunner(started, new Error("bookkeeping failed"));
+  controller = new BackgroundExecutionController({
+    pi: {}, config: interruptConfig(), state: createState(), cwd: () => root,
+    lifecycleRunner: (group, task, abort) => run(group, task, abort).catch((error: unknown) => {
+      // What a worker result with an unconfirmed Git child records on its runtime.
+      const { runtimes } = controller as unknown as { runtimes: Map<string, { captureCloseUnconfirmed?: string }> };
+      runtimes.get(task.taskId)!.captureCloseUnconfirmed = killedChildUnconfirmed("exit").message;
+      setImmediate(() => states.push(task.state));
+      throw error;
+    }),
+  });
+  try {
+    await initGitRepo(root);
+    const group = await controller.start([{ title: "stuck", instructions: "work", acceptanceCriteria: ["done"] }]);
+    const taskId = group.tasks[0]!.taskId;
+    await waitFor(() => started.includes(taskId));
+    const { tasks } = await controller.interrupt({
+      executionId: group.executionId, taskId, mode: "interrupt_as_failure", instructionId: "stop", actor: "model",
+    });
+    assertInterruptUnconfirmed(tasks[0]!, "stop");
+    assert.equal(tasks[0]!.state, "failed");
+    assert.deepEqual(states, ["failed"], "the task never passes through a clean interrupted state");
+  } finally {
+    await controller.shutdown().catch(() => undefined);
+    await controller.detach().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("#1202 interrupting a real in-place worker whose Git child exits is still acknowledged", posixOnly, async (t) => {
   const { controller, hang, hung } = await stuckWorker(t, "-co", false);
   const { pids } = await hang();

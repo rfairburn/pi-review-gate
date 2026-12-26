@@ -23,6 +23,7 @@
  * remains the only caller of its delegation methods for force-merge/mark-clean
  * transactions; wave lifecycle runners consume the same ledger instance.
  */
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { lstat, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -358,6 +359,7 @@ export class ParentCheckpointLedger {
       // it makes no atomicity claim — wave capture stays an independent live read
       // that can still see a later change.
       const source = await discoverWaveSource(sourceRoot, signal).catch((error: unknown) => {
+        if (isCleanupUnconfirmed(error)) throw error;
         throw new Error(`Parent checkpoint guard refused: ${error instanceof Error ? error.message : String(error)}`);
       });
       const headMatches = provenHead === undefined

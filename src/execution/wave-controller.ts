@@ -15,7 +15,9 @@ import { captureWaveBase, discoverWaveSource, isWaveChildCloseUnconfirmedError, 
 import {
   createWorkerWorktree,
   pinCommit,
+  ignoreConfirmedFailure,
   removeWorktree,
+  worktreeCleanupWarning,
   isWorktreeClean,
 } from "./wave-worktrees";
 import type {
@@ -402,7 +404,8 @@ async function retryInfrastructure<T>(
     try {
       return await invoke(retries);
     } catch (error) {
-      if (signal?.aborted) throw error;
+      // Never start more Git work beside a child that may still be live.
+      if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
       const message = error instanceof Error ? error.message : String(error);
       repeats = priorMessage === message ? repeats + 1 : 1;
       priorMessage = message;
@@ -633,21 +636,29 @@ function buildTaskStatuses(
 
 /**
  * Conservatively remove a clean worktree.
- * Preserves dirty/conflicted worktrees for diagnosis.
+ * Preserves dirty/conflicted worktrees for diagnosis. Returns the error of a
+ * Git child that may still be live.
  */
 async function cleanupWorktree(
   worktreeRoot: string,
   repoPath: string,
-): Promise<void> {
+): Promise<Error | undefined> {
   try {
     const clean = await isWorktreeClean(worktreeRoot);
     if (clean) {
       await removeWorktree(worktreeRoot, repoPath);
     }
     // If not clean, preserve for diagnosis.
-  } catch {
+  } catch (error) {
     // Cleanup failure — preserve worktree for diagnosis.
+    if (isCleanupUnconfirmed(error)) return error;
   }
+  return undefined;
+}
+
+/** An aborted wave is not a clean stop while its cleanup's Git child may be live. */
+function throwUnconfirmed(error: Error | undefined): void {
+  if (error) throw error;
 }
 
 // ── worker handle ────────────────────────────────────────────────────────────
@@ -815,7 +826,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     // branch and the generic capture_failed wrap, because the caller's signal is
     // usually aborted in exactly the case where the child never closed, and
     // classifying it as `cancelled` would delete the only settlement diagnostic.
-    if (isWaveChildCloseUnconfirmedError(err)) {
+    if (isWaveChildCloseUnconfirmedError(err) || isCleanupUnconfirmed(err)) {
       throw err;
     }
     if (signal?.aborted) {
@@ -860,6 +871,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   const manifestWriter = new SerialWriter<WaveManifest>((manifest) => writeWaveManifest(waveRoot, manifest));
   let nextManifestRevision = 1;
   let manifestPersistenceWarning: string | undefined;
+  let worktreeCleanupError: Error | undefined;
   const queueManifestWrite = (manifest: WaveManifest): Promise<void> => {
     const publication = manifestWriter.write({ ...manifest, revision: nextManifestRevision++ });
     void publication.catch((error: unknown) => {
@@ -867,8 +879,13 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     });
     return publication;
   };
-  const infrastructureWarnings = (): Pick<WaveResult, "infrastructureWarnings"> =>
-    manifestPersistenceWarning ? { infrastructureWarnings: [manifestPersistenceWarning] } : {};
+  const infrastructureWarnings = (): Pick<WaveResult, "infrastructureWarnings"> => {
+    const warnings = [
+      ...(manifestPersistenceWarning ? [manifestPersistenceWarning] : []),
+      ...(worktreeCleanupError ? [worktreeCleanupWarning(worktreeCleanupError)] : []),
+    ];
+    return warnings.length > 0 ? { infrastructureWarnings: warnings } : {};
+  };
 
   const startWorker = async (taskIndex: number, initialLease: ExecutorPoolLease): Promise<void> => {
     let currentLease = initialLease;
@@ -1261,7 +1278,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     await queueManifestWrite(buildManifest(waveId, "aborted", capture, taskResultsArray, undefined, undefined, undefined, undefined, handles, taskExecutorInfo, taskReviewCycles, taskCandidateCommits));
 
     // Cleanup clean worktrees.
-    await cleanupWorktrees(handles, capture);
+    throwUnconfirmed(await cleanupWorktrees(handles, capture));
 
     return {
       ...infrastructureWarnings(),
@@ -1290,7 +1307,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     await queueManifestWrite(buildManifest(waveId, "completed", capture, taskResultsArray, "worker_failure", undefined, workerFailureOutcome, undefined, handles, taskExecutorInfo, taskReviewCycles, taskCandidateCommits));
 
     // Cleanup clean worktrees.
-    await cleanupWorktrees(handles, capture);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture);
 
     return {
       ...infrastructureWarnings(),
@@ -1345,7 +1362,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     } else {
       integrationResult = await retryInfrastructure(input.config, async (attempt) => {
         if (attempt > 0) {
-          await removeWorktree(join(waveRoot, "integration"), capture.repositoryPath).catch(() => {});
+          await removeWorktree(join(waveRoot, "integration"), capture.repositoryPath).catch(ignoreConfirmedFailure);
         }
         return integrateWave(capture, eligibleWorkers, signal, input.integrationHooks);
       }, signal);
@@ -1392,6 +1409,8 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       };
     }
   } catch (err) {
+    // Neither a settled abort nor an ordinary failure: a Git child may be live.
+    if (isCleanupUnconfirmed(err)) throw err;
     // Infrastructure error — distinct from conflicts.
     // Never mislabel as conflict; always "error".
     // Detect the deterministic integration worktree path without following symlinks.
@@ -1447,7 +1466,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     ));
 
     // Cleanup clean worktrees.
-    await cleanupWorktrees(handles, capture, integrationResult?.worktree);
+    throwUnconfirmed(await cleanupWorktrees(handles, capture, integrationResult?.worktree));
 
     return {
       ...infrastructureWarnings(),
@@ -1488,7 +1507,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     ));
 
     // Cleanup clean worktrees (preserve integration worktree for conflict diagnosis).
-    await cleanupWorktrees(handles, capture);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture);
 
     return {
       ...infrastructureWarnings(),
@@ -1505,7 +1524,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   // For "integrated" use the finalCommitSha; for "no_changes" use the baseCommit.
   if (!integrationResult) {
     // Should not be reached, but handle defensively.
-    await cleanupWorktrees(handles, capture);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture);
     return {
       ...infrastructureWarnings(),
       waveId,
@@ -1548,6 +1567,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       signal,
     ), signal);
   } catch (err) {
+    if (isCleanupUnconfirmed(err)) throw err;
     if (signal?.aborted) {
       const abortMessage = "Wave aborted during landing planning — nothing landed; source workspace unchanged by this wave";
       emitProgress(onProgress, "aborted", abortMessage, undefined, {
@@ -1567,7 +1587,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
         taskReviewCycles,
         taskCandidateCommits,
       ));
-      await cleanupWorktrees(handles, capture, integrationWorktree);
+      throwUnconfirmed(await cleanupWorktrees(handles, capture, integrationWorktree));
       return {
         ...infrastructureWarnings(),
         waveId,
@@ -1604,7 +1624,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       taskCandidateCommits,
     ));
 
-    await cleanupWorktrees(handles, capture, integrationWorktree);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture, integrationWorktree);
 
     return {
       ...infrastructureWarnings(),
@@ -1639,7 +1659,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       taskCandidateCommits,
     ));
 
-    await cleanupWorktrees(handles, capture, integrationWorktree);
+    throwUnconfirmed(await cleanupWorktrees(handles, capture, integrationWorktree));
 
     return {
       ...infrastructureWarnings(),
@@ -1686,7 +1706,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       taskCandidateCommits,
     ));
 
-    await cleanupWorktrees(handles, capture, integrationWorktree);
+    worktreeCleanupError = await cleanupWorktrees(handles, capture, integrationWorktree);
 
     return {
       ...infrastructureWarnings(),
@@ -1715,6 +1735,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   try {
     landingResult = await executeWaveLanding(landingPlan, capture, signal);
   } catch (err) {
+    if (isCleanupUnconfirmed(err)) throw err;
     landingResult = {
       status: "rolled_back",
       appliedPaths: [],
@@ -1740,7 +1761,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
   ));
 
   // Cleanup clean worktrees including integration worktree.
-  await cleanupWorktrees(handles, capture, integrationWorktree);
+  worktreeCleanupError = await cleanupWorktrees(handles, capture, integrationWorktree);
 
   const landingMessage = landingResult.status === "landed"
     ? "Wave completed: executor changes landed in the source workspace"
@@ -1823,12 +1844,11 @@ async function cleanupWorktrees(
   handles: WorkerHandle[],
   capture: WaveCaptureResult,
   integrationWorktree?: string,
-): Promise<void> {
-  for (const handle of handles) {
-    await cleanupWorktree(handle.worktreeRoot, capture.repositoryPath);
+): Promise<Error | undefined> {
+  // Clean integration worktree last, if provided and clean.
+  for (const root of [...handles.map((handle) => handle.worktreeRoot), ...(integrationWorktree ? [integrationWorktree] : [])]) {
+    const unconfirmed = await cleanupWorktree(root, capture.repositoryPath);
+    if (unconfirmed) return unconfirmed;
   }
-  // Clean integration worktree if provided and clean.
-  if (integrationWorktree) {
-    await cleanupWorktree(integrationWorktree, capture.repositoryPath);
-  }
+  return undefined;
 }

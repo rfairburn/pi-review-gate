@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { settleWritingChild } from "../capture";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { WaveCaptureResult } from "./wave-repository";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import {
@@ -100,7 +102,7 @@ async function gitCmd(
   envOverrides: Record<string, string> = {},
   signal?: AbortSignal,
 ): Promise<void> {
-  await execFileAsync(
+  await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -109,7 +111,7 @@ async function gitCmd(
       timeout: 30_000,
       signal,
     },
-  );
+  ));
 }
 
 async function gitOut(
@@ -118,7 +120,7 @@ async function gitOut(
   envOverrides: Record<string, string> = {},
   signal?: AbortSignal,
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -127,7 +129,7 @@ async function gitOut(
       timeout: 30_000,
       signal,
     },
-  );
+  ));
   return stdout.trim();
 }
 
@@ -155,7 +157,7 @@ async function validateWorkerCommit(
   // Check that the ref exists and points to the expected commit.
   const pinnedSha = await gitOut(["rev-parse", "--verify", workerRef], repositoryPath, {}, signal)
     .catch((error) => {
-      if (signal?.aborted) throw error;
+      if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
       return null;
     });
   if (!pinnedSha) {
@@ -228,7 +230,7 @@ async function cherryPickCommit(
     return { success: true, newHead };
   } catch (err) {
     // Distinguish actual textual conflicts from other failures.
-    if (signal?.aborted) throw err;
+    if (signal?.aborted || isCleanupUnconfirmed(err)) throw err;
     const conflictingPaths = await getConflictingPaths(worktreeRoot, signal);
     if (conflictingPaths.length > 0) {
       // Real textual conflict — return structured diagnostics.
@@ -251,7 +253,7 @@ async function getConflictingPaths(worktreeRoot: string, signal?: AbortSignal): 
     );
     return rawOutput.split("\0").filter(Boolean).sort();
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
     // Fallback: parse git status output.
     try {
       const status = await gitOut(["status", "--porcelain"], worktreeRoot, {}, signal);
@@ -265,7 +267,7 @@ async function getConflictingPaths(worktreeRoot: string, signal?: AbortSignal): 
       }
       return paths.sort();
     } catch (fallbackError) {
-      if (signal?.aborted) throw fallbackError;
+      if (signal?.aborted || isCleanupUnconfirmed(fallbackError)) throw fallbackError;
       return [];
     }
   }
@@ -287,7 +289,7 @@ async function getConflictDiagnostics(
     const status = await gitOut(["status", "--short"], worktreeRoot, {}, signal);
     parts.push(`git status:\n${status}`);
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
     parts.push("git status: unavailable");
   }
 
@@ -295,7 +297,7 @@ async function getConflictDiagnostics(
     const diff = await gitOut(["diff", "--name-only", "--diff-filter=U"], worktreeRoot, {}, signal);
     parts.push(`conflicted files:\n${diff}`);
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || isCleanupUnconfirmed(error)) throw error;
     parts.push("conflicted files: unavailable");
   }
 
@@ -304,7 +306,7 @@ async function getConflictDiagnostics(
 
 /** Like gitOut but returns raw buffer output (for NUL-safe parsing). */
 async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -315,7 +317,7 @@ async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): 
       signal,
       maxBuffer: 64 * 1024 * 1024,
     },
-  );
+  ));
   return stdout;
 }
 

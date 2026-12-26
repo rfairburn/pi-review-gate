@@ -450,6 +450,8 @@ for (const strategy of ["raw", "git"] as const) {
         });`);
         const configured = JSON.parse(await readFile(f.configPath, "utf8"));
         const config = normalizeConfig({ ...configured,
+          // This case is about what advances, not how fast a busy machine does it.
+          reviewCaptureTimeoutMs: 60_000,
           review: { ...configured.review, subtaskEnabled: true, reviewLandedChanges: true,
             subtaskReviewers: [{ source: "external", id: "fake" }] },
           externalAgents: { ...configured.externalAgents, worker: { adapter: "run-as-binary", command: process.execPath,

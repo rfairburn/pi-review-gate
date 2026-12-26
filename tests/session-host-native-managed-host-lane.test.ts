@@ -47,6 +47,7 @@ import test, { after } from "node:test";
 import { sharedManagedToolDescriptor, type ExecutionToolManager } from "../src/execution/tool";
 import { GROUP_VERSION, serializeGroupSnapshot, writeGroupSnapshot } from "../src/execution/background-group-store";
 import { newTask, transitionTaskState } from "../src/execution/task-state";
+import type { ManagedNativeEvent } from "../src/execution/wake-delivery";
 import type { StatusBroker } from "../src/session-host/broker";
 import type { ComposedHostFrame } from "../src/session-host/compositor";
 import {
@@ -1280,6 +1281,67 @@ test("#781 a current row reports a storage refusal once without hiding usable to
   assert.doesNotMatch(notices[0]!.message, /unreadable private record marker/);
   assert.deepEqual(await armed.host.drain(), { status: "clean" });
 });
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1337 a ${backend} run gets its restore notice once its sender is current, and a later run does not repeat it`, async (t) => {
+    let drain: (() => Promise<unknown>) | undefined;
+    const root = ownedRoot(t, () => drain?.() ?? Promise.resolve());
+    root.writeSettings(savedSettings());
+    const groupRoot = realpathSync(mkdtempSync(join(root.root, "pi-review-execution-")));
+    const task = newTask({ title: "Accepted work", instructions: "Fixture only", acceptanceCriteria: ["Landed"] });
+    transitionTaskState(task, "stopped_for_application_exit");
+    task.result = { taskResults: [{ acceptedCommitSha: "a".repeat(40) }] } as unknown as typeof task.result;
+    const now = new Date().toISOString();
+    await writeGroupSnapshot(groupRoot, serializeGroupSnapshot({
+      version: GROUP_VERSION, revision: 1, integritySha256: "", executionId: `exec-${randomUUID()}`,
+      kind: "execute", root: groupRoot, cwd: root.workspace, sessionCwd: root.workspace,
+      createdAt: now, updatedAt: now, tasks: [task], peakConcurrency: 1, totalTaskCount: 1, settledArchivedCount: 0,
+    }, new Map()));
+    const identity = { rowId: "row-a", backend, workspace: root.workspace, conversationId: CONVERSATION };
+    assert.equal((await writeNativeManagedAssociations(sessionHostStateDir(root.agentDir), {
+      slotId: "row-a", backend, workspace: root.workspace, conversationId: CONVERSATION,
+    }, { groupRoots: [groupRoot], waveRoots: [], bundles: [] })).status, "published");
+
+    let connected = false;
+    const senderFor = () => connected
+      ? { conversationId: CONVERSATION, isCurrent: () => true, deliver: () => { throw new Error("the recording sink sends nothing"); } } as never
+      : undefined;
+    const events: ManagedNativeEvent[] = [];
+    const armed = createNativeManagedHostLane(laneInput(root, {
+      ...(backend === "claude" ? { claudeInbox: { senderFor } } : { codexCallback: { senderFor } }),
+      testHooks: {
+        ceiling: CEILING, readOrCreateServerName: fixedServerName,
+        createOwner: (options) => createNativeManagedConversationOwner({ ...options, nativeEventSink: (event) => { events.push(event); } }),
+      },
+    }));
+    assert.equal(armed.status, "armed");
+    if (armed.status !== "armed") return;
+    drain = () => armed.host.drain();
+    const { host } = armed;
+    const settle = async (): Promise<void> => { for (let turn = 0; turn < 20; turn += 1) await new Promise((done) => setImmediate(done)); };
+
+    const first = makeRun();
+    await host.lane.delegate.listTools(laneContext(identity, first.run).context);
+    host.recheckCallbackDelivery!("row-a");
+    await settle();
+    assert.deepEqual(events, [], "nothing is spent on a run that cannot receive it yet");
+    connected = true;
+    host.recheckCallbackDelivery!("row-a");
+    host.recheckCallbackDelivery!("row-a");
+    await settle();
+    assert.equal(events.length, 1);
+    const event = (events as readonly ManagedNativeEvent[])[0]!;
+    assert.equal(event.customType === "pi-review-subtask-event" && event.kind === "failure" && event.taskId === task.taskId, true);
+    assert.match(event.content, /its accepted checkpoint has not landed.*SubtasksForceMerge/);
+
+    first.revoke();
+    const second = makeRun();
+    await host.lane.delegate.listTools(laneContext(identity, second.run).context);
+    host.recheckCallbackDelivery!("row-a");
+    await settle();
+    assert.equal(events.length, 1, "the task is still paused, so its next run hears nothing new");
+  });
+}
 
 /* ---- End to end through the real InstanceManager --------------------------- */
 

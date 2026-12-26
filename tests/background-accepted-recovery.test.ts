@@ -12,6 +12,7 @@ import { inspectOperation } from "../src/execution/operation-actions";
 import { readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
 import { createState } from "../src/state";
 import type { ExecutionAssociationsSnapshot } from "../src/session-state";
+import type { SubtaskEventMessage } from "./helpers/background-controller-fixtures";
 import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 const exec = promisify(execFile);
@@ -684,6 +685,82 @@ test("a stopped task backfills verified accepted evidence without attempting con
     await new Promise((done) => setTimeout(done, 50));
     assert.equal(internals(restored).runtimes.size, 0, "no executor is launched for a task paused for landing");
   } finally { await f.cleanup(); }
+});
+
+test("an accepted checkpoint paused by restore is reported once and lands with the step it names", async () => {
+  const f = await fixture();
+  const messages: SubtaskEventMessage[] = [];
+  const owner = () => new BackgroundExecutionController({
+    pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
+    config: f.config, state: createState(), cwd: () => f.root,
+  });
+  const first = owner();
+  const second = owner();
+  try {
+    const group = (await readGroup(f.started.root)).group;
+    group.tasks[0]!.state = "stopped_for_application_exit";
+    await writeGroupSnapshot(group.root, serializeGroupSnapshot(group, new Map()));
+    const calls = await readFile(f.calls, "utf8");
+    const associations = f.controller.associations();
+    await f.controller.detach();
+
+    await first.restore(associations);
+    await first.deliverRestoreNotices();
+    assert.equal(first.inspect(group.executionId, f.taskId).tasks[0]!.state, "paused_recoverable");
+    assert.equal(messages.length, 1);
+    assert.match(messages[0]!.content, /its accepted checkpoint has not landed\. Next: use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge/);
+    await first.detach();
+
+    await second.restore(associations);
+    await second.deliverRestoreNotices();
+    assert.equal(messages.length, 1, "the task is still paused, so nothing is repeated");
+    await writeFile(join(f.root, "base.txt"), "base\n");
+    const landed = await second.forceMerge({
+      executionId: group.executionId, taskId: f.taskId, actor: "model", mergeAnyhow: false, instructionId: "notice-step",
+    });
+    assert.equal(landed.tasks[0]!.state, "landed");
+    assert.equal(await readFile(join(f.root, "base.txt"), "utf8"), "accepted\n");
+    assert.equal(await readFile(f.calls, "utf8"), calls, "the worker did not run again");
+  } finally {
+    for (const controller of [first, second]) await controller.detach().catch(() => undefined);
+    await f.cleanup();
+  }
+});
+
+test("a legacy operation adopted by restore is reported once, and one adopted by Continue is not", async () => {
+  const f = await fixture();
+  const messages: SubtaskEventMessage[] = [];
+  const owner = () => new BackgroundExecutionController({
+    pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
+    config: { ...f.config, execution: { ...f.config.execution!, maxWorkers: 0 } }, state: createState(), cwd: () => f.root,
+  });
+  const controllers = [owner(), owner(), owner()];
+  const [first, second, direct] = controllers as [BackgroundExecutionController, BackgroundExecutionController, BackgroundExecutionController];
+  const adoptedRoots = new Set<string>();
+  try {
+    await f.controller.detach();
+    await first.restore({ waveRoots: [], bundles: [f.bundle], groupRoots: [] });
+    for (const group of internals(first).groups.values()) adoptedRoots.add(group.root);
+    await first.deliverRestoreNotices();
+    assert.equal(messages.length, 1);
+    assert.match(messages[0]!.content, /Restore recovered this task from its saved operation and paused it/);
+    const associations = first.associations();
+    await first.detach();
+    await second.restore(associations);
+    await second.deliverRestoreNotices();
+    assert.equal(messages.length, 1);
+    await second.detach();
+
+    await direct.restore({ waveRoots: [], bundles: [], groupRoots: [] });
+    await direct.continueTask({ bundle: f.bundle, actor: "model", instructionId: "adopt", instructions: "Finish" });
+    for (const group of internals(direct).groups.values()) adoptedRoots.add(group.root);
+    await direct.deliverRestoreNotices();
+    assert.equal(messages.length, 1, "the caller of Continue already has its result");
+  } finally {
+    for (const controller of controllers) await controller.detach().catch(() => undefined);
+    for (const path of adoptedRoots) await rm(path, { recursive: true, force: true });
+    await f.cleanup();
+  }
 });
 
 test("a strict continuation with missing task metadata keeps its command across repeated restores", async () => {

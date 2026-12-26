@@ -1307,6 +1307,14 @@ orchestrator receives a failure notification with runtime and recovery steps.
 Explicit interrupts still return their result directly, and application
 shutdown does not send a cancellation wake.
 
+When a restore pauses a task as `paused_recoverable`, the orchestrator receives
+one failure notification with the reason and the next step for that task. For
+example, a task whose accepted checkpoint has not landed says to inspect it and
+use `SubtasksForceMerge`. The notification is sent once the session can receive
+it and its subtask tools are ready. If the session closes first, the next restore
+sends it. Later restores of the paused task do not repeat it, and a task that
+restore queues again sends nothing.
+
 An attention notice also wakes the orchestrator in both modes. It reports a
 task that is still running but cannot settle for a verified reason. Today, the
 only source is a Pi executor that is waiting on background jobs whose

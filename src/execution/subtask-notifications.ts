@@ -698,7 +698,39 @@ export function buildWakeFailureDiagnostic(input: WakeFailureDiagnosticInput): W
   });
 }
 
-/** Recovery actions for a task whose worker exists or may exist (unchanged pre-#467 policy). */
+/**
+ * #1337: why a restore paused a task, and what its owner can do next. The
+ * variable detail comes last, so bounding the notice never cuts the step.
+ */
+export function restorePauseNotice(
+  group: Pick<BackgroundExecutionGroup, "kind">,
+  task: BackgroundTaskRecord,
+  cause: { kind: "stopped" | "lost" | "adopted"; inPlaceContinuation?: boolean; unverified?: string },
+): string {
+  const accepted = group.kind === "execute" && Boolean(task.result?.taskResults[0]?.acceptedCommitSha);
+  const reason = cause.kind === "lost"
+    ? "Restore paused this task because the previous application ended without a verified clean shutdown while it was active."
+    : cause.kind === "adopted"
+      ? "Restore recovered this task from its saved operation and paused it for your decision."
+      : cause.unverified !== undefined
+        ? "Restore paused this task because its saved recovery state could not be verified."
+        : "Restore paused this task because its accepted checkpoint has not landed.";
+  let step: string;
+  if (cause.unverified !== undefined) {
+    step = `Next: use SubtasksInspect and fix the problem below, then use SubtasksContinue${cause.inPlaceContinuation ? " with inPlace: true" : ""}, which verifies recovery again before any worker runs. If it cannot be fixed, start a replacement with SubtasksAdd. Any pending instruction is kept.`;
+  } else if (accepted) {
+    step = "Next: use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again.";
+  } else if (group.kind === "inplace") {
+    step = "Next: use SubtasksInspect to confirm that no worker is still writing, then SubtasksContinue to resume in the same workspace. Earlier writes remain there.";
+  } else if (task.waveRoot !== undefined) {
+    step = "Next: use SubtasksInspect to confirm that no worker is still writing and check the saved checkpoint, then SubtasksContinue to resume from it.";
+  } else {
+    step = "Next: use SubtasksInspect to confirm that no worker is still writing. No work was captured to resume, so start a replacement with SubtasksAdd if you still need it.";
+  }
+  return [reason, step, ...(cause.unverified !== undefined ? [`Problem: ${cause.unverified}`] : [])].join(" ");
+}
+
+/** Recovery actions for a task whose worker exists or may exist. */
 function workerRecoveryActions(
   group: BackgroundExecutionGroup,
   task: BackgroundTaskRecord,
@@ -712,11 +744,13 @@ function workerRecoveryActions(
     suggestedActions.push(`Resolve the conflict markers in recovery.conflictGate.paths (manifest: ${conflictManifestPath}), verify the workspace, then call SubtasksMarkClean (executionId ${group.executionId}, taskId ${task.taskId}); automatic landings stay blocked until then`);
   }
   if (live.bundle) {
-    suggestedActions.push(`SubtasksContinue (executionId ${group.executionId}, taskId ${task.taskId}) to resume from the durable checkpoint`);
-    if (group.kind === "execute" && !isActiveTaskState(live.state)) {
+    suggestedActions.push(live.restoreRecoveryUnverified === true
+      ? `After fixing the reported recovery problem, SubtasksContinue (executionId ${group.executionId}, taskId ${task.taskId}); it verifies recovery again before any worker runs`
+      : `SubtasksContinue (executionId ${group.executionId}, taskId ${task.taskId}) to resume from the durable checkpoint`);
+    if (group.kind === "execute" && live.waveRoot !== undefined && !isActiveTaskState(live.state)) {
       suggestedActions.push(`SubtasksForceMerge (executionId ${group.executionId}, taskId ${task.taskId}) to land the checkpoint mechanically, or salvage an identified snapshot of the worker's retained work when no verified checkpoint exists; manual workspace inspection is still required afterward`);
     }
-  } else if (group.kind === "execute" && !isActiveTaskState(live.state)) {
+  } else if (group.kind === "execute" && live.waveRoot !== undefined && !isActiveTaskState(live.state)) {
     suggestedActions.push(`No durable continuation bundle is available; SubtasksForceMerge (executionId ${group.executionId}, taskId ${task.taskId}) may still salvage an identified snapshot of the worker's retained work without a checkpoint — manual inspection required — or restart the task with SubtasksAdd if its outcome is still needed`);
   } else if (group.kind === "inplace" && !isActiveTaskState(live.state)) {
     // #220: an in-place task holds no checkpoint to force-merge — recovery is

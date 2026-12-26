@@ -889,6 +889,24 @@
         }
       ]
     },
+    "tests/restore-pause-notice.test.ts": {
+      "triage": "a",
+      "reason": "Restore notices, their restart durability, and the resumed Pi session run natively.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/background-accepted-recovery.test.ts": {
+      "triage": "a",
+      "reason": "A real accepted checkpoint and an adopted operation report their restore pause natively; the accepted one then lands with the step its notice names.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^an accepted checkpoint paused by restore is reported once and lands with the step it names$",
+            "^a legacy operation adopted by restore is reported once, and one adopted by Continue is not$"
+          ]
+        }
+      ]
+    },
     "tests/landing-save-failure.test.ts": {
       "triage": "a",
       "reason": "Exercise fresh and continued landings with record publication faults on native Windows.",

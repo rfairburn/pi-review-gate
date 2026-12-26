@@ -1440,6 +1440,16 @@ jobs:
           dist-test/tests/landing-save-failure.test.js
           dist-test/tests/operation-retry-cancellation.test.js
           dist-test/tests/wave-final-recheck-conflict.test.js
+      - name: Windows restore pause notices (Node 24)
+        timeout-minutes: 5
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/restore-pause-notice.test.js
+      - name: Windows restore notices for real checkpoints (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^an accepted checkpoint paused by restore is reported once and lands with the step it names$"
+          --test-name-pattern="^a legacy operation adopted by restore is reported once, and one adopted by Continue is not$"
+          dist-test/tests/background-accepted-recovery.test.js
       # #833: the early-rejection case proves the worker base-snapshot
       # capture child is genuinely in flight when the abort lands. POSIX
       # holds the real `git ls-files -co --exclude-standard -z` behind a

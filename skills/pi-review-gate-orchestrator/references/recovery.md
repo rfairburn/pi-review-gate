@@ -342,10 +342,12 @@ On a clean application shutdown, active workers are stopped and recorded as `sto
 
 - a stopped task with a durable bundle is automatically queued to continue without repeating completed work;
 - an undispatched stopped task is queued again;
+- a stopped task with an accepted checkpoint becomes `paused_recoverable`; inspect it, then use `SubtasksForceMerge` to land it without running the worker again;
+- a stopped or queued task whose recovery state cannot be verified becomes `paused_recoverable`, with its pending instruction kept;
 - a task that still appeared active after an unclean shutdown becomes `paused_recoverable` so writer ownership can be inspected before continuation;
 - an existing conflict gate is restored and continues to block automatic landings.
 
-After `/resume`, the restored-state notice and task events usually suffice. A status check is fine whenever you want one and authorizes nothing by itself. If automatic recovery does not proceed, ownership is uncertain, configuration changed unexpectedly, or a task reports recovery-required state, inspect the diagnostics before deciding what to do. If state is rejected because conversation identity or cwd differs, do not bypass that contract by manually attaching arbitrary worktrees. Resume the correct conversation/cwd or use an explicit durable bundle for triage-style adoption in the matching workspace.
+Each task that restore newly pauses sends one failure notification with its reason and next step. It is not repeated while the task stays paused. After `/resume`, the restored-state notice and task events usually suffice. A status check is fine whenever you want one and authorizes nothing by itself. If automatic recovery does not proceed, ownership is uncertain, configuration changed unexpectedly, or a task reports recovery-required state, inspect the diagnostics before deciding what to do. If state is rejected because conversation identity or cwd differs, do not bypass that contract by manually attaching arbitrary worktrees. Resume the correct conversation/cwd or use an explicit durable bundle for triage-style adoption in the matching workspace.
 
 Application shutdown is designed to kill owned workers. If inspection nevertheless reports a live or uncertain prior writer, do not continue until ownership becomes safely dead or the known task is interrupted and quiesced.
 

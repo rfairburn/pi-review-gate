@@ -14,7 +14,7 @@
 // (`review.evidence.primaryToolOnly: true`) and Tools + workspace changes.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -218,7 +218,8 @@ for (const mode of MODES) {
   });
 
   test(`#754 Primary ${mode.label}: cd && checks the changed directory and keeps outside writes eligible`, async () => {
-    const root = await mkdtemp(join(tmpdir(), "prg-754-cd-"));
+    // One spelling throughout: a Windows temp folder can be an 8.3 short name.
+    const root = await realpath(await mkdtemp(join(tmpdir(), "prg-754-cd-")));
     let s: Session | undefined;
     try {
       s = await primarySession(root, mode);

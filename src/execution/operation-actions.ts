@@ -1225,40 +1225,49 @@ function requiresSavedToolEvidence(task: WaveWorkerTask): boolean {
   return task.reviewEvidencePolicy?.toolOnly === true || task.reviewEvidencePolicy?.snapshotFailureFallback === true;
 }
 
-/** #1337: the recovery command an interrupted operation would accept as it stands. */
-export type RestoreRecoveryRoute = "checkpoint" | "in_place" | "salvage" | "landing_recovery";
+/**
+ * #1337: the recovery an interrupted task would accept and complete as it
+ * stands. `accepted` lands a reviewed checkpoint, `checkpoint` and `in_place`
+ * continue the worker, `salvage` can only force-merge its work, and `replace`
+ * has nothing to continue or land.
+ */
+export type RestoreRecoveryRoute =
+  | "accepted" | "checkpoint" | "in_place" | "salvage" | "replace" | "landing_recovery" | "landing_blocked";
 
 /**
  * Read-only: apply the recovery commands' own checks, so a restore notice names
- * a step that will be accepted. Undefined when none is known to be.
+ * a step that works. Undefined when none is known to.
  */
 export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<RestoreRecoveryRoute | undefined> {
   try {
     const inspection = await inspectOperation(bundle);
+    const { record } = inspection;
     if (inspection.live) return undefined;
+    const verified = inspection.checkpointVerification.status === "verified";
+    const continuable = inspection.safeActions.includes("continue");
     // Force-merge and in-place continuation refuse an unfinished landing; an
     // ordinary continuation recovers a verified one first.
     if (inspection.manifest.sourceWorkspace.disposition === "recovery_required") {
-      return inspection.safeActions.includes("continue") && inspection.checkpointVerification.status === "verified"
-        ? "landing_recovery" : undefined;
+      return verified && continuable ? "landing_recovery" : "landing_blocked";
     }
-    if (inspection.checkpointVerification.status === "verified") return "checkpoint";
-    await verifyInPlaceContinuation({
-      waveRoot: inspection.bundle.waveRoot, record: inspection.record,
-      capture: await readWaveCaptureRecord(inspection.bundle.waveRoot), manifest: inspection.manifest,
-    });
-    // In-place admission does not check the saved tool evidence, but the
-    // continuation stops without it. A first turn that never ended saved none.
+    // Admission does not check the saved tool evidence, but a continuation stops
+    // without it. It is saved when a turn ends, retries included, so a crash in
+    // the first turn leaves none even beside a retry's checkpoint.
     const task = inspection.manifest.task?.task;
     if (!task) return undefined;
-    try {
-      await restoreObservedToolEvidence(createEvidenceState(), inspection.record.artifactDir, inspection.record.worktreeRoot, {
-        required: requiresSavedToolEvidence(task),
-      });
-      return "in_place";
-    } catch {
-      return "salvage";
+    const evidenceSaved = await restoreObservedToolEvidence(createEvidenceState(), record.artifactDir, record.worktreeRoot, {
+      required: requiresSavedToolEvidence(task),
+    }).then(() => true, () => false);
+    if (verified) {
+      if (!["running", "compacting", "retrying", "landed"].includes(record.state)
+        && await readVerifiedAcceptedResult(inspection).catch(() => undefined)) return "accepted";
+      return continuable && evidenceSaved ? "checkpoint" : "salvage";
     }
+    await verifyInPlaceContinuation({
+      waveRoot: inspection.bundle.waveRoot, record,
+      capture: await readWaveCaptureRecord(inspection.bundle.waveRoot), manifest: inspection.manifest,
+    });
+    return evidenceSaved ? "in_place" : "salvage";
   } catch {
     return undefined;
   }

@@ -60,7 +60,8 @@ import {
 } from "./model-selection";
 import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
-import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, restoreRecoveryRoute, verifyInPlaceContinuation, verifyRecoveryCheckpoint } from "./operation-actions";
+import { inPlaceWorkerCanResume } from "./inplace/coordinator";
+import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, restoreRecoveryRoute, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
 import { createReattachmentBundle, operationOwnershipStatus, operationRecordPath, readOperationRecord } from "./operation-record";
 import { resolveArtifactRoot } from "./evidence/sources";
@@ -2844,10 +2845,8 @@ export class BackgroundExecutionController {
           // #1337: every branch above that newly pauses a task owes its owner
           // one notice. The group save below records that together with the pause.
           if (task.state === "paused_recoverable" && savedState !== "paused_recoverable") {
-            const recoveryBundle = group.kind === "execute" && !gatedTaskIds.has(task.taskId)
-              ? task.bundle ?? await resolveUnverifiedForceMergeBundle(task).catch(() => undefined) : undefined;
             task.restorePauseNotice = restorePauseNotice(group, task, {
-              ...(recoveryBundle ? { route: await restoreRecoveryRoute(recoveryBundle) } : {}),
+              route: gatedTaskIds.has(task.taskId) ? undefined : await this.restoredTaskRoute(group, task),
               kind: savedState === "stopped_for_application_exit" || savedState === "queued" ? "stopped" : "lost",
               inPlaceContinuation: hasQueuedInPlaceContinuation(task),
               ...(task.restoreRecoveryUnverified === true
@@ -3055,6 +3054,24 @@ export class BackgroundExecutionController {
     this.signalActivityReadiness();
     void this.pump();
     if (durabilityNoticeFailed) throw durabilityNoticeError;
+  }
+
+  /** #1337: what this newly paused task can really do next. Changes nothing. */
+  private async restoredTaskRoute(group: BackgroundExecutionGroup, task: BackgroundTaskRecord): Promise<RestoreRecoveryRoute | undefined> {
+    if (group.kind === "inplace") {
+      return await inPlaceWorkerCanResume(task.taskId, this.inplaceArtifactDir(group, task), group.cwd, task.definition.reviewEvidencePolicy)
+        ? undefined : "replace";
+    }
+    if (task.waveRoot === undefined) return undefined;
+    // Research resumes only from an earlier result.
+    if (group.kind === "research") return task.researchResult === undefined ? "replace" : undefined;
+    try {
+      const bundle = task.bundle ?? await resolveUnverifiedForceMergeBundle(task);
+      if (bundle) return await restoreRecoveryRoute(bundle);
+      return task.pendingContinuation === undefined ? "replace" : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**

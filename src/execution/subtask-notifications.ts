@@ -726,7 +726,8 @@ export function restorePauseNotice(
     unverified?: string;
   },
 ): string {
-  const accepted = group.kind === "execute" && acceptedResultIsCurrent(task);
+  const accepted = group.kind === "execute"
+    && (acceptedResultIsCurrent(task) || (cause.kind === "adopted" && cause.route === "accepted"));
   const reason = cause.kind === "lost"
     ? "Restore paused this task because the previous application ended without a verified clean shutdown while it was active."
     : cause.kind === "adopted"
@@ -737,13 +738,23 @@ export function restorePauseNotice(
           ? "Restore paused this task because its accepted checkpoint has not landed."
           : "Restore paused this task because it was stopped during a follow-up to an accepted checkpoint.";
   // A continuation takes new instructions, so an interrupted one is repeated.
-  const followUp = task.pendingContinuation !== undefined || task.commands.some((command) => command.action === "continue")
+  // Restore queues its own continuations too; those carry nothing to repeat.
+  const last = task.commands.filter((command) => command.action === "continue").at(-1);
+  const followUp = !accepted && last !== undefined && last.actor !== "system" && (last.status === "queued" || last.status === "delivered")
     ? " Repeat the interrupted follow-up in its instructions." : "";
   let step: string;
   if (cause.route === "landing_recovery") {
     step = `Next: use SubtasksInspect to check the unfinished landing, then SubtasksContinue, which recovers that landing before any worker runs.${followUp}`;
+  } else if (cause.route === "landing_blocked") {
+    step = "Next: a landing did not finish and cannot be recovered automatically. Use SubtasksInspect to find its recovery manifest and resolve it before changing the workspace; SubtasksContinue and SubtasksForceMerge are refused until then.";
+  } else if (cause.route === "replace") {
+    step = group.kind === "inplace"
+      ? "Next: the worker cannot be resumed, but its writes remain in the workspace. Check them there, then start a replacement with SubtasksAdd if work remains."
+      : "Next: this task saved nothing that can be resumed, so start a replacement with SubtasksAdd if you still need it.";
   } else if (cause.route === "in_place") {
     step = `Next: no saved checkpoint can be used, but the worker's files remain. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true to resume there, or SubtasksForceMerge to salvage them unreviewed.${followUp}`;
+  } else if (accepted && cause.unverified === undefined) {
+    step = "Next: use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again.";
   } else if (cause.route === "salvage") {
     step = "Next: the worker cannot be resumed, but its files remain. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed, or start a replacement with SubtasksAdd.";
   } else if (cause.unverified !== undefined) {
@@ -751,8 +762,6 @@ export function restorePauseNotice(
       ? "If it cannot be fixed, SubtasksForceMerge may still salvage the worker's files; otherwise start a replacement with SubtasksAdd."
       : "If it cannot be fixed, start a replacement with SubtasksAdd.";
     step = `Next: use SubtasksInspect and fix the problem below, then use SubtasksContinue${cause.inPlaceContinuation ? " with inPlace: true" : ""}, which verifies recovery again before any worker runs.${followUp} ${otherwise}`;
-  } else if (accepted) {
-    step = "Next: use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again.";
   } else if (group.kind === "inplace") {
     step = `Next: use SubtasksInspect to confirm that no worker is still writing, then SubtasksContinue to resume in the same workspace. Earlier writes remain there.${followUp}`;
   } else if (task.waveRoot !== undefined) {

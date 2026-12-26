@@ -85,6 +85,12 @@ const cases: { name: string; kind: BackgroundTaskKind; task: () => BackgroundTas
     absent: /SubtasksForceMerge/,
   },
   {
+    name: "a research worker lost before its first report", kind: "research",
+    task: () => taskIn("running", (task) => { task.waveRoot = join(tmpdir(), "wave-not-present"); }),
+    expected: [/without a verified clean shutdown/, /saved nothing that can be resumed, so start a replacement with SubtasksAdd/],
+    absent: /Next: use SubtasksInspect and fix/,
+  },
+  {
     name: "a queued continuation that lost its recovery record", kind: "execute",
     task: () => taskIn("queued", (task) => { task.pendingContinuation = { instructions: "Finish it", instructionId: "continue-1" }; }),
     expected: [/saved recovery state could not be verified/, /SubtasksContinue, which verifies recovery again/, /Problem: Recovery task has no durable wave ownership anchor/],

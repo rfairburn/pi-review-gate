@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { executorAgentFingerprint, executorSelectionKey, resolveReviewers, type ReviewGateConfig } from "../../config";
 import { runReview, type ReviewRunOutput } from "../../review";
 import { hasPartialReviewerFailure } from "../../review-report";
-import { rememberFinalAssistantSummaryText, recordReviewEvidenceNote } from "../../evidence";
+import { createEvidenceState, rememberFinalAssistantSummaryText, recordReviewEvidenceNote } from "../../evidence";
 import { ReviewEvidenceCaptureFailure, evidenceMethodNotice, TOOL_ONLY_HISTORY_NOTICE, TOOLS_ONLY_LABEL, type ReviewEvidenceMethod } from "../../review-evidence";
 import { ReviewCaptureTimeoutError } from "../../review-capture-deadline";
 import { normalizeWorkerReviewEvidencePolicy } from "../review-evidence-policy";
@@ -61,6 +61,34 @@ import {
 
 function reportLifecycleProgress(input: InPlaceLifecycleInput, update: Omit<SubtaskProgressUpdate, "subtaskId">): void {
   input.onUpdate?.({ subtaskId: input.taskId, ...update });
+}
+
+/**
+ * #1337: read-only, whether a continuation could restore this task's launch
+ * basis and tool evidence. Both are required once a turn has started, but the
+ * evidence is saved only when that turn ends.
+ */
+export async function inPlaceWorkerCanResume(
+  taskId: string,
+  artifactDir: string,
+  workspaceRoot: string,
+  policy: InPlaceLifecycleInput["task"]["reviewEvidencePolicy"],
+): Promise<boolean> {
+  const exists = async (name: string): Promise<boolean> => {
+    try { await stat(join(artifactDir, name)); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  };
+  try {
+    const turnStarted = await exists(INPLACE_REVIEW_ACTIVITY_FILE);
+    if (!await exists(INPLACE_BASELINE_FILE)) return !turnStarted && !await exists(OBSERVED_TOOL_EVIDENCE_FILE);
+    const { mode } = await loadInPlaceBasis(taskId, artifactDir, workspaceRoot);
+    await restoreObservedToolEvidence(createEvidenceState(), artifactDir, workspaceRoot, {
+      required: turnStarted || policy?.toolOnly === true || policy?.snapshotFailureFallback === true || mode === "tool",
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

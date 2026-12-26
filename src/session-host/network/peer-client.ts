@@ -629,7 +629,7 @@ export function createPeerClient(options: PeerClientOptions): PeerClient {
 					maxPayload: peerMaxMessageBytes(bounds, offerRoutes),
 					handshakeTimeout: bounds.openTimeoutMs,
 					followRedirects: false,
-					// ws 8.22.0 supports closeTimeout; the pinned @types/ws 8.18.2 does not declare it.
+					// ws 8.23.4 supports closeTimeout; the pinned @types/ws 8.18.2 does not declare it.
 					closeTimeout: bounds.closeTimeoutMs,
 				} as WebSocket.ClientOptions & { closeTimeout: number });
 			} catch {

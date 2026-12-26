@@ -64,7 +64,7 @@
     "@xterm/headless": "6.0.0",
     "pi-session-host-tui": "npm:@earendil-works/pi-tui@1.12.0",
     "@mozilla/readability": "^0.6.0",
-    "linkedom": "^0.18.13",
+    "linkedom": "^0.18.15",
     "pdf-parse": "^2.4.5",
     "playwright": "1.62.1",
     "re2-wasm": "^1.0.2",
@@ -73,9 +73,14 @@
     "turndown": "^7.2.4",
     "turndown-plugin-gfm": "^1.0.2",
     "undici": "^6.29.1",
-    "ws": "8.22.0"
+    "ws": "8.23.4"
   },
   "optionalDependencies": {
     "@lydell/node-pty": "1.2.0-beta.15"
+  },
+  "overrides": {
+    "linkedom": {
+      "htmlparser2": "^12.0.0"
+    }
   }
 }

@@ -1453,6 +1453,8 @@ jobs:
       # unresolved cleanup refusal instead of leaking the fixture's temp.
       - name: Windows packaged DDGS bridge fixture (Node 24)
         run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^runDdgsSearch ignores helper overrides and invokes the packaged bridge$" dist-test/tests/web-network.test.js
+      - name: Fetched page parser (Node 24)
+        run: node --test dist-test/tests/web-page-parser.test.js
       # #833: the initial-prompt fixture now redirects the temporary-directory
       # resolver the host's os.tmpdir() actually reads (TEMP/TMP on Windows,
       # TMPDIR on POSIX), and the owned-root inventory assertions expect the

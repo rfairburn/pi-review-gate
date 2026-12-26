@@ -4329,6 +4329,16 @@
           }
         }
       ]
+    },
+    "tests/web-page-parser.test.ts": {
+      "triage": "a",
+      "reason": "Reads small pages with the HTML parser the package.json override installs; the Windows checkout resolves it through its own install.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ]
     }
   }
 }

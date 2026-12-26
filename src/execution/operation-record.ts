@@ -448,6 +448,15 @@ export function markUnconfirmedCleanup(incident: ExecutionIncident, error: unkno
   return incident;
 }
 
+/** Save a failure. A failed save never replaces the only report of a possibly live Git child. */
+export async function writeFailedOperationRecord(record: OperationRecord, error: unknown): Promise<void> {
+  try {
+    await writeOperationRecord(record);
+  } catch (writeError) {
+    if (!isCleanupUnconfirmed(error)) throw writeError;
+  }
+}
+
 const operationWriteTails = new Map<string, Promise<void>>();
 
 export async function writeOperationRecord(record: OperationRecord): Promise<void> {

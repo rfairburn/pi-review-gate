@@ -889,12 +889,13 @@ export async function createCommitWithParent(
     };
     // spawn's own `timeout` kills through `child.kill`, which this observes.
     const bound = boundKilledChild(child, fail);
+    let killError: Error | undefined;
     child.stdout.on("data", (chunk: Buffer | string) => { stdout += chunk; });
     child.stderr.on("data", (chunk: Buffer | string) => { stderr += chunk; });
     child.on("error", (error) => {
-      // A refused kill proves no exit; its close is still awaited, up to the bound.
-      if (bound.started() && child.pid !== undefined) return;
-      fail(error);
+      // A refused kill proves no exit: report it at the close, up to the bound.
+      if (bound.started() && child.pid !== undefined) killError ??= error;
+      else fail(error);
     });
     child.stdin.on("error", (error: NodeJS.ErrnoException) => {
       if (!stdinError) stdinError = error;
@@ -905,6 +906,7 @@ export async function createCommitWithParent(
     // new value and fails with a misleading "not a valid SHA1". "close" fires
     // only after the process has exited and every stdio stream has ended.
     child.on("close", (code, signal) => {
+      if (killError) return fail(killError);
       if (settled) return;
       settled = true;
       bound.end();

@@ -838,12 +838,14 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
           });
         if (!init.ok || closed) {
           await rm(root, { recursive: true, force: true }).catch(() => undefined);
+          scratchRoot = undefined;
           return null;
         }
         return scratch;
       } catch (error) {
         if (isCleanupUnconfirmed(error)) throw error;
         await rm(root, { recursive: true, force: true }).catch(() => undefined);
+        scratchRoot = undefined;
         return null;
       }
     })());

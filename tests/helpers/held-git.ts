@@ -20,6 +20,8 @@ export function holdGit(t: TestContext, words: Pick<RegExp, "test">, timeoutMs?:
   let begin!: () => void;
   const started = new Promise<void>((resolve) => { begin = resolve; });
   const release = () => { const pending = events ?? []; events = undefined; for (const emit of pending) emit(); };
+  // A test that fails early leaves neither the process nor its events behind.
+  t.after(() => { release(); if (held?.exitCode === null && held.signalCode === null) kill.call(held, "SIGKILL"); });
   const prototype = ChildProcess.prototype as unknown as { spawn(options: { args?: string[] }): unknown };
   const spawn = prototype.spawn, kill = ChildProcess.prototype.kill, timeout = globalThis.setTimeout;
   t.mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess, signal?: NodeJS.Signals) {

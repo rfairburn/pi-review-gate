@@ -2824,7 +2824,7 @@ async function settleReviewEvidence(
         // neither fallback disposition may commit a verdict, complete the
         // exchange, move the basis, or latch Tools only over it. The diagnostic
         // keeps its own identity and the next review re-proves the loss.
-        throw new Error(`review gate: the Git-loss replacement capture could not confirm its own cleanup; retry baseline verification (${captured.detail ?? "unconfirmed cleanup"})`);
+        throw checkpointError(captured, `review gate: the Git-loss replacement capture could not confirm its own cleanup; retry baseline verification (${captured.detail ?? "unconfirmed cleanup"})`);
       }
       const descriptor = captured.status === "ok" ? captured.value : undefined;
       if (descriptor?.kind === "raw") {

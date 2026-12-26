@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, type ChildProcessByStdio } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -172,13 +172,18 @@ test("#1321 commit-tree reports cleanup_unconfirmed at the bound when its time l
 });
 
 test("#1321 commit-tree keeps its ordinary result and errors once the child closes", async (t) => {
-  const stopped = scripted(t), finished = new ScriptedChild();
-  const failure = observe(commitTree(stopped)), success = observe(commitTree(finished));
+  const stopped = scripted(t), finished = new ScriptedChild(), refused = new ScriptedChild();
+  refused.refuse = true;
+  const failure = observe(commitTree(stopped)), success = observe(commitTree(finished)), refusal = observe(commitTree(refused));
   finished.stdout.emit("data", `${"a".repeat(40)}\n`);
   finished.close(0, null);
   assert.equal((await success())?.value, "a".repeat(40));
   t.mock.timers.tick(30_000);
   stopped.close(null, "SIGTERM");
+  assert.equal(await refusal(), undefined, "a refused kill proves no exit");
+  refused.stdout.emit("data", `${"b".repeat(40)}\n`);
+  refused.close(0, null);
+  assert.match(String((await refusal())?.error), /kill EPERM/);
   assert.match(String((await failure())?.error), /git commit-tree exited with code null signal SIGTERM/);
 });
 
@@ -273,6 +278,20 @@ test("#1320 unconfirmed checkpoint Git: a stuck cleanup command is reported inst
   await closed();
 });
 
+test("#1320 a stuck cleanup command of a failed advance is reported beside that failure", async (t) => {
+  const { root } = await repository(t);
+  const { descriptor } = await arm(root, "before");
+  await writeFile(join(root, "file.txt"), "again\n");
+  const { later, closed } = holdGit(t, / log -g .*advanced/, TIMEOUT);
+  const result = await advanceGitCheckpoint(root, descriptor, ["file.txt"], "advanced", { ...options, maxPatchBytes: 1 });
+  assert.ok(result.status === "failed", JSON.stringify(result));
+  assert.equal(result.reason, "patch_too_large", "the original failure is kept");
+  assert.match(result.cleanupUnconfirmed ?? "", /may still be live/);
+  assert.equal(result.childMayBeLive, true);
+  assert.deepEqual(later, []);
+  await closed();
+});
+
 test("#1320 a checkpoint command stopped by its limit still cleans up once its child has closed", async (t) => {
   const { root, git } = await repository(t);
   const result = await armGitCheckpoint(root, "window", { ...options, maxPatchBytes: 1 });
@@ -334,17 +353,29 @@ test("#1320 a stuck review comparison does not release its checkpoint beside it"
   await closed();
 });
 
-test("#1321 a wave keeps the worktree a stuck commit-tree runs in", async (t) => {
+for (const saveFails of [false, true]) test(`#1321 a wave keeps the worktree a stuck commit-tree runs in${saveFails ? " even when its failure cannot be saved" : ""}`, async (t) => {
   const { root } = await repository(t);
   const artifactDir = join(root, "..", "artifacts");
   await mkdir(artifactDir);
   // An executor that changes nothing leaves a clean worktree, which a finished wave removes.
   const script = "process.stdin.resume().on('end', () => { console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Done.' })) })";
   // The first commit-tree records the wave's base, the second the worker's candidate.
-  let commits = 0;
-  const { later, closed } = holdGit(t, { test: (command) => command.startsWith("git commit-tree ") && (commits += 1) === 2 });
+  let commits = 0, record = "";
+  const { later, closed } = holdGit(t, { test: (command) => {
+    if (!command.startsWith("git commit-tree ") || (commits += 1) !== 2) return false;
+    if (saveFails) {
+      // A directory where the operation record belongs makes saving it fail.
+      rmSync(record);
+      mkdirSync(join(record, "blocked"), { recursive: true });
+    }
+    return true;
+  } });
   const result = await executeWave({
     cwd: root, artifactDir, maxWorkers: 1, tasks: [{ title: "nothing", instructions: "noop", acceptanceCriteria: [] }],
+    onProgress: ({ taskStatuses, waveRoot }) => {
+      const taskId = taskStatuses?.[0]?.taskId;
+      if (waveRoot && taskId) record = join(waveRoot, "artifacts", taskId, "operation.json");
+    },
     config: normalizeConfig({
       externalAgents: { idle: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", script] } } },
       execution: {
@@ -440,12 +471,12 @@ test("#1321 a landing whose line-ending conversion is stuck changes nothing and 
   const commit = worker("rev-parse", "HEAD");
   await pinCommit(base, commit, { type: "integration" });
   const plan = await planWaveLanding(base, commit, root);
-  const before = await readdir(root);
+  const before = (await readdir(root)).sort();
   const { later, closed } = holdGit(t, /^git checkout-index /);
   const error = await executeWaveLanding(plan, base).then((result) => assert.fail(`landing settled as ${result.status}`), (reason: unknown) => reason);
   assert.ok(isCleanupUnconfirmed(error), String(error));
   assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
-  assert.deepEqual(await readdir(root), before, "nothing landed and no staged file is left");
+  assert.deepEqual((await readdir(root)).sort(), before, "nothing landed and no staged file is left");
   const folder = /the temporary folder (.+) was kept$/.exec(error.message)?.[1];
   assert.ok(folder !== undefined && existsSync(folder), error.message);
   t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));

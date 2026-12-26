@@ -818,7 +818,7 @@ export class ParentCheckpointLedger {
         if (GIT_OWNERSHIP_REASONS.has(advanced.reason) && advanced.verification !== "composite") {
           throw new Error(`Parent Git checkpoint ownership validation failed: ${detail}`);
         }
-        return { ok: false, detail, aborted: advanced.reason === "aborted", unconfirmed: advanced.reason === "cleanup_unconfirmed" };
+        return { ok: false, detail, aborted: advanced.reason === "aborted", unconfirmed: advanced.reason === "cleanup_unconfirmed" || advanced.childMayBeLive };
       }
       return { ok: true, descriptor: { kind: "git", checkpoint: advanced.value.descriptor } };
     }
@@ -852,7 +852,7 @@ export class ParentCheckpointLedger {
     if (advanced.verification === "original-owner") {
       throw new Error(`Parent raw checkpoint ownership validation failed: ${advanced.detail ?? advanced.reason}`);
     }
-    return { ok: false, detail, aborted: advanced.reason === "aborted", unconfirmed: advanced.reason === "cleanup_unconfirmed" };
+    return { ok: false, detail, aborted: advanced.reason === "aborted", unconfirmed: advanced.reason === "cleanup_unconfirmed" || advanced.childMayBeLive };
   }
 
   /** A missing sidecar acknowledgement leaks conservatively; it must not

@@ -693,8 +693,8 @@ nothing is marked as reviewed. If an interrupt runs into this while
 stopping a worker, the interrupt is reported as failed rather than acknowledged,
 and nothing is merged.
 
-The same wait applies when a Git command for a review checkpoint is stopped by
-its own time or output limit. If the command stops, its ordinary error is
+The same wait applies when a Git command that captures, compares or removes a
+review checkpoint is stopped by its own time or output limit. If the command stops, its ordinary error is
 reported and cleanup runs as usual. If not, the result is `cleanup_unconfirmed`,
 and the checkpoint's pin and temporary files are kept because Git may still be
 using them.

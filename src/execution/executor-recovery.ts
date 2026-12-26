@@ -13,6 +13,7 @@ import {
   recordUnverifiedChildShutdown,
   releaseOperationOwner,
   touchOperationOwner,
+  writeFailedOperationRecord,
   writeOperationRecord,
   type ExecutionAttemptRecord,
   type ExecutionIncident,
@@ -246,7 +247,7 @@ export async function runExecutorWithRecovery(input: {
       const checkpointError = error instanceof Error ? error.message : String(error);
       input.operation.state = "failed_critical";
       attemptRecord.outcome = "failed";
-      await writeOperationRecord(input.operation);
+      await writeFailedOperationRecord(input.operation, error);
       return {
         status: "critical",
         error: `${failure.message}; the recovery checkpoint could not be created or verified. ${checkpointError}`,
@@ -372,7 +373,7 @@ async function settleCancellation(
     markUnconfirmedCleanup(incident, error);
     incidents.push(incident);
     input.operation.incidents.push(incident);
-    await writeOperationRecord(input.operation);
+    await writeFailedOperationRecord(input.operation, error);
     return {
       status: "critical",
       error: incident.message,

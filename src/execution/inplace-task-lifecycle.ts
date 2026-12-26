@@ -18,9 +18,9 @@
 import type { ExecutorPoolAssignment, ExecutorPoolLease } from "./executor-pool";
 import { TOOLS_ONLY_LABEL } from "../review-evidence";
 import type { BackgroundExecutionGroup } from "./background-group-store";
+import { stoppedReason, transitionTask } from "./application-log";
 import {
   isStoppedForExit,
-  transitionTaskState,
   type BackgroundTaskRecord,
 } from "./task-state";
 import { stateTransitionNotice } from "./subtask-notifications";
@@ -73,7 +73,7 @@ export async function runInPlaceTaskFresh(
 ): Promise<void> {
   await deps.steering.prestart(group, task);
   task.generation += 1;
-  const priorState = transitionTaskState(task, "running");
+  const priorState = transitionTask(group, task, "running", "initial");
   deps.activity.add(task, "running", `In-place worker starting in ${group.cwd}: writes go directly to that workspace; there is no wave capture, candidate, or landing.`);
   await deps.persistence.save(group);
   const activation = stateTransitionNotice(task, priorState, task.state);
@@ -101,7 +101,7 @@ export async function runInPlaceTaskContinuation(
   }
   task.pendingContinuation = undefined;
   task.generation += 1;
-  const previous = transitionTaskState(task, "running");
+  const previous = transitionTask(group, task, "running", "follow-up");
   command.status = "delivered";
   command.deliveredAt = new Date().toISOString();
   deps.activity.add(task, "running", `Continuing in place in ${group.cwd} (${pending.instructionId}); prior writes remain and are not rolled back.`);
@@ -207,7 +207,7 @@ export function inPlaceProgress(
       : ["starting", "executing", "correcting", "confirming", "completing"].includes(update.phase)
         ? "running"
         : undefined;
-  const previous = next ? transitionTaskState(task, next) : task.state;
+  const previous = next ? transitionTask(group, task, next) : task.state;
   // #314: the in-place worker emits the same reviewer labels as the wave
   // worker, so the same shared projection makes a reviewing in-place row read
   // identically in the indicator (presentation only — no lifecycle input).
@@ -292,7 +292,7 @@ export async function finishInPlaceTask(
     task.summary = completionLines.join("\n");
     task.report = result.summary;
     task.error = undefined;
-    transitionTaskState(task, "reported");
+    transitionTask(group, task, "reported", result.status === "no_changes" ? "no-changes" : undefined);
     const snapshot = transitionEventSnapshot(group, task);
     const persisted = await deps.persistence.save(group);
     await deps.persistence.publishAssociations();
@@ -305,7 +305,7 @@ export async function finishInPlaceTask(
     return;
   }
   if (result.status === "cancelled" || task.interruptionMode) {
-    transitionTaskState(task, "interrupted");
+    transitionTask(group, task, "interrupted", "interrupted");
     const externalLine = inPlaceExternalLine(result);
     task.summary = [
       `In-place worker was interrupted in ${result.workspaceRoot}; prior writes remain and were not rolled back.`,
@@ -315,7 +315,7 @@ export async function finishInPlaceTask(
     ].join("\n");
     await deps.steering.acknowledgeInterrupt(task);
   } else {
-    transitionTaskState(task, "paused_recoverable");
+    transitionTask(group, task, "paused_recoverable", stoppedReason(result.status, "incomplete"));
     task.error = inPlaceFailureError(undelivered.length, result);
     const externalLine = inPlaceExternalLine(result);
     task.summary = [

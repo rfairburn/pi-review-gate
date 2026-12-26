@@ -17,9 +17,9 @@ import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
 import type { ExecutorPoolAssignment, ExecutorPoolLease } from "./executor-pool";
 import type { BackgroundExecutionGroup } from "./background-group-store";
+import { stoppedReason, transitionTask } from "./application-log";
 import {
   isStoppedForExit,
-  transitionTaskState,
   type BackgroundTaskDefinition,
   type BackgroundTaskRecord,
 } from "./task-state";
@@ -78,7 +78,7 @@ export async function runResearchFresh(
 ): Promise<void> {
   await deps.steering.prestart(group, task);
   task.generation += 1;
-  const priorState = transitionTaskState(task, "capturing");
+  const priorState = transitionTask(group, task, "capturing", "initial");
   deps.activity.add(task, "capturing", "Capturing a stable private workspace for read-only research.");
   await deps.persistence.save(group);
   const activation = stateTransitionNotice(task, priorState, task.state);
@@ -130,7 +130,7 @@ export async function runResearchContinuation(
   }
   task.pendingContinuation = undefined;
   task.generation += 1;
-  const previous = transitionTaskState(task, "running");
+  const previous = transitionTask(group, task, "running", "follow-up");
   command.status = "delivered";
   command.deliveredAt = new Date().toISOString();
   deps.activity.add(task, "running", `Continuing research from its durable session (${pending.instructionId}).`);
@@ -240,7 +240,7 @@ export function researchProgress(
     : update.phase === "starting" || update.phase === "executing" || update.phase === "correcting"
       ? "running"
       : undefined;
-  const previous = next ? transitionTaskState(task, next) : task.state;
+  const previous = next ? transitionTask(group, task, next) : task.state;
   deps.activity.add(task, `research:${update.phase}`, update.message);
   applyExecutorIdentity(task, update);
   // #93: dispatch captures flow through research workers identically.
@@ -277,7 +277,7 @@ export async function finishResearch(
   if (isStoppedForExit(task)) {
     task.summary = "Research worker stopped for application shutdown; continue it from the retained session and workspace after restore.";
   } else if (changed) {
-    transitionTaskState(task, "failed");
+    transitionTask(group, task, "failed", "invalid");
     task.error = `Research worker modified its private workspace in violation of the read-only contract; nothing was landed. Detected entries: ${workspaceChanges.slice(0, 20).join(", ") || "candidate tree changed"}`;
     task.summary = task.error;
     deps.activity.add(task, "research:policy_failure", task.error);
@@ -296,7 +296,7 @@ export async function finishResearch(
       report,
       "",
     ].join("\n"), "utf8");
-    transitionTaskState(task, "reported");
+    transitionTask(group, task, "reported");
     task.summary = report;
     task.error = undefined;
     const snapshot = transitionEventSnapshot(group, task);
@@ -307,11 +307,11 @@ export async function finishResearch(
     deps.indicator.update();
     return;
   } else if (result.status === "cancelled" || task.interruptionMode) {
-    transitionTaskState(task, "interrupted");
+    transitionTask(group, task, "interrupted", "interrupted");
     task.summary = "Research worker was interrupted; its private workspace was not landed.";
     await deps.steering.acknowledgeInterrupt(task);
   } else {
-    transitionTaskState(task, result.bundle ? "paused_recoverable" : "failed");
+    transitionTask(group, task, result.bundle ? "paused_recoverable" : "failed", stoppedReason(result.status, "incomplete"));
     task.error = undelivered.length > 0
       ? `${undelivered.length} queued steering instruction(s) were not applied.`
       : result.error ?? "Research worker did not produce a usable report.";

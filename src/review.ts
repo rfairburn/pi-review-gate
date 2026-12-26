@@ -28,6 +28,8 @@ import { PiModelAdapter } from "./adapters/pi-model";
 import { admittedPiCommandOrUndefined, DEFAULT_PI_COMMAND } from "./pi-invocation";
 import type { ModelAdapter, ReviewerSession } from "./adapters/types";
 import { combineTokenUsage, type TokenUsage } from "./usage";
+import { logApplicationEvent } from "./session-host/application-events";
+import { describeCapture, describeComparison, describeReviewerResult, describeReviewOutput, observeReviewPhase, type ReviewObservation } from "./review-observation";
 import { completeActiveExchange, hasPendingReviewActivity, hasUnresolvedReview, isReviewBaseline, keepsForwardOnlyRawBasis, prepareActiveExchangeCompletion, type GitCheckpointBaseline, type UnifiedReviewBaseline, type ReviewBaseline, type ReviewExchangeContext, type ReviewWindow } from "./state";
 import { aggregateReviewDisposition } from "./review-report";
 import { CAPTURE_TIMEOUT_REASON, describeReviewCheckpointFailure, reviewCaptureTimeoutDetail } from "./review-checkpoint-failure";
@@ -38,6 +40,9 @@ import { acquireReviewWorkspaceSnapshot, unansweredMutations, primaryEvidencePol
 import type { ReviewReadinessController } from "./review-readiness";
 
 export interface ReviewRunInput {
+  /** Records this run's phases under the caller's identity. Absent, nothing is
+   * recorded: the shared engine never invents an owner for its evidence. */
+  observation?: ReviewObservation;
   /** Automatic top-level review only. Manual review deliberately samples now. */
   readiness?: ReviewReadinessController;
   evidencePolicy?: ReviewEvidencePolicy;
@@ -261,6 +266,8 @@ export interface ReviewRunOutput {
 }
 
 export interface PausedExchangeInput {
+  /** See {@linkcode ReviewRunInput.observation}. */
+  observation?: ReviewObservation;
   notify?: (message: string) => void | Promise<void>;
   evidencePolicy?: ReviewEvidencePolicy;
   /** See {@linkcode ReviewRunInput.queuedCheckpointFailure}; never consumed by a pause. */
@@ -426,7 +433,17 @@ function waitForPiReviewWindowRelease(isActive: (() => boolean) | undefined, sig
   });
 }
 
-export async function runReview(input: ReviewRunInput): Promise<ReviewRunOutput> {
+export function runReview(input: ReviewRunInput): Promise<ReviewRunOutput> {
+  // A native Stop owns a broader settlement (including deferral, ownership
+  // checks and recording). Only the nested phases are shared in that case.
+  if (input.observation?.backend === "claude" || input.observation?.backend === "codex") return runReviewWithOwnership(input);
+  return observeReviewPhase({
+    observation: input.observation, event: "review.settle", reason: "settlement", startLevel: "info", signal: input.signal,
+    describe: (output) => describeReviewOutput(output, input.signal),
+  }, () => runReviewWithOwnership(input));
+}
+
+async function runReviewWithOwnership(input: ReviewRunInput): Promise<ReviewRunOutput> {
   const ownedWindow = input.allowGitBaselineReplacement === true ? input.window : undefined;
   if (!ownedWindow) return runReviewCore(input);
   const entryExchange = ownedWindow.activeExchange;
@@ -439,6 +456,7 @@ export async function runReview(input: ReviewRunInput): Promise<ReviewRunOutput>
     if (!wait) throw new Error("review gate: this review window already has a review in progress; retry after it settles");
     waited = true;
     input.onUpdate?.("waiting for the review window to be released");
+    if (input.observation) logApplicationEvent({ ...input.observation, event: "review.settle", outcome: "queued", reason: "previous-review" });
     while (!release) {
       const released = await waitForPiReviewWindowRelease(wait.isActive, input.signal);
       // An ended session settles as a cancellation: no claim and no verdict.
@@ -1198,6 +1216,7 @@ async function runReviewSettled(
       notify: input.notify,
       onUpdate: input.onUpdate,
       admittedPiCommand: input.admittedPiCommand,
+      observation: input.observation,
       ...(stage ? { nativeAuthorization: { authorize: authorizeNativeInvocation, published: () => published } } : {}),
     });
     if (publicationFailure) throw publicationFailure.error;
@@ -1653,6 +1672,7 @@ async function executeReviewerInvocation(input: {
   onUpdate?: (message: string) => void;
   /** Launch-only admitted Pi executable; see {@link ReviewRunInput.admittedPiCommand}. */
   admittedPiCommand?: string;
+  observation?: ReviewObservation;
 }): Promise<
   | { aborted: true; result: ReviewResult; bundleRetained: false }
   | { aborted: false; result: ReviewResult; reviewerResults: ReviewResult[]; bundleRetained: boolean }
@@ -1674,6 +1694,10 @@ async function executeReviewerInvocation(input: {
   };
   if (authorize === undefined) input.window?.reviewerSessions.clear();
   else if (input.reviewers.length === 0) authorize();
+  if (input.observation && input.unavailableResults?.length) {
+    logApplicationEvent({ ...input.observation, event: "review.invoke", outcome: "unavailable", reason: "reviewer",
+      level: "warn", count: input.unavailableResults.length });
+  }
   const stagedReviewers = await Promise.all(input.reviewers.map(async (reviewer) => {
     const label = reviewerDisplayLabel(reviewer);
     input.onUpdate?.(`${label} started`);
@@ -1690,6 +1714,7 @@ async function executeReviewerInvocation(input: {
       readiness: input.readiness,
       deleteNativeSession: input.config.deleteSpawnedPiSessionsOnCleanup === true,
       admittedPiCommand: input.admittedPiCommand,
+      observation: input.observation,
       onUpdate: (message) => input.onUpdate?.(`${label} · ${message}`),
     });
     if (!result) return undefined;
@@ -1820,6 +1845,7 @@ async function runSingleReviewer(input: {
   deleteNativeSession?: boolean;
   /** Launch-only admitted Pi executable; never written into the reviewer config. */
   admittedPiCommand?: string;
+  observation?: ReviewObservation;
   onUpdate?: (message: string) => void;
 }): Promise<StagedReviewerResult | undefined> {
   const finalReviewerDir = join(input.invocationDir, "reviewers", safePathSegment(input.reviewer.id));
@@ -1828,6 +1854,12 @@ async function runSingleReviewer(input: {
     await rm(reviewerDir, { recursive: true, force: true });
     return undefined;
   }
+  // Concurrent reviewers share the review; each launch is its own execution.
+  const invocation = input.observation && {
+    ...input.observation, event: "review.invoke" as const, reason: "reviewer" as const,
+    parentId: input.observation.executionId ?? input.observation.parentId, executionId: randomUUID(),
+  };
+  if (invocation) logApplicationEvent({ ...invocation, outcome: "started" });
   const startedAt = Date.now();
   const startedAtIso = new Date(startedAt).toISOString();
   let session: ReviewerSession | undefined;
@@ -1879,6 +1911,7 @@ async function runSingleReviewer(input: {
     }
   }
   const durationMs = Date.now() - startedAt;
+  if (invocation) logApplicationEvent({ ...invocation, durationMs, ...describeReviewerResult(result, input.signal) });
   result.telemetry = {
     ...result.telemetry,
     startedAt: startedAtIso,
@@ -2742,8 +2775,12 @@ async function settleReviewEvidence(
       // One budget covers the replacement and the per-file baselines that are
       // published with it: neither is usable as a basis without the other.
       captureDeadline = startReviewCaptureDeadline(input.config.reviewCaptureTimeoutMs, input.signal);
-      const captured = await captureRawReviewCheckpointAfterGitLoss(input.cwd, randomUUID(), lostGit.checkpoint,
-        { scope: input.checkpointScope, signal: captureDeadline.signal, reviewCaptureTimeoutMs: input.config.reviewCaptureTimeoutMs });
+      const captureSignal = captureDeadline.signal;
+      const captured = await observeReviewPhase({
+        observation: input.observation, event: "review.capture", reason: "recovery", signal: input.signal,
+        describe: (value) => describeCapture(value, input.signal),
+      }, () => captureRawReviewCheckpointAfterGitLoss(input.cwd, randomUUID(), lostGit.checkpoint,
+        { scope: input.checkpointScope, signal: captureSignal, reviewCaptureTimeoutMs: input.config.reviewCaptureTimeoutMs }));
       if (isCancelledCapture(input.signal, captured)) throw new ReviewRunCancelled();
       if (captured.status === "failed" && captured.reason === "cleanup_unconfirmed") {
         // An independent cleanup failure is not "no replacement was possible".
@@ -3224,9 +3261,12 @@ async function settleReviewEvidence(
     // still produces is released, never published: the staged recovery basis stays
     // private to this run and is never promoted for a run that no longer exists.
     const recover = async (): Promise<Awaited<ReturnType<typeof captureReviewCheckpoint>>> =>
-      await captureReviewCheckpoint(input.cwd, randomUUID(), {
+      await observeReviewPhase({
+        observation: input.observation, event: "review.capture", reason: "recovery", signal: input.signal,
+        describe: (value) => describeCapture(value, input.signal),
+      }, () => captureReviewCheckpoint(input.cwd, randomUUID(), {
         scope: input.checkpointScope, signal: input.signal, reviewCaptureTimeoutMs: input.config.reviewCaptureTimeoutMs,
-      });
+      }));
     // One warning-only release path for BOTH the staged recovery and a late
     // detached one: a refused release never throws into (or behind) a run that is
     // already settled, and it never passes silently either — the bounded cleanup
@@ -3340,6 +3380,7 @@ async function settleReviewEvidence(
         evidence: input.evidence,
         scope: input.checkpointScope,
         warn: input.notify,
+        observation: input.observation,
         onBaselineVerification: input.onBaselineVerification,
         onCheckpointComparison: input.onCheckpointComparison,
       });
@@ -3353,7 +3394,7 @@ async function settleReviewEvidence(
         : await awaitNativeCheckpointSettlement(input.signal, settle, detached);
     }
     return git
-      ? await settleGitReview({ cwd: input.cwd, before: git, exchangeBefore: input.window?.activeExchange?.baseline, config: input.config, signal: input.signal, warn: input.notify })
+      ? await settleGitReview({ cwd: input.cwd, before: git, exchangeBefore: input.window?.activeExchange?.baseline, config: input.config, signal: input.signal, warn: input.notify, observation: input.observation })
       : await settleSnapshotReview(input);
   } catch (error) {
     // #758: a positively proven loss of this window's own Git metadata is not a
@@ -3976,6 +4017,7 @@ async function settleCheckpointReview(input: {
   scope?: ReviewCheckpointScope;
   /** Notice channel for a failed ephemeral release; see {@linkcode releaseEphemeralCheckpoint}. */
   warn?: (message: string) => void | Promise<void>;
+  observation?: ReviewObservation;
   /** Focused-test seam for the read-only verification await; see {@linkcode ReviewRunInput.onBaselineVerification}. */
   onBaselineVerification?: () => void | Promise<void>;
   /** Focused-test seam for the comparison await; see {@linkcode ReviewRunInput.onCheckpointComparison}. */
@@ -4093,8 +4135,11 @@ async function settleCheckpointReview(input: {
     // every other caller relies on these boundaries alone.
     input.signal?.throwIfAborted();
     // #758: keep the after-checkpoint bound to the verified before format.
-    captured = await captureReviewAfterCheckpoint(cwd, randomUUID(), before.descriptor,
-      { ...options, signal: deadline.signal, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs });
+    captured = await observeReviewPhase({
+      observation: input.observation, event: "review.capture", reason: "settlement", signal: input.signal,
+      describe: (value) => describeCapture(value, input.signal),
+    }, () => captureReviewAfterCheckpoint(cwd, randomUUID(), before.descriptor,
+      { ...options, signal: deadline.signal, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs }));
   } finally {
     deadline.dispose();
   }
@@ -4113,17 +4158,23 @@ async function settleCheckpointReview(input: {
     input.warn,
   );
   try {
-    await input.onCheckpointComparison?.();
-    input.signal?.throwIfAborted();
-    const windowResult = await compareCheckpointFormats(cwd, before.descriptor, descriptor, options);
-    if (windowResult.status !== "ok") throw await classifyFailure("comparing window", windowResult, "window_comparison", before.descriptor.kind === "raw" && descriptor.kind === "raw");
-    const windowDelta = checkpointDelta(windowResult.value.changes, config);
-    let exchangeDelta = windowDelta;
-    if (exchange && !sameCheckpoint(exchange.descriptor, before.descriptor)) {
-      const result = await compareCheckpointFormats(cwd, exchange.descriptor, descriptor, options);
-      if (result.status !== "ok") throw await classifyFailure("comparing exchange", result, "exchange_comparison", exchange.descriptor.kind === "raw" && descriptor.kind === "raw");
-      exchangeDelta = checkpointDelta(result.value.changes, config);
-    }
+    const { windowDelta, exchangeDelta } = await observeReviewPhase({
+      observation: input.observation, event: "review.compare", reason: "comparison", signal: input.signal,
+      describe: (value) => describeComparison(value.windowDelta.changes),
+    }, async () => {
+      await input.onCheckpointComparison?.();
+      input.signal?.throwIfAborted();
+      const windowResult = await compareCheckpointFormats(cwd, before.descriptor, descriptor, options);
+      if (windowResult.status !== "ok") throw await classifyFailure("comparing window", windowResult, "window_comparison", before.descriptor.kind === "raw" && descriptor.kind === "raw");
+      const windowDelta = checkpointDelta(windowResult.value.changes, config);
+      let exchangeDelta = windowDelta;
+      if (exchange && !sameCheckpoint(exchange.descriptor, before.descriptor)) {
+        const result = await compareCheckpointFormats(cwd, exchange.descriptor, descriptor, options);
+        if (result.status !== "ok") throw await classifyFailure("comparing exchange", result, "exchange_comparison", exchange.descriptor.kind === "raw" && descriptor.kind === "raw");
+        exchangeDelta = checkpointDelta(result.value.changes, config);
+      }
+      return { windowDelta, exchangeDelta };
+    });
     return {
       evidenceMethod: "snapshot",
       // A raw baseline that replaced a proven Git loss discloses its own
@@ -4217,6 +4268,7 @@ async function settleGitReview(input: {
   signal?: AbortSignal;
   /** Notice channel for a failed ephemeral release; see {@linkcode releaseEphemeralCheckpoint}. */
   warn?: (message: string) => void | Promise<void>;
+  observation?: ReviewObservation;
 }): Promise<SettledBaseline> {
   const { cwd, before, config, signal } = input;
   const options = signal ? { signal } : undefined;
@@ -4236,8 +4288,11 @@ async function settleGitReview(input: {
   }
   // Arm exactly ONE new checkpoint with a unique safe per-generation id. The
   // shared Git after-capture owns the capture deadline and its late cleanup.
-  const armed = await captureReviewAfterCheckpoint(cwd, randomUUID(), { kind: "git", checkpoint: before.descriptor },
-    { ...options, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs });
+  const armed = await observeReviewPhase({
+    observation: input.observation, event: "review.capture", reason: "settlement", signal,
+    describe: (value) => describeCapture(value, signal),
+  }, () => captureReviewAfterCheckpoint(cwd, randomUUID(), { kind: "git", checkpoint: before.descriptor },
+    { ...options, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs }));
   if (armed.status !== "ok") throw settleGitFailure("arming the Git after-checkpoint", armed, signal, "settlement_capture");
   if (armed.value.kind !== "git") throw new Error("review gate: the Git after-capture did not yield a Git checkpoint");
   const afterDescriptor = armed.value.checkpoint;
@@ -4247,37 +4302,43 @@ async function settleGitReview(input: {
     input.warn,
   );
   try {
-    // Frozen-to-frozen window comparison against the single after descriptor.
-    const windowReport = await compareGitCheckpoints(cwd, before.descriptor, afterDescriptor, options ?? {}, true);
-    if (windowReport.status !== "ok") {
-      throw settleGitFailure("comparing the Git review baseline to the frozen after-checkpoint", windowReport, signal, "window_comparison");
-    }
-    // buildGitReviewDelta is a documented fail-closed thrower (invalid limits,
-    // malformed comparison report, duplicate changed path); the catch below
-    // reclaims the freshly armed pin for any such post-arm failure.
-    const windowDelta = buildGitReviewDelta(windowReport.value, {
-      maxFileBytes: config.maxFileBytes,
-      maxSnapshotBytes: config.maxSnapshotBytes,
-      maxPatchBytes: config.maxPatchBytes,
-    });
-
-    // The active exchange is compared against the SAME frozen after descriptor;
-    // when it shares the window baseline the already-computed delta is reused.
-    let exchangeWorkspaceChanges = windowDelta.changes;
-    let exchangePatch: PatchBuildResult | undefined;
-    if (exchangeBaseline && !sameGitDescriptor(exchangeBaseline.descriptor, before.descriptor)) {
-      const exchangeReport = await compareGitCheckpoints(cwd, exchangeBaseline.descriptor, afterDescriptor, options ?? {}, true);
-      if (exchangeReport.status !== "ok") {
-        throw settleGitFailure("comparing the Git exchange baseline to the frozen after-checkpoint", exchangeReport, signal, "exchange_comparison");
+    const { windowDelta, exchangeWorkspaceChanges, exchangePatch } = await observeReviewPhase({
+      observation: input.observation, event: "review.compare", reason: "comparison", signal,
+      describe: (value) => describeComparison(value.windowDelta.changes),
+    }, async () => {
+      // Frozen-to-frozen window comparison against the single after descriptor.
+      const windowReport = await compareGitCheckpoints(cwd, before.descriptor, afterDescriptor, options ?? {}, true);
+      if (windowReport.status !== "ok") {
+        throw settleGitFailure("comparing the Git review baseline to the frozen after-checkpoint", windowReport, signal, "window_comparison");
       }
-      const exchangeDelta = buildGitReviewDelta(exchangeReport.value, {
+      // buildGitReviewDelta is a documented fail-closed thrower (invalid limits,
+      // malformed comparison report, duplicate changed path); the catch below
+      // reclaims the freshly armed pin for any such post-arm failure.
+      const windowDelta = buildGitReviewDelta(windowReport.value, {
         maxFileBytes: config.maxFileBytes,
         maxSnapshotBytes: config.maxSnapshotBytes,
         maxPatchBytes: config.maxPatchBytes,
       });
-      exchangeWorkspaceChanges = exchangeDelta.changes;
-      exchangePatch = exchangeDelta.patch;
-    }
+
+      // The active exchange is compared against the SAME frozen after descriptor;
+      // when it shares the window baseline the already-computed delta is reused.
+      let exchangeWorkspaceChanges = windowDelta.changes;
+      let exchangePatch: PatchBuildResult | undefined;
+      if (exchangeBaseline && !sameGitDescriptor(exchangeBaseline.descriptor, before.descriptor)) {
+        const exchangeReport = await compareGitCheckpoints(cwd, exchangeBaseline.descriptor, afterDescriptor, options ?? {}, true);
+        if (exchangeReport.status !== "ok") {
+          throw settleGitFailure("comparing the Git exchange baseline to the frozen after-checkpoint", exchangeReport, signal, "exchange_comparison");
+        }
+        const exchangeDelta = buildGitReviewDelta(exchangeReport.value, {
+          maxFileBytes: config.maxFileBytes,
+          maxSnapshotBytes: config.maxSnapshotBytes,
+          maxPatchBytes: config.maxPatchBytes,
+        });
+        exchangeWorkspaceChanges = exchangeDelta.changes;
+        exchangePatch = exchangeDelta.patch;
+      }
+      return { windowDelta, exchangeWorkspaceChanges, exchangePatch };
+    });
 
     const reviewedBaseline: GitCheckpointBaseline = {
       kind: "git",
@@ -4333,11 +4394,20 @@ async function settleSnapshotReview(input: ReviewRunInput): Promise<SettledBasel
     || (exchangeBefore && resolve(exchangeBefore.cwd) !== resolve(input.cwd))) {
     throw new Error("review gate: snapshot baseline root mismatch");
   }
-  const after = input.preparedSnapshots?.after ?? await acquireReviewWorkspaceSnapshot(input.cwd, input.config, input.signal, exchangeBefore ?? before);
+  const after = input.preparedSnapshots?.after ?? await observeReviewPhase({
+    observation: input.observation, event: "review.capture", reason: "settlement", signal: input.signal,
+    describe: () => ({ outcome: "succeeded" }),
+  }, () => acquireReviewWorkspaceSnapshot(input.cwd, input.config, input.signal, exchangeBefore ?? before));
   // A prepared pair's own comparison is reused; only a genuinely distinct
   // exchange baseline needs a second comparison against the same after-state.
-  const workspaceChanges = input.preparedSnapshots?.changes ?? compareSnapshots(before, after);
-  const exchangeWorkspaceChanges = exchangeBefore && exchangeBefore !== before ? compareSnapshots(exchangeBefore, after) : workspaceChanges;
+  const { workspaceChanges, exchangeWorkspaceChanges } = await observeReviewPhase({
+    observation: input.observation, event: "review.compare", reason: "comparison", signal: input.signal,
+    describe: (value) => describeComparison(value.workspaceChanges),
+  }, async () => {
+    const workspaceChanges = input.preparedSnapshots?.changes ?? compareSnapshots(before, after);
+    const exchangeWorkspaceChanges = exchangeBefore && exchangeBefore !== before ? compareSnapshots(exchangeBefore, after) : workspaceChanges;
+    return { workspaceChanges, exchangeWorkspaceChanges };
+  });
   return {
     evidenceMethod: "snapshot",
     ...(input.preparedSnapshots?.toolOnlyHistory ? { evidenceCoverageNotice: TOOL_ONLY_HISTORY_NOTICE } : {}),

@@ -25,6 +25,7 @@ import type { ParentReviewHost } from "./parent-checkpoint-ledger";
 import { persistableExecutionAssociations, supersededExecutionRestore, unresolvedExecutionRestoreReferences, type ExecutionRestoreResult } from "./restore-reconciliation";
 import type { ReattachmentBundle } from "./operation-record";
 import type { ManagedNativeEventSink } from "./wake-delivery";
+import type { ApplicationSessionReader } from "./application-log";
 import { deliverSubtaskLaunchNotice, deliverSubtaskNotice, launchNoticeGate, type LaunchNoticeGate, type SubtaskLaunchNotice } from "./launch-notice";
 import { formatHumanSteerNotice } from "./steer-notice";
 import {
@@ -196,6 +197,8 @@ interface ExecutionToolManagerInput {
   notify?: (message: string) => void | Promise<void>;
   /** #682: explicit native owner sink for canonical managed events; Pi hosts never pass it. */
   nativeEventSink?: ManagedNativeEventSink;
+  /** #1309: the owning conversation's ids for application-log correlation only. */
+  applicationSession?: ApplicationSessionReader;
   onAssociationsChanged?: (associations: ExecutionAssociationsSnapshot) => ParentCheckpointSaveResult | Promise<ParentCheckpointSaveResult>;
   onExpandedViewChanged?: (expanded: boolean) => void | Promise<void>;
   /** #306: one-shot consumption at the scheduled group's actual dispatch record. */

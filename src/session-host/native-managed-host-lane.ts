@@ -237,6 +237,8 @@ import type { NativeMcpCallToolResult, NativeMcpToolDescriptor } from "./native-
 import type { NativeWorkerToolPolicyDependencies } from "./native-worker-tool-policy";
 import { createNativeSessionToolDelegate, type NativeSessionToolHostResolver } from "./native-session-tool-delegate";
 import { readPersistedReviewGateSnapshot, type PersistedReviewGateSource } from "./persisted-review-gate-snapshot";
+import { logApplicationEvent, type ApplicationEvent } from "./application-events";
+import type { NativeCodexManagedDeliveryResult } from "./native-codex-managed-delivery";
 import { sessionHostStateDir } from "./roster-store";
 import { SESSION_SPAWN_TOOL_NAME, sessionSpawnToolMetadata } from "./spawn-tool";
 import { SESSION_PEER_TOOL_NAMES, sessionPeersToolMetadata, sessionSendToolMetadata } from "./session-peer-tools";
@@ -667,6 +669,294 @@ function withModelNotice(result: NativeMcpCallToolResult | undefined, notice: st
   }
 }
 
+/* ------------------------------------------------------------------------- *
+ * Operational callback logging (application-events, operational metadata only)
+ * ------------------------------------------------------------------------- */
+
+type ApplicationReason = NonNullable<ApplicationEvent["reason"]>;
+type ApplicationOutcome = NonNullable<ApplicationEvent["outcome"]>;
+type ApplicationKind = NonNullable<ApplicationEvent["kind"]>;
+
+interface CallbackEventDetails {
+  readonly kind?: ApplicationKind;
+  readonly executionId?: string;
+  readonly taskId?: string;
+  readonly count?: number;
+}
+
+interface CallbackAttemptLog {
+  noteWaitMs(ms: number): void;
+  terminal(input: {
+    readonly event: "callback.delivery" | "callback.missed";
+    readonly level: "info" | "warn" | "error";
+    readonly outcome: ApplicationOutcome;
+    readonly reason?: ApplicationReason;
+  }): void;
+  unexpectedFailure(): void;
+}
+
+/** Only fixed metadata from a canonical managed event: never content or diagnostics. */
+function callbackEventDetails(event: ManagedNativeEvent): CallbackEventDetails {
+  try {
+    if (event.customType === "pi-review-subtask-watch") {
+      const executions = Array.isArray(event.executions) ? event.executions : [];
+      const ids = new Set<string>();
+      for (const execution of executions) {
+        const id = execution?.executionId;
+        if (typeof id === "string" && id !== "") ids.add(id);
+      }
+      return {
+        kind: "watch",
+        ...(ids.size === 1 ? { executionId: [...ids][0]! } : {}),
+        count: executions.length,
+      };
+    }
+    if (event.customType === "pi-review-subtask-event") {
+      const kind = event.kind === "completion" || event.kind === "failure" || event.kind === "state" || event.kind === "attention"
+        ? event.kind
+        : undefined;
+      const executionId = typeof event.executionId === "string" && event.executionId !== "" ? event.executionId : undefined;
+      const taskId = typeof event.taskId === "string" && event.taskId !== "" ? event.taskId : undefined;
+      return {
+        ...(kind === undefined ? {} : { kind }),
+        ...(executionId === undefined ? {} : { executionId }),
+        ...(taskId === undefined ? {} : { taskId }),
+      };
+    }
+  } catch {
+    // Malformed metadata is omitted rather than echoed.
+  }
+  return {};
+}
+
+/** Closed provider-code mapping: an unrecognized code becomes a fixed token. */
+function claudeRefusedApplicationReason(reason: string): ApplicationReason {
+  switch (reason.replace(/_/g, "-")) {
+    case "invalid-capability":
+    case "invalid-options":
+    case "invalid-message":
+    case "endpoint-mismatch":
+    case "unexpected-reply":
+      return "invalid";
+    case "unsupported-platform": return "unsupported";
+    case "message-too-large": return "oversized";
+    case "not-current": return "stale";
+    case "endpoint-unavailable": return "unavailable";
+    case "endpoint-unprotected": return "ownership";
+    case "connect-failed": return "transport";
+    case "deadline-exceeded": return "timeout";
+    case "cancelled": return "cancelled";
+    default: return "other";
+  }
+}
+
+/** Closed provider-code mapping for a Claude unknown send outcome. */
+function claudeUnknownApplicationReason(reason: string): ApplicationReason {
+  switch (reason.replace(/_/g, "-")) {
+    case "disconnected": return "disconnected";
+    case "unexpected-reply": return "invalid";
+    case "deadline-exceeded": return "timeout";
+    case "cancelled": return "cancelled";
+    default: return "other";
+  }
+}
+
+/** Closed provider-code mapping for Codex callback causes (precheck, transport, composition). */
+function codexCallbackCodeApplicationReason(code: string): ApplicationReason {
+  switch (code) {
+    case "aborted":
+    case "cancelled":
+      return "cancelled";
+    case "not-current":
+    case "lease-not-current":
+    case "facts-stale":
+    case "target-stale":
+    case "turn-mismatch":
+      return "stale";
+    case "facts-unknown":
+    case "not-deleted":
+      return "incomplete";
+    case "user-stopped":
+      return "interrupted";
+    case "options-invalid":
+    case "endpoint-invalid":
+    case "binding":
+    case "input-invalid":
+    case "composer-invalid":
+    case "malformed-acceptance":
+    case "malformed-error":
+    case "acceptance-turn-mismatch":
+    case "malformed-response":
+    case "identity-mismatch":
+    case "endpoint-unsupported":
+    case "rejected-input":
+      return "invalid";
+    case "lane-untrusted":
+      return "ownership";
+    case "capability-unsupported":
+    case "not-steerable":
+    case "unsupported":
+      return "unsupported";
+    case "readiness-failed":
+      return "not-ready";
+    case "queue-add-not-sent":
+    case "lane-not-sent":
+      return "delivery-failed";
+    case "handshake":
+      return "transport";
+    case "timeout":
+      return "timeout";
+    case "rejected":
+      return "rejected";
+    case "in-flight":
+    case "submission-capacity":
+      return "overload";
+    case "closed":
+    case "closed-after-send":
+      return "disconnected";
+    case "write":
+    case "transport-error":
+      return "transport";
+    case "lane-fault":
+    case "fault":
+    case "error-response":
+    case "unclassified":
+      return "error";
+    case "target-unknown":
+    case "no-active-turn":
+    case "thread-not-found":
+    case "row-absent":
+      return "no-target";
+    case "busy-steer":
+    case "idle-queue":
+    case "idle-race-steer":
+      return "delivery-failed";
+    default:
+      return "other";
+  }
+}
+
+/** Closed mapping for a Codex positive not-delivered result. */
+function codexNotDeliveredApplicationReason(result: NativeCodexManagedDeliveryResult): ApplicationReason {
+  if (result.route === "precheck-declined") return codexCallbackCodeApplicationReason(result.reason);
+  if (result.route === "transport-unavailable") return codexCallbackCodeApplicationReason(result.code);
+  if (result.route !== "composed") return "other";
+  const outcome = result.outcome;
+  if (outcome.route === "declined") return codexCallbackCodeApplicationReason(outcome.reason);
+  if (outcome.route === "busy-steer" || outcome.route === "idle-race-steer") {
+    if (outcome.steer.status === "refused") return codexCallbackCodeApplicationReason(outcome.steer.code);
+    if (outcome.steer.status === "rejected") return codexCallbackCodeApplicationReason(outcome.steer.reason);
+  }
+  if (outcome.route === "idle-queue") {
+    if (outcome.idle.kind === "unsupported") return "unsupported";
+    if (outcome.idle.kind === "rejected-input") return "invalid";
+  }
+  return codexCallbackCodeApplicationReason(outcome.route);
+}
+
+/** Closed mapping for a Codex unknown delivery result. */
+function codexUnknownApplicationReason(result: NativeCodexManagedDeliveryResult): ApplicationReason {
+  if (result.route !== "composed") return "other";
+  const outcome = result.outcome;
+  if (outcome.route === "fault") return "error";
+  if (outcome.route === "busy-steer" || outcome.route === "idle-race-steer") {
+    if (outcome.steer.status === "uncertain") return codexCallbackCodeApplicationReason(outcome.steer.reason);
+    if (outcome.steer.status === "rejected") return codexCallbackCodeApplicationReason(outcome.steer.reason);
+    if (outcome.steer.status === "refused") return codexCallbackCodeApplicationReason(outcome.steer.code);
+  }
+  if (outcome.route === "idle-queue") {
+    if (outcome.idle.kind === "uncertain") return codexCallbackCodeApplicationReason(outcome.idle.reason);
+    if (outcome.idle.kind === "unsupported") return "unsupported";
+    if (outcome.idle.kind === "rejected-input") return "invalid";
+  }
+  if (outcome.route === "duplicate") return "other";
+  return codexCallbackCodeApplicationReason(outcome.route);
+}
+
+/** Closed mapping for the manager's missing-sender diagnostic label. */
+function applicationSenderLossReason(reason: string): ApplicationReason {
+  if (reason.startsWith("dropped-")) return "lost";
+  switch (reason) {
+    case "no-sender":
+    case "unbound":
+    case "binding-pending":
+      return "sender-unavailable";
+    case "sender-replaced":
+      return "replaced";
+    case "run-not-current":
+    case "run-revoked":
+      return "stale";
+    case "conversation-changed":
+      return "session-changed";
+    case "conversation-not-live":
+      return "disconnected";
+    case "inbox-revoked":
+    case "lane-revoked":
+    case "backend-not-live":
+    case "root-withdrawn":
+      return "lost";
+    case "row-unknown":
+    case "no-run":
+    case "no-lane":
+    case "no-inbox":
+      return "no-target";
+    case "callback-disabled":
+      return "disabled";
+    case "not-owned-codex":
+      return "unsupported";
+    case "version-unverified":
+      return "not-ready";
+    default:
+      return "sender-unavailable";
+  }
+}
+
+/** Closed mapping for a health report reason (already sanitized by the tracker). */
+function callbackHealthReasonApplicationReason(reason: string): ApplicationReason {
+  if (reason.startsWith("inbox-refused-")) return claudeRefusedApplicationReason(reason.slice("inbox-refused-".length));
+  if (reason.startsWith("not-delivered-")) return codexCallbackCodeApplicationReason(reason.slice("not-delivered-".length));
+  return applicationSenderLossReason(reason);
+}
+
+/** Start one callback attempt: emits one callback.attempt and returns its one terminal logger. */
+function beginCallbackAttempt(
+  backend: "claude" | "codex",
+  rowId: string,
+  conversationId: string,
+  event: ManagedNativeEvent,
+): CallbackAttemptLog {
+  const correlationId = randomUUID();
+  const startedAt = performance.now();
+  const details = callbackEventDetails(event);
+  const base = { backend, sessionId: rowId, conversationId, correlationId, ...details };
+  logApplicationEvent({ ...base, event: "callback.attempt", level: "info", outcome: "started" });
+  let settled = false;
+  let waitMs: number | undefined;
+  const terminal: CallbackAttemptLog["terminal"] = (input) => {
+    if (settled) return;
+    settled = true;
+    const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+    logApplicationEvent({
+      ...base,
+      event: input.event,
+      level: input.level,
+      outcome: input.outcome,
+      ...(input.reason === undefined ? {} : { reason: input.reason }),
+      ...(waitMs === undefined ? {} : { waitMs }),
+      durationMs,
+    });
+  };
+  return {
+    noteWaitMs: (ms: number): void => {
+      if (waitMs === undefined && Number.isFinite(ms) && ms >= 0) waitMs = Math.round(ms);
+    },
+    terminal,
+    unexpectedFailure: (): void => {
+      terminal({ event: "callback.missed", level: "warn", outcome: "failed", reason: "error" });
+    },
+  };
+}
+
 /**
  * Platforms whose native MCP launch preparation can arm the relay. Windows
  * arms through the same staging (the existing permission policy and the
@@ -1051,11 +1341,52 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     backend: NativeMcpLaneContext["backend"],
     rowId: string,
     slotId: string,
-  ): NativeCallbackDeliveryHealth => createNativeCallbackDeliveryHealth({
-    report: (report) => {
-      onCallbackDelivery?.(Object.freeze({ backend, rowId, slotId, report }));
-    },
-  });
+    conversationId: string,
+  ): NativeCallbackDeliveryHealth => {
+    const recoveryCorrelations = new Map<number, string>();
+    return createNativeCallbackDeliveryHealth({
+      report: (report) => {
+        try {
+          if (report.kind === "degraded") {
+            const correlationId = randomUUID();
+            recoveryCorrelations.set(report.since, correlationId);
+            logApplicationEvent({
+              event: "callback.recovery",
+              level: "warn",
+              backend,
+              sessionId: rowId,
+              conversationId,
+              correlationId,
+              previous: "connected",
+              current: "disconnected",
+              outcome: "disconnected",
+              reason: callbackHealthReasonApplicationReason(report.reason),
+            });
+          } else if (report.kind === "restored") {
+            const correlationId = recoveryCorrelations.get(report.since) ?? randomUUID();
+            recoveryCorrelations.delete(report.since);
+            logApplicationEvent({
+              event: "callback.recovery",
+              level: "info",
+              backend,
+              sessionId: rowId,
+              conversationId,
+              correlationId,
+              previous: "disconnected",
+              current: "connected",
+              outcome: "recovered",
+              reason: "recovery",
+              durationMs: Math.max(0, report.until - report.since),
+              missed: report.undelivered,
+            });
+          }
+        } catch {
+          // Operational diagnostics never affect health reporting or delivery.
+        }
+        onCallbackDelivery?.(Object.freeze({ backend, rowId, slotId, report }));
+      },
+    });
+  };
 
   /**
    * One Claude hold's run-bound sink (see the module note). Every target fact is
@@ -1073,11 +1404,16 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     conversationId: string,
   ): RunDelivery => {
     let tail: Promise<unknown> = Promise.resolve();
-    const health = healthFor("claude", rowId, slotId);
+    const health = healthFor("claude", rowId, slotId, conversationId);
     const loss = (): NativeCallbackSenderLoss => senderLoss(inbox, rowId, "no-sender");
-    const deliver = async (event: ManagedNativeEvent, receipt: ReturnType<ManagedReviewContinuations["expect"]>): Promise<void> => {
+    const deliver = async (
+      event: ManagedNativeEvent,
+      receipt: ReturnType<ManagedReviewContinuations["expect"]>,
+      log: CallbackAttemptLog,
+    ): Promise<void> => {
       const kind = eventKindOf(event);
       if (!runCurrent(run) || slotOf(rowId) !== slotId) {
+        log.terminal({ event: "callback.missed", level: "warn", outcome: "stale", reason: "stale" });
         health.noteStale({ reason: "run-not-current" }, kind);
         throw new Error("session-host: the Claude run this event belongs to is no longer current; nothing was sent");
       }
@@ -1086,26 +1422,43 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         // A trusted continuity handoff may be mid-flight: hold this event, before
         // any write, for the accessor's bounded wait, then re-prove the exact
         // run, slot, and sender ONCE. Nothing has been attempted yet.
+        const waitStartedAt = performance.now();
         const waited = await awaitHandoff(inbox.waitForSender, rowId, conversationId, run.signal);
+        log.noteWaitMs(performance.now() - waitStartedAt);
         if (!runCurrent(run) || slotOf(rowId) !== slotId) {
+          log.terminal({ event: "callback.missed", level: "warn", outcome: "stale", reason: "stale" });
           health.noteStale({ reason: "run-not-current" }, kind);
           throw new Error("session-host: the Claude run this event belongs to is no longer current; nothing was sent");
         }
         if (waited) sender = currentSender(inbox, rowId, conversationId);
       }
       if (sender === undefined) {
-        health.noteUndelivered(loss(), kind, "absent");
+        const label = loss();
+        log.terminal({
+          event: "callback.missed", level: "warn", outcome: "missed",
+          reason: applicationSenderLossReason(label.reason),
+        });
+        health.noteUndelivered(label, kind, "absent");
         throw new Error("session-host: the Claude run has no current inbox sender for its conversation; nothing was sent");
       }
       // The sender was proved current: record it (never a recovery by itself).
       health.arm();
       const result = await sendClaudeInboxMessage(sender.capability, formatManagedPrompt(event.content), { signal: run.signal });
       if (result.disposition === "refused") {
-        if (runCurrent(run)) health.noteUndelivered({ reason: `inbox-refused-${result.reason}` }, kind, "failed");
+        const refusedReason = claudeRefusedApplicationReason(result.reason);
+        const current = runCurrent(run);
+        log.terminal({
+          event: "callback.missed", level: "warn", outcome: current ? "failed" : "stale", reason: refusedReason,
+        });
+        if (current) health.noteUndelivered({ reason: `inbox-refused-${result.reason}` }, kind, "failed");
         else health.noteStale({ reason: `inbox-refused-${result.reason}` }, kind);
         throw new Error(`session-host: the Claude inbox refused the send (${result.reason}); nothing was sent`);
       }
       if (result.disposition === "unknown") {
+        log.terminal({
+          event: "callback.delivery", level: "warn", outcome: "unknown",
+          reason: claudeUnknownApplicationReason(result.reason),
+        });
         receipt?.uncertain();
         health.noteUncertain({ reason: `inbox-unknown-${result.reason}` }, kind);
         throw new Error(`session-host: the Claude inbox send outcome is unknown (${result.reason}); it is not resent`);
@@ -1113,6 +1466,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       // `sent_unconfirmed`: handed to the endpoint; delivery, placement, and
       // acknowledgment are never claimed. An in-flight send can finish after its
       // sender was withdrawn: only the same sender, still current, restores health.
+      log.terminal({ event: "callback.delivery", level: "info", outcome: "sent" });
       if (runCurrent(run) && slotOf(rowId) === slotId && currentSender(inbox, rowId, conversationId) === sender) {
         health.noteSent();
       }
@@ -1120,7 +1474,9 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
         const receipt = ManagedReviewContinuations.forRun(run)?.expect(event);
-        const attempt = tail.then(() => deliver(event, receipt)).catch(error => {
+        const log = beginCallbackAttempt("claude", rowId, conversationId, event);
+        const attempt = tail.then(() => deliver(event, receipt, log)).catch(error => {
+          log.unexpectedFailure();
           receipt?.failed();
           throw error;
         });
@@ -1150,26 +1506,39 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   ): RunDelivery => {
     let tail: Promise<unknown> = Promise.resolve();
     let pinned: NativeCodexCallbackSender | undefined;
-    const health = healthFor("codex", rowId, slotId);
+    const health = healthFor("codex", rowId, slotId, conversationId);
     const loss = (): NativeCallbackSenderLoss => senderLoss(callback, rowId, "no-sender");
-    const deliver = async (event: ManagedNativeEvent, receipt: ReturnType<ManagedReviewContinuations["expect"]>): Promise<void> => {
+    const deliver = async (
+      event: ManagedNativeEvent,
+      receipt: ReturnType<ManagedReviewContinuations["expect"]>,
+      log: CallbackAttemptLog,
+    ): Promise<void> => {
       if (event.customType !== "pi-review-subtask-event" && event.customType !== "pi-review-subtask-watch") {
+        log.terminal({ event: "callback.missed", level: "warn", outcome: "failed", reason: "invalid" });
         throw new Error("session-host: a Codex run receives canonical managed events only; nothing was sent");
       }
       const kind = eventKindOf(event);
       if (!runCurrent(run) || slotOf(rowId) !== slotId) {
+        log.terminal({ event: "callback.missed", level: "warn", outcome: "stale", reason: "stale" });
         health.noteStale({ reason: "run-not-current" }, kind);
         throw new Error("session-host: the Codex run this event belongs to is no longer current; nothing was sent");
       }
       let sender = currentCodexSender(callback, rowId, conversationId);
       if (sender === undefined && callback.waitForSender !== undefined) {
+        const waitStartedAt = performance.now();
         const waited = await awaitHandoff(callback.waitForSender, rowId, conversationId, run.signal);
+        log.noteWaitMs(performance.now() - waitStartedAt);
         if (waited && runCurrent(run) && slotOf(rowId) === slotId) {
           sender = currentCodexSender(callback, rowId, conversationId);
         }
       }
       if (sender === undefined || (pinned !== undefined && sender !== pinned)) {
-        health.noteUndelivered(sender === undefined ? loss() : { reason: "sender-replaced" }, kind, "absent");
+        const label = sender === undefined ? loss() : { reason: "sender-replaced" };
+        log.terminal({
+          event: "callback.missed", level: "warn", outcome: "missed",
+          reason: sender === undefined ? applicationSenderLossReason(label.reason) : "replaced",
+        });
+        health.noteUndelivered(label, kind, "absent");
         throw new Error("session-host: the Codex run has no current verified callback sender for its root thread; nothing was sent");
       }
       pinned = sender;
@@ -1186,11 +1555,20 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
           : result.route === "transport-unavailable"
             ? result.code
             : result.outcome.route === "declined" ? result.outcome.reason : result.outcome.route;
-        if (runCurrent(run)) health.noteUndelivered({ reason: `not-delivered-${String(reason)}` }, kind, "failed");
+        const current = runCurrent(run);
+        log.terminal({
+          event: "callback.missed", level: "warn", outcome: current ? "failed" : "stale",
+          reason: codexNotDeliveredApplicationReason(result),
+        });
+        if (current) health.noteUndelivered({ reason: `not-delivered-${String(reason)}` }, kind, "failed");
         else health.noteStale({ reason: `not-delivered-${String(reason)}` }, kind);
         throw new Error(`session-host: the Codex callback was not delivered (${reason}); nothing is pending`);
       }
       if (result.delivery === "unknown") {
+        log.terminal({
+          event: "callback.delivery", level: "warn", outcome: "unknown",
+          reason: codexUnknownApplicationReason(result),
+        });
         receipt?.uncertain();
         health.noteUncertain({ reason: "delivery-unknown" }, kind);
         throw new Error("session-host: the Codex callback outcome is unknown; it is not resent");
@@ -1198,6 +1576,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       // `sent-unconfirmed` (an accepted steer) or `turn-started` (our queued row
       // started a turn): never a read receipt, placement, or acknowledgment. A
       // reply for a withdrawn sender cannot restore this hold's channel.
+      log.terminal({ event: "callback.delivery", level: "info", outcome: "sent" });
       if (result.route === "composed" && result.outcome.route === "idle-queue" && result.outcome.idle.kind === "started") {
         receipt?.placed(result.outcome.idle.turnId);
       }
@@ -1208,7 +1587,9 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
         const receipt = ManagedReviewContinuations.forRun(run)?.expect(event);
-        const attempt = tail.then(() => deliver(event, receipt)).catch(error => {
+        const log = beginCallbackAttempt("codex", rowId, conversationId, event);
+        const attempt = tail.then(() => deliver(event, receipt, log)).catch(error => {
+          log.unexpectedFailure();
           receipt?.failed();
           throw error;
         });
@@ -1250,6 +1631,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       run,
       // The owner keys its durable associations by this id: the roster slot.
       identity: { rowId: slotId, backend, workspace, conversationId },
+      instanceId: rowId,
       settings,
       pi,
       ...(scopedModels === undefined ? {} : { scopedModels }),

@@ -6,6 +6,7 @@ import { deliverReviewTransmission, hasReviewDeliveryReceipt, type ReviewTransmi
 import { continueCappedCorrection, pendingCapSequence, rememberUserRequest, type ReviewGateState } from "../state";
 import type { ReviewGateConfig } from "../config";
 import { boundDeliveryDiagnostic, sendNoticeWhileSessionActive } from "./diagnostics";
+import type { PromptTiming } from "./prompt-timing";
 
 export function queueAutomaticTransmission(state: ReviewGateState, invocationDir: string,
   action: ReviewTransmissionAction, message: string, reviewContext?: PendingModelDelivery["reviewContext"]): PendingModelDelivery {
@@ -189,6 +190,7 @@ export async function releaseQueuedUserInputs(
   isSessionActive: () => boolean,
   persist: () => void | Promise<void>,
   config?: ReviewGateConfig,
+  prompts?: Pick<PromptTiming, "released">,
 ): Promise<void> {
   state.reviewInProgress = false;
   // Queue delivery changes metadata, not the lifetime of an in-flight review.
@@ -220,7 +222,17 @@ export async function releaseQueuedUserInputs(
       const delivered = await dispatchModelDelivery({
         delivery,
         persist,
-        deliver: () => isSessionActive() ? sendFollowUp(pi, delivery.message) : Promise.resolve(false),
+        deliver: async () => {
+          if (!isSessionActive()) return false;
+          try {
+            const sent = await sendFollowUp(pi, delivery.message);
+            prompts?.released(delivery, sent ? "sent" : "failed");
+            return sent;
+          } catch (error) {
+            prompts?.released(delivery, "failed");
+            throw error;
+          }
+        },
       });
       if (!delivered) return;
       const index = state.queuedUserInputsDuringReview.indexOf(delivery.message);

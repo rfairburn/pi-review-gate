@@ -17,6 +17,9 @@
  * authoritative group/task record, and pass live read projections in instead
  * of snapshots.
  */
+import { randomUUID } from "node:crypto";
+import { logApplicationEvent, type ApplicationEvent } from "../session-host/application-events";
+import type { ApplicationReason, ApplicationSession } from "./application-log";
 import {
   buildWakeFailureDiagnostic,
   capNotificationText,
@@ -92,6 +95,8 @@ export interface WakeDeliveryEnv {
   notify?(message: string): void | Promise<void>;
   /** #682: the explicit native owner sink, read at each send (see ManagedNativeEventSink). */
   nativeEventSink?(): ManagedNativeEventSink | undefined;
+  /** #1309: application-log correlation ids of the owning conversation. */
+  applicationSession?(): ApplicationSession | undefined;
   faults?(): Pick<BackgroundFaultHooks, "wake"> | undefined;
   /** The group record that owns a task (by reference; the controller's map). */
   groupOf(taskId: string): BackgroundExecutionGroup | undefined;
@@ -102,13 +107,29 @@ export interface WakeDeliveryEnv {
 }
 
 /**
+ * #1309: one Pi callback, or one watched execution of a checkpoint, in the
+ * application log. Only Pi delivery is logged here: the host lane that owns a
+ * native sink reports that transport's attempts and results itself.
+ */
+interface CallbackTrace {
+  readonly session: ApplicationSession | undefined;
+  readonly correlationId: string;
+  readonly kind: SubtaskWakeKind | "watch";
+  readonly executionId: string | undefined;
+  readonly taskId?: string;
+  readonly state?: BackgroundTaskState;
+  readonly raisedAt: number;
+  /** Set immediately before the one transport call. */
+  sentAt?: number;
+}
+
+/**
  * #1214: one actionable outcome handed to Pi and not yet proved processed.
  * Pi's `sendMessage` returns void and the payload carries no receipt id, so the
  * message's own identity fields and exact content are what an injected custom
  * message is matched on.
  */
-interface ReviewWakeReceipt {
-  readonly executionId: string | undefined;
+interface ReviewWakeReceipt extends CallbackTrace {
   readonly revision: number | undefined;
   readonly taskId: string;
   readonly state: BackgroundTaskState;
@@ -164,7 +185,10 @@ export class WakeDelivery {
       && candidate.executionId === details.executionId
       && candidate.state === details.state
       && candidate.content === message.content);
-    if (receipt) receipt.injected = true;
+    if (!receipt) return;
+    receipt.injected = true;
+    // The only proof of delivery: Pi put this exact message in the transcript.
+    this.logCallback(receipt, "callback.delivery", "delivered", { waitMs: Date.now() - receipt.sentAt! });
   }
 
   /**
@@ -182,9 +206,12 @@ export class WakeDelivery {
       if (!isRecord(details) || details.action !== "inspect" || !Array.isArray(details.tasks)
         || typeof details.revision !== "number" || !Number.isSafeInteger(details.revision)) return;
       for (const receipt of this.reviewWakes) {
-        if (receipt.executionId !== undefined && receipt.executionId === details.executionId
+        if (!receipt.injected && receipt.executionId !== undefined && receipt.executionId === details.executionId
           && receipt.revision !== undefined && details.revision >= receipt.revision
-          && details.tasks.some(task => isRecord(task) && task.taskId === receipt.taskId)) receipt.injected = true;
+          && details.tasks.some(task => isRecord(task) && task.taskId === receipt.taskId)) {
+          receipt.injected = true;
+          this.logCallback(receipt, "callback.recovery", "recovered", { reason: "snapshot" });
+        }
       }
       return;
     }
@@ -195,7 +222,10 @@ export class WakeDelivery {
   }
 
   /** #1214: drop every receipt when the owning Pi session changes. */
-  clearReviewWakes(): void {
+  clearReviewWakes(reason: ApplicationReason = "session-changed"): void {
+    for (const receipt of this.reviewWakes) {
+      if (!receipt.injected) this.logCallback(receipt, "callback.missed", "unknown", { reason, level: "warn" });
+    }
     this.reviewWakes = [];
   }
 
@@ -229,7 +259,7 @@ export class WakeDelivery {
   /** Arm a one-shot watch checkpoint subscription for an inspected execution.
    * The controller has already resolved the admission identity/active checks. */
   armWatch(executionId: string, afterMs: number): BackgroundWatchSubscription {
-    const replaced = this.cancelWatch(executionId);
+    const replaced = this.cancelWatch(executionId, "replaced");
     const armedAt = new Date().toISOString();
     const subscription: BackgroundWatchSubscription = {
       executionId,
@@ -241,21 +271,25 @@ export class WakeDelivery {
     const timer = setTimeout(() => this.queueWatchDelivery(executionId, subscription), afterMs);
     timer.unref?.();
     this.watches.set(executionId, { timer, subscription });
+    this.logWatch(executionId, "callback.attempt", "deferred", "watch");
     return subscription;
   }
 
-  cancelWatch(executionId: string): boolean {
+  cancelWatch(executionId: string, reason: ApplicationReason): boolean {
     const current = this.watches.get(executionId);
+    if (current || this.pendingWatchInspections.some((inspection) => inspection.executionId === executionId)) {
+      this.logWatch(executionId, "callback.missed", "cancelled", reason);
+    }
     if (current) clearTimeout(current.timer);
     this.watches.delete(executionId);
     this.pendingWatchInspections = this.pendingWatchInspections.filter((inspection) => inspection.executionId !== executionId);
     return current !== undefined;
   }
 
-  clearWatches(): void {
-    for (const watch of this.watches.values()) clearTimeout(watch.timer);
-    this.watches.clear();
-    this.pendingWatchInspections = [];
+  clearWatches(reason: ApplicationReason = "session-changed"): void {
+    for (const executionId of new Set([...this.watches.keys(), ...this.pendingWatchInspections.map((inspection) => inspection.executionId)])) {
+      this.cancelWatch(executionId, reason);
+    }
     if (this.watchDeliveryTimer) clearTimeout(this.watchDeliveryTimer);
     this.watchDeliveryTimer = undefined;
   }
@@ -268,9 +302,13 @@ export class WakeDelivery {
     try {
       inspection = this.env.inspect(executionId);
     } catch {
+      this.logWatch(executionId, "callback.missed", "failed", "missing");
       return;
     }
-    if (inspection.activeCount === 0) return;
+    if (inspection.activeCount === 0) {
+      this.logWatch(executionId, "callback.missed", "skipped", "superseded");
+      return;
+    }
     this.pendingWatchInspections.push(inspection);
     if (this.watchDeliveryTimer) return;
     this.watchDeliveryTimer = setTimeout(() => {
@@ -298,6 +336,9 @@ export class WakeDelivery {
       await this.env.notify?.(content);
       return;
     }
+    const correlationId = randomUUID();
+    const traces = inspections.map((inspection) => this.trace("watch", inspection.executionId, correlationId));
+    this.logAttempts(traces);
     try {
       pi.sendMessage({
         customType: "pi-review-subtask-watch",
@@ -305,7 +346,9 @@ export class WakeDelivery {
         display: true,
         details: { executions: inspections },
       }, watchCheckpointDelivery());
+      this.logSettled(traces, "sent");
     } catch (error) {
+      this.logSettled(traces, "failed", "delivery-failed");
       await this.env.notify?.(`review gate: subtask watch notification could not be delivered: ${messageOf(error)}`);
     }
   }
@@ -326,7 +369,18 @@ export class WakeDelivery {
   ): void {
     if (!isActionableWakeKind(kind)) return;
     const owner = eventSnapshot?.group ?? this.env.groupOf(task.taskId);
-    if (owner) this.cancelWatch(owner.executionId);
+    if (owner) this.cancelWatch(owner.executionId, "superseded");
+  }
+
+  /** The caller reports this outcome another way: housekeeping, no delivery. */
+  suppressWake(
+    task: BackgroundTaskRecord,
+    kind: SubtaskWakeKind,
+    eventSnapshot: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
+    reason: ApplicationReason,
+  ): void {
+    this.retireWakeWatch(task, kind, eventSnapshot);
+    this.logCallback(this.trace(kind, eventSnapshot.group.executionId, randomUUID(), eventSnapshot.task), "callback.attempt", "skipped", { reason });
   }
 
   /** True while the live owner still holds this exact task, running, at the
@@ -347,6 +401,28 @@ export class WakeDelivery {
     content: string,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
   ): Promise<void> {
+    const trace = this.trace(
+      kind,
+      (eventSnapshot?.group ?? this.env.groupOf(task.taskId))?.executionId,
+      randomUUID(),
+      eventSnapshot?.task ?? task,
+    );
+    try {
+      await this.deliverWake(task, kind, content, eventSnapshot, trace);
+    } catch (error) {
+      // Failed before any transport was called; a transport logs its own result.
+      if (trace.sentAt === undefined) this.logCallback(trace, "callback.missed", "failed", { reason: "error", level: "warn" });
+      throw error;
+    }
+  }
+
+  private async deliverWake(
+    task: BackgroundTaskRecord,
+    kind: SubtaskWakeKind,
+    content: string,
+    eventSnapshot: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord } | undefined,
+    trace: CallbackTrace,
+  ): Promise<void> {
     const env = this.env;
     await env.faults?.()?.wake?.({ taskId: task.taskId, taskState: task.state, kind });
     // Finding 14: wake eligibility, lanes, and delivery shapes are policy owned
@@ -355,7 +431,10 @@ export class WakeDelivery {
     // delivery.
     this.retireWakeWatch(task, kind, eventSnapshot);
     const mode = subtaskNotificationMode(env.config());
-    if (isQuietSuppressedWake(kind, mode)) return;
+    if (isQuietSuppressedWake(kind, mode)) {
+      this.logCallback(trace, "callback.attempt", "skipped", { reason: "disabled", level: "debug" });
+      return;
+    }
     const lane = notificationLane(kind);
     const owner = env.groupOf(task.taskId);
     const eventOwner = eventSnapshot?.group ?? owner;
@@ -400,7 +479,10 @@ export class WakeDelivery {
     // recheck the LIVE record before either transport: a task that stopped,
     // moved to another owner, or restarted as a new generation meanwhile is
     // never reported as running and blocked.
-    if (kind === "attention" && !this.attentionStillCurrent(eventTask, eventOwner)) return;
+    if (kind === "attention" && !this.attentionStillCurrent(eventTask, eventOwner)) {
+      this.logCallback(trace, "callback.missed", "skipped", { reason: "superseded" });
+      return;
+    }
     const sink = env.nativeEventSink?.();
     if (sink) {
       this.deliverNative(sink, {
@@ -420,10 +502,11 @@ export class WakeDelivery {
       await env.notify?.(deliveredContent);
       return;
     }
+    this.logAttempts([trace]);
     // #1214: record the receipt before sending, because a host may inject the
     // message, and even finish the response, inside the synchronous call.
     const receipt: ReviewWakeReceipt | undefined = isActionableWakeKind(kind)
-      ? { executionId: eventOwner?.executionId, revision: eventOwner?.revision, taskId: eventTask.taskId, state: eventTask.state, content: deliveredContent, injected: false }
+      ? { ...trace, executionId: eventOwner?.executionId, revision: eventOwner?.revision, taskId: eventTask.taskId, state: eventTask.state, content: deliveredContent, injected: false }
       : undefined;
     if (receipt) this.reviewWakes.push(receipt);
     try {
@@ -433,13 +516,57 @@ export class WakeDelivery {
         display: true,
         details: { executionId: eventOwner?.executionId, taskId: eventTask.taskId, state: eventTask.state, diagnostic },
       }, delivery);
+      // Handed to Pi, not proved delivered. A host that already injected it
+      // inside the call has logged the stronger fact.
+      if (!receipt?.injected) this.logSettled([trace], "sent");
     } catch (error) {
+      this.logSettled([trace], receipt?.injected ? "partial" : "failed", "delivery-failed");
       // A send refused before injection queued nothing. One that injected and
       // then threw did reach the transcript, so its receipt still stands.
       if (receipt && !receipt.injected) {
         this.reviewWakes = this.reviewWakes.filter((candidate) => candidate !== receipt);
       }
       await env.notify?.(`review gate: task notification could not be delivered: ${messageOf(error)}`);
+    }
+  }
+
+  private trace(kind: CallbackTrace["kind"], executionId: string | undefined, correlationId: string, task?: BackgroundTaskRecord): CallbackTrace {
+    return {
+      session: this.env.applicationSession?.(), correlationId, kind, executionId,
+      taskId: task?.taskId, state: task?.state, raisedAt: Date.now(),
+    };
+  }
+
+  private logCallback(
+    trace: CallbackTrace,
+    event: ApplicationEvent["event"],
+    outcome: ApplicationEvent["outcome"],
+    extra: Pick<ApplicationEvent, "reason" | "level" | "waitMs" | "durationMs"> = {},
+  ): void {
+    const pi = this.env.pi();
+    if (this.env.nativeEventSink?.() || !isRecord(pi) || typeof pi.sendMessage !== "function") return;
+    logApplicationEvent({
+      ...trace.session, event, outcome, kind: trace.kind, correlationId: trace.correlationId,
+      executionId: trace.executionId, taskId: trace.taskId, current: trace.state, ...extra,
+    });
+  }
+
+  private logWatch(executionId: string, event: ApplicationEvent["event"], outcome: ApplicationEvent["outcome"], reason: ApplicationReason): void {
+    this.logCallback(this.trace("watch", executionId, executionId), event, outcome, { reason });
+  }
+
+  private logAttempts(traces: readonly CallbackTrace[]): void {
+    for (const trace of traces) {
+      trace.sentAt = Date.now();
+      this.logCallback(trace, "callback.attempt", "started", { waitMs: trace.sentAt - trace.raisedAt });
+    }
+  }
+
+  private logSettled(traces: readonly CallbackTrace[], outcome: "sent" | "failed" | "partial", reason?: ApplicationReason): void {
+    for (const trace of traces) {
+      this.logCallback(trace, "callback.delivery", outcome, {
+        reason, durationMs: Date.now() - trace.sentAt!, level: outcome === "sent" ? "info" : "warn",
+      });
     }
   }
 

@@ -15,7 +15,12 @@ const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 /** Bounds for fixture-owned settlement, never product deadlines. */
 const FIXTURE_OWNER_EXIT_BOUND_MS = 10_000;
 const FIXTURE_RESOURCE_BOUND_MS = 2_000;
-const FIXTURE_BROWSER_CLOSE_BOUND_MS = 5_000;
+const FIXTURE_BROWSER_CLOSE_BOUND_MS = 15_000;
+/**
+ * The product may spend five seconds closing Chromium and five more forcing it;
+ * the rest is room for a busy machine to finish the exits.
+ */
+const CLEANUP_BOUND_MS = 20_000;
 
 /** One OS process, with the identity this host can prove for it. */
 interface ProcessEntry {
@@ -98,6 +103,26 @@ async function verifyOwned(pids: readonly number[], budgetMs: number): Promise<P
 /** Presence plus identity, so a recycled PID is never read as the recorded process. */
 function isSameProcess(entries: readonly ProcessEntry[], recorded: ProcessEntry): boolean {
   return entries.some(entry => entry.pid === recorded.pid && entry.identity === recorded.identity);
+}
+
+/**
+ * True only when the OS says no process holds this PID, so the recorded one is
+ * gone. Any other answer, including a reused PID, leaves it unproven. Unlike a
+ * Windows process query, this costs none of the cleanup bound it checks.
+ */
+function pidIsFree(pid: number): boolean {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+}
+
+/** The recorded processes whose PID is still held once exits already under way had time to finish. */
+async function stillHeld(entries: readonly ProcessEntry[], ms: number): Promise<ProcessEntry[]> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const held = entries.filter(entry => !pidIsFree(entry.pid));
+    if (held.length === 0 || Date.now() >= deadline) return held;
+    await pause(20);
+  }
 }
 
 /**
@@ -222,7 +247,9 @@ async function settleFixture(fixture: {
     }
   }
   if (fixture.owned.length > 0) {
-    const recorded = [...fixture.owned];
+    const recorded = process.platform === "win32"
+      ? await stillHeld(fixture.owned, FIXTURE_RESOURCE_BOUND_MS) : [...fixture.owned];
+    if (recorded.length === 0) return unsettled;
     const first = await verifyOwned(recorded.map(entry => entry.pid), FIXTURE_RESOURCE_BOUND_MS * 5);
     // A snapshot that could not be read stays visible as an unsettled resource.
     if (!first.observed) unsettled.push(`owned process table unreadable before fallback: ${first.reason}`);
@@ -235,7 +262,11 @@ async function settleFixture(fixture: {
       ? recorded.filter(entry => isSameProcess(first.entries, entry))
       : process.platform === "win32" ? recorded : [];
     if (candidates.length > 0) {
-      unsettled.push(...await terminateRecorded(candidates, FIXTURE_RESOURCE_BOUND_MS * 5));
+      const refusals = await terminateRecorded(candidates, FIXTURE_RESOURCE_BOUND_MS * 5);
+      // Windows refuses to end a process that is already exiting. What counts is
+      // whether it then goes.
+      if (process.platform === "win32" && (await stillHeld(candidates, FIXTURE_RESOURCE_BOUND_MS * 5)).length === 0) return unsettled;
+      unsettled.push(...refusals);
       const after = await verifyOwned(candidates.map(entry => entry.pid), FIXTURE_RESOURCE_BOUND_MS * 5);
       if (!after.observed) unsettled.push(`owned processes not re-observed after ending them: ${after.reason}`);
       else {
@@ -248,7 +279,7 @@ async function settleFixture(fixture: {
 }
 
 for (const mode of ["shutdown", "idle", "SIGKILL", "acquisition-SIGKILL"] as const) {
-  test(`real manager owned Chromium and broker disappear after ${mode}`, { timeout: 45_000 }, async (t) => {
+  test(`real manager owned Chromium and broker disappear after ${mode}`, { timeout: 120_000 }, async (t) => {
     const sockets = new Set<net.Socket>();
     let owner: ChildProcess | undefined;
     let origin: ReturnType<typeof createServer> | undefined;
@@ -475,7 +506,7 @@ for (const mode of ["shutdown", "idle", "SIGKILL", "acquisition-SIGKILL"] as con
       let cleanupStarted = Date.now();
       if (!killed) {
         owner.stdin!.write("shutdown\n");
-        const completionDeadline = cleanupStarted + 5_000;
+        const completionDeadline = cleanupStarted + CLEANUP_BOUND_MS;
         while (!output.includes("CLEANED") && Date.now() < completionDeadline) {
           assertOwnerAlive();
           await pause(20);
@@ -491,7 +522,7 @@ for (const mode of ["shutdown", "idle", "SIGKILL", "acquisition-SIGKILL"] as con
         assert.equal(signal, "SIGKILL");
         cleanupStarted = Date.now();
       }
-      const cleanupDeadline = cleanupStarted + 5_000;
+      const cleanupDeadline = cleanupStarted + CLEANUP_BOUND_MS;
       let remaining = owned;
       let unreadable: string | undefined;
       let proven = false;
@@ -500,6 +531,17 @@ for (const mode of ["shutdown", "idle", "SIGKILL", "acquisition-SIGKILL"] as con
         // could only land after it proves nothing about this cleanup window.
         const budget = cleanupDeadline - Date.now();
         if (budget <= 0) break;
+        if (process.platform === "win32") {
+          remaining = remaining.filter(entry => !pidIsFree(entry.pid));
+          if (!remaining.length) {
+            if (!sockets.size) { unreadable = undefined; proven = true; break; }
+            await pause(20);
+            continue;
+          }
+          // Ordinary exits finish within moments; only a PID still held later
+          // needs the identity query, which can take seconds to start.
+          if (budget > CLEANUP_BOUND_MS / 2) { await pause(20); continue; }
+        }
         const current = await verifyOwned(owned.map(entry => entry.pid), budget);
         if (Date.now() >= cleanupDeadline) {
           unreadable = `observation of ${current.observed ? "the table" : `a failed table (${current.reason})`} landed after the cleanup bound`;

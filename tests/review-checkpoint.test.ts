@@ -858,7 +858,8 @@ async function git(root: string, ...args: string[]): Promise<{ stdout: string; s
   }
 }
 async function capture(root: string, id: string): Promise<ReviewCheckpointDescriptor> {
-  const result = await captureReviewCheckpoint(root, id, opts());
+  // Room for a busy machine; the limit has its own tests.
+  const result = await captureReviewCheckpoint(root, id, { ...opts(), reviewCaptureTimeoutMs: 60_000 });
   assert.equal(result.status, "ok", JSON.stringify(result));
   return result.value;
 }

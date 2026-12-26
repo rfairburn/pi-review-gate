@@ -1613,7 +1613,8 @@ function hangUntilAborted(options: capture.SnapshotOptions): Promise<never> {
 test("#1200 an in-place launch capture that exceeds its budget never blocks the executor and follows the fallback setting", async (t) => {
   for (const fallback of [false, true]) {
     const f = await fixture(t, { toolOnly: false, fallback });
-    f.input.config.reviewCaptureTimeoutMs = 60;
+    // Long enough that the steps before the capture never use up the budget.
+    f.input.config.reviewCaptureTimeoutMs = 500;
     const original = capture.createWorkspaceSnapshot;
     let captures = 0;
     t.mock.method(capture, "createWorkspaceSnapshot", (cwd: string, options: capture.SnapshotOptions) => {
@@ -1625,8 +1626,8 @@ test("#1200 an in-place launch capture that exceeds its budget never blocks the 
     assert.equal(await readFile(join(f.workspaceRoot, "SCRIPT"), "utf8"), scriptContent, "the executor still ran");
     assert.equal((await f.captured()).length, fallback ? 1 : 0);
     assert.match(f.warnings[0]!, fallback
-      ? /InPlace snapshot-failure fallback .*launch baseline capture failed \(Review checkpoint capture timed out after 60 ms\.\)/
-      : /InPlace review disabled .*launch baseline capture failed \(Review checkpoint capture timed out after 60 ms\.\)/);
+      ? /InPlace snapshot-failure fallback .*launch baseline capture failed \(Review checkpoint capture timed out after 500 ms\.\)/
+      : /InPlace review disabled .*launch baseline capture failed \(Review checkpoint capture timed out after 500 ms\.\)/);
     const basis = JSON.parse(await readFile(join(f.artifactDir, "baseline.json"), "utf8"));
     assert.equal(basis.files, undefined, "no partial baseline is published");
     // Off never retries over unreviewed work; On retries recovery before its review.

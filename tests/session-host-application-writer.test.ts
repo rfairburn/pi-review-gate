@@ -59,12 +59,16 @@ function event(sequence: number): Record<string, unknown> {
 	};
 }
 
+/** Content and rotation cases wait for a busy disk; the default close limit has its own cases. */
+const CLOSE_TIMEOUT_MS = 30_000;
+
 function writer(dir: string, retainedFiles = 3): ApplicationLogWriter {
 	return new ApplicationLogWriter({
 		agentDir: dir,
 		maxFileBytes: SMALL_FILE_BYTES,
 		maxLineBytes: SMALL_LINE_BYTES,
 		retainedFiles,
+		closeTimeoutMs: CLOSE_TIMEOUT_MS,
 		now: () => 0,
 	});
 }
@@ -74,6 +78,7 @@ function roomyWriter(dir: string): ApplicationLogWriter {
 		agentDir: dir,
 		maxFileBytes: APPLICATION_LOG_MAX_FILE_BYTES,
 		maxLineBytes: SMALL_LINE_BYTES,
+		closeTimeoutMs: CLOSE_TIMEOUT_MS,
 		now: () => 0,
 	});
 }

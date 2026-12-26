@@ -2002,6 +2002,8 @@ test("#953 windows saved slot: a cancelled wait stops probing at once and an unp
       const probeSignal = request.signal;
       if (probeSignal === undefined) return interactiveSession(workspace);
       inFlight = probeSignal;
+      // Only once the check is in flight, however long the launcher took to reach it.
+      setImmediate(() => midController.abort());
       return await new Promise<JobOutcome>((_resolve, reject) => {
         const stop = (): void => reject(new Error("synthetic: the row ended the read"));
         if (probeSignal.aborted) stop();
@@ -2010,7 +2012,6 @@ test("#953 windows saved slot: a cancelled wait stops probing at once and an unp
       });
     };
     const midSeam = waitSeam();
-    setTimeout(() => midController.abort(), 20);
     await assert.rejects(
       freshLauncher(midRecorder, mid.store, {}, { windowsClaudeAgentJob: hangingRead, ...midSeam.launcher })(
         "claude", savedRequest(bin, workspace, { claudeRestoreWait: midSeam.wait(midController.signal) })),

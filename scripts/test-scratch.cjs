@@ -241,7 +241,8 @@ function main(argv) {
         retained = true;
         report(`a test fixture refused cleanup; retained invocation root: ${root}`);
       } else if (!preserve) {
-        fs.rmSync(root, { recursive: true, force: false });
+        // Windows can hold an exited child's files a moment longer.
+        fs.rmSync(root, { recursive: true, force: false, maxRetries: 10, retryDelay: 100 });
         if (fs.lstatSync(root, { throwIfNoEntry: false })) {
           retained = true;
           report(`invocation root still exists after removal; retained: ${root}`);

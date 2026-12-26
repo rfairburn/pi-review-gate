@@ -28,7 +28,7 @@ import {
 	TERMINAL_DIAGNOSTICS_MAX_FILE_BYTES,
 	TERMINAL_DIAGNOSTICS_RETAINED_FILES,
 	TERMINAL_DIAGNOSTICS_SCHEMA,
-	TerminalDiagnosticsLog,
+	TerminalDiagnosticsLog as ProductionLog,
 	collectTerminalDiagnosticsIdentity,
 	type TerminalDiagnosticsLogOptions,
 } from "../src/session-host/terminal-diagnostics-log";
@@ -41,6 +41,11 @@ import { TerminalSurface } from "../src/session-host/terminal-surface";
 import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
 
 shareWindowsAclHelper();
+
+/** These cases are about what is written, so a busy disk gets longer than the default close limit. */
+class TerminalDiagnosticsLog extends ProductionLog {
+	constructor(options: TerminalDiagnosticsLogOptions) { super({ closeTimeoutMs: 30_000, ...options }); }
+}
 
 const SCRATCH = join(process.cwd(), "node_modules", ".cache", "session-host-terminal-diagnostics-tests");
 const POSIX = process.platform !== "win32";

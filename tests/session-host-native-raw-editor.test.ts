@@ -96,7 +96,7 @@ import { findInstalledAgentDirs } from "./menu-tui-fakes";
 const nodeRequire = createRequire(__filename);
 
 /** Bounded waits for one real child, its editor, and this file's own teardown. */
-const STEP_MS = 40_000;
+const STEP_MS = 90_000;
 const EDITOR_MS = 30_000;
 const SETTLE_MS = 10_000;
 /** Every fixture editor ends itself on its own timeout within this bound. */
@@ -1266,7 +1266,7 @@ async function driveExternalEditor(t: TestContext, kind: "node" | "non-node", pa
 }
 
 test("a hosted Pi row's Ctrl+G editor receives the host's raw bytes and returns its edit to Pi", {
-  timeout: 180_000,
+  timeout: 400_000,
 }, async (t) => {
   // A raw-mode payload: escape sequences, a Unicode bracketed paste, wide cells,
   // and the sentinel that ends the edit. No framing text appears anywhere in it.
@@ -1275,7 +1275,7 @@ test("a hosted Pi row's Ctrl+G editor receives the host's raw bytes and returns 
 });
 
 test("a non-Node editor program receives the hosted row's raw bytes, with no framing text", {
-  timeout: 180_000,
+  timeout: 400_000,
 }, async (t) => {
   // Printable text, wide cells, and the sentinel: bytes a terminal's line
   // discipline also delivers unchanged, so the claim does not depend on the

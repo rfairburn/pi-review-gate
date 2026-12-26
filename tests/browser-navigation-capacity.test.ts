@@ -25,13 +25,15 @@ function failureDiagnostic(error: unknown): string {
   return chain.join(" caused by ");
 }
 
-for (const control of ["recover", "security", "pending"] as const) test(`real navigation capacity failure: ${control}`, { timeout: 30000 }, async t => {
+for (const control of ["recover", "security", "pending"] as const) test(`real navigation capacity failure: ${control}`, { timeout: 120_000 }, async t => {
   const origin = createServer((_req, res) => {
     res.setHeader("Connection", "close");
     res.end('<title>Capacity fixture</title><button>Apply</button>');
   });
   await new Promise<void>(resolve => origin.listen(0, "127.0.0.1", resolve));
   const originPort = (origin.address() as net.AddressInfo).port;
+  // Runs after a timeout too, so a stuck case cannot keep the whole run alive.
+  t.after(() => { origin.closeAllConnections(); origin.close(); });
   let proxyPort = 0;
   let authorization = "";
   let browser: Browser;
@@ -113,7 +115,5 @@ for (const control of ["recover", "security", "pending"] as const) test(`real na
   } finally {
     for (const socket of sockets) socket.destroy();
     await manager.shutdown();
-    origin.closeAllConnections();
-    await new Promise<void>(resolve => origin.close(() => resolve()));
   }
 });

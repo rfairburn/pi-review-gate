@@ -23,6 +23,8 @@ import { renderSubtaskEventCollapsed, setPiTuiHost } from "../src/message-expans
 import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 const captureModule = require("../src/capture") as typeof import("../src/capture");
+const reviewEvidence = require("../src/review-evidence") as typeof import("../src/review-evidence");
+const waveCommits = require("../src/execution/wave-commits") as typeof import("../src/execution/wave-commits");
 const factory = require("../src/execution/adapters/factory") as typeof import("../src/execution/adapters/factory");
 const exec = promisify(execFile);
 const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.invalid", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.invalid" };
@@ -490,7 +492,7 @@ async function diffRefusal(root: string, tamper?: { ref: string; to: string }, h
   const holdLines = hold
     ? `if [ "$1" = rev-parse ] && [ "$2" = --verify ] && [ -f '${refused}' ] && [ ! -f '${release}' ]; then case "$3" in */review-candidates/*) : > '${held}'; while [ ! -f '${release}' ]; do sleep 0.05; done;; esac; fi\n`
     : "";
-  await writeFile(join(bin, "git"), `#!/bin/sh\n${holdLines}if [ "$1" = diff ] && [ "$2" = --name-only ] && [ "$3" = -z ] && [ "$4" = --no-renames ] && [ -f '${marker}' ]; then ${tamperLine}: > '${refused}'; exec '${process.execPath}' -e "process.stdout.write('x'.repeat(70*1024*1024))"; fi\nexec '${original}' "$@"\n`); await chmod(join(bin, "git"), 0o755);
+  await writeFile(join(bin, "git"), `#!/bin/sh\n${holdLines}if [ "$1" = diff ] && [ "$2" = --raw ] && [ "$3" = -z ] && [ "$4" = --no-renames ] && [ -f '${marker}' ]; then ${tamperLine}: > '${refused}'; exec '${process.execPath}' -e "process.stdout.write('x'.repeat(70*1024*1024))"; fi\nexec '${original}' "$@"\n`); await chmod(join(bin, "git"), 0o755);
   process.env.PATH = `${bin}:${process.env.PATH}`;
   return marker;
 }
@@ -902,7 +904,7 @@ async function diffHang(root: string) {
   const original = (await exec("which", ["git"])).stdout.trim();
   const bin = join(root, "bin"); await mkdir(bin);
   const marker = join(root, "hang-evidence"), pids = join(root, "hung-pids"); await writeFile(marker, "yes");
-  await writeFile(join(bin, "git"), `#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = --name-only ] && [ "$3" = -z ] && [ "$4" = --no-renames ] && [ -f '${marker}' ]; then echo $$ >> '${pids}'; exec '${process.execPath}' -e "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"; fi\nexec '${original}' "$@"\n`);
+  await writeFile(join(bin, "git"), `#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = --raw ] && [ "$3" = -z ] && [ "$4" = --no-renames ] && [ -f '${marker}' ]; then echo $$ >> '${pids}'; exec '${process.execPath}' -e "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"; fi\nexec '${original}' "$@"\n`);
   await chmod(join(bin, "git"), 0o755);
   process.env.PATH = `${bin}:${process.env.PATH}`;
   return { marker, hung: async () => (await readFile(pids, "utf8")).trim().split("\n").map(Number) };
@@ -933,58 +935,322 @@ for (const fallback of [false, true]) {
       }
     } finally { process.env.PATH = oldPath; mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
   });
+}
 
-  test(`#1200 isolated base snapshot expiry never blocks execution and follows fallback ${fallback ? "On" : "Off"}`, async () => {
+/** Expire only the pre-execution snapshot; later acquisitions get a budget a loaded machine cannot exhaust. */
+function expireBaseSnapshot(cfg: ReviewGateConfig): () => number {
+  let captures = 0;
+  cfg.reviewCaptureTimeoutMs = 60;
+  mock.method(captureModule, "createWorkspaceSnapshot", (_cwd: string, options: { signal?: AbortSignal }) => {
+    captures++;
+    return new Promise((_done, reject) => options.signal!.addEventListener("abort", () => { cfg.reviewCaptureTimeoutMs = 60_000; reject(options.signal!.reason); }, { once: true }));
+  });
+  return () => captures;
+}
+const missingBase = /worktree review snapshot from before execution is missing \(worktree_review_snapshot: capture_timeout; Review checkpoint capture timed out after 60 ms\)/;
+
+for (const fallback of [false, true]) {
+  test(`#1286 an expired base snapshot still supplies the exact patch with fallback ${fallback ? "On" : "Off"}`, async () => {
     const f = await fixture();
     try {
-      let captures = 0;
-      mock.method(captureModule, "createWorkspaceSnapshot", (_cwd: string, options: { signal?: AbortSignal }) => {
-        captures++;
-        return new Promise((_done, reject) => options.signal!.addEventListener("abort", () => reject(options.signal!.reason), { once: true }));
+      const cfg = config(f.root), captures = expireBaseSnapshot(cfg);
+      const adapter = installAdapter(async (request, turn) => {
+        if (turn !== 1) return;
+        await observedWrite(request, "EXACT-SCRIPT\n");
+        // No tool observation reports this file; only the commit patch shows it.
+        await writeFile(join(request.cwd, "UNOBSERVED"), "UNOBSERVED-CONTENT\n");
+        await writeFile(join(request.cwd, "IMAGE"), Buffer.from([0, 1, 2, 0, 255]));
       });
-      const adapter = installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "NO-BASE-SCRIPT\n"); });
-      const cfg = config(f.root); cfg.reviewCaptureTimeoutMs = 60;
+      const messages: string[] = [], warnings: string[] = [];
+      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(fallback) }, config: cfg,
+        onUpdate: (update) => { messages.push(update.message); if (update.reviewEvidenceWarning) warnings.push(update.reviewEvidenceWarning.message); } });
+      assert.equal(result.status, "accepted", result.error);
+      assert.equal(captures(), 1, "no workspace snapshot is taken over the executor's work");
+      assert.equal(adapter.turns(), 2);
+      const { reviewOutput } = result.reviewCycles[0]!;
+      assert.equal(reviewOutput.evidenceMethod, "snapshot");
+      assert.match(reviewOutput.evidenceCoverageNotice!, missingBase);
+      const [input] = await proof(f.root);
+      assert.match(input!.patch, /\+EXACT-SCRIPT/); assert.match(input!.patch, /\+UNOBSERVED-CONTENT/);
+      assert.match(input!.request, missingBase);
+      assert.doesNotMatch(input!.request, /Tools only \(snapshot-failure fallback\)\. Snapshot evidence/);
+      const metadata = JSON.parse(await readFile(join(reviewOutput.invocationDir!, "metadata.json"), "utf8"));
+      assert.equal(metadata.exactSnapshotReviewed, false, "the missing snapshot is never certified");
+      assert.deepEqual(metadata.exactChangedPaths, ["IMAGE", "SCRIPT", "UNOBSERVED"]);
+      const files = JSON.parse(await readFile(join(reviewOutput.invocationDir!, "changed-files.json"), "utf8")) as Array<{ path: string; status: string; binary: boolean; reviewRole: string }>;
+      assert.deepEqual(files.map(({ path, status, binary, reviewRole }) => [path, status, binary, reviewRole]), [
+        ["IMAGE", "added", true, "submitted_workspace_change"], ["SCRIPT", "modified", false, "submitted_workspace_change"],
+        ["UNOBSERVED", "added", false, "submitted_workspace_change"],
+      ], "committed changes are submitted changes, never side effects");
+      assert.doesNotMatch(input!.request, /The isolated snapshot contains/);
+      assert.match(result.summary, missingBase, "the final task result names the missing snapshot");
+      assert.deepEqual(warnings, [], "no fallback ran");
+      assert.ok(messages.some((message) => missingBase.test(message)), "progress discloses the missing snapshot");
+      assert.match(adapter.feedback[1]!, missingBase, "the worker is told as well");
+    } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  });
+
+  test(`#1286 an expired base snapshot and an unavailable patch follow fallback ${fallback ? "On" : "Off"}`, async () => {
+    const f = await fixture();
+    try {
+      const cfg = config(f.root), captures = expireBaseSnapshot(cfg);
+      mock.method(waveCommits, "buildCandidateReviewPatch", async () => { throw new waveCommits.CandidateReviewPatchAcquisitionFailure("candidate_changed_paths", "output_limit_exceeded"); });
+      const adapter = installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "NO-PATCH-SCRIPT\n"); });
       const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(fallback) }, config: cfg });
-      assert.equal(captures, 1, "no late base snapshot is taken over the executor's work");
+      assert.equal(captures(), 1);
       assert.ok(result.checkpoint?.verified);
       if (fallback) {
         assert.equal(result.status, "accepted_with_warnings", result.error);
         assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
-        assert.match(result.summary, /Worktree review snapshot acquisition failed \(worktree_review_snapshot: capture_timeout; Review checkpoint capture timed out after 60 ms\)/);
+        assert.match(result.summary, /Candidate review patch acquisition failed \(candidate_changed_paths: output_limit_exceeded\); no exact candidate patch is supplied/);
+        assert.match(result.summary, missingBase);
+        assert.doesNotMatch((await proof(f.root))[0]!.patch, /diff --git/);
       } else {
         assert.equal(result.status, "review_error"); assert.equal(adapter.turns(), 1);
         assert.deepEqual(result.reviewCycles, []); assert.equal(result.acceptedRef, undefined);
-        assert.match(result.error!, /review not run\. The worktree review snapshot could not be acquired \(worktree_review_snapshot: capture_timeout; Review checkpoint capture timed out after 60 ms\) and the snapshot-failure fallback is Off/);
+        assert.match(result.error!, /review not run\. The candidate review patch could not be acquired \(candidate_changed_paths: output_limit_exceeded\) and the snapshot-failure fallback is Off/);
         await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"));
       }
     } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
   });
 }
 
-// Settlement re-captures the worktree after the executor. Off keeps the
-// existing non-landing review_error; On keeps the existing fallback.
+test("#1286 each later round tries the exact patch again after an expired base snapshot", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root), captures = expireBaseSnapshot(cfg); cfg.maxCorrectionCycles = 3;
+    cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REVIEW_NEEDS_CHANGES: "1" };
+    const build = waveCommits.buildCandidateReviewPatch; let attempts = 0;
+    mock.method(waveCommits, "buildCandidateReviewPatch", async (...args: Parameters<typeof build>) => {
+      if (++attempts === 1) throw new waveCommits.CandidateReviewPatchAcquisitionFailure("candidate_review_patch", "capture_timeout");
+      return build(...args);
+    });
+    installAdapter(async (request, turn) => {
+      if (turn <= 3) await observedWrite(request, `ROUND-${turn}\n`);
+      // Unobserved work after the pass changes the tree and must be reviewed.
+      if (turn === 4) await writeFile(join(request.cwd, "LATE"), "LATE-CONTENT\n");
+    });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    assert.deepEqual(result.reviewCycles.map((cycle) => cycle.reviewOutput.evidenceMethod), ["tool-only-fallback", "snapshot", "snapshot", "snapshot"]);
+    assert.equal(attempts, 4); assert.equal(captures(), 1);
+    const inputs = await proof(f.root);
+    assert.doesNotMatch(inputs[0]!.patch, /diff --git/);
+    assert.match(inputs[1]!.patch, /\+ROUND-2/); assert.match(inputs[2]!.patch, /\+ROUND-3/);
+    assert.match(inputs[3]!.patch, /\+LATE-CONTENT/);
+    for (const response of ["0001", "0002"]) {
+      const exchange = await readFile(join(result.reviewCycles[1]!.reviewOutput.bundleDir!, "exchanges", response, "submitted.patch"), "utf8");
+      assert.match(exchange, /own workspace delta was not measured/);
+    }
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#1286 a patch round followed by a fallback round keeps each notice tied to its assessment", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root); expireBaseSnapshot(cfg); cfg.maxCorrectionCycles = 3;
+    cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REVIEW_NEEDS_CHANGES: "1" };
+    const build = waveCommits.buildCandidateReviewPatch; let attempts = 0;
+    mock.method(waveCommits, "buildCandidateReviewPatch", async (...args: Parameters<typeof build>) => {
+      if (++attempts === 2) throw new waveCommits.CandidateReviewPatchAcquisitionFailure("candidate_review_patch", "capture_timeout");
+      return build(...args);
+    });
+    installAdapter(async (request, turn) => { if (turn <= 3) await observedWrite(request, `TIED-${turn}\n`); });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    assert.deepEqual(result.reviewCycles.map((cycle) => cycle.reviewOutput.evidenceMethod), ["snapshot", "tool-only-fallback", "snapshot"]);
+    const second = (await proof(f.root))[1]!;
+    assert.doesNotMatch(second.patch, /diff --git/);
+    assert.match(second.md, /assessment 1 at [^ ]+: The worktree review snapshot from before execution is missing [^\n]*The exact patch [^\n]* is supplied/);
+    assert.match(second.md, /assessment 2 at [^ ]+: [^\n]*no exact candidate patch is supplied/);
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#1286 a truncated patch with a deleted file is disclosed after an expired base snapshot", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root); expireBaseSnapshot(cfg); cfg.maxPatchBytes = 200;
+    installAdapter(async (request, turn) => {
+      if (turn !== 1) return;
+      await rm(join(request.cwd, "SCRIPT"));
+      await writeFile(join(request.cwd, "LONG"), "long line\n".repeat(200));
+    });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    const { reviewOutput } = result.reviewCycles[0]!;
+    assert.match(reviewOutput.evidenceCoverageNotice!, /is supplied, truncated at the configured size limit\./);
+    const [input] = await proof(f.root);
+    assert.ok(Buffer.byteLength(input!.patch) <= 200);
+    const files = JSON.parse(await readFile(join(reviewOutput.invocationDir!, "changed-files.json"), "utf8")) as Array<{ path: string; status: string }>;
+    assert.deepEqual(files.map(({ path, status }) => [path, status]), [["LONG", "added"], ["SCRIPT", "deleted"]], "every changed path is listed although the patch is cut");
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#1286 a moved review alias blocks before the exact patch is built", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root); expireBaseSnapshot(cfg);
+    const pin = waveCommits.pinReviewCycleCandidate, build = mock.method(waveCommits, "buildCandidateReviewPatch");
+    mock.method(waveCommits, "pinReviewCycleCandidate", async (...args: Parameters<typeof pin>) => {
+      const pinned = await pin(...args);
+      await git(f.capture.repositoryPath, "update-ref", waveCommits.reviewCycleAliasRefName(f.capture.waveId, "observed", 1), f.capture.baseCommit);
+      return pinned;
+    });
+    installAdapter(async (request) => { await observedWrite(request, "MOVED-ALIAS\n"); });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "review_error"); assert.equal(result.acceptedRef, undefined);
+    assert.equal(build.mock.callCount(), 0);
+    await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"));
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+/** Expire the chosen workspace snapshots: 1 precedes execution, later ones settle a review. Everything else gets a budget a loaded machine cannot exhaust. */
+function expireSettlement(cfg: ReviewGateConfig, expired: number[], beforeExpiry?: () => Promise<unknown>): () => number {
+  const snapshot = captureModule.createWorkspaceSnapshot, acquire = reviewEvidence.acquireReviewWorkspaceSnapshot; let captures = 0;
+  cfg.reviewCaptureTimeoutMs = 60_000;
+  mock.method(reviewEvidence, "acquireReviewWorkspaceSnapshot", async (...[cwd, config, ...rest]: Parameters<typeof acquire>) => {
+    if (!expired.includes(captures + 1)) return acquire(cwd, config, ...rest);
+    await beforeExpiry?.();
+    return acquire(cwd, { ...config, reviewCaptureTimeoutMs: 60 }, ...rest);
+  });
+  mock.method(captureModule, "createWorkspaceSnapshot", (cwd: string, options: Parameters<typeof snapshot>[1]) => !expired.includes(++captures) ? snapshot(cwd, options)
+    : new Promise((_done, reject) => options.signal!.addEventListener("abort", () => reject(options.signal!.reason), { once: true })));
+  return () => captures;
+}
+const missingSettlement = /worktree review snapshot from after execution is missing \(settlement_capture: capture_timeout; Review checkpoint capture timed out after 60 ms\)/;
+
 for (const fallback of [false, true]) {
-  test(`#1200 isolated settlement snapshot expiry never lands unreviewed work with fallback ${fallback ? "On" : "Off"}`, async () => {
+  test(`#1286 an expired settlement snapshot still supplies the exact patch with fallback ${fallback ? "On" : "Off"}`, async () => {
     const f = await fixture();
     try {
-      const original = captureModule.createWorkspaceSnapshot; let captures = 0;
-      mock.method(captureModule, "createWorkspaceSnapshot", (cwd: string, options: Parameters<typeof original>[1]) => ++captures === 1 ? original(cwd, options)
-        : new Promise((_done, reject) => options.signal!.addEventListener("abort", () => reject(options.signal!.reason), { once: true })));
-      installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "SETTLE-SCRIPT\n"); });
+      const cfg = config(f.root), captures = expireSettlement(cfg, [2]);
+      const adapter = installAdapter(async (request, turn) => {
+        if (turn !== 1) return;
+        await observedWrite(request, "SETTLE-SCRIPT\n");
+        // No tool observation reports this file; only the commit patch shows it.
+        await writeFile(join(request.cwd, "UNOBSERVED"), "UNOBSERVED-CONTENT\n");
+      });
       const messages: string[] = [], warnings: string[] = [];
-      const cfg = config(f.root); cfg.reviewCaptureTimeoutMs = 1_000;
-      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(fallback) }, config: cfg, onUpdate: (update) => { messages.push(update.message); if (update.reviewEvidenceWarning) warnings.push(update.reviewEvidenceWarning.message); } });
+      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(fallback) }, config: cfg,
+        onUpdate: (update) => { messages.push(update.message); if (update.reviewEvidenceWarning) warnings.push(update.reviewEvidenceWarning.message); } });
+      assert.equal(result.status, "accepted", result.error);
+      assert.equal(captures(), 2);
+      const { reviewOutput } = result.reviewCycles[0]!;
+      assert.equal(reviewOutput.evidenceMethod, "snapshot");
+      assert.match(reviewOutput.evidenceCoverageNotice!, missingSettlement);
+      const [input] = await proof(f.root);
+      assert.match(input!.patch, /\+SETTLE-SCRIPT/); assert.match(input!.patch, /\+UNOBSERVED-CONTENT/);
+      assert.match(input!.request, missingSettlement);
+      assert.match(input!.request, /No workspace snapshot from after execution exists/);
+      assert.doesNotMatch(input!.request, /The isolated snapshot contains/);
+      const metadata = JSON.parse(await readFile(join(reviewOutput.invocationDir!, "metadata.json"), "utf8"));
+      assert.equal(metadata.exactSnapshotReviewed, false, "the missing snapshot is never certified");
+      const files = JSON.parse(await readFile(join(reviewOutput.invocationDir!, "changed-files.json"), "utf8")) as Array<{ path: string; status: string; reviewRole: string }>;
+      assert.deepEqual(files.map(({ path, status, reviewRole }) => [path, status, reviewRole]), [
+        ["SCRIPT", "modified", "submitted_workspace_change"], ["UNOBSERVED", "added", "submitted_workspace_change"],
+      ]);
+      assert.deepEqual(warnings, [], "no fallback ran");
+      assert.ok(messages.some((message) => missingSettlement.test(message)), "progress discloses the missing snapshot");
+      assert.match(result.summary, missingSettlement, "the final task result names the missing snapshot");
+      assert.match(adapter.feedback[1]!, missingSettlement, "the worker is told as well");
+    } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  });
+
+  test(`#1286 a settlement snapshot that fails without expiring follows fallback ${fallback ? "On" : "Off"}`, async () => {
+    const f = await fixture();
+    try {
+      const snapshot = captureModule.createWorkspaceSnapshot; let captures = 0;
+      mock.method(captureModule, "createWorkspaceSnapshot", async (cwd: string, options: Parameters<typeof snapshot>[1]) => {
+        if (++captures === 2) throw new Error("unreadable entry");
+        return snapshot(cwd, options);
+      });
+      installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "FAILED-SCRIPT\n"); });
+      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(fallback) }, config: config(f.root) });
       assert.equal(result.status, fallback ? "accepted_with_warnings" : "review_error", result.error);
-      assert.ok((fallback ? warnings : messages).some((message) => message.includes("settlement_capture: capture_timeout")), "the live warning names the timeout");
-      assert.match(result.summary, /settlement_capture: capture_timeout/, "the settled outcome names the timeout");
-      if (!fallback) {
-        assert.match(result.error!, /settlement_capture: capture_timeout.*timed out after 1000 ms/);
+      assert.match(result.summary, /settlement_capture: snapshot_acquisition_failed/);
+      if (fallback) assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
+      else {
         assert.equal(result.acceptedRef, undefined);
         await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"));
       }
     } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
   });
 }
+
+test("#1286 each round after an expired settlement snapshot captures again", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root), captures = expireSettlement(cfg, [2, 3, 5]); cfg.maxCorrectionCycles = 3;
+    cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REVIEW_NEEDS_CHANGES: "1" };
+    installAdapter(async (request, turn) => { if (turn <= 3) await observedWrite(request, `SETTLE-${turn}\n`);
+      // Unobserved work after the pass changes the tree and must be reviewed.
+      if (turn === 4) await writeFile(join(request.cwd, "LATE"), "LATE-CONTENT\n");
+    });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(false) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    assert.equal(captures(), 5);
+    const outputs = result.reviewCycles.map((cycle) => cycle.reviewOutput);
+    assert.deepEqual(outputs.map((output) => output.evidenceMethod), ["snapshot", "snapshot", "snapshot", "snapshot"]);
+    assert.deepEqual(outputs.map((output) => missingSettlement.test(output.evidenceCoverageNotice ?? "")), [true, true, false, true]);
+    const certified = await Promise.all(outputs.map(async (output) => JSON.parse(await readFile(join(output.invocationDir!, "metadata.json"), "utf8")).exactSnapshotReviewed));
+    assert.deepEqual(certified, [false, false, true, false], "only the round with both snapshots is certified");
+    const inputs = await proof(f.root);
+    inputs.slice(0, 3).forEach((input, index) => assert.match(input.patch, new RegExp(`\\+SETTLE-${index + 1}`)));
+    assert.match(inputs[3]!.patch, /\+LATE-CONTENT/);
+    // The first review has no response of its own, so response N precedes review N + 1.
+    const responses = await Promise.all(["0001", "0002", "0003"].map((response) => readFile(join(outputs[3]!.bundleDir!, "exchanges", response, "submitted.patch"), "utf8")));
+    assert.deepEqual(responses.map((patch) => /own workspace delta was not measured/.test(patch)), [true, true, true],
+      "a response is never credited with earlier work");
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#1286 a response is measured again once the round before it had both snapshots", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root), binaries = mock.method(waveCommits, "listCandidateBinaryPaths"); expireSettlement(cfg, [2]); cfg.maxCorrectionCycles = 3;
+    cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REVIEW_NEEDS_CHANGES: "1" };
+    installAdapter(async (request, turn) => { if (turn <= 3) await observedWrite(request, `MEASURED-${turn}\n`); });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    assert.equal(binaries.mock.callCount(), 1, "rounds with both snapshots run no extra content comparison");
+    const responses = await Promise.all(["0001", "0002"].map((response) => readFile(join(result.reviewCycles[2]!.reviewOutput.bundleDir!, "exchanges", response, "submitted.patch"), "utf8")));
+    assert.match(responses[0]!, /own workspace delta was not measured/);
+    assert.match(responses[1]!, /-MEASURED-2\n\+MEASURED-3/);
+    assert.match(await readFile(join(result.reviewCycles[2]!.reviewOutput.bundleDir!, "exchanges", "0001", "side-effects.patch"), "utf8"), /no captured side-effect changes/,
+      "committed work is not relabelled as a side effect");
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#1286 a failed binary listing is disclosed and never costs the exact patch", async () => {
+  const f = await fixture();
+  try {
+    const list = waveCommits.listCandidateBinaryPaths;
+    const missing = "0".repeat(40), base = f.capture.baseCommit;
+    assert.deepEqual(await list(f.capture.repositoryPath, base, base), new Set());
+    assert.equal(await list(f.capture.repositoryPath, base, missing), undefined, "a Git failure is no answer, not an error");
+    const reason = new Error("stopped");
+    await assert.rejects(list(f.capture.repositoryPath, base, base, { signal: AbortSignal.abort(reason) }), (error) => error === reason);
+    const cfg = config(f.root); expireSettlement(cfg, [2]);
+    mock.method(waveCommits, "listCandidateBinaryPaths", async () => undefined);
+    installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "UNLABELLED\n"); });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(false) }, config: cfg });
+    assert.equal(result.status, "accepted", result.error);
+    assert.match(result.reviewCycles[0]!.reviewOutput.evidenceCoverageNotice!, /Git could not identify binary files, so none are marked as binary/);
+    assert.match((await proof(f.root))[0]!.patch, /\+UNLABELLED/);
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#1286 a review alias moved during an expired settlement snapshot blocks the review", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root);
+    expireSettlement(cfg, [2, 3, 4, 5, 6], () => git(f.capture.repositoryPath, "update-ref", waveCommits.reviewCycleAliasRefName(f.capture.waveId, "observed", 1), f.capture.baseCommit));
+    installAdapter(async (request) => { await observedWrite(request, "MOVED-LATE\n"); });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "review_error"); assert.equal(result.acceptedRef, undefined);
+    await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"));
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
 
 test("#1200 each worker review retry reacquires its patch under a fresh budget", { skip: process.platform === "win32" }, async () => {
   const f = await fixture(); const oldPath = process.env.PATH;
@@ -1023,7 +1289,7 @@ test("#1200 cancellation during a hanging review patch settles cancelled, never 
 function stickDiff(): number[] {
   const kill = ChildProcess.prototype.kill, timeout = globalThis.setTimeout, bounds: number[] = [];
   mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess, signal?: NodeJS.Signals) {
-    return this.spawnargs.includes("--name-only") ? true : kill.call(this, signal);
+    return this.spawnargs.includes("--raw") ? true : kill.call(this, signal);
   });
   mock.method(globalThis, "setTimeout", ((run: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
     if (ms === 30_000 || !run.toString().includes("killedChildUnconfirmed")) return timeout(run, ms, ...args);

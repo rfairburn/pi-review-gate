@@ -1,0 +1,1 @@
+- `BrowserExtract` no longer discards a page it has already read when Chromium takes more than five seconds to close, which can happen on a busy computer. It now allows 20 seconds and still fails if Chromium never closes.

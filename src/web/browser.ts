@@ -43,6 +43,13 @@ export const MIN_USEFUL_RENDER_CHARS = 40;
 export const CLEANUP_DEADLINE_MS = 5_000;
 
 /**
+ * Fail-closed deadline for the final Chromium exit of one render. The page is
+ * already read and its network closed by then, and a busy machine can need
+ * longer than the general deadline to end Chromium's processes.
+ */
+const RENDER_BROWSER_EXIT_DEADLINE_MS = 20_000;
+
+/**
  * Render one public page in an isolated headless Chromium process.
  *
  * Chromium is deliberately launched only for an uncached BrowserExtract URL
@@ -332,11 +339,11 @@ export async function renderWithChromium(url: string, options: NetworkOptions): 
     clearTimeout(timeout);
     options.signal?.removeEventListener("abort", onExternalAbort);
     // Fail-closed, deadline-bounded cleanup: browser and broker shutdown are
-    // attempted together and can never hang the render past the deadline.
+    // attempted together and can never hang the render past their deadlines.
     const cleanup = await Promise.allSettled([
       boundedTeardown(
         browser ? browser.close() : context ? context.close() : Promise.resolve(),
-        CLEANUP_DEADLINE_MS,
+        RENDER_BROWSER_EXIT_DEADLINE_MS,
         "browser shutdown",
       ),
       boundedTeardown(broker.close(), CLEANUP_DEADLINE_MS, "egress broker shutdown"),

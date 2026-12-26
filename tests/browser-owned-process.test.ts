@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import net from "node:net";
+import { createServer } from "node:http";
+import net, { type AddressInfo } from "node:net";
 import test from "node:test";
 import { chromium, type Browser } from "playwright";
+import { renderWithChromium } from "../src/web/browser";
 import { BrowserOwnershipError, installOwnedBrowserClose, ownedBrowserQuiescent, prepareOwnedBrowser } from "../src/web/browser-owned-process";
 import {
   describeWindowsProcessTreeObservation,
@@ -420,4 +422,35 @@ test("an unreadable ownership probe retires nothing, whatever the recorded tree 
     records: [{ pid: 4100, parentPid: 4000, creationTicks: "134405675724366792", command: "" },
       { pid: 4101, parentPid: 4000, creationTicks: "134405675724399999", command: "" }],
   }), [4100], "a live PID with different creation identity is not the recorded process");
+});
+
+test("a page already rendered is still returned when Chromium needs over five seconds to exit", { timeout: 60_000 }, async (t) => {
+  const origin = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end(`<title>Slow exit</title><p>${"useful rendered text ".repeat(5)}</p>`);
+  });
+  await new Promise<void>(resolve => origin.listen(0, "127.0.0.1", resolve));
+  t.after(() => { origin.closeAllConnections(); origin.close(); });
+  const { port } = origin.address() as AddressInfo;
+  const launch = chromium.launch.bind(chromium);
+  let closed = false;
+  t.mock.method(chromium, "launch", async (...args: Parameters<typeof launch>) => {
+    const browser = await launch(...args);
+    const close = browser.close.bind(browser);
+    browser.close = async () => {
+      await new Promise(resolve => setTimeout(resolve, 5_500));
+      await close();
+      closed = true;
+    };
+    return browser;
+  });
+  const page = await renderWithChromium(`http://public.test:${port}/`, {
+    timeoutMs: 30_000,
+    maxBytes: 1_000_000,
+    userAgent: "fixture",
+    resolveHostname: async () => ["93.184.216.34"],
+    brokerDial: () => net.connect({ host: "127.0.0.1", port }),
+  });
+  assert.match(page.text, /useful rendered text/);
+  assert.equal(closed, true, "the page is returned only after Chromium has closed");
 });

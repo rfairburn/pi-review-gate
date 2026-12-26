@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 
 import { GitCheckpointError, fsCodeOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { checkpointRefForWindow, type GitCheckpointRecord } from "./record";
-import { DEFAULT_TIMEOUT_MS, runGit, type GitRunOutput, type GitRunSpec } from "./run-git";
+import { DEFAULT_TIMEOUT_MS, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
 import type { GitCheckpointOptions } from "./types";
 
@@ -285,26 +285,24 @@ export async function verifyGitCheckpointPin(
   const spec: GitRunSpec = { timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS, maxBytes: 1024 * 1024, signal: options.signal };
   try {
     throwIfAborted(spec.signal);
-    let refOut: GitRunOutput;
+    // One process answers both questions, one line each: "<id> commit", or
+    // "<name> missing".
+    let out: GitRunOutput;
     try {
-      refOut = await runGit(gitPath, root, ["rev-parse", "--verify", "--quiet", `${record.ref}^{commit}`], spec);
+      out = await runGitWithInput(gitPath, root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        Buffer.from(`${record.ref}^{commit}\n${record.base}^{commit}\n`), spec, {});
     } catch (error) {
       return resultFromError(error);
     }
-    if (refOut.code !== 0) {
+    const [pinned, base] = (out.code === 0 ? out.stdout.toString("utf8").split(/\r?\n/u) : [])
+      .map((line) => /^([0-9a-f]{40}|[0-9a-f]{64}) commit$/u.exec(line)?.[1]);
+    if (pinned === undefined) {
       return { status: "failed", reason: "pin_ref_missing", detail: `owned pin ref ${record.ref} is gone; the baseline commit may have been pruned` };
     }
-    const pinned = refOut.stdout.toString("utf8").trim();
     if (pinned !== record.base) {
       return { status: "failed", reason: "pin_ref_mismatch", detail: `pin ref ${record.ref} points at ${pinned}, not the recorded base ${record.base}` };
     }
-    let catOut: GitRunOutput;
-    try {
-      catOut = await runGit(gitPath, root, ["cat-file", "-e", `${record.base}^{commit}`], spec);
-    } catch (error) {
-      return resultFromError(error);
-    }
-    if (catOut.code !== 0) {
+    if (base !== record.base) {
       return { status: "failed", reason: "pin_object_missing", detail: `base commit ${record.base} is missing from the object store` };
     }
     return { status: "ok", value: undefined };

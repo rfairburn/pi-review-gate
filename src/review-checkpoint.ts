@@ -2105,10 +2105,16 @@ async function ownedRawLocation(root: string, descriptor: ReviewCheckpointDescri
  * each raw entry before use. */
 export async function loadReviewCheckpoint(root: string, descriptor: ReviewCheckpointDescriptor, options: ReviewCheckpointOptions = {}): Promise<ReviewCheckpointResult<{ kind: "git"; record: GitCheckpointRecord } | { kind: "raw"; entries: GitCheckpointUntrackedEntry[] }>> {
   if (descriptor?.kind === "git") {
-    let checkpointRoot: string;
-    try { checkpointRoot = await gitCheckpointRoot(root); }
-    catch { checkpointRoot = resolve(root); }
-    const result = await loadGitCheckpoint(checkpointRoot, descriptor.checkpoint, gitOptions(options));
+    let dir: string;
+    try { dir = await ensureRoot(root); }
+    catch { dir = resolve(root); }
+    // The loader itself proves which repository it reads and that this is its top
+    // level, so discovery is needed only when the caller named a folder inside it.
+    let result = await loadGitCheckpoint(dir, descriptor.checkpoint, gitOptions(options));
+    if (result.status === "unsupported" && result.reason === "not_repository_root") {
+      const discovered = await gitCheckpointRoot(root).catch(() => dir);
+      if (discovered !== dir) result = await loadGitCheckpoint(discovered, descriptor.checkpoint, gitOptions(options));
+    }
     return result.status === "ok" ? { status: "ok", value: { kind: "git", record: result.value.record } } : result;
   }
   try {

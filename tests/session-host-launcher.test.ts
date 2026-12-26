@@ -2560,11 +2560,11 @@ test("a valid cached runtime is reused without any npm invocation", async (t) =>
 // under an older default must not silently keep that older runtime in use,
 // while an explicit selection of that same older generation keeps reusing its
 // completed discovery and nothing is purged. Keep the historical generations
-// alongside the immediately preceding 1.10.0 default.
+// alongside the immediately preceding 1.11.0 default.
 const STALE_MANAGED_PI_VERSION = "1.3.0";
 const EARLIER_MANAGED_PI_VERSION = "1.5.2";
 const HISTORICAL_MANAGED_PI_VERSION = "1.8.0";
-const PREVIOUS_MANAGED_PI_VERSION = "1.10.0";
+const PREVIOUS_MANAGED_PI_VERSION = "1.11.0";
 
 /**
  * Write exactly the record a previous build's writer produced for its own

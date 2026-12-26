@@ -147,8 +147,9 @@ const STARTUP_WITNESS_MAX_BYTES = 512;
  * the transcript to terminal scrollback before a fullscreen launch. The editor
  * is still spawned with `stdio: "inherit"`, and regular mode still only stops
  * the TUI first.
+ * Pi 1.12.0's external-editor.js is byte-identical to 1.11.0's.
  */
-const AUDITED_PI_VERSIONS: readonly string[] = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0", "1.11.0"];
+const AUDITED_PI_VERSIONS: readonly string[] = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0"];
 
 interface AuditedRuntime {
   /** The installed Pi package root. */

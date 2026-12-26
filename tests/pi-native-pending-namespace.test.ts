@@ -27,8 +27,8 @@ test("native Pi 1.10 codemode waits at the call site and reconciles late extensi
     skipOrFail(t, `pending namespace regression requires the native Pi runtime and scratch candidate: ${problems.join("; ")}`);
     return;
   }
-  if (host?.version !== "1.11.0") {
-    skipOrFail(t, `pending namespace regression requires Pi 1.11.0, got ${host?.version ?? "none"}`);
+  if (host?.version !== "1.12.0") {
+    skipOrFail(t, `pending namespace regression requires Pi 1.12.0, got ${host?.version ?? "none"}`);
     return;
   }
   assert.notEqual(resolve(options.candidateEntry), resolve("dist/src/index.js"), "use a fresh scratch candidate");

@@ -463,9 +463,9 @@ function toolInputOf(payload: NativeCodexTuiRelayRootItemPayload): Record<string
     case "mcpToolCall":
     case "dynamicToolCall": {
       const args = payload.arguments;
-      // #1020: a SessionSend body never leaves this lane as evidence; only the
-      // valid opaque address and a fixed withheld marker are kept. #857: a
-      // SessionSpawn clone request and its destination are likewise withheld.
+      // #1020: keep SessionSend's valid opaque addresses and its message text
+      // after shared redaction; the existing projector omits media and bounds it.
+      // #857: a SessionSpawn clone request and its destination are withheld.
       return args !== undefined && args !== null && typeof args === "object" && !Array.isArray(args)
         ? redactSessionSpawnToolInput(payload.tool,
           redactSessionPeerToolInput(payload.tool, { ...(args as { readonly [key: string]: unknown }) }))
@@ -1604,11 +1604,13 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     privateSpawn: boolean,
   ): { event: NativeCodexProjectedToolEvidence; incomplete: boolean } | undefined {
     const toolName = toolNameOf(payload);
-    const toolInput = toolInputOf(payload);
+    const isResult = envelope.phase === "completed";
+    // SessionSend input is retained on the call side only. Completion payloads
+    // may repeat arguments; do not carry them into a second representation.
+    const toolInput = isResult && isSessionSendToolName(toolName) ? undefined : toolInputOf(payload);
     // The provider's exact item id is the observation identity, so the two
     // phases of one item pair by identity and never by arrival order.
     const observationId = envelope.itemId;
-    const isResult = envelope.phase === "completed";
     let projection: { event: NativeCodexProjectedToolEvidence; incomplete: boolean };
     const projectResult = (result: unknown): typeof projection => this.#project({
       stage: "end",

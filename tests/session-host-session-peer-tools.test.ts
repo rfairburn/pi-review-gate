@@ -49,12 +49,11 @@ import {
   revokeSessionHostSpawnCapability,
   type SessionHostSpawnCapability,
 } from "../src/session-host/spawn-capability";
-import { createEvidenceState, projectObservedToolEvidence, recordToolCallEvidence, recordToolResultEvidence } from "../src/evidence";
+import { MAX_OBSERVED_CONTENT_CHARS, createEvidenceState, projectObservedToolEvidence, recordToolCallEvidence, recordToolResultEvidence } from "../src/evidence";
 import type { NativeMcpLaneContext, NativeMcpLaneRunScope } from "../src/session-host/instances";
 import { createNativeSessionToolDelegate, type NativeSessionToolHostResolver } from "../src/session-host/native-session-tool-delegate";
 import { nativeSessionToolPreProofTools } from "../src/session-host/native-managed-host-lane";
 import {
-  CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE,
   parseClaudeReviewManagedToolName,
   projectClaudeManagedToolInput,
   projectClaudeManagedToolResult,
@@ -618,16 +617,16 @@ describe("native managed lane early metadata", () => {
 
 const SERVER = `pi_review_gate_${"0123456789abcdef".repeat(2)}`;
 
-describe("review evidence never retains a peer message", () => {
+describe("review evidence retains bounded redacted peer input", () => {
 
-  it("projects SessionSend input as its address and a fixed withheld marker, marked incomplete", () => {
+  it("projects SessionSend input with its redacted message and valid addresses", () => {
     assert.deepEqual(parseClaudeReviewManagedToolName(`mcp__${SERVER}__SessionSend`), { serverName: SERVER, tool: "SessionSend" });
     assert.deepEqual(parseClaudeReviewManagedToolName(`mcp__${SERVER}__SessionPeers`), { serverName: SERVER, tool: "SessionPeers" });
     let lost = false;
     const projected = projectClaudeManagedToolInput("SessionSend", { ...SEND }, () => { lost = true; });
-    assert.deepEqual(projected, { hostId: HOST_ID, sessionId: SESSION_ID, message: CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE });
-    assert.equal(lost, true);
-    assert.doesNotMatch(JSON.stringify(projected), /canary/);
+    assert.deepEqual(projected, { hostId: HOST_ID, sessionId: SESSION_ID, message: SECRET_MESSAGE });
+    assert.equal(lost, false);
+    assert.match(JSON.stringify(projected), /canary/);
     let peersLost = false;
     assert.deepEqual(projectClaudeManagedToolInput("SessionPeers", undefined, () => { peersLost = true; }), {});
     assert.equal(peersLost, false);
@@ -664,34 +663,73 @@ describe("review evidence never retains a peer message", () => {
     assert.equal(failed, true);
   });
 
-  it("offers one shared redaction: valid opaque addresses and the fixed marker only", () => {
-    assert.equal(CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE, SESSION_SEND_WITHHELD_MESSAGE, "one marker on every evidence path");
-    const input = { ...SEND };
-    const redacted = { hostId: HOST_ID, sessionId: SESSION_ID, message: SESSION_SEND_WITHHELD_MESSAGE };
+  it("offers one shared redaction: valid opaque addresses and redacted message text", () => {
+    const message = "build 12345 is ready; use C:\\build\\12345; diagnostic password=hunter2-private-value";
+    const redactedMessage = "build 12345 is ready; use C:\\build\\12345; diagnostic password=[REDACTED]";
+    const input = { ...SEND, message };
+    const redacted = { hostId: HOST_ID, sessionId: SESSION_ID, message: redactedMessage };
     assert.deepEqual(redactSessionPeerToolInput(SESSION_SEND_TOOL_NAME, input), redacted);
     assert.deepEqual(redactSessionPeerToolInput(`mcp__${SERVER}__SessionSend`, input), redacted);
-    assert.deepEqual(input, SEND, "the caller's input (the delivered payload) is not mutated");
-    // Extra fields and invalid addresses are dropped, never copied as text.
+    assert.deepEqual(redactSessionPeerToolInput("mcp__foreign__SessionSend", input), {
+      hostId: HOST_ID, sessionId: SESSION_ID, message: SESSION_SEND_WITHHELD_MESSAGE,
+    }, "a foreign same-named tool keeps the prior fail-closed input policy");
+    assert.deepEqual(input, { ...SEND, message }, "the caller's input (the delivered payload) is not mutated");
+    // Extra fields and invalid addresses are dropped without discarding useful message text.
     assert.deepEqual(redactSessionPeerToolInput(SESSION_SEND_TOOL_NAME, {
-      hostId: `private-conversation ${SECRET_MESSAGE}`, sessionId: SECRET_MESSAGE, message: SECRET_MESSAGE, note: SECRET_MESSAGE,
-    }), { message: SESSION_SEND_WITHHELD_MESSAGE });
+      hostId: `private-conversation ${SECRET_MESSAGE}`, sessionId: SECRET_MESSAGE, message, note: SECRET_MESSAGE,
+    }), { message: redactedMessage });
     assert.equal(redactSessionPeerToolInput(SESSION_PEERS_TOOL_NAME, input), input);
     assert.equal(redactSessionPeerToolInput("bash", input), input);
     assert.equal(redactSessionPeerToolInput(SESSION_SEND_TOOL_NAME, undefined), undefined);
   });
 
-  it("a failed Claude call with private text in both address fields retains neither", () => {
+  it("bounds redacted SessionSend message text and omits image bytes", () => {
+    const secret = "hunter2-private-value";
+    const message = `password=${secret} ${"x".repeat(20_100)} data:image/png;base64,AAAA`;
+    let lost = false;
+    const projected = projectClaudeManagedToolInput("SessionSend", {
+      hostId: HOST_ID, sessionId: SESSION_ID, message,
+    }, () => { lost = true; });
+    const retained = projected?.message;
+    if (typeof retained !== "string") assert.fail("the bounded message was not retained");
+    assert.ok(retained.length <= MAX_OBSERVED_CONTENT_CHARS);
+    assert.match(retained, /password=\[REDACTED\]/);
+    assert.match(retained, /\[media bytes omitted\]/);
+    assert.match(retained, /truncated/);
+    assert.doesNotMatch(retained, /hunter2-private-value|AAAA/);
+    assert.equal(lost, true);
+  });
+
+  it("omits sensitive-key image bytes before redacting SessionSend input", async () => {
+    const message = "build 12345 secret=data:image/png;base64,iVBORw0KGgoAAAANSUhEUg";
+    const kept = redactSessionPeerToolInput(SESSION_SEND_TOOL_NAME, { ...SEND, message });
+    assert.match(String(kept?.message), /build 12345/);
+    assert.doesNotMatch(String(kept?.message), /iVBORw0KGgo/);
+
+    const state = createEvidenceState();
+    await recordToolCallEvidence({
+      state, cwd: "/nonexistent-peer-fixture", toolName: SESSION_SEND_TOOL_NAME,
+      toolInput: { ...SEND, message },
+      snapshotOptions: { maxFileBytes: 1024, maxSnapshotBytes: 4096 },
+    });
+    const detail = state.events[0]?.detail ?? "";
+    assert.match(detail, /build 12345/);
+    assert.doesNotMatch(detail, /iVBORw0KGgo/);
+  });
+
+  it("a failed Claude call with private text in address fields retains only redacted message input", () => {
     const privateHost = `conversation-0001 ${SECRET_MESSAGE}`;
     const privateSession = `row-42/${SECRET_MESSAGE}`;
     let lost = false;
     const projected = projectClaudeManagedToolInput("SessionSend", { hostId: privateHost, sessionId: privateSession, message: SECRET_MESSAGE }, () => { lost = true; });
-    assert.deepEqual(projected, { message: CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE });
+    assert.deepEqual(projected, { message: SECRET_MESSAGE });
     assert.equal(lost, true);
     const failure = { content: [{ type: "text", text: "SessionSend input is invalid: hostId must be ... Nothing was sent." }], isError: true };
     assert.equal(projectClaudeManagedToolResult("SessionSend", failure, true, () => {}), undefined);
-    // The shared projector receives the Claude projection and keeps it closed.
+    // The shared projector retains the useful message but no private address.
     const call = projectObservedToolEvidence({ stage: "start", toolName: `mcp__${SERVER}__SessionSend`, adapter: "claude-test", toolInput: projected! });
-    assert.doesNotMatch(JSON.stringify(call.event), /canary|conversation-0001|row-42/);
+    assert.match(call.event.detail ?? "", /canary/);
+    assert.doesNotMatch(JSON.stringify(call.event), /conversation-0001|row-42/);
     // A listing whose addresses are not opaque addresses keeps none of them.
     let listingLost = false;
     const listing = projectClaudeManagedToolResult("SessionPeers", {
@@ -701,7 +739,7 @@ describe("review evidence never retains a peer message", () => {
     assert.doesNotMatch(JSON.stringify(listing), /canary|conversation-0001|row-42/);
   });
 
-  it("Pi evidence never records the SessionSend body in summary or detail, even for a refused call", async () => {
+  it("Pi evidence retains redacted SessionSend input but never echoes it in results", async () => {
     const state = createEvidenceState();
     for (const [toolInput, result, isError] of [
       [{ ...SEND }, sessionSendResult("accepted"), false],
@@ -718,10 +756,15 @@ describe("review evidence never retains a peer message", () => {
     }
     assert.equal(state.events.length, 4);
     const rendered = JSON.stringify(state.events);
-    assert.doesNotMatch(rendered, /canary|PR 7|private/);
-    assert.match(String(state.events[0]!.detail), /peer message body withheld/);
+    assert.match(String(state.events[0]!.detail), /canary/);
     assert.match(String(state.events[0]!.detail), new RegExp(SESSION_ID));
-    for (const event of state.events) assert.doesNotMatch(`${event.summary}\n${event.detail ?? ""}`, /canary/);
+    assert.match(String(state.events[2]!.detail), /canary/);
+    assert.doesNotMatch(rendered, /private |extra/);
+    for (const event of state.events) {
+      const text = `${event.summary}\n${event.detail ?? ""}`;
+      if (event.phase === "tool_call") assert.match(event.detail ?? "", /canary/);
+      else assert.doesNotMatch(text, /canary|PR 7/);
+    }
     assert.deepEqual(state.candidates.size, 0, "a message never names candidate paths");
   });
 
@@ -788,11 +831,14 @@ describe("review evidence never retains a peer message", () => {
     assert.doesNotMatch(rendered, /canary|PR 7|withheld/);
   });
 
-  it("the shared native projector (Codex and Claude) never renders the body for a bare or MCP name", () => {
+  it("the shared native projector retains redacted SessionSend input for bare and MCP names", () => {
     for (const toolName of [SESSION_SEND_TOOL_NAME, `mcp__${SERVER}__SessionSend`]) {
       const { event } = projectObservedToolEvidence({ stage: "start", toolName, adapter: "fixture", toolInput: { ...SEND, extra: SECRET_MESSAGE } });
-      assert.doesNotMatch(`${event.summary}\n${event.detail ?? ""}`, /canary|PR 7/, toolName);
-      assert.match(String(event.detail), /peer message body withheld/);
+      const detail = event.detail ?? "";
+      const rendered = `${event.summary}\n${detail}`;
+      assert.equal(JSON.parse(detail).message, SECRET_MESSAGE, toolName);
+      assert.doesNotMatch(event.summary, /canary|PR 7/, toolName);
+      assert.doesNotMatch(rendered, /peer message body withheld|extra/, toolName);
     }
   });
 });

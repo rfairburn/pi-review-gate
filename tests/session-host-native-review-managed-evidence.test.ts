@@ -31,7 +31,8 @@ import {
   type NativeReviewToolObservation,
 } from "../src/session-host/native-review-hook-protocol";
 import { SESSION_SPAWN_TOOL_NAME, sessionSpawnToolSchema } from "../src/session-host/spawn-tool";
-import { SESSION_PEER_TOOL_NAMES, sessionPeersToolSchema } from "../src/session-host/session-peer-tools";
+import { sessionPeerHostId } from "../src/session-host/session-peer";
+import { SESSION_PEER_TOOL_NAMES, sessionPeersToolSchema, sessionSendToolSchema } from "../src/session-host/session-peer-tools";
 
 const SERVER = `pi_review_gate_${"0123456789abcdef".repeat(2)}`;
 const BOOTSTRAP: NativeReviewBootstrap = {
@@ -92,10 +93,13 @@ test("#961: each managed tool's input projection keeps exactly its canonical sch
   schemas[SESSION_SPAWN_TOOL_NAME] = sessionSpawnToolSchema(40, { routing: true, createWorkspace: true });
   schemas[SESSION_HOSTS_TOOL_NAME] = sessionHostsToolSchema();
   schemas.SessionPeers = sessionPeersToolSchema();
-  // SessionSend is the deliberate exception: its message body is never retained
-  // (focused coverage in session-host-session-peer-tools.test.ts).
-  for (const tool of CLAUDE_REVIEW_MANAGED_TOOLS.filter((name) => name !== "SessionSend")) {
+  schemas.SessionSend = sessionSendToolSchema();
+  for (const tool of CLAUDE_REVIEW_MANAGED_TOOLS) {
     const input = sample(schemas[tool]!) as Record<string, unknown>;
+    if (tool === "SessionSend") {
+      input.hostId = sessionPeerHostId("managed-schema-fixture");
+      input.sessionId = `s_${"A".repeat(43)}`;
+    }
     const flag = tracked();
     const projected = projectClaudeManagedToolInput(tool, input, flag.lost);
     assert.equal(flag.value, false, `${tool}: every canonical field is projected`);

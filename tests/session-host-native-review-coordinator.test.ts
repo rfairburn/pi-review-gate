@@ -4393,9 +4393,12 @@ test("a prompt into a capped window resumes automatic correction with a fresh bu
   }
 });
 
-for (const backend of ["claude", "codex"] as const) {
-  test(`#1260 ${backend}: confirmed SessionSend receipts are peer reports, not user guidance or local activity`, async () => {
+for (const backend of ["claude", "codex"] as const) for (const primaryToolOnly of [true, false]) {
+  test(`#1260 ${backend}: confirmed SessionSend receipts are peer reports, not user guidance or local activity (Tools only: ${primaryToolOnly})`, async () => {
     const harness = await createHarness({ backend, git: false });
+    // The quiet confirmation closes a Tools-only window. Inspect its index
+    // after close without changing the product's normal retention policy.
+    harness.config = { ...harness.config, retainBundles: "always", review: { ...harness.config.review!, evidence: { primaryToolOnly } } };
     const id = "receiving-session";
     const send = (request: NativeReviewRequest) =>
       harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
@@ -4404,7 +4407,7 @@ for (const backend of ["claude", "codex"] as const) {
         hostName: "builder", harness: "pi", model: null, workspace: "/work", activity: "idle", available: true },
       to: { hostId: sessionPeerHostId("target"), sessionId: "s_" + "b".repeat(43) },
       messageId: "11111111-1111-4111-8111-111111111111",
-      message: "build 1234 passes windows validation\npassword=not-for-review\nlog: C:\\tests\\result.txt",
+      message: "Ready for Windows testing",
     };
     let result: "accepted" | "claude_inbox_delivered" | "unknown" = "unknown";
     let current = true;
@@ -4412,7 +4415,9 @@ for (const backend of ["claude", "codex"] as const) {
       humanInput: () => "none", readSender: () => ({ conversationId: id, isCurrent: () => true, deliver: async () => result }),
       onDelivered: harness.coordinator.notePeerMessage,
     })!;
-    const receive = (message: string) => target.deliver({ ...envelope, message }, newAbortSignal().signal);
+    let nextId = 0;
+    const receive = (message: string) => target.deliver({ ...envelope, message,
+      messageId: envelope.messageId.slice(0, -1) + ++nextId }, newAbortSignal().signal);
     try {
       assert.equal(await receive("uncertain handoff"), "unknown");
       result = backend === "claude" ? "claude_inbox_delivered" : "accepted";
@@ -4421,18 +4426,30 @@ for (const backend of ["claude", "codex"] as const) {
       // recipient can receive the next message without any such prompt.
       await send(ups(id, formatSessionPeerMessage(envelope)));
       assert.equal(harness.coordinator.activityTracked, false);
+      const adapter = backend === "claude" ? "claude-cli" : "codex-tui";
+      const outgoing = { hostId: envelope.from.hostId, sessionId: envelope.from.sessionId,
+        message: "build 12345 is ready, use it for results\npassword=outgoing-secret" };
+      harness.coordinator.noteToolObservation({ sessionId: id, turnId: "root", toolId: "send",
+        call: passEdge(adapter, "SessionSend", "send", "start", outgoing),
+        result: passEdge(adapter, "SessionSend", "send", "end", { result: "accepted" }),
+      });
+      assert.equal(await receive("build 1234 passes windows validation\npassword=not-for-review\nlog: C:\\tests\\result.txt"), result);
       harness.coordinator.noteToolObservation(hostedWrite(backend, id, "edit"));
-      assert.equal(await receive("Correction: run 12345 next"), result);
       const { root, invocation, evidence } = await observationBundle(await send(stop(id)));
-      assert.deepEqual(evidence.events.map(e => e.phase), ["peer_message", "tool_call", "tool_result", "peer_message"]);
-      const first = evidence.events[0]!;
-      assert.equal(first.toolName, "SessionSend");
-      assert.match(first.summary, /untrusted report/);
-      assert.match(first.detail!, /Windows validation.*builder[\s\S]*build 1234 passes windows validation/);
-      assert.match(first.detail!, /password=\[REDACTED\][\s\S]*result\.txt/);
-      assert.match(evidence.events[3]!.detail!, /Correction: run 12345 next/);
-      assert.doesNotMatch(JSON.stringify(evidence), /not-for-review|uncertain handoff/);
-      assert.doesNotMatch(await readText(join(invocation, "request.md")), /1234 passes|run 12345 next/);
+      assert.deepEqual(evidence.events.map(e => e.phase), ["peer_message", "tool_call", "tool_result", "peer_message", "tool_call", "tool_result"]);
+      const [first, call, handoff, reply] = evidence.events;
+      assert.match(first!.detail!, /Ready for Windows testing/);
+      assert.match(call!.detail!, /build 12345 is ready/);
+      assert.match(call!.detail!, /password=\[REDACTED\]/);
+      assert.equal(JSON.parse(call!.detail!).sessionId, envelope.from.sessionId);
+      assert.match(handoff!.detail!, /accepted/);
+      assert.equal(reply!.toolName, "SessionSend");
+      assert.match(reply!.summary, /untrusted report/);
+      assert.match(reply!.detail!, /Windows validation.*builder[\s\S]*build 1234 passes windows validation/);
+      assert.match(reply!.detail!, /password=\[REDACTED\][\s\S]*result\.txt/);
+      assert.equal(JSON.stringify(evidence.events).match(/build 12345 is ready/g)?.length, 1);
+      assert.doesNotMatch(JSON.stringify(evidence), /not-for-review|outgoing-secret|uncertain handoff/);
+      assert.doesNotMatch(await readText(join(invocation, "request.md")), /1234 passes|Ready for Windows testing/);
       assert.equal(await receive("another peer report"), result);
       await writeFile(join(harness.workspace, "index.ts"), "unrelated drift\n");
       assert.equal((await send({ ...stop(id), stopHookActive: true })).action, "allow");

@@ -1836,7 +1836,7 @@ jobs:
           --test-name-pattern="^Claude executor reports invalid parent tool activity without admitting it$"
           --test-name-pattern="^Claude executor retains structured non-media fields while omitting encoded media$"
           --test-name-pattern="^Codex projector discloses tool items dropped by a canceled turn start$"
-          --test-name-pattern="^Codex projector keeps SessionSend and SessionSpawn payloads withheld$"
+          --test-name-pattern="^Codex projector retains redacted SessionSend input and withholds SessionSpawn payloads$"
           --test-name-pattern="^Claude executor forwards SDK tool_use and tool_result blocks with their call identity$"
           dist-test/tests/executor-adapters.test.js
       # #833: the two real-launch Codex research cases keep the owned shebang
@@ -2057,7 +2057,7 @@ jobs:
           --test-name-pattern="^worker evidence keeps long file edits and provider diffs for the reviewer$"
           --test-name-pattern="^worker detail preserves original wide collection ranges when escaped edits exceed the display budget$"
           --test-name-pattern="^worker detail limits keep result metadata and redact before clipping oversized inputs and results$"
-          --test-name-pattern="^worker evidence keeps discovery, collaboration, and extension payloads but never peer messages$"
+          --test-name-pattern="^worker evidence keeps discovery, collaboration, and extension payloads and redacted peer input$"
           --test-name-pattern="^tool evidence omits image bytes but keeps image paths, types, and failures$"
           --test-name-pattern="^child agent attribution survives saving and keeps children apart from the root agent$"
           dist-test/tests/evidence-fidelity.test.js
@@ -2129,6 +2129,7 @@ jobs:
           dist-test/tests/streaming-watch.test.js
           dist-test/tests/watch-adapter-events.test.js
           dist-test/tests/worker-message.test.js
+          dist-test/tests/session-host-session-peer-tools.test.js
           dist-test/tests/worker-message-delivery.test.js
           dist-test/tests/worker-message-launch.test.js
           dist-test/tests/managed-tool-watch-parity.test.js

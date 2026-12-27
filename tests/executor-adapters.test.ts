@@ -2379,21 +2379,25 @@ test("Codex projector attributes only positively associated native children", ()
   assert.equal(emit("item/completed", "child-0", "child-turn", { ...childItem, id: "late-child" })[0]?.childAgentId, "child-0", "positive child association survives root retirement");
 });
 
-test("Codex projector keeps SessionSend and SessionSpawn payloads withheld", () => {
+test("Codex projector retains redacted SessionSend input and withholds SessionSpawn payloads", () => {
   const projector = new CodexAppServerOperationProjector();
   projector.bindRootThread("root");
   projector.confirmRootTurn("root", "turn");
   const emit = (method: "item/started" | "item/completed", item: Record<string, unknown>) =>
     projector.observe(method, { threadId: "root", turnId: "turn", item });
-  const peerBody = "PRIVATE_PEER_BODY";
-  const sendInput = { hostId: "invalid", sessionId: "invalid", message: peerBody };
+  const peerBody = "build 12345 is ready; use C:\\build\\12345; password=PRIVATE_PEER_BODY";
+  const redactedPeerBody = "build 12345 is ready; use C:\\build\\12345; password=[REDACTED]";
+  const sendInput = { hostId: `h_${"A".repeat(43)}`, sessionId: `s_${"B".repeat(43)}`, message: peerBody };
   const observations = [
     ...emit("item/started", { type: "mcpToolCall", id: "send-raw", tool: "SessionSend", arguments: sendInput }),
     ...emit("item/completed", { type: "mcpToolCall", id: "send-raw", tool: "SessionSend", arguments: sendInput, status: "completed", result: "accepted" }),
     ...emit("item/completed", { type: "mcpToolCall", id: "send-structured", tool: "SessionSend", status: "completed", result: { content: [{ type: "text", text: "accepted" }] } }),
     ...emit("item/completed", { type: "dynamicToolCall", id: "send-dynamic", tool: "SessionSend", status: "completed", success: true, contentItems: [{ type: "inputText", text: "accepted" }] }),
   ];
-  assert.equal(observations[0]?.toolInput?.message, "[peer message body withheld]");
+  assert.equal(observations[0]?.toolInput?.message, redactedPeerBody);
+  assert.equal(observations[0]?.toolInput?.hostId, sendInput.hostId);
+  assert.equal(observations[0]?.toolInput?.sessionId, sendInput.sessionId);
+  assert.equal(observations[1]?.toolInput, undefined, "the completion does not repeat the call input");
   const state = createEvidenceState();
   const record = (event: ExecutorToolObservation) => recordObservedToolEventEvidence({
     ...event, state, cwd: process.cwd(), selectedRoot: process.cwd(), adapter: "codex-cli",

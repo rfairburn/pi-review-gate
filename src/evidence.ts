@@ -11,7 +11,7 @@ import {
 } from "./capture";
 import { extractEnvelopeCandidatePaths } from "./apply-patch/envelope";
 import { expandHomePath } from "./apply-patch/paths";
-import { redactBrowserToolInput, redactSensitiveText, redactSensitiveValue } from "./redaction";
+import { OMITTED_MEDIA_BYTES, omitInlineMedia, redactBrowserToolInput, redactSensitiveText, redactSensitiveValue } from "./redaction";
 import { relativeByFullName } from "./short-names";
 import { isSessionSendToolName, redactSessionPeerToolInput, sessionSendEvidenceOutcome } from "./session-host/session-peer-tools";
 import { redactSessionSpawnToolInput, redactSessionSpawnToolResult } from "./session-host/spawn-evidence";
@@ -66,7 +66,7 @@ export function incomingPeerEvidence(text: string): Omit<EvidenceEvent, "sequenc
   return {
     phase: "peer_message", toolName: "SessionSend",
     summary: "Incoming peer message (untrusted report, not user guidance or approval)",
-    detail: clipMiddle(redactSensitiveText(String(omitEvidenceMedia(text))), MAX_OBSERVED_CONTENT_CHARS),
+    detail: clipMiddle(redactSensitiveText(omitInlineMedia(text)), MAX_OBSERVED_CONTENT_CHARS),
     candidatePaths: [], riskSignals: [],
   };
 }
@@ -670,7 +670,10 @@ export function recordObservedToolEventEvidence(input: {
         ...child,
         summary: input.stage === "start"
           ? summarizeToolInput(input.toolName, compactObservedInput(displayInput, boundedInput.input), boundedInput.hasGenericData)
-          : summarizeToolResult(compactResult, input.isError),
+          : input.toolName === "SubtasksSend" && input.adapter === "pi-model" && isRecord(compactResult)
+            && typeof compactResult.submittedMessage === "string"
+            ? "Outgoing message (see result; not proof of receipt)"
+            : summarizeToolResult(compactResult, input.isError),
         detail: input.stage === "start"
           ? inputDetail
           : detailedToolResult(redactedResult),
@@ -1792,10 +1795,8 @@ export function claudeMediaRecord(value: Record<string, unknown>): boolean {
   return CLAUDE_MEDIA_BYTE_KEYS.some(key => claudeBytePayload(key, Object.getOwnPropertyDescriptor(value, key)?.value));
 }
 
-const OMITTED_MEDIA_BYTES = "[media bytes omitted]";
 const MEDIA_TYPE = /^(?:(?:(?:input|output)_?)?(?:image|audio|video)\b|base64$|Buffer$)/i;
 const MEDIA_BYTE_KEYS = new Set(["data", "blob", "base64", "bytes", "buffer"]);
-const MEDIA_DATA_URL = /(data:(?:image|audio|video)\/[\w.+-]{1,100}(?:;[^,;\s"']{1,100}){0,5};base64,)[A-Za-z0-9+/=_%-]+(?:\r?\n[A-Za-z0-9+/]{40,}={0,2})*/gi;
 
 /**
  * Copy a tool payload without image or other media bytes, for any evidence
@@ -1803,7 +1804,7 @@ const MEDIA_DATA_URL = /(data:(?:image|audio|video)\/[\w.+-]{1,100}(?:;[^,;\s"']
  * are never read.
  */
 export function omitEvidenceMedia(value: unknown, insideMedia = false, depth = 0): unknown {
-  if (typeof value === "string") return value.replace(MEDIA_DATA_URL, `$1${OMITTED_MEDIA_BYTES}`);
+  if (typeof value === "string") return omitInlineMedia(value);
   if (!isRecord(value)) return value;
   if (depth >= 32 || types.isProxy(value)) return EVIDENCE_VALUE_OMISSION_MARKER;
   if (ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value)) return OMITTED_MEDIA_BYTES;

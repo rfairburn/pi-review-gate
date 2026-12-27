@@ -44,9 +44,11 @@ import type { ExecutorToolObservation } from "../types";
  * remains responsible for durable detail storage, previews, and review eligibility.
  *
  * The projection selects fields by the 0.180 wire schema instead of retaining
- * whole items. In particular, inline image/audio payloads and peer-message
- * bodies are never copied. Collaboration status describes the collaboration
- * call itself; `agentsStates` retains the separate native assignment states.
+ * whole items. In particular, inline image/audio payloads are never copied;
+ * SessionSend input keeps only redacted text and valid opaque addresses, while
+ * its result remains outcome-only. Collaboration status describes the
+ * collaboration call itself; `agentsStates` retains the separate native
+ * assignment states.
  */
 interface CodexItemEnvelope {
   readonly stage: "start" | "end";
@@ -272,6 +274,9 @@ function projectFileChange(context: ProjectionContext): ExecutorToolObservation 
 }
 
 function projectArguments(context: ProjectionContext): Record<string, unknown> | undefined {
+  // SessionSend input is evidence on the call side only. Completion payloads
+  // may repeat arguments; do not carry them into a second representation.
+  if (context.envelope.stage === "end" && isSessionSendToolName(context.toolName)) return undefined;
   const args = rawArguments(context.envelope.item);
   if (args === undefined) return undefined;
   const peerSafe = redactSessionPeerToolInput(context.toolName, args);
@@ -520,7 +525,7 @@ export function projectCodexSpecialItem(
   });
 }
 
-/** Project only a closed SessionSend outcome; never retain its body/diagnostic. */
+/** Project only a closed SessionSend result outcome; never retain result text or diagnostics. */
 function sessionSendCodexOutcome(
   item: Record<string, unknown>,
   type: "mcpToolCall" | "dynamicToolCall",

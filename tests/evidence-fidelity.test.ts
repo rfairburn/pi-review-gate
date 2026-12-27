@@ -918,10 +918,11 @@ test("worker detail limits keep result metadata and redact before clipping overs
   });
 });
 
-test("worker evidence keeps discovery, collaboration, and extension payloads but never peer messages", async () => {
+test("worker evidence keeps discovery, collaboration, and extension payloads and redacted peer input", async () => {
   await fixture(async (root, workspace) => {
     const before = await createWorkspaceSnapshot(workspace, snapshotOptions);
     const secret = "hunter2-private-value";
+    const peerMessage = `build 12345 is ready; use C:\\build\\12345; password=${secret}`;
     const long = (tail: string) => `${"p".repeat(600)} password=${secret} ${tail}`;
     const tools = [{ toolName: "grep" }, { toolName: "Agent" }, { toolName: "mcp__example__request" }, { toolName: "write", extensionTool: true }];
     // More entries than the preview shows, still inside the detail budget.
@@ -930,14 +931,23 @@ test("worker evidence keeps discovery, collaboration, and extension payloads but
       ...tools.filter((tool) => tool.toolName !== "write").map((tool) => ({ ...tool, stage: "start", toolInput: { prompt: long("INPUT-TAIL"), options: { body: long("NESTED-TAIL") } } })),
       ...tools.map((tool) => ({ ...tool, result: { content: [{ type: "text", text: long("RESULT-TAIL") }] } })),
       { toolName: "mcp__example__search", extensionTool: true, result: { matches } },
-      { toolName: "SessionSend", stage: "start", toolInput: { message: "PEER-MESSAGE" } },
-      { toolName: "SessionSend", toolInput: { message: "PEER-MESSAGE" }, result: { content: [{ type: "text", text: "PEER-MESSAGE" }] } },
-      { toolName: "mcp__host__SessionSend", result: "PEER-MESSAGE refused", isError: true },
+      { toolName: "SessionSend", stage: "start", toolInput: { message: peerMessage } },
+      { toolName: "SessionSend", toolInput: { message: peerMessage }, result: { content: [{ type: "text", text: "PEER-MESSAGE" }] } },
+      { toolName: "mcp__host__SessionSend", toolInput: { message: peerMessage }, result: "PEER-MESSAGE refused", isError: true },
       { toolName: "unknown", result: undefined },
     ]);
     assert.match(evidence.events.at(-1)!.summary, /payload not captured.*outcome not reported/);
     assert.equal(evidence.requiresReview, false, "kept payloads do not change what needs review");
     assert.ok(evidence.events.every((event) => event.candidatePaths.length === 0));
+    const peerCall = evidence.events[8]!;
+    assert.equal(peerCall.phase, "tool_call");
+    assert.match(peerCall.detail!, /build 12345/);
+    assert.match(peerCall.detail!, /password=\[REDACTED\]/);
+    assert.ok(peerCall.detail!.includes("C:\\\\build\\\\12345"), "ordinary paths in the message survive");
+    for (const event of [evidence.events[9]!, evidence.events[10]!]) {
+      assert.equal(event.phase, "tool_result");
+      assert.doesNotMatch(`${event.summary}\n${event.detail ?? ""}`, /build 12345|password=|PEER-MESSAGE/);
+    }
     await writeFile(join(workspace, "submitted.txt"), "CHANGE");
     await review(root, workspace, before, evidence, {
       details: [...Array(3).fill(["INPUT-TAIL", "NESTED-TAIL"]), ...Array(4).fill(["RESULT-TAIL"]), ["LAST-MATCH"]],

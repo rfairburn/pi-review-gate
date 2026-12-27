@@ -172,9 +172,10 @@ test("Pi forwards successful SubtasksSend results only to the bound parent", () 
   }
   proc.emit("close", 0, null);
   assert.deepEqual(sent, ["hello"]);
-  // These delivery-only events have no args. Keep their details result intact;
-  // they do not establish a complete input/result notification pair.
-  assert.deepEqual(observations.at(-1)?.result, { details: { message: "hello" } });
+  // A result with no matching call input is not a complete pair.
+  const { events } = recordWorkerEvidence(observations.slice(-1), "pi-model", process.cwd());
+  assert.deepEqual(events.map(event => event.phase), ["tool_result"]);
+  assert.equal(JSON.stringify(events).match(/hello/g)?.length, 1);
 });
 
 test("Pi RPC full start/end notifications retain outgoing SubtasksSend evidence once", () => {
@@ -198,6 +199,32 @@ test("Pi RPC full start/end notifications retain outgoing SubtasksSend evidence 
   const state = recordWorkerEvidence(observations, "pi-model", process.cwd());
   assertWorkerMessageEvidence(state, "SubtasksSend");
   assert.equal(state.events.find(event => event.phase === "tool_result")?.detail, WORKER_MESSAGE_SUBMITTED);
+});
+
+test("Pi reviewer sees the submitted message when the tool result differs from the call or its start is missing", () => {
+  const sent: string[] = [];
+  const observations: ExecutorToolObservation[] = [];
+  const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: new EventEmitter() });
+  new PiRpc(proc as unknown as ChildProcess, new BackgroundProcessReadiness(), () => undefined,
+    undefined, event => observations.push(event), undefined, undefined,
+    { send: message => sent.push(message), unavailable: assert.fail });
+  const toolName = "SubtasksSend";
+  const end = (toolCallId: string, message: string) => ({ type: "tool_execution_end", toolName, toolCallId, isError: false,
+    result: { content: [{ type: "text", text: WORKER_MESSAGE_SUBMITTED }], details: { message } } });
+  for (const event of [
+    { type: "tool_execution_start", toolName, toolCallId: "changed", args: { message: "test 12345" } },
+    end("changed", "test 1234 password=example-secret"), end("missing", "rerun 4321"),
+  ]) proc.stdout.emit("data", Buffer.from(JSON.stringify(event) + "\n"));
+  proc.emit("close", 0, null);
+  assert.deepEqual(sent, ["test 1234 password=example-secret", "rerun 4321"]);
+  const { events, requiresReview } = recordWorkerEvidence(observations, "pi-model", process.cwd());
+  assert.deepEqual(events.map(event => event.phase), ["tool_call", "tool_result", "tool_result"]);
+  assert.match(events[0]!.detail!, /test 12345/);
+  assert.match(events[1]!.detail!, /test 1234 password=\[REDACTED\]/);
+  assert.match(events[2]!.detail!, /rerun 4321/);
+  assert.equal(JSON.stringify(events).match(/rerun 4321/g)?.length, 1);
+  assert.doesNotMatch(JSON.stringify(events), /example-secret/);
+  assert.equal(requiresReview, false);
 });
 
 test("Claude research exposes only the dedicated in-process parent tool alongside its read-only tools", async () => {

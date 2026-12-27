@@ -28,12 +28,12 @@
  *   the request's place and the observation is marked incomplete. A clone
  *   call's response keeps only an exact fixed clone failure notice, otherwise a
  *   fixed withheld marker.
- * - peer messaging (#1020): a `SessionSend` message body is NEVER retained, in
- *   input or result; its input keeps only the public opaque peer address and a
- *   fixed withheld marker (the observation is marked incomplete). `SessionPeers`
- *   keeps the listing outcome and each peer's address, harness, activity,
- *   background counts, and availability, never a peer-reported label or
- *   workspace; `SessionSend` keeps its contract result only.
+ * - peer messaging (#1020): a `SessionSend` input keeps its public opaque peer
+ *   addresses and its message text after the shared secret redaction, media
+ *   omission, and bounding. Its result keeps only the contract outcome; result
+ *   diagnostics remain withheld. `SessionPeers` keeps the listing outcome and
+ *   each peer's address, harness, activity, background counts, and availability,
+ *   never a peer-reported label or workspace.
  *
  * Text is redacted BEFORE it is clipped, so a clip can never cut a secret into a
  * form the redactor no longer recognizes; the shared projector redacts again.
@@ -45,10 +45,10 @@
  * Third-party MCP tools never reach this module.
  */
 
-import { MAX_OBSERVED_CONTENT_CHARS } from "../evidence";
+import { MAX_OBSERVED_CONTENT_CHARS, clipMiddle } from "../evidence";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import { isRecord } from "../record-guard";
-import { redactSensitiveText } from "../redaction";
+import { omitInlineMedia, redactSensitiveText } from "../redaction";
 import { isSessionPeerHostId, isSessionPeerId } from "./session-peer";
 import { SESSION_SPAWN_WITHHELD_CLONE, hasWithheldSessionSpawnCreation, redactSessionSpawnToolInput } from "./spawn-evidence";
 import { SAFE_CLONE_NOTICES } from "./workspace-creation";
@@ -60,13 +60,6 @@ import { SAFE_CLONE_NOTICES } from "./workspace-creation";
  * `SESSION_PEER_TOOL_NAMES`.
  */
 export const CLAUDE_REVIEW_MANAGED_SESSION_TOOLS = Object.freeze(["SessionSpawn", "SessionHosts", "SessionPeers", "SessionSend"] as const);
-
-/**
- * The fixed marker retained in place of a peer message body; the body itself is
- * never kept. Restated like the names above; a focused test pins it to
- * `SESSION_SEND_WITHHELD_MESSAGE`, so every evidence path uses one marker.
- */
-export const CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE = "[peer message body withheld]";
 
 /** Every bare managed tool name this lane projects, in canonical order. */
 export const CLAUDE_REVIEW_MANAGED_TOOLS: readonly string[] = Object.freeze([
@@ -150,10 +143,18 @@ function select(fields: Fields, value: unknown, lost: Lost): Record<string, unkn
 }
 const object = (fields: Fields): Selector => (value, lost) => select(fields, value, lost);
 
-/** A peer message body: never retained, whatever it is; only a fixed marker, and the projection is incomplete. */
-const withheld: Selector = (_value, lost) => {
+/**
+ * A peer message is useful input, not a result diagnostic. Remove media bytes,
+ * apply the shared secret redaction, and only then bound the retained text.
+ */
+const peerMessage: Selector = (value, lost) => {
+  if (typeof value !== "string") { lost(); return undefined; }
+  const withoutMedia = omitInlineMedia(value);
+  if (withoutMedia !== value) lost();
+  const redacted = redactSensitiveText(withoutMedia);
+  if (redacted.length <= MAX_OBSERVED_CONTENT_CHARS) return redacted;
   lost();
-  return CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE;
+  return clipMiddle(redacted, MAX_OBSERVED_CONTENT_CHARS);
 };
 
 /**
@@ -220,7 +221,7 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
     hostName: text, hostId: text, own: boolean, harness: text, workspace: text, sessionName: text,
     available: boolean, activity: text,
   },
-  SessionSend: { hostId: peerHostId, sessionId: peerSessionId, message: withheld },
+  SessionSend: { hostId: peerHostId, sessionId: peerSessionId, message: peerMessage },
 };
 
 /** Bounded canonical input for one managed call; `undefined` only when nothing usable was supplied. */

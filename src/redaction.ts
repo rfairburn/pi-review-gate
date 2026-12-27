@@ -1,5 +1,13 @@
 import { isRecord } from "./record-guard";
 
+export const OMITTED_MEDIA_BYTES = "[media bytes omitted]";
+const MEDIA_DATA_URL = /(data:(?:image|audio|video)\/[\w.+-]{1,100}(?:;[^,;\s"']{1,100}){0,5};base64,)[A-Za-z0-9+/=_%-]+(?:\r?\n[A-Za-z0-9+/]{40,}={0,2})*/gi;
+
+/** Omit inline bytes before secret redaction can remove the data-URL prefix. */
+export function omitInlineMedia(text: string): string {
+  return text.replace(MEDIA_DATA_URL, `$1${OMITTED_MEDIA_BYTES}`);
+}
+
 const SENSITIVE_KEY = String.raw`(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|auth[_-]?token|token|auth(?:orization)?|bearer|password|passwd|secret|cookie)`;
 
 // A generated "[REDACTED]" marker is matched explicitly as the first value

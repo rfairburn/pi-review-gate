@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createNativeSessionPeerTarget, type NativeSessionPeerHumanInput } from "../src/session-host/native-session-peer";
 import {
-  decodePeerMessagingFrame, encodePeerMessagingResponse, validatePeerMessagingResponse,
+  decodePeerMessagingFrame, encodePeerMessagingResponse, peerMessagingWantsBackground, validatePeerMessagingResponse,
 } from "../src/session-host/network/peer-messaging";
 import { SessionPeerDirectory, type SessionPeerNetwork } from "../src/session-host/session-peer-directory";
 import {
@@ -95,7 +95,7 @@ test("local and paired listings read current native models without affecting add
       assert.equal(reply.type, "list");
       const decoded = decodePeerMessagingFrame(encodePeerMessagingResponse(1, reply));
       assert.ok(decoded && decoded.type === "response");
-      const result = validatePeerMessagingResponse(request.type, decoded.body, hostId);
+      const result = validatePeerMessagingResponse(request.type, decoded.body, hostId, peerMessagingWantsBackground(request));
       assert.ok(result);
       return result;
     },
@@ -231,7 +231,7 @@ test("an exact launch address outside the wire listing still works until the rec
       const response = await dest.directory.receive(source.local.hostId, request, signal);
       const frame = decodePeerMessagingFrame(encodePeerMessagingResponse(1, response));
       assert.ok(frame && frame.type === "response");
-      const result = validatePeerMessagingResponse(request.type, frame.body, hostId);
+      const result = validatePeerMessagingResponse(request.type, frame.body, hostId, peerMessagingWantsBackground(request));
       assert.ok(result);
       return result;
     },

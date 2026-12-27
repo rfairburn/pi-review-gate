@@ -4554,6 +4554,9 @@ export class BackgroundExecutionController {
     // ForceMerge uses the cached result to attribute review. Never carry a
     // previous turn's pass over to a newer, still-unreviewed checkpoint.
     if (savedResult === "outdated") delete task.result;
+    // A reviewed continuation can finish before the group saves the removal
+    // of the preceding manual base. Its landed operation supersedes that base.
+    if (inspection.record.state === "landed") delete task.manualLandingBase;
     if (accepted && (!task.result || task.result.taskResults[0]?.acceptedCommitSha !== accepted.acceptedCommitSha)) {
       task.result = {
         waveId: inspection.bundle.waveId, waveRoot: ownedRoot, sourceRoot: inspection.manifest.sourceRoot,

@@ -311,8 +311,8 @@ export async function inspectWaveRoot(inputWaveRoot: string): Promise<{
 
 async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperation>>, input: {
   bundle: ReattachmentBundle;
-  /** Last snapshot settled by ForceMerge or MarkClean, not by a wave landing. */
-  manualLandingBase?: string;
+  /** Read under the source lease: MarkClean may settle a conflict while we run. */
+  manualLandingBase?: () => string | undefined;
   instructions: string;
   instructionId: string;
   /**
@@ -482,7 +482,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   }
   const manifestTask = manifest.tasks.find(item => item.taskId === record.taskId);
   const previouslyLanded = record.state === "landed" || manifest.landingStatus === "landed"
-    || manifestTask?.lastLandedCommitSha !== undefined || input.manualLandingBase !== undefined;
+    || manifestTask?.lastLandedCommitSha !== undefined;
   if (previouslyLanded && !priorCheckpoint) {
     throw new Error(`${IN_PLACE_REFUSED} this wave previously landed, but no verified checkpoint identifies the landed base: ${inPlacePreflight?.checkpointError ?? "checkpoint missing"}.`);
   }
@@ -492,7 +492,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   let continuationLandingBase: string | undefined;
   if (previouslyLanded) {
     const landed = record.state === "landed" ? priorCheckpoint!.commitSha
-      : input.manualLandingBase ?? manifestTask?.lastLandedCommitSha
+      : manifestTask?.lastLandedCommitSha
         ?? manifest.integrationWorkerMappings?.find(item => item.taskId === record.taskId)?.originalCommitSha
         ?? (manifest.integrationStatus === "no_changes" ? capture.baseCommit : undefined);
     if (!landed || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(landed)) {
@@ -773,11 +773,17 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
         message: "landing the accepted continuation into the source workspace",
         artifactDir: record.artifactDir,
       });
-      const landingCapture = continuationLandingBase
-        ? { ...continuationCapture, baseCommit: continuationLandingBase }
-        : continuationCapture;
       const releaseSource = await sourceMutationCoordinator.acquire(capture.discovery.captureRoot, input.signal);
       try {
+        const manualBase = input.manualLandingBase?.();
+        if (manualBase && manualBase !== priorCheckpoint?.commitSha) {
+          if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(manualBase)) throw new Error("Invalid manual landing commit.");
+          await verifyCandidateCommitIdentity(capture.repositoryPath, {
+            commitSha: manualBase, baseCommit: capture.baseCommit, taskId: record.taskId,
+            lineage: waveLineageOf(continuationCapture),
+          });
+        }
+        const landingCapture = { ...continuationCapture, baseCommit: manualBase ?? continuationLandingBase ?? capture.baseCommit };
         const plan = await planWaveLanding(landingCapture, integration.finalCommitSha, capture.discovery.captureRoot, input.signal);
         if (plan.conflicts.length > 0) await input.onLandingConflict?.({ capture: landingCapture, plan });
         // Awaited here so the source lease is held until the landing is done.

@@ -340,7 +340,7 @@ export async function runWaveTaskContinuation(
   try {
     const result = await continueOperation({
       bundle: task.bundle!,
-      manualLandingBase: task.manualLandingBase,
+      manualLandingBase: () => task.manualLandingBase,
       instructions: pending.instructions,
       instructionId: pending.instructionId,
       ...(inPlace ? { inPlace: true } : {}),

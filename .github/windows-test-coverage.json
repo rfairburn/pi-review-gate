@@ -960,6 +960,7 @@
             "^a crash between accepting and landing a follow-up preserves both edits on Continue$",
             "^Continue respects an owner edit after ForceMerge lands an accepted follow-up$",
             "^Continue respects the conflict resolution after MarkClean settles a follow-up$",
+            "^Continue waiting for MarkClean respects the resolution made after dispatch$",
             "^a crash mid-follow-up names Continue and lands second plus other.txt after a fresh review$",
             "^a crash while a follow-up to no-changes work is reviewed names Continue and recovers$",
             "^a crash while a follow-up is reviewed names Continue and runs a fresh review without skipping second$",

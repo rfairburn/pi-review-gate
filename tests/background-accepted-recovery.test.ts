@@ -910,7 +910,7 @@ test("restore after an interrupted landing of a follow-up names Continue, which 
 
 async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, attached = false, forgeAccepted = false, afterAcceptance = false, manual, refuse, step, act }: {
   kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean; unchanged?: boolean; outlived?: boolean; attached?: boolean;
-  forgeAccepted?: boolean; afterAcceptance?: boolean; manual?: "clean" | "conflict"; refuse?: "strict" | "in-place";
+  forgeAccepted?: boolean; afterAcceptance?: boolean; manual?: "clean" | "conflict" | "waiting"; refuse?: "strict" | "in-place";
   step: RegExp; act: "salvage" | "in-place" | "replace" | "continue";
 }): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
@@ -1050,6 +1050,10 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
       const beforeReviews = await reviewCount();
       const continued = await controller.continueTask({ ...request, instructionId: "recover" });
       assert.equal(continued.tasks[0]!.state, "queued");
+      if (manual === "waiting") {
+        await waitFor(() => controller.inspect(executionId).tasks[0]!.state === "landing");
+        assert.equal((await controller.markClean()).cleared, true);
+      }
       await waitFor(() => controller.inspect(executionId).tasks[0]!.state !== "queued"
         && !internals(controller).runtimes.size);
       const settled = controller.inspect(executionId).tasks[0]!;
@@ -1164,6 +1168,10 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
         assert.equal(merged.tasks[0]!.state, manual === "clean" ? "landed" : "conflicted");
         if (manual === "clean") assert.equal(await readFile(join(root, "base.txt"), "utf8"), "second\n");
         await writeFile(join(root, "base.txt"), "first\n");
+        if (manual === "waiting") {
+          await recoverWithContinue(second, false);
+          return;
+        }
         if (manual === "conflict") assert.equal((await second.markClean()).cleared, true);
         const resumed = second.associations();
         await second.detach();
@@ -1214,6 +1222,9 @@ test("Continue respects an owner edit after ForceMerge lands an accepted follow-
 
 test("Continue respects the conflict resolution after MarkClean settles a follow-up", () =>
   crashInterrupted({ followUp: true, afterAcceptance: true, manual: "conflict", act: "continue", step: /SubtasksForceMerge/ }));
+
+test("Continue waiting for MarkClean respects the resolution made after dispatch", () =>
+  crashInterrupted({ followUp: true, afterAcceptance: true, manual: "waiting", act: "continue", step: /SubtasksForceMerge/ }));
 
 test("a crash mid-follow-up names Continue and lands second plus other.txt after a fresh review", () =>
   crashInterrupted({ followUp: true, midTurn: true, act: "continue",

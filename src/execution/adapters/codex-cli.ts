@@ -105,6 +105,17 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
     const agentTexts: string[] = [];
     let threadId = request.session?.id;
     const operationProjector = new CodexAppServerOperationProjector(request.onToolScopeGap);
+    const project = (method: string, params: unknown) => {
+      for (const observation of operationProjector.observe(method, params)) request.onToolObservation?.(observation);
+    };
+    // Some servers send only the dynamic request. Prefer the richer item
+    // completion when present; otherwise retain the handler's actual reply
+    // before retiring its turn. Both paths use the same scoped replay key.
+    const workerReplies = new Map<string, Record<string, unknown>[]>();
+    const flushWorkerReplies = (turnId: string) => {
+      for (const item of workerReplies.get(turnId) ?? []) project("item/completed", { threadId, turnId, item });
+      workerReplies.delete(turnId);
+    };
     // Dynamic tools are recorded at thread/start and thread/resume has no
     // field to add or remove them. A resumed thread cannot acquire a
     // declaration it never had, and one that has it keeps showing the tool, so
@@ -118,11 +129,14 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
     const rpc = new AppServerRpc(proc, (method, params) => {
       request.onUpdate?.(summarizeNotification(method, params));
       observeCodexWatchEvent(method, params, observe);
-      for (const observation of operationProjector.observe(method, params)) request.onToolObservation?.(observation);
+      project(method, params);
       if (method === "turn/completed") {
         const terminalThreadId = stringAt(params, "threadId");
         const terminalTurnId = stringAt(params, "turn", "id");
-        if (terminalThreadId && terminalTurnId) operationProjector.retireRootTurn(terminalThreadId, terminalTurnId);
+        if (terminalThreadId && terminalTurnId) {
+          if (terminalThreadId === threadId) flushWorkerReplies(terminalTurnId);
+          operationProjector.retireRootTurn(terminalThreadId, terminalTurnId);
+        }
       }
       if (method === "item/completed" && isRecord(params) && isRecord(params.item)
         && params.item.type === "agentMessage" && typeof params.item.text === "string") {
@@ -133,13 +147,24 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
         || params.threadId !== threadId || params.turnId !== acceptedTurnId || rpc.isTurnCompleted(threadId, acceptedTurnId)
         || params.namespace != null || params.tool !== WORKER_MESSAGE_TOOL_NAME || typeof params.callId !== "string") return undefined;
       const reply = (success: boolean, text: string) => ({ success, contentItems: [{ type: "inputText", text }] });
-      if (!channel) return reply(false, `${WORKER_MESSAGE_TOOL_NAME} is not available for this launch. Continue without it.`);
-      try {
-        channel.send(parseWorkerMessage(params.arguments));
-        return reply(true, WORKER_MESSAGE_SUBMITTED);
-      } catch (error) {
-        return reply(false, error instanceof Error ? error.message : String(error));
+      let result: ReturnType<typeof reply>;
+      if (!channel) result = reply(false, `${WORKER_MESSAGE_TOOL_NAME} is not available for this launch. Continue without it.`);
+      else {
+        try {
+          channel.send(parseWorkerMessage(params.arguments));
+          result = reply(true, WORKER_MESSAGE_SUBMITTED);
+        } catch (error) {
+          result = reply(false, error instanceof Error ? error.message : String(error));
+        }
       }
+      if (request.onToolObservation) {
+        const item = { type: "dynamicToolCall", id: params.callId, tool: WORKER_MESSAGE_TOOL_NAME };
+        project("item/started", { threadId, turnId: acceptedTurnId, item: { ...item, arguments: params.arguments } });
+        const pending = workerReplies.get(acceptedTurnId) ?? [];
+        pending.push({ ...item, ...result });
+        workerReplies.set(acceptedTurnId, pending);
+      }
+      return result;
     });
     // The turn run() currently tracks. Turn-interrupt steering republishes it
     // to the replacement turn, and default steering plus terminal controls
@@ -413,6 +438,7 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
 
     // A replacement already in flight may have been accepted/completed
     // during drain. Prefer its cached final items without issuing new work.
+    for (const turnId of workerReplies.keys()) flushWorkerReplies(turnId);
     completedTurn = threadId && activeTurnId ? rpc.completedTurn(threadId, activeTurnId) ?? completedTurn : completedTurn;
     const timedOut = rpc.timedOut;
     const aborted = rpc.aborted;

@@ -1,1 +1,0 @@
-- On Windows, saving automatic review state and recording a review delivery now retry briefly when another program has the file open. Before, one refused save could stop review feedback from being sent. If a save still fails, the warning now includes the error code.

@@ -1,1 +1,0 @@
-- A popup that closes or crashes while the browser is still setting up its tab is now noticed. Before, the closed tab stayed listed, and closing the browser then failed and blocked further browser use.

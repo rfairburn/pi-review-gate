@@ -1,1 +1,0 @@
-- Tests now wait for another process to write its result file, not just create it, and fake workers retry a file replacement that Windows briefly refuses. A busy machine no longer fails these tests.

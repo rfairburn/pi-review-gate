@@ -5443,6 +5443,10 @@ test("Host resources picker starts on Local and uses logical owner identity", as
   });
   openResourcePane(harness);
   assert.deepEqual(latestResourceRequest(harness).target, { kind: "local" });
+  harness.controller.renderForm(80, 24);
+  assert.ok(harness.controller.captureReviewSettingsPresentation());
+  harness.send(ENTER); // No written-frame receipt for the Host row yet.
+  await flushResourceScreen();
   assert.match(resourceFormLines(harness).join("\n"), /→ Host: Local/);
   await openResourcePicker(harness);
   const picker = resourceFormLines(harness).join("\n");

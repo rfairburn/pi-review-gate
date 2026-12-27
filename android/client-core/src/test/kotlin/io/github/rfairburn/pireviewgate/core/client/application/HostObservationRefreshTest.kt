@@ -27,7 +27,12 @@ import kotlin.test.assertFalse
 
 class HostObservationRefreshTest {
     @Test
-    fun `explicit refresh resyncs once and resubscribes only after confirmation`() = runBlocking {
+    fun `explicit refresh resyncs once and resubscribes only after confirmation`() = checkRefresh(true)
+
+    @Test
+    fun `refresh before the initial snapshot also waits for confirmed retirement`() = checkRefresh(false)
+
+    private fun checkRefresh(initialSnapshot: Boolean) = runBlocking {
         val context: CoroutineContext = coroutineContext
         val harness = RuntimeHarness(context)
         val scope = CoroutineScope(context + Job())
@@ -46,13 +51,13 @@ class HostObservationRefreshTest {
         try {
             val (channel, _) = harness.attach(HOST_A)
             harness.subscribed(HOST_A, channel, ALL_ROSTER_CAPABILITIES + RosterWire.HOST_OBSERVATION_CAPABILITY)
-            harness.publishSnapshot(channel, rows = emptyList())
+            if (initialSnapshot) harness.publishSnapshot(channel, rows = emptyList())
             pump()
             val lane = requireNotNull(harness.hostState(HOST_A))
             val host = HostUiState(
                 host = ConfiguredHost(HostId.parse(HOST_A), HostLabel.parse("Owner A"), Endpoint("owner-a.invalid", 8443)),
                 connection = HostConnectionState.CONNECTED,
-                roster = RosterSnapshot(RosterFreshness.CURRENT, RUN_ID, 1, emptyList()),
+                roster = if (initialSnapshot) RosterSnapshot(RosterFreshness.CURRENT, RUN_ID, 1, emptyList()) else null,
                 capabilities = HostCapabilities.fromAcknowledged(lane.roster.capabilities, lane.roster.minor ?: 0),
             )
 

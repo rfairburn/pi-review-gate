@@ -15911,11 +15911,6 @@ export class SidebarController {
       return;
     }
     const fresh = !isKeyRelease(data) && !isKeyRepeat(data);
-    // Only the plain resource screen uses the existing observation keyboard
-    // path. The chooser is a Review-settings screen and keeps its written-frame
-    // proof, just like the picker it reuses.
-    const hostResources = this.formKind === "host-resources" && this.hostResourcesTransaction
-      && !this.hostResourcesPickerActive;
     const cancel = session.matchesCancel(data);
     const screen = session.screen;
     if (screen === undefined) {
@@ -15976,10 +15971,10 @@ export class SidebarController {
     // Cancel, Escape, and the Confirm/Save refusal paths are unchanged.
     if (screen.disclosure !== undefined && !disclosureCancel && !save && !confirm
       && !this.reviewSettingsScreenDrawn(session, screen.id)) return;
-    // Host resources are read-only observations, not a persisted editor. Its
-    // keyboard actions keep the existing request fences; the shared written
-    // frame gate remains mandatory for pointer activation and Review settings.
-    if (!hostResources && (save || confirm) && !this.reviewSettingsScreenDrawn(session, screen.id)) {
+    if ((save || confirm) && !this.reviewSettingsScreenDrawn(session, screen.id)) {
+      // Both the Host row and its picker require a written frame. Neither
+      // belongs to the settings editor, so don't show its refusal notice.
+      if (this.formKind === "host-resources") return;
       // No confirm or save from a frame the operator was not shown: it must be
       // the current view, completely drawn, and actually written by Main. A
       // new refusal takes the slot again (even over a restored disclosure),

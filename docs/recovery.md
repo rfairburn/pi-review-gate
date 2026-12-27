@@ -387,9 +387,10 @@ worktrees are removed after completion; dirty or conflicted worktrees are preser
 diagnosis ([Delegated execution](delegated-execution.md#landing-and-source-preservation)).
 
 If a continued task's worktree is missing, it is recreated from the verified
-checkpoint. A recreation that did not finish is recorded, and that folder is never
-used as it is: the next continuation removes it and starts again. If Git may still
-be running in it, or the application stopped before Git's exit was known, the
+checkpoint. A recreation or removal that did not finish is recorded, and that folder
+is never used as it is: the next continuation removes it and starts again. If Git
+refuses a removal and no tracked file is missing, for example because a new file has
+just appeared, the folder is kept and used as it is. If Git may still be running in it, or the application stopped before Git's exit was known, the
 continuation is refused. The message names the folder and a marker file,
 `worktree-git-running.txt`, in the task's artifact directory. Once no Git process
 uses the folder, delete that file and continue again.

@@ -925,8 +925,12 @@ export const EFFECT_GUARD_FORCE_MERGE_REVOKED =
 export const EFFECT_GUARD_MARK_CLEAN_REVOKED =
   "The calling session is no longer current; no conflict gate or task was changed.";
 
-/** #1371: how long a multi-task steer waits for transports before it reports what each task's steer reached. */
-const MULTI_STEER_ACKNOWLEDGEMENT_WAIT_MS = 60_000;
+/**
+ * #1371: how long a multi-task steer waits for transports before it reports
+ * what each task's steer reached. Well inside the shortest tool-call limit of
+ * any harness (Codex's 60 s relay limit), so the report always arrives.
+ */
+export const MULTI_STEER_ACKNOWLEDGEMENT_WAIT_MS = 30_000;
 
 function steerSkipReason(task: BackgroundTaskRecord): string {
   if (isArchivableTaskState(task.state)) return `already finished (${task.state})`;
@@ -4802,7 +4806,7 @@ export class BackgroundExecutionController {
    * the others are reported as skipped, with no command recorded. One target's
    * failure never withdraws or hides another's delivery, and neither does one
    * whose transport does not answer: after a bounded wait its steer is reported
-   * as it stands, and it still settles (and wakes on failure) on its own.
+   * as it stands, and it still settles on its own.
    */
   async steerMany(input: {
     executionId: string;
@@ -4863,6 +4867,7 @@ export class BackgroundExecutionController {
       command: duplicate ?? (steerable ? this.recordSteer(task, input) : undefined),
       fresh: duplicate === undefined && steerable,
       skipped: duplicate === undefined && !steerable ? steerSkipReason(task) : undefined,
+      finished: isArchivableTaskState(task.state),
       error: undefined as string | undefined,
     }));
     const fresh = attempts.filter((attempt) => attempt.fresh);
@@ -4894,7 +4899,7 @@ export class BackgroundExecutionController {
     }
     const outcomes = attempts.map(({ task, command, skipped, error }): BackgroundSteerOutcome => {
       const detail = skipped ?? command?.error ?? error
-        ?? (command?.status === "delivered" ? "sent, but not acknowledged yet; a failure will be reported as an event" : undefined);
+        ?? (command?.status === "delivered" ? "sent, but no acknowledgement is recorded yet; inspect the task for the outcome" : undefined);
       const durabilityWarning = command && this.steerWarnings.get(command);
       return {
         taskId: task.taskId,
@@ -4911,8 +4916,8 @@ export class BackgroundExecutionController {
       scope: requested ? "selected" : "all",
       instructionId: input.instructionId,
       interrupt: input.interrupt === true,
-      complete: attempts.every(({ task, command, skipped }) => command?.status !== "failed"
-        && (skipped === undefined || (!requested && isArchivableTaskState(task.state)))),
+      complete: attempts.every(({ command, skipped, finished }) => command?.status !== "failed"
+        && (skipped === undefined || (!requested && finished))),
       outcomes,
       archivedCount: requested ? 0 : group.settledArchivedCount ?? 0,
     };

@@ -1186,10 +1186,11 @@ tasks is still refused as ambiguous and never becomes a broadcast.
   `PARTIAL` if any steer failed or any task was skipped, except that finished
   tasks do not make a whole-group steer partial. Do not resend to the tasks that
   took the instructions.
-- **Unanswered delivery.** The call waits up to 60 seconds for workers to
+- **Unanswered delivery.** The call waits up to 30 seconds for workers to
   acknowledge. A worker that has not answered by then is reported as
   `delivered`, or `queued` if an earlier steer is still in the way, so it cannot
-  hold back the other results. A later failure still arrives as an event.
+  hold back the other results. Inspect the task for the final outcome; a later
+  refusal normally also arrives as an event.
 - **Interrupting.** `interrupt: true` applies to every steered task, each with
   the single-task behavior above.
 - **Repeating a call.** With the same `instructionId`, tasks that already have

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   EFFECT_GUARD_STEER_REVOKED,
+  MULTI_STEER_ACKNOWLEDGEMENT_WAIT_MS,
   type BackgroundExecutionController,
   type BackgroundExecutionGroup,
   type BackgroundFaultHooks,
@@ -10,6 +11,7 @@ import type { BackgroundTaskRecord } from "../src/execution/task-state";
 import { INLINE_SETTLED_TASK_LIMIT, MAX_UNSETTLED_TASKS_PER_EXECUTION } from "../src/execution/background-group-store";
 import { renderSubtaskResultCollapsed } from "../src/execution/subtask-result-collapsed";
 import { renderSubtaskResultExpanded } from "../src/execution/subtask-result-expanded";
+import { codexRelayToolTimeoutMs } from "../src/session-host/native-mcp-relay";
 import { projectClaudeManagedToolInput, projectClaudeManagedToolResult } from "../src/session-host/native-review-managed-evidence";
 import type { ExecutorInteractionAcknowledgement, ExecutorSteerOptions } from "../src/execution/types";
 import { settleOldestUnsettled, waitFor } from "./helpers/background-controller-fixtures";
@@ -231,11 +233,13 @@ test("a worker that cannot take live steering stays queued, and one that never a
     h.run(2, () => new Promise((resolve) => { answer = resolve; }));
     const result = await h.controller.steerMany(
       { executionId: h.executionId, taskIds: "all", instructions: "go", instructionId: "bounded", actor: "model" },
-      { acknowledgementWaitMs: 250 },
+      { acknowledgementWaitMs: 2_000 },
     );
     assert.deepEqual(result.outcomes.map(({ status }) => status), ["acknowledged", "queued", "delivered"]);
-    assert.match(result.outcomes[2]!.detail!, /not acknowledged yet/);
+    assert.match(result.outcomes[2]!.detail!, /no acknowledgement is recorded yet/);
     assert.equal(result.complete, true);
+    // Codex drops a call at its relay limit; the partial result must beat it.
+    assert.ok(MULTI_STEER_ACKNOWLEDGEMENT_WAIT_MS <= codexRelayToolTimeoutMs("SubtasksSteer", {}) / 2);
     answer({ status: "acknowledged", message: "finally" });
     await waitFor(() => steersOf(h.task(2))[0]?.status === "acknowledged");
   } finally {

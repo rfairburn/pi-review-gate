@@ -437,8 +437,11 @@ test("broker refuses loopback, private, and unresolvable destinations with zero 
     assert.equal(summary.ledger.length, 0);
     assert.ok(summary.omissions.length >= 8, "every refusal must be disclosed as a bounded omission");
   } finally {
-    await broker.close();
-    await close(loopbackTarget);
+    try {
+      await broker.close();
+    } finally {
+      await close(loopbackTarget);
+    }
   }
 });
 
@@ -529,8 +532,11 @@ test("broker local-network opt-in never relaxes budgets defaults or per-render a
     assert.equal(authenticated.status, 200);
     assert.equal(authenticated.body, "origin-ok");
   } finally {
-    await broker.close();
-    await close(origin);
+    try {
+      await broker.close();
+    } finally {
+      await close(origin);
+    }
   }
 });
 
@@ -598,8 +604,11 @@ test("broker challenges unauthenticated clients with 407 and admits only the ren
     assert.equal(broker.summary().refusals, 0);
     assert.equal(broker.summary().ledger.length, 2);
   } finally {
-    await broker.close();
-    await close(origin);
+    try {
+      await broker.close();
+    } finally {
+      await close(origin);
+    }
   }
 });
 
@@ -1892,9 +1901,15 @@ test(
       assert.equal(packets, 0, "WebRTC must not send non-proxied UDP to a loopback STUN endpoint");
       assert.equal(broker.summary().ledger.length, 0, "no tunneled STUN traffic may reach the loopback listener either");
     } finally {
-      await browser.close();
-      await broker.close();
-      stun.close();
+      try {
+        await browser.close();
+      } finally {
+        try {
+          await broker.close();
+        } finally {
+          stun.close();
+        }
+      }
     }
   },
 );
@@ -1928,9 +1943,15 @@ test(
       assert.equal(dials.length, 0);
       assert.ok(broker.summary().refusals >= 1, "the bypass attempt must be refused at the broker and recorded");
     } finally {
-      await browser.close();
-      await broker.close();
-      await close(target);
+      try {
+        await browser.close();
+      } finally {
+        try {
+          await broker.close();
+        } finally {
+          await close(target);
+        }
+      }
     }
   },
 );

@@ -518,7 +518,12 @@ function resultOf(payload: NativeCodexTuiRelayRootItemPayload, privateSpawn: boo
         changes: payload.changes.map(change => nativeCodexFileChangeResult(change, payload.status === "completed")),
       };
     case "mcpToolCall":
-      return { status: payload.status, result: payload.result, error: payload.error };
+      return {
+        status: payload.status,
+        result: payload.result,
+        ...(payload.structuredContent === undefined ? {} : { structuredContent: payload.structuredContent }),
+        error: payload.error,
+      };
     case "dynamicToolCall":
       return { status: payload.status, success: payload.success, contentItems: payload.contentItems };
     case "webSearch":
@@ -1665,10 +1670,22 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     // direct tool such as `write`. This neither asserts nor denies a mutation;
     // a real workspace delta still qualifies a snapshot on its own.
     const extensionTool = isExtensionTool(payload, this.#sink.managedServerName);
+    const displayOnlyInput = (payload.itemType === "commandExecution" || payload.itemType === "mcpToolCall"
+      || payload.itemType === "dynamicToolCall") && payload.inputClipped === true;
+    const withoutDisplayOnlyFindings = (candidate: NativeCodexProjectedToolEvidence): NativeCodexProjectedToolEvidence => {
+      // Keep outcome facts, but never let an excerpt become a path or write signal.
+      const riskSignals = candidate.riskSignals.filter(signal => signal === "tool_result_error" || signal === "approval_declined");
+      const neutral = { ...candidate, candidatePaths: [], riskSignals };
+      // A direct mutation label alone is also a write finding. If clearing the
+      // excerpt did not neutralize that label, retain the existing closed marker.
+      return !isResult && isWriteObservation(neutral)
+        ? { ...neutral, riskSignals: [...riskSignals, UNCLASSIFIED_EFFECTS] }
+        : neutral;
+    };
     return {
       event: extensionTool
         ? { ...event, candidatePaths: [], riskSignals: [...event.riskSignals.filter(signal => signal === "approval_declined"), UNCLASSIFIED_EFFECTS] }
-        : event,
+        : displayOnlyInput ? withoutDisplayOnlyFindings(event) : event,
       incomplete: projection.incomplete === true,
     };
   }

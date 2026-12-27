@@ -49,7 +49,8 @@ import {
   type NativeCodexTuiRelaySpecialItem,
 } from "../src/session-host/native-codex-tui-relay";
 import type { NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native-codex-tui-root-facts";
-import { buildEvidenceBundle, projectObservedToolEvidence, type EvidenceEvent } from "../src/evidence";
+import { buildEvidenceBundle, omitEvidenceMedia, projectObservedToolEvidence, type EvidenceEvent } from "../src/evidence";
+import { redactSensitiveText } from "../src/redaction";
 import { createReviewBundle, removeReviewBundle } from "../src/bundle";
 import { readReviewerEvidence } from "./reviewer-evidence";
 import { sessionPeerHostId } from "../src/session-host/session-peer";
@@ -142,6 +143,19 @@ function itemNotice(input: ItemNoticeInput): NativeCodexTuiRelayRootEdgeNotice {
 
 function snapshot(input: NativeCodexTuiRootFactsSnapshot): () => NativeCodexTuiRootFactsSnapshot {
   return () => input;
+}
+
+/** Check one middle clip against the complete redacted, media-omitted value. */
+function assertClippedText(text: string, safe: string, label: string): void {
+  const match = /\n\[\.\.\. truncated: characters (\d+)-(\d+) of (\d+) omitted \.\.\.\]\n/.exec(text);
+  assert.ok(match, `${label} has an explicit omitted range`);
+  assert.equal(Number(match[3]), safe.length, `${label} reports the complete safe length`);
+  assert.equal(text.slice(0, match.index), safe.slice(0, Number(match[1]) - 1), `${label} keeps the original head`);
+  assert.equal(text.slice(match.index + match[0].length), safe.slice(Number(match[2])), `${label} keeps the original tail`);
+}
+
+function assertClippedSafeText(text: string, original: string, label: string): void {
+  assertClippedText(text, redactSensitiveText(omitEvidenceMedia(original) as string), label);
 }
 
 /** The window token a test pretends the relay issued for one native turn/start. */
@@ -2247,6 +2261,301 @@ test("real relay: an oversized command is not promoted to a write identity", asy
     await until(() => h.observations.some((observation) => observation.toolId === "clipped-command" && observation.result !== undefined), "the command result");
     const result = h.observations.find((observation) => observation.toolId === "clipped-command" && observation.result !== undefined);
     assert.deepEqual(result?.result?.candidatePaths, []);
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: oversized command input keeps redacted ends without write promotion", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const target = "/work/clipped-input-decoy-1260";
+    const head = "COMMAND-INPUT-HEAD-1260";
+    const ending = "COMMAND-INPUT-ENDING-1260";
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    const command = `touch ${target}\n${head}\n${"c".repeat(40 * 1024)}\n${ending}\nsecret=${secret}`;
+    const item = { id: "clipped-input-command", type: "commandExecution", command, source: "agent" };
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } },
+    });
+    await until(() => h.observations.some((observation) => observation.toolId === item.id), "the oversized command call");
+    const call = h.observations.find((observation) => observation.toolId === item.id);
+    assert.ok(call?.call);
+    assert.equal(call.incomplete, true, "the command excerpt is disclosed");
+    assert.deepEqual(call.call.candidatePaths, [], "the clipped command supplies no path identity");
+    assert.equal(call.call.riskSignals.includes("shell_touch"), false, "the clipped command supplies no write signal");
+    assert.equal(isReviewableToolObservation(call.call), false, "the clipped command cannot arm review eligibility");
+
+    const detail = call.call.detail ?? "";
+    assertClippedSafeText(detail, command, "command");
+    assert.ok(detail.includes(head) && detail.includes(ending));
+    assert.ok(detail.includes("secret=[REDACTED]"));
+    assert.equal(detail.includes(secret), false, "the raw credential never reaches evidence");
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: oversized MCP and dynamic arguments retain bounded redacted excerpts", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    const mcpHead = "MCP-ARG-HEAD-1260";
+    const mcpEnding = "MCP-ARG-ENDING-1260";
+    const dynamicHead = "DYNAMIC-ARG-HEAD-1260";
+    const dynamicEnding = "DYNAMIC-ARG-ENDING-1260";
+    const mcpArgument = `${mcpHead}\n${"m".repeat(4 * 1024)}\n${mcpEnding}\nsecret=${secret}`;
+    const dynamicArgument = `${dynamicHead}\n${"d".repeat(4 * 1024)}\n${dynamicEnding}\nsecret=${secret}`;
+    const items = [
+      { id: "mcp-big-args", type: "mcpToolCall", server: "fixture", tool: "lookup",
+        arguments: { query: mcpArgument, keep: "small" } },
+      { id: "dynamic-big-args", type: "dynamicToolCall", tool: "lookup",
+        arguments: { input: dynamicArgument } },
+    ] as const;
+    for (const item of items) {
+      h.backend.send({ jsonrpc: "2.0", method: "item/started",
+        params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } } });
+    }
+    await until(() => h.observations.length >= items.length, "both oversized argument calls");
+    for (const [index, item] of items.entries()) {
+      const call = h.observations.find((observation) => observation.toolId === item.id);
+      assert.ok(call?.call, `${item.id} call`);
+      assert.equal(call.incomplete, true, `${item.id} disclosure`);
+      assert.deepEqual(call.call.candidatePaths, [], `${item.id} supplies no path identity`);
+      assert.equal(isReviewableToolObservation(call.call), false, `${item.id} cannot arm review eligibility`);
+      const detail = JSON.parse(call.call.detail ?? "{}") as Record<string, unknown>;
+      const value = index === 0 ? detail.query : detail.input;
+      assert.equal(typeof value, "string", `${item.id} retains its argument value`);
+      const original = index === 0 ? mcpArgument : dynamicArgument;
+      assertClippedSafeText(value as string, original, item.id);
+      assert.ok((value as string).includes(index === 0 ? mcpHead : dynamicHead));
+      assert.ok((value as string).includes(index === 0 ? mcpEnding : dynamicEnding));
+      assert.equal((value as string).includes(secret), false, `${item.id} redacts the credential`);
+      assert.ok(JSON.stringify(call.call).includes("[REDACTED]"));
+    }
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: aggregate argument clipping does not double clip safe lengths", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const originals = Array.from({ length: 16 }, (_, index) =>
+      `AGGREGATE-${index}-HEAD-1260${"x".repeat(2_048)}AGGREGATE-${index}-ENDING-1260`);
+    const argumentsValue = Object.fromEntries(originals.map((value, index) => [`field${index}`, [value]]));
+    const item = { id: "mcp-aggregate-args", type: "mcpToolCall", server: "fixture", tool: "lookup", arguments: argumentsValue };
+    h.backend.send({ jsonrpc: "2.0", method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } } });
+    await until(() => h.observations.some((observation) => observation.toolId === item.id), "the aggregate argument call");
+    const call = h.observations.find((observation) => observation.toolId === item.id);
+    assert.ok(call?.call);
+    assert.equal(call.incomplete, true);
+    const detail = JSON.parse(call.call.detail ?? "null") as Record<string, unknown>;
+    assert.equal(Array.isArray(detail), false, "the bounded argument object remains available");
+    for (const [index, original] of originals.entries()) {
+      const values = detail[`field${index}`];
+      assert.ok(Array.isArray(values), `field ${index} remains available`);
+      assert.equal(typeof values[0], "string", `field ${index} retains text`);
+      assertClippedSafeText(values[0] as string, original, `aggregate field ${index}`);
+      assert.ok((values[0] as string).includes(`AGGREGATE-${index}-HEAD-1260`));
+      assert.ok((values[0] as string).includes(`AGGREGATE-${index}-ENDING-1260`));
+    }
+
+    const escapeUnit = String.fromCharCode(34, 92, 9, 10); // quote, backslash, tab, newline
+    const escapeOriginals = Array.from({ length: 4 }, (_, index) =>
+      `ESCAPE-${index}-HEAD-1260${escapeUnit.repeat(3_072)}ESCAPE-${index}-ENDING-1260`);
+    const escapeItem = { id: "mcp-escape-args", type: "mcpToolCall", server: "fixture", tool: "lookup",
+      arguments: Object.fromEntries(escapeOriginals.map((value, index) => [`escape${index}`, [value]])) };
+    h.backend.send({ jsonrpc: "2.0", method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...escapeItem, status: "inProgress" } } });
+    await until(() => h.observations.some((observation) => observation.toolId === escapeItem.id), "the escape-heavy argument call");
+    const escapeCall = h.observations.find((observation) => observation.toolId === escapeItem.id);
+    assert.ok(escapeCall?.call);
+    const escapeDetail = JSON.parse(escapeCall.call.detail ?? "null") as Record<string, unknown>;
+    for (const [index, original] of escapeOriginals.entries()) {
+      const values = escapeDetail[`escape${index}`];
+      assert.ok(Array.isArray(values), `escape field ${index} remains available`);
+      assert.equal(typeof values[0], "string");
+      assertClippedSafeText(values[0] as string, original, `escape field ${index}`);
+      assert.ok((values[0] as string).includes(`ESCAPE-${index}-HEAD-1260`));
+      assert.ok((values[0] as string).includes(`ESCAPE-${index}-ENDING-1260`));
+    }
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: MCP structured content is projected with bounded redacted detail", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const reportHead = "STRUCTURED-HEAD-1260";
+    const reportEnding = "STRUCTURED-ENDING-1260";
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    const mediaPayload = "A".repeat(4 * 1024);
+    const report = `${reportHead}\n${"s".repeat(4 * 1024)}\n${reportEnding}\nsecret=${secret}`;
+    const item = { id: "mcp-structured", type: "mcpToolCall", server: "fixture", tool: "lookup" };
+    h.backend.send({ jsonrpc: "2.0", method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress", arguments: { query: "small" } } } });
+    h.backend.send({ jsonrpc: "2.0", method: "item/completed",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "completed",
+        result: {
+          content: [{ type: "text", text: "fallback text" }],
+          structuredContent: { report, credential: secret, media: `data:image/png;base64,${mediaPayload}` },
+          _meta: null,
+        }, error: null } } });
+    await until(() => h.observations.length >= 2, "the structured MCP pair");
+    const result = h.observations.find((observation) => observation.toolId === item.id && observation.result !== undefined);
+    assert.ok(result);
+    assert.equal(result.incomplete, true, "the bounded structured view remains explicitly partial");
+    const detail = result.result?.detail ?? "";
+    const parsed = JSON.parse(detail) as {
+      structuredContent?: { report?: unknown; credential?: unknown; media?: unknown };
+      result?: { texts?: unknown[]; omitted?: number };
+    };
+    assert.ok(parsed.structuredContent, "structuredContent reaches the shared projector");
+    assert.equal(typeof parsed.structuredContent.report, "string");
+    assertClippedSafeText(parsed.structuredContent.report as string, report, "structuredContent.report");
+    assert.ok((parsed.structuredContent.report as string).includes(reportHead));
+    assert.ok((parsed.structuredContent.report as string).includes(reportEnding));
+    const structured = JSON.stringify(parsed.structuredContent);
+    assert.ok(structured.includes("[REDACTED]"), "structured secrets are redacted");
+    assert.ok(structured.includes("[media bytes omitted]"), "structured media is omitted");
+    assert.equal(structured.includes(secret) || structured.includes(mediaPayload), false);
+    assert.deepEqual(parsed.result?.texts, ["fallback text"], "the existing closed text projection remains intact");
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: structured content aggregate clipping preserves safe lengths", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const escapeUnit = String.fromCharCode(34, 92, 9, 10);
+    const originals = Array.from({ length: 4 }, (_, index) =>
+      `STRUCTURED-ESCAPE-${index}-HEAD-1260${escapeUnit.repeat(3_072)}STRUCTURED-ESCAPE-${index}-ENDING-1260`);
+    const structuredContent = Object.fromEntries(originals.map((value, index) => [`escape${index}`, [value]]));
+    const item = { id: "mcp-structured-aggregate", type: "mcpToolCall", server: "fixture", tool: "lookup" };
+    h.backend.send({ jsonrpc: "2.0", method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress", arguments: { query: "small" } } } });
+    h.backend.send({ jsonrpc: "2.0", method: "item/completed",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "completed",
+        result: { content: [{ type: "text", text: "structured aggregate fallback" }], structuredContent, _meta: null }, error: null } } });
+    await until(() => h.observations.length >= 2, "the aggregate structured MCP pair");
+    const result = h.observations.find((observation) => observation.toolId === item.id && observation.result !== undefined);
+    assert.ok(result);
+    const detail = result.result?.detail ?? "";
+    assert.ok(detail.length < 20_000, "the structured result remains bounded after result framing");
+    const parsed = JSON.parse(detail) as { structuredContent?: Record<string, unknown> };
+    assert.ok(parsed.structuredContent);
+    for (const [index, original] of originals.entries()) {
+      const values: unknown = parsed.structuredContent[`escape${index}`];
+      assert.ok(Array.isArray(values), `structured escape field ${index} remains available`);
+      assert.equal(typeof values[0], "string");
+      assertClippedSafeText(values[0] as string, original, `structured escape field ${index}`);
+      assert.ok((values[0] as string).includes(`STRUCTURED-ESCAPE-${index}-HEAD-1260`));
+      assert.ok((values[0] as string).includes(`STRUCTURED-ESCAPE-${index}-ENDING-1260`));
+    }
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: aggregate media objects are omitted before bounding for arguments and structured content", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const mediaPayload = "A".repeat(20_000);
+    const screenshot = { type: "image", mimeType: "image/png", data: mediaPayload };
+    const makeRows = (cellLength: number) => Array.from({ length: 16 }, (_, row) =>
+      Object.fromEntries(Array.from({ length: 16 }, (_, column) => [
+        `f${column}`,
+        `${String(row).padStart(2, "0")}${String(column).padStart(2, "0")}${"r".repeat(cellLength - 4)}`,
+      ] as const)));
+    const structuredItem = { id: "mcp-media-structured", type: "mcpToolCall", server: "fixture", tool: "lookup" };
+    h.backend.send({ jsonrpc: "2.0", method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...structuredItem, status: "inProgress", arguments: { query: "small" } } } });
+    h.backend.send({ jsonrpc: "2.0", method: "item/completed",
+      params: { threadId: ROOT, turnId: TURN, item: { ...structuredItem, status: "completed",
+        result: { content: [{ type: "text", text: "structured media fallback" }],
+          structuredContent: { screenshot, rows: makeRows(40) }, _meta: null }, error: null } } });
+    const argumentItem = { id: "mcp-media-args", type: "mcpToolCall", server: "fixture", tool: "lookup",
+      // The input budget is larger; 80-character cells force its aggregate path too.
+      arguments: { screenshot, rows: makeRows(80) } };
+    h.backend.send({ jsonrpc: "2.0", method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...argumentItem, status: "inProgress" } } });
+    await until(() => h.observations.length >= 3, "the media argument and structured result");
+    const argumentCall = h.observations.find((observation) => observation.toolId === argumentItem.id);
+    const structuredResult = h.observations.find((observation) => observation.toolId === structuredItem.id && observation.result !== undefined);
+    assert.ok(argumentCall?.call);
+    assert.ok(structuredResult);
+    assert.equal(argumentCall.incomplete, true, "the oversized media omission remains disclosed");
+    assert.equal(structuredResult.incomplete, true);
+    const rendered = JSON.stringify(h.observations);
+    assert.equal(rendered.includes(mediaPayload), false, "raw typed-media bytes never reach evidence");
+    assert.equal(rendered.includes("A".repeat(1_024)), false, "no long media run survives either fallback");
+    const bytes = { ...argumentItem, id: "mcp-byte-array", arguments: { screenshot: { type: "image", data: Array(40).fill(42) } } };
+    h.backend.send({ jsonrpc: "2.0", method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...bytes, status: "inProgress" } } });
+    await until(() => h.observations.some(observation => observation.toolId === bytes.id), "the media array call");
+    const byteCall = h.observations.find(observation => observation.toolId === bytes.id);
+    assert.equal(byteCall?.incomplete, true);
+    assert.match(byteCall?.call?.detail ?? "", /media bytes omitted/);
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: complete MCP arguments between 12 and 20 KiB remain intact", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const originals = Array.from({ length: 14 }, (_, index) =>
+      `${String(index).padStart(2, "0")}${"v".repeat(998)}`);
+    assert.ok(originals.every((value) => value.length === 1_000));
+    const item = { id: "mcp-complete-args", type: "mcpToolCall", server: "fixture", tool: "lookup",
+      arguments: { ...Object.fromEntries(originals.map((value, index) => [`field${index}`, value])), more: originals.slice(0, 5) } };
+    const encoded = JSON.stringify(item.arguments, null, 2);
+    assert.ok(encoded.length > 19_000 && encoded.length <= 20_000);
+    h.backend.send({ jsonrpc: "2.0", method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } } });
+    await until(() => h.observations.some((observation) => observation.toolId === item.id), "the complete argument call");
+    const call = h.observations.find((observation) => observation.toolId === item.id);
+    assert.ok(call?.call);
+    assert.equal(call.incomplete, undefined, "previously complete arguments remain complete");
+    assert.equal(call.call.detail, encoded);
+    const detail = JSON.parse(call.call.detail ?? "{}") as Record<string, unknown>;
+    for (const [index, original] of originals.entries()) {
+      assert.equal(detail[`field${index}`], original, `field ${index} remains whole`);
+    }
   } finally {
     tui.close();
     await h.close();

@@ -264,6 +264,7 @@ import {
   CODEX_IDENTITY_ONLY_ITEM_TYPES,
   CODEX_ROOT_ITEM_IDENTITY_MAX_NAME_CHARS,
   EVIDENCE_TEXT_TRUNCATION_MARKER,
+  MAX_OBSERVED_CONTENT_CHARS,
   OMITTED_DIFF_EVIDENCE,
   clipMiddle,
   codexRootItemIdentity,
@@ -274,7 +275,7 @@ import {
 import { projectCodexSpecialItem } from "../execution/adapters/codex-app-server";
 import type { ExecutorToolObservation } from "../execution/types";
 import { isRecord } from "../record-guard";
-import { redactSensitiveText } from "../redaction";
+import { redactSensitiveText, redactSensitiveValue } from "../redaction";
 import { nativePeerModel } from "./native-peer-model";
 import { isUserGuidance } from "./native-review-guidance";
 import { redactSessionSpawnToolInput, SESSION_SPAWN_WITHHELD_CLONE } from "./spawn-evidence";
@@ -337,6 +338,8 @@ export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS = 64;
 export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_DEPTH = 3;
 export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_ENTRIES = 16;
 export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS = 1_024;
+/** Pretty-encoded JSON detail headroom below the shared projector's limits. */
+export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_JSON_DETAIL_CHARS = 12 * 1_024;
 
 /** The native interactive client's own `initialize` name. */
 export const NATIVE_CODEX_TUI_RELAY_GENUINE_CLIENT_NAME = "codex-tui";
@@ -1570,6 +1573,8 @@ export type NativeCodexTuiRelayRootItemPayload =
   | {
       readonly itemType: "commandExecution";
       readonly truncated: boolean;
+      /** The command is a display excerpt and must not supply write identities. */
+      readonly inputClipped?: boolean;
       readonly command: string | null;
       readonly status: string | null;
       readonly exitCode: number | null;
@@ -1584,15 +1589,19 @@ export type NativeCodexTuiRelayRootItemPayload =
   | {
       readonly itemType: "mcpToolCall";
       readonly truncated: boolean;
+      /** Argument excerpts are display-only and cannot supply write identities. */
+      readonly inputClipped?: boolean;
       readonly server: string | null;
       readonly tool: string | null;
       readonly status: string | null;
       readonly arguments: NativeCodexTuiRelayBoundedValue;
+      /** A bounded, redacted display projection of the provider's structured result. */
+      readonly structuredContent?: NativeCodexTuiRelayBoundedValue;
       /**
        * CLOSED projection, not a JSON copy: only the text members this host
-       * models survive, and `omitted` counts everything that did not. The
-       * provider's `structuredContent` and `_meta` are arbitrary JSON and are
-       * never read.
+       * models survive, and `omitted` counts everything that did not. `_meta`
+       * is arbitrary JSON and is never read; `structuredContent` has its own
+       * bounded projection above rather than a compatibility mirror.
        */
       readonly result: NativeCodexTuiRelayOpaqueContent | null;
       readonly error: { readonly message: string | null } | null;
@@ -1600,6 +1609,8 @@ export type NativeCodexTuiRelayRootItemPayload =
   | {
       readonly itemType: "dynamicToolCall";
       readonly truncated: boolean;
+      /** Argument excerpts are display-only and cannot supply write identities. */
+      readonly inputClipped?: boolean;
       readonly namespace: string | null;
       readonly tool: string | null;
       readonly status: string | null;
@@ -1746,6 +1757,32 @@ export type NativeCodexTuiRelayRootEdgeNotice =
    */
   | { readonly kind: "terminal-unproven"; readonly threadId: string | null };
 
+interface CaptureValueOptions {
+  readonly input?: boolean;
+  readonly redact?: boolean;
+  /** Retain full strings only for a transient aggregate bounding pass. */
+  readonly retainStrings?: boolean;
+  /** Candidate per-string limit used only by the aggregate renderer. */
+  readonly stringLimit?: number;
+}
+
+/** Preserve the incomplete indication when media omission hides a large string or a subtree. */
+function mediaOmissionWasTruncating(original: unknown, projected: unknown, depth = 0): boolean {
+  if (depth >= 32) return false;
+  if (typeof projected === "string" && (Array.isArray(original) || isRecord(original))) return true;
+  if (typeof original === "string" && typeof projected === "string") {
+    return original !== projected && original.length > NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS;
+  }
+  if (Array.isArray(original) && Array.isArray(projected)) {
+    return original.some((entry, index) => mediaOmissionWasTruncating(entry, projected[index], depth + 1));
+  }
+  if (isRecord(original) && isRecord(projected)) {
+    return Object.keys(original).some((key) =>
+      mediaOmissionWasTruncating(original[key], projected[key], depth + 1));
+  }
+  return false;
+}
+
 /** Accumulates one item read and records that something had to be left out. */
 class CaptureReader {
   truncated = false;
@@ -1757,6 +1794,8 @@ class CaptureReader {
    * reads this, never `truncated`.
    */
   malformed = 0;
+  /** True when an input string had to be retained only as a display excerpt. */
+  inputClipped = false;
 
   /**
    * A bounded text field. `null` means the provider named none (a permitted
@@ -1829,26 +1868,84 @@ class CaptureReader {
     // the generic bounds run, so an overlong malformed creation field can never
     // be dropped while the destination is kept. The marker always survives.
     const safe = redactSessionSpawnToolInput(toolName, value);
-    const bounded = this.#value(safe, 0);
-    if (safe === value) return bounded;
+    const bounded = this.#boundJson(safe, { input: true });
+    const projected = bounded === undefined || isRecord(bounded) ? bounded : { input: bounded };
+    if (safe === value) return projected;
     this.truncated = true;
     return {
-      ...(isRecord(bounded) ? bounded as Record<string, NativeCodexTuiRelayJsonValue> : {}),
+      ...(isRecord(projected) ? projected as Record<string, NativeCodexTuiRelayJsonValue> : {}),
       createWorkspace: SESSION_SPAWN_WITHHELD_CLONE,
     };
   }
 
+  /** Project structured result data without retaining raw media or secrets. */
+  structuredValue(value: unknown): NativeCodexTuiRelayBoundedValue {
+    return this.#boundJson(value, { redact: true });
+  }
+
+  /**
+   * Bound a JSON subtree, with an aggregate fallback for values whose
+   * individually clipped strings would exceed the shared detail budget. Every
+   * candidate starts at the full redacted value, so no marker describes an excerpt.
+   */
+  #boundJson(value: unknown, options: CaptureValueOptions): NativeCodexTuiRelayBoundedValue {
+    // Typed media objects must be reduced while they are still objects. Once
+    // encoded as one display string, their byte fields are no longer recognizable.
+    const source = omitEvidenceMedia(value);
+    if (mediaOmissionWasTruncating(value, source)) this.truncated = true;
+    const bounded = this.#value(source, 0, options);
+    if (bounded === undefined) return undefined;
+    const encode = (candidate: unknown): string => JSON.stringify(candidate, null, 2) ?? "";
+    const limit = options.input ? MAX_OBSERVED_CONTENT_CHARS : NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_JSON_DETAIL_CHARS;
+    if (encode(bounded).length <= limit) return bounded;
+    const render = (stringLimit: number): NativeCodexTuiRelayBoundedValue =>
+      this.#value(source, 0, { redact: true, stringLimit });
+    const fits = (candidate: NativeCodexTuiRelayBoundedValue): boolean =>
+      candidate !== undefined && encode(candidate).length <= limit;
+    const atMaximum = render(NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS);
+    if (fits(atMaximum)) return atMaximum;
+    // The aggregate itself needs a smaller common string limit. Set the input
+    // display-only bit even when the pressure came from many short fields.
+    this.truncated = true;
+    if (options.input) this.inputClipped = true;
+    let low = 0;
+    let high = NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS - 1;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (fits(render(middle))) low = middle;
+      else high = middle - 1;
+    }
+    const candidate = render(low);
+    if (fits(candidate)) return candidate;
+    // If even minimal markers cannot fit, make one aggregate clip from the
+    // complete safe encoding. This is not a clip of an earlier excerpt.
+    const capped = this.#value(source, 0, { redact: true, retainStrings: true });
+    return capped === undefined ? EVIDENCE_TEXT_TRUNCATION_MARKER : clipMiddle(encode(capped), limit);
+  }
+
   /** A bounded JSON subtree. Anything outside the bounds becomes `undefined`. */
-  #value(value: unknown, depth: number): NativeCodexTuiRelayBoundedValue {
+  #value(value: unknown, depth: number, options: CaptureValueOptions = {}): NativeCodexTuiRelayBoundedValue {
     if (value === null) return null;
     const kind = typeof value;
     if (kind === "string") {
-      const text = value as string;
-      if (text.length <= NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS) return text;
-      // Same rule as a top-level field: an over-limit string is omitted, not
-      // clipped into a fragment that may be neither usable nor recognizable.
+      const original = value as string;
+      const text = options.redact === true
+        ? redactSensitiveText(omitEvidenceMedia(original) as string)
+        : original;
+      const stringLimit = options.stringLimit ?? NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS;
+      const overLimit = original.length > stringLimit;
+      if ((options.redact === true || overLimit) && /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u.test(text)) {
+        this.truncated = true;
+        if (options.input) this.inputClipped = true;
+        return undefined;
+      }
+      if (text.length <= stringLimit || options.retainStrings === true) return text;
+      // Redact and omit media before retaining either end. The marker measures
+      // the complete safe value, never an earlier clipped excerpt.
       this.truncated = true;
-      return undefined;
+      if (options.input) this.inputClipped = true;
+      const safe = options.redact === true ? text : redactSensitiveText(omitEvidenceMedia(original) as string);
+      return clipMiddle(safe, stringLimit);
     }
     if (kind === "number") {
       const numeric = value as number;
@@ -1872,7 +1969,7 @@ class CaptureReader {
         }
         // A dropped entry is recorded as an explicit null in the array, so the
         // consumer can see the hole rather than a silently shortened list.
-        retained.push(this.#value(entries[position], depth + 1) ?? null);
+        retained.push(this.#value(entries[position], depth + 1, options) ?? null);
       }
       return retained;
     }
@@ -1893,7 +1990,11 @@ class CaptureReader {
           this.truncated = true;
           continue;
         }
-        const read = this.#value(child, depth + 1);
+        if (options.redact === true && redactSensitiveValue(null, key) === "[REDACTED]") {
+          kept[key] = "[REDACTED]";
+          continue;
+        }
+        const read = this.#value(child, depth + 1, options);
         if (read !== undefined) kept[key] = read;
         else this.truncated = true;
       }
@@ -2045,7 +2146,7 @@ function readRootItemPayload(
   const reader = new CaptureReader();
   /** How many REQUIRED fields for this type were present-but-malformed. */
   let requiredMalformed = 0;
-  const reqText = (value: unknown, maxChars: number): string | null => {
+  const reqText = (value: unknown, maxChars: number, clip = false, input = false): string | null => {
     // A required field is checked as a RAW value BEFORE any nullable conversion:
     // absent, null, and wrong-type all fail the shape instead of reading as an
     // ordinary "the provider named none".
@@ -2053,7 +2154,9 @@ function readRootItemPayload(
       requiredMalformed += 1;
       return null;
     }
-    return reader.text(value, maxChars);
+    const text = reader.text(value, maxChars, clip);
+    if (input && clip && typeof value === "string" && value.length > maxChars) reader.inputClipped = true;
+    return text;
   };
   const reqName = (value: unknown): string | null =>
     reqText(value, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS);
@@ -2086,7 +2189,8 @@ function readRootItemPayload(
   ): NativeCodexTuiRelayRootItemPayload | null =>
     requiredMalformed > 0
       ? null
-      : (Object.freeze({ ...fields, truncated: reader.truncated }) as unknown as NativeCodexTuiRelayRootItemPayload);
+      : (Object.freeze({ ...fields, truncated: reader.truncated,
+        ...(reader.inputClipped ? { inputClipped: true } : {}) }) as unknown as NativeCodexTuiRelayRootItemPayload);
 
   if (itemType === "commandExecution") {
     // The pinned provider uses explicit null output for a silent exit. A missing
@@ -2097,7 +2201,7 @@ function readRootItemPayload(
     }
     return done({
       itemType,
-      command: reqText(rawItem.command, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS),
+      command: reqText(rawItem.command, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS, true, true),
       status: reqStatus(rawItem.status),
       exitCode: resultSide(() => reader.integer(rawItem.exitCode)),
       output: resultSide(() =>
@@ -2188,6 +2292,15 @@ function readRootItemPayload(
   }
 
   if (itemType === "mcpToolCall") {
+    let structuredContent: NativeCodexTuiRelayBoundedValue = undefined;
+    let structuredOmitted = false;
+    if (isRecord(rawItem.result) && rawItem.result.structuredContent !== undefined && rawItem.result.structuredContent !== null) {
+      structuredContent = reader.structuredValue(rawItem.result.structuredContent);
+      structuredOmitted = structuredContent === undefined;
+      // Keep the old partial-view indication even when the bounded structured
+      // value is useful; a retained excerpt is not a complete provider result.
+      reader.truncated = true;
+    }
     const rawError = rawItem.error;
     const error = rawError == null ? null : {
       message: isRecord(rawError) ? reader.text(rawError.message, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS, true) : null,
@@ -2207,8 +2320,8 @@ function readRootItemPayload(
       arguments: reader.toolArguments(rawItem.arguments, rawItem.tool),
       // CLOSED projections. The provider's MCP result is `{ content: JsonValue[],
       // structuredContent: JsonValue | null, _meta: JsonValue | null }` and its
-      // error is `{ message }`: the arbitrary JSON members are never read, and a
-      // block this host does not model is counted rather than copied.
+      // error is `{ message }`: arbitrary JSON members other than the separately
+      // bounded structuredContent are never read, and an unmodeled block is counted rather than copied.
       result: rawItem.result === undefined || rawItem.result === null
         ? null
         : (() => {
@@ -2218,9 +2331,7 @@ function readRootItemPayload(
               "text",
             );
             if (isRecord(rawItem.result)) {
-              if (rawItem.result.structuredContent !== undefined && rawItem.result.structuredContent !== null) {
-                projected.omitted += 1;
-              }
+              if (structuredOmitted) projected.omitted += 1;
               if (rawItem.result._meta !== undefined && rawItem.result._meta !== null) {
                 projected.omitted += 1;
               }
@@ -2233,6 +2344,7 @@ function readRootItemPayload(
             if (projected.omitted > 0) reader.truncated = true;
             return projected;
           })(),
+      ...(structuredContent === undefined ? {} : { structuredContent }),
       error,
     });
   }

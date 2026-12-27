@@ -15797,26 +15797,30 @@ export class SidebarController {
 
   /**
    * Apply a completed appearance save: the new palette is live immediately,
-   * with no restart and no write to any child, native Pi theme, or config.
+   * with no restart and no write to any child, native Pi theme, or config. A
+   * save can finish after its pane closed; it still applies, and returns false.
    */
   completeThemeSave(requestId: number, theme: SidebarThemeId): boolean {
-    if (this.pendingThemeSave?.requestId !== requestId) return false;
     const validated = parseSidebarThemeId(theme);
-    this.pendingThemeSave = undefined;
     this.themeId = validated;
     this.palette = sidebarPaletteFor(validated);
     this.themeNoticeValue = undefined;
-    this.formError = undefined;
+    const paneOpen = this.pendingThemeSave?.requestId === requestId;
+    if (paneOpen) {
+      this.pendingThemeSave = undefined;
+      this.formError = undefined;
+    }
     this.onInvalidate?.();
-    return true;
+    return paneOpen;
   }
 
-  /** A refused read or write keeps the previous palette active and says so. */
-  failThemeSave(requestId: number, message: string): void {
-    if (this.pendingThemeSave?.requestId !== requestId) return;
+  /** A refused read or write keeps the previous palette active and says so; false when its pane has closed. */
+  failThemeSave(requestId: number, message: string): boolean {
+    if (this.pendingThemeSave?.requestId !== requestId) return false;
     this.pendingThemeSave = undefined;
     this.formError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
     this.onInvalidate?.();
+    return true;
   }
 
   private handleThemePaneInput(data: string): void {
@@ -15906,13 +15910,14 @@ export class SidebarController {
     this.createFormField(this.shortcutDraft.toggle);
   }
 
-  /** Apply a completed atomic Save without changing focus or session ownership. */
+  /**
+   * Apply a completed atomic Save without changing session ownership. A save can
+   * finish after its editor closed; it still applies, and returns false.
+   */
   completeHostShortcutSave(requestId: number, bindings: HostShortcutBindings): boolean {
-    if (this.pendingShortcutSave?.requestId !== requestId || this.formKind !== "shortcuts") return false;
     const configured = normalizeHostShortcutBindings(bindings);
     const effectiveToggle = this.legacyToggleOverride ? this.toggleKey : configured.toggle;
     assertHostShortcutsDistinct(effectiveToggle, configured.returnToMain);
-    this.pendingShortcutSave = undefined;
     this.shortcutWarning = undefined;
     this.configuredShortcuts = configured;
     if (!this.legacyToggleOverride) {
@@ -15921,6 +15926,11 @@ export class SidebarController {
     }
     this.returnToMainKey = configured.returnToMain;
     this.returnToMainLabel = toggleDisplayName(configured.returnToMain);
+    if (this.pendingShortcutSave?.requestId !== requestId || this.formKind !== "shortcuts") {
+      this.onInvalidate?.();
+      return false;
+    }
+    this.pendingShortcutSave = undefined;
     this.shortcutDraft = { ...configured };
     this.disposeFormField();
     this.formKind = undefined;
@@ -15930,13 +15940,14 @@ export class SidebarController {
     return true;
   }
 
-  /** A refused validation/write leaves the same editor open and the active chords unchanged. */
-  failHostShortcutSave(requestId: number, message: string): void {
-    if (this.pendingShortcutSave?.requestId !== requestId || this.formKind !== "shortcuts") return;
+  /** A refused validation/write leaves the same editor open and the active chords unchanged; false when it has closed. */
+  failHostShortcutSave(requestId: number, message: string): boolean {
+    if (this.pendingShortcutSave?.requestId !== requestId || this.formKind !== "shortcuts") return false;
     this.pendingShortcutSave = undefined;
     this.formError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
     this.createFormField(this.shortcutFieldIndex === 0 ? this.shortcutDraft.toggle : this.shortcutDraft.returnToMain);
     this.onInvalidate?.();
+    return true;
   }
 
   private switchShortcutField(): void {
@@ -16410,11 +16421,11 @@ export class SidebarController {
     return true;
   }
 
-  /** A refused write keeps the saved defaults and leaves an open editor's draft to correct. */
-  failLoggingSave(requestId: number, message: string): void {
-    if (this.pendingLoggingSave?.requestId !== requestId) return;
+  /** A refused write keeps the saved defaults and leaves an open editor's draft to correct; false when it has closed. */
+  failLoggingSave(requestId: number, message: string): boolean {
+    if (this.pendingLoggingSave?.requestId !== requestId) return false;
     this.pendingLoggingSave = undefined;
-    if (this.formKind !== "logging") return;
+    if (this.formKind !== "logging") return false;
     this.formError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
     this.loggingDisplay = undefined;
     if (this.loggingUiState.kind === "field") this.createLoggingField();
@@ -16423,6 +16434,7 @@ export class SidebarController {
       this.configureLoggingKeybindings();
       this.onInvalidate?.();
     }
+    return true;
   }
 
   private createFormField(initialText: string): void {

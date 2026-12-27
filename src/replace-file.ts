@@ -17,11 +17,36 @@ export async function replaceFile(temporary: string, path: string): Promise<void
       await rename(temporary, path);
       return;
     } catch (error) {
-      const code = fileErrorCode(error);
-      if (process.platform !== "win32" || attempt >= 5
-        || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+      if (attempt >= REPLACE_ATTEMPTS || !isRefusedReplace(error)) throw error;
       if ((await stat(path).catch(() => undefined))?.isDirectory()) throw error;
-      await delay(50);
+      await delay(REPLACE_RETRY_MS);
+    }
+  }
+}
+
+export const REPLACE_ATTEMPTS = 5;
+export const REPLACE_RETRY_MS = 50;
+
+/** Windows refused a rename, as it does while another process has the destination open. */
+export function isRefusedReplace(error: unknown): boolean {
+  const code = fileErrorCode(error);
+  return process.platform === "win32" && (error as NodeJS.ErrnoException).syscall === "rename"
+    && (code === "EPERM" || code === "EBUSY" || code === "EACCES");
+}
+
+/**
+ * Run a synchronous save that ends in a rename, and run all of it again while
+ * Windows refuses that rename, on the bounds of {@link replaceFile}. Checks the
+ * save makes right before its rename are therefore repeated for every attempt.
+ * The wait between attempts never blocks the thread.
+ */
+export async function retryRefusedReplace<T>(save: () => T): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return save();
+    } catch (error) {
+      if (attempt >= REPLACE_ATTEMPTS || !isRefusedReplace(error)) throw error;
+      await delay(REPLACE_RETRY_MS);
     }
   }
 }

@@ -3976,6 +3976,28 @@
         "a settled review matches a changed file named through the other folder spelling"
       ]
     },
+    "tests/session-host-save-contention.test.ts": {
+      "triage": "a",
+      "reason": "Windows refuses to rename over a file that another process has open. The cases hold real open handles on the session host's own files.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a managed association file that stays open fails the save and keeps the old file",
+        "a managed association file swapped while its save waits is not overwritten",
+        "a Claude attach route save waits out a brief hold",
+        "an outdated review hook file is replaced once a brief hold ends",
+        "host settings saves wait out a brief hold, and the newest choice wins",
+        "a settings file that stays open reports one failure and keeps the old setting",
+        "a theme saved after its pane was closed still applies, and a late failure is still shown",
+        "shortcuts saved after their editor was closed still apply",
+        "shutdown finishes a waiting settings save, or reports the one it could not make",
+        "the roster store reports a refused save as one that can be tried again"
+      ]
+    },
     "tests/review-state-save-contention.test.ts": {
       "triage": "a",
       "reason": "Windows refuses to rename over a file that another process has open. The cases hold real open handles on the saved review state and the delivery record.",

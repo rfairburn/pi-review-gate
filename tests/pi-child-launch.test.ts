@@ -13,6 +13,7 @@ import { EXECUTOR_TOOL_CATALOG_ENV } from "../src/execution/tool-catalog";
 import { resolvePiChildSpawn } from "../src/pi-invocation";
 import { findInstalledAgentDirs } from "./menu-tui-fakes";
 import { hasContent } from "./helpers/written-file";
+import { RENAME_INTO_PLACE_SOURCE } from "./helpers/rename-into-place";
 
 /**
  * Issue #204: Pi child launches (reviewer, delegated Pi RPC executor,
@@ -136,7 +137,7 @@ function resolveWindowsChildSpawnInIsolation(command: string, args: string[], en
 /** Minimal settlement-receipt acknowledgement for fake RPC fixtures. */
 const fakePiSettlementReceipt = [
   "const crypto=require('node:crypto');let ackGeneration=0;",
-  "const ack=()=>{ackGeneration++;const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sessionId,childId,ackGeneration,pid])).digest('base64url');const receipt={version,sessionId,childId,settlement:ackGeneration,pid,mac};fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});fs.renameSync(temporary,target);};",
+  "const ack=()=>{ackGeneration++;const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sessionId,childId,ackGeneration,pid])).digest('base64url');const receipt={version,sessionId,childId,settlement:ackGeneration,pid,mac};fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});" + RENAME_INTO_PLACE_SOURCE + "(fs,temporary,target);};",
 ];
 
 async function readCaptureLines(captureFile: string): Promise<Array<Record<string, unknown>>> {

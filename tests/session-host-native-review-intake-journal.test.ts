@@ -296,4 +296,27 @@ test("#1260: observation deltas reconstruct pending evidence without mutating th
 
   assert.throws(() => applyNativeReviewIntakeDeltas(base, [...values, makeDelta(3, callDelta)]), /invalid/);
   assert.deepEqual(base.observations, originalObservations, "a later bad delta cannot partially apply");
+
+  const many = new NativeReviewObservations(cwd);
+  const manyPrompt = many.cut("UserPromptSubmit", "many");
+  many.openPrompt(manyPrompt, window);
+  const notePair = (toolId: string, deltas?: NativeReviewIntakeDelta[]): void => {
+    for (const edges of ["call", "result"] as const) {
+      const delta = many.note(window, { ...observation(edges), turnId: "many", toolId }, false);
+      assert.ok(delta);
+      if (deltas) deltas.push(makeDelta(deltas.length + 1, delta));
+    }
+  };
+  for (let index = 0; index < 40; index += 1) notePair(`seed-${index}`);
+  const manyBase = makeIntake(0, many.snapshot(window));
+  manyBase.turns = ["many"];
+  const manyOriginalObservations = structuredClone(manyBase.observations);
+  const manyValues: NativeReviewIntakeDelta[] = [];
+  for (let index = 0; index < 400; index += 1) notePair(`new-${index}`, manyValues);
+  const manyRestored = applyNativeReviewIntakeDeltas(manyBase, manyValues) as TestIntake;
+  const manyObservations = new NativeReviewObservations(cwd);
+  manyObservations.restore(window, manyRestored.observations);
+  assert.deepEqual(manyObservations.snapshot(window), many.snapshot(window),
+    "separate call/result deltas retain every tool and fragment in order");
+  assert.deepEqual(manyBase.observations, manyOriginalObservations, "indexing never mutates the caller's base");
 });

@@ -9,50 +9,87 @@ import type { ReviewExchangeContext } from "./state";
  * that first published it. Snapshots contain references, not copies of rows. */
 export interface ToolSegment {
   index: string;
-  first: number;
-  last: number;
-  count: number;
+  ranges: Array<[number, number]>;
 }
 
 export interface ToolHistory {
   segments: ToolSegment[];
-  /** Last published reviewer boundary, not the latest no-review exchange. */
-  reviewedThrough: number;
-  publication?: { path: string; previous: number };
+  /** Prefix assessed before publication. A failed reviewer does not consume it. */
+  reviewedSegments: number;
+  publication?: string;
 }
 
 export async function priorToolHistory(dir: string): Promise<ToolHistory> {
   let text: string;
   try { text = await readFile(join(dir, "manifest.json"), "utf8"); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { segments: [], reviewedThrough: 0 };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { segments: [], reviewedSegments: 0 };
     throw error;
   }
   const history: ToolHistory | undefined = JSON.parse(text).toolHistory;
-  if (!history) return { segments: [], reviewedThrough: 0 };
-  if (!Number.isSafeInteger(history.reviewedThrough) || history.reviewedThrough < 0 || !Array.isArray(history.segments)
+  if (!history) return { segments: [], reviewedSegments: 0 };
+  if (!Array.isArray(history.segments) || !Number.isSafeInteger(history.reviewedSegments)
+    || history.reviewedSegments < 0 || history.reviewedSegments > history.segments.length
     || !history.segments.every(segment => /^(?:exchanges|reviews|questions)\/[0-9]+\/tool-events\.json$/.test(segment.index)
-      && Number.isSafeInteger(segment.first) && segment.first > 0 && Number.isSafeInteger(segment.last) && segment.last >= segment.first
-      && Number.isSafeInteger(segment.count) && segment.count > 0)) throw new Error("Invalid tool history in review manifest");
-  // Canceled invocations are replaced with a tombstone. Their standalone
-  // index is gone, and the next reviewer still needs the pre-cancel delta.
+      && Array.isArray(segment.ranges) && segment.ranges.length > 0
+      && segment.ranges.every(([first, last]) => Number.isSafeInteger(first) && first > 0
+        && Number.isSafeInteger(last) && last >= first))) throw new Error("Invalid tool history in review manifest");
   const publication = history.publication;
-  if (publication) {
-    if (!/^(?:reviews|questions)\/[0-9]+$/.test(publication.path) || !Number.isSafeInteger(publication.previous)
-      || publication.previous < 0 || publication.previous > history.reviewedThrough) throw new Error("Invalid tool history boundary");
-    try { await access(join(dir, publication.path, "CANCELED.md")); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return history;
-      throw error;
+  if (!publication) return history;
+  if (!/^(?:reviews|questions)\/[0-9]+$/.test(publication)) throw new Error("Invalid tool history boundary");
+  try {
+    await access(join(dir, publication, "CANCELED.md"));
+    return { segments: history.segments.filter(segment => segment.index !== `${publication}/tool-events.json`),
+      reviewedSegments: history.reviewedSegments };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  // Publication precedes reviewer launch. Resolve the previous pass only
+  // from completed results, never from the existence of a bundle. Missing
+  // telemetry (e.g. a launch failure) conservatively repeats the overview.
+  if (publication.startsWith("reviews/")) {
+    try {
+      const telemetry = JSON.parse(await readFile(join(dir, publication, "review-telemetry.json"), "utf8"));
+      if (Array.isArray(telemetry.reviewers) && telemetry.reviewers.some((r: { verdict?: string }) =>
+        r?.verdict === "pass" || r?.verdict === "needs_changes")) {
+        const snapshot = JSON.parse(await readFile(join(dir, publication, "evidence.json"), "utf8"));
+        const count = snapshot?.toolSegmentCount;
+        if (Number.isSafeInteger(count) && count > history.reviewedSegments && count <= history.segments.length) {
+          history.reviewedSegments = count;
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    return { segments: history.segments.filter(segment => segment.index !== `${publication.path}/tool-events.json`),
-      reviewedThrough: publication.previous };
   }
   return history;
 }
 
-function toolSegment(index: string, events: readonly EvidenceEvent[]): ToolSegment {
-  return { index, first: events[0]!.sequence, last: events.at(-1)!.sequence, count: events.length };
+function sequenceRanges(events: readonly EvidenceEvent[]): ToolSegment["ranges"] {
+  const ranges: ToolSegment["ranges"] = [];
+  for (const { sequence } of events) {
+    const previous = ranges.at(-1);
+    if (previous && previous[1] === sequence - 1) previous[1] = sequence;
+    else ranges.push([sequence, sequence]);
+  }
+  return ranges;
+}
+
+/** A mid-exchange landing can move the exchange start past observations
+ * which only the next review will see. Sequence order is not index order. */
+function indexedBy(segments: ToolSegment[]) {
+  const ranges = segments.flatMap(segment => segment.ranges).sort(([a], [b]) => a - b);
+  return (sequence: number): boolean => {
+    let low = 0, high = ranges.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      const [first, last] = ranges[mid]!;
+      if (sequence < first) high = mid;
+      else if (sequence > last) low = mid + 1;
+      else return true;
+    }
+    return false;
+  };
 }
 
 /** A worker's first assessment need not have a completed exchange. Questions
@@ -60,39 +97,31 @@ function toolSegment(index: string, events: readonly EvidenceEvent[]): ToolSegme
  * event to its first index, never to both a pass and an exchange. */
 export function planToolHistory(
   prior: ToolHistory, exchanges: readonly ReviewExchangeContext[], events: readonly EvidenceEvent[],
-  invocation?: { path: string; question: boolean },
+  invocation?: string,
 ) {
   const segments = [...prior.segments];
-  const through = segments.at(-1)?.last ?? 0;
+  const indexed = indexedBy(segments);
+  const reviewed = indexedBy(segments.slice(0, prior.reviewedSegments));
   const used = new Set<number>();
   const byExchange = new Map<number, EvidenceEvent[]>();
   for (const exchange of exchanges) {
-    const fresh = exchange.evidenceEvents.filter(event => event.sequence > through && !used.has(event.sequence));
+    const fresh = exchange.evidenceEvents.filter(event => !indexed(event.sequence) && !used.has(event.sequence));
     for (const event of fresh) used.add(event.sequence);
     byExchange.set(exchange.sequence, fresh);
-    if (fresh.length) segments.push(toolSegment(`exchanges/${String(exchange.sequence).padStart(4, "0")}/tool-events.json`, fresh));
+    if (fresh.length) segments.push({ index: `exchanges/${String(exchange.sequence).padStart(4, "0")}/tool-events.json`,
+      ranges: sequenceRanges(fresh) });
   }
-  const standalone = events.filter(event => event.sequence > through && !used.has(event.sequence));
-  if (standalone.length && invocation) segments.push(toolSegment(`${invocation.path}/tool-events.json`, standalone));
-  segments.sort((a, b) => a.last - b.last);
-  const history: ToolHistory = {
-    segments,
-    reviewedThrough: invocation && !invocation.question ? segments.at(-1)?.last ?? 0 : prior.reviewedThrough,
-    publication: invocation ? { path: invocation.path, previous: prior.reviewedThrough } : prior.publication,
-  };
-  return { history, byExchange, standalone };
+  const standalone = events.filter(event => !indexed(event.sequence) && !used.has(event.sequence));
+  if (standalone.length && invocation) segments.push({ index: `${invocation}/tool-events.json`, ranges: sequenceRanges(standalone) });
+  const history: ToolHistory = { ...prior, segments, publication: invocation ?? prior.publication };
+  return { history, byExchange, standalone, unreviewed: events.filter(event => !reviewed(event.sequence)) };
 }
 
 /** Preserve the invocation's precise focus without duplicating index rows. */
 export function evidenceSnapshot(evidence: EvidenceBundle | undefined, toolHistory: ToolHistory) {
   if (!evidence) return null;
   const { events, markdown: _rendered, candidates, ...metadata } = evidence;
-  const focus: Array<[number, number]> = [];
-  for (const { sequence } of events) {
-    const previous = focus.at(-1);
-    if (previous && previous[1] === sequence - 1) previous[1] = sequence;
-    else focus.push([sequence, sequence]);
-  }
+  const focus = sequenceRanges(events);
   return {
     // A pass sees an immutable prefix of the manifest, not its own copy of
     // every older segment or the publisher's mutable cancellation state.
@@ -155,13 +184,13 @@ export async function toolIndex(
   return `[\n${rows.join(",\n")}\n]\n`;
 }
 
-export function toolHistoryGuide(history: ToolHistory, previous: number): string {
-  const fresh = history.segments.filter(segment => segment.last > previous);
-  const rows = fresh.reduce((sum, segment) => sum + segment.count, 0);
+export function toolHistoryGuide(history: ToolHistory): string {
+  const fresh = history.segments.slice(history.reviewedSegments);
+  const rows = fresh.flatMap(segment => segment.ranges).reduce((sum, [first, last]) => sum + last - first + 1, 0);
   const latest = fresh.at(-1);
   return [
-    `Tool history: ${rows} new event(s) since ${previous ? `#${previous}` : "the start"}.`,
-    ...(latest ? [`Latest index: \`${latest.index}\` (#${latest.first}–#${latest.last}).`] : []),
+    `Tool history: ${rows} event(s) since the last completed assessment.`,
+    ...(latest ? [`Latest index: \`${latest.index}\`.`] : []),
     "In `manifest.json` → `toolHistory.segments`, use only the first `toolSegmentCount` entries specified by this invocation's `evidence.json`. Paths are bundle-relative.",
     "Search only those tool-events.json files by toolName, childAgentId, observationId, outcome, path or text. Read a page by line range (one event per line from line 2). Look up an exact event with e.g. `\"sequence\":42,`; follow relatedSequence to its other phase and detailPath for the full retained input or output. Search within that file for diagnostics.",
     "If a result arrived after its call was indexed, search newer indexes for the call's number in relatedSequence.",

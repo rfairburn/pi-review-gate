@@ -410,7 +410,8 @@ test("registered SubtasksStart: real over-budget capture is a typed pre-start fa
     assert.ok(reviewerPrompts.length >= 1, "the configured reviewer was reached");
     const inplacePrompt = reviewerPrompts.join("\n");
     assert.ok(inplacePrompt.includes("explicit recovery edit inplace-result.txt"), "retained observed tool content reaches the reviewer");
-    assert.ok(inplacePrompt.includes("tool_call claude-cli/Write id=toolu_write_467 paths=inplace-result.txt"), "the structured tool observation is retained as evidence");
+    assert.ok(inplacePrompt.includes(`tool_call claude-cli/Write id=toolu_write_467 paths=${join(blocked, "inplace-result.txt")}`),
+      "the single tool digest retains the observed absolute target from the SDK");
     assert.ok(inplacePrompt.includes("Review evidence method: Tools only"), "the reviewer is told the truthful tool-only scope");
     assert.ok(inplacePrompt.includes("Workspace delta not captured under the selected Tools only method"));
     assert.ok(!inplacePrompt.includes("x".repeat(256)), "the over-budget file was never captured into review evidence");

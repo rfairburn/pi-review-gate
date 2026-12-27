@@ -40,10 +40,8 @@ interface ObservedEvidenceSegmentReference {
 type ObservedEvidenceCheckpointV2 = EvidenceMetadata & {
   version: 2;
   eventSegments: ObservedEvidenceSegmentReference[];
-  /** Last sequence covered by the segments, or zero for an empty history. */
-  eventWatermark: number;
-  /** Total events covered by the references; detects an accidentally dropped ref. */
-  eventCount: number;
+  /** SHA-256 of the serialized reference list, binding the complete history. */
+  eventSegmentsSha256: string;
 };
 
 interface LoadedObservedToolEvidence {
@@ -222,14 +220,18 @@ function metadataFromV2(value: Record<string, unknown>): EvidenceMetadata {
   return checkpointMetadata(candidate);
 }
 
+function digestSegmentReferences(references: readonly ObservedEvidenceSegmentReference[]): string {
+  return createHash("sha256").update(JSON.stringify(references), "utf8").digest("hex");
+}
+
 function validateV2References(value: Record<string, unknown>): {
   eventSegments: ObservedEvidenceSegmentReference[];
   eventWatermark: number;
   eventCount: number;
 } {
-  if (!safeInteger(value.eventWatermark, 0)
-    || !safeInteger(value.eventCount, 0)
-    || !Array.isArray(value.eventSegments)) invalidEvidence();
+  if (!Array.isArray(value.eventSegments)
+    || typeof value.eventSegmentsSha256 !== "string"
+    || !/^[a-f0-9]{64}$/.test(value.eventSegmentsSha256)) invalidEvidence();
   const indexes = new Set<string>();
   let previousLast = 0;
   let total = 0;
@@ -250,12 +252,11 @@ function validateV2References(value: Record<string, unknown>): {
     if (!Number.isSafeInteger(total)) invalidEvidence();
     previousLast = reference.last;
   }
-  if (value.eventCount !== total
-    || (value.eventSegments.length === 0 ? value.eventWatermark !== 0 : value.eventWatermark !== previousLast)) invalidEvidence();
+  if (value.eventSegmentsSha256 !== digestSegmentReferences(value.eventSegments as ObservedEvidenceSegmentReference[])) invalidEvidence();
   return {
     eventSegments: value.eventSegments as ObservedEvidenceSegmentReference[],
-    eventWatermark: value.eventWatermark,
-    eventCount: value.eventCount,
+    eventWatermark: value.eventSegments.length === 0 ? 0 : previousLast,
+    eventCount: total,
   };
 }
 
@@ -495,19 +496,17 @@ export async function persistObservedToolEvidence(state: EvidenceState, artifact
 
   const prepared = segmentEvents && segmentEvents.length > 0 ? prepareSegment(artifactDir, segmentEvents) : undefined;
   if (prepared) references = migratingV1 || !prior ? [prepared.reference] : [...references, prepared.reference];
-  const eventWatermark = allEvents[allEvents.length - 1]?.sequence ?? 0;
   const metadata = checkpointMetadata(nextPersisted);
   const marker: ObservedEvidenceCheckpointV2 = {
     version: 2,
     ...metadata,
     eventSegments: references,
-    eventWatermark,
-    eventCount: allEvents.length,
+    eventSegmentsSha256: digestSegmentReferences(references),
   };
   const markerValidation: PersistedEvidenceState = { ...metadata, version: 1, events: allEvents };
   assertPersistedEvidenceState(markerValidation);
-  validateV2References(marker as unknown as Record<string, unknown>);
-  assertV2History(markerValidation, eventWatermark, allEvents.length);
+  const validatedReferences = validateV2References(marker as unknown as Record<string, unknown>);
+  assertV2History(markerValidation, validatedReferences.eventWatermark, validatedReferences.eventCount);
 
   const markerPath = join(artifactDir, OBSERVED_TOOL_EVIDENCE_FILE);
   let published: PublishedSegment | undefined;

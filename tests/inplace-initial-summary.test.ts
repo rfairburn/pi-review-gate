@@ -257,8 +257,8 @@ async function assertReviewerChannels(result: InPlaceLifecycleResult, marker: st
   assert.match(evidenceMd, /Agent final summaries/);
   assert.ok(evidenceMd.includes(marker), "reviewer evidence.md contains the completed summary");
 
-  const { snapshot } = JSON.parse(await readFile(join(bundleDir, "current", "evidence.json"), "utf8"));
-  const bundleCurrentEvidence = JSON.parse(await readFile(join(bundleDir, snapshot), "utf8")) as EvidenceSnapshotFile;
+  const { toolHistory } = JSON.parse(await readFile(join(bundleDir, "manifest.json"), "utf8"));
+  const bundleCurrentEvidence = JSON.parse(await readFile(join(bundleDir, toolHistory.publication, "evidence.json"), "utf8")) as EvidenceSnapshotFile;
   assert.deepEqual(bundleCurrentEvidence.finalAssistantSummaries, [marker], "the bundle's current evidence carries the completed summary");
 
   const request = await readFile(join(invocationDir, "request.md"), "utf8");
@@ -421,6 +421,8 @@ test("review retry retains the initial summary; tool observations are kept, not 
       assert.ok(section !== undefined && section.includes(marker), "each review invocation received the initial completed summary in its deliverable section");
       assert.ok(prompt.includes(externalPath), "each review invocation kept the external tool observation alongside the summary");
       assert.ok(prompt.includes(EXTERNAL_CONTENT_TOKEN), "each review invocation kept the tool-observed content (not substituted)");
+      assert.match(prompt, new RegExp(`^- #\\d+ tool_result .*write .*: wrote ${EXTERNAL_CONTENT_TOKEN}$`, "m"),
+        "the retry shows the unassessed operation itself, not just the file contents");
     }
     assert.ok(prompts[0] !== undefined && agentSummarySection(prompts[0])!.includes(marker), "the first (failing) invocation already received the summary: its failure was not a missing deliverable");
 

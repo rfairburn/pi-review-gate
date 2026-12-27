@@ -225,11 +225,12 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
   const prior = await priorToolHistory(publishedDir);
   const exchanges = input.dir ? (input.exchanges ?? []).slice(-1) : input.exchanges ?? [];
   const invocationPath = `${question ? "questions" : "reviews"}/${sequencePath(reviewSequence)}`;
-  const { history, standalone, byExchange } = planToolHistory(prior, exchanges, input.evidence?.events ?? [],
-    { path: invocationPath, question });
-  const guide = toolHistoryGuide(history, prior.reviewedThrough);
+  const { history, standalone, byExchange, unreviewed } = planToolHistory(prior, exchanges, input.evidence?.events ?? [], invocationPath);
+  const guide = toolHistoryGuide(history);
   const overview = input.evidence ? renderEvidenceMarkdown({
-    ...input.evidence, events: input.evidence.events.filter(event => event.sequence > prior.reviewedThrough),
+    // A question can be about an already passing change. Its bounded digest
+    // should still show that evidence; only correction reviews filter it out.
+    ...input.evidence, events: question ? input.evidence.events : unreviewed,
   }) : "";
   if (standalone.length) {
     const index = await toolIndex(standalone, store, dir, input.evidence!.events);
@@ -279,7 +280,7 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
     work.writeFile(join(invocationDir, "evidence.json"), JSON.stringify(evidenceSnapshot(input.evidence, history), null, 2), "utf8"),
     work.writeFile(join(invocationDir, "evidence.md"), overview, "utf8"),
     work.run(() => writeReviewArtifacts(invocationDir, input.submittedChanges, input.sideEffectChanges ?? [], input.evidence, store, work)),
-    work.run(() => writeCurrentReviewFiles(dir, invocationPath, input.changeIdentity, work)),
+    work.run(() => writeCurrentChangeIdentity(dir, input.changeIdentity, work)),
     work.run(() => writeExchangeArtifacts(dir, exchanges, pathRoots, store, work, publishedDir, byExchange)),
   ];
   if (question) {
@@ -344,7 +345,7 @@ async function writeWindowArtifacts(input: ReviewWindowArtifactInput, dir: strin
     ? { selectedCwd: input.cwd, workspaceRoot: input.workspaceRoot }
     : undefined, new BundleContentStore(dir, input.dir, work), work, input.dir, byExchange);
   await writeReviewIndex(dir, input.workspaceRoot ?? input.cwd, input.cwd, input.currentReviewSequence, input.exchanges,
-    false, work, input.dir, history, toolHistoryGuide(history, prior.reviewedThrough));
+    false, work, input.dir, history, toolHistoryGuide(history));
 }
 
 interface ReviewExchangeBundleOwner {
@@ -352,23 +353,18 @@ interface ReviewExchangeBundleOwner {
   retainBundleAfterClose: boolean;
 }
 
-async function writeCurrentReviewFiles(
+async function writeCurrentChangeIdentity(
   dir: string,
-  invocationPath: string,
   changeIdentity: ChangeIdentity | undefined,
   work = new BundleInitialization(),
 ): Promise<void> {
   const currentDir = join(dir, "current");
   await work.mkdir(currentDir, { recursive: true });
-  const writes: Array<Promise<void>> = [
-    work.writeFile(join(currentDir, "evidence.json"), JSON.stringify({ snapshot: `${invocationPath}/evidence.json` }), "utf8"),
-  ];
   if (changeIdentity) {
-    writes.push(work.writeFile(join(currentDir, "change-identity.json"), JSON.stringify(changeIdentity, null, 2), "utf8"));
+    await work.writeFile(join(currentDir, "change-identity.json"), JSON.stringify(changeIdentity, null, 2), "utf8");
   } else {
-    writes.push(work.rm(join(currentDir, "change-identity.json"), { force: true }));
+    await work.rm(join(currentDir, "change-identity.json"), { force: true });
   }
-  await Promise.all(writes);
 }
 
 async function writeExchangeArtifacts(
@@ -420,7 +416,7 @@ async function writeReviewIndex(
   guide: string,
 ): Promise<void> {
   const latestExchange = exchanges.at(-1)?.sequence;
-  const invocation = toolHistory.publication?.path;
+  const invocation = toolHistory.publication;
   const manifest = {
     version: 2,
     toolHistory,

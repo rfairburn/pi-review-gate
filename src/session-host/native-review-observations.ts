@@ -313,20 +313,31 @@ function savedFacts(value: unknown): PendingFacts {
   return { mutation: savedBoolean(facts.mutation), pair: savedBoolean(facts.pair), passWrite: savedBoolean(facts.passWrite) };
 }
 
+interface SavedToolEntry {
+  readonly id: string;
+  readonly tool: SeenTool;
+  readonly record: Record<string, any>;
+}
+
+function savedToolEntry(value: unknown, exchangeSequence: number): SavedToolEntry {
+  const saved = savedRecord(value);
+  const tool: SeenTool = {
+    ...(saved.exchangeSequence === undefined ? {} : { exchangeSequence: savedInteger(saved.exchangeSequence, 1, exchangeSequence) }),
+    phases: savedInteger(saved.phases, 0, CALL | RESULT),
+    ...savedMark(saved, "disqualified"), ...savedMark(saved, "reviewable"), ...savedMark(saved, "mutationCall"),
+    ...savedMark(saved, "outside"), ...savedMark(saved, "unchanged"),
+  };
+  // A fact cannot name an edge this identity never admitted.
+  savedCheck((!tool.mutationCall || (tool.reviewable === true && (tool.phases & CALL) !== 0))
+    && ((!tool.reviewable && !tool.outside) || tool.phases !== 0)
+    && (!tool.unchanged || tool.phases === (CALL | RESULT)));
+  return { id: savedToolKey(saved.id), tool, record: saved };
+}
+
 function savedTools(value: unknown, exchangeSequence: number): Map<string, SeenTool> {
   const entries = savedList(value, (item): [string, SeenTool] => {
-    const saved = savedRecord(item);
-    const tool: SeenTool = {
-      ...(saved.exchangeSequence === undefined ? {} : { exchangeSequence: savedInteger(saved.exchangeSequence, 1, exchangeSequence) }),
-      phases: savedInteger(saved.phases, 0, CALL | RESULT),
-      ...savedMark(saved, "disqualified"), ...savedMark(saved, "reviewable"), ...savedMark(saved, "mutationCall"),
-      ...savedMark(saved, "outside"), ...savedMark(saved, "unchanged"),
-    };
-    // A fact cannot name an edge this identity never admitted.
-    savedCheck((!tool.mutationCall || (tool.reviewable === true && (tool.phases & CALL) !== 0))
-      && ((!tool.reviewable && !tool.outside) || tool.phases !== 0)
-      && (!tool.unchanged || tool.phases === (CALL | RESULT)));
-    return [savedToolKey(saved.id), tool];
+    const { id, tool } = savedToolEntry(item, exchangeSequence);
+    return [id, tool];
   });
   const tools = new Map(entries);
   savedCheck(tools.size === entries.length);
@@ -448,43 +459,107 @@ function intervalForDelta(saved: Record<string, any>, delta: IntervalDelta): Rec
   return interval;
 }
 
-function toolForDelta(interval: Record<string, any>, delta: IntervalDelta): Record<string, any> {
+interface ReplayInterval {
+  readonly toolList: Record<string, any>[];
+  readonly tools: Map<string, Record<string, any>>;
+  readonly staged: Fragment[];
+}
+
+interface EarlyReplay {
+  readonly entries: Record<string, any>[];
+  readonly keys: Set<string>;
+}
+
+interface OpeningReplay {
+  readonly ids: string[];
+  readonly keys: Set<string>;
+}
+
+interface NativeIntakeReplay {
+  readonly early: EarlyReplay;
+  readonly opening?: OpeningReplay;
+  readonly intervals: Map<Record<string, any>, ReplayInterval>;
+}
+
+function earlyToolKey(turnId: string, toolId: string): string {
+  return JSON.stringify([turnId, toolId]);
+}
+
+/** Validate the saved arrays once and retain transient indexes for replay.
+ * The arrays remain the canonical persisted representation and stay in their
+ * original order; the maps and sets are never serialized. */
+function prepareNativeIntakeReplay(saved: Record<string, any>): NativeIntakeReplay {
+  const earlyEntries = savedList(saved.earlyTools, (item) => {
+    const entry = savedRecord(item);
+    return { turnId: savedId(entry.turnId), toolId: savedToolKey(entry.toolId) };
+  }, MAX_UNCLAIMED_TOOL_IDS);
+  const earlyKeys = new Set(earlyEntries.map(entry => earlyToolKey(entry.turnId, entry.toolId)));
+  savedCheck(earlyKeys.size === earlyEntries.length);
+
+  const intervals = new Map<Record<string, any>, ReplayInterval>();
+  if (saved.interval !== undefined) {
+    const interval = savedRecord(saved.interval);
+    const exchange = savedRecord(interval.exchange);
+    const exchangeSequence = savedInteger(exchange.sequence, 1, Number.MAX_SAFE_INTEGER);
+    const entries = savedList(interval.tools, item => savedToolEntry(item, exchangeSequence));
+    const tools = new Map<string, Record<string, any>>();
+    for (const entry of entries) tools.set(entry.id, entry.record);
+    savedCheck(tools.size === entries.length);
+    savedList(interval.staged, savedFragment);
+    intervals.set(interval, {
+      toolList: interval.tools as Record<string, any>[],
+      tools,
+      staged: interval.staged as Fragment[],
+    });
+  }
+
+  let opening: OpeningReplay | undefined;
+  if (saved.opening !== undefined) {
+    const savedOpening = savedRecord(saved.opening);
+    if (savedOpening.toolIds !== undefined) {
+      const ids = savedList(savedOpening.toolIds, savedToolKey);
+      const keys = new Set(ids);
+      savedCheck(keys.size === ids.length);
+      opening = { ids: savedOpening.toolIds as string[], keys };
+    }
+  }
+  return { early: { entries: saved.earlyTools as Record<string, any>[], keys: earlyKeys }, ...(opening === undefined ? {} : { opening }), intervals };
+}
+
+function toolForDelta(replay: ReplayInterval, delta: IntervalDelta): Record<string, any> {
   const id = delta.toolId;
   savedCheck(id !== undefined);
-  const tools = interval.tools as Record<string, any>[];
-  savedList(tools, savedRecord);
-  const matches = tools.filter(tool => tool.id === id);
-  savedCheck(matches.length <= 1);
-  let tool = matches[0];
+  let tool = replay.tools.get(id);
   if (tool === undefined) {
     savedCheck(delta.createTool === true || delta.tombstone === true);
     tool = { id, ...(delta.tombstone ? {} : { exchangeSequence: delta.exchangeSequence }), phases: 0 };
-    tools.push(tool);
+    replay.toolList.push(tool);
+    replay.tools.set(id, tool);
   }
   if (delta.tombstone) savedCheck(tool.exchangeSequence === undefined && tool.phases === 0);
   else savedCheck(tool.exchangeSequence === delta.exchangeSequence);
   return tool;
 }
 
-function appendDeltaFragment(interval: Record<string, any>, tool: Record<string, any>, fragment: Fragment, phase: Fragment["phase"]): void {
+function appendDeltaFragment(replay: ReplayInterval, tool: Record<string, any>, fragment: Fragment, phase: Fragment["phase"]): void {
   const bit = phase === "tool_call" ? CALL : RESULT;
   savedCheck(typeof tool.phases === "number" && (tool.phases & bit) === 0);
-  const staged = interval.staged as Fragment[];
-  savedList(staged, savedRecord);
-  staged.push(deltaFragment(fragment));
+  replay.staged.push(deltaFragment(fragment));
   tool.phases |= bit;
 }
 
-function applyObservationDelta(saved: Record<string, any>, delta: NativeReviewObservationDelta): void {
+function applyObservationDelta(saved: Record<string, any>, delta: NativeReviewObservationDelta, replay: NativeIntakeReplay): void {
   switch (delta.kind) {
     case "gap":
       saved.gap = true;
       return;
     case "early": {
-      const early = saved.earlyTools as Record<string, any>[];
-      savedList(early, savedRecord);
-      if (delta.toolId !== undefined && !early.some(entry => entry.turnId === delta.turnId && entry.toolId === delta.toolId)) {
-        early.push({ turnId: delta.turnId, toolId: delta.toolId });
+      if (delta.toolId !== undefined) {
+        const key = earlyToolKey(delta.turnId, delta.toolId);
+        if (!replay.early.keys.has(key)) {
+          replay.early.entries.push({ turnId: delta.turnId, toolId: delta.toolId });
+          replay.early.keys.add(key);
+        }
       }
       if (delta.overflow) saved.earlyToolsOverflow = true;
       saved.gap = true;
@@ -494,9 +569,12 @@ function applyObservationDelta(saved: Record<string, any>, delta: NativeReviewOb
       const opening = savedRecord(saved.opening);
       savedCheck(opening.turnId === delta.turnId);
       if (delta.toolId !== undefined) {
-        const ids = opening.toolIds as string[];
-        savedList(ids, savedToolKey);
-        if (!ids.includes(delta.toolId)) ids.push(delta.toolId);
+        const openingReplay = replay.opening;
+        savedCheck(openingReplay !== undefined);
+        if (!openingReplay.keys.has(delta.toolId)) {
+          openingReplay.ids.push(delta.toolId);
+          openingReplay.keys.add(delta.toolId);
+        }
         saved.gap = true;
       } else {
         if (delta.exactGap) opening.exactGap = true;
@@ -515,9 +593,11 @@ function applyObservationDelta(saved: Record<string, any>, delta: NativeReviewOb
       const openToolMutation = delta.createTool || delta.call || delta.result || delta.disqualified
         || delta.reviewable || delta.mutationCall || delta.outside || delta.unchanged;
       if (openToolMutation) savedCheck(interval.state === "open");
-      const tool = toolForDelta(interval, delta);
-      if (delta.call) appendDeltaFragment(interval, tool, delta.call, "tool_call");
-      if (delta.result) appendDeltaFragment(interval, tool, delta.result, "tool_result");
+      const replayInterval = replay.intervals.get(interval);
+      savedCheck(replayInterval !== undefined);
+      const tool = toolForDelta(replayInterval, delta);
+      if (delta.call) appendDeltaFragment(replayInterval, tool, delta.call, "tool_call");
+      if (delta.result) appendDeltaFragment(replayInterval, tool, delta.result, "tool_result");
       for (const key of ["disqualified", "reviewable", "mutationCall", "outside", "unchanged"] as const) {
         if (delta[key]) tool[key] = true;
       }
@@ -582,7 +662,8 @@ function validateNativeIntakeBase(base: unknown): Record<string, unknown> {
   const intake = savedRecord(base);
   savedCheck(intake.version === 1);
   // Validate the old metadata once per journal restore; a delta must not
-  // launder a malformed base. The observation body is validated by restore().
+  // launder a malformed base. Replay validates the arrays it uses; restore()
+  // validates the complete observation body.
   readIntakeDelta({
     version: intake.version, mark: intake.mark, activity: intake.activity, tracked: intake.tracked,
     structured: intake.structured, toolOnly: intake.toolOnly, captureFailed: intake.captureFailed,
@@ -613,10 +694,11 @@ export function applyNativeReviewIntakeDeltas(base: unknown, values: readonly un
   if (values.length === 0) return base;
   const intake = validateNativeIntakeBase(base);
   const next = structuredClone(intake) as Record<string, unknown>;
+  const replay = prepareNativeIntakeReplay(savedRecord(next.observations));
   for (const value of values) {
     const delta = readIntakeDelta(value);
     applyIntakeMetadata(next, delta);
-    if (delta.observation !== undefined) applyObservationDelta(savedRecord(next.observations), delta.observation);
+    if (delta.observation !== undefined) applyObservationDelta(savedRecord(next.observations), delta.observation, replay);
   }
   return next;
 }

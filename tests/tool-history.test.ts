@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { createReviewBundle, createReviewerQuestionBundle, removeReviewBundle, stageNativeReviewBundle } from "../src/bundle";
+import { createReviewBundle, createReviewerQuestionBundle, removeReviewBundle, stageNativeReviewBundle, syncReviewWindowArtifacts } from "../src/bundle";
 import {
   buildEvidenceBundle, createEvidenceState, projectObservedToolEvidence, recordObservedToolEventEvidence,
   recordToolCallEvidence, recordToolResultEvidence, type EvidenceEvent,
@@ -29,7 +29,8 @@ async function readPass(dir: string, invocation: string) {
   const rows: IndexRow[] = [];
   for (const segment of history.segments) {
     const page = await readFile(join(dir, segment.index), "utf8");
-    assert.equal(page.trimEnd().split("\n").length, segment.count + 2, "one line per event plus array delimiters");
+    const count = segment.ranges.reduce((sum, [first, last]) => sum + last - first + 1, 0);
+    assert.equal(page.trimEnd().split("\n").length, count + 2, "one line per event plus array delimiters");
     rows.push(...JSON.parse(page));
   }
   return { history, rows };
@@ -47,11 +48,12 @@ test("#1260 a reviewer can retrieve a previous long failure and current rerun wi
   assert.match(first.bundlePrompt, /REVIEW.md/);
   assert.match(await readFile(join(dir, "REVIEW.md"), "utf8"), /tool-events.json/);
   assert.doesNotMatch(first.prompt + first.bundlePrompt, /EARLY-FAILURE-1260/);
+  await writeFile(join(first.invocationDir, "review-telemetry.json"), JSON.stringify({ reviewers: [{ verdict: "needs_changes" }] }));
   state.events.push(...command(3, "test-2", "verification succeeded", false));
   const second = await createReviewBundle({ ...input, dir, reviewSequence: 2, evidenceMethod: "tool-only", evidence: buildEvidenceBundle(state, []) });
   const { history, rows } = await readPass(dir, second.invocationDir);
-  assert.equal((await currentHistory(dir)).reviewedThrough, 4);
-  assert.deepEqual(history.segments.map(segment => [segment.first, segment.last]), [[1, 2], [3, 4]]);
+  assert.equal((await currentHistory(dir)).reviewedSegments, 1);
+  assert.deepEqual(history.segments.map(segment => segment.ranges), [[[1, 2]], [[3, 4]]]);
   assert.deepEqual(rows.map(row => row.relatedSequence), [2, 1, 4, 3]);
   const failure = rows.find(row => row.outcome === "failure")!;
   assert.equal(await readFile(join(dir, failure.detailPath!), "utf8"), log);
@@ -73,7 +75,7 @@ test("#1260 question and revoked native publication do not advance the review bo
   t.after(() => removeReviewBundle(first.dir));
   const { dir } = first;
   const { rows } = await readPass(dir, first.invocationDir);
-  assert.equal((await currentHistory(dir)).reviewedThrough, 0);
+  assert.equal((await currentHistory(dir)).reviewedSegments, 0);
   assert.deepEqual(rows.map(row => row.relatedSequence), [4, 3, 2, 1]);
   assert.equal(rows[3]?.outcome, "not reported");
   assert.equal(rows[2]?.childAgentId, "child-1");
@@ -84,8 +86,53 @@ test("#1260 question and revoked native publication do not advance the review bo
   assert.deepEqual(await readFile(join(dir, "manifest.json")), manifest);
   const second = await createReviewBundle({ ...input, dir, reviewSequence: 2, evidence: buildEvidenceBundle(state, []) });
   const published = await readPass(dir, second.invocationDir);
-  assert.equal((await currentHistory(dir)).reviewedThrough, 6);
+  assert.equal((await currentHistory(dir)).reviewedSegments, 0);
   assert.deepEqual(published.rows.map(row => row.sequence), [1, 2, 3, 4, 5, 6]);
+});
+
+test("#1260 repeated reviewer errors keep the unassessed failure in the retry overview", async t => {
+  const state = createEvidenceState();
+  state.events.push(...command(1, "check", "unassessed failure", true));
+  const evidence = buildEvidenceBundle(state, []);
+  const first = await createReviewBundle({ ...input, evidenceMethod: "tool-only", evidence });
+  const { dir } = first;
+  t.after(() => removeReviewBundle(dir));
+  let pass = first;
+  for (const reviewSequence of [2, 3, 4]) {
+    const verdict = reviewSequence === 4 ? "pass" : "error";
+    await writeFile(join(pass.invocationDir, "review-telemetry.json"), JSON.stringify({ reviewers: [{ verdict }] }));
+    pass = await createReviewBundle({ ...input, evidenceMethod: "tool-only", dir, reviewSequence, evidence });
+    const overview = await readFile(join(pass.invocationDir, "evidence.md"), "utf8");
+    for (const text of [pass.prompt, overview]) assert.equal(text.includes("unassessed failure"), verdict === "error");
+    assert.equal((await readPass(dir, pass.invocationDir)).rows.length, 2);
+  }
+});
+
+test("#1260 a mid-exchange landing leaves earlier events retrievable after sync or cancellation", async t => {
+  for (const cancel of [false, true]) {
+    const state = createEvidenceState();
+    const first = await createReviewBundle({ ...input, evidence: buildEvidenceBundle(state, []) });
+    const { dir } = first;
+    t.after(() => removeReviewBundle(dir));
+    const after = command(3, "after", "after landing", false);
+    state.events.push(...command(1, "before", "failure before landing", true), ...after);
+    const exchanges = [{ sequence: 1, startedAt: "start", endedAt: "end", workspaceChanges: [], sideEffectChanges: [],
+      workspacePatch: "", sideEffectPatch: "", evidenceEvents: after, assistantSummaries: [], userRequests: [] }];
+    const evidence = buildEvidenceBundle(state, []);
+    if (cancel) {
+      const canceled = await createReviewBundle({ ...input, dir, reviewSequence: 2, exchanges, evidence });
+      await rm(canceled.invocationDir, { recursive: true });
+      await mkdir(canceled.invocationDir);
+      await writeFile(join(canceled.invocationDir, "CANCELED.md"), "Canceled");
+    } else {
+      await syncReviewWindowArtifacts({ dir, cwd: input.cwd, currentReviewSequence: 1, exchanges });
+    }
+    const retry = await createReviewBundle({ ...input, dir, reviewSequence: 3, exchanges, evidence });
+    const { rows } = await readPass(dir, retry.invocationDir);
+    assert.deepEqual(rows.map(event => event.sequence).sort(), [1, 2, 3, 4]);
+    assert.match(retry.prompt, /failure before landing/);
+    assert.match(retry.prompt, /after landing/);
+  }
 });
 
 test("#1260 a canceled standalone pass does not hide its work or leave a broken index on retry", async t => {

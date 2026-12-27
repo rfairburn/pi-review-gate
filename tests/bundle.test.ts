@@ -114,8 +114,8 @@ test("unsafe native bundle rollback preserves the prior artifact for recovery", 
     assert.ok(backup);
     assert.equal(await readFile(backup, "utf8"), prior, "discard must not delete the only prior copy");
     assert.match(dirname(backup), /\.publish-backups$/);
-    const current = JSON.parse(await readFile(join(dir, "current", "evidence.json"), "utf8"));
-    assert.equal(current.snapshot, "reviews/0001/evidence.json", "other undos still ran");
+    assert.equal(JSON.parse(prior).toolHistory.publication, "reviews/0001");
+    assert.equal(await readFile(join(dir, "reviews", "0001", "request.md"), "utf8"), input.request);
     await assert.rejects(access(join(dir, "reviews", "0002")), { code: "ENOENT" });
   } finally {
     await rm(root, { recursive: true, force: true });

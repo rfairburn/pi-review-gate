@@ -622,9 +622,10 @@ collaboration, image or sleep operations does not classify them as writes.
 
 For a particular pass, read `toolSegmentCount` from its `evidence.json`. Use
 that many entries from the start of `toolHistory.segments` in the bundle's
-`manifest.json`. Each entry gives a bundle-relative index path and the first
-and last event numbers in that segment. Later passes add segments without
-rewriting earlier ones. In a `tool-events.json` index:
+`manifest.json`. Each entry gives a bundle-relative index path and the exact
+event number ranges in that segment. Later passes add segments without
+rewriting earlier ones. A reviewer error leaves the unassessed operations
+in the retry overview. In a `tool-events.json` index:
 
 - Search by tool name, path, `observationId`, `childAgentId` or outcome.
   Read a page by line range: each event occupies one line starting at line 2.

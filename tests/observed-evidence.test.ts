@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
@@ -253,8 +254,11 @@ test("incremental checkpoints preserve ordered history beyond 200 events without
       await persistObservedToolEvidence(state, artifacts);
       const marker = await readTestCheckpoint(artifacts);
       assert.equal(marker.version, 2);
-      assert.equal(marker.eventCount, total);
-      assert.equal(marker.eventWatermark, total);
+      assert.equal("eventCount" in marker, false, "the event count is derived from segment references");
+      assert.equal("eventWatermark" in marker, false, "the watermark is derived from segment references");
+      assert.equal(marker.eventSegments.reduce((sum, reference) => sum + reference.count, 0), total);
+      assert.equal(marker.eventSegments.at(-1)?.last ?? 0, total);
+      assert.match(marker.eventSegmentsSha256, /^[a-f0-9]{64}$/);
       assert.equal("events" in marker, false, "the commit marker contains references, not a rewritten event payload");
       await assertSegmentsUnchanged(snapshots);
       for (const reference of marker.eventSegments) {
@@ -297,6 +301,14 @@ test("incremental checkpoints preserve ordered history beyond 200 events without
     assert.equal(sticky.toolObservationsTruncated, true);
     assert.equal(sticky.requiresReview, true);
     assert.equal(sticky.events.length, 210);
+
+    // Truncation disclosure must not make a torn reference list look valid.
+    const torn = await readTestCheckpoint(artifacts);
+    await writeFile(join(artifacts, OBSERVED_TOOL_EVIDENCE_FILE), JSON.stringify({
+      ...torn,
+      eventSegments: torn.eventSegments.slice(0, -1),
+    }), "utf8");
+    await assert.rejects(readObservedToolEvidence(artifacts), /invalid format|could not be read/);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
@@ -330,9 +342,11 @@ test("missing, corrupt, and untrusted segments fail even for optional restore", 
     // byte-for-byte the valid segment and its reference hash still matches.
     const outside = join(scratch, "outside.json");
     await writeFile(outside, original);
+    const eventSegments = [{ ...reference, index: "../outside.json" }];
     await writeFile(join(artifacts, OBSERVED_TOOL_EVIDENCE_FILE), JSON.stringify({
       ...marker,
-      eventSegments: [{ ...reference, index: "../outside.json" }],
+      eventSegments,
+      eventSegmentsSha256: createHash("sha256").update(JSON.stringify(eventSegments), "utf8").digest("hex"),
     }), "utf8");
     await assert.rejects(readObservedToolEvidence(artifacts), /invalid format|could not be read/);
     await assert.rejects(
@@ -410,8 +424,7 @@ interface TestCheckpoint {
     bytes: number;
     sha256: string;
   }>;
-  eventWatermark: number;
-  eventCount: number;
+  eventSegmentsSha256: string;
   toolObservationsTruncated: boolean;
   requiresReview: boolean;
   reviewEvidenceNotes?: string[];

@@ -3972,6 +3972,7 @@
         "a workspace file has one name whichever folder spelling the session and the workspace root use",
         "a short name inside the workspace is shown in full",
         "a file inside the workspace under its other folder name is not treated as an outside write",
+        "a temporary or workspace file keeps its location label whichever folder spelling is used",
         "a settled review matches a changed file named through the other folder spelling"
       ]
     },

@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { createPathSnapshot } from "../src/capture";
+import { createPathSnapshot, type ChangedFile } from "../src/capture";
+import { summarizeSideEffectChanges } from "../src/change-context";
 import {
   buildEvidenceBundle, createEvidenceState, normalizeEvidenceEventPaths, recordObservedToolEventEvidence,
   recordToolCallEvidence, recordToolResultEvidence, redactOutsideSnapshot,
@@ -84,6 +85,38 @@ test("a file inside the workspace under its other folder name is not treated as 
   assert.equal(isOutsideObservedPath(join(short, "..", "other.txt"), full, full), true, "a neighbour is still outside");
   const secret = { ...(await createPathSnapshot(short, file, limits)), content: "password=hunter2hunter2\n" };
   assert.equal(redactOutsideSnapshot(secret, short).content, secret.content, "inside content is kept as it is for either name");
+});
+
+test("a temporary or workspace file keeps its location label whichever folder spelling is used", { skip: windowsOnly }, async (t) => {
+  const base = await fullTempFolder(t);
+  const temporary = join(base, "long temporary name");
+  const workspace = join(base, "long workspace name");
+  const elsewhere = join(base, "long permanent name");
+  for (const folder of [temporary, workspace, elsewhere]) await mkdir(folder);
+  const shortTemporary = await shortName(temporary);
+  const shortWorkspace = await shortName(workspace);
+  // Links are not followed: one that leads into the temporary folder does not
+  // make its own location temporary.
+  await plantDirectoryLink(temporary, join(elsewhere, "TEMPOR~1"));
+  const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const label = (cwd: string, path: string) => summarizeSideEffectChanges(cwd, [
+    { path, status: "added", binary: false, oversized: false } as ChangedFile,
+  ])[0]!.locationKind;
+  for (const root of [temporary, shortTemporary]) {
+    process.env.TEMP = process.env.TMP = process.env.TMPDIR = root;
+    for (const cwd of [workspace, shortWorkspace]) {
+      const where = `temp ${root}, session ${cwd}`;
+      for (const folder of [temporary, shortTemporary]) assert.equal(label(cwd, join(folder, "scratch.txt")), "external_temp_like", where);
+      for (const folder of [workspace, shortWorkspace]) assert.equal(label(cwd, join(folder, "ignored.log")), "workspace_unsubmitted", where);
+      for (const folder of [elsewhere, join(elsewhere, "TEMPOR~1")]) assert.equal(label(cwd, join(folder, "kept.txt")), "external_persistent", where);
+    }
+  }
 });
 
 test("a settled review matches a changed file named through the other folder spelling", { skip: windowsOnly, timeout: 60_000 }, async (t) => {

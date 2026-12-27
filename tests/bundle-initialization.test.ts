@@ -129,7 +129,7 @@ for (const question of [false, true]) {
   });
 }
 
-test("failure drains late artifact, current and exchange writes before removing the root", async () => {
+test("failure drains late artifact and exchange writes before removing the root", async () => {
   await fixture(async ({ input, patch, roots, warnings }) => {
     const gate = deferred();
     const allNestedStarted = deferred();
@@ -138,10 +138,10 @@ test("failure drains late artifact, current and exchange writes before removing 
     const failure = new Error("initial write failed");
     patch(mutableFsp, "mkdir", async (path: string, ...args: unknown[]) => {
       const kind = basename(path) === "content" ? "artifact"
-        : path.endsWith("current") ? "current" : path.includes(join("exchanges", "0001")) ? "exchange" : undefined;
+        : path.includes(join("exchanges", "0001")) ? "exchange" : undefined;
       if (kind) {
         started.add(kind);
-        if (started.size === 3) allNestedStarted.resolve();
+        if (started.size === 2) allNestedStarted.resolve();
         await gate.promise;
       }
       return (real.mkdir as Function)(path, ...args);
@@ -149,7 +149,7 @@ test("failure drains late artifact, current and exchange writes before removing 
     patch(mutableFsp, "writeFile", async (path: string, ...args: unknown[]) => {
       if (path.endsWith(join("reviews", "0001", "request.md"))) throw failure;
       await (real.writeFile as Function)(path, ...args);
-      if (path.includes(join("content", "")) || path.includes(join("current", "")) || path.includes(join("exchanges", "0001"))) settled++;
+      if (path.includes(join("content", "")) || path.includes(join("exchanges", "0001"))) settled++;
     });
     const run = createReviewBundle({ ...input, exchanges: [exchange()], submittedChanges: [{ path: "late/file", status: "modified", binary: false, oversized: false, oldContent: "before", newContent: "after" }] });
     let finished = false;

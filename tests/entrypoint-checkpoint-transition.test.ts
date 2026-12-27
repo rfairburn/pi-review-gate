@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import { activate } from "../src/index";
@@ -2993,14 +2993,14 @@ test("an overlapping /review-now never publishes into the bundle an automatic re
     assert.equal(await readFile(join(bundleDir, "REVIEW.md"), "utf8"), currentBefore);
 
     // A reviewer question shares that bundle too: it reads the same window
-    // sequence and rewrites the same `current/`, `REVIEW.md`, and manifest the
+    // sequence and rewrites the same `REVIEW.md` and manifest the
     // in-flight review's reviewer is directed to read, while its own answer lives
     // in a separate `questions/` directory that protects none of them.
     const questionsDir = join(bundleDir, "questions");
-    const currentDir = join(bundleDir, "current");
     const questionsBefore = await readdir(questionsDir).catch(() => []);
-    const currentBeforeEntries = (await readdir(currentDir)).sort();
     const manifestBefore = await readFile(join(bundleDir, "manifest.json"), "utf8");
+    const currentDir = dirname(join(bundleDir, JSON.parse(manifestBefore).current.evidence));
+    const currentBeforeEntries = (await readdir(currentDir)).sort();
     const question = f.rt.commands.get("ask-reviewer")?.("is the story fine?", f.rt.pi);
     assert.ok(question, "the reviewer question command exists");
     await withDeadline("the overlapping /ask-reviewer never returned", Promise.resolve(question), 20000);

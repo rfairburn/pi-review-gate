@@ -471,6 +471,11 @@
       "triage": "c",
       "reason": "Symlink and chmod-race cases skip on win32 (L442, 705, 732, 809, 963)."
     },
+    "tests/change-identity.test.ts": {
+      "triage": "a",
+      "reason": "Verify invocation-scoped change identity and reuse without a current-directory mirror on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/ci-test-platform-manifest.test.ts": {
       "triage": "a",
       "reason": "The Windows coverage contract itself, including the comparison of a pull request with its base (#1280).",

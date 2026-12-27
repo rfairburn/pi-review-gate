@@ -164,14 +164,6 @@ function publishNativeArtifacts(stage: string, dir: string): void {
         move(join(source, entry), final);
       }
     }
-    const current = join(stage, "current");
-    if (exists(current)) {
-      const target = join(dir, "current");
-      ensureDirectory(target);
-      const files = readdirSync(current);
-      for (const entry of files) replaceFile(join(current, entry), join(target, entry));
-      if (!files.includes("change-identity.json")) saveFile(join(target, "change-identity.json"));
-    }
     for (const file of ["manifest.json", "REVIEW.md"]) {
       const source = join(stage, file);
       if (exists(source)) replaceFile(source, join(dir, file));
@@ -280,7 +272,6 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
     work.writeFile(join(invocationDir, "evidence.json"), JSON.stringify(evidenceSnapshot(input.evidence, history), null, 2), "utf8"),
     work.writeFile(join(invocationDir, "evidence.md"), overview, "utf8"),
     work.run(() => writeReviewArtifacts(invocationDir, input.submittedChanges, input.sideEffectChanges ?? [], input.evidence, store, work)),
-    work.run(() => writeCurrentChangeIdentity(dir, input.changeIdentity, work)),
     work.run(() => writeExchangeArtifacts(dir, exchanges, pathRoots, store, work, byExchange)),
   ];
   if (question) {
@@ -351,20 +342,6 @@ async function writeWindowArtifacts(input: ReviewWindowArtifactInput, dir: strin
 interface ReviewExchangeBundleOwner {
   bundleDir?: string;
   retainBundleAfterClose: boolean;
-}
-
-async function writeCurrentChangeIdentity(
-  dir: string,
-  changeIdentity: ChangeIdentity | undefined,
-  work = new BundleInitialization(),
-): Promise<void> {
-  const currentDir = join(dir, "current");
-  await work.mkdir(currentDir, { recursive: true });
-  if (changeIdentity) {
-    await work.writeFile(join(currentDir, "change-identity.json"), JSON.stringify(changeIdentity, null, 2), "utf8");
-  } else {
-    await work.rm(join(currentDir, "change-identity.json"), { force: true });
-  }
 }
 
 /** Cancellation after a no-review sync can restore a sealed exchange as

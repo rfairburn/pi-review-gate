@@ -1537,7 +1537,7 @@ test("explicit worker policies are independent of Primary, and tool-only identit
     assert.match(prompt, /does NOT certify this exact candidate snapshot/);
     assert.doesNotMatch(prompt, /EXACT_PATCH_MUST_NOT_BECOME_TOOL_EVIDENCE/);
     assert.match(prompt, /WORKER_TOOL_CONTENT/);
-    assert.deepEqual(JSON.parse(await readFile(join(directBundle!, "current/change-identity.json"), "utf8")), identity);
+    assert.deepEqual(JSON.parse(await readFile(join(directBundle!, "reviews/0001/metadata.json"), "utf8")).changeIdentity, identity);
     await removeReviewBundle(directBundle!); directBundle = undefined;
     const fallback = await runReview({ cwd: f.cwd, request: "worker's preceding acquisition failed", before, config, evidence,
       evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" },

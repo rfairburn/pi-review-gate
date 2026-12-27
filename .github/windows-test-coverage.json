@@ -417,6 +417,20 @@
         "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
       }]
     },
+    "tests/browser-tab-ends-during-setup.test.ts": {
+      "triage": "a",
+      "reason": "A popup that ends while its tab is still being set up must not stay registered; a busy Windows machine hit this in the live popup case.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a popup that closes while its tab is being set up leaves the session and does not block shutdown",
+        "a popup that crashes while its tab is being set up ends the session"
+      ]
+    },
     "tests/browser-websocket.test.ts": {
       "triage": "a",
       "via": "tests/helpers/browser-tls-fixture.ts",

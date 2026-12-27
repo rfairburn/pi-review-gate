@@ -2085,6 +2085,7 @@ jobs:
           dist-test/tests/android-native-acceptance-child-resize.test.js
           dist-test/tests/browser-owned-process.test.js
           dist-test/tests/browser-owner-death.test.js
+          dist-test/tests/browser-tab-ends-during-setup.test.js
           dist-test/tests/codex-stdin-error.test.js
       - name: Live browser TLS fixtures with native Web Crypto certificates (Node 24)
         # #833: three live cases served real TLS origins with certificates

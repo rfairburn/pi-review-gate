@@ -3409,6 +3409,22 @@ export class InteractiveBrowserManager {
    * (fail closed), never to an unvalidated direct connection.
    */
   private async installPageGuards(session: Session, tab: BrowserTab): Promise<void> {
+    // Watch for the tab ending before anything below waits. The tab is already
+    // registered, so a close missed here would leave it registered for good and
+    // no later teardown could confirm cleanup.
+    tab.page.on("crash", () => this.failSession(session, new Error("Browser tab crashed; teardown started.")));
+    tab.page.on("close", () => {
+      this.tabDiagnostics.clear(tab);
+      session.tabs.delete(tab.handle);
+      // Release this tab's retained downloads with the tab (see above).
+      releaseTabDownloads(session, tab.handle);
+      if (session.teardown || tab.closing) return;
+      if (session.tabs.size === 0) {
+        this.failSession(session, new Error("Last browser tab closed unexpectedly; teardown started."));
+        return;
+      }
+      if (session.activeTab === tab.handle) session.activeTab = session.tabs.keys().next().value!;
+    });
     // Detectable genuine human input renewal (issue #22), best-effort: a
     // browser-owned isolated world reports browser-trusted pointer/key/wheel
     // input as HMAC-authenticated console debug signals that only this
@@ -3489,19 +3505,6 @@ export class InteractiveBrowserManager {
     });
     tab.page.on("dialog", (dialog) => this.dismissDialog(session, dialog));
     tab.page.on("download", (download) => this.handleModelDownload(session, tab, download));
-    tab.page.on("crash", () => this.failSession(session, new Error("Browser tab crashed; teardown started.")));
-    tab.page.on("close", () => {
-      this.tabDiagnostics.clear(tab);
-      session.tabs.delete(tab.handle);
-      // Release this tab's retained downloads with the tab (see above).
-      releaseTabDownloads(session, tab.handle);
-      if (session.teardown || tab.closing) return;
-      if (session.tabs.size === 0) {
-        this.failSession(session, new Error("Last browser tab closed unexpectedly; teardown started."));
-        return;
-      }
-      if (session.activeTab === tab.handle) session.activeTab = session.tabs.keys().next().value!;
-    });
     return webSocketRoute;
   }
 

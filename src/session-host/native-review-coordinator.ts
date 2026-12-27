@@ -222,6 +222,7 @@ import {
   type ReviewTransmissionAction,
 } from "../transmission";
 import { formatTokenUsage } from "../usage";
+import { reviewStateSaveNotice } from "../replace-file";
 import {
   MAX_NATIVE_REVIEW_REASON_BYTES,
   MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES,
@@ -476,6 +477,8 @@ interface Conversation {
   detachedActivity?: number;
   durableWindow?: boolean;
   recoveryNotice?: string;
+  /** Why the last save failed; only its error code is shown. */
+  saveError?: unknown;
   readonly state: ReviewGateState;
   readonly observations: NativeReviewObservations;
   /** The reviewer's materialized config omits `review.evidence`. Keep the
@@ -576,7 +579,6 @@ const UNSAFE_SESSION_NOTICE
   = "review gate: automatic review is unavailable for this conversation";
 const UNREADABLE_CONFIG_NOTICE
   = "review gate: automatic review is unavailable because the Review configuration could not be read; this turn was not reviewed";
-const SAVE_NOTICE = "review gate: automatic review state could not be saved; recovery is not confirmed";
 const SUPERSEDED_NOTICE
   = "review gate: the previous conversation's automatic review window closed without reviewing its latest changes";
 const NO_REVIEWER_NOTICE
@@ -1104,6 +1106,7 @@ export function createNativeReviewCoordinator(
   /** Only called at stable chain boundaries, never with temporarily promoted
    * observations. Keep the last published checkpoint set pinned until commit. */
   async function persist(c: Conversation, drainingAdmittedActivity = false): Promise<boolean> {
+    c.saveError = undefined;
     if (!c.storage) return true;
     const window = c.state.reviewWindow;
     if (!window && !c.durableWindow) return true;
@@ -1116,7 +1119,10 @@ export function createNativeReviewCoordinator(
       c.protectedOwners = pinned;
       c.durableWindow = !!window || c.state.pendingModelDeliveries.some(d => d.status === "uncertain");
       return true;
-    } catch { return false; }
+    } catch (error) {
+      c.saveError = error;
+      return false;
+    }
   }
 
   function saveActivity(c: Conversation | undefined): void {
@@ -1126,7 +1132,7 @@ export function createNativeReviewCoordinator(
       c.savingActivity = false;
       // Manager retirement revokes the provider proof before dispose drains
       // this chain. The lease still owns this already-admitted batch only.
-      if (!await persist(c, c.closed)) c.recoveryNotice = SAVE_NOTICE;
+      if (!await persist(c, c.closed)) c.recoveryNotice = reviewStateSaveNotice(c.saveError);
     });
   }
 
@@ -1208,7 +1214,7 @@ export function createNativeReviewCoordinator(
         if (!conversation) return false;
         trackOwners(conversation);
         if (!await persist(conversation)) {
-          conversation.recoveryNotice = SAVE_NOTICE;
+          conversation.recoveryNotice = reviewStateSaveNotice(conversation.saveError);
           return false;
         }
         await retireUnreachableOwners(conversation);
@@ -1286,7 +1292,7 @@ export function createNativeReviewCoordinator(
       warn: async message => { notices.push(message); },
     });
     await apply();
-    if (conversation.storage && !await persist(conversation)) notices.push(SAVE_NOTICE);
+    if (conversation.storage && !await persist(conversation)) notices.push(reviewStateSaveNotice(conversation.saveError));
     await retireUnreachableOwners(conversation);
     return notices;
   }
@@ -1454,7 +1460,7 @@ export function createNativeReviewCoordinator(
         recordCleanupFailure("remove a temporary review bundle", closedReason(error));
       }
       closeReviewWindow(state);
-      if (!endConversation && conversation.storage && !await persist(conversation)) conversation.recoveryNotice = SAVE_NOTICE;
+      if (!endConversation && conversation.storage && !await persist(conversation)) conversation.recoveryNotice = reviewStateSaveNotice(conversation.saveError);
       // A retained bundle outlives its window, as in Pi, whose retained
       // bundles are removed only at session end: here, when the conversation
       // itself ends (superseded or disposed), never when one window closes.
@@ -3429,7 +3435,7 @@ export function createNativeReviewCoordinator(
             stopSummary = { window, index, exchangeCount: window.exchanges.length };
           }
         }
-        if (conversation.storage && !await persist(conversation)) conversation.recoveryNotice = SAVE_NOTICE;
+        if (conversation.storage && !await persist(conversation)) conversation.recoveryNotice = reviewStateSaveNotice(conversation.saveError);
         if (controller.signal.aborted || lostBoundary()) return { action: "allow" };
         return await settleConversation(conversation, request, config, controller.signal, reconciled, observationCut, captureScope,
           conflictsWithBoundary === undefined && !conversation.storage ? undefined : lostBoundary, (window, exchange) => { response = { window, exchange }; },
@@ -3456,7 +3462,7 @@ export function createNativeReviewCoordinator(
             || (typeof captureScope === "object" && !exactCaptureScope(captureScope))) {
             delivery.status = "queued";
             delivery.dispatchStartedAt = undefined;
-            if (claimed && !await persist(conversation, conversation.closed)) conversation.recoveryNotice = SAVE_NOTICE;
+            if (claimed && !await persist(conversation, conversation.closed)) conversation.recoveryNotice = reviewStateSaveNotice(conversation.saveError);
           }
         }
         if (conversation.closed || disposed || reported) return { action: "allow" };
@@ -3481,7 +3487,7 @@ export function createNativeReviewCoordinator(
         }
         if (delivery && verdict.action === "block") {
           if (delivery.status !== "dispatching") return { action: "allow", userMessage: boundedUserMessage([
-            SAVE_NOTICE, "Review feedback was not sent.", verdict.userMessage]) };
+            reviewStateSaveNotice(conversation.saveError), "Review feedback was not sent.", verdict.userMessage]) };
           trackNativeReviewHandoff(verdict, outcome => {
             trace.handoff(outcome);
             if (conversation.state.pendingModelDeliveries[0] !== delivery) return;
@@ -3491,7 +3497,8 @@ export function createNativeReviewCoordinator(
             saveActivity(conversation);
           });
         }
-        return saved ? verdict : { ...verdict, userMessage: boundedUserMessage([SAVE_NOTICE, verdict.userMessage]) };
+        return saved ? verdict : { ...verdict, userMessage: boundedUserMessage([
+          reviewStateSaveNotice(conversation.saveError), verdict.userMessage]) };
       });
 
     // The chain carries the settled verdict so a second request for this

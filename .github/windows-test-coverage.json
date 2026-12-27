@@ -697,6 +697,11 @@
         }
       ]
     },
+    "tests/execution-tool-batch.test.ts": {
+      "triage": "a",
+      "reason": "Streaming watch validation and forwarding.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^SubtasksWatch validates live rules and forwards pattern, combined, and time-only calls$"] }]
+    },
     "tests/execution-restore-reconciliation.test.ts": {
       "triage": "a",
       "reason": "The POSIX path-resolution case skips on win32 (L583). Issue #833 schedules its three real symlink reconciliation cases natively on Windows.",
@@ -1131,6 +1136,11 @@
     "tests/managed-tool-effect-guard.test.ts": {
       "triage": "b",
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
+    },
+    "tests/managed-tool-watch-parity.test.ts": {
+      "triage": "a",
+      "reason": "Watch behavior in Pi and managed MCP.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/managed-tool-mcp-smoke.test.ts": {
       "triage": "a",
@@ -4083,6 +4093,16 @@
       "triage": "b",
       "reason": "The only Windows branch sets USERPROFILE as the homedir source."
     },
+    "tests/watch-adapter-events.test.ts": {
+      "triage": "a",
+      "reason": "Incoming worker events across executor adapters.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/streaming-watch.test.ts": {
+      "triage": "a",
+      "reason": "Live pattern matching, cancellation, throttling and Pi watch cards.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/subtask-continuation-review-row.test.ts": {
       "triage": "a",
       "reason": "The live row's segments across a continuation, and the collapsed line, run natively.",
@@ -4131,6 +4151,16 @@
           ]
         }
       ]
+    },
+    "tests/subtask-result-collapsed.test.ts": {
+      "triage": "a",
+      "reason": "Collapsed watch arm acknowledgement.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^SubtasksWatch cards show pattern-only and combined triggers from recorded arguments$"] }]
+    },
+    "tests/subtask-result-expanded.test.ts": {
+      "triage": "a",
+      "reason": "Expanded watch arm acknowledgement.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^SubtasksWatch expanded cards show pattern-only and combined triggers$"] }]
     },
     "tests/subtask-runtime.test.ts": {
       "triage": "a",

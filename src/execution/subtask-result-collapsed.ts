@@ -571,10 +571,38 @@ function evidenceModeSummary(args: Record<string, any> | undefined, evidence: Re
 // ---------------------------------------------------------------------------
 
 function watchCard(details: Record<string, any>, args: Record<string, any> | undefined): CardLine[] {
-  const afterMs = typeof details.afterMs === "number" && Number.isFinite(details.afterMs) ? details.afterMs : 0;
+  const afterMs = typeof details.afterMs === "number" && Number.isFinite(details.afterMs) && details.afterMs > 0 ? details.afterMs : undefined;
   const lines = headerLines("SubtasksWatch", `${stringOr(details.executionId, "?")} · checkpoint armed`);
-  lines.push(...bodyLines([`After ${durationWords(afterMs)}${typeof args?.after === "string" ? ` (requested as "${args.after}")` : ""}`], undefined, 1));
+  const requested: string[] = [];
+  if (afterMs !== undefined) {
+    requested.push(`After ${durationWords(afterMs)}${typeof args?.after === "string" ? ` (requested as "${args.after}")` : ""}`);
+  }
+  const wakeRules = collapsedWatchRules(args);
+  if (wakeRules) requested.push(wakeRules);
+  if (requested.length === 0) requested.push("Checkpoint trigger not established by this record");
+  lines.push(...bodyLines(requested, undefined, 1));
   return lines;
+}
+
+/** Compact, display-encoded view of the submitted live-event rules. The
+ * subscription intentionally does not carry raw patterns; the recorded call
+ * arguments are the source for this presentation. */
+function collapsedWatchRules(args: Record<string, any> | undefined): string | undefined {
+  const wake = isRecord(args?.wake_on) ? args.wake_on : undefined;
+  if (!wake) return undefined;
+  const rawMatch = wake.match;
+  const patterns = typeof rawMatch === "string" ? [rawMatch] : Array.isArray(rawMatch) ? rawMatch : [];
+  const shown = patterns.slice(0, 3).map((pattern) => typeof pattern === "string"
+    ? clipLine(displayRefusalText(pattern), 64)
+    : "(unreadable)");
+  const omitted = patterns.length - shown.length;
+  const match = shown.length > 0
+    ? `${shown.join(", ")}${omitted > 0 ? ` … ${omitted} more` : ""}`
+    : "(unreadable)";
+  const sources = Array.isArray(wake.sources)
+    ? wake.sources.filter((source): source is string => typeof source === "string").join(", ")
+    : "all (tool_call, tool_result, message)";
+  return `Wake rules: match ${match} · sources ${sources || "(unreadable)"}`;
 }
 
 // ---------------------------------------------------------------------------

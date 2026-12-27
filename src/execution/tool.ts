@@ -51,7 +51,7 @@ import {
   terminalWakeGuidanceLine,
 } from "./subtask-notifications";
 import { randomUUID } from "node:crypto";
-import { parseDuration } from "../background-shell/jobs";
+import { MAX_PATTERN_CHARS, MAX_WAKE_PATTERNS, parseDuration } from "../background-shell/jobs";
 import { expandableResult, EXPANDABLE_RESULT_MARKER, type ToolResultRenderCallback } from "../tool-result-expansion";
 import { hasDispatchCardWatcher, watchDispatchCards } from "./dispatch-cards";
 import {
@@ -78,6 +78,9 @@ import { executorDisplayLabel } from "./subtask-widget";
 const MAX_TASKS_PER_SUBMISSION = 128;
 /** #821: longest executor label SubtasksInspect prints for one task. */
 const EXECUTOR_LABEL_MAX_CHARS = 200;
+
+import { WATCH_SOURCES, type WatchSource } from "./watch-events";
+import type { WatchRules } from "./watch-pattern";
 
 const ACTIONS = EXECUTION_TOOL_ACTIONS;
 type Action = ExecutionToolAction;
@@ -131,7 +134,7 @@ const SHARED_PROMPT_GUIDELINES = [
   "Omit a task's model unless that task needs a specific one: tasks then follow the configured priority order and queue when full. To choose, call SubtasksModels first for the accepted names. A task that names a model starts on it now, or the whole call is refused and nothing starts or queues. The user may have model selection turned off; SubtasksModels says so.",
   "Each task captures main independently when dispatched and lands independently when accepted.",
   "Use SubtasksInspect for durable state and recent activity; artifact paths permit deeper rg-based investigation.",
-  "SubtasksWatch returns immediately, replaces any prior watch for that execution, cancels when an earlier completion/failure/conflict/recovery event arrives, and fires at most once — so call it again to arm the next checkpoint. Checking in on a cadence is ordinary supervision: rearming a watch for each planned check-in, inspecting at intervals, and steering when what you see warrants it are all fine, and a check-in alone is never a violation to correct. What costs interaction and other useful work is a blocking foreground sleep or waiting loop, not a watch or a periodic check.",
+  "SubtasksWatch returns immediately, replaces any prior watch for that execution, cancels when an earlier completion/failure/conflict/recovery event arrives, and fires at most once — so call it again to arm the next checkpoint. Use after for a time checkpoint and/or wake_on.match for new-event patterns, optionally with wake_on.sources; after and wake_on can be combined and whichever fires first wins. Checking in on a cadence is ordinary supervision: rearming a watch for each planned check-in, inspecting at intervals, and steering when what you see warrants it are all fine, and a check-in alone is never a violation to correct. What costs interaction and other useful work is a blocking foreground sleep or waiting loop, not a watch or a periodic check.",
   "Use SubtasksSteer for queued, starting, or live tasks: queued steering is durably incorporated before startup and live steering uses the executor transport.",
   "SubtasksSteer accepts an optional interrupt boolean: true interrupts the task's active executor turn first and delivers the instructions to the same task and workspace without cancelling, landing, or terminating it; omitted or false preserves normal steering. If the adapter cannot interrupt an in-flight turn, the request reports a concrete unsupported status instead of claiming interruption.",
   "Steering wins over review: a steer received while reviewing interrupts that review, resumes the executor with the changed request, and reviews the replacement result.",
@@ -155,7 +158,7 @@ function toolDescription(action: Action): string {
     case "inspect":
       return "Inspect durable execution-subtask state, recent activity, live controls, and artifact locations for an explicitly named task; taskId is required.";
     case "watch":
-      return "Arm one future checkpoint that fires at most once if an execution is still active after a specified duration; it replaces any prior watch for that execution and an earlier actionable event cancels it. Call it again after it fires to arm the next checkpoint, so checkpoints on a cadence are fine.";
+      return "Arm one future checkpoint that fires at most once if an execution is still active after a specified duration or when new worker events match wake_on patterns; after and wake_on may be combined, with whichever fires first winning. wake_on.sources optionally selects tool_call, tool_result, and/or message; omitted sources match all three. It replaces any prior watch for that execution and an earlier actionable event cancels it. Call it again after it fires to arm the next checkpoint, so checkpoints on a cadence are fine.";
     case "continue":
       return "Continue a stopped background subtask from its verified checkpoint, optionally using an explicit reattachment bundle. Explicit inPlace: true instead continues a stopped execute task without a verified checkpoint in its exact retained worktree.";
     case "steer":
@@ -276,6 +279,7 @@ interface NormalizedInput {
   lines?: number;
   evidence?: SubtaskEvidenceSelector;
   afterMs?: number;
+  watchRules?: WatchRules;
 }
 
 /** A canonical action that a trusted second adapter may bind (#682). */
@@ -1671,10 +1675,17 @@ export class ExecutionToolManager {
           return backgroundResult("inspect", inspection, false);
         }
         case "watch": {
-          const subscription = this.controller.watch(normalized.executionId, normalized.afterMs!);
+          const rules = normalized.watchRules;
+          const afterMs = normalized.afterMs;
+          const subscription = this.controller.watch(normalized.executionId, afterMs, rules);
+          const trigger = rules
+            ? afterMs === undefined
+              ? "when new worker events match the requested wake_on patterns"
+              : `when new worker events match the requested wake_on patterns or if work is still active after ${formatDuration(afterMs)}, whichever comes first`
+            : `if work is still active after ${formatDuration(subscription.afterMs!)}`;
           const replacement = subscription.replaced ? " It replaced the prior watch for this execution." : "";
           return result(
-            `SubtasksWatch armed for ${subscription.executionId}; if work is still active after ${formatDuration(subscription.afterMs)}, one checkpoint notification will trigger a turn.${replacement} An earlier completion, failure, conflict, or recovery notification cancels it. There is no need to poll while it is armed, and checking in anyway is fine. Call SubtasksWatch again after it fires to arm the next checkpoint — checkpoints on a cadence are normal supervision.`,
+            `SubtasksWatch armed for ${subscription.executionId}; ${trigger}, one checkpoint notification will trigger a turn.${replacement} An earlier completion, failure, conflict, or recovery notification cancels it. There is no need to poll while it is armed, and checking in anyway is fine. Call SubtasksWatch again after it fires to arm the next checkpoint — checkpoints on a cadence are normal supervision.`,
             { action: "watch", ...subscription },
             false,
           );
@@ -2111,9 +2122,37 @@ function toolSchema(action: Action): Record<string, unknown> {
       properties.after = {
         type: "string",
         minLength: 1,
-        description: "One-shot delay such as 30s, 15m, or 2h. Allowed range: 1 second through 7 days.",
+        description: "Optional one-shot delay such as 30s, 15m, or 2h. Allowed range: 1 second through 7 days. Required when wake_on is omitted; may be combined with wake_on, and whichever fires first wins.",
       };
-      required.push("executionId", "after");
+      properties.wake_on = {
+        type: "object",
+        additionalProperties: false,
+        required: ["match"],
+        properties: {
+          match: {
+            oneOf: [
+              { type: "string", minLength: 1, maxLength: MAX_PATTERN_CHARS },
+              {
+                type: "array",
+                minItems: 1,
+                maxItems: MAX_WAKE_PATTERNS,
+                items: { type: "string", minLength: 1, maxLength: MAX_PATTERN_CHARS },
+              },
+            ],
+            description: `Non-empty regex or literal patterns for new worker events; at most ${MAX_WAKE_PATTERNS} patterns of at most ${MAX_PATTERN_CHARS} characters each.`,
+          },
+          sources: {
+            type: "array",
+            minItems: 1,
+            maxItems: WATCH_SOURCES.length,
+            uniqueItems: true,
+            items: { type: "string", enum: [...WATCH_SOURCES] },
+            description: "Optional new-event sources to match: tool_call, tool_result, or message. Omitted means all three.",
+          },
+        },
+        description: "Optional live event triggers for new worker activity. May be used alone or alongside after.",
+      };
+      required.push("executionId");
       break;
     case "continue":
       properties.executionId = executionId;
@@ -2202,6 +2241,9 @@ function normalizeInput(action: Action, value: unknown): NormalizedInput {
     }
     normalized.afterMs = afterMs;
   }
+  if (action === "watch" && value.wake_on !== undefined) {
+    normalized.watchRules = normalizeWatchRules(value.wake_on);
+  }
   if (value.kind !== undefined) {
     if (value.kind !== "execute" && value.kind !== "research" && value.kind !== "inplace") throw new Error("kind must be execute, research, or inplace");
     normalized.kind = value.kind;
@@ -2250,11 +2292,51 @@ function normalizeInput(action: Action, value: unknown): NormalizedInput {
     throw new Error(`${action} requires executionId or taskId`);
   }
   if (action === "interrupt" && !normalized.interruptMode) throw new Error("interrupt requires interruptMode");
-  if (action === "watch" && (!normalized.executionId || normalized.afterMs === undefined)) throw new Error("watch requires executionId and after");
+  if (action === "watch" && (!normalized.executionId || (normalized.afterMs === undefined && normalized.watchRules === undefined))) {
+    throw new Error("watch requires executionId and after or wake_on");
+  }
   if (action === "inspect" && !normalized.taskId) {
     throw new Error("inspect requires an explicit taskId; use a stable task handle returned by SubtasksStart/SubtasksAdd or shown in prior inspection results");
   }
   return normalized;
+}
+
+function normalizeWatchRules(value: unknown): WatchRules {
+  if (!isRecord(value)) throw new Error("wake_on must be an object");
+  for (const key of Object.keys(value)) {
+    if (key !== "match" && key !== "sources") throw new Error(`wake_on.${key} is not valid`);
+  }
+  const rawPatterns = typeof value.match === "string" ? [value.match] : value.match;
+  if (!Array.isArray(rawPatterns) || rawPatterns.length < 1 || rawPatterns.length > MAX_WAKE_PATTERNS) {
+    throw new Error(`wake_on.match must contain 1..${MAX_WAKE_PATTERNS} patterns`);
+  }
+  const patterns: string[] = [];
+  for (let index = 0; index < rawPatterns.length; index += 1) {
+    const pattern = rawPatterns[index];
+    if (typeof pattern !== "string" || !pattern.trim() || pattern.length > MAX_PATTERN_CHARS) {
+      throw new Error(`wake_on.match[${index}] must be a non-empty string of at most ${MAX_PATTERN_CHARS} characters`);
+    }
+    patterns.push(pattern);
+  }
+  const rules: WatchRules = { match: patterns };
+  if (value.sources !== undefined) {
+    if (!Array.isArray(value.sources) || value.sources.length < 1 || value.sources.length > WATCH_SOURCES.length) {
+      throw new Error(`wake_on.sources must contain 1..${WATCH_SOURCES.length} source(s)`);
+    }
+    const sources: WatchSource[] = [];
+    const seen = new Set<WatchSource>();
+    for (let index = 0; index < value.sources.length; index += 1) {
+      const source = value.sources[index];
+      if (source !== "tool_call" && source !== "tool_result" && source !== "message") {
+        throw new Error("wake_on.sources entries must be tool_call, tool_result, or message");
+      }
+      if (seen.has(source)) throw new Error("wake_on.sources entries must be unique");
+      seen.add(source);
+      sources.push(source);
+    }
+    rules.sources = sources;
+  }
+  return rules;
 }
 
 /**
@@ -2278,7 +2360,7 @@ function allowedKeys(action: Action): Set<string> {
     case "start": return new Set(["kind", "tasks", "workspace"]);
     case "add": return new Set(["executionId", "tasks"]);
     case "inspect": return new Set(["executionId", "taskId", "offset", "lines", "evidence"]);
-    case "watch": return new Set(["executionId", "after"]);
+    case "watch": return new Set(["executionId", "after", "wake_on"]);
     case "continue": return new Set(["executionId", "taskId", "bundle", "instructions", "instructionId", "inPlace"]);
     case "steer": return new Set(["executionId", "taskId", "instructions", "instructionId", "interrupt"]);
     case "interrupt": return new Set(["executionId", "taskId", "interruptMode", "instructionId"]);

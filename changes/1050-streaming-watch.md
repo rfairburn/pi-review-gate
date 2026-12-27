@@ -1,0 +1,1 @@
+- `SubtasksWatch` can now wake once on a matching new worker tool call, recorded result, or message. Filter by source or set a deadline to wake on whichever happens first.

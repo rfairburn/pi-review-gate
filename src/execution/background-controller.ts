@@ -173,6 +173,8 @@ import type { StartLiveness } from "../tool-call-fingerprint";
  * proportional to bounded live/recent state instead of lifetime tasks.
  */
 export { formatWatchEvent } from "./subtask-notifications";
+import { withWatchObserver } from "./watch-events";
+import type { WatchRules } from "./watch-pattern";
 export type { WakeFailureDiagnostic } from "./subtask-notifications";
 export {
   BACKGROUND_TASK_STATES,
@@ -782,9 +784,9 @@ export interface SubtaskCardDispatchView {
 
 export interface BackgroundWatchSubscription {
   executionId: string;
-  afterMs: number;
+  afterMs?: number;
   armedAt: string;
-  dueAt: string;
+  dueAt?: string;
   replaced: boolean;
 }
 
@@ -3977,7 +3979,7 @@ export class BackgroundExecutionController {
     return group.tasks.every((task) => isArchivableTaskState(task.state));
   }
 
-  watch(executionId: string | undefined, afterMs: number): BackgroundWatchSubscription {
+  watch(executionId: string | undefined, afterMs: number | undefined, rules?: WatchRules): BackgroundWatchSubscription {
     const group = this.resolveGroup(executionId);
     // #25: session identity only; the selected target may differ from it.
     if (resolve(this.sessionCwdOf(group)) !== resolve(this.input.cwd())) throw new Error("Execution group belongs to a different workspace.");
@@ -3986,7 +3988,7 @@ export class BackgroundExecutionController {
     }
     // The armed subscription, its timer, and queued checkpoint inspections
     // live in ./wake-delivery (Issue #222 sequencing owned there).
-    return this.wakes.armWatch(group.executionId, afterMs);
+    return this.wakes.armWatch(group.executionId, afterMs, rules);
   }
 
   /** Pair the Pi readiness rows with the same generation used by the host
@@ -6437,7 +6439,7 @@ export class BackgroundExecutionController {
       count: this.active,
       waitMs: queuedAt === undefined ? undefined : Math.max(0, Date.parse(startedAt) - Date.parse(queuedAt)),
     });
-    const lifecycle = this.input.lifecycleRunner
+    const run = () => this.input.lifecycleRunner
       ? this.input.lifecycleRunner(group, task, abort, lease)
       : group.kind === "research"
         ? task.pendingContinuation
@@ -6450,9 +6452,17 @@ export class BackgroundExecutionController {
           : task.pendingContinuation
             ? runWaveTaskContinuation(group, task, abort, lease, this.waveDeps)
             : runWaveTaskFresh(group, task, abort, lease, this.waveDeps);
+    let settled = false;
+    const lifecycle = withWatchObserver(
+      (source, payload) => this.wakes.observeWatch(group.executionId, task.taskId, source, payload),
+      run,
+      () => !settled && !abort.signal.aborted && this.groups.get(group.executionId) === group
+        && !!this.wakes.watches.get(group.executionId)?.match,
+    );
     const promise = lifecycle
       .catch((error) => this.handleLaunchRejection(group, task, error))
       .finally(() => {
+        settled = true;
         // executeWave/continuation owns normal lease release. This is idempotent
         // and covers failures before ownership was handed down.
         lease.release();

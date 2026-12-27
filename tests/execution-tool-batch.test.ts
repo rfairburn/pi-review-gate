@@ -177,7 +177,7 @@ test("operation-specific execution tools expose exact durable schemas", () => {
     SubtasksStart: ["kind", "workspace", "tasks"],
     SubtasksAdd: ["executionId", "tasks"],
     SubtasksInspect: ["executionId", "taskId", "offset", "lines", "evidence"],
-    SubtasksWatch: ["executionId", "after"],
+    SubtasksWatch: ["executionId", "after", "wake_on"],
     SubtasksContinue: ["executionId", "taskId", "bundle", "instructions", "instructionId", "inPlace"],
     SubtasksSteer: ["executionId", "taskId", "instructions", "instructionId", "interrupt"],
     SubtasksInterrupt: ["executionId", "taskId", "interruptMode", "instructionId"],
@@ -211,8 +211,15 @@ test("operation-specific execution tools expose exact durable schemas", () => {
   assert.match(forceMerge.properties.mergeAnyhow.description, /manual workspace inspection/i);
   assert.match(executionTool(tools, "SubtasksInterrupt").parameters.properties.interruptMode.description, /must always be inspected afterward/i);
   const watch = executionTool(tools, "SubtasksWatch").parameters;
-  assert.deepEqual(watch.required, ["executionId", "after"]);
-  assert.match(watch.properties.after.description, /one-shot delay/i);
+  assert.deepEqual(watch.required, ["executionId"]);
+  assert.match(watch.properties.after.description, /Optional one-shot delay/i);
+  const wakeOn = watch.properties.wake_on;
+  assert.equal(wakeOn.additionalProperties, false);
+  assert.deepEqual(wakeOn.required, ["match"]);
+  assert.equal(wakeOn.properties.match.oneOf[0].maxLength, 512);
+  assert.equal(wakeOn.properties.match.oneOf[1].maxItems, 16);
+  assert.equal(wakeOn.properties.match.oneOf[1].items.maxLength, 512);
+  assert.deepEqual(wakeOn.properties.sources.items.enum, ["tool_call", "tool_result", "message"]);
   // #864: the Watch card text native MCP `listTools` shows states the one-shot
   // mechanics as facts and shows a cadence as an ordinary option, never as a
   // limit on how often a checkpoint may be armed.
@@ -246,6 +253,70 @@ test("operation-specific execution tools expose exact durable schemas", () => {
     const required = Array.isArray(params.required) ? params.required : [];
     assert.ok(!required.includes("taskId"), name);
     assert.match(String(params.properties.taskId.description), /may be omitted only when the execution contains exactly one task/i, name);
+  }
+});
+
+test("SubtasksWatch validates live rules and forwards pattern, combined, and time-only calls", async () => {
+  const { tools, manager } = harness();
+  const watch = executionTool(tools, "SubtasksWatch").execute as ExecuteTool;
+  const controller = (manager as unknown as { controller: { watch: (...args: any[]) => any } }).controller;
+  const originalWatch = controller.watch;
+  const calls: Array<{ executionId?: string; afterMs?: number; rules?: unknown }> = [];
+  controller.watch = (executionId?: string, afterMs?: number, rules?: unknown) => {
+    calls.push({ executionId, afterMs, rules });
+    return {
+      executionId,
+      afterMs,
+      armedAt: "2026-01-01T00:00:00.000Z",
+      ...(afterMs === undefined ? {} : { dueAt: "2026-01-01T00:15:00.000Z" }),
+      replaced: false,
+    };
+  };
+  try {
+    const pattern = await watch("watch-pattern", {
+      executionId: "exec-pattern",
+      wake_on: { match: "ENOSPC" },
+    }, undefined, undefined, {});
+    const combined = await watch("watch-combined", {
+      executionId: "exec-combined",
+      after: "15m",
+      wake_on: { match: ["npm run test:run", "EBUSY"], sources: ["tool_call", "message"] },
+    }, undefined, undefined, {});
+    const timeOnly = await watch("watch-time", { executionId: "exec-time", after: "30s" }, undefined, undefined, {});
+    assert.equal(pattern.isError, false);
+    assert.equal(combined.isError, false);
+    assert.equal(timeOnly.isError, false);
+    assert.deepEqual(calls, [
+      { executionId: "exec-pattern", afterMs: undefined, rules: { match: ["ENOSPC"] } },
+      { executionId: "exec-combined", afterMs: 900_000, rules: { match: ["npm run test:run", "EBUSY"], sources: ["tool_call", "message"] } },
+      { executionId: "exec-time", afterMs: 30_000, rules: undefined },
+    ]);
+    assert.match(pattern.content[0].text, /wake_on patterns/);
+    assert.match(combined.content[0].text, /whichever comes first/);
+    assert.match(timeOnly.content[0].text, /after 30s/);
+    assert.equal("match" in pattern.details, false, "raw patterns are not added to the subscription result");
+
+    const invalid: unknown[] = [
+      { executionId: "exec-x" },
+      { executionId: "exec-x", wake_on: { match: "" } },
+      { executionId: "exec-x", wake_on: { match: [] } },
+      { executionId: "exec-x", wake_on: { match: ["ok", " "] } },
+      { executionId: "exec-x", wake_on: { match: "x".repeat(513) } },
+      { executionId: "exec-x", wake_on: { match: Array.from({ length: 17 }, () => "x") } },
+      { executionId: "exec-x", wake_on: { match: "x", sources: [] } },
+      { executionId: "exec-x", wake_on: { match: "x", sources: ["tool_call", "tool_call"] } },
+      { executionId: "exec-x", wake_on: { match: "x", sources: ["process"] } },
+      { executionId: "exec-x", wake_on: { match: "x", extra: true } },
+    ];
+    for (const [index, params] of invalid.entries()) {
+      const response = await watch(`watch-invalid-live-${index}`, params, undefined, undefined, {});
+      assert.equal(response.isError, true, JSON.stringify(params));
+      assert.match(response.content[0].text, /^Invalid SubtasksWatch request: /);
+    }
+    assert.equal(calls.length, 3, "invalid requests never reach the controller");
+  } finally {
+    controller.watch = originalWatch;
+    await manager.shutdown();
   }
 });
 

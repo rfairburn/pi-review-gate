@@ -16,6 +16,7 @@ import { BoundedTextAccumulator, MEBIBYTE } from "../../jsonl";
 import { extractReviewTextFromPiJsonl, PiJsonlReviewExtractor } from "../../usage";
 import { writeExecutorArtifacts } from "../artifacts";
 import { PiJsonlActivityExtractor } from "../progress";
+import { currentWatchObserver, type WatchObserver } from "../watch-events";
 import { ExecutorLifecycleError, type ExecutorAdapter, type ExecutorInteractionAcknowledgement, type ExecutorRequest, type ExecutorTurn } from "../types";
 import type { ThinkingLevel } from "../../config";
 import { BackgroundProcessReadiness } from "../../background-process-readiness";
@@ -124,6 +125,7 @@ export class PiExecutorAdapter implements ExecutorAdapter {
   }
 
   async run(request: ExecutorRequest): Promise<ExecutorTurn> {
+    const observe = currentWatchObserver();
     assertNoPiToolPolicyArgs(this.options.args ?? [], "Pi executor arguments");
     const launch = this.launchCommand();
     rejectPreCutoverRequestFields(request);
@@ -234,7 +236,7 @@ export class PiExecutorAdapter implements ExecutorAdapter {
     const rpc = new PiRpc(proc, backgroundReadiness, (chunk) => {
       extractor.push(chunk);
       activity.push(chunk);
-    }, (error) => translatePiLaunchSpawnError(error, launch.admitted, isDefaultPiPassThrough), request.onToolObservation);
+    }, (error) => translatePiLaunchSpawnError(error, launch.admitted, isDefaultPiPassThrough), request.onToolObservation, observe, redact);
     const rootExit = rpc.rootExited();
     let rootExitObserved = false;
     void rootExit.then(() => { rootExitObserved = true; });
@@ -1326,6 +1328,40 @@ export class PiExecutorAdapter implements ExecutorAdapter {
   }
 }
 
+export function observePiWatchLine(raw: string, observe: WatchObserver | undefined, redact?: (line: string) => string, parsed?: unknown): void {
+  if (!observe?.armed()) return;
+  const safe = redact ? redact(raw) : raw;
+  let event = parsed;
+  if (!event || safe !== raw) {
+    try { event = JSON.parse(safe); } catch { return; }
+  }
+  observePiWatchEvent(event, observe);
+}
+
+function observePiWatchEvent(event: unknown, observe: WatchObserver | undefined): void {
+  if (!isRecord(event)) return;
+  if (event.type === "tool_execution_start" && typeof event.toolName === "string") {
+    observe?.("tool_call", { toolName: event.toolName, input: event.args });
+    return;
+  }
+  if (event.type === "tool_execution_end" && typeof event.toolName === "string") {
+    observe?.("tool_result", event.result);
+    return;
+  }
+  if (event.type === "message_end" && isRecord(event.message) && event.message.role === "assistant") {
+    observePiWatchMessage(observe, event.message.content);
+  }
+}
+
+function observePiWatchMessage(observe: WatchObserver | undefined, content: unknown): void {
+  const text = typeof content === "string"
+    ? content
+    : Array.isArray(content)
+      ? content.flatMap((block) => isRecord(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []).join("\n")
+      : undefined;
+  if (text) observe?.("message", text);
+}
+
 export class PiRpc {
   private nextId = 1;
   private buffer = "";
@@ -1384,6 +1420,8 @@ export class PiRpc {
     /** #204: translate a raw spawn ENOENT of the POSIX default-pi pass-through into the actionable missing-CLI diagnostic. */
     private readonly translateSpawnError?: (error: Error) => Error,
     private readonly onToolObservation?: ExecutorRequest["onToolObservation"],
+    private readonly observe?: WatchObserver,
+    private readonly redactWatchLine?: (line: string) => string,
   ) {
     // Pipe chunks need not end at UTF-8 character boundaries. Decode once,
     // incrementally, before both retained output and LF-delimited protocol use.
@@ -1767,6 +1805,9 @@ export class PiRpc {
       this.onJsonl(`${raw}\n`);
       let event: Record<string, unknown>;
       try { event = JSON.parse(raw) as Record<string, unknown>; } catch { continue; }
+      if (event.type === "tool_execution_start" || event.type === "tool_execution_end" || event.type === "message_end") {
+        observePiWatchLine(raw, this.observe, this.redactWatchLine, event);
+      }
       if (event.type === "response" && typeof event.id === "string") {
         const pending = this.pending.get(event.id);
         if (!pending) continue;

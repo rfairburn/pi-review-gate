@@ -359,6 +359,44 @@ test("SubtasksWatch renders the armed checkpoint with the human-readable delay",
   assert.match(text, /After 30 seconds \(requested as "30s"\)/);
 });
 
+test("SubtasksWatch cards show pattern-only and combined triggers from recorded arguments", () => {
+  const pattern = envelope("SubtasksWatch armed", {
+    action: "watch",
+    executionId: "exec-live-card",
+    armedAt: "2026-01-01T00:00:00.000Z",
+    replaced: false,
+  });
+  const patternText = joined(pattern, { expanded: false }, {
+    args: {
+      executionId: "exec-live-card",
+      wake_on: { match: ["ENOSPC", "npm run test:run"], sources: ["tool_result"] },
+    },
+  });
+  assert.match(patternText, /Wake rules: match/);
+  assert.match(patternText, /ENOSPC/);
+  assert.match(patternText, /npm run test:run/);
+  assert.match(patternText, /sources tool_result/);
+  assert.doesNotMatch(patternText, /After 0/);
+
+  const combined = envelope("SubtasksWatch armed", {
+    action: "watch",
+    executionId: "exec-live-card",
+    afterMs: 900_000,
+    armedAt: "2026-01-01T00:00:00.000Z",
+    replaced: false,
+  });
+  const combinedText = joined(combined, { expanded: false }, {
+    args: {
+      executionId: "exec-live-card",
+      after: "15m",
+      wake_on: { match: "EBUSY", sources: ["tool_call", "message"] },
+    },
+  });
+  assert.match(combinedText, /After 15 minutes/);
+  assert.match(combinedText, /Wake rules: match EBUSY/);
+  assert.match(combinedText, /sources tool_call, message/);
+});
+
 test("SubtasksSteer shows the actual instruction and interrupt flag without re-redacting", async () => {
   const started = await execute("SubtasksStart")("steer-card-base", {
     tasks: [{ title: "STEER-CARD-TASK", instructions: "bounded work", acceptanceCriteria: ["done"] }],

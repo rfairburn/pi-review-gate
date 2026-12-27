@@ -61,7 +61,7 @@ import {
 import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import { inPlaceWorkerCanResume } from "./inplace/coordinator";
-import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
+import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, resolveLandingBase, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
 import { createReattachmentBundle, operationOwnershipStatus, operationRecordPath, readOperationRecord } from "./operation-record";
 import { resolveArtifactRoot } from "./evidence/sources";
@@ -5695,8 +5695,10 @@ export class BackgroundExecutionController {
             : `Salvage force-merge requested from ${describeSalvageSource(source)} (candidate ${commitSha}); no ordinary verified checkpoint is being landed. Manual inspection of the main workspace is required in every outcome.`);
       await this.save(group);
 
+      const landedBase = await resolveLandingBase(originalCapture, inspection.record, inspection.manifest, task.manualLandingBase);
+      const landingCapture = { ...capture, baseCommit: landedBase ?? originalCapture.baseCommit };
       await pinCommit(capture, commitSha, { type: "integration" });
-      const plan = await planWaveLanding(capture, commitSha, group.cwd);
+      const plan = await planWaveLanding(landingCapture, commitSha, group.cwd);
       if (plan.conflicts.length > 0) {
         // #126 correction: an explicit force-merge merges ALL identified work
         // in one call for every source kind — clean paths apply and ordinary
@@ -5710,7 +5712,7 @@ export class BackgroundExecutionController {
         // available worker bytes alongside, deletions recorded — while the
         // remaining identified work still merges in this same call.
         landingGuard = await this.landingParentGuard(group.cwd, preTaskSnapshot) ?? (preTaskSnapshot instanceof Map ? undefined : preTaskSnapshot);
-        const materialized = await materializeLandingConflicts(capture, plan, `forced subtask ${task.taskId}`, {
+        const materialized = await materializeLandingConflicts(landingCapture, plan, `forced subtask ${task.taskId}`, {
           binarySidecars: true,
           preserveUnrepresentable: true,
         });
@@ -5780,7 +5782,7 @@ export class BackgroundExecutionController {
       }
       transitionTask(group, task, "landing", "recovery");
       landingGuard = await this.landingParentGuard(group.cwd, preTaskSnapshot) ?? (preTaskSnapshot instanceof Map ? undefined : preTaskSnapshot);
-      const landing = await executeWaveLanding(plan, capture);
+      const landing = await executeWaveLanding(plan, landingCapture);
       if (landing.status !== "landed") throw new Error(`Force-merge landing ended in ${landing.status}.`);
       const paths = [...landing.appliedPaths, ...landing.alreadyAppliedPaths];
       // #126: durable forced-salvage provenance is recorded with the landed

@@ -309,6 +309,33 @@ export async function inspectWaveRoot(inputWaveRoot: string): Promise<{
   };
 }
 
+/** Only a successful landing advances the source baseline. A checkpoint may
+ * already contain edits the source has never seen. Legacy waves record the
+ * worker commit in the integration mapping rather than on the manifest task. */
+export async function resolveLandingBase(
+  capture: WaveCaptureResult,
+  record: OperationRecord,
+  manifest: Pick<OperationInspection["manifest"], "task" | "landingStatus" | "integrationStatus" | "integration">,
+  manualBase?: string,
+): Promise<string | undefined> {
+  const previous = manifest.task?.lastLandedCommitSha;
+  if (manualBase === undefined && record.state !== "landed" && previous === undefined
+    && manifest.landingStatus !== "landed") return undefined;
+  const landed = manualBase ?? (record.state === "landed" ? record.checkpoint?.commitSha
+    : previous ?? manifest.integration?.workerMappings?.find(item => item.taskId === record.taskId)?.originalCommitSha
+      ?? (manifest.integrationStatus === "no_changes" ? capture.baseCommit : undefined));
+  if (!landed || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(landed)) {
+    throw new Error("Cannot verify the last landing's worker commit; preserve the retained files and inspect the wave before continuing.");
+  }
+  if (landed !== capture.baseCommit) {
+    await verifyCandidateCommitIdentity(capture.repositoryPath, {
+      commitSha: landed, baseCommit: capture.baseCommit, taskId: record.taskId,
+      lineage: { rootWaveId: waveLineageOf(capture).rootWaveId, generation: record.generation },
+    });
+  }
+  return landed;
+}
+
 async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperation>>, input: {
   bundle: ReattachmentBundle;
   /** Read under the source lease: MarkClean may settle a conflict while we run. */
@@ -481,32 +508,16 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   priorCheckpoint = record.checkpoint;
   }
   const manifestTask = manifest.tasks.find(item => item.taskId === record.taskId);
-  const previouslyLanded = record.state === "landed" || manifest.landingStatus === "landed"
-    || manifestTask?.lastLandedCommitSha !== undefined;
-  if (previouslyLanded && !priorCheckpoint) {
+  const landingHistory = {
+    task: manifestTask, landingStatus: manifest.landingStatus, integrationStatus: manifest.integrationStatus,
+    integration: { workerMappings: manifest.integrationWorkerMappings },
+  };
+  if (!priorCheckpoint && (record.state === "landed" || manifest.landingStatus === "landed"
+    || manifestTask?.lastLandedCommitSha !== undefined)) {
     throw new Error(`${IN_PLACE_REFUSED} this wave previously landed, but no verified checkpoint identifies the landed base: ${inPlacePreflight?.checkpointError ?? "checkpoint missing"}.`);
   }
-  // Reconciliation and review advance the checkpoint before the source changes.
-  // Bootstrap older operations from the successful integration, not the mutable
-  // manifest task (even an unsuccessful follow-up can replace that entry).
-  let continuationLandingBase: string | undefined;
-  if (previouslyLanded) {
-    const landed = record.state === "landed" ? priorCheckpoint!.commitSha
-      : manifestTask?.lastLandedCommitSha
-        ?? manifest.integrationWorkerMappings?.find(item => item.taskId === record.taskId)?.originalCommitSha
-        ?? (manifest.integrationStatus === "no_changes" ? capture.baseCommit : undefined);
-    if (!landed || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(landed)) {
-      throw new Error("Cannot verify the last landing's worker commit; preserve the retained files and inspect the wave before continuing.");
-    }
-    if (landed !== capture.baseCommit && landed !== priorCheckpoint!.commitSha) {
-      await verifyCandidateCommitIdentity(capture.repositoryPath, {
-        commitSha: landed, baseCommit: capture.baseCommit, taskId: record.taskId,
-        lineage: { rootWaveId: waveLineageOf(capture).rootWaveId, generation: record.generation },
-      });
-    }
-    continuationLandingBase = landed;
-    if (manifestTask) manifestTask.lastLandedCommitSha = landed;
-  }
+  const continuationLandingBase = await resolveLandingBase(capture, record, landingHistory);
+  if (manifestTask && continuationLandingBase) manifestTask.lastLandedCommitSha = continuationLandingBase;
 
   const task = await readOperationTask(record.artifactDir);
   synchronizeTaskAndOperationToolCatalog(task, record);
@@ -776,14 +787,9 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
       const releaseSource = await sourceMutationCoordinator.acquire(capture.discovery.captureRoot, input.signal);
       try {
         const manualBase = input.manualLandingBase?.();
-        if (manualBase && manualBase !== priorCheckpoint?.commitSha) {
-          if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(manualBase)) throw new Error("Invalid manual landing commit.");
-          await verifyCandidateCommitIdentity(capture.repositoryPath, {
-            commitSha: manualBase, baseCommit: capture.baseCommit, taskId: record.taskId,
-            lineage: waveLineageOf(continuationCapture),
-          });
-        }
-        const landingCapture = { ...continuationCapture, baseCommit: manualBase ?? continuationLandingBase ?? capture.baseCommit };
+        const baseCommit = manualBase === undefined ? continuationLandingBase
+          : await resolveLandingBase(capture, record, landingHistory, manualBase);
+        const landingCapture = { ...continuationCapture, baseCommit: baseCommit ?? capture.baseCommit };
         const plan = await planWaveLanding(landingCapture, integration.finalCommitSha, capture.discovery.captureRoot, input.signal);
         if (plan.conflicts.length > 0) await input.onLandingConflict?.({ capture: landingCapture, plan });
         // Awaited here so the source lease is held until the landing is done.

@@ -758,7 +758,14 @@ async function followUpInterrupted({ state, pending, reason, landedBefore = fals
 
     if (landedBefore || firstLanded) {
       const wave = join(f.bundle.waveRoot, "wave-manifest.json");
-      await writeFile(wave, JSON.stringify({ ...JSON.parse(await readFile(wave, "utf8")), landingStatus: "landed" }));
+      const manifest = JSON.parse(await readFile(wave, "utf8"));
+      if (landedBefore) {
+        // The first turn left base.txt at capture; the mapped candidate is the unlanded follow-up.
+        manifest.integrationWorkerMappings = [];
+        manifest.integrationStatus = "no_changes";
+        manifest.integrationFinalCommitSha = JSON.parse(await readFile(join(f.bundle.waveRoot, "capture.json"), "utf8")).baseCommit;
+      }
+      await writeFile(wave, JSON.stringify({ ...manifest, landingStatus: "landed" }));
     }
     if (landedBefore) {
       // The accepted result belongs to the first follow-up, which has its own refs.
@@ -910,7 +917,7 @@ test("restore after an interrupted landing of a follow-up names Continue, which 
 
 async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, attached = false, forgeAccepted = false, afterAcceptance = false, manual, refuse, step, act }: {
   kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean; unchanged?: boolean; outlived?: boolean; attached?: boolean;
-  forgeAccepted?: boolean; afterAcceptance?: boolean; manual?: "clean" | "conflict" | "waiting"; refuse?: "strict" | "in-place";
+  forgeAccepted?: boolean; afterAcceptance?: boolean; manual?: "clean" | "conflict" | "waiting" | "revert"; refuse?: "strict" | "in-place";
   step: RegExp; act: "salvage" | "in-place" | "replace" | "continue";
 }): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
@@ -947,7 +954,11 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
     const passReviewing = `const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>{${reviewLog}process.stdout.write(JSON.stringify({verdict:'pass',summary:'ok',findings:[]}));});`;
     const reviewing = afterAcceptance ? passReviewing : passReviewing.replace("process.stdout.write",
       `if(fs.existsSync(${JSON.stringify(attempted)})){${kill}return;}process.stdout.write`);
-    const crashing = followUp ? `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');const again=fs.existsSync(${JSON.stringify(attempted)});fs.writeFileSync('base.txt',again?'second\\n':'${unchanged ? "base" : "first"}\\n');${midTurn ? `if(again){${kill}return;}` : ""}${reply}});` : `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt','unfinished\\n');${fail}${kill}});`;
+    const edit = manual === "revert"
+      ? `if(again){fs.rmSync('new.txt',{force:true});fs.writeFileSync('base.txt','base\\n');fs.writeFileSync('more.txt','more\\n');}
+         else{fs.writeFileSync('base.txt','first\\n');fs.writeFileSync('new.txt','new\\n');}`
+      : `fs.writeFileSync('base.txt',again?'second\\n':'${unchanged ? "base" : "first"}\\n');`;
+    const crashing = followUp ? `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');const again=fs.existsSync(${JSON.stringify(attempted)});${edit}${midTurn ? `if(again){${kill}return;}` : ""}${reply}});` : `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt','unfinished\\n');${fail}${kill}});`;
     const host = `const { BackgroundExecutionController } = require(${JSON.stringify(require.resolve("../src/execution/background-controller"))});
       if (${afterAcceptance}) {
         const landing = require(${JSON.stringify(require.resolve("../src/execution/wave-landing"))});
@@ -1126,11 +1137,12 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
       return;
     }
     if (act === "salvage") {
+      if (midTurn) await writeFile(join(root, "base.txt"), "owner\n");
       const landed = await second.forceMerge({ executionId, taskId: saved.taskId, actor: "model", mergeAnyhow: false, instructionId: "salvage" });
       if (midTurn) {
         // Explicit salvage still brings both versions to the owner.
         assert.equal(landed.tasks[0]!.state, "conflicted");
-        assert.match(await readFile(join(root, "base.txt"), "utf8"), /<<<<<<< current workspace\nfirst\n[\s\S]*=======\nsecond\n>>>>>>>/);
+        assert.match(await readFile(join(root, "base.txt"), "utf8"), /<<<<<<< current workspace\nowner\n[\s\S]*=======\nsecond\n>>>>>>>/);
         // Another follow-up starts before the conflict is cleared, edits, and is lost with its host.
         const gated = second.associations();
         await second.detach();
@@ -1160,9 +1172,19 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
     }
     if (act === "continue") {
       if (manual) {
-        // ForceMerge compares with the original capture. Either allow it to
-        // apply cleanly or keep the owner's side of its conflict, then restart.
-        if (manual === "clean") await writeFile(join(root, "base.txt"), "base\n");
+        assert.equal(await readFile(join(root, "base.txt"), "utf8"), "first\n");
+        if (manual === "revert") {
+          assert.match(messages[0]!.content, step);
+          assert.equal(await readFile(join(root, "new.txt"), "utf8"), "new\n");
+          const merged = await second.forceMerge({ executionId, taskId: saved.taskId, actor: "model",
+            mergeAnyhow: false, instructionId: "force-revert" });
+          assert.equal(merged.tasks[0]!.state, "landed");
+          assert.equal(await readFile(join(root, "more.txt"), "utf8"), "more\n");
+          await assert.rejects(readFile(join(root, "new.txt")), { code: "ENOENT" });
+          assert.equal(await readFile(join(root, "base.txt"), "utf8"), "base\n");
+          return;
+        }
+        if (manual !== "clean") await writeFile(join(root, "base.txt"), "owner\n");
         const merged = await second.forceMerge({ executionId, taskId: saved.taskId, actor: "model",
           mergeAnyhow: false, instructionId: "force-follow-up" });
         assert.equal(merged.tasks[0]!.state, manual === "clean" ? "landed" : "conflicted");
@@ -1215,6 +1237,10 @@ test("a crash in the first turn of an in-place task names a replacement, which f
 
 test("a crash between accepting and landing a follow-up preserves both edits on Continue", () =>
   crashInterrupted({ followUp: true, afterAcceptance: true, act: "continue",
+    step: /SubtasksForceMerge to land it without running the worker again/ }));
+
+test("ForceMerge after a crash before landing applies a deletion and a revert to captured content", () =>
+  crashInterrupted({ followUp: true, afterAcceptance: true, manual: "revert", act: "continue",
     step: /SubtasksForceMerge to land it without running the worker again/ }));
 
 test("Continue respects an owner edit after ForceMerge lands an accepted follow-up", () =>

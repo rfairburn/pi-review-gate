@@ -958,6 +958,7 @@
             "^a crash in the first turn with evidence fallback On refuses in-place continuation, then salvages the interrupted edit$",
             "^a crash in the first turn after a retry refuses strict continuation, then salvages$",
             "^a crash between accepting and landing a follow-up preserves both edits on Continue$",
+            "^ForceMerge after a crash before landing applies a deletion and a revert to captured content$",
             "^Continue respects an owner edit after ForceMerge lands an accepted follow-up$",
             "^Continue respects the conflict resolution after MarkClean settles a follow-up$",
             "^Continue waiting for MarkClean respects the resolution made after dispatch$",

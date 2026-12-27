@@ -92,6 +92,7 @@ import {
 } from "./helpers/session-host-native-saved-main-harness";
 import { newFormCreateReady } from "./helpers/session-host-native-new-form-witness";
 import { SIDEBAR_COLUMNS, frameHeader, rosterCards, rosterTitleFor, rosterTitleMatches, sidebarPaneLines } from "./helpers/session-host-native-roster-witness";
+import { hasContent } from "./helpers/written-file";
 
 const RESUME_TASK_WORKER = join(process.cwd(), "tests", "fixtures", "session-host-native-resume-task-worker.cjs");
 const SEED_PROMPT = "synthetic-saved-resume-seed-user";
@@ -270,10 +271,10 @@ async function waitForFixtureJson(path: string, description: string): Promise<Re
     if (filename === null || filename.toString() === basename(path)) signal.notify();
   });
   try {
-    // The fixture marker's existence is a durable fact and is re-read on the shared
+    // The fixture marker's written content is a durable fact and is re-read on the shared
     // bounded recheck; the bounded size/type and JSON object checks below, the
     // fixture timeout, and the original deadline are unchanged.
-    await signal.waitForRecheck(() => existsSync(path), FIXTURE_TIMEOUT_MS, description);
+    await signal.waitForRecheck(() => hasContent(path), FIXTURE_TIMEOUT_MS, description);
     const stats = lstatSync(path);
     assert.ok(stats.isFile() && !stats.isSymbolicLink() && stats.size <= 4096,
       `${description}: fixture marker is a bounded regular file`);

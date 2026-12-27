@@ -52,6 +52,7 @@ import { join, resolve } from "node:path";
 
 import test, { after } from "node:test";
 import { createOwnedFixtureRoot, disposeOwnedFixtures, waitForProcessClose, type OwnedFixtureRoot } from "./helpers/owned-fixture-root";
+import { hasContent } from "./helpers/written-file";
 import type { ChildProcess } from "node:child_process";
 
 const requireCjs = createRequire(join(process.cwd(), "tests", "prepare-application-cleanup-probe.test.ts"));
@@ -470,7 +471,7 @@ function reportedStderrTail(report: string): string {
 async function waitForFile(file: string, timeoutMs = GUARD_MS): Promise<void> {
   const until = Date.now() + timeoutMs;
   for (;;) {
-    if (existsSync(file)) return;
+    if (hasContent(file)) return;
     if (Date.now() >= until) throw new Error(`${file} was never written`);
     await new Promise((resolveTick) => { setTimeout(resolveTick, 5); });
   }

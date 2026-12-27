@@ -18,6 +18,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { GitCheckpointError } from "../src/git-checkpoint";
 import { runGit, runGitWithInput, type GitRunSpec } from "../src/checkpoint/run-git";
+import { hasContent } from "./helpers/written-file";
 
 const posixOnly = { skip: process.platform === "win32" };
 
@@ -132,7 +133,7 @@ async function ownedAbortFixture(
 
   const ready = async (): Promise<number> => {
     await until(
-      async () => (await exists(rootReadyPath)) && (await exists(descendantReadyPath)),
+      () => hasContent(rootReadyPath) && hasContent(descendantReadyPath),
       "owned fixture child readiness",
     );
     const announcedPid = Number(await readFile(rootReadyPath, "utf8"));
@@ -149,7 +150,7 @@ async function ownedAbortFixture(
   };
 
   const receipt = async (pid: number): Promise<ExitReceipt> => {
-    await until(() => exists(receiptPath), `owned descendant ${pid} exit receipt`);
+    await until(() => hasContent(receiptPath), `owned descendant ${pid} exit receipt`);
     const observed = JSON.parse(await readFile(receiptPath, "utf8")) as ExitReceipt;
     assert.equal(observed.pid, pid, "the exit receipt belongs to the owned descendant");
     assert.equal(typeof observed.code, "number", "the exit receipt records the descendant's real exit code");
@@ -172,7 +173,7 @@ async function ownedAbortFixture(
       if (pidPath !== undefined) {
         const pid = Number(await readFile(pidPath, "utf8"));
         if (Number.isSafeInteger(pid) && pid > 0) {
-          await until(() => exists(receiptPath), `owned fixture descendant ${pid} exit receipt during cleanup`);
+          await until(() => hasContent(receiptPath), `owned fixture descendant ${pid} exit receipt during cleanup`);
           const observed = JSON.parse(await readFile(receiptPath, "utf8")) as ExitReceipt;
           assert.equal(observed.pid, pid, "cleanup receipt belongs to the owned descendant");
         }

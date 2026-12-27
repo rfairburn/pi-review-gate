@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { resolvePiChildSpawn } from "../src/pi-invocation";
 import { redactSensitiveText } from "../src/redaction";
+import { hasContent } from "./helpers/written-file";
 
 const EXPECTED_PI_VERSION = "1.12.0";
 const RPC_TIMEOUT_MS = process.platform === "win32" ? 90_000 : 30_000;
@@ -706,10 +707,10 @@ async function runRegistrationSmoke(
     const command = await rpc.request("prompt", { message: "/prg-installed-launch-probe" });
     assert.equal(command.success, true, "the provider-free RPC command must execute");
     const deadline = Date.now() + 15_000;
-    while (!existsSync(probeResult) && Date.now() < deadline) {
+    while (!hasContent(probeResult) && Date.now() < deadline) {
       await new Promise((done) => setTimeout(done, 100));
     }
-    assert.ok(existsSync(probeResult), `the probe command did not run:\n${rpc.diagnostics()}`);
+    assert.ok(hasContent(probeResult), `the probe command did not run:\n${rpc.diagnostics()}`);
     const processInfo = JSON.parse(await readFile(probeResult, "utf8")) as {
       pid: number;
       ppid: number;
@@ -854,10 +855,10 @@ test("owned process-tree cleanup kills a wrapper and descendant that ignore stdi
       assert.ok(owned.pid, "the test-owned wrapper must start with a PID");
 
       const deadline = Date.now() + 5_000;
-      while (!existsSync(pidFile) && Date.now() < deadline) {
+      while (!hasContent(pidFile) && Date.now() < deadline) {
         await new Promise((done) => setTimeout(done, 25));
       }
-      assert.ok(existsSync(pidFile), "the wrapper must start and record its descendant PID");
+      assert.ok(hasContent(pidFile), "the wrapper must start and record its descendant PID");
       pids = JSON.parse(await readFile(pidFile, "utf8")) as { wrapper: number; descendant: number };
       assert.ok(Number.isInteger(pids.wrapper) && pids.wrapper > 0);
       assert.ok(Number.isInteger(pids.descendant) && pids.descendant > 0);

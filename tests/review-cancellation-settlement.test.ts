@@ -19,6 +19,7 @@ import { recordToolCallEvidence, recordToolResultEvidence } from "../src/evidenc
 import * as review from "../src/review";
 import * as processArtifacts from "../src/adapters/process";
 import { fakeNeedsChangesConfig } from "./helpers";
+import { hasContent } from "./helpers/written-file";
 
 // Starting a process can take over five seconds on a busy machine. Stay below
 // the fixture processes' own 18 second lifetime.
@@ -69,7 +70,7 @@ async function ownedReviewers(root: string, uncertain: boolean) {
       env: { HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: home },
       review: { args: [launcher], timeoutMs: 20000 } },
     async ready() {
-      await until(() => exists(ready), "owned descendant readiness");
+      await until(() => hasContent(ready) && hasContent(ownership), "owned descendant readiness");
       const record = JSON.parse(await readFile(ownership, "utf8"));
       assert.equal(record.token, token);
       assert.ok(Number.isSafeInteger(record.root) && record.root > 0);
@@ -178,7 +179,7 @@ for (const path of ["automatic", "review-now", "ask-reviewer", "ask-reviewer-int
         }
         pending = path === "automatic" ? coordinator.onAgentSettled([ctx]) : commands.get(path)!.handler(path === "review-now" ? "" : "is this safe?", ctx);
         const child = await fixture.ready();
-        await until(() => exists(fastExit), "settled sibling verdict");
+        await until(() => hasContent(fastExit), "settled sibling verdict");
         const fastPid = Number(await readFile(fastExit, "utf8"));
         await until(() => !alive(fastPid), "settled sibling exit");
         await until(() => window.bundleDir !== undefined, "invocation prepared");

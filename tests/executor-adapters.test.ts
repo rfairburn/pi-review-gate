@@ -15,6 +15,7 @@ import { piWorkerToolArgs } from "../src/execution/tool-catalog";
 import type { ExecutorLiveControl, ExecutorRequest, ExecutorToolObservation } from "../src/execution/types";
 import { buildEvidenceBundle, createEvidenceState, recordObservedToolEventEvidence } from "../src/evidence";
 import { isReviewableToolObservation } from "../src/review-evidence";
+import { RENAME_INTO_PLACE_SOURCE } from "./helpers/rename-into-place";
 
 // Real pi 1.4 `get_state` answers carry the child's own native session id and
 // file, so fake RPC children report the same identity the adapter launched
@@ -32,7 +33,7 @@ const NATIVE_SESSION_STATE =
 // or mismatched receipt evidence emits agent_settled WITHOUT a valid receipt.
 const fakePiSettlementReceipt = [
   "const crypto=require('node:crypto');let ackGeneration=0;",
-  "const ack=()=>{ackGeneration++;const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sessionId,childId,ackGeneration,pid])).digest('base64url');const receipt={version,sessionId,childId,settlement:ackGeneration,pid,mac};fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});fs.renameSync(temporary,target);};",
+  "const ack=()=>{ackGeneration++;const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sessionId,childId,ackGeneration,pid])).digest('base64url');const receipt={version,sessionId,childId,settlement:ackGeneration,pid,mac};fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});" + RENAME_INTO_PLACE_SOURCE + "(fs,temporary,target);};",
 ];
 // #833: native Windows cannot spawn the shebang `.cjs` fake RPC children
 // directly (the real spawn fails with EFTYPE), so on win32 those children
@@ -2817,7 +2818,7 @@ const publishReceipt = (note, defective) => {
     fs.mkdirSync(require('node:path').dirname(target), {recursive: true, mode: 0o700});
     const temporary = target + '.tmp.' + crypto.randomUUID();
     fs.writeFileSync(temporary, JSON.stringify(Object.assign({}, unsigned, {mac: mac})) + '\\n', {mode: 0o600});
-    fs.renameSync(temporary, target);
+    ${RENAME_INTO_PLACE_SOURCE}(fs, temporary, target);
   } else {
     record('receipt-withheld', {note: note, settlement: ours});
   }
@@ -3370,7 +3371,7 @@ async function expectPi971ReceiptEvidenceRefused(kind: "forged" | "foreign-child
       `const KIND=${JSON.stringify(kind)};`,
       "let input='';let last='';process.stdin.setEncoding('utf8');",
       "const out=(v)=>process.stdout.write(JSON.stringify(v)+'\\n');",
-      "const publish=()=>{const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=KIND==='foreign-child'?'not-this-child-0000000000':process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const unsigned={version:2,sessionId:sessionId,childId:childId,settlement:1,pid:process.pid};const oneShot=crypto.createHmac('sha256',process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET).update('pi-review-gate-live-browser-settlement-key:v2:1').digest();const mac=KIND==='forged'?'x'.repeat(43):crypto.createHmac('sha256',oneShot).update(JSON.stringify([unsigned.version,unsigned.sessionId,unsigned.childId,unsigned.settlement,unsigned.pid])).digest('base64url');const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(Object.assign({},unsigned,{mac:mac}))+'\\n',{mode:0o600});fs.renameSync(temporary,target);};",
+      "const publish=()=>{const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=KIND==='foreign-child'?'not-this-child-0000000000':process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const unsigned={version:2,sessionId:sessionId,childId:childId,settlement:1,pid:process.pid};const oneShot=crypto.createHmac('sha256',process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET).update('pi-review-gate-live-browser-settlement-key:v2:1').digest();const mac=KIND==='forged'?'x'.repeat(43):crypto.createHmac('sha256',oneShot).update(JSON.stringify([unsigned.version,unsigned.sessionId,unsigned.childId,unsigned.settlement,unsigned.pid])).digest('base64url');const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(Object.assign({},unsigned,{mac:mac}))+'\\n',{mode:0o600});" + RENAME_INTO_PLACE_SOURCE + "(fs,temporary,target);};",
       "const settle=(text)=>{last=text;out({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}});out({type:'turn_end'});out({type:'agent_end'});publish();out({type:'agent_settled'});};",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
       "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'turn_start'});settle('untrusted completion');}",

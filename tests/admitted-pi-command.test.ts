@@ -31,6 +31,7 @@ import {
 import { runWaveWorker } from "../src/execution/wave-worker";
 import { createReviewerAdapter } from "../src/review";
 import { agentCatalog } from "./helpers";
+import { RENAME_INTO_PLACE_SOURCE } from "./helpers/rename-into-place";
 
 /**
  * #682 downstream launch seam: one optional, trusted, nonpersisted admitted Pi
@@ -366,7 +367,7 @@ function rpcExecutorScript(captureFile: string): string {
     "fs.mkdirSync(nativePath.dirname(sessionFile),{recursive:true});",
     "if(!fs.existsSync(sessionFile))fs.writeFileSync(sessionFile,JSON.stringify({type:'session',version:3,id:sessionId,cwd:process.cwd()})+'\\n');",
     "let ackGeneration=0;",
-    "const ack=()=>{ackGeneration++;const sid=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sid,childId,ackGeneration,pid])).digest('base64url');fs.mkdirSync(nativePath.dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify({version,sessionId:sid,childId,settlement:ackGeneration,pid,mac})+'\\n',{mode:0o600});fs.renameSync(temporary,target);};",
+    "const ack=()=>{ackGeneration++;const sid=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sid,childId,ackGeneration,pid])).digest('base64url');fs.mkdirSync(nativePath.dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify({version,sessionId:sid,childId,settlement:ackGeneration,pid,mac})+'\\n',{mode:0o600});" + RENAME_INTO_PLACE_SOURCE + "(fs,temporary,target);};",
     `fs.appendFileSync(${JSON.stringify(captureFile)},JSON.stringify({argv:nativeArgs})+'\\n');`,
     "let input='';process.stdin.setEncoding('utf8');const out=(v)=>console.log(JSON.stringify(v));",
     "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",

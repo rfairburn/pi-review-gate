@@ -12,6 +12,8 @@ import { createPiSettlementBootstrap, piSettlementEnvironment } from "../src/exe
 import { EXECUTOR_TOOL_CATALOG_ENV } from "../src/execution/tool-catalog";
 import { resolvePiChildSpawn } from "../src/pi-invocation";
 import { findInstalledAgentDirs } from "./menu-tui-fakes";
+import { hasContent } from "./helpers/written-file";
+import { RENAME_INTO_PLACE_SOURCE } from "./helpers/rename-into-place";
 
 /**
  * Issue #204: Pi child launches (reviewer, delegated Pi RPC executor,
@@ -135,7 +137,7 @@ function resolveWindowsChildSpawnInIsolation(command: string, args: string[], en
 /** Minimal settlement-receipt acknowledgement for fake RPC fixtures. */
 const fakePiSettlementReceipt = [
   "const crypto=require('node:crypto');let ackGeneration=0;",
-  "const ack=()=>{ackGeneration++;const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sessionId,childId,ackGeneration,pid])).digest('base64url');const receipt={version,sessionId,childId,settlement:ackGeneration,pid,mac};fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});fs.renameSync(temporary,target);};",
+  "const ack=()=>{ackGeneration++;const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sessionId,childId,ackGeneration,pid])).digest('base64url');const receipt={version,sessionId,childId,settlement:ackGeneration,pid,mac};fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});" + RENAME_INTO_PLACE_SOURCE + "(fs,temporary,target);};",
 ];
 
 async function readCaptureLines(captureFile: string): Promise<Array<Record<string, unknown>>> {
@@ -1105,10 +1107,10 @@ test("RPC cleanup awaits the Pi child and kills the cmd-rooted tree on Windows",
   const response = await exchange.request("get_state");
   assert.equal(response.success, true);
   const pidDeadline = Date.now() + 5_000;
-  while (!existsSync(pidPath) && Date.now() < pidDeadline) {
+  while (!hasContent(pidPath) && Date.now() < pidDeadline) {
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
   }
-  assert.ok(existsSync(pidPath), "the child Pi process must publish its actual PID");
+  assert.ok(hasContent(pidPath), "the child Pi process must publish its actual PID");
   piPid = Number((await readFile(pidPath, "utf8")).trim());
   assert.ok(Number.isSafeInteger(piPid) && piPid > 0);
   if (process.platform === "win32") {
@@ -1213,10 +1215,10 @@ test("real Pi RPC registers the candidate extension alongside a third-party exte
     assert.equal(promptResponse.success, true, startupFailure ?? "probe command prompt was rejected");
 
     const deadline = Date.now() + 15_000;
-    while (!existsSync(probeResult) && Date.now() < deadline) {
+    while (!hasContent(probeResult) && Date.now() < deadline) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
     }
-    assert.ok(existsSync(probeResult), `the probe command never ran (no provider call was made): ${startupFailure ?? ""}\n${rpc.lines.slice(-20).join("\n")}`);
+    assert.ok(hasContent(probeResult), `the probe command never ran (no provider call was made): ${startupFailure ?? ""}\n${rpc.lines.slice(-20).join("\n")}`);
     const probe = JSON.parse(await readFile(probeResult, "utf8")) as { processId: number; activeTools: string[]; registeredTools: string[] };
     piPid = probe.processId;
     assert.ok(Number.isSafeInteger(piPid) && piPid > 0, "the live Pi process must report its actual PID");
@@ -1317,10 +1319,10 @@ test("real Pi RPC executor registers this build and authorized discovered third-
     const promptResponse = await rpc.request("prompt", { message: "/prg-probe" });
     assert.equal(promptResponse.success, true, startupFailure ?? "probe command prompt was rejected");
     const deadline = Date.now() + 15_000;
-    while (!existsSync(probeResult) && Date.now() < deadline) {
+    while (!hasContent(probeResult) && Date.now() < deadline) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
     }
-    assert.ok(existsSync(probeResult), `executor probe command never ran: ${startupFailure ?? ""}\n${rpc.lines.slice(-20).join("\n")}`);
+    assert.ok(hasContent(probeResult), `executor probe command never ran: ${startupFailure ?? ""}\n${rpc.lines.slice(-20).join("\n")}`);
     const probe = JSON.parse(await readFile(probeResult, "utf8")) as { processId: number; activeTools: string[]; registeredTools: string[] };
     piPid = probe.processId;
     assert.ok(Number.isSafeInteger(piPid) && piPid > 0, "the executor Pi process must report its actual PID");

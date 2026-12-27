@@ -647,10 +647,13 @@ window.__attempt = (name, url) => new Promise((resolve) => {
     assert.equal(echoOrigin.connections, connectionsBefore, "origin never contacted");
   } finally {
     harness.releaseDns();
-    await harness.manager.shutdown();
-    echoOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      echoOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -731,10 +734,13 @@ review: { activeReviewers: [
     else process.env.PI_REVIEW_GATE_RUNTIME_ROLE = previousRole;
     if (previousDisabled === undefined) delete process.env.PI_REVIEW_GATE_DISABLED;
     else process.env.PI_REVIEW_GATE_DISABLED = previousDisabled;
-    await harness.manager.shutdown();
-    wsOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      wsOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 

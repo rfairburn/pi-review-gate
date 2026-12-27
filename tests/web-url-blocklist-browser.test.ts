@@ -641,8 +641,11 @@ test(
       );
       assert.deepEqual(dials.map((dial) => dial.hostname), ["start.test"], "the broker never dials the newly blocked hop");
     } finally {
-      await cache.cleanup();
-      await origin.close();
+      try {
+        await cache.cleanup();
+      } finally {
+        await origin.close();
+      }
     }
   },
 );
@@ -671,8 +674,11 @@ test(
         "the guard alone adds no requests of its own",
       );
     } finally {
-      await cache.cleanup();
-      await origin.close();
+      try {
+        await cache.cleanup();
+      } finally {
+        await origin.close();
+      }
     }
   },
 );

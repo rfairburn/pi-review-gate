@@ -71,12 +71,25 @@ test("wave artifact GC removes expired successes but preserves recovery roots", 
       repositoryPath: join(recovery, "wave-repo.git"),
       landingStatus: "recovery_required",
     }));
+    const followUp = join(parent, "wave-follow-up");
+    const artifact = join(followUp, "artifacts", "worker");
+    await mkdir(artifact, { recursive: true });
+    await writeFile(join(followUp, "wave-manifest.json"), JSON.stringify({
+      version: 1, phase: "completed", repositoryPath: join(followUp, "wave-repo.git"), landingStatus: "landed",
+    }));
+    const operation = join(artifact, "operation.json");
+    const pending = { state: "completed", instructions: [{ action: "continue" }], checkpoint: { verified: true } };
+    await writeFile(operation, JSON.stringify(pending));
     const old = new Date(Date.now() - 10_000);
+    await utimes(followUp, old, old);
     await utimes(expired, old, old);
     await utimes(recovery, old, old);
     assert.deepEqual(await pruneCompletedWaveRoots(parent, 1_000), [expired]);
     await assert.rejects(access(expired), /ENOENT/);
     await access(recovery);
+    await access(operation);
+    await writeFile(operation, JSON.stringify({ ...pending, state: "landed" }));
+    assert.deepEqual(await pruneCompletedWaveRoots(parent, 1_000), [followUp]);
   } finally {
     await rm(parent, { recursive: true, force: true });
   }

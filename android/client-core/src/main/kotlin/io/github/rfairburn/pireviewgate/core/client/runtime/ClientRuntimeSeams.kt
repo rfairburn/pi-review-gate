@@ -159,7 +159,7 @@ data class ClientRuntimeConfig(
         require(laneOutboundQueueCapacity > 0) { "lane outbound queue must be bounded and positive" }
         require(eventQueueCapacity > 0) { "event queue must be bounded and positive" }
         require(retirementGraceMs > 0L) { "retirement grace must be positive" }
-        require(rosterCapabilities.distinct().all { RosterWire.KNOWN_OPTIONAL_CAPABILITIES.contains(it) }) {
+        require(rosterCapabilities.distinct().all { RosterWire.isKnownOptionalCapability(it) }) {
             "roster capability is not implementable"
         }
         require(RosterWire.dependenciesHold(rosterCapabilities)) {
@@ -203,6 +203,7 @@ data class ClientRuntimeConfig(
             RosterWire.CALLBACK_HEALTH_CAPABILITY,
             RosterWire.CALLBACK_PAUSE_CAPABILITY,
             RosterWire.RECOVER_CAPABILITY,
+            RosterWire.HOST_OBSERVATION_CAPABILITY,
         )
 
         /**

@@ -21,6 +21,7 @@
     <string name="hosts_title">Hosts</string>
     <string name="settings_title">Settings</string>
     <string name="saved_title">Saved conversations</string>
+    <string name="host_resources_title">Host resources</string>
     <string name="terminal_title">Terminal</string>
 
     <!-- Shared values -->
@@ -131,10 +132,22 @@
     <!-- Host screen -->
     <string name="hosts_empty">No hosts are saved yet. Add a host to connect to a review-gate host on your network.</string>
     <string name="action_add_host">Add host</string>
+    <string name="action_host_resources">Host resources</string>
+    <string name="action_refresh">Refresh</string>
     <string name="action_connect">Connect</string>
     <string name="action_disconnect">Disconnect</string>
     <string name="action_remove_host">Forget host</string>
     <string name="action_create_session">New session</string>
+
+    <!-- Host resources -->
+    <string name="host_resources_os">OS</string>
+    <string name="host_resources_arch">Native architecture</string>
+    <string name="host_resources_cpu">CPU usage</string>
+    <string name="host_resources_free_ram">Free RAM</string>
+    <string name="host_resources_volumes">Volumes</string>
+    <string name="host_resources_free_space">Free space</string>
+    <string name="host_resources_unavailable">Unavailable</string>
+    <string name="host_resources_no_volumes">No volumes reported</string>
 
     <!-- Add host dialog -->
     <string name="add_host_title">Add host</string>

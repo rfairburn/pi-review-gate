@@ -145,6 +145,33 @@ test("concurrent observations share work, retain facts on a hung disk probe and 
   assert.equal(probes, 2);
 });
 
+test("forced observations bypass the short roster cache", async (t) => {
+  usePlatform(t, "linux");
+  let freeMemory = 1000;
+  mockMemory(t, () => {
+    freeMemory += 1000;
+    return freeMemory;
+  });
+  const pair = cpuPair();
+  mockCpu(t, [pair[0], pair[1], pair[0], pair[1]]);
+  t.mock.method(platformProbe, "readHostPlatform", async () => ({ platform: "linux", arch: "x64" }));
+  mockExec(t, () => ({ output: LINUX_DF }));
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+
+  const read = createHostObservationSource();
+  const first = read();
+  assert.equal(read(), first, "ordinary callers share the cache window");
+  const initial = await first;
+  assert.equal(initial.resources?.freeMemoryBytes, 2000);
+
+  const forced = read(true);
+  assert.notEqual(forced, first, "a forced open/Refresh starts a new sample immediately");
+  const refreshed = await forced;
+  assert.equal(refreshed.resources?.freeMemoryBytes, 3000);
+  assert.equal(read(), forced, "the forced sample becomes the new shared observation");
+});
+
 test("host discovery samples the running OS and returns only measured resource values", async () => {
   const observed = await createHostObservationSource()();
   assert.equal(observed.platform, process.platform);

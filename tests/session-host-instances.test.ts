@@ -5526,6 +5526,15 @@ test("a malformed viewer request, options object, or surface is refused without 
 test("every viewer write is fenced on the manager's current facts and refuses before any byte", async () => {
   const harness = makePiRowHarness("viewer-fence");
   try {
+    // Windows stops a row by asking its registration first; its first signal is the
+    // forced stop after the grace period, too late to wait for here (#1390).
+    const gracefulRequests: RegistrarEntry[] = [];
+    if (process.platform === "win32") {
+      harness.registrar.shutdownHandler = async (entry) => {
+        gracefulRequests.push(entry);
+        return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+      };
+    }
     const row = await createPiRowFixture(harness);
     row.pty.exitsOnSignal = "none";
     reportConversation(row, VIEWER_SESSION, 4);
@@ -5613,7 +5622,13 @@ test("every viewer write is fenced on the manager's current facts and refuses be
     assert.equal(harness.manager.updateViewer(bound.viewerId, { sessionId: row.id }).applied, true);
     const stopping = harness.manager.stop(row.id, { confirmed: true });
     void stopping.catch(() => undefined);
-    await until(() => row.pty.killSignals.length > 0, "the owned stop signalled its child");
+    if (process.platform === "win32") {
+      await until(() => gracefulRequests.length > 0, "the owned stop asked its own row to shut down");
+      assert.deepEqual(gracefulRequests, [row.entry]);
+      assert.deepEqual(row.pty.killSignals, []);
+    } else {
+      await until(() => row.pty.killSignals.length > 0, "the owned stop signalled its child");
+    }
     refuse("row-unavailable", "an unresolved stop closes the viewer input path too");
     assert.equal(row.entry.released, false, "the refusal never dropped ownership");
 

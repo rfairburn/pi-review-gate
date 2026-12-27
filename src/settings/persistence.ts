@@ -88,6 +88,8 @@ export interface ReviewSettingsSelection {
   retryPolicy: ExecutionRetryPolicy;
   subtaskNotifications: SubtaskNotificationMode;
   deferredPiTools?: boolean;
+  /** Worker advisory messages default on; an omitted staged value preserves an existing choice. */
+  workerMessages?: boolean;
   /** #673: a caller that never stages it leaves an existing stored value untouched. */
   subtaskModelSelection?: boolean;
   subtasksViewExpanded: boolean;
@@ -248,6 +250,8 @@ function applyStagedSelectionFields(parsed: Record<string, unknown>, selection: 
   execution.subtaskNotifications = selection.subtaskNotifications;
   execution.deferredPiTools = selection.deferredPiTools
     ?? (typeof execution.deferredPiTools === "boolean" ? execution.deferredPiTools : true);
+  execution.workerMessages = selection.workerMessages
+    ?? (typeof execution.workerMessages === "boolean" ? execution.workerMessages : true);
   if (selection.subtaskModelSelection !== undefined) execution.subtaskModelSelection = selection.subtaskModelSelection;
   delete execution.parallelEnabled;
   parsed.execution = execution;

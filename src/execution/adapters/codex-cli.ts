@@ -14,11 +14,20 @@ import type {
 } from "../types";
 import { createExecutorToolCatalog, rejectPreCutoverRequestFields } from "../tool-catalog";
 import { currentWatchObserver, type WatchObserver } from "../watch-events";
+import { parseWorkerMessage, WORKER_MESSAGE_DESCRIPTION, WORKER_MESSAGE_SCHEMA, WORKER_MESSAGE_SUBMITTED, WORKER_MESSAGE_TOOL_NAME } from "../worker-message";
 
 interface JsonRpcResponse {
   id: number;
   result?: unknown;
   error?: { code?: number; message?: string; data?: unknown };
+}
+
+// JSON-RPC "Invalid Request" and "Invalid params": the server refused the
+// request before acting on it, so no thread was created.
+const REJECTED_REQUEST_CODES = new Set([-32600, -32602]);
+
+class AppServerResponseError extends Error {
+  constructor(message: string, readonly code: number | undefined) { super(message); }
 }
 
 interface PendingRequest {
@@ -96,6 +105,16 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
     const agentTexts: string[] = [];
     let threadId = request.session?.id;
     const operationProjector = new CodexAppServerOperationProjector(request.onToolScopeGap);
+    // Dynamic tools are recorded at thread/start and thread/resume has no
+    // field to add or remove them. A resumed thread cannot acquire a
+    // declaration it never had, and one that has it keeps showing the tool, so
+    // the handler requires a fresh grant on every launch.
+    let declared = request.session?.workerMessageTool === true;
+    let channel = request.workerMessages;
+    if (request.session && channel && !declared) {
+      channel.unavailable("Codex cannot add a dynamic tool to an existing thread");
+      channel = undefined;
+    }
     const rpc = new AppServerRpc(proc, (method, params) => {
       request.onUpdate?.(summarizeNotification(method, params));
       observeCodexWatchEvent(method, params, observe);
@@ -109,11 +128,27 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
         && params.item.type === "agentMessage" && typeof params.item.text === "string") {
         agentTexts.push(params.item.text);
       }
+    }, (params) => {
+      if (!declared || !threadId || !acceptedTurnId || request.signal?.aborted || !isRecord(params)
+        || params.threadId !== threadId || params.turnId !== acceptedTurnId || rpc.isTurnCompleted(threadId, acceptedTurnId)
+        || params.namespace != null || params.tool !== WORKER_MESSAGE_TOOL_NAME || typeof params.callId !== "string") return undefined;
+      const reply = (success: boolean, text: string) => ({ success, contentItems: [{ type: "inputText", text }] });
+      if (!channel) return reply(false, `${WORKER_MESSAGE_TOOL_NAME} is not available for this launch. Continue without it.`);
+      try {
+        channel.send(parseWorkerMessage(params.arguments));
+        return reply(true, WORKER_MESSAGE_SUBMITTED);
+      } catch (error) {
+        return reply(false, error instanceof Error ? error.message : String(error));
+      }
     });
     // The turn run() currently tracks. Turn-interrupt steering republishes it
     // to the replacement turn, and default steering plus terminal controls
     // always target this current id, never a frozen launch-time id (issue #63).
     let activeTurnId: string | undefined;
+    // The latest turn the server accepted, recorded while its turn/start reply
+    // is routed. activeTurnId is published only after an await, too late for a
+    // tool call that arrives in the same stdout chunk as that reply.
+    let acceptedTurnId: string | undefined;
     let completedTurn: Record<string, unknown> | undefined;
     // Turn-interrupt steering handoff (issue #63): held from the moment a
     // delivery interrupts the active turn until its replacement turn/start is
@@ -161,28 +196,32 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
       protocolIdentity = stringAt(initializeResponse, "userAgent") ?? "codex app-server v2";
       rpc.notify("initialized", {});
 
-      const threadResponse = request.session
-        ? await rpc.request("thread/resume", {
-            threadId: request.session.id,
-            cwd: request.cwd,
-            model: this.config.model,
-            sandbox,
-            approvalPolicy: "never",
-            config: researchConfig,
-          })
-        : await rpc.request("thread/start", {
-            cwd: request.cwd,
-            model: this.config.model,
-            sandbox,
-            approvalPolicy: "never",
-            ephemeral: false,
-            ...(researchConfig ? {
-              config: researchConfig,
-              environments: [],
-              dynamicTools: [],
-              selectedCapabilityRoots: [],
-            } : {}),
-          });
+      const common = { cwd: request.cwd, model: this.config.model, sandbox, approvalPolicy: "never", config: researchConfig };
+      const start = {
+        ...common, ephemeral: false,
+        ...(researchConfig ? { environments: [], dynamicTools: [], selectedCapabilityRoots: [] } : {}),
+      };
+      let threadResponse: unknown;
+      if (request.session) {
+        threadResponse = await rpc.request("thread/resume", { ...common, threadId: request.session.id });
+      } else if (channel) {
+        try {
+          threadResponse = await rpc.request("thread/start", { ...start, dynamicTools: [{
+            type: "function", name: WORKER_MESSAGE_TOOL_NAME, description: WORKER_MESSAGE_DESCRIPTION,
+            inputSchema: WORKER_MESSAGE_SCHEMA, deferLoading: false,
+          }] });
+          declared = true;
+        } catch (error) {
+          if (rpc.terminalError || !(error instanceof AppServerResponseError)
+            || !(REJECTED_REQUEST_CODES.has(error.code ?? 0) || /dynamic[_ ]?tools?/i.test(error.message))) throw error;
+          // Blame the tool only once the same start succeeds without it.
+          threadResponse = await rpc.request("thread/start", start);
+          channel.unavailable("Codex rejected dynamic tools");
+          channel = undefined;
+        }
+      } else {
+        threadResponse = await rpc.request("thread/start", start);
+      }
       const returnedThread = stringAt(threadResponse, "thread", "id");
       threadId = returnedThread ?? threadId;
       if (!threadId) throw new Error("Codex app-server did not return a thread id.");
@@ -204,7 +243,7 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
             approvalPolicy: "never",
             ...(researchConfig ? { environments: [] } : {}),
             input: [{ type: "text", text }],
-          });
+          }, (accepted) => { acceptedTurnId = stringAt(accepted, "turn", "id"); });
           const started = stringAt(response, "turn", "id");
           if (!started) throw new Error("Codex app-server did not return an active turn id.");
           for (const observation of operationProjector.confirmRootTurn(rootThreadId, started)) {
@@ -396,7 +435,7 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
       adapter: this.kind,
     });
     request.onUpdate?.(`codex turn finished in ${Math.max(0, Date.now() - startedAt)}ms`);
-    const session = { adapter: this.kind, id: threadId ?? request.session?.id ?? "missing" };
+    const session = { adapter: this.kind, id: threadId ?? request.session?.id ?? "missing", ...(declared ? { workerMessageTool: true } : {}) };
     if (threadId) childScopes.set(session, { root: threadId, children: [...operationProjector.provenChildren()] });
     return {
       text,
@@ -500,7 +539,8 @@ class AppServerRpc {
   private readonly stdoutDecoder = new StringDecoder("utf8");
   private readonly stderrDecoder = new StringDecoder("utf8");
 
-  constructor(private readonly proc: ChildProcess, private readonly onNotification: (method: string, params: unknown) => void) {
+  constructor(private readonly proc: ChildProcess, private readonly onNotification: (method: string, params: unknown) => void,
+    private readonly onToolCall: (params: unknown) => unknown) {
     proc.stdout?.on("data", (chunk: Buffer) => this.consume(this.stdoutDecoder.write(chunk)));
     proc.stderr?.on("data", (chunk: Buffer) => { this.stderrCapture.append(this.stderrDecoder.write(chunk)); });
     // Contain failures of the app-server's stdin transport (e.g. EPIPE when
@@ -528,15 +568,16 @@ class AppServerRpc {
     proc.once("error", (error) => { this.failTransport(error); });
   }
 
-  request(method: string, params: unknown): Promise<unknown> {
+  /** `onResult` runs while the reply is routed, before any later line in the same chunk. */
+  request(method: string, params: unknown, onResult?: (result: unknown) => void): Promise<unknown> {
     if (this.terminalError) return Promise.reject(this.terminalError);
-    return this.sendRequest(method, params);
+    return this.sendRequest(method, params, onResult);
   }
 
-  private sendRequest(method: string, params: unknown): Promise<unknown> {
+  private sendRequest(method: string, params: unknown, onResult?: (result: unknown) => void): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolvePromise, reject) => {
-      this.pending.set(id, { resolve: resolvePromise, reject });
+      this.pending.set(id, { resolve: (result) => { onResult?.(result); resolvePromise(result); }, reject });
       try {
         this.write({ jsonrpc: "2.0", id, method, params });
       } catch (error) {
@@ -734,18 +775,21 @@ class AppServerRpc {
       const pending = this.pending.get(response.id);
       if (!pending) return;
       this.pending.delete(response.id);
-      if (response.error) pending.reject(new Error(`${response.error.message ?? "Codex app-server error"}: ${JSON.stringify(response.error.data ?? {})}`));
+      if (response.error) pending.reject(new AppServerResponseError(`${response.error.message ?? "Codex app-server error"}: ${JSON.stringify(response.error.data ?? {})}`, response.error.code));
       else pending.resolve(response.result);
       return;
     }
-    if (typeof value.id === "number" && typeof value.method === "string") {
+    if ((typeof value.id === "number" || typeof value.id === "string") && typeof value.method === "string") {
       // A reply write can fail synchronously once the input channel is
       // dead; contain it through the same settlement path instead of letting
       // it escape the stdout callback as an uncaught exception (#268). No
       // further replies are attempted after the transport has failed.
       if (!this.terminalError) {
         try {
-          this.write({ jsonrpc: "2.0", id: value.id, error: { code: -32601, message: `Client does not support server request ${value.method}.` } });
+          const result = value.method === "item/tool/call" ? this.onToolCall(value.params) : undefined;
+          this.write({ jsonrpc: "2.0", id: value.id, ...(result === undefined
+            ? { error: { code: -32601, message: `Client does not support server request ${value.method}.` } }
+            : { result }) });
         } catch (error) {
           this.failTransport(error instanceof Error ? error : new Error(String(error)));
         }

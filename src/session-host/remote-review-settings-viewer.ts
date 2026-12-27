@@ -745,6 +745,7 @@ const EXECUTION_FIELDS = [
   "retryPolicy",
   "subtaskNotifications",
   "deferredPiTools",
+  "workerMessages",
   "subtaskModelSelection",
 ] as const;
 const ROUTES_FIELDS = ["execute", "research"] as const;

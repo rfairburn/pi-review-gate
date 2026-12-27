@@ -159,17 +159,21 @@ ordinary extension entry point always does):
   exponential-backoff bounds, jitter, and the repeated-incident guard. It
   governs executor retries and failover plus review-error retries for execute
   and in-place workers.
-- **Subtasks** groups the subtask notification, display, and model selection controls
-  under one submenu: **Subtask notifications** (**Quiet** by default), **Subtasks view** (the
-  expanded/collapsed live-panel preference, stored globally), and **Subtask task IDs**
-  (**Hidden**/**Shown** for the task-ID prefix on the live panel's subtask activity
-  lines, **Hidden** by default). Each row keeps its previous label, default, and effect,
-  and the whole submenu stages into the same Save, root-Escape, and Cancel transaction as
-  the rows it replaces — only their grouping changed. See
+- **Subtasks** groups the subtask notification, messaging, display, and model selection
+  controls under one submenu: **Subtask notifications** (**Quiet** by default),
+  **Worker messages** (**On** by default), **Subtasks view** (the expanded/collapsed
+  live-panel preference, stored globally), and **Subtask task IDs** (**Hidden**/**Shown**
+  for the task-ID prefix on the live panel's subtask activity lines, **Hidden** by
+  default). Existing rows keep their previous label, default, and effect; the whole
+  submenu stages into the same Save, root-Escape, and Cancel transaction as the rows it
+  replaces. See
   [Delegated execution](delegated-execution.md#notifications-and-ui). The task-ID switch
   is presentation only: the durable activity event, the task's identity in records and
-  evidence, and every model-facing result keep the task ID unchanged. **Subtask model
-  selection** (**Off** by default) lets a `SubtasksStart` or `SubtasksAdd` call choose
+  evidence, and every model-facing result keep the task ID unchanged. **Worker messages**
+  controls `execution.workerMessages` for each new launch, including additions and
+  continuations; running workers are unaffected. See
+  [Worker-to-parent messages](delegated-execution.md#worker-to-parent-messages).
+  **Subtask model selection** (**Off** by default) lets a `SubtasksStart` or `SubtasksAdd` call choose
   the model a task starts on; it is checked on every call. See
   [Choosing a task's model](delegated-execution.md#choosing-a-tasks-model).
 - **Tools** opens the **Tools** submenu: two independent exact-name deny

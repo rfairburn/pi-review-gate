@@ -690,7 +690,7 @@ test("Continue: a revoked caller records no command, queue transition, or save",
       assert.match(response.content[0].text, /no longer current; the continuation was not admitted and the task was not queued/, variant);
       assert.equal(stub.calls.length, variant === "entry" ? 0 : 1, variant);
       if (variant !== "entry") {
-        assert.deepEqual(stub.calls[0]!.options, inPlace ? ["beforeUpdate", "inPlace"] : ["beforeUpdate"], `${variant}: recovery carries the guard`);
+        assert.deepEqual(stub.calls[0]!.options, inPlace ? ["beforeUpdate", "checkEvidence", "inPlace"] : ["beforeUpdate", "checkEvidence"], `${variant}: recovery carries the guard`);
       }
       assert.equal(task.state, "failed", `${variant}: not queued`);
       assert.equal(task.pendingContinuation, undefined, variant);
@@ -786,7 +786,7 @@ test("Pi and unguarded shared Continue keep recovery without a guard", async () 
     const stub = stubContinueRecovery(host.controller);
     const response = await host.invoke("continue", "SubtasksContinue", "continue-unguarded", { executionId, taskId: tasks[0]!.taskId, instructions: "resume" });
     assertManagedEnvelope(response, false, "unguarded continue");
-    assert.deepEqual(stub.calls.map((call) => call.options), [undefined], "recovery gets no options");
+    assert.deepEqual(stub.calls.map((call) => call.options), [["checkEvidence"]], "recovery checks evidence without a caller guard");
     assert.equal(tasks[0]!.state, "queued");
     assert.equal(stub.saves, 1);
   } finally {
@@ -805,7 +805,7 @@ test("Pi and unguarded shared Continue keep recovery without a guard", async () 
     const stub = stubContinueRecovery(controller);
     const continued = await pi.piExecute("SubtasksContinue")("pi-continue", { executionId, taskId: task.taskId, instructions: "resume" }, undefined, undefined, {});
     assertManagedEnvelope(continued, false, "pi continue");
-    assert.deepEqual(stub.calls.map((call) => call.options), [undefined]);
+    assert.deepEqual(stub.calls.map((call) => call.options), [["checkEvidence"]]);
     assert.equal(task.state, "queued");
   } finally {
     await pi.dispose();

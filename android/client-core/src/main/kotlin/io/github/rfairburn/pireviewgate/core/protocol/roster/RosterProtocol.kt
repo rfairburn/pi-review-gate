@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import java.util.Base64
 
 /**
  * The roster metadata wire contract: one complete binary message in, one typed
@@ -79,7 +80,7 @@ object RosterProtocol {
         }
         val known = hello.capabilities.filter { capability ->
             capability != RosterWire.REQUIRED_CAPABILITY &&
-                RosterWire.KNOWN_OPTIONAL_CAPABILITIES.contains(capability)
+                RosterWire.isKnownOptionalCapability(capability)
         }
         // A dependent capability is never negotiated without the lane it depends on.
         val negotiated = known.filter { capability ->
@@ -107,14 +108,20 @@ object RosterProtocol {
      * above the one offered, is a protocol violation: negotiation can only narrow
      * what either side may assume, never widen it.
      */
-    fun reviewHelloAck(ack: RosterFrame.HelloAck, offeredCapabilities: List<String>): RosterAckVerdict {
+    fun reviewHelloAck(
+        ack: RosterFrame.HelloAck,
+        offeredCapabilities: List<String>,
+        offeredMinor: Long = RosterWire.MINOR,
+    ): RosterAckVerdict {
         if (ack.service != RosterWire.SERVICE || ack.major != RosterWire.MAJOR) {
             return RosterAckVerdict.Refused(RosterWireErrorCode.UNSUPPORTED_VERSION)
         }
         if (!ack.capabilities.contains(RosterWire.REQUIRED_CAPABILITY)) {
             return RosterAckVerdict.Refused(RosterWireErrorCode.MISSING_CAPABILITY)
         }
-        if (ack.minor > RosterWire.MINOR) return RosterAckVerdict.Refused(RosterWireErrorCode.PROTOCOL_VIOLATION)
+        if (offeredMinor < 0L || ack.minor > offeredMinor || (ack.minor and offeredMinor.inv()) != 0L) {
+            return RosterAckVerdict.Refused(RosterWireErrorCode.PROTOCOL_VIOLATION)
+        }
         for (capability in ack.capabilities) {
             if (!offeredCapabilities.contains(capability)) {
                 return RosterAckVerdict.Refused(RosterWireErrorCode.PROTOCOL_VIOLATION)
@@ -125,6 +132,11 @@ object RosterProtocol {
         // result only describes a create lane's result, so an acknowledgement of any
         // of them without its lane describes something that cannot exist here.
         if (!RosterWire.dependenciesHold(ack.capabilities)) {
+            return RosterAckVerdict.Refused(RosterWireErrorCode.PROTOCOL_VIOLATION)
+        }
+        if ((ack.minor and RosterWire.CALLBACK_PAUSE_MINOR) != 0L &&
+            !ack.capabilities.contains(RosterWire.CALLBACK_HEALTH_CAPABILITY)
+        ) {
             return RosterAckVerdict.Refused(RosterWireErrorCode.PROTOCOL_VIOLATION)
         }
         return RosterAckVerdict.Accepted(minor = ack.minor, capabilities = ack.capabilities)
@@ -174,7 +186,22 @@ object RosterProtocol {
                 frame.nativeCliTargets?.let {
                     fields += "nativeCliTargets" to encodeNativeCliTargets(it, bounds)
                 }
+                frame.hostObservation?.let {
+                    fields += "hostObservation" to (HostObservationCodec.encode(it)
+                        ?: fail(RosterFailureCode.INVALID_FRAME))
+                }
                 obj(fields)
+            }
+            is RosterFrame.SnapshotObservation -> {
+                observationData(frame.data, bounds, RosterFailureCode.INVALID_FRAME)
+                obj(
+                    "type" to q("snapshot_observation"),
+                    "subscriptionId" to q(encIdentifier(frame.subscriptionId, bounds)),
+                    "transferId" to q(encIdentifier(frame.transferId, bounds)),
+                    "partIndex" to n(encRange(frame.partIndex, 0L, bounds.hostObservationPartLimit - 1L)),
+                    "last" to b(frame.last),
+                    "data" to q(frame.data),
+                )
             }
             is RosterFrame.CloseRequest -> obj(
                 "type" to q("close_request"),
@@ -654,8 +681,13 @@ object RosterProtocol {
         )
         put(
             "snapshot_end",
-            listOf("type", "subscriptionId", "transferId", "revision", "totalRows", "nativeCliTargets"),
+            listOf("type", "subscriptionId", "transferId", "revision", "totalRows", "nativeCliTargets", "hostObservation"),
             listOf("subscriptionId", "transferId", "revision", "totalRows"),
+        )
+        put(
+            "snapshot_observation",
+            listOf("type", "subscriptionId", "transferId", "partIndex", "last", "data"),
+            listOf("subscriptionId", "transferId", "partIndex", "last", "data"),
         )
         put("unsubscribe", listOf("type", "subscriptionId"), listOf("subscriptionId"))
         put("unsubscribed", listOf("type", "subscriptionId"), listOf("subscriptionId"))
@@ -801,12 +833,29 @@ object RosterProtocol {
                 } else {
                     null
                 }
+                val hostObservation = if (record.containsKey("hostObservation")) {
+                    HostObservationCodec.parse(record["hostObservation"]) ?: fail(RosterFailureCode.BAD_FRAME)
+                } else {
+                    null
+                }
                 RosterFrame.SnapshotEnd(
                     subscriptionId = id("subscriptionId"),
                     transferId = id("transferId"),
                     revision = readInteger(record["revision"], 1L, MAX_SAFE_INTEGER),
                     totalRows = readInteger(record["totalRows"], 0L, bounds.maxSnapshotRows),
                     nativeCliTargets = nativeCliTargets,
+                    hostObservation = hostObservation,
+                )
+            }
+            "snapshot_observation" -> {
+                val data = stringOf(record["data"]) ?: fail(RosterFailureCode.BAD_FRAME)
+                observationData(data, bounds, RosterFailureCode.BAD_FRAME)
+                RosterFrame.SnapshotObservation(
+                    subscriptionId = id("subscriptionId"),
+                    transferId = id("transferId"),
+                    partIndex = readInteger(record["partIndex"], 0L, bounds.hostObservationPartLimit - 1L),
+                    last = readBoolean(record["last"]),
+                    data = data,
                 )
             }
             "close_request" -> RosterFrame.CloseRequest(
@@ -907,6 +956,22 @@ object RosterProtocol {
         if (RosterJson.utf8Length(value) > MAX_SERVICE_BYTES) fail(RosterFailureCode.BAD_FRAME)
         if (RosterText.isUnsafeText(value)) fail(RosterFailureCode.BAD_FRAME)
         return value
+    }
+
+    /** Strict, canonical base64 with the aggregate observation byte ceiling. */
+    private fun observationData(value: String, bounds: RosterBounds, code: RosterFailureCode): ByteArray {
+        if (value.isEmpty()) fail(code)
+        val decoded = try {
+            Base64.getDecoder().decode(value)
+        } catch (ignored: IllegalArgumentException) {
+            fail(code)
+        }
+        if (decoded.isEmpty() || decoded.size.toLong() > bounds.maxSnapshotBytes ||
+            Base64.getEncoder().encodeToString(decoded) != value
+        ) {
+            fail(code)
+        }
+        return decoded
     }
 
     /**

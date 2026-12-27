@@ -51,7 +51,7 @@ import { createInterface } from "node:readline";
 import { configResolutionForEnv, NativeAgentRegistry, nativePiAgentDir, type ProfilePreparer } from "./profiles";
 import { preflightHostStorage } from "./network/peer-storage-remediation";
 import { SessionPeerDirectory, type SessionPeerNetwork } from "./session-peer-directory";
-import { type HostObservation } from "./host-observation";
+import { parseHostObservation, type HostObservation } from "./host-observation";
 import { createHostObservationSource } from "./host-observation-source";
 import { createPeerCoordinator, machineLabel, PEER_REMOTE_REVIEW_SETTINGS_WAIT_MAX_MS, type PeerCoordinatorOptions, type PeerCoordinatorWithRemoteReviewSettingsExchange } from "./network/peer-coordinator";
 import type {
@@ -242,6 +242,7 @@ import {
   REMOTE_SAVED_UNSUPPORTED_NOTICE,
   REMOTE_SAVED_UNWRITTEN_NOTICE,
   type SidebarAction,
+  type SidebarHostResourcesTarget,
   type SidebarCreateFormPresentation,
   type SidebarEditFormPresentation,
   type SidebarFieldFactoryOptions,
@@ -695,6 +696,12 @@ function boundedOwnerKey(prefix: string, raw: string): string {
   return `${prefix}|${createHash("sha256").update(raw).digest("hex")}`;
 }
 
+interface MainHostResourcesRequest {
+  readonly requestId: number;
+  readonly controller: AbortController;
+  readonly sidebar: SidebarController;
+}
+
 /**
  * Main's view of the ONE coordinator: everything {@link PeerCoordinator} already
  * promised, plus the content controller the production factory actually returns
@@ -1069,7 +1076,7 @@ interface HostSnapshot {
 }
 
 interface MainDependencies {
-  readonly hostObservation: () => Promise<HostObservation>;
+  readonly hostObservation: (force?: boolean) => Promise<HostObservation>;
   readonly checkHostStorage: (env: NodeJS.ProcessEnv) => "ready" | ReturnType<typeof preflightHostStorage>;
   readonly platform: NodeJS.Platform;
   readonly nodeVersion: string;
@@ -1966,6 +1973,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let observer: MainObserver | undefined;
   let writer: MainWriter | undefined;
   let sidebar: SidebarController | undefined;
+  let hostResourcesRequest: MainHostResourcesRequest | undefined;
   /** This host's one review lane owner, once its manager is composed (#736). */
   let nativeReviewLane: HostNativeReviewLaneOwner | undefined;
   let peerCoordinator: MainPeerCoordinator | undefined;
@@ -7068,6 +7076,96 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     return task;
   }
 
+  /** The observation-only feature of the existing owner Create/resync controller. */
+  function hostResourcesRefreshController(): PeerCreateController | undefined {
+    const coordinator = peerCoordinator as (Partial<PeerCoordinatorWithCreate> | undefined);
+    if (coordinator === undefined) return undefined;
+    try {
+      const candidate = coordinator.ownerCreate;
+      return candidate !== undefined && typeof candidate.refreshNativeTargets === "function" ? candidate : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function remoteHostResourcesHost(
+    snapshot: PeerUiSnapshot,
+    target: Extract<SidebarHostResourcesTarget, { kind: "remote" }>,
+  ): PeerUiHost | undefined {
+    if (target.hostRunId === null) return undefined;
+    const host = snapshot.hosts?.find((candidate) => candidate.id === target.hostId);
+    if (host === undefined || host.state !== "connected" || host.roster.state !== "current"
+      || host.roster.rows === null || host.discoveryRefreshing === true
+      || (host.roster.hostRunId ?? null) !== target.hostRunId || host.fingerprint !== target.fingerprint) {
+      return undefined;
+    }
+    return host;
+  }
+
+  /** Resync the existing negotiated roster, then read only its fresh observation. */
+  async function freshRemoteHostResources(
+    target: Extract<SidebarHostResourcesTarget, { kind: "remote" }>,
+  ): Promise<HostObservation | null> {
+    const coordinator = peerCoordinator;
+    const controller = hostResourcesRefreshController();
+    if (coordinator === undefined || controller === undefined) throw new Error("remote observation unavailable");
+    const refresh = controller.refreshNativeTargets;
+    if (typeof refresh !== "function") throw new Error("remote observation unavailable");
+    const before = remoteHostResourcesHost(readPeerSnapshotForDiscovery(coordinator), target);
+    if (before === undefined) throw new Error("remote observation target changed");
+    const result = await refresh.call(controller, target.hostId);
+    if (result.kind !== "refreshed" || result.hostRunId !== target.hostRunId) {
+      throw new Error("remote observation refresh unavailable");
+    }
+    const after = remoteHostResourcesHost(readPeerSnapshotForDiscovery(coordinator), target);
+    if (after === undefined || after.roster.hostRunId !== result.hostRunId) {
+      throw new Error("remote observation target changed");
+    }
+    if (after.hostObservation === null || after.hostObservation === undefined) return null;
+    const observation = parseHostObservation(after.hostObservation);
+    if (observation === undefined) throw new Error("remote observation invalid");
+    return observation;
+  }
+
+  function retireHostResourcesRequest(requestId?: number, sourceSidebar?: SidebarController): void {
+    const current = hostResourcesRequest;
+    if (current === undefined || (requestId !== undefined && current.requestId !== requestId)
+      || (sourceSidebar !== undefined && current.sidebar !== sourceSidebar)) return;
+    hostResourcesRequest = undefined;
+    try { current.controller.abort(); } catch { /* abort is best-effort */ }
+  }
+
+  /** Sample only for the exact open/Refresh request still owned by the sidebar. */
+  function requestHostResources(
+    action: Extract<SidebarAction, { type: "host-resources-refresh" }>,
+    sourceSidebar: SidebarController | undefined,
+  ): void {
+    const targetSidebar = sourceSidebar;
+    if (targetSidebar === undefined || targetSidebar !== sidebar || shutdownRequested
+      || !targetSidebar.isHostResourcesRequestCurrent(action.requestId, action.target)) return;
+    if (hostResourcesRequest?.sidebar === targetSidebar && hostResourcesRequest.requestId === action.requestId) return;
+    retireHostResourcesRequest();
+    const controller = new AbortController();
+    hostResourcesRequest = { requestId: action.requestId, controller, sidebar: targetSidebar };
+    void (async () => {
+      try {
+        const observation = action.target.kind === "local"
+          ? await dependencies.hostObservation(true)
+          : await freshRemoteHostResources(action.target);
+        if (shutdownRequested || sidebar !== targetSidebar
+          || !targetSidebar.isHostResourcesRequestCurrent(action.requestId, action.target, true)) return;
+        targetSidebar.completeHostResourcesRefresh(action.requestId, observation);
+      } catch {
+        if (shutdownRequested || sidebar !== targetSidebar
+          || !targetSidebar.isHostResourcesRequestCurrent(action.requestId, action.target, true)) return;
+        targetSidebar.failHostResourcesRefresh(action.requestId, "Host observation unavailable; try Refresh");
+      } finally {
+        if (hostResourcesRequest?.sidebar === targetSidebar
+          && hostResourcesRequest.requestId === action.requestId) hostResourcesRequest = undefined;
+      }
+    })();
+  }
+
   /**
    * Answer one New-form fresh-native request (#493) for exactly the Host choice
    * it was made under. Local: the ONE fresh launch probe at this host's startup
@@ -10807,7 +10905,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     scheduleRedraw();
   }
 
-  function handleSidebarAction(action: SidebarAction): void {
+  function handleSidebarAction(
+    action: SidebarAction,
+    sourceSidebar: SidebarController | undefined = sidebar,
+  ): void {
     if (shutdownRequested) return;
     // A fresh-native refresh is a read-only consequence of opening the New form or
     // changing its Host, not a deliberate action of its own: it never invalidates
@@ -10819,6 +10920,18 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     // Any deliberate user action invalidates a pending automatic activation.
     deliberateActionGeneration += 1;
     switch (action.type) {
+      case "host-resources-refresh":
+        requestHostResources(action, sourceSidebar);
+        reconcileLayout(true);
+        scheduleRedraw();
+        return;
+      case "host-resources-dismiss":
+        if (sourceSidebar !== undefined && sourceSidebar === sidebar) {
+          retireHostResourcesRequest(action.requestId, sourceSidebar);
+        }
+        reconcileLayout(true);
+        scheduleRedraw();
+        return;
       case "peer-open":
         sidebar?.openPeerMenu();
         reconcileLayout(true);
@@ -11480,6 +11593,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     // Abort an in-flight startup roster restoration; nothing it has not already
     // started is spawned, and an already-started child stays owned.
     try { restoreAbort?.abort(); } catch { /* abort is best-effort */ }
+    retireHostResourcesRequest();
     recoveryCatalogAbort.abort();
     // Abort every outstanding restart listing; a started child is never killed.
     for (const record of rowResumeTasks.values()) {
@@ -12041,12 +12155,14 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           },
         }
         : undefined;
-    sidebar = dependencies.createSidebar({
+    let actionSidebar: SidebarController | undefined;
+    const createdSidebar = dependencies.createSidebar({
       toggleKey: effectiveHostShortcuts.toggle,
       returnToMainKey: effectiveHostShortcuts.returnToMain,
       configuredShortcuts: configuredHostShortcuts,
       legacyToggleOverride,
       settingsAvailable: hostShortcutAgentDir !== undefined,
+      hostResourcesAvailable: true,
       logging: hostShortcutAgentDir === undefined ? undefined : configuredLogging,
       loggingOverrides: logOverrides,
       // The host's own palette; never Pi's saved theme and never a child's.
@@ -12065,7 +12181,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // only ever offers what was found launchable for that form's Host choice.
       freshNativeTargets: true,
       cloneWorkspaceSupported: true,
-      onAction: handleSidebarAction,
+      onAction: (action) => handleSidebarAction(action, actionSidebar),
       // The sidebar's read-only view of this host's ONE canonical mixed order
       // (#477): the current runtime identities of the cards it is drawing, in
       // the sequence the canonical roster holds. The sidebar stores nothing from
@@ -12084,6 +12200,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         scheduleRedraw();
       },
     });
+    actionSidebar = createdSidebar;
+    sidebar = createdSidebar;
     layout = currentHostLayout(initialCols, initialRows);
     lastNativeCols = layout.native.cols;
     lastNativeRows = layout.native.rows;

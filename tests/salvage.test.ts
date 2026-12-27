@@ -1610,6 +1610,13 @@ test("salvage — a differing checkpoint delta without provable ordering refuses
     const worktreeRoot = record.worktreeRoot;
     const baseCommit = await git(["rev-parse", "HEAD^"], worktreeRoot);
     await git(["checkout", "--quiet", baseCommit], worktreeRoot);
+    // An older checkout looks like a revert but proves no ordering. Neither
+    // the old checkpoint nor the apparent revert may silently win.
+    await assert.rejects(
+      forceMergeQuiesced(scenario, { mergeAnyhow: false, instructionId: "salvage-unordered-revert" }),
+      /not a provable superset/,
+    );
+    assert.equal(await readFile(join(scenario.root, "base.txt"), "utf8"), "base\n");
     await writeFile(join(worktreeRoot, "base.txt"), "worker v2\n", "utf8");
 
     await assert.rejects(

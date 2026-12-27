@@ -2,12 +2,15 @@ import type { TokenUsage } from "../usage";
 import type { PiLifecycleSummary } from "../usage";
 import type { ExecutorSelection } from "../config";
 import type { ExecutorToolCatalog } from "./tool-catalog";
+import type { WorkerMessageChannel } from "./worker-message";
 
 export interface ExecutorSession {
   adapter: string;
   id: string;
   /** Native Pi file, required for Pi continuation/compaction; absent for other adapters. */
   file?: string;
+  /** Codex restores the dynamic declaration on resume. Not permission to send. */
+  workerMessageTool?: boolean;
 }
 
 export interface ExecutorTurn {
@@ -57,6 +60,8 @@ export interface ExecutorRequest {
   workspaceAccess?: "read-only" | "workspace-write";
   /** Canonical durable authorization and initial-activation contract. */
   executorToolCatalog?: ExecutorToolCatalog;
+  /** Optional caller-bound, non-blocking plain-text channel to this worker's own parent. */
+  workerMessages?: WorkerMessageChannel;
   signal?: AbortSignal;
   session?: ExecutorSession;
   recovery?: {

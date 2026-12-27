@@ -10738,3 +10738,157 @@ test("content changes behind a retained frame compose once, right before the wri
   assert.equal(harness.writer.frames.length, beforeInput + 1, "content already drawn by that composition is not composed again");
   assert.equal(await closeWithSignal(harness), 0);
 });
+
+function mainHostResourcesLines(sidebar: SidebarController): string[] {
+  const frame = sidebar.renderForm(80, 24);
+  const presentation = sidebar.captureReviewSettingsPresentation();
+  if (presentation !== undefined) sidebar.settleReviewSettingsRender(presentation.renderToken);
+  return frame.lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+}
+
+function mainHostResourcesText(sidebar: SidebarController): string {
+  return mainHostResourcesLines(sidebar).join("\n");
+}
+
+function selectMainSidebarRow(sidebar: SidebarController, label: string, form: boolean): void {
+  let shown: string[] = [];
+  for (let step = 0; step < 60; step += 1) {
+    shown = (form ? sidebar.renderForm(80, 24) : sidebar.render(80, 24)).lines
+      .map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+    if (shown.find((line) => line.startsWith("> "))?.includes(label)) return;
+    sidebar.handleInput("\x1b[B");
+  }
+  assert.fail(`Main sidebar never drew ${label} as its highlight (focus=${sidebar.focus}, selected=${sidebar.selectedId}): ${JSON.stringify(shown)}`);
+}
+
+const MAIN_FIRST_HOST_RESOURCES = {
+  platform: "linux",
+  arch: "x64",
+  resources: {
+    freeMemoryBytes: 8 * 1024 ** 3,
+    volumes: [
+      { mount: "/", freeBytes: 512 * 1024 ** 2 },
+      { mount: "/mnt/data", freeBytes: 1.5 * 1024 ** 3 },
+    ],
+  },
+} as const;
+
+const MAIN_REFRESHED_HOST_RESOURCES = {
+  platform: "linux",
+  arch: "x64",
+  resources: {
+    freeMemoryBytes: 4 * 1024 ** 3,
+    cpuUsagePercent: 37.5,
+    volumes: [
+      { mount: "/", freeBytes: 256 * 1024 ** 2 },
+      { mount: "/mnt/data", freeBytes: 2 * 1024 ** 3 },
+    ],
+  },
+} as const;
+
+test("Main local Host resources requests fresh samples on open and Refresh", async (t) => {
+  const calls: boolean[] = [];
+  const { harness } = await peerMainHarness(t, undefined, {
+    hostObservation: async (force = false) => {
+      calls.push(force);
+      return calls.length === 1 ? MAIN_FIRST_HOST_RESOURCES : MAIN_REFRESHED_HOST_RESOURCES;
+    },
+  });
+  try {
+    const sidebar = harness.sidebar!;
+    const before = calls.length;
+    if (sidebar.focus !== "sidebar") sidebar.handleInput(ALT_LEFT);
+    sidebar.render(80, 24);
+    sidebar.handleInput("\x1b[B"); // New -> Settings
+    sidebar.render(80, 24);
+    sidebar.handleInput(ENTER);
+    selectMainSidebarRow(sidebar, "Host resources", true);
+    sidebar.handleInput(ENTER);
+    await nextTurn();
+    assert.deepEqual(calls.slice(before), [true], "opening forces a fresh local observation");
+    assert.match(mainHostResourcesText(sidebar), /CPU usage: unavailable/);
+    assert.match(mainHostResourcesText(sidebar), /\/mnt\/data: 1.5 GiB free/);
+
+    sidebar.handleInput("r");
+    await nextTurn();
+    assert.deepEqual(calls.slice(before), [true, true], "Refresh forces another fresh local observation");
+    assert.match(mainHostResourcesText(sidebar), /CPU usage: 37.5%/);
+    sidebar.handleInput(ESC);
+    await nextTurn();
+    assert.equal(sidebar.focus, "form", "dismiss restores Settings");
+    assert.equal(calls.length, before + 2, "dismissal does not sample again");
+  } finally {
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});
+
+test("Main remote Host resources refreshes through the negotiated owner resync", async (t) => {
+  const { harness, peer } = await peerMainHarness(t);
+  try {
+    const host: PeerUiHost = {
+      ...remotePeerHost({ id: "lab-a", label: "Lab Alpha", hostRunId: "run-a", rows: [] }),
+      fingerprint: "fp-a",
+      hostObservation: MAIN_FIRST_HOST_RESOURCES,
+    };
+    peer.publish({ hosts: [host] });
+    let refreshes = 0;
+    Object.assign(peer, {
+      ownerCreate: {
+        refreshNativeTargets: async (hostId: string) => {
+          assert.equal(hostId, "lab-a");
+          refreshes += 1;
+          peer.publish({ hosts: [{
+            ...host,
+            roster: { ...host.roster, state: "stale" as const },
+            discoveryRefreshing: true,
+            hostObservation: null,
+          }] });
+          peer.publish({ hosts: [{ ...host, hostObservation: MAIN_REFRESHED_HOST_RESOURCES }] });
+          return { kind: "refreshed" as const, hostRunId: "run-a" };
+        },
+      },
+    });
+    const sidebar = harness.sidebar!;
+    if (sidebar.focus !== "sidebar") sidebar.handleInput(ALT_LEFT);
+    sidebar.render(80, 24);
+    sidebar.handleInput("\x1b[B"); // New -> Settings
+    sidebar.render(80, 24);
+    sidebar.handleInput(ENTER);
+    selectMainSidebarRow(sidebar, "Host resources", true);
+    sidebar.handleInput(ENTER);
+    await nextTurn();
+    assert.match(mainHostResourcesText(sidebar), /Host: Local/, "every opening starts on Local");
+
+    // Open the shared chooser from the drawn Local row. As with Review settings,
+    // the picker's keyboard action is authorized only by its written frame.
+    mainHostResourcesText(sidebar);
+    sidebar.handleInput(ENTER);
+    await nextTurn();
+    let picker = mainHostResourcesText(sidebar);
+    assert.match(picker, /Host resources: host/);
+    for (let step = 0; step < 30; step += 1) {
+      if (picker.split("\n").some((line) => line.trimStart().startsWith("→ Lab Alpha"))) {
+        sidebar.handleInput(ENTER);
+        break;
+      }
+      sidebar.handleInput("\x1b[B");
+      picker = mainHostResourcesText(sidebar);
+    }
+    await nextTurn();
+    assert.equal(refreshes, 1, "opening the chosen host uses the existing owner resync exactly once");
+    assert.match(mainHostResourcesText(sidebar), /Host: Lab Alpha/);
+    assert.match(mainHostResourcesText(sidebar), /CPU usage: 37.5%/);
+    assert.match(mainHostResourcesText(sidebar), /\/mnt\/data: 2 GiB free/);
+
+    sidebar.handleInput("r");
+    await nextTurn();
+    assert.equal(refreshes, 2, "Refresh uses the same negotiated resync path");
+    sidebar.handleInput(ESC);
+    await nextTurn();
+    assert.equal(sidebar.focus, "form", "dismiss restores Settings");
+    assert.match(mainHostResourcesText(sidebar), /Settings/);
+    assert.equal(refreshes, 2, "dismissal does not resync again");
+  } finally {
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});

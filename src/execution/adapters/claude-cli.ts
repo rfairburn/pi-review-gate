@@ -30,6 +30,7 @@ import { claudeBytePayload, claudeMediaRecord, retainedPositions } from "../../e
 import { hasWithheldSessionSpawnCreation, isSessionSpawnToolName, SESSION_SPAWN_WITHHELD_CLONE } from "../../session-host/spawn-evidence";
 import { SAFE_CLONE_NOTICES } from "../../session-host/workspace-creation";
 import { currentWatchObserver, type WatchObserver } from "../watch-events";
+import { parseWorkerMessage, WORKER_MESSAGE_DESCRIPTION, WORKER_MESSAGE_SUBMITTED, WORKER_MESSAGE_TOOL_NAME } from "../worker-message";
 
 const dynamicImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<typeof import("@anthropic-ai/claude-agent-sdk")>;
 
@@ -158,7 +159,8 @@ const CLAUDE_RESEARCH_POLICY_FLAGS = [
 ] as const;
 
 export interface ClaudeExecutorDependencies {
-  loadSdk?: () => Promise<{ query: typeof import("@anthropic-ai/claude-agent-sdk")["query"] }>;
+  loadSdk?: () => Promise<Pick<typeof import("@anthropic-ai/claude-agent-sdk"), "query"> &
+    Partial<Pick<typeof import("@anthropic-ai/claude-agent-sdk"), "tool" | "createSdkMcpServer">>>;
   /** Bound for explicit-interrupt acknowledgement plus terminal result (#310), and for the interrupt a timeout or cancellation sends. */
   interruptSettleMs?: number;
   /** Per-signal grace for verifying owned process shutdown after interruption, timeout or cancellation (#310). */
@@ -280,23 +282,41 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
       return child as unknown as SpawnedProcess;
     };
 
+    const channel = request.workerMessages;
+    let messaging: ClaudeOptions["mcpServers"];
+    const allowedTools = [...researchTools];
+    if (channel) {
+      try {
+        if (!sdk.tool || !sdk.createSdkMcpServer) throw new Error("Unsupported SDK");
+        const { z } = await import("zod");
+        const send = sdk.tool(WORKER_MESSAGE_TOOL_NAME, WORKER_MESSAGE_DESCRIPTION,
+          { message: z.string() }, async (args) => {
+            if (sessionClosed || finished || request.signal?.aborted) throw new Error("Worker no longer active");
+            channel.send(parseWorkerMessage(args));
+            return { content: [{ type: "text", text: WORKER_MESSAGE_SUBMITTED }] };
+          });
+        messaging = { parent: sdk.createSdkMcpServer({ name: "parent", tools: [send], alwaysLoad: true }) };
+        allowedTools.push(`mcp__parent__${WORKER_MESSAGE_TOOL_NAME}`);
+      } catch {
+        channel.unavailable("Claude SDK in-process MCP is unavailable");
+      }
+    }
     const options: ClaudeOptions = {
       cwd: request.cwd,
       model: this.config.model,
       permissionMode: readOnly ? "dontAsk" : "auto",
       tools: readOnly ? researchTools : { type: "preset", preset: "claude_code" },
       ...(readOnly ? {
-        allowedTools: researchTools,
         settingSources: [],
         skills: [] as string[],
         plugins: [],
-        mcpServers: {},
         strictMcpConfig: true,
         // #818: the per-call gate is a PreToolUse hook, never `canUseTool`, which
         // Claude Code does not consult for allow-listed or self-approved read-only
         // tools under `dontAsk` (and the SDK warns about it on every turn).
-        hooks: { PreToolUse: [{ hooks: [researchProfileGate(researchTools)] }] },
+        hooks: { PreToolUse: [{ hooks: [researchProfileGate(allowedTools)] }] },
       } : {}),
+      ...(readOnly || messaging ? { allowedTools, mcpServers: messaging ?? {} } : {}),
       includePartialMessages: true,
       persistSession: true,
       pathToClaudeCodeExecutable: this.config.command ?? "claude",

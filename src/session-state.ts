@@ -1046,7 +1046,7 @@ export function configDigest(config: ReviewGateConfig): string {
   if (!reviewRelevantConfig.execution) {
     return createHash("sha256").update(stableJson(reviewRelevantConfig)).digest("hex");
   }
-  const { subtaskNotifications: _notifications, ...execution } = reviewRelevantConfig.execution;
+  const { subtaskNotifications: _notifications, workerMessages: _workerMessages, ...execution } = reviewRelevantConfig.execution;
   return createHash("sha256").update(stableJson({ ...reviewRelevantConfig, execution })).digest("hex");
 }
 

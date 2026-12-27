@@ -72,6 +72,9 @@ async function scenario(t: TestContext, options: {
       review: { activeReviewers: [] },
       externalAgents: { fake: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] } } },
       execution: {
+        // These assertions isolate lifecycle callbacks, not the binary
+        // adapter's separate messaging-unavailable notice at launch.
+        workerMessages: false,
         maxWorkers: 1,
         workerResources: { default: { selection: { source: "external", id: "fake" }, maxConcurrent: 1 } },
         routes: { execute: [{ resourceId: "default" }], research: [{ resourceId: "default" }] },

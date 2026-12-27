@@ -993,21 +993,34 @@
             "^a legacy operation adopted by restore is reported once, and one adopted by Continue is not$",
             "^restore after a crash during a follow-up names Continue, not the earlier accepted checkpoint$",
             "^restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint$",
-            "^a crash in the first turn with evidence fallback On names salvage, which lands the interrupted edit$",
             "^a crash in the first turn with evidence fallback Off names in-place continuation, which finishes the work$",
             "^restore with a follow-up queued behind a landed first result names Continue$",
             "^a crash in a first turn that switched branches names salvage, which lands the interrupted edit$",
-            "^a crash in the first turn after a retry names salvage, not the retry checkpoint$",
             "^a crash in the first turn of an in-place task names a replacement, which finishes the work$",
-            "^a crash while a follow-up to landed work runs names salvage, which keeps the interrupted edit$",
-            "^a crash while a follow-up to a run without changes is reviewed names salvage, which lands the edit$",
-            "^restore after an interrupted landing of a follow-up says to copy its files before Continue$",
+            "^restore after an interrupted landing of a follow-up names Continue, which recovers the landing$",
+            "^a crash in the first turn with evidence fallback On refuses in-place continuation, then salvages the interrupted edit$",
+            "^a crash in the first turn after a retry refuses strict continuation, then salvages$",
+            "^a crash between accepting and landing a follow-up preserves both edits on Continue$",
+            "^ForceMerge after a crash before landing applies a deletion and a revert to captured content$",
+            "^ForceMerge after a mid-turn crash applies a deletion and a revert to captured content$",
+            "^ForceMerge after a mid-turn crash does not skip a deletion alone$",
+            "^ForceMerge keeps a checkpoint file ignored during an interrupted follow-up$",
+            "^ForceMerge lands a force-added ignored file from an accepted follow-up$",
+            "^ForceMerge respects an ignored index deletion after a mid-turn crash$",
+            "^ForceMerge respects an ignored index deletion after a review crash$",
+            "^ForceMerge respects an ignored index deletion after an acceptance crash$",
+            "^Continue respects an owner edit after ForceMerge lands an accepted follow-up$",
+            "^Continue respects the conflict resolution after MarkClean settles a follow-up$",
+            "^Continue waiting for MarkClean respects the resolution made after dispatch$",
+            "^a crash mid-follow-up names Continue and lands second plus other.txt after a fresh review$",
+            "^a crash while a follow-up to no-changes work is reviewed names Continue and recovers$",
+            "^a crash while a follow-up is reviewed names Continue and runs a fresh review without skipping second$",
+            "^a forged older acceptance refuses Continue and ForceMerge before mutation, then recovers$",
             "^restore after a crash between accepting and landing a follow-up names ForceMerge, which lands it$",
             "^restore with a follow-up queued behind an unlanded accepted one names ForceMerge first$",
             "^a crash that a first-turn worker outlives says to wait, then names salvage, which lands the edit$",
             "^a crash that a worker outlives during a reviewed follow-up also names the folder that holds the edit$",
             "^a crash that a follow-up worker outlives says to wait, then names salvage, which keeps the edit$",
-            "^a crash while a follow-up is reviewed names the retained files, not a refused command$",
             "^restore after an interrupted landing names Continue, which recovers the landing and finishes$",
             "^restore after an interrupted landing with a forged manifest names no command that would be refused$"
           ]
@@ -1753,6 +1766,7 @@
         "salvage — attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work",
         "salvage — one explicit force-merge materializes text conflicts and lands clean paths",
         "salvage — a live writer still blocks force-merge before any salvage",
+        "salvage — a differing checkpoint delta without provable ordering refuses",
         "salvage — a salvaged landing survives restart without continuation eligibility",
         "salvage — symlink confinement mirrors ordinary candidate normalization",
         "salvage — a symlink/type conflict is preserved with the worker version alongside",
@@ -1765,6 +1779,7 @@
             "^salvage . attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work$",
             "^salvage . one explicit force-merge materializes text conflicts and lands clean paths$",
             "^salvage . a live writer still blocks force-merge before any salvage$",
+            "^salvage . a differing checkpoint delta without provable ordering refuses$",
             "^salvage \\u2014 a salvaged landing survives restart without continuation eligibility$",
             "^salvage \\u2014 symlink confinement mirrors ordinary candidate normalization$",
             "^salvage \\u2014 a symlink/type conflict is preserved with the worker version alongside$",
@@ -1948,7 +1963,7 @@
     },
     "tests/session-host-instances.test.ts": {
       "triage": "a",
-      "reason": "Nineteen real cases run natively. Two host-descriptor cases compose and assert the complete platform-native launch descriptor: Windows runs the canonical Pi CLI through the host Node executable with the CLI as argv[0], POSIX execs the canonical CLI directly, and both carry exactly the extension pairs followed by the exact tail. Three owned-shutdown cases assert the same bounded ladder with no PTY signal on Windows: a well-behaved child settles on its own exit event during its own registration's graceful request with zero kill calls, an unresponsive child is forced exactly once by the owned handle's zero-argument kill() and confirms its exit only after that call, and a child that never settles keeps its admission and stays in remainingIds. Seven failure-owned-stop cases (synchronous output-queue failure, PTY setup failure, native PTY read error, genuine protocol reply write error, throwing resume, throwing pause, resize with a failing child) prove the same real graceful-stop path for a row that fails while owned: on Windows the failed row's own registration receives exactly one native shutdown request, the graceful path sends no signal and no kill(), the acknowledgement never substitutes for the child's real exit event (admission, ownership, the error row, and sibling isolation persist until that exit), and each healthy sibling settles only on its own registration's request. The protocol reply write-error case observes the Windows stop on the shutdown-request seam itself — asserting exactly one native shutdown request on the failed row's own registration, no PTY signal and no kill() before the child's actual exit event releases the registration, with the error row retained through that exit — while POSIX keeps its unchanged SIGTERM-ladder observation. The unresolved-stop case keeps one row alive through a stop whose exit never arrives: on Windows the owned stop is exactly one native shutdown request on that row's own registration with zero PTY signals and zero kill() calls, both raw input sources — the local write and the protocol reply — are refused with no owner byte reaching the stopping child, and ownership stays retained until that child's real exit settles the ladder unforced. Six further PTY lifecycle cases cover native registration shutdown, disposal, and privacy: every graceful request is matched to that row's own registration, an acknowledgement never counts as an exit, a graceful child settles only on its fake PTY's actual exit with zero kill calls, and a forced row records exactly one zero-argument kill() ([undefined] with arity [0]) — never a POSIX SIGTERM. The expected-read-error case proves the manager's synthetic expected-code filtering and listener cleanup (not native ConPTY read-error provenance) with a registration-settled graceful tail; the resize/query case proves a retained failed owner blocks a second same-profile admission until an explicit exit during its own in-flight graceful stop lets both children launch with every secret still redacted; the late-exit case acknowledges both ladders without exiting either child, forces only the first through the zero-argument kill(), and keeps the recomputed forced/remaining results unchanged; the pending-create case settles the first child gracefully while the aborted create spawns no second child and no token; the dispose case shuts down gracefully then disposes twice, preserving files; and the fresh-dispose case forces the hung row once, never re-escalates it through dispose, and settles its late exit and a fresh dispose-only child. The fake PTY records the real argument of every kill() call, so a Windows run can never claim a POSIX SIGTERM/SIGKILL sequence it did not send. Only these nineteen titles are scheduled; the rest of the file stays in the Linux full suite.",
+      "reason": "Twenty real cases run natively. Two host-descriptor cases compose and assert the complete platform-native launch descriptor: Windows runs the canonical Pi CLI through the host Node executable with the CLI as argv[0], POSIX execs the canonical CLI directly, and both carry exactly the extension pairs followed by the exact tail. Three owned-shutdown cases assert the same bounded ladder with no PTY signal on Windows: a well-behaved child settles on its own exit event during its own registration's graceful request with zero kill calls, an unresponsive child is forced exactly once by the owned handle's zero-argument kill() and confirms its exit only after that call, and a child that never settles keeps its admission and stays in remainingIds. Seven failure-owned-stop cases (synchronous output-queue failure, PTY setup failure, native PTY read error, genuine protocol reply write error, throwing resume, throwing pause, resize with a failing child) prove the same real graceful-stop path for a row that fails while owned: on Windows the failed row's own registration receives exactly one native shutdown request, the graceful path sends no signal and no kill(), the acknowledgement never substitutes for the child's real exit event (admission, ownership, the error row, and sibling isolation persist until that exit), and each healthy sibling settles only on its own registration's request. The protocol reply write-error case observes the Windows stop on the shutdown-request seam itself — asserting exactly one native shutdown request on the failed row's own registration, no PTY signal and no kill() before the child's actual exit event releases the registration, with the error row retained through that exit — while POSIX keeps its unchanged SIGTERM-ladder observation. The unresolved-stop case keeps one row alive through a stop whose exit never arrives: on Windows the owned stop is exactly one native shutdown request on that row's own registration with zero PTY signals and zero kill() calls, both raw input sources — the local write and the protocol reply — are refused with no owner byte reaching the stopping child, and ownership stays retained until that child's real exit settles the ladder unforced. The viewer-write case observes the same native shutdown request before checking that a stopping row refuses viewer input. Six further PTY lifecycle cases cover native registration shutdown, disposal, and privacy: every graceful request is matched to that row's own registration, an acknowledgement never counts as an exit, a graceful child settles only on its fake PTY's actual exit with zero kill calls, and a forced row records exactly one zero-argument kill() ([undefined] with arity [0]) — never a POSIX SIGTERM. The expected-read-error case proves the manager's synthetic expected-code filtering and listener cleanup (not native ConPTY read-error provenance) with a registration-settled graceful tail; the resize/query case proves a retained failed owner blocks a second same-profile admission until an explicit exit during its own in-flight graceful stop lets both children launch with every secret still redacted; the late-exit case acknowledges both ladders without exiting either child, forces only the first through the zero-argument kill(), and keeps the recomputed forced/remaining results unchanged; the pending-create case settles the first child gracefully while the aborted create spawns no second child and no token; the dispose case shuts down gracefully then disposes twice, preserving files; and the fresh-dispose case forces the hung row once, never re-escalates it through dispose, and settles its late exit and a fresh dispose-only child. The fake PTY records the real argument of every kill() call, so a Windows run can never claim a POSIX SIGTERM/SIGKILL sequence it did not send. Only these twenty titles are scheduled; the rest of the file stays in the Linux full suite.",
       "nativeCases": [
         "create posts a truthful starting-to-alive row with an independently admitted profile, descriptor, registration, and pty",
         "prepareNativeLaunch parity: the manager reuses the landed contract unchanged",
@@ -1960,6 +1975,7 @@
         "a native PTY read error is contained to its owner until that child confirms exit",
         "a hosted Pi row still fails and stops its owned child on a genuine protocol PTY write error",
         "an unresolved stop closes the raw Pi input seam for both write sources while ownership stays retained",
+        "every viewer write is fenced on the manager's current facts and refuses before any byte",
         "a throwing resume after successful pause fails only its owner and retains admission until exit",
         "a throwing pause is a fatal owned PTY I/O error",
         "resize updates hidden and visible live children while containing per-instance failures",
@@ -1984,6 +2000,7 @@
             "^a native PTY read error is contained to its owner until that child confirms exit$",
             "^a hosted Pi row still fails and stops its owned child on a genuine protocol PTY write error$",
             "^an unresolved stop closes the raw Pi input seam for both write sources while ownership stays retained$",
+            "^every viewer write is fenced on the manager.s current facts and refuses before any byte$",
             "^a throwing resume after successful pause fails only its owner and retains admission until exit$",
             "^a throwing pause is a fatal owned PTY I/O error$",
             "^resize updates hidden and visible live children while containing per-instance failures$",
@@ -2136,8 +2153,25 @@
     "tests/session-host-main.test.ts": {
       "triage": "a",
       "reason": "Submit a local clone with a native Windows path and route a remote clone using Main’s keyboard and frame writer harness. The keybindings-notice case is also selected natively: because a Windows regular-file parent makes a child keybindings.json path read ENOENT — an honestly absent optional file, never POSIX ENOTDIR — its unavailable fixture plants a real directory at the keybindings.json leaf, which the bounded regular-file preflight rejects as unavailable, while the POSIX file-parent shape, the genuine absent and unsupported fixtures, the real-defaults behavior, and teardown stay unchanged. The remote-create case also runs natively: Main's one real peer coordinator answers a loopback-TLS requester under the genuine Windows peer-protection policy, and its real manager checks the workspace — refusing a missing one before any directory, child, or owner row — while the created synthetic-PTY children settle their natural exits through the real manager's registered actual-exit listeners inside the shutdown grace window, with no forced termination. That title's apostrophe is matched with the literal \\x27 regex escape so the selection survives the manifest contract's quote-stripping tokenizer while staying exactly anchored.",
-      "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost", "absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen", "remote New checks the workspace in Main's real owner before publishing any row", "legacy toggle conflicts open the shortcut editor with safe defaults"],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$", "^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$", "^remote New checks the workspace in Main\\x27s real owner before publishing any row$", "^legacy toggle conflicts open the shortcut editor with safe defaults$"] }]
+      "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost", "absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen", "remote New checks the workspace in Main's real owner before publishing any row", "legacy toggle conflicts open the shortcut editor with safe defaults", "Main local Host resources requests fresh samples on open and Refresh", "Main remote Host resources refreshes through the negotiated owner resync"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$", "^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$", "^remote New checks the workspace in Main\\x27s real owner before publishing any row$", "^legacy toggle conflicts open the shortcut editor with safe defaults$", "Host resources"] }]
+    },
+    "tests/session-host-sidebar.test.ts": {
+      "triage": "a",
+      "reason": "Exercise Host resources menu and pane behavior with the sidebar harness, including remote owner selection and missing measurements.",
+      "nativeCases": [
+        "Host resources is reachable without optional settings",
+        "local Host resources opens, refreshes, and dismisses without roster metrics or polling",
+        "Network no longer exposes Host resources actions",
+        "Host resources picker starts on Local and uses logical owner identity",
+        "Host resources picker switches by keyboard and returns to Local with fresh observations",
+        "Host resources picker uses held mouse activation like Review settings",
+        "Host resources Escape backs from the picker to the pane and then Settings",
+        "Host resources omits a host without an exact observed run",
+        "Host resources arrows, wheel, R refresh, and zero values stay distinct from unavailable",
+        "remote Host resources keeps exact refresh fences and returns to Settings"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["Host resources"] }]
     },
     "tests/session-host-native-backend.test.ts": {
       "triage": "c",
@@ -4056,6 +4090,19 @@
         "the roster store reports a refused save as one that can be tried again"
       ]
     },
+    "tests/windows-pty-late-exit-code.test.ts": {
+      "triage": "a",
+      "reason": "Windows reports a terminal's exit and its exit code separately. One case ends a real terminal's console host before its process.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a real terminal that closes before its process ends still yields the exact exit code"
+      ]
+    },
     "tests/review-state-save-contention.test.ts": {
       "triage": "a",
       "reason": "Windows refuses to rename over a file that another process has open. The cases hold real open handles on the saved review state and the delivery record.",
@@ -4147,10 +4194,23 @@
       "reason": "Compares the test suite's reusable permission helper with production's one PowerShell process per check, on real directories and descriptors.",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
+    "tests/config.test.ts": {
+      "triage": "a",
+      "reason": "Worker messaging settings and launch defaults (#1312).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^worker message", "^#1312 ", "^the subtask controls group under one root Subtasks row"] }]
+    },
+    "tests/settings.test.ts": {
+      "triage": "a",
+      "reason": "Worker messaging settings and launch defaults (#1312).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^worker message", "^#1312 ", "^the subtask controls group under one root Subtasks row"] }]
+    },
     "tests/session-state.test.ts": {
       "triage": "a",
-      "reason": "Exercise session sidecar reference storage, restore and rejection on Windows independently of the POSIX mode and symlink tests.",
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^session state retains equal exchange event payloads once and preserves historical values$", "^session state restores inline event history and rejects unresolved event references$"] }]
+      "reason": "Exercise worker messaging settings and launch defaults plus sidecar reference storage, restoration and rejection on Windows.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": ["^worker message", "^#1312 ", "^the subtask controls group under one root Subtasks row"] },
+        { "job": "ci.yml#windows-shell", "filter": ["^session state retains equal exchange event payloads once and preserves historical values$", "^session state restores inline event history and rejects unresolved event references$"] }
+      ]
     },
     "tests/settings-cli-availability.test.ts": {
       "triage": "b",
@@ -4190,8 +4250,9 @@
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
     "tests/settings-persistence.test.ts": {
-      "triage": "c",
-      "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
+      "triage": "a",
+      "reason": "Worker messaging settings and launch defaults (#1312).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^worker message", "^#1312 ", "^the subtask controls group under one root Subtasks row"] }]
     },
     "tests/settings-target-switch.test.ts": {
       "triage": "b",
@@ -4200,6 +4261,21 @@
     "tests/settings-workspace-editor.test.ts": {
       "triage": "b",
       "reason": "The only Windows branch sets USERPROFILE as the homedir source."
+    },
+    "tests/worker-message.test.ts": {
+      "triage": "a",
+      "reason": "Shared worker-to-parent message validation.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/worker-message-launch.test.ts": {
+      "triage": "a",
+      "reason": "Worker message settings at dispatch and Pi worker tool registration.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/worker-message-delivery.test.ts": {
+      "triage": "a",
+      "reason": "Worker launch capabilities, adapter calls and parent notifications.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/watch-adapter-events.test.ts": {
       "triage": "a",
@@ -4548,7 +4624,8 @@
             "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$",
             "^discoverWaveSource \\u2014 committed repo$",
             "^capture \\u2014 executable mode is preserved$",
-            "^capture \\u2014 unsupported entry type fails explicitly for a real directory at an index blob path$"
+            "^capture \\u2014 unsupported entry type fails explicitly for a real directory at an index blob path$",
+            "^wave artifact GC removes expired successes but preserves recovery roots$"
           ]
         },
         {

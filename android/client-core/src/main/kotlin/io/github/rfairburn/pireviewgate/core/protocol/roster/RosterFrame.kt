@@ -89,8 +89,21 @@ sealed interface RosterFrame {
          * Absence is honest absence, never an empty or default catalog.
          */
         val nativeCliTargets: List<NativeCliTarget>? = null,
+        /** A fresh host observation, or absence when the owner did not report one. */
+        val hostObservation: HostObservation? = null,
     ) : RosterFrame {
         override val type: String get() = "snapshot_end"
+    }
+
+    /** One canonical-base64 fragment of an oversized host observation. */
+    data class SnapshotObservation(
+        val subscriptionId: String,
+        val transferId: String,
+        val partIndex: Long,
+        val last: Boolean,
+        val data: String,
+    ) : RosterFrame {
+        override val type: String get() = "snapshot_observation"
     }
 
     /** Viewer stops one subscription. */

@@ -309,8 +309,37 @@ export async function inspectWaveRoot(inputWaveRoot: string): Promise<{
   };
 }
 
+/** Only a successful landing advances the source baseline. A checkpoint may
+ * already contain edits the source has never seen. Legacy waves record the
+ * worker commit in the integration mapping rather than on the manifest task. */
+export async function resolveLandingBase(
+  capture: WaveCaptureResult,
+  record: OperationRecord,
+  manifest: Pick<OperationInspection["manifest"], "task" | "landingStatus" | "integrationStatus" | "integration">,
+  manualBase?: string,
+): Promise<string | undefined> {
+  const previous = manifest.task?.lastLandedCommitSha;
+  if (manualBase === undefined && record.state !== "landed" && previous === undefined
+    && manifest.landingStatus !== "landed") return undefined;
+  const landed = manualBase ?? (record.state === "landed" ? record.checkpoint?.commitSha
+    : previous ?? manifest.integration?.workerMappings?.find(item => item.taskId === record.taskId)?.originalCommitSha
+      ?? (manifest.integrationStatus === "no_changes" ? capture.baseCommit : undefined));
+  if (!landed || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(landed)) {
+    throw new Error("Cannot verify the last landing's worker commit; preserve the retained files and inspect the wave before continuing.");
+  }
+  if (landed !== capture.baseCommit) {
+    await verifyCandidateCommitIdentity(capture.repositoryPath, {
+      commitSha: landed, baseCommit: capture.baseCommit, taskId: record.taskId,
+      lineage: { rootWaveId: waveLineageOf(capture).rootWaveId, generation: record.generation },
+    });
+  }
+  return landed;
+}
+
 async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperation>>, input: {
   bundle: ReattachmentBundle;
+  /** Read under the source lease: MarkClean may settle a conflict while we run. */
+  manualLandingBase?: () => string | undefined;
   instructions: string;
   instructionId: string;
   /**
@@ -478,11 +507,17 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   }
   priorCheckpoint = record.checkpoint;
   }
-  const previouslyLanded = record.state === "landed" || manifest.landingStatus === "landed";
-  if (previouslyLanded && !priorCheckpoint) {
+  const manifestTask = manifest.tasks.find(item => item.taskId === record.taskId);
+  const landingHistory = {
+    task: manifestTask, landingStatus: manifest.landingStatus, integrationStatus: manifest.integrationStatus,
+    integration: { workerMappings: manifest.integrationWorkerMappings },
+  };
+  if (!priorCheckpoint && (record.state === "landed" || manifest.landingStatus === "landed"
+    || manifestTask?.lastLandedCommitSha !== undefined)) {
     throw new Error(`${IN_PLACE_REFUSED} this wave previously landed, but no verified checkpoint identifies the landed base: ${inPlacePreflight?.checkpointError ?? "checkpoint missing"}.`);
   }
-  const continuationLandingBase = previouslyLanded ? priorCheckpoint!.commitSha : undefined;
+  const continuationLandingBase = await resolveLandingBase(capture, record, landingHistory);
+  if (manifestTask && continuationLandingBase) manifestTask.lastLandedCommitSha = continuationLandingBase;
 
   const task = await readOperationTask(record.artifactDir);
   synchronizeTaskAndOperationToolCatalog(task, record);
@@ -748,11 +783,12 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
         message: "landing the accepted continuation into the source workspace",
         artifactDir: record.artifactDir,
       });
-      const landingCapture = continuationLandingBase
-        ? { ...continuationCapture, baseCommit: continuationLandingBase }
-        : continuationCapture;
       const releaseSource = await sourceMutationCoordinator.acquire(capture.discovery.captureRoot, input.signal);
       try {
+        const manualBase = input.manualLandingBase?.();
+        const baseCommit = manualBase === undefined ? continuationLandingBase
+          : await resolveLandingBase(capture, record, landingHistory, manualBase);
+        const landingCapture = { ...continuationCapture, baseCommit: baseCommit ?? capture.baseCommit };
         const plan = await planWaveLanding(landingCapture, integration.finalCommitSha, capture.discovery.captureRoot, input.signal);
         if (plan.conflicts.length > 0) await input.onLandingConflict?.({ capture: landingCapture, plan });
         // Awaited here so the source lease is held until the landing is done.
@@ -763,6 +799,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     },
     input.signal,
   );
+  if (landing.status === "landed" && manifestTask) manifestTask.lastLandedCommitSha = integration.finalCommitSha;
   record.state = landing.status === "landed"
     ? "landed"
     : landing.status === "recovery_required"
@@ -826,7 +863,7 @@ export async function continueOperation(input: Parameters<typeof runContinuation
 /** Recover accepted evidence only when it still describes the verified checkpoint.
  * result.json is evidence, not authority for selecting an arbitrary commit.
  */
-export async function readVerifiedAcceptedResult(inspection: OperationInspection): Promise<WaveTaskResult | undefined> {
+export async function readVerifiedAcceptedResult(inspection: OperationInspection): Promise<WaveTaskResult | "outdated" | undefined> {
   const { record, bundle } = inspection;
   const text = await readFile(join(record.artifactDir, "result.json"), "utf8").catch((error) => {
     if (error.code === "ENOENT") return undefined;
@@ -841,7 +878,7 @@ export async function readVerifiedAcceptedResult(inspection: OperationInspection
     || await fs.realpath(result.bundle.waveRoot) !== bundle.waveRoot
     || !Number.isSafeInteger(result.bundle.expectedRevision) || result.bundle.expectedRevision < 0 || result.bundle.expectedRevision > record.revision
     || inspection.checkpointVerification.status !== "verified"
-    || !result.acceptedCommitSha || result.acceptedCommitSha !== record.checkpoint?.commitSha) {
+    || !result.acceptedCommitSha || !record.checkpoint) {
     throw new Error("Accepted result identity does not match the verified operation checkpoint.");
   }
   const capture = await readWaveCaptureRecord(bundle.waveRoot);
@@ -869,6 +906,22 @@ export async function readVerifiedAcceptedResult(inspection: OperationInspection
   await verifyAcceptedReviewCycleIdentity({
     ...capture, waveId, rootWaveId: lineage.rootWaveId, continuationGeneration: generation,
   }, record, result);
+  // A new turn pins its checkpoint before review replaces result.json. Even
+  // equal trees can reuse a commit. Retries advance record.generation too, so
+  // compare the verified refs rather than just the record counter or SHA.
+  const checkpointWave = record.checkpoint.ref.split("/")[3]!;
+  const checkpointGeneration = checkpointWave === lineage.rootWaveId ? 0
+    : Number(checkpointWave.slice(lineage.rootWaveId.length + 2));
+  if (generation < checkpointGeneration) {
+    if (result.bundle.expectedRevision >= record.revision || result.checkpoint?.commitSha !== result.acceptedCommitSha) {
+      throw new Error("Accepted result identity does not match the verified operation checkpoint.");
+    }
+    await verifyRecoveryCheckpoint(bundle.waveRoot, { ...record, generation, checkpoint: result.checkpoint }, capture);
+    return "outdated";
+  }
+  if (result.acceptedCommitSha !== record.checkpoint.commitSha) {
+    throw new Error("Accepted result identity does not match the verified operation checkpoint.");
+  }
   return {
     taskId: record.taskId, title: record.title, status: result.status, summary: result.summary,
     acceptedRef: result.acceptedRef, acceptedCommitSha: result.acceptedCommitSha,
@@ -1245,6 +1298,17 @@ function requiresSavedToolEvidence(task: WaveWorkerTask): boolean {
   return task.reviewEvidencePolicy?.toolOnly === true || task.reviewEvidencePolicy?.snapshotFailureFallback === true;
 }
 
+/** Check with the runner's parser, without changing the operation or its evidence. */
+export async function verifyContinuationEvidence(record: OperationRecord, task: WaveWorkerTask): Promise<void> {
+  try {
+    await restoreObservedToolEvidence(createEvidenceState(), record.artifactDir, record.worktreeRoot, {
+      required: requiresSavedToolEvidence(task),
+    });
+  } catch (error) {
+    throw new Error(`Cannot continue. Use SubtasksInspect, then SubtasksForceMerge to salvage the work unreviewed. ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+}
+
 /**
  * #1337: the recovery an interrupted task would accept and complete as it
  * stands, once any `live_writer` has stopped. `accepted` lands a reviewed checkpoint, `checkpoint` and `in_place`
@@ -1252,7 +1316,7 @@ function requiresSavedToolEvidence(task: WaveWorkerTask): boolean {
  * only be copied by hand, and `replace` has nothing to continue or land.
  */
 export type RestoreRecoveryRoute =
-  | "live_writer" | "accepted" | "accepted_after_landing" | "checkpoint" | "in_place" | "salvage" | "retained" | "replace" | "landing_recovery" | "landing_recovery_partial" | "landing_blocked";
+  | "live_writer" | "accepted" | "accepted_after_landing" | "checkpoint" | "in_place" | "salvage" | "retained" | "replace" | "landing_recovery" | "landing_blocked";
 
 /**
  * Read-only: apply the recovery commands' own checks, so a restore notice names
@@ -1264,41 +1328,30 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
     const { record } = inspection;
     if (inspection.live) return "live_writer";
     const verified = inspection.checkpointVerification.status === "verified";
-    // After an earlier landing, a continuation takes any newer edits as already
-    // landed: it can report success without applying them.
-    const newerThanLanded = inspection.manifest.landingStatus === "landed" && record.state !== "landed";
+    const newerThanLanded = (inspection.manifest.landingStatus === "landed" || inspection.manifest.task?.lastLandedCommitSha !== undefined)
+      && record.state !== "landed";
     const continuable = inspection.safeActions.includes("continue");
-    // Force-merge and in-place continuation refuse an unfinished landing; an
-    // ordinary continuation recovers a verified one first.
-    if (inspection.manifest.sourceWorkspace.disposition === "recovery_required") {
-      return !verified || !continuable ? "landing_blocked" : newerThanLanded ? "landing_recovery_partial" : "landing_recovery";
-    }
-    // Admission does not check the saved tool evidence, but a continuation stops
-    // without it. It is saved when a turn ends, retries included, so a crash in
-    // the first turn leaves none even beside a retry's checkpoint.
-    const task = inspection.manifest.task?.task;
-    if (!task) return undefined;
-    const evidenceSaved = await restoreObservedToolEvidence(createEvidenceState(), record.artifactDir, record.worktreeRoot, {
-      required: requiresSavedToolEvidence(task),
-    }).then(() => true, () => false);
+    const evidenceSaved = await readOperationTask(record.artifactDir)
+      .then(task => verifyContinuationEvidence(record, task)).then(() => true, () => false);
+    const recovering = inspection.manifest.sourceWorkspace.disposition === "recovery_required";
+    if (recovering && (!verified || !continuable || !evidenceSaved)) return "landing_blocked";
     if (verified) {
-      let accepted: WaveTaskResult | undefined;
+      let accepted: Awaited<ReturnType<typeof readVerifiedAcceptedResult>>;
       try {
         accepted = await readVerifiedAcceptedResult(inspection);
       } catch {
-        // Continue and force-merge both read this result and refuse. A crash
-        // while a follow-up is reviewed leaves the earlier acceptance beside
-        // the follow-up's newer checkpoint.
+        // Both commands refuse inconsistent result identity.
         return "retained";
       }
-      if (accepted && !["running", "compacting", "retrying", "landed"].includes(record.state)) {
+      if (recovering) return "landing_recovery";
+      if (accepted && accepted !== "outdated" && !["running", "compacting", "retrying", "landed"].includes(record.state)) {
         if (!newerThanLanded) return "accepted";
-        // Each follow-up is accepted under its own numbered ref; the first
-        // result's ref is the one that already landed.
-        if (!accepted.acceptedRef?.startsWith(`refs/pi-review-gate/waves/${record.waveId}/`)) return "accepted_after_landing";
+        // A numbered result may itself have landed before a later follow-up.
+        if (accepted.acceptedCommitSha !== inspection.manifest.task?.lastLandedCommitSha
+          && !accepted.acceptedRef?.startsWith(`refs/pi-review-gate/waves/${record.waveId}/`)) return "accepted_after_landing";
         return continuable && evidenceSaved ? "checkpoint" : "salvage";
       }
-      return continuable && evidenceSaved && !newerThanLanded ? "checkpoint" : "salvage";
+      return continuable && evidenceSaved ? "checkpoint" : "salvage";
     }
     if (newerThanLanded || !evidenceSaved) return "salvage";
     const capture = await readWaveCaptureRecord(inspection.bundle.waveRoot);

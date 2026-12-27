@@ -890,7 +890,7 @@ them on your backup instead.
 ## Delegated execution fields
 
 The `execution` block (`workerResources`, `routes`, `maxWorkers`,
-`subtaskNotifications`, `deferredPiTools`, `subtaskModelSelection`,
+`subtaskNotifications`, `workerMessages`, `deferredPiTools`, `subtaskModelSelection`,
 `retryPolicy`) and the reviewer/execution route matrix are documented with the behavior they control in
 [Delegated execution](delegated-execution.md#worker-resources-routes-and-concurrency),
 including the keyed-catalog shape; the legacy array import is removed (see
@@ -899,6 +899,8 @@ end-to-end example is `examples/delegated-execution.json`.
 
 Defaults: `execution.maxWorkers` is `4` (allowed range 1–128) and
 `execution.subtaskNotifications` defaults to `quiet`.
+`execution.workerMessages` defaults to `true`; see
+[Worker-to-parent messages](delegated-execution.md#worker-to-parent-messages).
 `execution.deferredPiTools` defaults to `true`.
 `execution.subtaskModelSelection` defaults to `false`; see
 [Choosing a task's model](delegated-execution.md#choosing-a-tasks-model). A newly captured executor also

@@ -49,6 +49,7 @@ import {
   writeOwnedFile,
   type NativePtyExit,
 } from "./helpers/session-host-native-windows-harness";
+import { onExitWithCode } from "./helpers/windows-pty-exit";
 
 interface ProbeRecord {
   readonly id: string;
@@ -199,7 +200,7 @@ test("trusted PowerShell helper console attachment: direct versus owned outer Co
     });
     surface = terminal;
     subscriptions.push(owned.onData((data) => terminal.write(data)));
-    subscriptions.push(owned.onExit((event) => {
+    subscriptions.push(onExitWithCode(owned, (event) => {
       exitEvent = event;
       resolve(event);
     }));

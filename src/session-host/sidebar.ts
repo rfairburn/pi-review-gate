@@ -186,6 +186,7 @@ import {
   type KeyId,
   matchesKey,
   parseKey,
+  sliceByColumn,
   truncateToWidth,
   TUI_KEYBINDINGS,
   visibleWidth,
@@ -306,11 +307,17 @@ import {
   confirmReviewSettingsLeave,
   createSidebarMenuTuiHost,
   createSidebarReviewSettingsUi,
+  runTargetedReviewSettings,
+  type ReviewSettingsRemoteTarget,
   type SidebarMenuKeybindings,
   type SidebarReviewSettingsHost,
+  type TargetedReviewSettingsOpen,
 } from "./review-settings-ui";
 import {
   createMenuActionFence,
+  createMenuListPointer,
+  createMenuListViewport,
+  menuRenderTheme,
   resolveMenuActionMatcher,
   type MenuCustomFactory,
   type MenuTheme,
@@ -318,6 +325,8 @@ import {
 import type { SettingTextEditRequest } from "../settings/text-input";
 import type { UiContext } from "../settings/ui";
 import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
+import { parseHostObservation, type HostObservation } from "./host-observation";
+import { hostResourceDisplayRows } from "./host-resources-view";
 
 /** One roster row: a top-level snapshot of one host-owned instance. */
 export interface SidebarItem {
@@ -459,6 +468,27 @@ export type SidebarMainOwnerKey =
       readonly hostRunId: string | null;
       readonly rowId: string;
     };
+
+/** The exact local or negotiated remote host whose observation is displayed. */
+export type SidebarHostResourcesTarget =
+  | { readonly kind: "local" }
+  | {
+      readonly kind: "remote";
+      readonly hostId: string;
+      readonly hostRunId: string | null;
+      readonly fingerprint: string | null;
+    };
+
+interface HostResourcesView {
+  target: SidebarHostResourcesTarget;
+  label: string;
+  requestId: number;
+  status: "loading" | "ready" | "error";
+  observation?: HostObservation | null;
+  error?: string;
+  scroll: number;
+  retired?: boolean;
+}
 
 /**
  * One saved-conversation row for the deliberate picker (issue 323): identity
@@ -784,6 +814,14 @@ export type SidebarAction =
       readonly theme: SidebarThemeId;
     }
   | { readonly type: "visibility"; readonly visible: boolean }
+  /** Open/Refresh one host resources observation; Main owns the actual sample. */
+  | {
+      readonly type: "host-resources-refresh";
+      readonly requestId: number;
+      readonly target: SidebarHostResourcesTarget;
+    }
+  /** Retire the request belonging to one dismissed resources pane. */
+  | { readonly type: "host-resources-dismiss"; readonly requestId: number }
   /**
    * Ask Main for one FRESH native launch observation for the open New form's
    * current Host choice (only with {@link SidebarControllerOptions.freshNativeTargets}).
@@ -926,6 +964,8 @@ export interface SidebarControllerOptions {
   readonly loggingOverrides?: Partial<LoggingSettings>;
   /** Main disables persistence UI only when no canonical native agent dir exists. */
   readonly settingsAvailable?: boolean;
+  /** Main's local observation source, independent of optional persisted settings. */
+  readonly hostResourcesAvailable?: boolean;
   /**
    * The host's current appearance choice, already resolved by Main from the
    * host's own settings file (defaults to Dark; an unreadable file keeps the
@@ -2479,7 +2519,7 @@ interface DisplayedSettingsRows {
 }
 
 /** The grouped Settings entry points; each opens its own pane. */
-type SettingsRowKey = "theme" | "network" | "shortcuts" | "reviewSettings" | "logging";
+type SettingsRowKey = "theme" | "network" | "shortcuts" | "reviewSettings" | "logging" | "hostResources";
 
 /** The Logging editor's fields in drawn order. */
 const LOGGING_FIELDS: readonly { readonly key: keyof LoggingSettings; readonly label: string }[] = [
@@ -2543,7 +2583,8 @@ type SidebarFormKind =
   | "peer-field"
   | "settings"
   | "theme"
-  | "review-settings";
+  | "review-settings"
+  | "host-resources";
 
 /** One rendered screen of the shared settings transaction (a pi-tui component). */
 interface ReviewSettingsComponent {
@@ -3553,6 +3594,16 @@ function sanitizeBounded(value: unknown, maxCodePoints: number): string {
   return codePoints.length <= maxCodePoints ? sanitized : codePoints.slice(0, maxCodePoints).join("");
 }
 
+const HOST_RESOURCE_ROW_MAX_CODEPOINTS = 2048;
+
+/** Never turn changed or overlong observation text into a false partial path. */
+function sanitizeHostResourceRow(value: string): string {
+  const sanitized = sanitizeCellText(value);
+  return sanitized !== value || [...sanitized].length > HOST_RESOURCE_ROW_MAX_CODEPOINTS
+    ? "! Resource row unavailable: text was changed or too long"
+    : sanitized;
+}
+
 function countCodePoints(value: string): number {
   return [...value].length;
 }
@@ -3679,6 +3730,23 @@ function wrapRow(text: string, cols: number, sgr?: string): string {
   return sgr === undefined
     ? `\x1b[0m${padded}\x1b[0m`
     : `\x1b[0m${sgr}${padded}\x1b[0m`;
+}
+
+/** Wrap one already-sanitized read-only row without dropping mount text. */
+function wrapHostResourceRow(text: string, cols: number): string[] | undefined {
+  if (text === "") return [""];
+  const total = visibleWidth(text);
+  const lines: string[] = [];
+  let column = 0;
+  while (column < total) {
+    const part = sliceByColumn(text, column, cols, true);
+    if (part === "") return undefined;
+    const width = visibleWidth(part);
+    if (width <= 0) return undefined;
+    lines.push(part);
+    column += width;
+  }
+  return lines.length > 0 ? lines : [""];
 }
 
 /**
@@ -4655,6 +4723,11 @@ function copyPeerHost(value: unknown): SidebarPeerHost | null {
   const cloneWorkspaceSupported = displayBoolean(source.cloneWorkspaceSupported);
   // Separate Codex rename capability. Nothing is ever inferred from the roster.
   const nativeNameSupported = displayBoolean(source.nativeNameSupported);
+  // Preserve the same validated owner observation used by the negotiated
+  // roster. Malformed or absent observations remain unavailable, never zero.
+  const hostObservation = source.hostObservation === null
+    ? null
+    : source.hostObservation === undefined ? undefined : parseHostObservation(source.hostObservation) ?? null;
   // Optional relay route label (#788): kept only as nonempty text. Display only.
   const relayLabel = displayText(source.relayLabel);
   if (id === undefined || id.length === 0 || label === undefined || host === undefined
@@ -4700,6 +4773,7 @@ function copyPeerHost(value: unknown): SidebarPeerHost | null {
     ...(cloneWorkspaceSupported === undefined ? {} : { cloneWorkspaceSupported }),
     ...(nativeCli === undefined ? {} : { nativeCli }),
     ...(nativeNameSupported === undefined ? {} : { nativeNameSupported }),
+    ...(hostObservation === undefined ? {} : { hostObservation }),
     ...(relayLabel === undefined || relayLabel.length === 0 ? {} : { relayLabel }),
   };
 }
@@ -4916,6 +4990,7 @@ export class SidebarController {
   private configuredShortcuts: HostShortcutBindings;
   private readonly legacyToggleOverride: boolean;
   private readonly settingsAvailable: boolean;
+  private readonly hostResourcesAvailable: boolean;
   private readonly onAction?: (action: SidebarAction) => void;
   private readonly onInvalidate?: () => void;
   private readonly workspaceBasePath: string;
@@ -5110,6 +5185,14 @@ export class SidebarController {
   private formNotice: string | undefined;
   private formGeneration = 0;
   private formKindValue: SidebarFormKind | undefined;
+  private hostResourcesView: HostResourcesView | undefined;
+  /** True while this pane owns the shared targeted-screen transaction. */
+  private hostResourcesTransaction = false;
+  /** True while the targeted loop's host chooser is open over Host resources. */
+  private hostResourcesPickerActive = false;
+  private hostResourcesReturn:
+    | { readonly kind: "settings" | "roster"; readonly settingsPaneReturn?: boolean }
+    | undefined;
   /** The open form-slot pane. */
   private get formKind(): SidebarFormKind | undefined {
     return this.formKindValue;
@@ -5129,6 +5212,14 @@ export class SidebarController {
       this.noticeReaderReturn = undefined;
     }
     if (previous === "review-settings" && next !== "review-settings") this.abortReviewSettings();
+    if (previous === "host-resources" && next !== "host-resources") {
+      if (this.hostResourcesTransaction) {
+        this.hostResourcesTransaction = false;
+        this.hostResourcesPickerActive = false;
+        this.abortReviewSettings();
+      }
+      this.retireHostResourcesRequest();
+    }
   }
   /**
    * The New form's one Host choice. It is Local at every form opening and is
@@ -5597,6 +5688,7 @@ export class SidebarController {
     this.returnToMainLabel = toggleDisplayName(this.returnToMainKey);
     this.legacyToggleOverride = options.legacyToggleOverride === true;
     this.settingsAvailable = options.settingsAvailable ?? false;
+    this.hostResourcesAvailable = options.hostResourcesAvailable ?? false;
     this.loggingSettings = this.settingsAvailable ? options.logging : undefined;
     this.loggingOverrides = options.loggingOverrides ?? {};
     this.themeId = options.theme === undefined ? DEFAULT_SIDEBAR_THEME : parseSidebarThemeId(options.theme);
@@ -7018,6 +7110,18 @@ export class SidebarController {
       || before?.fingerprint !== after?.fingerprint
     );
     this.peerUiSnapshot = next;
+    const resourcesView = this.hostResourcesView;
+    if (this.formKind === "host-resources" && resourcesView?.target.kind === "remote") {
+      const target = resourcesView.target;
+      // A resync can temporarily make the SAME run stale. Keep an in-flight
+      // request alive through that state; a ready view must not retain stale
+      // measurements, and any identity change retires the open permanently.
+      const identityCurrent = this.remoteHostResourcesHost(target) !== undefined;
+      const rosterCurrent = this.remoteHostResourcesTargetCurrent(target);
+      if (!identityCurrent || (resourcesView.status !== "loading" && !rosterCurrent)) {
+        this.invalidateHostResourcesRefresh("Remote host changed; reopen Host resources");
+      }
+    }
     const edit = this.editTarget;
     if (edit?.kind === "remote-codex" && !edit.retired
       && (!this.remoteNativeEditRowStillProjected(edit)
@@ -7597,6 +7701,9 @@ export class SidebarController {
       return `logging:${state.kind === "level" ? "level" : state.row}`;
     }
     if (this.formKind === "peer-field") return `peer:${this.peerFieldTarget?.purpose ?? ""}`;
+    if (this.formKind === "host-resources" && this.hostResourcesTransaction) {
+      return `host-resources:${this.reviewSettingsSession?.id ?? ""}`;
+    }
     if (this.formKind === "review-settings") return `review-settings:${this.reviewSettingsSession?.id ?? ""}`;
     return this.formKind ?? "";
   }
@@ -7760,6 +7867,12 @@ export class SidebarController {
     ));
   }
 
+  /** The shared screen machinery serves Review settings and Host resources. */
+  private reviewSettingsSurfaceActive(): boolean {
+    return this.formKind === "review-settings"
+      || (this.formKind === "host-resources" && this.hostResourcesTransaction);
+  }
+
   /** True while the open review-settings text edit (#653) still owns the current form field generation. */
   private reviewSettingsTextOwnsField(): boolean {
     const session = this.reviewSettingsSession;
@@ -7787,7 +7900,7 @@ export class SidebarController {
     cols: number,
     rows: number,
   ): boolean {
-    if (shown === undefined || !this._visible || this._focus !== "form" || this.formKind !== "review-settings"
+    if (shown === undefined || !this._visible || this._focus !== "form" || !this.reviewSettingsSurfaceActive()
       || !validHitGeometry(column, row, cols, rows) || shown.cols !== cols || shown.rows !== rows) return false;
     const session = this.reviewSettingsSession;
     if (session === undefined || session.closed || session.id !== shown.sessionId || session.text !== undefined) return false;
@@ -7882,7 +7995,7 @@ export class SidebarController {
     rows: number,
     options: { readonly wheelDrift?: boolean; readonly press?: boolean } = {},
   ): { session: ReviewSettingsSession; screen: NonNullable<ReviewSettingsSession["screen"]> } | undefined {
-    if (shown === undefined || !this._visible || this._focus !== "form" || this.formKind !== "review-settings"
+    if (shown === undefined || !this._visible || this._focus !== "form" || !this.reviewSettingsSurfaceActive()
       || !validHitGeometry(column, row, cols, rows) || shown.cols !== cols || shown.rows !== rows) return undefined;
     const session = this.reviewSettingsSession;
     if (session === undefined || session.closed || session.id !== shown.sessionId || session.text !== undefined) {
@@ -8145,7 +8258,7 @@ export class SidebarController {
     cols: number,
     rows: number,
   ): boolean {
-    if (!this._visible || this._focus !== "form" || this.formKind !== "review-settings") return false;
+    if (!this._visible || this._focus !== "form" || !this.reviewSettingsSurfaceActive()) return false;
     if (shown !== undefined && (shown.cols !== cols || shown.rows !== rows)) return false;
     if (press.cols !== cols || press.rows !== rows) return false;
     const session = this.reviewSettingsSession;
@@ -9192,6 +9305,13 @@ export class SidebarController {
         this._focus = "sidebar";
         this.onInvalidate?.();
         return true;
+      case "host-resources": {
+        this.dismissHostResourcesPane();
+        this.closeSettingsMenu();
+        this._focus = "sidebar";
+        this.onInvalidate?.();
+        return true;
+      }
       case "new":
       case "edit":
       case "shortcuts":
@@ -9600,6 +9720,33 @@ export class SidebarController {
    * applies it once; the narrow-overlay path reaches this directly through
    * `renderForFocus`, which applies it once itself.
    */
+  private renderHostResourcesPane(cols: number, rows: number): { lines: string[] } {
+    const view = this.hostResourcesView;
+    if (view === undefined || this.formKind !== "host-resources") return this.renderTooSmall(cols, rows);
+    const footerLines = wrapHintLines(view.retired === true
+      ? ["up/down scroll", "esc back"]
+      : ["up/down scroll", "r refresh", "esc back"], cols);
+    const identityLines = wrapHostResourceRow(`Host: ${view.label}`, cols);
+    if (footerLines === undefined || identityLines === undefined || visibleWidth(" Host resources ") > cols) {
+      return this.renderTooSmall(cols, rows);
+    }
+    const wrapped = this.hostResourceWrappedRows(view, cols);
+    if (wrapped === undefined) return this.renderTooSmall(cols, rows);
+    const listRows = rows - 1 - identityLines.length - footerLines.length;
+    if (listRows < 1) return this.renderTooSmall(cols, rows);
+    const maxTop = Math.max(0, wrapped.length - listRows);
+    view.scroll = Math.min(Math.max(0, view.scroll), maxTop);
+    const visible = wrapped.slice(view.scroll, view.scroll + listRows);
+    const lines: string[] = [wrapRow(" Host resources ", cols, this.paint("header"))];
+    for (const line of identityLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
+    for (const line of visible) {
+      lines.push(wrapRow(line, cols, line.startsWith("! ") ? this.paint("notice") : this.paint("secondary")));
+    }
+    lines.push(...blankLines(Math.max(0, listRows - visible.length)));
+    for (const line of footerLines) lines.push(wrapRow(line, cols, this.paint("hint")));
+    return { lines };
+  }
+
   private renderFormSlot(cols: number, rows: number): { lines: string[]; cursor?: { column: number; row: number } } {
     assertPaneDimension(cols, PANE_MAX_COLS, "cols");
     assertPaneDimension(rows, PANE_MAX_ROWS, "rows");
@@ -9626,7 +9773,9 @@ export class SidebarController {
     // A confirmation draws no choices unless this render draws its list (only
     // renderReviewSettingsPane clears this), so even the geometry fallback
     // below leaves its hidden list unreachable and Escape answering No.
-    const disclosureScreen = this.formKind === "review-settings" ? this.reviewSettingsSession?.screen : undefined;
+    const disclosureScreen = this.formKind === "review-settings"
+      || (this.formKind === "host-resources" && this.hostResourcesTransaction)
+      ? this.reviewSettingsSession?.screen : undefined;
     if (disclosureScreen?.disclosure !== undefined) {
       disclosureScreen.disclosureClipped = true;
       disclosureScreen.disclosureOverflow = true;
@@ -9668,6 +9817,14 @@ export class SidebarController {
       // The same wide hostConfirmation slot holds the storage-repair dialog.
       this.invalidateFormPanePresentations();
       return this.renderPeerRepairPane(cols, rows);
+    }
+    if (this.formKind === "host-resources") {
+      this.invalidateFormPanePresentations();
+      return this.hostResourcesTransaction
+        ? this.offerNoticeReaderReturnFallback(
+          this.renderReviewSettingsPane(cols, rows, previousReviewSettings), cols, rows,
+        )
+        : this.renderHostResourcesPane(cols, rows);
     }
     if (this.formKind === "peer") {
       this.invalidateFormPanePresentations();
@@ -10912,7 +11069,51 @@ export class SidebarController {
 
   // --- Forms use the real public Editor adapter for every editable value. ---
 
+  private handleHostResourcesInput(data: string): void {
+    // This pane has no text target: pasted bodies cannot become refresh or
+    // dismissal commands. Held refresh keys stay fenced across a dismissal.
+    if (this.routeBracketedPaste(data)) return;
+    if (this.consumeFormEscapeClaim(data)) return;
+    if (this.consumeClaimedReturnChord(data)) return;
+    if (this.handleReservedToggle(data, () => this.dismissHostResourcesPane())) return;
+    const returnEvent = hostKeyEventType(data, this.returnToMainKey);
+    if (returnEvent !== undefined) {
+      if (returnEvent === "press") this.claimReturnToMainChord();
+      return;
+    }
+    if (this.consumeSavedActionClaim(data)) return;
+    if (isKeyRelease(data)) return;
+    if (matchesKey(data, "escape")) {
+      if (isKeyRepeat(data)) return;
+      this.formEscapeClaimed = true;
+      this.dismissHostResourcesPane();
+      return;
+    }
+    if (isKeyRepeat(data)) return;
+    if (matchesKey(data, "up")) {
+      this.scrollHostResources(-1);
+      return;
+    }
+    if (matchesKey(data, "down")) {
+      this.scrollHostResources(1);
+      return;
+    }
+    const printable = printableOf(data);
+    if (printable === "r" || printable === "R") {
+      this.claimHeldAction((candidate) => {
+        const key = printableOf(candidate);
+        return key === "r" || key === "R";
+      });
+      this.requestHostResourcesRefresh();
+    }
+  }
+
   private handleFormInput(data: string): void {
+    if (this.formKind === "host-resources") {
+      if (this.hostResourcesTransaction) this.handleReviewSettingsInput(data);
+      else this.handleHostResourcesInput(data);
+      return;
+    }
     if (this.formKind === "saved") {
       this.handleSavedPaneInput(data);
       return;
@@ -13762,8 +13963,517 @@ export class SidebarController {
 
   /** True when at least one grouped Settings entry point is available. */
   private settingsEntryAvailable(): boolean {
-    return this.settingsAvailable || this.peerUiSnapshot !== undefined || this.reviewSettingsHost !== undefined
-      || this.loggingSettings !== undefined;
+    return this.settingsAvailable || this.hostResourcesAvailable || this.peerUiSnapshot !== undefined
+      || this.reviewSettingsHost !== undefined || this.loggingSettings !== undefined;
+  }
+
+  /** The current resources request, if this pane still owns it. */
+  get hostResourcesRequest(): { readonly requestId: number; readonly target: SidebarHostResourcesTarget } | undefined {
+    const view = this.hostResourcesView;
+    return view === undefined ? undefined : { requestId: view.requestId, target: view.target };
+  }
+
+  private remoteHostResourcesHost(
+    target: Extract<SidebarHostResourcesTarget, { kind: "remote" }>,
+  ): PeerUiHost | undefined {
+    if (target.hostRunId === null) return undefined;
+    const host = this.peerUiSnapshot?.hosts?.find((candidate) => candidate.id === target.hostId);
+    return host !== undefined && host.state === "connected"
+      && (host.roster.hostRunId ?? null) === target.hostRunId && host.fingerprint === target.fingerprint
+      ? host : undefined;
+  }
+
+  private remoteHostResourcesTargetCurrent(
+    target: Extract<SidebarHostResourcesTarget, { kind: "remote" }>,
+    allowRefreshing = false,
+  ): boolean {
+    const host = this.remoteHostResourcesHost(target);
+    if (host === undefined) return false;
+    return allowRefreshing || (host.roster.state === "current" && host.roster.rows !== null
+      && host.discoveryRefreshing !== true);
+  }
+
+  /**
+   * Late completions are accepted only for the same open local/remote target.
+   * `allowRefreshing` admits the coordinator's transient stale snapshot while
+   * this request's own resync is in flight; Main still proves the fresh result.
+   */
+  isHostResourcesRequestCurrent(
+    requestId: number,
+    target: SidebarHostResourcesTarget,
+    allowRefreshing = false,
+  ): boolean {
+    const view = this.hostResourcesView;
+    if (view === undefined || view.requestId !== requestId || view.retired === true
+      || (allowRefreshing && view.status !== "loading")
+      || this.formKind !== "host-resources" || !this._visible) return false;
+    if (view.target.kind !== target.kind) return false;
+    if (target.kind === "local") return view.target.kind === "local";
+    return view.target.kind === "remote"
+      && view.target.hostId === target.hostId && view.target.hostRunId === target.hostRunId
+      && view.target.fingerprint === target.fingerprint
+      && this.remoteHostResourcesTargetCurrent(target, allowRefreshing);
+  }
+
+  /** Store one validated observation for the exact request that asked for it. */
+  completeHostResourcesRefresh(requestId: number, observation: HostObservation | null): boolean {
+    const view = this.hostResourcesView;
+    if (view === undefined || view.status !== "loading"
+      || !this.isHostResourcesRequestCurrent(requestId, view.target, true)) return false;
+    const parsed = observation === null ? null : parseHostObservation(observation);
+    if (observation !== null && parsed === undefined) {
+      return this.failHostResourcesRefresh(requestId, "Host observation was invalid; no resource values were shown");
+    }
+    view.observation = parsed;
+    view.status = parsed === null ? "error" : "ready";
+    view.error = parsed === null ? "Host observation unavailable" : undefined;
+    view.scroll = 0;
+    this.onInvalidate?.();
+    return true;
+  }
+
+  /** Show a bounded failure without turning absent measurements into zero. */
+  failHostResourcesRefresh(requestId: number, message: string): boolean {
+    const view = this.hostResourcesView;
+    if (view === undefined || view.status !== "loading"
+      || !this.isHostResourcesRequestCurrent(requestId, view.target, true)) return false;
+    view.observation = undefined;
+    view.status = "error";
+    view.error = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
+    view.scroll = 0;
+    this.onInvalidate?.();
+    return true;
+  }
+
+  /** Retire a remote target permanently for this open, even if it later returns. */
+  private invalidateHostResourcesRefresh(message: string): void {
+    const view = this.hostResourcesView;
+    if (view === undefined || view.retired === true) return;
+    view.retired = true;
+    view.observation = undefined;
+    view.status = "error";
+    view.error = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
+    view.scroll = 0;
+    this.onInvalidate?.();
+  }
+
+  private retireHostResourcesRequest(): void {
+    const view = this.hostResourcesView;
+    this.hostResourcesView = undefined;
+    this.hostResourcesReturn = undefined;
+    if (view !== undefined && view.requestId > 0) {
+      this.emit({ type: "host-resources-dismiss", requestId: view.requestId });
+    }
+  }
+
+  private requestHostResourcesRefresh(): void {
+    const view = this.hostResourcesView;
+    if (view === undefined || view.retired === true || this.formKind !== "host-resources" || !this._visible) return;
+    if (view.target.kind === "remote" && !this.remoteHostResourcesTargetCurrent(view.target)) {
+      this.invalidateHostResourcesRefresh("Remote host observation unavailable; reopen Host resources");
+      return;
+    }
+    const requestId = this.nextRequestId++;
+    view.requestId = requestId;
+    view.status = "loading";
+    view.observation = undefined;
+    view.error = undefined;
+    view.scroll = 0;
+    this.emit({ type: "host-resources-refresh", requestId, target: view.target });
+    this.onInvalidate?.();
+  }
+
+  /** The rows shared by the old plain renderer and the targeted screen. */
+  private hostResourceWrappedRows(view: HostResourcesView, cols: number): string[] | undefined {
+    // Even while loading/failing, absent facts remain explicitly unavailable;
+    // no fallback zero or stale cached measurement is invented.
+    const detailRows = hostResourceDisplayRows(view.status === "ready" ? view.observation : null);
+    const logicalRows = [
+      ...(view.status === "loading" ? ["Observing host resources…"] : []),
+      ...(view.status === "error" ? [`! ${view.error ?? "Host observation unavailable"}`] : []),
+      ...detailRows,
+    ];
+    const wrapped: string[] = [];
+    for (const row of logicalRows) {
+      const parts = wrapHostResourceRow(sanitizeHostResourceRow(row), cols);
+      if (parts === undefined) return undefined;
+      wrapped.push(...parts);
+    }
+    return wrapped;
+  }
+
+  private hostResourcesTransactionActive(session: ReviewSettingsSession): boolean {
+    return this.hostResourcesTransaction && this.reviewSettingsSession === session
+      && !session.closed && !session.lifetime.signal.aborted
+      && this.formKind === "host-resources" && this._visible && this._focus === "form";
+  }
+
+  /** Resource eligibility comes from the observed owner run, never Review permissions. */
+  private hostResourcesRemoteTargets(session: ReviewSettingsSession): ReviewSettingsRemoteTarget[] {
+    if (!this.hostResourcesTransactionActive(session)) return [];
+    return (this.peerUiSnapshot?.hosts ?? []).flatMap((host) => {
+      const hostRunId = host.roster.hostRunId;
+      if (host.state !== "connected" || host.roster.state !== "current" || !hostRunId
+        || host.roster.rows === null || host.discoveryRefreshing === true) return [];
+      return [{
+        hostId: host.id,
+        hostRunId,
+        label: sanitizeBounded(host.label, PEER_LABEL_MAX_CODEPOINTS),
+        fingerprint: host.fingerprint,
+      }];
+    });
+  }
+
+  /** Install one freshly observed target without closing the surrounding pane. */
+  private installHostResourcesTarget(
+    target: SidebarHostResourcesTarget,
+    label: string,
+    session: ReviewSettingsSession,
+  ): boolean {
+    if (!this.hostResourcesTransactionActive(session)) return false;
+    const returnTo = this.hostResourcesReturn ?? { kind: "settings" as const };
+    this.retireHostResourcesRequest();
+    this.hostResourcesReturn = returnTo;
+    this.hostResourcesView = {
+      target,
+      label: sanitizeBounded(label, PEER_LABEL_MAX_CODEPOINTS),
+      requestId: 0,
+      status: "loading",
+      scroll: 0,
+    };
+    this.formError = undefined;
+    this.noticeError = undefined;
+    this._focus = "form";
+    this.requestHostResourcesRefresh();
+    this.onInvalidate?.();
+    return true;
+  }
+
+  /** One target in the shared targeted loop; a real switch re-enters this method. */
+  private async openHostResourcesTarget(
+    target: SidebarHostResourcesTarget,
+    label: string,
+    open: TargetedReviewSettingsOpen,
+    session: ReviewSettingsSession,
+  ): Promise<boolean> {
+    if (!this.installHostResourcesTarget(target, label, session)) return false;
+    while (this.hostResourcesTransactionActive(session) && !open.signal.aborted) {
+      let result: string | undefined;
+      try {
+        result = await this.showHostResourcesScreen(session);
+      } catch {
+        if (this.hostResourcesTransactionActive(session)) {
+          this.reviewSettingsNotify(session, "Host resources could not be opened", "error");
+        }
+        return false;
+      }
+      if (!this.hostResourcesTransactionActive(session) || open.signal.aborted || result !== "target") return false;
+      // The picker belongs to the same targeted loop as Review settings. It
+      // re-proves the exact route before reporting a real switch; cancelling
+      // or choosing the current host simply shows this resource screen again.
+      this.hostResourcesPickerActive = true;
+      let switched = false;
+      try {
+        switched = await open.targetControl.requestSwitch(false);
+      } finally {
+        // A superseded open may settle after a newer resource session has
+        // started; its cleanup must not clear the newer session's picker fence.
+        if (this.reviewSettingsSession === session) this.hostResourcesPickerActive = false;
+      }
+      if (!this.hostResourcesTransactionActive(session) || open.signal.aborted) return false;
+      if (switched === true) return true;
+    }
+    return false;
+  }
+
+  /** The resource screen's Host row uses the same native SelectList as Review. */
+  private showHostResourcesScreen(session: ReviewSettingsSession): Promise<string | undefined> {
+    const ui = session.ui;
+    const host = ui?.menuTuiHost;
+    if (ui?.custom === undefined || host === undefined || !this.hostResourcesTransactionActive(session)) {
+      return Promise.resolve(undefined);
+    }
+    return ui.custom((tui, theme, keybindings, done) => {
+      let closed = false;
+      const close = (result: string | undefined): void => {
+        if (closed) return;
+        closed = true;
+        done(result);
+      };
+      const items = [{ value: "target", label: `Host: ${this.hostResourcesView?.label ?? "Local"}` }];
+      const viewport = createMenuListViewport({
+        host,
+        theme: menuRenderTheme.selectListTheme(host, theme),
+        items,
+        nativeLimit: () => 1,
+      });
+      const pointer = createMenuListPointer(viewport);
+      viewport.list.onSelect = () => close("target");
+      viewport.list.onCancel = () => close("back");
+      const confirmMatch = resolveMenuActionMatcher(keybindings, "tui.select.confirm");
+      const cancelMatch = resolveMenuActionMatcher(keybindings, "tui.select.cancel");
+      let region: NativeTextFieldRegion | undefined;
+      let maxScroll = 0;
+      const scrollBy = (delta: number): boolean => {
+        const view = this.hostResourcesView;
+        if (closed || view === undefined || view.retired === true || !this.hostResourcesTransactionActive(session)) {
+          return false;
+        }
+        const next = Math.max(0, Math.min(maxScroll, view.scroll + delta));
+        if (next === view.scroll) return false;
+        view.scroll = next;
+        tui.requestRender?.();
+        return true;
+      };
+      return {
+        render: (width: number, maxRows?: number): readonly string[] => {
+          const view = this.hostResourcesView;
+          if (view === undefined) {
+            region = undefined;
+            return [];
+          }
+          const label = `Host: ${view.label}`;
+          if (items[0]?.label !== label) {
+            items[0] = { value: "target", label };
+            viewport.replace(items, 0);
+          }
+          viewport.fit(1);
+          const hostLines = viewport.component.render(width);
+          pointer.track(width, 0);
+          const wrapped = this.hostResourceWrappedRows(view, width);
+          if (wrapped === undefined) {
+            region = undefined;
+            return hostLines;
+          }
+          const detailBudget = maxRows === undefined
+            ? wrapped.length
+            : Math.max(0, maxRows - hostLines.length);
+          maxScroll = Math.max(0, wrapped.length - detailBudget);
+          view.scroll = Math.min(Math.max(0, view.scroll), maxScroll);
+          const visible = wrapped.slice(view.scroll, view.scroll + detailBudget);
+          const lines = [...hostLines, ...visible];
+          region = lines.length === 0 ? undefined : Object.freeze({
+            left: 0,
+            top: 0,
+            width,
+            rows: lines.length,
+            firstRow: 0,
+            height: lines.length,
+          });
+          return lines;
+        },
+        invalidate: (): void => viewport.list.invalidate(),
+        listMouseRegion: (): NativeTextFieldRegion | undefined => region,
+        handleMouse: (event: TextFieldMouseEvent): TextFieldMouseResult | undefined => {
+          if (closed || region === undefined || event.width !== region.width
+            || event.y < 0 || event.y >= region.rows) return undefined;
+          if (event.type === "wheel") {
+            pointer.cancelPress();
+            const delta = event.wheelDelta ?? 0;
+            if (delta === 0) return { handled: true, render: false };
+            const changed = scrollBy(delta > 0 ? 1 : -1);
+            return { handled: true, render: changed };
+          }
+          if (event.type !== "press" && event.type !== "click") return undefined;
+          const result = pointer.route(event);
+          if (result !== undefined && result.render !== false) tui.requestRender?.();
+          return result;
+        },
+        handleInput: (data: string): void => {
+          if (closed) return;
+          pointer.cancelPress();
+          if (isKeyRelease(data)) return;
+          if (isKeyRepeat(data) && (confirmMatch(data) || cancelMatch(data))) return;
+          if (confirmMatch(data)) {
+            close("target");
+            return;
+          }
+          if (cancelMatch(data)) {
+            close("back");
+            if (this.hostResourcesTransactionActive(session)) this.dismissHostResourcesPane();
+            return;
+          }
+          if (isKeyRepeat(data)) return;
+          if (matchesKey(data, "up")) {
+            scrollBy(-1);
+            return;
+          }
+          if (matchesKey(data, "down")) {
+            scrollBy(1);
+            return;
+          }
+          const printable = printableOf(data);
+          if (printable === "r" || printable === "R") {
+            this.claimHeldAction((candidate) => {
+              const key = printableOf(candidate);
+              return key === "r" || key === "R";
+            });
+            this.requestHostResourcesRefresh();
+            tui.requestRender?.();
+          }
+        },
+      };
+    });
+  }
+
+  /** Start the same targeted transaction used by Review settings, without its config editor. */
+  private startHostResourcesTransaction(): void {
+    let keybindings: SidebarMenuKeybindings;
+    try {
+      keybindings = this.reviewSettingsHost?.loadKeybindings?.() ?? defaultReviewSettingsKeybindings();
+    } catch {
+      keybindings = defaultReviewSettingsKeybindings("Native keybindings are unavailable; using Pi's default keys");
+    }
+    const menuTuiHost = createSidebarMenuTuiHost(keybindings.manager);
+    const session: ReviewSettingsSession = {
+      id: ++this.reviewSettingsSequence,
+      closed: false,
+      lifetime: new AbortController(),
+      keybindings,
+      matchesCancel: resolveMenuActionMatcher(keybindings.manager, "tui.select.cancel"),
+      matchesConfirm: resolveMenuActionMatcher(keybindings.manager, "tui.select.confirm"),
+      screenSequence: 0,
+      screen: undefined,
+      text: undefined,
+      sections: [],
+      noticesSinceScreen: [],
+      ui: undefined,
+      draft: undefined,
+      leave: undefined,
+    };
+    this.hostResourcesTransaction = true;
+    this.hostResourcesPickerActive = false;
+    this.reviewSettingsSession = session;
+    this.reviewSettingsCandidate = undefined;
+    this.reviewSettingsScreenDisplay = undefined;
+    this.settingsPaneReturn = true;
+    this.formError = undefined;
+    this.settingsReturnNotice = undefined;
+    this._focus = "form";
+    if (keybindings.notice !== undefined) this.reviewSettingsNotify(session, keybindings.notice, "warning");
+    const ui = createSidebarReviewSettingsUi({
+      custom: (factory) => this.reviewSettingsCustom(session, factory),
+      editText: (request) => this.reviewSettingsEditText(session, request),
+      notify: (message, type) => this.reviewSettingsNotify(session, message, type),
+      menuTuiHost,
+    });
+    session.ui = ui;
+    const signal = session.lifetime.signal;
+    const opened = runTargetedReviewSettings({
+      ui,
+      signal,
+      localLabel: "Local",
+      pickerTitle: "Host resources: host",
+      remoteTargets: () => this.hostResourcesRemoteTargets(session),
+      openLocal: (open) => this.openHostResourcesTarget({ kind: "local" }, "Local", open, session),
+      openRemote: (target) => {
+        const resourceTarget: Extract<SidebarHostResourcesTarget, { kind: "remote" }> = {
+          kind: "remote",
+          hostId: target.hostId,
+          hostRunId: target.hostRunId,
+          fingerprint: target.fingerprint ?? null,
+        };
+        if (!this.remoteHostResourcesTargetCurrent(resourceTarget)) return undefined;
+        return (open) => this.openHostResourcesTarget(resourceTarget, target.label, open, session);
+      },
+    });
+    void opened.then(
+      () => this.finishHostResourcesTransaction(session),
+      () => {
+        if (this.hostResourcesTransactionActive(session)) {
+          this.reviewSettingsNotify(session, "Host resources could not be opened", "error");
+        }
+        this.finishHostResourcesTransaction(session);
+      },
+    );
+    this.onInvalidate?.();
+  }
+
+  private finishHostResourcesTransaction(session: ReviewSettingsSession): void {
+    if (this.reviewSettingsSession !== session) return;
+    const results = session.noticesSinceScreen;
+    const result = [...results].reverse().find((notice) => notice.type === "error") ?? results.at(-1);
+    const owned = this.hostResourcesTransactionActive(session);
+    this.hostResourcesTransaction = false;
+    this.hostResourcesPickerActive = false;
+    this.abortReviewSettings();
+    if (!owned) {
+      if (this.formKind === "host-resources") this.formKind = undefined;
+      return;
+    }
+    if (this.settingsEntryAvailable()) {
+      this.returnToSettingsMenu();
+      this.settingsReturnNotice = result;
+    } else {
+      this.settingsPaneReturn = false;
+      this.formKind = undefined;
+      this._focus = "sidebar";
+    }
+    this.onInvalidate?.();
+  }
+
+  private openHostResourcesPane(
+    target: SidebarHostResourcesTarget,
+    label: string,
+    returnTo: { readonly kind: "settings" | "roster"; readonly settingsPaneReturn?: boolean },
+  ): void {
+    if (!this._visible) {
+      this._visible = true;
+      this.emit({ type: "visibility", visible: true });
+    }
+    if (this.hostResourcesTransaction) {
+      this.hostResourcesTransaction = false;
+      this.hostResourcesPickerActive = false;
+      this.abortReviewSettings();
+    }
+    this.forgetDisplayedRoster();
+    this.disposeFormField();
+    this.pendingCreate = undefined;
+    this.pendingRename = undefined;
+    this.pendingShortcutSave = undefined;
+    this.pendingSavedOpen = undefined;
+    this.pendingThemeSave = undefined;
+    this.editTarget = undefined;
+    this.settingsDisplay = undefined;
+    this.themeDisplay = undefined;
+    this.peerDisplay = undefined;
+    // Change the form first: replacing an already-open resources pane retires
+    // the old request before the new view state is installed.
+    if (this.formKind === "host-resources") this.retireHostResourcesRequest();
+    this.formKind = "host-resources";
+    this.hostResourcesReturn = returnTo;
+    this.hostResourcesView = {
+      target,
+      label: sanitizeBounded(label, PEER_LABEL_MAX_CODEPOINTS),
+      requestId: 0,
+      status: "loading",
+      scroll: 0,
+    };
+    this.formError = undefined;
+    this.noticeError = undefined;
+    this._focus = "form";
+    this.onInvalidate?.();
+    this.startHostResourcesTransaction();
+  }
+
+  /** Dismiss only the resources view and restore its actual origin. */
+  private dismissHostResourcesPane(): void {
+    const returnTo = this.hostResourcesReturn ?? { kind: "roster" as const };
+    this.abandonForm();
+    if (returnTo.kind === "settings" && this.settingsEntryAvailable()) {
+      this.returnToSettingsMenu();
+      return;
+    }
+    this.settingsPaneReturn = false;
+    this._focus = "sidebar";
+    this.onInvalidate?.();
+  }
+
+  private scrollHostResources(delta: number): void {
+    const view = this.hostResourcesView;
+    if (view === undefined) return;
+    view.scroll = Math.max(0, view.scroll + delta);
+    this.onInvalidate?.();
   }
 
   /**
@@ -13790,6 +14500,13 @@ export class SidebarController {
     // #653: the LOCAL review settings follow Main's port alone — never a
     // selected session, a remote row, or a child count.
     if (this.reviewSettingsHost !== undefined) rows.push({ key: "reviewSettings", text: "Review settings" });
+    // Host resources is a read-only view, not another persistent settings
+    // capability. Local availability is independent of optional settings;
+    // remote availability follows the attached negotiated roster.
+    if (this.hostResourcesAvailable || this.settingsAvailable || this.peerUiSnapshot !== undefined) {
+      rows.push({ key: "hostResources", text: "Host resources" });
+    }
+    // Logging remains the last optional Settings entry.
     if (this.loggingSettings !== undefined) rows.push({ key: "logging", text: "Logging" });
     return rows;
   }
@@ -14010,6 +14727,10 @@ export class SidebarController {
         this.openLoggingForm();
         this.settingsPaneReturn = true;
         return;
+      case "hostResources":
+        this.settingsDisplay = undefined;
+        this.openHostResourcesPane({ kind: "local" }, "Local", { kind: "settings" });
+        return;
       default:
         return;
     }
@@ -14038,7 +14759,7 @@ export class SidebarController {
    * notify, or take focus.
    */
   cancelReviewSettings(): void {
-    if (this.formKind !== "review-settings") {
+    if (this.formKind !== "review-settings" && !this.hostResourcesTransaction) {
       this.abortReviewSettings();
       return;
     }
@@ -14628,7 +15349,7 @@ export class SidebarController {
     const shown = this.reviewSettingsCandidate;
     return shown !== undefined && shown.written && shown.sessionId === session.id && shown.screenId === screenId
       && shown.viewRevision === this.reviewSettingsViewRevision
-      && this._visible && this._focus === "form" && this.formKind === "review-settings";
+      && this._visible && this._focus === "form" && this.reviewSettingsSurfaceActive();
   }
 
   /** Main's capture of the drawn review-settings frame, beside its composed frame. */
@@ -14691,7 +15412,8 @@ export class SidebarController {
   private handleReviewSettingsInput(data: string): boolean {
     const session = this.reviewSettingsSession;
     if (session === undefined) {
-      this.returnToSettingsMenu();
+      if (this.formKind === "host-resources" && this.hostResourcesTransaction) this.dismissHostResourcesPane();
+      else this.returnToSettingsMenu();
       return true;
     }
     if (this.activeNoticeReader("review-settings") !== undefined) {
@@ -14728,7 +15450,9 @@ export class SidebarController {
    * A review-settings anchor names the open and its exact screen or edit.
    */
   private currentNoticeAnchor(owner: SettingsNoticeAnchor["owner"]): SettingsNoticeAnchor | undefined {
-    if (!this._visible || this._focus !== "form" || this.formKind !== owner) return undefined;
+    const surfaceMatches = this.formKind === owner
+      || (owner === "review-settings" && this.formKind === "host-resources" && this.hostResourcesTransaction);
+    if (!this._visible || this._focus !== "form" || !surfaceMatches) return undefined;
     if (owner === "settings") return { owner, key: "settings" };
     const session = this.reviewSettingsSession;
     if (session === undefined) return undefined;
@@ -14958,6 +15682,8 @@ export class SidebarController {
         } else if (session?.screen !== undefined) {
           this.formError = undefined;
           session.screen.settle(undefined);
+        } else if (this.formKind === "host-resources" && this.hostResourcesTransaction) {
+          this.dismissHostResourcesPane();
         } else {
           this.returnToSettingsMenu();
         }
@@ -15168,7 +15894,10 @@ export class SidebarController {
     }
     if (this.consumeFormEscapeClaim(data)) return;
     if (this.consumeClaimedReturnChord(data)) return;
-    if (this.handleReservedToggle(data, () => { this.formKind = undefined; })) return;
+    if (this.handleReservedToggle(data, () => {
+      if (this.formKind === "host-resources" && this.hostResourcesTransaction) this.dismissHostResourcesPane();
+      else this.formKind = undefined;
+    })) return;
     // Back from the reader, the screen acts only once drawn again and never
     // on a key held from the reader.
     if (this.consumeNoticeReaderReturn(data, "review-settings")) return;
@@ -15191,7 +15920,8 @@ export class SidebarController {
       // Loading or between screens: only a fresh cancel leaves, discarding.
       if (fresh && cancel) {
         if (matchesKey(data, "escape")) this.formEscapeClaimed = true;
-        this.returnToSettingsMenu();
+        if (this.formKind === "host-resources" && this.hostResourcesTransaction) this.dismissHostResourcesPane();
+        else this.returnToSettingsMenu();
       }
       return;
     }
@@ -15242,6 +15972,9 @@ export class SidebarController {
     if (screen.disclosure !== undefined && !disclosureCancel && !save && !confirm
       && !this.reviewSettingsScreenDrawn(session, screen.id)) return;
     if ((save || confirm) && !this.reviewSettingsScreenDrawn(session, screen.id)) {
+      // Both the Host row and its picker require a written frame. Neither
+      // belongs to the settings editor, so don't show its refusal notice.
+      if (this.formKind === "host-resources") return;
       // No confirm or save from a frame the operator was not shown: it must be
       // the current view, completely drawn, and actually written by Main. A
       // new refusal takes the slot again (even over a restored disclosure),
@@ -15319,7 +16052,8 @@ export class SidebarController {
     this.reviewSettingsCandidate = undefined;
     this.reviewSettingsScreenDisplay = undefined;
     const session = this.reviewSettingsSession;
-    const header = " Review settings (local) ";
+    const hostResources = this.formKind === "host-resources" && this.hostResourcesTransaction;
+    const header = hostResources ? " Host resources " : " Review settings (local) ";
     if (session === undefined || visibleWidth(header) > cols) return this.renderTooSmall(cols, rows);
     const screen = session.screen;
     // Only a frame that draws the screen's choices clears these below.
@@ -15344,12 +16078,19 @@ export class SidebarController {
       this.noticeReader = undefined;
     }
     const readerKey = this.noticeReaderKey("review-settings");
-    const footerFor = (overflow: boolean): string[] | undefined => wrapHintLines([
-      `${this.toggleLabel} toggle`,
-      // A disclosure drawn without its list: name the key that answers No.
-      ...(overflow ? ["escape go back"] : []),
-      "nothing is saved until Save",
-    ], cols);
+    const footerFor = (overflow: boolean): string[] | undefined => wrapHintLines(
+      hostResources
+        ? this.hostResourcesPickerActive
+          ? ["esc back"]
+          : ["up/down scroll", "r refresh", "esc back"]
+        : [
+          `${this.toggleLabel} toggle`,
+          // A disclosure drawn without its list: name the key that answers No.
+          ...(overflow ? ["escape go back"] : []),
+          "nothing is saved until Save",
+        ],
+      cols,
+    );
     const footerLines = footerFor(false);
     if (footerLines === undefined) return this.renderTooSmall(cols, rows);
     let wholeLines = slot?.whole === true ? this.reviewSettingsWholeLines(slot, cols) : [];
@@ -15362,7 +16103,9 @@ export class SidebarController {
     // a pane column is the same column to the screen's own component (#714).
     let columnsPreserved = false;
     if (screen === undefined) {
-      body = [session.screenSequence === 0 ? "Loading local review settings..." : "Working..."];
+      body = [session.screenSequence === 0
+        ? hostResources ? "Loading host resources..." : "Loading local review settings..."
+        : "Working..."];
     } else {
       try {
         let rendered: readonly unknown[] | undefined;
@@ -16886,6 +17629,11 @@ export class SidebarController {
   }
 
   private escapeFromForm(): void {
+    if (this.formKind === "host-resources") {
+      this.formEscapeClaimed = true;
+      this.dismissHostResourcesPane();
+      return;
+    }
     if (this.formKind === "logging" && this.loggingUiState.kind === "level") {
       // Escape backs out of the level choices without discarding the draft;
       // a second Escape cancels the Logging editor itself.
@@ -19081,6 +19829,9 @@ export class SidebarController {
     this.themeDisplay = undefined;
     this.pendingThemeSave = undefined;
     this.settingsPaneReturn = false;
+    // A hidden resources pane retires its request just like any other form;
+    // no late sample may repaint after the pane becomes visible again.
+    if (this.formKind === "host-resources") this.abandonForm();
     // #653: a hidden pane holds no review-settings open; its unsaved draft is
     // discarded and every outstanding screen/edit settles as a cancel.
     if (this.formKind === "review-settings") this.formKind = undefined;

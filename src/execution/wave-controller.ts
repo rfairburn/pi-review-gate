@@ -277,6 +277,8 @@ export type WaveManifestTaskRuntimeStatus =
 /** Per-task state in the wave manifest. */
 export interface WaveManifestTask {
   taskId: string;
+  /** Last worker commit applied to the source, independent of later checkpoints. */
+  lastLandedCommitSha?: string;
   title: string;
   status: WaveWorkerLifecycleStatus | WaveManifestTaskRuntimeStatus;
   summary: string;
@@ -480,6 +482,7 @@ function buildManifest(
         error: tr.error,
         acceptedRef: tr.acceptedRef,
         acceptedCommitSha: tr.acceptedCommitSha,
+        ...(landingStatus === "landed" ? { lastLandedCommitSha: tr.acceptedCommitSha ?? capture.baseCommit } : {}),
         unreviewed: tr.unreviewed,
         reviewReport: tr.reviewReport,
         operationRecord: tr.operationRecord,

@@ -346,6 +346,12 @@ export interface ReviewSettingsRemoteTarget {
   readonly hostRunId: string;
   /** Display label only; the picker keys rows by identity, not by this text. */
   readonly label: string;
+  /**
+   * Optional negotiated identity used by read-only owner views such as Host
+   * resources. Review settings does not supply it; when present it keeps two
+   * observations of the same host/run from aliasing one another.
+   */
+  readonly fingerprint?: string | null;
 }
 
 /** The shared transaction's target switch (`PersistedReviewSettingsInput.targetControl`). */
@@ -376,6 +382,10 @@ export interface TargetedReviewSettingsInput {
   readonly ui: UiContext;
   /** The pane's lifetime (see `SidebarReviewSettingsHost.open`). */
   readonly signal: AbortSignal;
+  /** Local display label; defaults to Review settings' `Local`. */
+  readonly localLabel?: string;
+  /** Picker title; defaults to the Review settings host chooser title. */
+  readonly pickerTitle?: string;
   /**
    * The current eligible, connected remote targets, in display order. Read
    * fresh for every decision: a target this callback no longer lists can never
@@ -403,6 +413,7 @@ interface RemoteRoute {
   readonly kind: "remote";
   readonly hostId: string;
   readonly hostRunId: string;
+  readonly fingerprint?: string | null;
 }
 
 type TargetedRoute = { readonly kind: "local" } | RemoteRoute;
@@ -457,7 +468,11 @@ interface TargetedChoice {
  * start an opener nobody chose.
  */
 export async function runTargetedReviewSettings(input: TargetedReviewSettingsInput): Promise<void> {
-  let current: TargetedChoice = { route: { kind: "local" }, label: LOCAL_TARGET_LABEL, opener: input.openLocal };
+  let current: TargetedChoice = {
+    route: { kind: "local" },
+    label: input.localLabel ?? LOCAL_TARGET_LABEL,
+    opener: input.openLocal,
+  };
   while (!input.signal.aborted) {
     let accepted: TargetedRoute | undefined;
     const targetControl: ReviewSettingsTargetControl = {
@@ -504,7 +519,7 @@ async function chooseTarget(
   const choices = currentChoices(input);
   if (choices.length === 0) return undefined;
   const pickedKey = await listScreen(input.ui, host, {
-    title: "Review settings: host",
+    title: input.pickerTitle ?? "Review settings: host",
     rows: choices.map((choice) => ({ value: pickerKey(choice.route), label: choice.label })),
     initialValue: pickerKey(current.route),
   });
@@ -531,14 +546,19 @@ async function chooseTarget(
 /** LOCAL plus every currently listed remote route the caller can qualify. */
 function currentChoices(input: TargetedReviewSettingsInput): TargetedChoice[] {
   const choices: TargetedChoice[] = [
-    { route: { kind: "local" }, label: LOCAL_TARGET_LABEL, opener: input.openLocal },
+    { route: { kind: "local" }, label: input.localLabel ?? LOCAL_TARGET_LABEL, opener: input.openLocal },
   ];
   for (const target of listedTargets(input.remoteTargets)) {
     const opener = input.openRemote(target);
     // An unqualifiable route is not offered; the label never substitutes for it.
     if (typeof opener !== "function") continue;
     choices.push({
-      route: { kind: "remote", hostId: target.hostId, hostRunId: target.hostRunId },
+      route: {
+        kind: "remote",
+        hostId: target.hostId,
+        hostRunId: target.hostRunId,
+        ...(target.fingerprint === undefined ? {} : { fingerprint: target.fingerprint }),
+      },
       label: target.label,
       opener,
     });
@@ -554,17 +574,23 @@ function currentChoices(input: TargetedReviewSettingsInput): TargetedChoice[] {
 function requalify(input: TargetedReviewSettingsInput, route: TargetedRoute): TargetedChoice | undefined {
   if (route.kind === "local") {
     return typeof input.openLocal === "function"
-      ? { route, label: LOCAL_TARGET_LABEL, opener: input.openLocal }
+      ? { route, label: input.localLabel ?? LOCAL_TARGET_LABEL, opener: input.openLocal }
       : undefined;
   }
   const target = listedTargets(input.remoteTargets).find(
-    (candidate) => candidate.hostId === route.hostId && candidate.hostRunId === route.hostRunId,
+    (candidate) => candidate.hostId === route.hostId && candidate.hostRunId === route.hostRunId
+      && candidate.fingerprint === route.fingerprint,
   );
   if (target === undefined) return undefined;
   const opener = input.openRemote(target);
   if (typeof opener !== "function") return undefined;
   return {
-    route: { kind: "remote", hostId: target.hostId, hostRunId: target.hostRunId },
+    route: {
+      kind: "remote",
+      hostId: target.hostId,
+      hostRunId: target.hostRunId,
+      ...(target.fingerprint === undefined ? {} : { fingerprint: target.fingerprint }),
+    },
     label: target.label,
     opener,
   };
@@ -586,22 +612,38 @@ function listedTargets(read: () => readonly ReviewSettingsRemoteTarget[]): Revie
     const hostId = typeof record.hostId === "string" ? record.hostId : "";
     const hostRunId = typeof record.hostRunId === "string" ? record.hostRunId : "";
     const label = typeof record.label === "string" ? record.label : "";
-    if (hostId.length === 0 || hostRunId.length === 0 || label.trim().length === 0) continue;
-    const key = pickerKey({ kind: "remote", hostId, hostRunId });
+    const fingerprint = record.fingerprint;
+    if (hostId.length === 0 || hostRunId.length === 0 || label.trim().length === 0
+      || (fingerprint !== undefined && fingerprint !== null && typeof fingerprint !== "string")) continue;
+    const key = pickerKey({
+      kind: "remote",
+      hostId,
+      hostRunId,
+      ...(fingerprint === undefined ? {} : { fingerprint: fingerprint as string | null }),
+    });
     if (seen.has(key)) continue;
     seen.add(key);
-    targets.push({ hostId, hostRunId, label });
+    targets.push({
+      hostId,
+      hostRunId,
+      label,
+      ...(fingerprint === undefined ? {} : { fingerprint: fingerprint as string | null }),
+    });
   }
   return targets;
 }
 
 /** The stable picker key of one route: JSON identity, never a label or a row id. */
 function pickerKey(route: TargetedRoute): string {
-  return route.kind === "local" ? LOCAL_TARGET_KEY : JSON.stringify(["remote", route.hostId, route.hostRunId]);
+  if (route.kind === "local") return LOCAL_TARGET_KEY;
+  return route.fingerprint === undefined
+    ? JSON.stringify(["remote", route.hostId, route.hostRunId])
+    : JSON.stringify(["remote", route.hostId, route.hostRunId, route.fingerprint]);
 }
 
 /** Route identity, which is all a same-target no-op may compare. */
 function sameRoute(left: TargetedRoute, right: TargetedRoute): boolean {
   if (left.kind === "local" || right.kind === "local") return left.kind === right.kind;
-  return left.hostId === right.hostId && left.hostRunId === right.hostRunId;
+  return left.hostId === right.hostId && left.hostRunId === right.hostRunId
+    && left.fingerprint === right.fingerprint;
 }

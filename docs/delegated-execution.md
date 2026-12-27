@@ -177,6 +177,34 @@ per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch
   Arming watch after watch on a cadence is ordinary supervision of long-running
   work, not something the guidance discourages.
 
+### Worker-to-parent messages
+
+**Worker messages** (`execution.workerMessages`, default **On**) is a user-only
+`/review-settings` → **Subtasks** toggle. It is read for each new launch, including
+additions and continuations (`SubtasksAdd` and `SubtasksContinue`); already-running
+workers are unaffected. There is no `SubtasksStart` flag.
+
+When enabled, an `execute`, `research`, or `inplace` worker can use the plain
+`SubtasksSend({message})` tool. It sends only to that worker's own parent and is
+automatically attributed to the sending task. Workers cannot message one another.
+Each message may contain up to 8 KiB (8,192 UTF-8 bytes). If it is too long,
+the tool asks the worker to shorten it before sending again. The parent receives
+separate batches when adding a formatted message would exceed 56 KiB, leaving
+room for the header and transport framing.
+For example, during 14 running tasks, one worker can report a shared logging
+interface change; the parent decides which tasks need a steer.
+
+Findings, questions, and responses are advisory. The parent chooses the affected
+tasks and relays instructions through authoritative `SubtasksSteer`. Workers continue
+independent work and report unresolved blockers; silence is not approval.
+
+When messaging is enabled, a message wakes a quiet parent. Brief compact batching is
+independent of `SubtasksWatch`. `SubtasksInspect` is unchanged, and there is no
+worker-message inbox or inbox polling. Each send is one best-effort attempt with
+truthful transport status; no retry is made. If a worker or host lacks
+support, the task still starts normally and the parent is informed which lack the
+capability.
+
 ### Live pattern watches
 
 `SubtasksWatch` listens from the moment you arm it. It never searches old
@@ -1423,6 +1451,17 @@ conflict. The notification is sent once the session can receive it and its
 subtask tools are ready. If the session closes first, the next restore sends it.
 Later restores of the paused task do not repeat it, and a task that restore
 queues again sends nothing.
+
+For an interrupted execute follow-up, `SubtasksContinue` resumes the worker's
+work but compares its reviewed changes with what last landed. A newer
+checkpoint is not proof of landing. If review was interrupted, an earlier
+acceptance does not cover the new checkpoint. Repeat the unfinished instructions
+and check the resulting landing or conflicts.
+
+If Tools only review or snapshot-failure fallback requires saved tool observations
+and the first turn crashed before saving them, Continue refuses before queuing
+work, even with a retry checkpoint or `inPlace: true`. Inspect the retained
+files before using `SubtasksForceMerge`: that salvages work without review.
 
 An attention notice also wakes the orchestrator in both modes. It reports a
 task that is still running but cannot settle for a verified reason. Today, the

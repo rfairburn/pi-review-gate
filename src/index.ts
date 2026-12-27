@@ -70,6 +70,7 @@ import { createPrimaryEvidenceSettings, sendPrimaryEvidenceWarning } from "./act
 import { sendNonGitWorkspaceWarning } from "./activation/non-git-workspace";
 import { capturePrimaryOperationBoundary, markBlockedPrimaryOperation, latchPrimarySnapshotFallback, primaryEvidencePolicy, retainPrimaryToolAfter, settlePrimaryOperationBoundary, toolReviewBaseline } from "./review-evidence";
 import { registerApplyPatchTool } from "./apply-patch/tool";
+import { parseWorkerMessage, WORKER_MESSAGE_DESCRIPTION, WORKER_MESSAGE_SCHEMA, WORKER_MESSAGE_SUBMITTED, WORKER_MESSAGE_TOOL_NAME } from "./execution/worker-message";
 import { registerGitReadTool, type GitReadHost } from "./git-read/tool";
 import { WebToolManager, type PiWebHost } from "./web/tools";
 import { DeferredToolManager, isDeferredToolHost } from "./deferred-tools";
@@ -355,6 +356,18 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     }
     const serializedToolCatalog = process.env[EXECUTOR_TOOL_CATALOG_ENV];
     const executorToolCatalog = executorBootstrapToolCatalog(serializedToolCatalog);
+    if (executorToolCatalog?.allowedToolCatalog.includes(WORKER_MESSAGE_TOOL_NAME) && canRegisterBackgroundShell(pi)) {
+      pi.registerTool({
+        name: WORKER_MESSAGE_TOOL_NAME,
+        label: "Message parent",
+        description: WORKER_MESSAGE_DESCRIPTION,
+        parameters: WORKER_MESSAGE_SCHEMA,
+        execute: async (_id: string, args: unknown) => ({
+          content: [{ type: "text", text: WORKER_MESSAGE_SUBMITTED }],
+          details: { message: parseWorkerMessage(args) },
+        }),
+      });
+    }
     registerHook(pi, "session_start", async (...args) => {
       nativeToolPreflight.reset();
       const context = extractContext(args);

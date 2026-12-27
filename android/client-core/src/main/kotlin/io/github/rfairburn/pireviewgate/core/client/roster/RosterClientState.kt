@@ -1,6 +1,7 @@
 package io.github.rfairburn.pireviewgate.core.client.roster
 
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
+import io.github.rfairburn.pireviewgate.core.protocol.roster.HostObservation
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWire
 
@@ -116,6 +117,8 @@ public data class RosterProjection(
      * [nativeCliTargets] and never travels on the wire.
      */
     public val nativeCatalogScope: NativeCatalogScope? = null,
+    /** Host facts from this complete snapshot; null when none was reported or current. */
+    public val hostObservation: HostObservation? = null,
 ) {
     public companion object {
         /** The state before any hello: nothing observed, and honestly so. */
@@ -287,6 +290,8 @@ public data class RosterClientState(
     public val armedCloseConfirmationRows: List<String>,
     /** The SEPARATE native host-caption attempt scalar, never shared with Pi rename. */
     public val nativeRenameSequence: Long = 0L,
+    /** Negotiated compatibility minor, including flags carried beside named capabilities. */
+    public val minor: Long? = null,
 ) {
     /** True only when this owner acknowledged the optional Close exchange. */
     public val supportsClose: Boolean get() = capabilities.contains(RosterWire.CLOSE_CAPABILITY)
@@ -371,4 +376,8 @@ public data class RosterClientState(
      * without the field is offered no recovery.
      */
     public val supportsRecover: Boolean get() = capabilities.contains(RosterWire.RECOVER_CAPABILITY)
+
+    /** True only when this owner acknowledged the host-observation lane. */
+    public val supportsHostObservation: Boolean
+        get() = capabilities.contains(RosterWire.HOST_OBSERVATION_CAPABILITY)
 }

@@ -52,6 +52,7 @@ class ClientProjection {
                         SessionUiState(connection.hostId, connection.label, run, !current, revision, metadata,
                             backendReported = observed.backendReported)
                     },
+                    hostObservation = projection.hostObservation,
                 )
             }
             fun state(phase: HostConnectionPhase) = when (phase) {
@@ -76,10 +77,13 @@ class ClientProjection {
                     HostConnectionPhase.ERROR -> HostConnectionState.ERROR
                 },
                 roster = snapshot,
-                // No acknowledged minor is published by the portable lane. Preserve unknown.
                 capabilities = HostCapabilities(
                     negotiated = roster != null && roster.phase != RosterClientPhase.AWAITING_ACK &&
                         roster.phase != RosterClientPhase.FAILED && roster.phase != RosterClientPhase.DETACHED,
+                    minor = roster?.takeIf {
+                        it.phase != RosterClientPhase.AWAITING_ACK && it.phase != RosterClientPhase.FAILED &&
+                            it.phase != RosterClientPhase.DETACHED
+                    }?.minor,
                     close = capability(roster, roster?.supportsClose),
                     create = capability(roster, roster?.supportsCreate),
                     saved = capability(roster, roster?.supportsSaved),
@@ -91,6 +95,7 @@ class ClientProjection {
                     createWorkspace = capability(roster, roster?.supportsCreateWorkspace),
                     cloneWorkspace = capability(roster, roster?.supportsCloneWorkspace),
                     recover = capability(roster, roster?.supportsRecover),
+                    hostObservation = capability(roster, roster?.supportsHostObservation),
                 ),
                 // A catalog is offered only with the CURRENT snapshot it committed
                 // with. Retained/STALE rows never carry a selectable provider.

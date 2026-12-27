@@ -47,6 +47,9 @@ told.
   inspect, steer, continue, watch, interrupt, force-merge, mark-clean) in isolated
   worktrees with independent landing, conflict gates, bounded retry, and failover
   ([Delegated execution](docs/delegated-execution.md)).
+- **Worker-to-parent messages** — workers can report findings or ask questions
+  mid-run. Only the parent can relay instructions to other workers
+  ([Worker-to-parent messages](docs/delegated-execution.md#worker-to-parent-messages)).
 - **Native web tools** — `WebSearch` (API-key-free DDGS), `WebFetch` (indexed
   HTML/PDF reading), `BrowserExtract` (single-page rendered fallback), and a
   bounded Pi-native semantic browser (`BrowserOpen`, `BrowserNavigate`,
@@ -88,6 +91,9 @@ told.
   access and starts the session at the checkout root. Unsupported requests fail
   without switching hosts or workspace modes. See
   [Starting and owning sessions](docs/session-host-alpha.md#starting-and-owning-sessions).
+- **[Host resources](docs/session-host-alpha.md#host-resources)** — check CPU usage,
+  free memory and disk space before choosing where to run a session. Open
+  **Settings → Host resources** on desktop or the host's **Actions** menu on Android.
 - **[Host synchronization and relay](docs/session-host-alpha.md#bidirectional-connections-and-relay)** — two hosts can share one
   connection after approving access in each direction. A participating host can
   also relay sessions between authorized peers, one hop only. All three Network

@@ -226,6 +226,8 @@ async function harness(scope: OwnedScope, label: string, options: HarnessOptions
       ...(options.research ? { researcher: { adapter: "codex-cli", command: researcher, execution: {} } } : {}),
     },
     execution: {
+      // Keep the binary adapter's launch advisory out of interrupt feedback.
+      workerMessages: false,
       maxWorkers: maxConcurrent,
       workerResources: {
         default: { selection: { source: "external", id: "fake" }, maxConcurrent },

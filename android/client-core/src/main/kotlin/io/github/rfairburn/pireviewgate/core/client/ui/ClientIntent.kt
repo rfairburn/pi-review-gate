@@ -94,6 +94,15 @@ public sealed interface ClientIntent {
      */
     public data object LeaveTerminal : ClientIntent
 
+    /** Open the host-resources screen for one local or remote host. */
+    public data class ShowHostResources(public val hostId: HostId) : ClientIntent
+
+    /** Request one fresh host observation; this never starts polling. */
+    public data class RefreshHostResources(public val hostId: HostId) : ClientIntent
+
+    /** Leave host resources and restore the view that opened it. */
+    public data class DismissHostResources(public val hostId: HostId) : ClientIntent
+
     /** Open the cross-host quick switcher sheet. */
     public data object ShowQuickSwitcher : ClientIntent
 

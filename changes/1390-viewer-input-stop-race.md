@@ -1,0 +1,1 @@
+- Stop a viewer input test racing the Windows stop grace period.

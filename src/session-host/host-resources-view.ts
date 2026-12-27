@@ -25,7 +25,7 @@ export function formatHostResourceBytes(value: number | undefined): string {
 export function formatHostResourceCpu(value: number | undefined): string {
   if (value === undefined || typeof value !== "number" || !Number.isFinite(value)
     || value < 0 || value > 100) return "unavailable";
-  return `${value}%`;
+  return `${value.toFixed(1).replace(/\.0$/, "")}%`;
 }
 
 /**

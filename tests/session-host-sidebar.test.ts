@@ -5237,7 +5237,7 @@ const REFRESHED_HOST_RESOURCES = {
   arch: "x64",
   resources: {
     freeMemoryBytes: 4 * 1024 ** 3,
-    cpuUsagePercent: 37.5,
+    cpuUsagePercent: (300 / 650) * 100,
     volumes: [
       { mount: "/", freeBytes: 256 * 1024 ** 2 },
       { mount: "/mnt/data", freeBytes: 2 * 1024 ** 3 },
@@ -5293,7 +5293,7 @@ test("local Host resources opens, refreshes, and dismisses without roster metric
   assert.notEqual(refreshed.requestId, opened.requestId);
   assert.equal(harness.controller.completeHostResourcesRefresh(refreshed.requestId, REFRESHED_HOST_RESOURCES), true);
   const second = hostResourcesText(harness.controller);
-  assert.match(second, /CPU usage: 37.5%/);
+  assert.match(second, /CPU usage: 46\.2%/);
   assert.match(second, /Free RAM: 4 GiB/);
   assert.match(second, /\/: 256 MiB free/);
   assert.match(second, /\/mnt\/data: 2 GiB free/);
@@ -5637,7 +5637,7 @@ test("remote Host resources keeps exact refresh fences and returns to Settings",
     hosts: [{ ...host, hostObservation: REFRESHED_HOST_RESOURCES }],
   });
   assert.equal(harness.controller.completeHostResourcesRefresh(refreshed.requestId, REFRESHED_HOST_RESOURCES), true);
-  assert.match(resourceFormLines(harness).join("\n"), /CPU usage: 37.5%/);
+  assert.match(resourceFormLines(harness).join("\n"), /CPU usage: 46\.2%/);
 
   // A disconnect/reconnect to identical DTO values is still a new target
   // lifetime; the old request can never become valid again by returning to A.

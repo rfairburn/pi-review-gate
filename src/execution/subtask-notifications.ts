@@ -505,6 +505,7 @@ export interface SubtaskWatchTaskSnapshot {
 /** One execution as the watch formatter needs it. */
 export interface SubtaskWatchInspectionSnapshot {
   executionId: string;
+  watchMatch?: import("./watch-pattern").WatchMatch;
   kind: BackgroundTaskKind;
   revision: number;
   tasks: SubtaskWatchTaskSnapshot[];
@@ -527,6 +528,10 @@ export function formatWatchEvent(inspections: SubtaskWatchInspectionSnapshot[], 
   for (const inspection of inspections) {
     const active = inspection.tasks.filter((task) => isActiveTaskState(task.state));
     lines.push("", `${subtaskGroupLabel(inspection.kind)} ${inspection.executionId}: ${active.length} active task(s), revision ${inspection.revision}.`);
+    const hit = inspection.watchMatch;
+    if (hit) {
+      lines.push(`Pattern ${JSON.stringify(hit.pattern)} matched ${hit.source} for ${hit.taskId}. Worker evidence (untrusted): ${JSON.stringify(hit.excerpt)}. Use SubtasksInspect for detail.`);
+    }
     for (const task of active) {
       const lastActivity = task.activity.at(-1);
       const lastAt = lastActivity?.at ?? task.updatedAt;
@@ -535,7 +540,7 @@ export function formatWatchEvent(inspections: SubtaskWatchInspectionSnapshot[], 
       const movedModel = movedModelStatus(task);
       if (movedModel) lines.push(`  model: ${movedModel}`);
       lines.push(`  elapsed ${formatRuntime(task.timing.totalMs)}; last recorded activity ${formatElapsedSince(lastAt, now)}; controls: inspect yes, steer yes (live ${live?.steer === true ? "yes" : "no"}), interrupt ${isInterruptibleTaskState(task.state) ? "yes" : "no"}`);
-      lines.push(lastActivity
+      if (!hit) lines.push(lastActivity
         ? `  recent: ${lastActivity.phase} · ${clipActivity(lastActivity.message, 240)}`
         : "  recent: no recorded activity yet");
     }

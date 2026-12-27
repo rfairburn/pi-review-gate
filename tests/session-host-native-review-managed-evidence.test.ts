@@ -46,6 +46,7 @@ function tracked(): { lost: () => void; readonly value: boolean } {
 
 /** A schema-typed sample value for one JSON-schema property. */
 function sample(schema: Record<string, unknown>): unknown {
+  if (Array.isArray(schema.oneOf)) return sample(schema.oneOf[0] as Record<string, unknown>);
   if (Array.isArray(schema.enum)) return schema.enum[0];
   switch (schema.type) {
     case "string": return "x";
@@ -100,6 +101,14 @@ test("#961: each managed tool's input projection keeps exactly its canonical sch
     assert.equal(flag.value, false, `${tool}: every canonical field is projected`);
     assert.deepEqual(projected, input, `${tool}: nothing else is added or dropped`);
   }
+  const watchInput = {
+    executionId: "exec-watch",
+    wake_on: { match: ["ENOSPC", "out of memory"], sources: ["tool_result"] },
+  };
+  const watchFlag = tracked();
+  assert.deepEqual(projectClaudeManagedToolInput("SubtasksWatch", watchInput, watchFlag.lost), watchInput);
+  assert.equal(watchFlag.value, false, "the watch pattern and source filters remain managed evidence");
+
   // A parameterless tool may be called with no argument object at all.
   for (const tool of ["SubtasksMarkClean", "SessionHosts", "SessionPeers"]) {
     const flag = tracked();

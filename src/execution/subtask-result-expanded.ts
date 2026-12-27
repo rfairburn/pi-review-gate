@@ -1436,14 +1436,42 @@ function renderForceMerge(lines: LineBuilder, details: Record<string, any>, args
 // ---------------------------------------------------------------------------
 
 function renderWatch(lines: LineBuilder, details: Record<string, any>, args: Record<string, any> | undefined): void {
+  const afterMs = typeof details.afterMs === "number" && Number.isFinite(details.afterMs) && details.afterMs > 0 ? details.afterMs : undefined;
+  const wake = isRecord(args?.wake_on) ? args.wake_on : undefined;
   lines.heading(`SubtasksWatch · ${stringOr(details.executionId, "?")}`);
-  lines.add(`Requested checkpoint: after ${durationWords(count(details.afterMs))}${typeof args?.after === "string" ? ` (requested as "${args.after}")` : ""}`);
+  if (afterMs !== undefined) {
+    lines.add(`Requested checkpoint: after ${durationWords(afterMs)}${typeof args?.after === "string" ? ` (requested as "${args.after}")` : ""}`);
+  }
+  if (wake) renderWatchRules(lines, wake);
+  if (afterMs === undefined && !wake) lines.add("Requested checkpoint: not established by this record", "muted");
   lines.add("Watch: armed");
   lines.add("Kind: one-shot notification");
   lines.add("Task completion/failure notifications: independent of this watch", "muted");
   if (typeof details.armedAt === "string") lines.add(`Armed at: ${details.armedAt}`, "muted");
   if (typeof details.dueAt === "string") lines.add(`Due at: ${details.dueAt}`, "muted");
   lines.add(`Replaced the prior watch for this execution: ${details.replaced === true ? "yes" : "no"}`);
+}
+
+function renderWatchRules(lines: LineBuilder, wake: Record<string, any>): void {
+  lines.add("Requested event watch:");
+  const match = wake.match;
+  if (typeof match === "string") {
+    lines.addPreserved(`  match: ${displayRecord(match)}`);
+  } else if (Array.isArray(match)) {
+    lines.add("  match:");
+    for (const pattern of match) {
+      if (typeof pattern === "string") lines.addPreserved(`    - ${displayRecord(pattern)}`);
+      else lines.add("    - (no readable pattern)", "muted");
+    }
+  } else {
+    lines.add("  match: (no readable pattern)", "muted");
+  }
+  if (Array.isArray(wake.sources)) {
+    const sources = wake.sources.map((source) => typeof source === "string" ? displayRecord(source) : "(unreadable)").join(", ");
+    lines.add(`  sources: ${sources || "(unreadable)"}`);
+  } else {
+    lines.add("  sources: all (tool_call, tool_result, message)", "muted");
+  }
 }
 
 function renderMarkClean(lines: LineBuilder, details: Record<string, any>): void {
@@ -1523,7 +1551,7 @@ const REFUSED_CALL_FIELDS: Record<string, readonly string[]> = {
   SubtasksStart: ["kind", "workspace", "tasks"],
   SubtasksAdd: ["executionId", "tasks"],
   SubtasksInspect: ["executionId", "taskId", "offset", "lines", "evidence"],
-  SubtasksWatch: ["executionId", "after"],
+  SubtasksWatch: ["executionId", "after", "wake_on"],
   SubtasksContinue: ["executionId", "taskId", "bundle", "instructions", "instructionId", "inPlace"],
   SubtasksSteer: ["executionId", "taskId", "taskIds", "all", "instructions", "instructionId", "interrupt"],
   SubtasksInterrupt: ["executionId", "taskId", "interruptMode", "instructionId"],
@@ -1546,6 +1574,9 @@ const REFUSED_CALL_EVIDENCE_FIELDS: readonly string[] = [
 const REFUSED_CALL_BUNDLE_FIELDS: readonly string[] = [
   "version", "operationId", "waveId", "taskId", "waveRoot", "expectedRevision",
 ];
+
+/** The live-event fields registered for SubtasksWatch.wake_on. */
+const REFUSED_CALL_WATCH_FIELDS: readonly string[] = ["match", "sources"];
 
 /**
  * #661: the one display encoding for the refused-call view. A refused call's
@@ -1635,12 +1666,12 @@ function renderRefusedCallFields(
       }
       continue;
     }
-    if ((key === "evidence" || key === "bundle") && isRecord(value)) {
+    if ((key === "evidence" || key === "bundle" || key === "wake_on") && isRecord(value)) {
       lines.add(`${indent}${key}:`);
       renderRefusedCallFields(
         lines,
         value,
-        key === "evidence" ? REFUSED_CALL_EVIDENCE_FIELDS : REFUSED_CALL_BUNDLE_FIELDS,
+        key === "evidence" ? REFUSED_CALL_EVIDENCE_FIELDS : key === "bundle" ? REFUSED_CALL_BUNDLE_FIELDS : REFUSED_CALL_WATCH_FIELDS,
         `${indent}  `,
       );
       continue;

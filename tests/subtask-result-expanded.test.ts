@@ -599,6 +599,46 @@ test("all nine Subtasks* operations produce envelopes that render through the ex
   }
 });
 
+test("SubtasksWatch expanded cards show pattern-only and combined triggers", () => {
+  const pattern = envelope("SubtasksWatch armed", {
+    action: "watch",
+    executionId: "exec-live-expanded-card",
+    armedAt: "2026-01-01T00:00:00.000Z",
+    replaced: false,
+  });
+  const patternText = joined(pattern, { expanded: true }, 400, {
+    args: {
+      executionId: "exec-live-expanded-card",
+      wake_on: { match: ["ENOSPC", "npm run test:run"], sources: ["tool_result"] },
+    },
+  });
+  assert.match(patternText, /Requested event watch:/);
+  assert.match(patternText, /match:/);
+  assert.match(patternText, /ENOSPC/);
+  assert.match(patternText, /npm run test:run/);
+  assert.match(patternText, /sources: tool_result/);
+  assert.doesNotMatch(patternText, /Requested checkpoint: after/);
+
+  const combined = envelope("SubtasksWatch armed", {
+    action: "watch",
+    executionId: "exec-live-expanded-card",
+    afterMs: 900_000,
+    armedAt: "2026-01-01T00:00:00.000Z",
+    replaced: false,
+  });
+  const combinedText = joined(combined, { expanded: true }, 400, {
+    args: {
+      executionId: "exec-live-expanded-card",
+      after: "15m",
+      wake_on: { match: "EBUSY", sources: ["tool_call", "message"] },
+    },
+  });
+  assert.match(combinedText, /Requested checkpoint: after 15 minutes/);
+  assert.match(combinedText, /Requested event watch:/);
+  assert.match(combinedText, /EBUSY/);
+  assert.match(combinedText, /sources: tool_call, message/);
+});
+
 // ---------------------------------------------------------------------------
 // Error results: diagnostics, recovery, and scoped evidence failures
 // ---------------------------------------------------------------------------

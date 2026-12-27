@@ -167,7 +167,7 @@ export function normalizeRules(raw: any): WakeRules {
 // every pattern degrades to the literal test — degraded matching beats a
 // module-load crash.
 
-type Re2Matcher = { test(s: string): boolean };
+type Re2Matcher = { test(s: string): boolean; exec(s: string): { index: number } | null };
 type Re2Constructor = new (pattern: string, flags?: string) => Re2Matcher;
 let RE2: Re2Constructor | null = null;
 try {
@@ -191,12 +191,42 @@ export function compileMatcher(pattern: string): (line: string) => boolean {
   return compiled.test;
 }
 
-function compilePattern(pattern: string): CompiledPattern {
+function compilePattern(pattern: string): CompiledPattern & { indexOf(line: string): number } {
+  const needle = pattern.toLowerCase();
+  const literalIndex = (line: string): number => {
+    const folded = line.toLowerCase();
+    const index = folded.indexOf(needle);
+    if (index < 0 || folded.length === line.length) return index;
+    // A lowercase mapping can expand (İ → i + combining dot). Translate
+    // the match back to the original UTF-16 string before slicing evidence.
+    let original = 0;
+    let consumed = 0;
+    for (const character of line) {
+      consumed += character.toLowerCase().length;
+      if (consumed > index) break;
+      original += character.length;
+    }
+    return original;
+  };
   if (RE2) {
     try {
       const re = new RE2(pattern, "iu");
       return {
         pattern,
+        indexOf(line) {
+          try {
+            const hit = re.exec(line);
+            if (!hit) return -1;
+            // re2-wasm reports code points; JS slice uses UTF-16 offsets.
+            let offset = 0;
+            for (let i = 0; i < hit.index && offset < line.length; i++) {
+              offset += line.codePointAt(offset)! > 0xffff ? 2 : 1;
+            }
+            return offset;
+          } catch {
+            return literalIndex(line);
+          }
+        },
         test: (line) => {
           // A construct-time-valid pattern can still fail at match time (e.g.
           // unpaired surrogates in the candidate). Fall back to the literal
@@ -209,11 +239,11 @@ function compilePattern(pattern: string): CompiledPattern {
         },
       };
     } catch {
-      return { pattern, test: (line) => literalTest(pattern, line) };
+      return { pattern, indexOf: literalIndex, test: (line) => literalTest(pattern, line) };
     }
   }
   // re2-wasm unavailable: every pattern takes the bounded literal fallback.
-  return { pattern, test: (line) => literalTest(pattern, line) };
+  return { pattern, indexOf: literalIndex, test: (line) => literalTest(pattern, line) };
 }
 
 /** Bounded, linear, dependency-free fallback. */
@@ -231,7 +261,9 @@ export interface JobMatchers {
   match(line: string): string | null;
 }
 
-export function compileMatchers(patterns: readonly string[]): JobMatchers {
+export function compileMatchers(patterns: readonly string[]): JobMatchers & {
+  locate(line: string): { pattern: string; index: number } | undefined;
+} {
   // Belt-and-braces: normalizeRules already caps count and length.
   const capped = patterns
     .slice(0, MAX_WAKE_PATTERNS)
@@ -239,6 +271,14 @@ export function compileMatchers(patterns: readonly string[]): JobMatchers {
   const compiled = capped.map(compilePattern);
   return {
     patterns: capped,
+    locate(line) {
+      const bounded = line.slice(0, MAX_MATCH_LINE_CHARS);
+      for (const c of compiled) {
+        const index = c.indexOf(bounded);
+        if (index >= 0) return { pattern: c.pattern, index };
+      }
+      return undefined;
+    },
     match(line: string): string | null {
       // Candidate cap: matching cost is bounded no matter how long the line
       // is. Trade-off, documented: anchors like `$` and any content past the

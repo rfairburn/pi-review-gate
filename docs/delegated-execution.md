@@ -170,11 +170,57 @@ per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch
 - `SubtasksWatch` optionally arms a future checkpoint for an active execution.
   It returns immediately, replaces any prior watch for that execution, and wakes
   once with active-task state, timing, recent activity, executor identity, and
-  available controls if work is still active at the deadline. An earlier
+  available controls if work is still active at the deadline. You can also
+  [watch new worker events](#live-pattern-watches) with or without a deadline. An earlier
   completion, failure, conflict, or recovery notification cancels the watch, and
   it fires at most once, so rearm it whenever another check would be useful.
   Arming watch after watch on a cadence is ordinary supervision of long-running
   work, not something the guidance discourages.
+
+### Live pattern watches
+
+`SubtasksWatch` listens from the moment you arm it. It never searches old
+activity or reopens artifacts. Use `SubtasksInspect` for past evidence.
+
+```js
+SubtasksWatch({ executionId, wake_on: { match: ["EBUSY", "ENOSPC"] } })
+SubtasksWatch({ executionId, after: "15m", wake_on: {
+  match: "npm run test:run", sources: ["tool_call"]
+} })
+```
+
+The first example watches all workers in the execution. The second wakes
+when a worker calls the test command or after 15 minutes, whichever comes
+first. A message mentioning the command won't trigger it. Supply `after`
+(1 second through 7 days), `wake_on.match`, or both. `wake_on.sources`
+defaults to all three: `tool_call` (tool name and arguments), `tool_result`
+(incoming recorded output, not just the activity preview), and `message`
+(worker-authored text). A match identifies the task, source, and pattern
+and quotes up to 400 characters of redacted evidence.
+
+Use one pattern or up to 16, each up to 512 characters. As with `ShellStart`,
+matching is case-insensitive and uses RE2, falling back to literal substring
+matching for unsupported expressions or when RE2 isn't available. Matching
+uses redacted fields line by line. Lines longer than 8,192 characters use
+overlapping windows (512 characters of overlap); anchors apply to each window,
+and a regex spanning windows, fields, lines, or events may not match.
+
+This is an event stream, not a pipe to a command's stdout. Pi RPC reports
+`tool_execution_start` and `tool_execution_end`, plus completed assistant
+messages. Claude reports assistant text and `tool_use` blocks and returns
+`tool_result` blocks in user envelopes. Codex app-server reports item starts
+and completions, including aggregated command output and completed agent
+messages. A match inside a command's result can only wake you when that
+result arrives, not while the command is still producing output. Provider
+truncation still applies. Reasoning and transport progress aren't messages.
+
+Each execution has one watch. A new watch replaces it, including a pending
+notification. Pattern wakes are at least 15 seconds apart per execution:
+if you rearm immediately, the first match still wins but its notification
+waits out the interval. An actionable lifecycle notification cancels even
+a waiting match. Time-only checkpoints keep their usual timing.
+
+### Subtask commands
 
 User analogs are available as `/subtasks` and the `/subtask-*` commands for inspect,
 add, steer, interrupt, force-merge, and mark-clean. The commands that accept explicit

@@ -1093,6 +1093,7 @@ export function renderBgShellCollapsed(
 
 interface WatchExecutionView {
   executionId?: unknown;
+  watchMatch?: unknown;
   kind?: unknown;
   revision?: unknown;
   tasks?: Array<Record<string, unknown>>;
@@ -1149,6 +1150,13 @@ export function renderSubtaskWatchCollapsed(
       const active = tasks.filter((task) => isActiveWatchState(task.state as string));
       const id = typeof execution.executionId === "string" ? execution.executionId : "[unknown]";
       lines.push(rendererTheme.fg("muted", `· ${visibleTerminalText(id)}: ${active.length} active task(s)`));
+      const hit = execution.watchMatch;
+      if (isRecord(hit) && typeof hit.taskId === "string" && typeof hit.source === "string"
+        && typeof hit.pattern === "string" && typeof hit.excerpt === "string") {
+        lines.push(rendererTheme.fg("customMessageText", visibleTerminalText(
+          `  ${hit.taskId} · ${hit.source} matched ${JSON.stringify(hit.pattern)}: ${hit.excerpt}`,
+        )));
+      }
     }
     return lines.flatMap((line) => wrapLines(line, width));
   });

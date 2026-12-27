@@ -156,7 +156,8 @@ told.
   ([Delegated execution](docs/delegated-execution.md#conflicts-and-gates)).
 - **Keep the foreground responsive.** Completions, failures, and conflicts are delivered
   proactively, and `SubtasksWatch` arms an explicit checkpoint that fires at most once —
-  rearm it whenever another look would be useful. Prefer a background shell/task with its
+  rearm it whenever another look would be useful. Watch for a [new worker event or a deadline](docs/delegated-execution.md#live-pattern-watches).
+  Prefer a background shell/task with its
   completion signal or a watch checkpoint over a foreground `sleep 300` or another long
   blocking loop that stops interaction and other useful work; periodic status checks and
   background monitoring are ordinary supervision, never a reason to correct a worker.

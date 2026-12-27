@@ -126,6 +126,11 @@ const list = (item: Selector): Selector => (value, lost) => {
   });
 };
 
+/** A single text value or a bounded list of text values (watch match rules). */
+const textOrList: Selector = (value, lost) => typeof value === "string"
+  ? text(value, lost)
+  : list(text)(value, lost);
+
 /**
  * Exactly the listed fields; any other own field is omitted and marks the
  * projection incomplete (managed schemas are closed, so an extra field is
@@ -193,7 +198,11 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
       find: text, index: integer, limit: integer, cursor: text, callId: text, filter: text, entryId: text, chunkIndex: integer,
     }),
   },
-  SubtasksWatch: { executionId: text, after: text },
+  SubtasksWatch: {
+    executionId: text,
+    after: text,
+    wake_on: object({ match: textOrList, sources: list(text) }),
+  },
   SubtasksContinue: {
     ...ids, ...instruction, inPlace: boolean,
     bundle: object({

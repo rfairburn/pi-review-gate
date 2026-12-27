@@ -25,6 +25,7 @@ import { writeExecutorArtifacts } from "../artifacts";
 import type { ExecutorAdapter, ExecutorInteractionAcknowledgement, ExecutorRequest, ExecutorTurn } from "../types";
 import { createExecutorToolCatalog, rejectPreCutoverRequestFields } from "../tool-catalog";
 import { isRecord } from "../../record-guard";
+import { currentWatchObserver, type WatchObserver } from "../watch-events";
 
 const dynamicImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<typeof import("@anthropic-ai/claude-agent-sdk")>;
 
@@ -164,6 +165,7 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
   }
 
   async run(request: ExecutorRequest): Promise<ExecutorTurn> {
+    const observe = currentWatchObserver();
     rejectPreCutoverRequestFields(request);
     const readOnly = request.workspaceAccess === "read-only";
     const toolCatalog = request.executorToolCatalog
@@ -403,6 +405,7 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
             parser.push(line);
             activity.push(line);
             observeClaudeToolActivity(message, request.onToolObservation, toolUses, nativeBackground);
+            observeClaudeWatchEvent(message, observe);
             if (typeof message.session_id === "string") effectiveSessionId = message.session_id;
             if (message.type === "system" && message.subtype === "background_tasks_changed") {
               // REPLACE semantics: swap the live set for this payload. A payload
@@ -956,6 +959,35 @@ function observeClaudeToolActivity(
       });
       if (id) toolUses.delete(id);
     }
+  }
+}
+
+export function observeClaudeWatchEvent(message: SDKMessage, observe: WatchObserver | undefined): void {
+  if (!observe?.armed()) return;
+  const value = message as unknown as Record<string, unknown>;
+  if (!isRecord(value.message)) return;
+  const content = value.message.content;
+  if (value.type === "assistant") {
+    if (typeof content === "string") {
+      if (content) observe?.("message", content);
+      return;
+    }
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!isRecord(block)) continue;
+        if (block.type === "tool_use" && typeof block.name === "string") {
+          observe?.("tool_call", { toolName: block.name, input: block.input });
+        } else if (block.type === "text" && typeof block.text === "string" && block.text) {
+          observe?.("message", block.text);
+        }
+      }
+    }
+    return;
+  }
+  if (value.type !== "user" || !Array.isArray(content)) return;
+  for (const block of content) {
+    if (!isRecord(block) || block.type !== "tool_result") continue;
+    observe?.("tool_result", block.content);
   }
 }
 

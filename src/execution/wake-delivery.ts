@@ -18,6 +18,9 @@
  * of snapshots.
  */
 import { randomUUID } from "node:crypto";
+import { MIN_WAKE_INTERVAL_MS } from "../background-shell/jobs";
+import { compileWatch, type WatchMatch, type WatchRules } from "./watch-pattern";
+import type { WatchSource } from "./watch-events";
 import { logApplicationEvent, type ApplicationEvent } from "../session-host/application-events";
 import type { ApplicationReason, ApplicationSession } from "./application-log";
 import {
@@ -154,7 +157,13 @@ export class WakeDelivery {
    * one.
    */
   readonly launchNoticeGates = new Map<string, Promise<void>>();
-  readonly watches = new Map<string, { timer: ReturnType<typeof setTimeout>; subscription: BackgroundWatchSubscription; correlationId: string }>();
+  readonly watches = new Map<string, {
+    timer?: ReturnType<typeof setTimeout>;
+    subscription: BackgroundWatchSubscription;
+    correlationId: string;
+    match?: ReturnType<typeof compileWatch>;
+  }>();
+  private readonly nextPatternWake = new Map<string, number>();
   /** Follow one arming through batching without adding metadata to the inspection sent to Pi. */
   private readonly watchIds = new WeakMap<BackgroundInspection, string>();
   pendingWatchInspections: BackgroundInspection[] = [];
@@ -262,22 +271,50 @@ export class WakeDelivery {
 
   /** Arm a one-shot watch checkpoint subscription for an inspected execution.
    * The controller has already resolved the admission identity/active checks. */
-  armWatch(executionId: string, afterMs: number): BackgroundWatchSubscription {
+  armWatch(executionId: string, afterMs: number | undefined, rules?: WatchRules): BackgroundWatchSubscription {
+    if (afterMs === undefined && !rules) throw new Error("Watch requires after or wake_on.match");
+    const match = rules && compileWatch(rules);
     const replaced = this.cancelWatch(executionId, "replaced");
     const armedAt = new Date().toISOString();
     const subscription: BackgroundWatchSubscription = {
       executionId,
-      afterMs,
       armedAt,
-      dueAt: new Date(Date.parse(armedAt) + afterMs).toISOString(),
+      ...(afterMs === undefined ? {} : { afterMs, dueAt: new Date(Date.parse(armedAt) + afterMs).toISOString() }),
       replaced,
     };
-    const timer = setTimeout(() => this.queueWatchDelivery(executionId, subscription), afterMs);
-    timer.unref?.();
+    const timer = afterMs === undefined ? undefined : setTimeout(() => this.queueWatchDelivery(executionId, subscription), afterMs);
+    timer?.unref?.();
     const correlationId = randomUUID();
-    this.watches.set(executionId, { timer, subscription, correlationId });
+    this.watches.set(executionId, { timer, subscription, correlationId, match });
     this.logWatch(executionId, correlationId, "callback.attempt", "deferred", "watch");
     return subscription;
+  }
+
+  observeWatch(executionId: string, taskId: string, source: WatchSource, payload: unknown): void {
+    const current = this.watches.get(executionId);
+    if (!current?.match) return;
+    const { subscription } = current;
+    if (subscription.dueAt && Date.now() >= Date.parse(subscription.dueAt)) {
+      clearTimeout(current.timer);
+      this.queueWatchDelivery(executionId, subscription);
+      return;
+    }
+    let hit: WatchMatch | undefined;
+    try {
+      hit = current.match(taskId, source, payload);
+    } catch {
+      // A malformed adapter value must not interrupt worker event handling.
+      return;
+    }
+    if (!hit) return;
+    // The first match wins even during cooldown. Keep only the redacted hit;
+    // replacement and lifecycle cancellation still own the deferred timer.
+    current.match = undefined;
+    clearTimeout(current.timer);
+    const delay = (this.nextPatternWake.get(executionId) ?? 0) - Date.now();
+    if (delay <= 0) return this.queueWatchDelivery(executionId, subscription, hit);
+    current.timer = setTimeout(() => this.queueWatchDelivery(executionId, subscription, hit), delay);
+    current.timer.unref?.();
   }
 
   cancelWatch(executionId: string, reason: ApplicationReason): boolean {
@@ -292,6 +329,7 @@ export class WakeDelivery {
   }
 
   clearWatches(reason: ApplicationReason = "session-changed"): void {
+    this.nextPatternWake.clear();
     for (const executionId of new Set([...this.watches.keys(), ...this.pendingWatchInspections.map((inspection) => inspection.executionId)])) {
       this.cancelWatch(executionId, reason);
     }
@@ -299,11 +337,11 @@ export class WakeDelivery {
     this.watchDeliveryTimer = undefined;
   }
 
-  private queueWatchDelivery(executionId: string, expected: BackgroundWatchSubscription): void {
+  private queueWatchDelivery(executionId: string, expected: BackgroundWatchSubscription, hit?: WatchMatch): void {
     const current = this.watches.get(executionId);
     if (!current || current.subscription !== expected) return;
     this.watches.delete(executionId);
-    let inspection: BackgroundInspection;
+    let inspection: BackgroundInspection & { watchMatch?: WatchMatch };
     try {
       inspection = this.env.inspect(executionId);
     } catch {
@@ -313,6 +351,10 @@ export class WakeDelivery {
     if (inspection.activeCount === 0) {
       this.logWatch(executionId, current.correlationId, "callback.missed", "skipped", "superseded");
       return;
+    }
+    if (hit) {
+      // Do not pair the redacted hit with an unredacted activity preview.
+      inspection = { ...inspection, watchMatch: hit, tasks: inspection.tasks.map(task => ({ ...task, activity: [] })) };
     }
     this.watchIds.set(inspection, current.correlationId);
     this.pendingWatchInspections.push(inspection);
@@ -325,7 +367,12 @@ export class WakeDelivery {
     this.watchDeliveryTimer.unref?.();
   }
 
-  private async deliverWatchInspections(inspections: BackgroundInspection[]): Promise<void> {
+  private async deliverWatchInspections(inspections: (BackgroundInspection & { watchMatch?: WatchMatch })[]): Promise<void> {
+    const now = Date.now();
+    for (const [id, until] of this.nextPatternWake) if (until <= now) this.nextPatternWake.delete(id);
+    for (const item of inspections) {
+      if (item.watchMatch) this.nextPatternWake.set(item.executionId, now + MIN_WAKE_INTERVAL_MS);
+    }
     const content = formatWatchEvent(inspections, this.env.config());
     const sink = this.env.nativeEventSink?.();
     if (sink) {

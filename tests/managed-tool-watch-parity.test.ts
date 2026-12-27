@@ -128,7 +128,7 @@ test("shared SubtasksWatch has Pi's schema and description and reaches the same 
     assert.equal(definition.action, "watch");
     assert.deepEqual(definition.parameters, tool.parameters);
     assert.equal(definition.description, tool.description);
-    assert.deepEqual(Object.keys(tool.parameters.properties), ["executionId", "after"]);
+    assert.deepEqual(Object.keys(tool.parameters.properties), ["executionId", "after", "wake_on"]);
 
     const ctx = { marker: "pi-ctx" };
     const params = { executionId: "exec-missing-682", after: "30s" };
@@ -147,6 +147,39 @@ test("shared SubtasksWatch has Pi's schema and description and reaches the same 
   }
 });
 
+test("Pi and shared Watch admit the same live and combined rules without putting patterns in the subscription", async () => {
+  const fixture = await managedToolFixture();
+  const deliveries = recordDeliveries(fixture);
+  try {
+    const { executionId, taskId } = await startQueued(fixture, "live rules");
+    const { wakes } = controllerOf(fixture) as unknown as { wakes: import("../src/execution/wake-delivery").WakeDelivery };
+    await withMockTimers(async () => {
+      const params = { executionId, wake_on: { match: "ENOSPC", sources: ["tool_result"] } };
+      const pi = await piWatch(fixture, "live-pi", params);
+      assertManagedEnvelope(pi, false, "Pi pattern arm");
+      assert.equal(pi.details.dueAt, undefined);
+      assert.doesNotMatch(JSON.stringify(pi.details), /ENOSPC/);
+      wakes.observeWatch(executionId, taskId, "message", "ENOSPC");
+      assert.equal(armedWatches(fixture).size, 1);
+      const shared = await sharedWatch(fixture, "live-shared", { ...params, after: "15m" });
+      assertManagedEnvelope(shared, false, "shared combined arm");
+      assert.equal(shared.details.replaced, true);
+      assert.equal(shared.details.afterMs, 900_000);
+      assert.doesNotMatch(JSON.stringify(shared.details), /ENOSPC/);
+      assert.match(shared.content[0].text, /whichever comes first/);
+      wakes.observeWatch(executionId, taskId, "tool_result", "log\n".repeat(500) + "ENOSPC password=private");
+      elapse(900_000);
+      assert.equal(deliveries.checkpoints().length, 1);
+      const { message } = deliveries.checkpoints()[0]!;
+      assert.match(message.content, /ENOSPC.*tool_result/);
+      assert.ok(message.content.includes(taskId));
+      assert.doesNotMatch(JSON.stringify(message), /private/);
+    });
+  } finally {
+    await fixture.dispose();
+  }
+});
+
 test("shared Watch validation, lookup, and inactive-execution errors match Pi", async () => {
   const fixture = await managedToolFixture();
   try {
@@ -158,6 +191,15 @@ test("shared Watch validation, lookup, and inactive-execution errors match Pi", 
       { executionId: "exec-x", after: "0s" },
       { executionId: "exec-x", after: "169h" },
       { executionId: "exec-x", after: "30s", taskId: "task-x" },
+      { executionId: "exec-x", wake_on: { match: "" } },
+      { executionId: "exec-x", wake_on: { match: [] } },
+      { executionId: "exec-x", wake_on: { match: ["ok", " "] } },
+      { executionId: "exec-x", wake_on: { match: "x".repeat(513) } },
+      { executionId: "exec-x", wake_on: { match: Array.from({ length: 17 }, () => "x") } },
+      { executionId: "exec-x", wake_on: { match: "x", sources: [] } },
+      { executionId: "exec-x", wake_on: { match: "x", sources: ["tool_call", "tool_call"] } },
+      { executionId: "exec-x", wake_on: { match: "x", sources: ["process"] } },
+      { executionId: "exec-x", wake_on: { match: "x", extra: true } },
     ];
     for (const [index, params] of invalid.entries()) {
       const viaPi = await piWatch(fixture, `pi-invalid-${index}`, params);

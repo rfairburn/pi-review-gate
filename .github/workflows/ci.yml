@@ -2076,6 +2076,18 @@ jobs:
           "where.exe pwsh.exe elapsed seconds: $($where.TotalSeconds)"
           # Diagnosis only: this step reports and never fails the job.
           exit 0
+      - name: Streaming subtask watches
+        run: >-
+          node --test
+          dist-test/tests/streaming-watch.test.js
+          dist-test/tests/watch-adapter-events.test.js
+          dist-test/tests/managed-tool-watch-parity.test.js
+      - name: Streaming watch schema
+        run: node --test --test-name-pattern="^SubtasksWatch validates live rules and forwards pattern, combined, and time-only calls$" dist-test/tests/execution-tool-batch.test.js
+      - name: Collapsed streaming watch cards
+        run: node --test --test-name-pattern="^SubtasksWatch cards show pattern-only and combined triggers from recorded arguments$" dist-test/tests/subtask-result-collapsed.test.js
+      - name: Expanded streaming watch cards
+        run: node --test --test-name-pattern="^SubtasksWatch expanded cards show pattern-only and combined triggers$" dist-test/tests/subtask-result-expanded.test.js
       - name: Run Windows shell tests (native)
         # native-powershell-support runs the default host-support check behind
         # Pi's builtin powershell parity natively (#421).

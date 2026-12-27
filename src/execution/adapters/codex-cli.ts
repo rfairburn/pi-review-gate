@@ -13,6 +13,7 @@ import type {
   ExecutorTurn,
 } from "../types";
 import { createExecutorToolCatalog, rejectPreCutoverRequestFields } from "../tool-catalog";
+import { currentWatchObserver, type WatchObserver } from "../watch-events";
 
 interface JsonRpcResponse {
   id: number;
@@ -53,6 +54,7 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
   }
 
   async run(request: ExecutorRequest): Promise<ExecutorTurn> {
+    const observe = currentWatchObserver();
     rejectPreCutoverRequestFields(request);
     const startedAt = Date.now();
     const sandbox = request.workspaceAccess === "read-only" ? "read-only" : "workspace-write";
@@ -89,6 +91,7 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
     const agentTexts: string[] = [];
     const rpc = new AppServerRpc(proc, (method, params) => {
       request.onUpdate?.(summarizeNotification(method, params));
+      observeCodexWatchEvent(method, params, observe);
       for (const observation of codexToolObservations(method, params)) request.onToolObservation?.(observation);
       if (method === "item/completed" && isRecord(params) && isRecord(params.item)
         && params.item.type === "agentMessage" && typeof params.item.text === "string") {
@@ -762,6 +765,75 @@ function summarizeNotification(method: string, params: unknown): string {
 /** Codex reports no outcome for some items. Leave it out rather than record a success. */
 function reportedOutcome(isError: boolean | undefined): { isError?: boolean } {
   return isError === undefined ? {} : { isError };
+}
+
+const CODEX_WATCH_RESULT_KEYS: Record<string, readonly string[]> = {
+  commandexecution: ["aggregated_output", "aggregatedOutput", "exit_code", "exitCode", "status", "error", "output"],
+  filechange: ["changes", "status", "error", "diff"],
+  mcptoolcall: ["result", "error", "status", "content", "structuredContent", "details", "isError"],
+  dynamictoolcall: ["contentItems", "content_items", "success", "status", "error", "result"],
+  websearch: ["results", "status", "error", "result"],
+};
+
+function codexWatchResult(item: Record<string, unknown>, type: string): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const key of CODEX_WATCH_RESULT_KEYS[type] ?? []) {
+    if (Object.prototype.hasOwnProperty.call(item, key)) result[key] = item[key];
+  }
+  return result;
+}
+
+function codexWatchToolCall(item: Record<string, unknown>, type: string): { toolName: string; input: unknown } | undefined {
+  switch (type) {
+    case "commandexecution":
+      return {
+        toolName: "bash",
+        input: Object.prototype.hasOwnProperty.call(item, "command") ? { command: item.command } : undefined,
+      };
+    case "filechange": {
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const files = changes.flatMap((change) => isRecord(change) && typeof change.path === "string" ? [change.path] : []);
+      return { toolName: "write", input: files.length > 0 ? { files } : undefined };
+    }
+    case "websearch":
+      return {
+        toolName: "web_search",
+        input: Object.prototype.hasOwnProperty.call(item, "query") ? { query: item.query } : undefined,
+      };
+    case "dynamictoolcall":
+      return {
+        toolName: typeof item.tool === "string" ? item.tool : "dynamic_tool_call",
+        input: item.arguments !== undefined ? item.arguments : item.input,
+      };
+    case "mcptoolcall":
+      return {
+        toolName: typeof item.tool === "string" ? item.tool : "mcp_tool_call",
+        input: item.arguments !== undefined ? item.arguments : item.input,
+      };
+    default:
+      return undefined;
+  }
+}
+
+export function observeCodexWatchEvent(method: string, params: unknown, observe: WatchObserver | undefined): void {
+  if (!observe?.armed()) return;
+  if ((method !== "item/started" && method !== "item/completed")
+    || !isRecord(params) || !isRecord(params.item) || typeof params.item.type !== "string") return;
+  const item = params.item;
+  const type = item.type.toLowerCase().replace(/[_-]/g, "");
+  if (method === "item/completed" && type === "agentmessage") {
+    if (typeof item.text === "string" && item.text) observe?.("message", item.text);
+    return;
+  }
+  if (method === "item/started") {
+    const call = codexWatchToolCall(item, type);
+    if (call) observe?.("tool_call", call);
+    return;
+  }
+  if (Object.hasOwn(CODEX_WATCH_RESULT_KEYS, type)) {
+    const result = codexWatchResult(item, type);
+    if (Object.keys(result).length > 0) observe?.("tool_result", result);
+  }
 }
 
 function codexToolObservations(method: string, params: unknown): ExecutorToolObservation[] {

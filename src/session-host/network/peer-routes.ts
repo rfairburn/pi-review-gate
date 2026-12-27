@@ -55,6 +55,13 @@
  * request id at most once and never chains. Origins and targets are bound to
  * proven keys (`sessionPeerHostId`), revalidated on every change, and a send
  * that may have left this host is reported `unknown`, never replayed.
+ *
+ * A `list` request that asks for background counts is the one request with a
+ * second attempt. An older host or hub refuses its body without acting on it,
+ * so a `refused` answer is followed once by the original `list` request, under
+ * the same time bound and with every link and relay check applied again. The
+ * result is not remembered: a refusal can also be a passing permission state,
+ * and a remembered one would hide the counts for the life of the connection.
  */
 
 import { createPublicKey } from "node:crypto";
@@ -87,6 +94,7 @@ import {
 	encodePeerMessagingResponse,
 	peerMessagingFailure,
 	peerMessagingRequestBound,
+	peerMessagingWantsBackground,
 	validatePeerMessagingRequest,
 	validatePeerMessagingResponse,
 } from "./peer-messaging";
@@ -225,6 +233,8 @@ interface Outbound {
 	readonly conn: Conn;
 	readonly id: number;
 	readonly requestType: SessionPeerRequest["type"];
+	/** The request accepts background fields in its listing. */
+	readonly background: boolean;
 	/** Final destination key id. */
 	readonly target: string;
 	/** True when `conn` is a hub that forwards to `target`. */
@@ -584,7 +594,8 @@ export class PeerRoutes {
 	 * Send one request to `hostId` exactly once over the preferred current path.
 	 * Resolves with the validated response or a transport failure answer:
 	 * `unavailable` when nothing was sent (or for a read-only request), and
-	 * `unknown` once a `send` may have left this host. Never retries.
+	 * `unknown` once a `send` may have left this host. Never retries, except that
+	 * a refused `list` with `background` is asked once more as the original `list`.
 	 */
 	message(hostId: string, request: SessionPeerRequest, signal: AbortSignal): Promise<SessionPeerResponse> {
 		if (!isSessionPeerHostId(hostId) || !(signal instanceof AbortSignal)) {
@@ -597,7 +608,17 @@ export class PeerRoutes {
 		}
 		if (signal.aborted || this.#closed) return Promise.resolve(peerMessagingFailure(valid.type, false));
 		return new Promise<SessionPeerResponse>((resolve) => {
-			this.#run(() => this.#startRequest(hostId, valid, signal, resolve));
+			if (!peerMessagingWantsBackground(valid)) {
+				this.#run(() => this.#startRequest(hostId, valid, signal, this.#messageTimeoutMs, resolve));
+				return;
+			}
+			const startedAt = performance.now();
+			const finish = (response: SessionPeerResponse): void => {
+				const remaining = this.#messageTimeoutMs - (performance.now() - startedAt);
+				if (response.type !== "error" || response.result !== "refused" || remaining <= 0) return resolve(response);
+				this.#run(() => this.#startRequest(hostId, { type: "list" }, signal, remaining, resolve));
+			};
+			this.#run(() => this.#startRequest(hostId, valid, signal, this.#messageTimeoutMs, finish));
 		});
 	}
 
@@ -1105,6 +1126,7 @@ export class PeerRoutes {
 		hostId: string,
 		request: SessionPeerRequest,
 		signal: AbortSignal,
+		timeoutMs: number,
 		resolve: (response: SessionPeerResponse) => void,
 	): void {
 		const notSent = (): void => resolve(peerMessagingFailure(request.type, false));
@@ -1120,6 +1142,7 @@ export class PeerRoutes {
 			conn,
 			id,
 			requestType: request.type,
+			background: peerMessagingWantsBackground(request),
 			target: path.target,
 			relayed: path.relayed,
 			responderHostId: hostId,
@@ -1134,14 +1157,14 @@ export class PeerRoutes {
 			this.#run(() => this.#settleOutbound(outbound, peerMessagingFailure(request.type, outbound.possiblySent)));
 		signal.addEventListener("abort", expire, { once: true });
 		outbound.detach = () => signal.removeEventListener("abort", expire);
-		this.#sendRequest(outbound, bytes, expire);
+		this.#sendRequest(outbound, bytes, timeoutMs, expire);
 	}
 
 	/** Send one request frame exactly once; a definite local refusal is the only "not sent". */
-	#sendRequest(outbound: Outbound, bytes: Buffer, expire: () => void): void {
+	#sendRequest(outbound: Outbound, bytes: Buffer, timeoutMs: number, expire: () => void): void {
 		const conn = outbound.conn;
 		conn.outbound.set(outbound.id, outbound);
-		outbound.timer = setTimeout(expire, this.#messageTimeoutMs);
+		outbound.timer = setTimeout(expire, timeoutMs);
 		outbound.timer.unref?.();
 		const failed = (error: unknown): void => {
 			if (outbound.settled) return;
@@ -1277,7 +1300,9 @@ export class PeerRoutes {
 					return;
 				}
 				const response =
-					validatePeerMessagingResponse(outbound.requestType, message.body, outbound.responderHostId) ??
+					validatePeerMessagingResponse(
+						outbound.requestType, message.body, outbound.responderHostId, outbound.background,
+					) ??
 					peerMessagingFailure(outbound.requestType, true);
 				this.#settleOutbound(outbound, response);
 				return;
@@ -1348,7 +1373,9 @@ export class PeerRoutes {
 						if (inbound.done) return;
 						if (!this.#inboundValid(inbound)) return this.#abandonInbound(inbound);
 						const response =
-							validatePeerMessagingResponse(request.type, value, this.#ownHostId) ??
+							validatePeerMessagingResponse(
+								request.type, value, this.#ownHostId, peerMessagingWantsBackground(request),
+							) ??
 							peerMessagingFailure(request.type, true);
 						this.#answerInbound(inbound, response, false);
 					}),
@@ -1407,6 +1434,7 @@ export class PeerRoutes {
 			conn: outConn,
 			id: outId,
 			requestType: request.type,
+			background: peerMessagingWantsBackground(request),
 			target,
 			relayed: false,
 			responderHostId: toHostId,
@@ -1419,7 +1447,7 @@ export class PeerRoutes {
 		};
 		inbound.forward = outbound;
 		conn.inbound.set(id, inbound);
-		this.#sendRequest(outbound, bytes, () =>
+		this.#sendRequest(outbound, bytes, this.#messageTimeoutMs, () =>
 			this.#run(() => this.#settleOutbound(outbound, peerMessagingFailure(request.type, outbound.possiblySent))),
 		);
 	}

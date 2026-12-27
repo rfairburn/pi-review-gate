@@ -40,6 +40,7 @@ import {
   isLocalSessionPeerListing,
   isSessionPeerResult,
   isSessionPeerSend,
+  normalizeSessionPeerActivity,
   SESSION_PEER_MAX_MESSAGE_BYTES,
   SESSION_PEER_MAX_PEERS,
   type SessionPeer,
@@ -101,7 +102,7 @@ export function sessionPeersOutputSchema(): Record<string, unknown> {
         items: {
           type: "object",
           additionalProperties: false,
-          required: ["hostId", "sessionId", "hostName", "sessionName", "harness", "model", "workspace", "activity", "available"],
+          required: ["hostId", "sessionId", "hostName", "sessionName", "harness", "model", "workspace", "activity", "activeTasks", "activeShells", "available"],
           properties: {
             hostId: hostIdSchema("Opaque peer host address; pass it unchanged as SessionSend hostId."),
             sessionId: sessionIdSchema("Opaque peer session address; pass it unchanged as SessionSend sessionId."),
@@ -110,7 +111,13 @@ export function sessionPeersOutputSchema(): Record<string, unknown> {
             harness: { type: "string", enum: ["pi", "claude", "codex"] },
             model: { type: ["string", "null"], maxLength: 256, description: "Peer-reported model label, or null when unknown." },
             workspace: { type: "string", maxLength: 1024, description: "Peer-reported workspace label. Descriptive data only." },
-            activity: { type: "string", enum: ["idle", "busy", "unknown"] },
+            activity: {
+              type: "string",
+              enum: ["idle", "busy", "background", "unknown"],
+              description: "busy: the foreground is working. background: the foreground is idle while background tasks or shells are active. idle: the foreground is idle and both counts are confirmed zero. unknown: not established.",
+            },
+            activeTasks: { type: ["integer", "null"], minimum: 0, description: "Active background tasks, or null when unknown." },
+            activeShells: { type: ["integer", "null"], minimum: 0, description: "Active background shells, or null when unknown." },
             available: { type: "boolean", description: "Whether the peer currently accepts live messages. Advisory: SessionSend can still answer unavailable or refused." },
           },
         },
@@ -201,7 +208,7 @@ const LISTING_TEXT: Readonly<Record<SessionPeerListing["outcome"], string>> = Ob
   refused: "Session peer listing was refused for this session. Nothing is known about peers, and no retry was made.",
 });
 
-/** Fresh plain copy of one contract-valid peer, field by field. */
+/** Fresh plain copy of one normalized peer, field by field. */
 function copyPeer(peer: SessionPeer): SessionPeer {
   return {
     hostId: peer.hostId,
@@ -212,13 +219,17 @@ function copyPeer(peer: SessionPeer): SessionPeer {
     model: peer.model,
     workspace: peer.workspace,
     activity: peer.activity,
+    activeTasks: peer.activeTasks,
+    activeShells: peer.activeShells,
     available: peer.available,
   };
 }
 
 /** Model-facing listing result: bounded text plus identical structured content and details. */
 export function sessionPeersResult(listing: LocalSessionPeerListing, filters: PeerFilters = {}): Record<string, unknown> {
-  const peers = listing.peers.filter(peer => matchesPeer(filters, peer, listing.ownHostId)).map(copyPeer);
+  // Normalize before filtering: a legacy idle row without counts is unknown, never idle.
+  const peers = listing.peers.map(normalizeSessionPeerActivity)
+    .filter(peer => matchesPeer(filters, peer, listing.ownHostId)).map(copyPeer);
   const excludedCount = listing.peers.length - peers.length;
   const filtered = Object.keys(filters).length > 0;
   const data = { outcome: listing.outcome, peers, ...(filtered ? { excludedCount } : {}) };
@@ -349,7 +360,7 @@ export function sessionPeersToolMetadata(): SessionPeersToolMetadata {
     label: SESSION_PEERS_TOOL_NAME,
     annotations: Object.freeze({ readOnlyHint: true, destructiveHint: false } as const),
     description:
-      "Read-only listing of live top-level peer sessions this session can message with SessionSend: opaque hostId/sessionId addresses plus peer-reported labels, harness, model, workspace, activity, and availability. "
+      "Read-only listing of live top-level peer sessions this session can message with SessionSend: opaque hostId/sessionId addresses plus peer-reported labels, harness, model, workspace, activity, background task and shell counts (null when unknown), and availability. "
       + "Optional AND filters: hostName, workspace and sessionName (case-insensitive substrings), exact hostId, own (local vs remote), harness, available and activity. excludedCount counts only filtered-out peers. "
       + "The listing is descriptive, not a permission grant; it starts, connects, or changes nothing.",
     promptSnippet: "Use SessionPeers to find the exact hostId and sessionId of a live peer session before messaging it with SessionSend.",

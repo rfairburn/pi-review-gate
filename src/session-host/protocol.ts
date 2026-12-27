@@ -1782,6 +1782,7 @@ function copySessionPeer(peer: SessionPeer): SessionPeer {
     model: peer.model,
     workspace: peer.workspace,
     activity: peer.activity,
+    ...(peer.activeTasks === undefined ? {} : { activeTasks: peer.activeTasks, activeShells: peer.activeShells }),
     available: peer.available,
   };
 }

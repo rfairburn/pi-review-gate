@@ -31,9 +31,9 @@
  * - peer messaging (#1020): a `SessionSend` message body is NEVER retained, in
  *   input or result; its input keeps only the public opaque peer address and a
  *   fixed withheld marker (the observation is marked incomplete). `SessionPeers`
- *   keeps the listing outcome and each peer's address, harness, activity, and
- *   availability, never a peer-reported label or workspace; `SessionSend` keeps
- *   its contract result only.
+ *   keeps the listing outcome and each peer's address, harness, activity,
+ *   background counts, and availability, never a peer-reported label or
+ *   workspace; `SessionSend` keeps its contract result only.
  *
  * Text is redacted BEFORE it is clipped, so a clip can never cut a secret into a
  * form the redactor no longer recognizes; the shared projector redacts again.
@@ -319,12 +319,21 @@ const oneOf = (values: readonly string[]): Selector => (value, lost) => {
   return undefined;
 };
 
+/** A nonnegative count, or null when the peer's count is unknown. */
+const nullableCount: Selector = (value, lost) => {
+  if (value === null || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0)) return value;
+  lost();
+  return undefined;
+};
+
 /** The peer fields kept from a SessionPeers listing; labels, model, and workspace are dropped. */
 const PEER_FIELDS: Fields = {
   hostId: peerHostId,
   sessionId: peerSessionId,
   harness: oneOf(["pi", "claude", "codex"]),
-  activity: oneOf(["idle", "busy", "unknown"]),
+  activity: oneOf(["idle", "busy", "background", "unknown"]),
+  activeTasks: nullableCount,
+  activeShells: nullableCount,
   available: boolean,
 };
 

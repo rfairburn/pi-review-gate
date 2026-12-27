@@ -129,7 +129,9 @@ describe("trusted local SessionPeers own-host identity", () => {
     };
     const listing: LocalSessionPeerListing = {
       outcome: "complete",
-      peers: Array.from({ length: 40 }, (_, index) => peer(index)),
+      peers: Array.from({ length: 40 }, (_, index) => ({
+        ...peer(index), activity: "background", activeTasks: index + 1, activeShells: null,
+      })),
       ownHostId: OWN_HOST_ID,
     };
     const frames = encodeSessionPeerListFrames(identity, listing);
@@ -170,7 +172,9 @@ describe("trusted local SessionPeers own-host identity", () => {
         },
       };
       const result = await sessionPeersToolDefinition(capability)!.execute({});
-      assert.deepEqual(result.structuredContent, { outcome: "complete", peers: [peer()] });
+      assert.deepEqual(result.structuredContent, { outcome: "complete", peers: [
+        { ...peer(), activity: "unknown", activeTasks: null, activeShells: null },
+      ] });
       assert.equal(JSON.stringify(result).includes(OWN_HOST_ID), false);
     }
   });

@@ -220,6 +220,7 @@ import {
 } from "../text-field-mouse";
 import {
   isNativeCategoryUnsupported,
+  observedForegroundAtRest,
   readNativeStatusSupport,
   NATIVE_STATUS_NOT_APPLICABLE_TEXT,
   type NativeStatusSupportMap,
@@ -3897,25 +3898,6 @@ function backgroundOnlyWork(item: SessionStatusFacts): boolean {
   const positive = (category: "tasks" | "shells", count: unknown): boolean =>
     !isNativeCategoryUnsupported(item.statusSupport, category) && (sanitizeCount(count) ?? 0) > 0;
   return positive("tasks", item.activeTasks) || positive("shells", item.activeShells);
-}
-
-/**
- * Whether the row's FOREGROUND facts alone are at rest. A positively observed
- * idle foreground with no open input surface and a positively observed input-none
- * (or an input category this source cannot report) is at rest whether its
- * background counts are 1, 0, or lost. For a hosted provider row without positive
- * counts this is also the idle claim; a Pi row's idle claim is `agentAtRest`. The
- * counts row keeps stating the actual numbers or `unknown`; nothing here invents a
- * zero to satisfy it, and a supported-but-unobserved input is unknown, not rest.
- *
- * This is DISPLAY ONLY, exactly like `agentAtRest`: `isCompleteIdle` remains the
- * stop/remove gate and keeps requiring the conservative ownership counts to be
- * positively observed zeros, so this composition grants no Stop authority.
- */
-function observedForegroundAtRest(item: SessionStatusFacts): boolean {
-  if (item.busy !== false) return false;
-  if (item.inputSurface !== false) return false;
-  return isNativeCategoryUnsupported(item.statusSupport, "input") || item.pendingInput === false;
 }
 
 /** The agent line's rest claim, selected by the row's own source facts. */

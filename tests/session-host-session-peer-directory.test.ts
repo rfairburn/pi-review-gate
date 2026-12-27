@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createNativeSessionPeerTarget, type NativeSessionPeerHumanInput } from "../src/session-host/native-session-peer";
 import {
-  decodePeerMessagingFrame, encodePeerMessagingResponse, validatePeerMessagingResponse,
+  decodePeerMessagingFrame, encodePeerMessagingResponse, peerMessagingWantsBackground, validatePeerMessagingResponse,
 } from "../src/session-host/network/peer-messaging";
 import { SessionPeerDirectory, type SessionPeerNetwork } from "../src/session-host/session-peer-directory";
 import {
@@ -95,7 +95,7 @@ test("local and paired listings read current native models without affecting add
       assert.equal(reply.type, "list");
       const decoded = decodePeerMessagingFrame(encodePeerMessagingResponse(1, reply));
       assert.ok(decoded && decoded.type === "response");
-      const result = validatePeerMessagingResponse(request.type, decoded.body, hostId);
+      const result = validatePeerMessagingResponse(request.type, decoded.body, hostId, peerMessagingWantsBackground(request));
       assert.ok(result);
       return result;
     },
@@ -231,7 +231,7 @@ test("an exact launch address outside the wire listing still works until the rec
       const response = await dest.directory.receive(source.local.hostId, request, signal);
       const frame = decodePeerMessagingFrame(encodePeerMessagingResponse(1, response));
       assert.ok(frame && frame.type === "response");
-      const result = validatePeerMessagingResponse(request.type, frame.body, hostId);
+      const result = validatePeerMessagingResponse(request.type, frame.body, hostId, peerMessagingWantsBackground(request));
       assert.ok(result);
       return result;
     },
@@ -357,11 +357,14 @@ test("the receiver rejects sender substitution, stale launch runs, replay and in
   const { directory, switchTo, local, controller, delivered } = setup();
   const remote = sessionPeerHostId("remote");
   const target = (await directory.client("0", () => true).peers()).peers[0];
-  const from = { ...target, hostId: remote };
+  // Message attribution keeps its original closed shape, unlike a discovery row.
+  const { activeTasks, activeShells, ...sender } = target;
+  const from = { ...sender, hostId: remote };
   switchTo({ ...local, hosts: () => [remote] });
   const envelope = { from, to: address(target), messageId: crypto.randomUUID(), message: "hi" };
   const receive = (data: SessionPeerEnvelope) => directory.receive(remote, { type: "send", envelope: data }, controller.signal);
-  assert.equal((await receive({ ...envelope, from: target })).type, "error");
+  assert.equal((await receive({ ...envelope, from: sender })).type, "error");
+  assert.equal((await receive({ ...envelope, from: { ...from, activeTasks, activeShells } })).type, "error");
   assert.deepEqual(await receive(envelope), { type: "send", result: "accepted" });
   assert.deepEqual(await receive(envelope), { type: "send", result: "unknown" });
   assert.equal(delivered.length, 1);

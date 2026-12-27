@@ -2121,6 +2121,8 @@ jobs:
           dist-test/tests/settings.test.js
           dist-test/tests/session-state.test.js
           dist-test/tests/settings-persistence.test.js
+      - name: Pi peer replies in reviewer evidence
+        run: node --test --test-name-pattern="^#1260 Pi receives a SessionSend reply" dist-test/tests/entrypoint-tool-only-evidence.test.js
       - name: Streaming subtask watches and worker messages
         run: >-
           node --test

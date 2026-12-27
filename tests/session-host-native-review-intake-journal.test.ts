@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { DEFAULT_CONFIG } from "../src/config";
+import { incomingPeerEvidence } from "../src/evidence";
 import { createState, beginAgentRun, setReviewWindowCheckpointBaseline, type ReviewWindow } from "../src/state";
 import {
   SessionStateIntegrityError,
@@ -318,10 +319,13 @@ test("#1260: observation deltas reconstruct pending evidence without mutating th
     ...(edges === "call" ? { call: fragment("tool_call") } : { result: fragment("tool_result") }),
   });
   const callDelta = live.note(window, observation("call"), false);
+  const peerDelta = live.notePeerMessage(window, incomingPeerEvidence("build 1234 passed; password=hunter2"));
   const resultDelta = live.note(window, observation("result"), false);
   assert.ok(callDelta);
+  assert.ok(peerDelta);
+  assert.doesNotMatch(JSON.stringify(peerDelta), /hunter2/);
   assert.ok(resultDelta);
-  const values = [callDelta, resultDelta].map((observationDelta, index) => makeDelta(index + 1, observationDelta));
+  const values = [callDelta, peerDelta, resultDelta].map((observationDelta, index) => makeDelta(index + 1, observationDelta));
   const restored = applyNativeReviewIntakeDeltas(base, values) as TestIntake;
   const restoredObservations = new NativeReviewObservations(cwd);
   restoredObservations.restore(window, restored.observations);
@@ -329,7 +333,7 @@ test("#1260: observation deltas reconstruct pending evidence without mutating th
   assert.deepEqual(restored.turns, ["turn"]);
   assert.deepEqual(base.observations, originalObservations, "a failed or successful restore never mutates its base");
 
-  assert.throws(() => applyNativeReviewIntakeDeltas(base, [...values, makeDelta(3, callDelta)]), /invalid/);
+  assert.throws(() => applyNativeReviewIntakeDeltas(base, [...values, makeDelta(4, callDelta)]), /invalid/);
   assert.deepEqual(base.observations, originalObservations, "a later bad delta cannot partially apply");
 
   const many = new NativeReviewObservations(cwd);

@@ -1557,6 +1557,7 @@ export interface NativeReviewCoordinatorHandle {
 	noteToolActivity(sessionId: string, activity: { toolName: string }): void;
 	noteToolObservation?(observation: NativeReviewToolObservation): void;
 	noteAcceptedUserSteer?(sessionId: string, turnId: string): void;
+	notePeerMessage?(sessionId: string, text: string, current: () => boolean): void;
 	noteToolObservationGap?(sessionId: string, turnId?: string): void;
 	/** #1209: this run's review as the parent of its managed work, for the live
 	 * conversation `serves` accepts. */
@@ -8690,6 +8691,10 @@ export class InstanceManager {
 			return undefined;
 		}
 		const conversationId = scope.conversationId;
+		const onDelivered = (id: string, text: string, owns: () => boolean): void => {
+			const review = run.reviewLane;
+			if (review && !review.retired) review.handle.notePeerMessage?.(id, text, owns);
+		};
 		const current = (): boolean => this.#records.get(record.id) === record
 			&& record.nativeStatusRun === run && !run.retired && lane.revoked !== true
 			&& this.#nativeMcpLaneCurrentScope(record, run, lane) === scope
@@ -8777,7 +8782,7 @@ export class InstanceManager {
 				&& this.nativeClaudeInboxSender(record.id)?.conversationId === providerId
 				&& this.nativeManagedClaudeInboxSender(record.id, conversationId) === mintedSender;
 			return createNativeSessionPeerTarget({
-				conversationId: providerId, harness: "claude", readSender, current: claudeCurrent, humanInput,
+				conversationId: providerId, harness: "claude", readSender, current: claudeCurrent, humanInput, onDelivered,
 				transcriptKey: transcript?.key,
 				readModel: () => run.observer?.currentPeerModel?.(providerId, run.registration?.statusLineLossAt),
 			});
@@ -8837,7 +8842,7 @@ export class InstanceManager {
 				: snapshot.phase === "candidate" ? snapshot.candidateThreadId : undefined;
 			return selected === conversationId ? facts?.peerModel?.(snapshot.connectionId, conversationId) : undefined;
 		};
-		const target = createNativeSessionPeerTarget({ conversationId, harness: "codex", readSender, current, humanInput, readModel });
+		const target = createNativeSessionPeerTarget({ conversationId, harness: "codex", readSender, current, humanInput, readModel, onDelivered });
 		if (target !== undefined) return target;
 
 		// The workspace-validated TUI selection can precede the first turn.

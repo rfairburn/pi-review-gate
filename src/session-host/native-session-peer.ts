@@ -111,6 +111,8 @@ export interface NativeSessionPeerTargetOptions {
 	readonly harness: "claude" | "codex";
 	readonly transcriptKey?: string;
 	readonly readModel?: () => string | undefined;
+	/** Recipient evidence only, after the live transport confirms the handoff. */
+	readonly onDelivered?: (sessionId: string, text: string, current: () => boolean) => void;
 	/** Fresh read of the row's current sender; `undefined` means none right now. */
 	readonly readSender: () => NativeSessionPeerSender | undefined;
 	/**
@@ -212,6 +214,13 @@ export function createNativeSessionPeerTarget(
 			// The transport threw: whether anything reached the provider is not
 			// provable, and this module never retries.
 			return "unknown";
+		}
+		if ((result === "accepted" || result === "claude_inbox_delivered") && options.onDelivered && safeCurrent(options.current)) {
+			try {
+				options.onDelivered(options.conversationId, text, () => safeCurrent(options.current));
+			} catch {
+				// Evidence cannot change the transport outcome or cause another send.
+			}
 		}
 		return isSessionPeerResult(result) ? result : "unknown";
 	};

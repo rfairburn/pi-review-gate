@@ -140,7 +140,7 @@ function linkedSequences(events: readonly EvidenceEvent[]): Map<number, number> 
   const links = new Map<number, number>();
   const pending = new Map<string, EvidenceEvent | null>();
   for (const event of events) {
-    if (!event.observationId) continue;
+    if (!event.observationId || event.phase === "peer_message") continue;
     const key = JSON.stringify([event.adapter, event.exchangeSequence, event.childAgentId, event.toolName, event.observationId]);
     const previous = pending.get(key);
     if (event.phase === "tool_call") {

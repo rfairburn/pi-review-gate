@@ -146,7 +146,7 @@ import { join } from "node:path";
 import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
 import { automaticPrimaryReviewEnabled, effectiveReviewEvidenceSettings, resolveReviewers, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
-import { recordToolEventObservability, rememberFinalAssistantSummaryText } from "../evidence";
+import { incomingPeerEvidence, recordToolEventObservability, rememberFinalAssistantSummaryText } from "../evidence";
 import {
   isProvenCancellation,
   raceNativeDetachedWork,
@@ -395,6 +395,7 @@ function exactCaptureScope(scope: NativeReviewCaptureScope | undefined): boolean
 }
 
 export interface NativeReviewCoordinator {
+  notePeerMessage(sessionId: string, text: string, current: () => boolean): void;
   noteAcceptedUserSteer?(sessionId: string, turnId: string): void;
   onEvidenceSettingsSaved(config: ReviewGateConfig): Promise<readonly string[]>;
   /** Host-owned facts, never wire fields. A pending opening can be replaced
@@ -892,6 +893,17 @@ export function createNativeReviewCoordinator(
 ): NativeReviewCoordinator {
   const now = deps.now ?? ((): Date => new Date());
   const conversations = new Map<string, Conversation>();
+  // The inbox write can precede the first prompt. Only the same live target
+  // may consume it. A provider's prompt echo is not a second receipt (and a
+  // pasted notice is not evidence that a peer sent anything).
+  const awaitingArm: { sessionId: string; message: ReturnType<typeof incomingPeerEvidence>; current: () => boolean }[] = [];
+  function attachPeerMessages(c: Conversation): void {
+    for (const pending of awaitingArm.splice(0)) {
+      if (pending.sessionId === c.sessionId && pending.current()) {
+        c.observations.notePeerMessage(c.state.reviewWindow, pending.message);
+      }
+    }
+  }
   // Only authenticated held cuts can claim identities. Keep tombstones across
   // windows and session switches; an evicted key could reopen a replayed prompt.
   const observationScopes = new Set<string>();
@@ -3249,6 +3261,7 @@ export function createNativeReviewCoordinator(
         }
         if (verdict.action === "allow" && armedPrompt !== undefined && armedPrompt === conversation.state.reviewWindow) {
           conversation.observations.openPrompt(observationCut, armedPrompt);
+          attachPeerMessages(conversation);
         } else {
           abandonObservationPrompt();
         }
@@ -3260,6 +3273,7 @@ export function createNativeReviewCoordinator(
         }
         if (verdict.action === "block" && response !== undefined && response.window === conversation.state.reviewWindow) {
           conversation.observations.openResponse(observationCut, response.window, response.exchange);
+          attachPeerMessages(conversation);
         }
       }
       // #736 U19: the unreadable-settings warning describes the SETTINGS DOCUMENT,
@@ -3350,6 +3364,7 @@ export function createNativeReviewCoordinator(
         configUnreadableWarned.clear();
         const primaryEnabled = primaryReviewEnabled(config);
         if (!primaryEnabled) {
+          awaitingArm.length = 0;
           // Off is off: no reviewer, no notice, and no window left holding
           // checkpoint pins for a conversation nobody is reviewing. The
           // release is deliberately not memoized for this path: the toggle
@@ -3405,6 +3420,7 @@ export function createNativeReviewCoordinator(
           const observations = conversation.observations;
           const opening = observations.cut("UserPromptSubmit", turnId);
           observations.openPrompt(opening, successor.window);
+          attachPeerMessages(conversation);
           for (const event of successor.observations) {
             if (event.turnId === turnId) observations.note(successor.window, event, false);
           }
@@ -3690,6 +3706,17 @@ export function createNativeReviewCoordinator(
   return {
     onEvidenceSettingsSaved,
     parentReview,
+    notePeerMessage(sessionId, text, current) {
+      if (disposed || !current()) return;
+      const config = deps.readConfig();
+      if (!config || !primaryReviewEnabled(config)) return;
+      const message = incomingPeerEvidence(text);
+      const c = conversations.get(sessionId);
+      const delta = c && !c.closed && sessionId === currentSessionId
+        ? c.observations.notePeerMessage(c.state.reviewWindow, message) : undefined;
+      if (delta) saveIntakeActivity(c, delta);
+      else awaitingArm.push({ sessionId, message, current });
+    },
     noteAcceptedUserSteer(sessionId, turnId) {
       if (deps.backend === "codex" && currentSessionId === sessionId) {
         const conversation = conversations.get(sessionId);
@@ -3752,6 +3779,7 @@ export function createNativeReviewCoordinator(
 
     async dispose() {
       disposed = true;
+      awaitingArm.length = 0;
       unsubscribeEvidenceSettings?.();
       const shutdown = new Error("review gate: the host session ended");
       for (const controller of inFlight) controller.abort(shutdown);

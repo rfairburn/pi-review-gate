@@ -305,9 +305,12 @@ function savedList<T>(value: unknown, read: (item: unknown) => T, limit = Infini
 
 function savedFragment(value: unknown): Fragment {
   const event = savedRecord(value);
-  savedCheck(event.phase === "tool_call" || event.phase === "tool_result");
+  savedCheck(event.phase === "tool_call" || event.phase === "tool_result" || event.phase === "peer_message");
   const copy = copyFragment(event as unknown as Fragment, event.phase);
   savedCheck(copy !== undefined);
+  if (copy.phase === "peer_message") savedCheck(copy.toolName === "SessionSend" && copy.detail !== undefined
+    && !copy.candidatePaths.length && !copy.riskSignals.length && copy.observationId === undefined
+    && copy.childAgentId === undefined && copy.isError === undefined);
   return copy;
 }
 
@@ -355,6 +358,7 @@ function savedTools(value: unknown, exchangeSequence: number): Map<string, SeenT
  */
 export type NativeReviewObservationDelta =
   | { readonly kind: "gap" }
+  | { readonly kind: "peer"; readonly turnId: string; readonly exchangeSequence: number; readonly message: Fragment }
   | { readonly kind: "early"; readonly turnId: string; readonly toolId?: string; readonly overflow?: true }
   | { readonly kind: "opening"; readonly turnId: string; readonly toolId?: string;
     readonly exactGap?: true; readonly ambiguousGap?: true }
@@ -410,6 +414,13 @@ function readObservationDelta(value: unknown): NativeReviewObservationDelta {
     case "gap":
       deltaKeys(delta, ["kind"]);
       return { kind: "gap" };
+    case "peer": {
+      deltaKeys(delta, ["kind", "turnId", "exchangeSequence", "message"]);
+      const message = deltaFragment(delta.message);
+      savedCheck(message.phase === "peer_message");
+      return { kind: "peer", turnId: savedId(delta.turnId), message,
+        exchangeSequence: savedInteger(delta.exchangeSequence, 1, Number.MAX_SAFE_INTEGER) };
+    }
     case "early": {
       deltaKeys(delta, ["kind", "turnId", "toolId", "overflow"]);
       const toolId = delta.toolId === undefined ? undefined : savedToolKey(delta.toolId);
@@ -431,6 +442,7 @@ function readObservationDelta(value: unknown): NativeReviewObservationDelta {
       const tombstone = savedMark(delta, "tombstone");
       const call = delta.call === undefined ? undefined : deltaFragment(delta.call);
       const result = delta.result === undefined ? undefined : deltaFragment(delta.result);
+      savedCheck(call?.phase !== "peer_message" && result?.phase !== "peer_message");
       const flags = { ...savedMark(delta, "disqualified"), ...savedMark(delta, "reviewable"),
         ...savedMark(delta, "mutationCall"), ...savedMark(delta, "outside"), ...savedMark(delta, "unchanged") };
       const gaps = { ...savedMark(delta, "exactGap"), ...savedMark(delta, "scopedGap"),
@@ -455,7 +467,7 @@ function readObservationDelta(value: unknown): NativeReviewObservationDelta {
 type IntervalDelta = Extract<NativeReviewObservationDelta, { readonly kind: "interval" }>;
 type MutableIntervalDelta = { -readonly [K in keyof IntervalDelta]: IntervalDelta[K] };
 
-function intervalForDelta(saved: Record<string, any>, delta: IntervalDelta): Record<string, any> {
+function intervalForDelta(saved: Record<string, any>, delta: Pick<IntervalDelta, "turnId" | "exchangeSequence">): Record<string, any> {
   const interval = savedRecord(saved.interval);
   savedCheck(interval.turnId === delta.turnId);
   savedCheck(savedRecord(interval.exchange).sequence === delta.exchangeSequence);
@@ -586,6 +598,12 @@ function applyObservationDelta(saved: Record<string, any>, delta: NativeReviewOb
         // bind the gap to an interval. Carry the disclosure to the next cut.
         if (delta.exactGap || delta.ambiguousGap) saved.gap = true;
       }
+      return;
+    }
+    case "peer": {
+      const interval = intervalForDelta(saved, delta);
+      savedCheck(interval.state === "open");
+      interval.staged.push(delta.message);
       return;
     }
     case "interval": {
@@ -887,6 +905,17 @@ export class NativeReviewObservations {
 
   armedTurn(): string | undefined {
     return this.interval?.state === "discarded" ? undefined : this.interval?.turnId;
+  }
+
+  /** Keep receipt order with tool events, but never give a peer message a
+   * local call identity, replay slot, mutation or activity fact. */
+  notePeerMessage(window: ReviewWindow | undefined, message: Fragment): NativeReviewObservationDelta | undefined {
+    const interval = this.interval;
+    if (message.phase !== "peer_message" || interval?.state !== "open" || interval.window !== window
+      || interval.exchange !== window.activeExchange) return undefined;
+    interval.staged.push(message);
+    this.changed();
+    return { kind: "peer", turnId: interval.turnId, exchangeSequence: interval.exchange.sequence, message };
   }
 
   ownsOtherTurn(turnId: string): boolean {
@@ -1448,21 +1477,26 @@ export class NativeReviewObservations {
     const start = window.evidence.events.length;
     const firstSequence = window.evidence.nextSequence;
     const firstToolObservationRevision = window.evidence.toolObservationRevision;
-    const promoted = matched && promote ? sealed.staged.length : 0;
+    // A quiet confirmation has no tool activity to promote, but an incoming
+    // report still belongs in its exchange index. Keep the original batch
+    // intact for rollback if only the correspondence is published.
+    const selected = !matched ? [] : promote ? sealed.staged : sealed.staged.filter(event => event.phase === "peer_message");
+    const promoted = selected.length;
     if (sealed?.staged.length) {
+      if (promoted < sealed.staged.length) {
+        note("Some observations were withheld because their exchange or independent review eligibility could not be established for this Stop.");
+      }
       if (promoted > 0) {
-        for (const event of sealed.staged) {
+        for (const event of selected) {
           window.evidence.events.push({ ...event, sequence: window.evidence.nextSequence++, exchangeSequence: sealed.exchange.sequence });
           if (event.candidatePaths.length > 0) {
             // Display provenance only; do not create candidates or count activity.
             window.evidence.toolObservationRevision = (window.evidence.toolObservationRevision ?? 0) + 1;
           }
         }
-        if (boundCut) cut.interval.retainedPayload = true;
-        sealed.staged.length = 0;
+        if (promote && boundCut) cut.interval.retainedPayload = true;
+        if (promote) sealed.staged.length = 0;
         this.promoting = true;
-      } else {
-        note("Some observations were withheld because their exchange or independent review eligibility could not be established for this Stop.");
       }
     }
     if (window.evidence.events.length === start) {
@@ -1498,7 +1532,7 @@ export class NativeReviewObservations {
         // Restore the uncommitted cutoff for ordinary retries. Finalization
         // removes only the revoked interval if provider ownership was lost.
         const removed = window.evidence.events.splice(start, promoted);
-        if (this.sealed === sealed) {
+        if (promote && this.sealed === sealed) {
           for (const { sequence: _sequence, exchangeSequence: _exchange, ...event } of removed) sealed.staged.push(event);
         }
         window.evidence.nextSequence = firstSequence;

@@ -824,11 +824,12 @@ async function runReviewSettled(
   // checks below; old exchanges cannot re-arm a pass.
   const outsideOperation = completedExchange?.evidenceEvents.some(event =>
     event.phase === "tool_call" && hasObservedOutsideCandidate(event, input.cwd, settled.evidenceRoot ?? input.cwd)) === true;
+  const exchangeTools = completedExchange?.evidenceEvents ?? input.evidence?.events ?? [];
+  const hasToolEvents = exchangeTools.some(event => event.phase !== "peer_message");
   const retainedObservationNeedsReview = input.evidence?.requiresReview === true
-    && (settled.evidenceMethod === "snapshot" || (completedExchange?.evidenceEvents.length ?? input.evidence.events.length) > 0);
+    && (settled.evidenceMethod === "snapshot" || hasToolEvents);
   const observedToolWork = settled.evidenceMethod !== "snapshot" && (settled.primaryToolChangeGate
-    ? (completedExchange?.evidenceEvents ?? input.evidence?.events ?? []).some(isReviewableToolObservation)
-    : (completedExchange?.evidenceEvents.length ?? input.evidence?.events.length ?? 0) > 0);
+    ? exchangeTools.some(isReviewableToolObservation) : hasToolEvents);
   // Tool activity admits a new snapshot delta, but is not itself a write.
   // Use the current exchange, not the cumulative window, for both facts.
   const primaryScope = (input.evidencePolicy?.scope ?? "primary") === "primary";
@@ -857,7 +858,7 @@ async function runReviewSettled(
       && (interruptedAt === undefined || event.sequence >= interruptedAt))));
   const exchangeToolActive = input.qualifyingToolActivity !== undefined
     ? input.qualifyingToolActivity === true
-    : userToolActivity === true || completedExchange?.discoveryActivity === true || (completedExchange?.evidenceEvents.length ?? 0) > 0;
+    : userToolActivity === true || completedExchange?.discoveryActivity === true || (completedExchange !== undefined && hasToolEvents);
   // Since-verdict activity still governs retries and corrections. A fresh
   // workspace delta needs activity in this exchange, not a previous read.
   const deltaActivity = exchangeDelta && exchangeToolActive && (input.reportedActivity === undefined
@@ -2390,7 +2391,7 @@ async function settleReviewEvidence(
     // work never latches the session — Tools only belongs to the gap, not to
     // every later turn.
     const sessionTransition = fallback && primarySessionLatchDue() && local.noSessionLatch !== true;
-    if (!input.evidence?.events.length) coverageNotice = [coverageNotice, "No structured tool observations were collected for this assessment; supplied summaries and context are claims, not verified actions or evidence of no effects."].filter(Boolean).join(" ");
+    if (!input.evidence?.events.some(event => event.phase !== "peer_message")) coverageNotice = [coverageNotice, "No structured tool observations were collected for this assessment; supplied summaries and context are claims, not verified actions or evidence of no effects."].filter(Boolean).join(" ");
     else if (policy.scope === "primary" && !unansweredMutations(input.evidence.events).next().done) {
       coverageNotice = [coverageNotice, "A mutation attempt has no matching tool result. Its outcome is unknown; do not assume success."].filter(Boolean).join(" ");
     }

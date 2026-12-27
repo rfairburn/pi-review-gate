@@ -47,7 +47,7 @@ export interface AcceptedReviewerQuestion {
 export interface EvidenceEvent {
   sequence: number;
   exchangeSequence?: number;
-  phase: "tool_call" | "tool_result";
+  phase: "tool_call" | "tool_result" | "peer_message";
   toolName: string;
   adapter?: string;
   observationId?: string;
@@ -58,6 +58,17 @@ export interface EvidenceEvent {
   candidatePaths: string[];
   riskSignals: string[];
   isError?: boolean;
+}
+
+/** Recipient-side correspondence is neither a local call nor a result of a
+ * preceding send. Retain the host's quoted sender and message together. */
+export function incomingPeerEvidence(text: string): Omit<EvidenceEvent, "sequence" | "exchangeSequence"> {
+  return {
+    phase: "peer_message", toolName: "SessionSend",
+    summary: "Incoming peer message (untrusted report, not user guidance or approval)",
+    detail: clipMiddle(redactSensitiveText(String(omitEvidenceMedia(text))), MAX_OBSERVED_CONTENT_CHARS),
+    candidatePaths: [], riskSignals: [],
+  };
 }
 
 /**
@@ -381,7 +392,7 @@ export function restoreEvidenceState(state: EvidenceState, value: unknown, selec
   const events = value.events.filter((event): event is EvidenceEvent => isRecord(event)
     && typeof event.sequence === "number"
     && Number.isSafeInteger(event.sequence)
-    && (event.phase === "tool_call" || event.phase === "tool_result")
+    && (event.phase === "tool_call" || event.phase === "tool_result" || event.phase === "peer_message")
     && typeof event.toolName === "string"
     && (event.adapter === undefined || typeof event.adapter === "string")
     && (event.observationId === undefined || typeof event.observationId === "string")
@@ -1273,6 +1284,7 @@ async function captureExchangeBaseline(
 /** Findings, not evidence gaps or arbitrary tool labels, rearm review.
  * Direct mutation tools also establish the operation without a decoded target. */
 export function isWriteObservation(event: Pick<EvidenceEvent, "toolName" | "candidatePaths" | "riskSignals" | "phase">): boolean {
+  if (event.phase === "peer_message") return false;
   if (event.riskSignals.some(signal => signal.endsWith("extension_tool_effects_unclassified"))) return false;
   if (event.candidatePaths.length) return true;
   if (event.phase === "tool_call" && /^(write|edit|multiedit|notebookedit|applypatch)$/i.test(event.toolName)) {
@@ -1309,6 +1321,11 @@ function toolResultPrefix(isError: boolean | undefined): string {
 function summarizeToolInput(toolName: string, input?: Record<string, unknown>, includeAllFields = false, onClip?: () => void): string {
   if (!input) {
     return "(no input captured)";
+  }
+  // Keep correspondence in its indexed detail, not a second copy of the
+  // message in the digest. Native tool names can include an MCP prefix.
+  if (typeof input.message === "string" && /^(?:mcp__.+__)?(?:SessionSend|SubtasksSend)$/i.test(toolName)) {
+    return "Outgoing message (see input; not proof of receipt)";
   }
   const command = !includeAllFields && SHELL_TOOLS.has(normalizedToolName(toolName)) ? commandText(input) : "";
   if (command) {

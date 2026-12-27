@@ -65,6 +65,7 @@ import {
 import { applyNativeReviewIntakeDeltas, MAX_UNCLAIMED_TOOL_IDS } from "../src/session-host/native-review-observations";
 import { ReviewEvidenceCaptureFailure, TOOL_ONLY_HISTORY_NOTICE } from "../src/review-evidence";
 import { formatSessionPeerMessage, isSessionPeerEnvelope, sessionPeerHostId, type SessionPeerEnvelope } from "../src/session-host/session-peer";
+import { createNativeSessionPeerTarget } from "../src/session-host/native-session-peer";
 import { NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS } from "../src/session-host/native-review-hook-launch-prep";
 import { NATIVE_REVIEW_HOOK_RELAY_DEADLINE_MS } from "../src/session-host/native-review-hook-relay";
 import { runNativeReviewHookRelay } from "../src/session-host/native-review-hook-relay";
@@ -4391,6 +4392,60 @@ test("a prompt into a capped window resumes automatic correction with a fresh bu
     await harness.dispose();
   }
 });
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1260 ${backend}: confirmed SessionSend receipts are peer reports, not user guidance or local activity`, async () => {
+    const harness = await createHarness({ backend, git: false });
+    const id = "receiving-session";
+    const send = (request: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+    const envelope: SessionPeerEnvelope = {
+      from: { hostId: sessionPeerHostId("windows"), sessionId: "s_" + "a".repeat(43), sessionName: "Windows validation",
+        hostName: "builder", harness: "pi", model: null, workspace: "/work", activity: "idle", available: true },
+      to: { hostId: sessionPeerHostId("target"), sessionId: "s_" + "b".repeat(43) },
+      messageId: "11111111-1111-4111-8111-111111111111",
+      message: "build 1234 passes windows validation\npassword=not-for-review\nlog: C:\\tests\\result.txt",
+    };
+    let result: "accepted" | "claude_inbox_delivered" | "unknown" = "unknown";
+    let current = true;
+    const target = createNativeSessionPeerTarget({ conversationId: id, harness: backend, current: () => current,
+      humanInput: () => "none", readSender: () => ({ conversationId: id, isCurrent: () => true, deliver: async () => result }),
+      onDelivered: harness.coordinator.notePeerMessage,
+    })!;
+    const receive = (message: string) => target.deliver({ ...envelope, message }, newAbortSignal().signal);
+    try {
+      assert.equal(await receive("uncertain handoff"), "unknown");
+      result = backend === "claude" ? "claude_inbox_delivered" : "accepted";
+      assert.equal(await receive(envelope.message), result);
+      // The provider may echo the first inbox delivery as a prompt. A busy
+      // recipient can receive the next message without any such prompt.
+      await send(ups(id, formatSessionPeerMessage(envelope)));
+      assert.equal(harness.coordinator.activityTracked, false);
+      harness.coordinator.noteToolObservation(hostedWrite(backend, id, "edit"));
+      assert.equal(await receive("Correction: run 12345 next"), result);
+      const { root, invocation, evidence } = await observationBundle(await send(stop(id)));
+      assert.deepEqual(evidence.events.map(e => e.phase), ["peer_message", "tool_call", "tool_result", "peer_message"]);
+      const first = evidence.events[0]!;
+      assert.equal(first.toolName, "SessionSend");
+      assert.match(first.summary, /untrusted report/);
+      assert.match(first.detail!, /Windows validation.*builder[\s\S]*build 1234 passes windows validation/);
+      assert.match(first.detail!, /password=\[REDACTED\][\s\S]*result\.txt/);
+      assert.match(evidence.events[3]!.detail!, /Correction: run 12345 next/);
+      assert.doesNotMatch(JSON.stringify(evidence), /not-for-review|uncertain handoff/);
+      assert.doesNotMatch(await readText(join(invocation, "request.md")), /1234 passes|run 12345 next/);
+      assert.equal(await receive("another peer report"), result);
+      await writeFile(join(harness.workspace, "index.ts"), "unrelated drift\n");
+      assert.equal((await send({ ...stop(id), stopHookActive: true })).action, "allow");
+      assert.equal(await harness.calls(), 1);
+      const quiet = JSON.parse(await readText(join(root, "exchanges", "0002", "tool-events.json")));
+      assert.equal(quiet.length, 1);
+      assert.match(quiet[0].detail, /another peer report/);
+    } finally {
+      current = false;
+      await harness.dispose();
+    }
+  });
+}
 
 test("peer text with Unicode separators arms native review without becoming human guidance", async () => {
   const envelope: SessionPeerEnvelope = {

@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { automaticPrimaryReviewEnabled, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
-import { isDiscoveryTool, rememberFinalAssistantSummary } from "../evidence";
+import { incomingPeerEvidence, isDiscoveryTool, rememberFinalAssistantSummary } from "../evidence";
+import { SESSION_PEER_CUSTOM_TYPE } from "../session-host/session-peer-pi";
 import { closePrimaryOperationBoundary, primaryEvidencePolicy, evidenceMethodNotice, isReviewableToolObservation, latchPrimarySnapshotFallback, toolReviewBaseline } from "../review-evidence";
 import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, initialReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor } from "../review-checkpoint-failure";
 import { BackgroundProcessReadiness } from "../background-process-readiness";
@@ -610,6 +611,18 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
   };
 
   const onMessageStart = async (args: unknown[]): Promise<void> => {
+    // Use the consumed custom message, not a matching prefix in user text or
+    // the earlier sendMessage attempt (which can be refused or queued).
+    const incoming = (args[0] as { message?: { role?: string; customType?: string; content?: unknown } })?.message;
+    if (incoming?.role === "custom" && incoming.customType === SESSION_PEER_CUSTOM_TYPE && typeof incoming.content === "string") {
+      const window = deps.state.reviewWindow;
+      if (window?.activeExchange?.baseline && deps.orchestratorTurns.hasRunsInFlight()) {
+        window.evidence.events.push({ ...incomingPeerEvidence(incoming.content),
+          sequence: window.evidence.nextSequence++, exchangeSequence: window.activeExchange.sequence });
+        await deps.persist();
+      }
+      return;
+    }
     const message = findTriggeringCustomMessage(args);
     if (!message) return;
     const occurrenceId = message.customType === "pi-review-scheduled-orchestrator-turn"
@@ -1502,7 +1515,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         // Retain successful discovery for inspection without treating it as
         // correction progress. Failed discovery results counted previously.
         const evidenceEventCount = window.evidence.events.reduce((count, event) =>
-          count + Number(!isDiscoveryTool(event.toolName) || event.isError === true), 0);
+          count + Number(event.phase !== "peer_message" && (!isDiscoveryTool(event.toolName) || event.isError === true)), 0);
         if (isRepeatedNoProgressFeedback({
           previous: window.lastCorrectionFeedback,
           result: output.result,

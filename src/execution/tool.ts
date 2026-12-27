@@ -20,7 +20,6 @@ import {
   type ForceMergeFailureContext,
   type HostActivityCensus,
   type ParentCheckpointSaveResult,
-  MAX_UNSETTLED_TASKS_PER_EXECUTION,
   type BackgroundMultiSteerResult,
 } from "./background-controller";
 import type { ParentReviewHost } from "./parent-checkpoint-ledger";
@@ -73,14 +72,12 @@ import { isToolCallFingerprint, toolCallFingerprint, type StartLiveness, type Su
 import { SESSION_SPAWN_TOOL_NAME } from "../session-host/spawn-tool";
 import { SESSION_HOSTS_TOOL_NAME } from "../session-host/hosts-tool";
 import { SESSION_PEER_TOOL_NAMES } from "../session-host/session-peer-tools";
-import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, type ExecutionToolAction } from "./tool-names";
+import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, MAX_STEER_TARGETS, type ExecutionToolAction } from "./tool-names";
 import { formatSubtaskModelInventory, requestedModelStatus, SubtaskModelRefusal } from "./model-selection";
 import { executorDisplayLabel } from "./subtask-widget";
 
 /** Per-call batch bound, independent of worker concurrency and group admission. */
 const MAX_TASKS_PER_SUBMISSION = 128;
-/** #1371: matches the most unsettled tasks one execution can hold. */
-const MAX_STEER_TARGETS = MAX_UNSETTLED_TASKS_PER_EXECUTION;
 /** #821: longest executor label SubtasksInspect prints for one task. */
 const EXECUTOR_LABEL_MAX_CHARS = 200;
 
@@ -143,7 +140,7 @@ const SHARED_PROMPT_GUIDELINES = [
   "Steering wins over review: a steer received while reviewing interrupts that review, resumes the executor with the changed request, and reviews the replacement result.",
   "If an active adapter cannot steer its current long-running command, keep the steer queued for the next executor handoff; do not treat that transport limitation as rejection.",
   lifecycleWakeGuidanceLine(),
-  "SubtasksInspect always requires an explicit taskId, even for a single-task execution; for every other operation on one task a taskId may be omitted only when the supplied executionId contains exactly one task, otherwise use the returned taskId.",
+  "SubtasksInspect always requires an explicit taskId, even for a single-task execution; for every other operation a taskId may be omitted only when the supplied executionId contains exactly one task, otherwise use the returned taskId. SubtasksSteer can instead name several tasks with taskIds, or every task with all: true.",
   completionNotificationGuidanceLine(),
   "Start/add distinguish tasks already assigned for executor startup from tasks still waiting for capacity. Completion events report the COMPLETE verdict or not-yet-complete sibling list, plus the estimated top-off opportunity for SubtasksAdd when scheduling information is available. Use SubtasksInspect for the durable execution revision, peak concurrency, and per-phase task timing instead of expecting them in completion notifications.",
   "A conflicted result means main contains conflict markers and automatic landings are blocked. Resolve it immediately and call SubtasksMarkClean.",
@@ -2592,7 +2589,11 @@ function multiSteerResult(steer: BackgroundMultiSteerResult): Record<string, unk
   const text = [
     ...(durabilityWarning ? [formatDurabilityWarningLine(durabilityWarning)] : []),
     `${headline} — ${formatSteerOutcomeCounts(counts)}.`,
-    ...outcomes.map((outcome) => `- ${outcome.taskId} (${outcome.title}): ${outcome.status}${outcome.detail ? ` — ${outcome.detail}` : ""}`),
+    // The canonical task line ends with the task's state; review evidence reads it.
+    ...outcomes.flatMap((outcome) => [
+      `- ${outcome.taskId} · ${outcome.title} · ${outcome.status} · ${outcome.state}`,
+      ...(outcome.detail ? [`  ${outcome.detail}`] : []),
+    ]),
     ...(steer.archivedCount > 0 ? [`${steer.archivedCount} older finished task(s) are archived and were not steered.`] : []),
     ...(reached ? ["Acknowledged means the worker's transport accepted the instructions, not that the worker applied them; queued instructions are saved and delivered at startup or the next executor handoff."] : []),
     ...(reached && !complete ? ["Do not resend to the tasks that took the instructions. To retry the others, name only them, without reusing this instructionId."] : []),
@@ -2605,7 +2606,7 @@ function multiSteerResult(steer: BackgroundMultiSteerResult): Record<string, unk
     instructionId: steer.instructionId,
     interrupt: steer.interrupt,
     ...(durabilityWarning ? { durabilityWarning } : {}),
-    multiSteer: { scope: steer.scope, complete, archivedCount: steer.archivedCount, outcomes },
+    multiSteer: { scope: steer.scope, complete, archivedCount: steer.archivedCount, outcomes: outcomes.map(({ durabilityWarning: _reported, ...outcome }) => outcome) },
   }, !reached);
 }
 

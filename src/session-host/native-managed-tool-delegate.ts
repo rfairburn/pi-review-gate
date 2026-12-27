@@ -110,8 +110,8 @@ export type NativeManagedToolManager = Pick<ExecutionToolManager, "sharedManaged
  * Steer resolves its tasks in the owner's own manager and records its commands
  * synchronously after admission, with no owner callback in between. The one
  * await that can precede them (#1371: looking up a selected task that is no
- * longer held in memory) is followed by the guard. Its durable save and any live delivery follow that commit and
- * finish even if the lane falls (withholding the result is not cancellation).
+ * longer held in memory) is followed by the guard. Its durable save and any
+ * live delivery follow that commit and finish even if the lane falls (withholding the result is not cancellation).
  * Continue admits only a task the owner's manager already holds: an explicit
  * reattachment bundle stays refused by the canonical boundary before the
  * controller, and an admitted continuation is saved and pumped as on Pi.

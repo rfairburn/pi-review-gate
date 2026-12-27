@@ -12,6 +12,9 @@
 /** Every delegation action, in registration order. */
 export const EXECUTION_TOOL_ACTIONS = ["start", "add", "inspect", "watch", "continue", "steer", "interrupt", "force_merge", "mark_clean", "models"] as const;
 
+/** #1371: most tasks one `SubtasksSteer` can name; the most unsettled tasks one execution holds. */
+export const MAX_STEER_TARGETS = 128;
+
 export type ExecutionToolAction = typeof EXECUTION_TOOL_ACTIONS[number];
 
 export const EXECUTION_TOOL_NAMES: Record<ExecutionToolAction, string> = {

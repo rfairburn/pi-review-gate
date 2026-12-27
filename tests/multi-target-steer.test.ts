@@ -7,9 +7,10 @@ import {
   type BackgroundFaultHooks,
 } from "../src/execution/background-controller";
 import type { BackgroundTaskRecord } from "../src/execution/task-state";
-import { INLINE_SETTLED_TASK_LIMIT } from "../src/execution/background-group-store";
+import { INLINE_SETTLED_TASK_LIMIT, MAX_UNSETTLED_TASKS_PER_EXECUTION } from "../src/execution/background-group-store";
 import { renderSubtaskResultCollapsed } from "../src/execution/subtask-result-collapsed";
 import { renderSubtaskResultExpanded } from "../src/execution/subtask-result-expanded";
+import { projectClaudeManagedToolInput, projectClaudeManagedToolResult } from "../src/session-host/native-review-managed-evidence";
 import type { ExecutorInteractionAcknowledgement, ExecutorSteerOptions } from "../src/execution/types";
 import { settleOldestUnsettled } from "./helpers/background-controller-fixtures";
 import { assertManagedEnvelope, managedToolFixture, queuedTask, type ManagedToolFixture } from "./managed-tool-fixtures";
@@ -115,7 +116,7 @@ test("one worker's failure neither hides nor withdraws the other deliveries", as
     assert.equal(result.details.multiSteer.complete, false);
     const text = result.content[0].text as string;
     assert.match(text, /^SubtasksSteer PARTIAL: .* — 1 acknowledged, 1 failed, 1 skipped\./);
-    assert.match(text, /failed — turn interruption is unsupported/);
+    assert.match(text, /· failed · running\n  turn interruption is unsupported/);
     assert.match(text, /Do not resend to the tasks that took the instructions/);
   } finally {
     await h.close();
@@ -270,6 +271,7 @@ test("Pi and the shared managed boundary give the same multi-task steering schem
     const pi = h.fixture.piTool("SubtasksSteer");
     assert.deepEqual(shared.parameters, pi.parameters);
     assert.deepEqual(Object.keys(pi.parameters.properties), ["executionId", "taskId", "taskIds", "all", "instructions", "instructionId", "interrupt"]);
+    assert.equal(pi.parameters.properties.taskIds.maxItems, MAX_UNSETTLED_TASKS_PER_EXECUTION);
     for (const target of [{ all: true }, { taskIds: h.ids(0, 1) }, { taskIds: ["task-missing"] }]) {
       const viaBoundary = async (id: string) => {
         h.fixture.admission.admit(id, "SubtasksSteer", { executionId: h.executionId, ...target, instructions: "same", instructionId: id });
@@ -282,6 +284,26 @@ test("Pi and the shared managed boundary give the same multi-task steering schem
       assert.deepEqual(left.details.multiSteer, right.details.multiSteer);
       assert.equal(left.content[0].text.split("\n")[0], right.content[0].text.split("\n")[0]);
     }
+  } finally {
+    await h.close();
+  }
+});
+
+test("review evidence keeps a multi-task steer's targets and each steered task's state", async () => {
+  const h = await groupOf(["live", "done"]);
+  try {
+    h.run(0);
+    h.task(1).state = "landed";
+    const args = { executionId: h.executionId, taskIds: h.ids(0, 1), instructions: "go" };
+    const result = await h.steer(args);
+    const summary = projectClaudeManagedToolResult("SubtasksSteer", result.content, false, () => {}) as Record<string, unknown>;
+    assert.match(String(summary.outcome), /PARTIAL.*1 acknowledged, 1 skipped/);
+    assert.deepEqual(summary.tasks, [{ taskId: args.taskIds[0], state: "running" }, { taskId: args.taskIds[1], state: "landed" }]);
+
+    let lost = false;
+    const widest = { executionId: "exec-1", taskIds: Array.from({ length: MAX_UNSETTLED_TASKS_PER_EXECUTION }, (_, index) => `task-${index}`), instructions: "go" };
+    assert.deepEqual(projectClaudeManagedToolInput("SubtasksSteer", widest, () => { lost = true; }), widest);
+    assert.equal(lost, false);
   } finally {
     await h.close();
   }

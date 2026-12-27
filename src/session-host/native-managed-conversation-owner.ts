@@ -55,8 +55,9 @@
  * like Start. Continue and Steer likewise resolve only tasks this owner's
  * manager holds: Continue is fenced by the lane at each admission recheck and
  * before any recovery update (an explicit reattachment bundle stays refused
- * by the canonical boundary), and Steer records its command synchronously
- * after admission. Neither reads saved settings: Continue dispatches on the
+ * by the canonical boundary), and Steer records its commands synchronously
+ * after admission, or after a lane re-check when a selected task first has to
+ * be looked up in the archive (#1371). Neither reads saved settings: Continue dispatches on the
  * manager's live configuration, and admitted work is saved and pumped (Steer:
  * delivered) as on Pi even if the lane falls afterwards. Interrupt and
  * ForceMerge resolve only tasks this owner's manager holds and MarkClean

@@ -1,6 +1,7 @@
 import { tmpdir } from "node:os";
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { ChangedFile } from "./capture";
+import { relativeByFullName } from "./short-names";
 
 export type ReviewChangeRole = "submitted_workspace_change" | "captured_side_effect";
 export type ReviewLocationKind = "workspace" | "workspace_unsubmitted" | "external_temp_like" | "external_persistent";
@@ -96,7 +97,7 @@ function tempRoots(): string[] {
 }
 
 function isInsideOrSame(root: string, path: string): boolean {
-  const rel = relative(root, path);
+  const rel = relativeByFullName(root, path);
   return rel === "" || Boolean(rel) && !rel.startsWith("..") && !isAbsolute(rel);
 }
 

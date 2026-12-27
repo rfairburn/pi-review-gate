@@ -71,8 +71,9 @@
  *     carries them under their original scope, discloses the gap, and never
  *     pairs them with that later turn's results. An assessment that became due
  *     but was never recorded is handed over as `pendingReviewActivity`.
- *     Observations never create activity. Zero reported activity is never a review, and a turn that does
- *     not qualify still settles through `runReview`, which returns the
+ *     A scoped mutation can prove work without a separate root activity
+ *     note, including when a native child makes a requested correction.
+ *     A turn that does not qualify still settles through `runReview`, which returns the
  *     no-review outcome and decides whether the window closes.
  *   - Cancellation is the provider hanging up: the broker aborts the handler's
  *     signal when the row's socket closes, and `dispose()` aborts in-flight

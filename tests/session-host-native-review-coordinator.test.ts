@@ -1961,12 +1961,21 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
       assertChildWriteEvidence(first, "child-initial", 1);
       assert.equal(await harness.calls(), 1);
 
+      await harness.setMode("needs_changes");
       noteChild(hostedWrite(backend, id, "child-after-pass"));
       const secondVerdict = await send({ ...stop(id, "Confirmed the child edit."), stopHookActive: true });
       const second = await observationBundle(secondVerdict, "0002");
-      assert.match(secondVerdict.userMessage ?? "", /passed/);
+      assert.match(secondVerdict.userMessage ?? "", /changes requested/);
       assertChildWriteEvidence(second, "child-after-pass", 2);
       assert.equal(await harness.calls(), 2, "a new child edit after the pass earns exactly one more review");
+
+      // No new prompt or root activity: the child alone addresses the feedback.
+      await harness.setMode("pass");
+      noteChild(hostedWrite(backend, id, "child-correction"));
+      const corrected = await send({ ...stop(id, "The child corrected the edit."), stopHookActive: true });
+      assertChildWriteEvidence(await observationBundle(corrected, "0003"), "child-correction", 3);
+      assert.match(corrected.userMessage ?? "", /passed/);
+      assert.equal(await harness.calls(), 3, "the child-only correction earns exactly one more review");
 
       // Reads and launching another child are activity, not a recognized write.
       // Unattributed workspace drift must not rearm the pass either.
@@ -1981,7 +1990,7 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
       assert.equal(quiet.action, "allow");
       if (method === "Tools only") assert.deepEqual(quiet, { action: "allow" });
       else assert.match(quiet.userMessage ?? "", /Unattributed changes/, "the drift remains disclosed but unreviewed");
-      assert.equal(await harness.calls(), 2, "read/launch and unrelated drift do not rearm a pass");
+      assert.equal(await harness.calls(), 3, "read/launch and unrelated drift do not rearm a pass");
     } finally {
       await harness.dispose();
     }

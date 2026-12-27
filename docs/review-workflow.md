@@ -426,8 +426,9 @@ identity. The parent’s assignment, the launch, and the returned result are
 different evidence: a successful launch says nothing about whether the child
 completed its task. In hosted primary sessions, a recognized write by an
 attributed native child counts toward the parent’s review under either
-evidence method, even if the parent only reads the result. The same rule
-applies after a pass: a fresh child edit can require another review, but a
+evidence method, even if the parent only reads the result. If the reviewer
+requests changes, a child’s correction counts even when the parent only waits.
+After a pass, a fresh child edit can require another review, but a
 launch, a read, or a proved in-workspace no-op cannot. The parent’s `Stop`
 still owns the review. A Review Gate subtask that received its own review is not
 reviewed again by replaying its internal calls. For example, the hosted Claude

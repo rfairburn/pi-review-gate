@@ -4980,7 +4980,7 @@ test("#1260: the review lane keeps an agent's writes in a turn and in its same-t
     for (const observation of h.observations.slice(noted)) lane.note(window, observation, false);
     noted = h.observations.length;
   };
-  /** One Stop: what it hands the reviewer, and whether anything counted as a write. */
+  /** One Stop: what the observation lane retains and counts as a write. */
   const stop = (hookActive: boolean) => {
     const cut = lane.cut("Stop", TURN, hookActive);
     const mutation = lane.hasMutationAttempt(cut, window);
@@ -5007,7 +5007,7 @@ test("#1260: the review lane keeps an agent's writes in a turn and in its same-t
   assert.deepEqual(stop(false), { mutation: true, events: [...both("edit"), ...both("touch")] });
   feed(childWrites("-fix"));
   assert.deepEqual(stop(true), { mutation: true, events: [...both("edit-fix"), ...both("touch-fix")] },
-    "the correction's writes reach its reviewer");
+    "the lane retains the correction's writes and recognizes a mutation attempt");
 });
 
 test("#1260: a later turn follows an agent again only once a call in that turn names it", () => {

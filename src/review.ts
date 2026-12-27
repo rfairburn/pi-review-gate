@@ -1048,9 +1048,11 @@ async function runReviewSettled(
   const activity = initial
     ? mutationAttempt || deltaActivity
     : callerQualifyingToolActivity
-      // A prompt can interrupt a response before its Stop. Its retained
-      // mutation call still qualifies even if no result or activity note arrived.
-      ? qualifyingToolActivity || (input.nativeToolEvidence?.mutationAttempt === true && !!completedExchange?.userRequests.length)
+      // A scoped write proves activity for a correction or an interrupted
+      // response joined by a prompt. Native child writes have no root activity
+      // note. A pass response still needs its own qualifying write above.
+      ? qualifyingToolActivity || (input.nativeToolEvidence?.mutationAttempt === true
+          && (isCorrectionValidation || !!completedExchange?.userRequests.length))
       : hasNewQualifyingToolCall(input.window) || deltaActivity || correctionActivity;
   if (!retry && input.requireNewToolActivity === true && !capturedPassActivity && !activity) {
     return await completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_new_tool_activity" }, true);

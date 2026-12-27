@@ -1695,10 +1695,13 @@ test("New Session clones over HTTPS with host Git and launches at the checkout r
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in savedEnv)) delete process.env[k];
     Object.assign(process.env, savedEnv);
-    await harness.manager.dispose();
-    if (server?.listening) {
-      server.closeAllConnections();
-      await new Promise<void>(resolve => server!.close(() => resolve()));
+    try {
+      await harness.manager.dispose();
+    } finally {
+      if (server?.listening) {
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server!.close(() => resolve()));
+      }
     }
     rmSync(harness.root, { recursive: true, force: true });
   }

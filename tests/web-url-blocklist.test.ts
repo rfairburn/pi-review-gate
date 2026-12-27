@@ -763,8 +763,11 @@ test("a changed shared list invalidates cached acquisitions; an unchanged one do
     const newHits = origin.hits.slice(hitsAfterFirst);
     assert.deepEqual(newHits, ["start.test/open-start"], "the cached document is refetched and the denied hop is not requested");
   } finally {
-    await cache.cleanup();
-    await origin.close();
+    try {
+      await cache.cleanup();
+    } finally {
+      await origin.close();
+    }
   }
 });
 
@@ -804,8 +807,11 @@ test("a policy change while an acquisition is in flight cannot leave its documen
       "the denied hop is never requested by the retried acquisition",
     );
   } finally {
-    await cache.cleanup();
-    await origin.close();
+    try {
+      await cache.cleanup();
+    } finally {
+      await origin.close();
+    }
   }
 });
 
@@ -850,8 +856,11 @@ test("the next call after a discarded acquisition rechecks the supplied URL, fra
       "the denied supplied URL is never requested again",
     );
   } finally {
-    await cache.cleanup();
-    await origin.close();
+    try {
+      await cache.cleanup();
+    } finally {
+      await origin.close();
+    }
   }
 });
 
@@ -881,8 +890,11 @@ test("an entry added while an empty-policy acquisition is in flight denies the h
       "the destination blocked by the live update is never contacted, not even before the retry",
     );
   } finally {
-    await cache.cleanup();
-    await origin.close();
+    try {
+      await cache.cleanup();
+    } finally {
+      await origin.close();
+    }
   }
 });
 
@@ -944,8 +956,11 @@ test("WebFetch surfaces the transport's redirect denial for an allowed initial U
     assert.doesNotMatch(text, /Use BrowserExtract only if this failure plausibly requires/);
     assert.deepEqual(origin.hits, ["start.test/start", "hop.test/hop"], "the blocked destination was never requested");
   } finally {
-    await manager.cleanup();
-    await origin.close();
+    try {
+      await manager.cleanup();
+    } finally {
+      await origin.close();
+    }
   }
 });
 
@@ -965,8 +980,11 @@ test("BrowserExtract denies with the same list and never launches a render", asy
     assert.match(textOf(chained), /redirect destination/);
     assert.deepEqual(origin.hits, ["start.test/start", "hop.test/hop"], "the blocked destination was never rendered");
   } finally {
-    await manager.cleanup();
-    await origin.close();
+    try {
+      await manager.cleanup();
+    } finally {
+      await origin.close();
+    }
   }
 });
 
@@ -995,9 +1013,11 @@ test("the registered tools judge the raw supplied URL complete: /final$ permits,
       "only the two permitted acquisitions reached the origin, each fragmentless on the wire",
     );
   } finally {
-    await permitted.manager.cleanup();
-    await denied.manager.cleanup();
-    await origin.close();
+    try {
+      await Promise.all([permitted.manager.cleanup(), denied.manager.cleanup()]);
+    } finally {
+      await origin.close();
+    }
   }
 });
 
@@ -1032,8 +1052,11 @@ test("one saved list change applies to both tools; an unchanged save keeps cache
       "the blocked destination is never requested by either tool",
     );
   } finally {
-    await manager.cleanup();
-    await origin.close();
+    try {
+      await manager.cleanup();
+    } finally {
+      await origin.close();
+    }
   }
 });
 

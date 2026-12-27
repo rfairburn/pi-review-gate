@@ -312,9 +312,12 @@ async function withHarness(
     });
     assert.equal(connectionCount, 0, "nothing ever connected to the inbox endpoint");
   } finally {
-    await manager?.dispose();
-    instancesTest.setClaudeInboxBindListenerForTests(undefined);
-    await closeServer(server);
+    try {
+      await manager?.dispose();
+    } finally {
+      instancesTest.setClaudeInboxBindListenerForTests(undefined);
+      await closeServer(server);
+    }
     rmSync(root, { recursive: true, force: true });
   }
   assert.equal(existsSync(root), false, "the private test root is removed immediately");

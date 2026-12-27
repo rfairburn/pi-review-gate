@@ -1,0 +1,1 @@
+- Browser, web and session tests now close their local servers even when an earlier cleanup step fails, so one failed test no longer keeps a full test run from ending.

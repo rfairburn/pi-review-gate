@@ -732,6 +732,8 @@ test("an accepted checkpoint paused by restore is reported once and lands with t
 
 const salvageStep = /the worker cannot be resumed safely, but its files remain\. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed/;
 
+const outlivedStep = /a worker may still be writing\. Wait until SubtasksInspect shows that it has stopped, then use SubtasksForceMerge, not SubtasksContinue, .*If that is refused, copy what you need from /;
+
 async function followUpInterrupted({ state, pending, reason, landedBefore = false }: {
   state: "running" | "stopped_for_application_exit"; pending: boolean; reason: RegExp; landedBefore?: boolean;
 }): Promise<void> {
@@ -757,6 +759,19 @@ async function followUpInterrupted({ state, pending, reason, landedBefore = fals
     if (landedBefore) {
       const wave = join(f.bundle.waveRoot, "wave-manifest.json");
       await writeFile(wave, JSON.stringify({ ...JSON.parse(await readFile(wave, "utf8")), landingStatus: "landed" }));
+      // The accepted result belongs to the first follow-up, which has its own refs.
+      const record = await readOperationRecord(join(f.bundle.waveRoot, "artifacts", f.taskId, "operation.json"));
+      const resultPath = join(record.artifactDir, "result.json");
+      const { repositoryPath } = JSON.parse(await readFile(join(f.bundle.waveRoot, "capture.json"), "utf8"));
+      const firstRefs = `refs/pi-review-gate/waves/${record.waveId}/`;
+      const followUpRefs = `refs/pi-review-gate/waves/${record.waveId}-g1/`;
+      for (const line of (await git(repositoryPath, "for-each-ref", "--format=%(objectname) %(refname)", firstRefs)).split("\n")) {
+        const [commit, ref] = line.trim().split(" ");
+        await git(repositoryPath, "update-ref", ref!.replace(firstRefs, followUpRefs), commit!);
+      }
+      await writeFile(resultPath, (await readFile(resultPath, "utf8")).replaceAll(firstRefs, followUpRefs));
+      record.generation = 1;
+      await writeOperationRecord(record);
     }
 
     await restored.restore(associations);
@@ -764,7 +779,8 @@ async function followUpInterrupted({ state, pending, reason, landedBefore = fals
     assert.equal(restored.inspect(group.executionId, f.taskId).tasks[0]!.state, "paused_recoverable");
     assert.equal(messages.length, 1);
     if (landedBefore) {
-      assert.match(messages[0]!.content, salvageStep);
+      assert.match(messages[0]!.content, /check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again\./);
+      assert.equal(messages[0]!.content.includes("Then repeat the queued follow-up."), pending);
       assertOnlyCheckedStep(messages[0]!);
       await writeFile(join(f.root, "base.txt"), "base\n");
       const landed = await restored.forceMerge({ executionId: group.executionId, taskId: f.taskId, actor: "model", mergeAnyhow: false, instructionId: "salvage" });
@@ -789,8 +805,11 @@ async function followUpInterrupted({ state, pending, reason, landedBefore = fals
 test("restore after a crash during a follow-up names Continue, not the earlier accepted checkpoint", () =>
   followUpInterrupted({ state: "running", pending: false, reason: /ended without a verified clean shutdown/ }));
 
-test("restore after a crash between accepting and landing a follow-up names salvage, which lands it", () =>
+test("restore after a crash between accepting and landing a follow-up names ForceMerge, which lands it", () =>
   followUpInterrupted({ state: "running", pending: false, landedBefore: true, reason: /./ }));
+
+test("restore with a follow-up queued behind an unlanded accepted one names ForceMerge first", () =>
+  followUpInterrupted({ state: "stopped_for_application_exit", pending: true, landedBefore: true, reason: /./ }));
 
 test("restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint", () =>
   followUpInterrupted({ state: "stopped_for_application_exit", pending: true, reason: /stopped during a follow-up to an accepted checkpoint/ }));
@@ -949,11 +968,14 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
       controllers.push(controller);
       return controller;
     };
-    // A worker can outlive its host; name a live process as the writer until the first restore is done.
+    // A worker can outlive its host: record a running turn whose writer is a live
+    // process until the first restore is done. In a review that is a correction turn.
     const setWriter = async (hostPid: number): Promise<number> => {
       const current = await record();
       const previous = current.owner!.hostPid;
       current.owner!.hostPid = hostPid;
+      current.owner!.status = "active";
+      current.state = "running";
       await writeOperationRecord(current);
       return previous;
     };
@@ -1048,8 +1070,14 @@ test("a crash while a follow-up to landed work runs names salvage, which keeps t
 
 test("a crash that a follow-up worker outlives says to wait, then names salvage, which keeps the edit", () => crashInterrupted({
   followUp: true, midTurn: true, outlived: true, act: "salvage",
-  step: /a worker may still be writing\. Wait until SubtasksInspect shows that it has stopped, then use SubtasksForceMerge, not SubtasksContinue/,
+  step: outlivedStep,
 }));
+
+test("a crash that a first-turn worker outlives says to wait, then names salvage, which lands the edit", () =>
+  crashInterrupted({ outlived: true, act: "salvage", step: outlivedStep }));
+
+test("a crash that a worker outlives during a reviewed follow-up also names the folder that holds the edit", () =>
+  crashInterrupted({ followUp: true, outlived: true, act: "retained", step: outlivedStep }));
 
 test("a crash while a follow-up to a run without changes is reviewed names salvage, which lands the edit", () =>
   crashInterrupted({ followUp: true, unchanged: true, step: salvageStep, act: "salvage" }));

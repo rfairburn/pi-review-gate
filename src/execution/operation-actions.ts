@@ -1272,16 +1272,18 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
         return "retained";
       }
       if (accepted && !["running", "compacting", "retrying", "landed"].includes(record.state)) {
-        return newerThanLanded ? "accepted_after_landing" : "accepted";
+        if (!newerThanLanded) return "accepted";
+        // Each follow-up is accepted under its own numbered ref; the first
+        // result's ref is the one that already landed.
+        if (!accepted.acceptedRef?.startsWith(`refs/pi-review-gate/waves/${record.waveId}/`)) return "accepted_after_landing";
+        return continuable && evidenceSaved ? "checkpoint" : "salvage";
       }
       return continuable && evidenceSaved && !newerThanLanded ? "checkpoint" : "salvage";
     }
-    if (newerThanLanded) return "salvage";
-    await verifyInPlaceContinuation({
-      waveRoot: inspection.bundle.waveRoot, record,
-      capture: await readWaveCaptureRecord(inspection.bundle.waveRoot), manifest: inspection.manifest,
-    });
-    return evidenceSaved ? "in_place" : "salvage";
+    if (newerThanLanded || !evidenceSaved) return "salvage";
+    const capture = await readWaveCaptureRecord(inspection.bundle.waveRoot);
+    return await verifyInPlaceContinuation({ waveRoot: inspection.bundle.waveRoot, record, capture, manifest: inspection.manifest })
+      .then(() => "in_place" as const, () => "salvage" as const);
   } catch {
     return undefined;
   }

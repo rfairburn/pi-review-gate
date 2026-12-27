@@ -45,7 +45,7 @@ import type { Writable } from "node:stream";
 import test, { after } from "node:test";
 
 import { sharedManagedToolDescriptor, type ExecutionToolManager } from "../src/execution/tool";
-import { GROUP_VERSION, serializeGroupSnapshot, writeGroupSnapshot } from "../src/execution/background-group-store";
+import { GROUP_VERSION, readGroup, serializeGroupSnapshot, writeGroupSnapshot } from "../src/execution/background-group-store";
 import { newTask, transitionTaskState } from "../src/execution/task-state";
 import type { ManagedNativeEvent } from "../src/execution/wake-delivery";
 import type { StatusBroker } from "../src/session-host/broker";
@@ -1328,7 +1328,11 @@ for (const backend of ["claude", "codex"] as const) {
     connected = true;
     host.recheckCallbackDelivery!("row-a");
     host.recheckCallbackDelivery!("row-a");
-    await settle();
+    // The notice is sent, then recorded; the next run must not start in between.
+    for (const deadline = Date.now() + 10_000; (await readGroup(groupRoot)).group.tasks[0]!.restorePauseNotice !== undefined;) {
+      assert.ok(Date.now() < deadline, "the sent notice was recorded");
+      await settle();
+    }
     assert.equal(events.length, 1);
     const event = (events as readonly ManagedNativeEvent[])[0]!;
     assert.equal(event.customType === "pi-review-subtask-event" && event.kind === "failure" && event.taskId === task.taskId, true);

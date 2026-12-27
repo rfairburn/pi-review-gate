@@ -3905,6 +3905,21 @@
       "reason": "Host memory, CPU and local volume sampling.",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
+    "tests/session-peer-background.test.ts": {
+      "triage": "a",
+      "reason": "Peer activity and background counts across harnesses.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-peer-background-network.test.ts": {
+      "triage": "a",
+      "reason": "Mixed-version peer listing and relay compatibility.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-peer-background-tools.test.ts": {
+      "triage": "a",
+      "reason": "Background activity in discovery tool output and filters.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
     "tests/session-peer-own-host.test.ts": {
       "triage": "a",
       "reason": "Local host identity in peer discovery.",

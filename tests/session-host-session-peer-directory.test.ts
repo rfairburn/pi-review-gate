@@ -357,11 +357,14 @@ test("the receiver rejects sender substitution, stale launch runs, replay and in
   const { directory, switchTo, local, controller, delivered } = setup();
   const remote = sessionPeerHostId("remote");
   const target = (await directory.client("0", () => true).peers()).peers[0];
-  const from = { ...target, hostId: remote };
+  // Message attribution keeps its original closed shape, unlike a discovery row.
+  const { activeTasks, activeShells, ...sender } = target;
+  const from = { ...sender, hostId: remote };
   switchTo({ ...local, hosts: () => [remote] });
   const envelope = { from, to: address(target), messageId: crypto.randomUUID(), message: "hi" };
   const receive = (data: SessionPeerEnvelope) => directory.receive(remote, { type: "send", envelope: data }, controller.signal);
-  assert.equal((await receive({ ...envelope, from: target })).type, "error");
+  assert.equal((await receive({ ...envelope, from: sender })).type, "error");
+  assert.equal((await receive({ ...envelope, from: { ...from, activeTasks, activeShells } })).type, "error");
   assert.deepEqual(await receive(envelope), { type: "send", result: "accepted" });
   assert.deepEqual(await receive(envelope), { type: "send", result: "unknown" });
   assert.equal(delivered.length, 1);

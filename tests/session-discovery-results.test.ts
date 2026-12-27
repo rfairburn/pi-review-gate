@@ -11,7 +11,7 @@ const ownHostId = `h_${"a".repeat(43)}`;
 const hostId = `h_${"b".repeat(43)}`;
 const peer: SessionPeer = {
   hostId, sessionId: `s_${"b".repeat(43)}`, hostName: "Studio", workspace: "/Docs", sessionName: "Notes",
-  activity: "busy", harness: "claude", available: false, model: null,
+  activity: "busy", activeTasks: 1, activeShells: null, harness: "claude", available: false, model: null,
 };
 const local = { ...peer, hostId: ownHostId, sessionId: `s_${"a".repeat(43)}`, workspace: "/excluded" };
 const remote = {

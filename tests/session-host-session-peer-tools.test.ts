@@ -73,6 +73,8 @@ const PEER: SessionPeer = Object.freeze({
   model: null,
   workspace: "/work/peer",
   activity: "idle",
+  activeTasks: 0,
+  activeShells: 0,
   available: true,
 });
 const STALE = /no current proved lane context/;
@@ -652,7 +654,7 @@ describe("review evidence never retains a peer message", () => {
       const projected = projectClaudeManagedToolResult("SessionPeers", response, false, () => { lost = true; });
       assert.deepEqual(projected, {
         outcome: "partial",
-        peers: [{ hostId: HOST_ID, sessionId: SESSION_ID, harness: "claude", activity: "idle", available: true }],
+        peers: [{ hostId: HOST_ID, sessionId: SESSION_ID, harness: "claude", activity: "idle", activeTasks: 0, activeShells: 0, available: true }],
       });
       assert.equal(lost, true, "dropped labels mark the observation incomplete");
       assert.doesNotMatch(JSON.stringify(projected), /Laptop|Reviewer session|\/work\/peer/);

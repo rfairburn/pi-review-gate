@@ -28,6 +28,8 @@ const PEER: SessionPeer = {
   model: null,
   workspace: "/srv/Projects/web",
   activity: "idle",
+  activeTasks: 0,
+  activeShells: 0,
   available: true,
 };
 
@@ -69,7 +71,7 @@ describe("discovery filter schemas", () => {
 
   it("states the closed value sets", () => {
     assert.deepEqual(properties(peerFiltersSchema()).harness!.enum, ["pi", "claude", "codex"]);
-    assert.deepEqual(properties(peerFiltersSchema()).activity!.enum, ["idle", "busy", "unknown"]);
+    assert.deepEqual(properties(peerFiltersSchema()).activity!.enum, ["idle", "busy", "background", "unknown"]);
     assert.deepEqual(properties(hostFiltersSchema()).platform!.enum, [...HOST_PLATFORMS]);
     assert.deepEqual(properties(hostFiltersSchema()).arch!.enum, [...HOST_ARCHES]);
     assert.ok(HOST_PLATFORMS.includes(process.platform));
@@ -192,7 +194,7 @@ describe("peer filter matching", () => {
       assert.equal(peerMatches({ available }, { available }), true);
       assert.equal(peerMatches({ available }, { available: !available }), false);
     }
-    for (const activity of ["idle", "busy", "unknown"] as const) {
+    for (const activity of ["idle", "busy", "background", "unknown"] as const) {
       assert.equal(peerMatches({ activity }, { activity }), true);
       assert.equal(peerMatches({ activity }, { activity: activity === "idle" ? "busy" : "idle" }), false);
     }

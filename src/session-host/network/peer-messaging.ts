@@ -28,6 +28,14 @@
  *   request id is processed at most once.
  * - `{type:"response",id,body}` — the one answer to request `id`.
  *
+ * Background counts need no new frame, key, or subprotocol, because an older
+ * build ends the connection on any of those. The reader puts `background:true`
+ * in a `list` request body. A build that knows it may answer with background
+ * fields. An older host or hub answers an unknown body `refused` and keeps the
+ * connection, and the reader then asks for the original list once (see
+ * `peer-routes.ts`). A `list` request without the marker is only ever answered
+ * with original rows, which are all an older reader accepts.
+ *
  * No address is ever carried: hosts are named by canonical SPKI key ids and
  * every host id is derived locally with `sessionPeerHostId`.
  */
@@ -39,6 +47,7 @@ import {
 	isSessionPeerId,
 	isSessionPeerListing,
 	isSessionPeerResult,
+	type SessionPeer,
 	type SessionPeerListing,
 	type SessionPeerRequest,
 	type SessionPeerResponse,
@@ -183,7 +192,10 @@ export function validatePeerMessagingRequest(value: unknown): SessionPeerRequest
 	if (!isPlainObject(value)) return null;
 	switch (value.type) {
 		case "list":
-			return hasExactKeys(value, ["type"]) ? { type: "list" } : null;
+			if (hasExactKeys(value, ["type"])) return { type: "list" };
+			return hasExactKeys(value, ["type", "background"]) && value.background === true
+				? { type: "list", background: true }
+				: null;
 		case "availability":
 			if (!hasExactKeys(value, ["type", "sessionId"]) || !isSessionPeerId(value.sessionId)) return null;
 			return { type: "availability", sessionId: value.sessionId };
@@ -199,6 +211,16 @@ export function validatePeerMessagingRequest(value: unknown): SessionPeerRequest
 	}
 }
 
+/** True when the requester accepts background fields in the listing. */
+export function peerMessagingWantsBackground(request: SessionPeerRequest): boolean {
+	return request.type === "list" && request.background === true;
+}
+
+/** Any field or value that an older listing decoder rejects. */
+function hasBackgroundFields(peer: SessionPeer): boolean {
+	return Object.hasOwn(peer, "activeTasks") || Object.hasOwn(peer, "activeShells") || peer.activity === "background";
+}
+
 /**
  * True when a `send` request names exactly the proven endpoints. Other request
  * types carry no endpoint claim.
@@ -211,12 +233,14 @@ export function peerMessagingRequestBound(request: SessionPeerRequest, fromHostI
 /**
  * Strict response validation against the request type and the proven
  * responding host: a listing may name only the responder's own sessions, and a
- * resolved address must belong to the responder.
+ * resolved address must belong to the responder. Background fields are valid
+ * only when the request asked for them (`background`); original rows always are.
  */
 export function validatePeerMessagingResponse(
 	requestType: SessionPeerRequest["type"],
 	value: unknown,
 	responderHostId: string,
+	background = false,
 ): SessionPeerResponse | null {
 	if (!isPlainObject(value)) return null;
 	if (value.type === "error") {
@@ -234,6 +258,7 @@ export function validatePeerMessagingResponse(
 			const seen = new Set<string>();
 			for (const peer of listing.peers) {
 				if (peer.hostId !== responderHostId || seen.has(peer.sessionId)) return null;
+				if (!background && hasBackgroundFields(peer)) return null;
 				seen.add(peer.sessionId);
 			}
 			return { type: "list", listing };

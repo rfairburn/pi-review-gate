@@ -26,7 +26,7 @@ export const HOST_ARCHES: readonly NodeJS.Architecture[] = Object.freeze([
   "arm", "arm64", "ia32", "loong64", "mips", "mipsel", "ppc", "ppc64", "riscv64", "s390", "s390x", "x64",
 ]);
 
-const PEER_ACTIVITIES: readonly SessionPeer["activity"][] = Object.freeze(["idle", "busy", "unknown"]);
+const PEER_ACTIVITIES: readonly SessionPeer["activity"][] = Object.freeze(["idle", "busy", "background", "unknown"]);
 
 interface CommonFilters {
   /** Case-insensitive substring of the host's display name. */
@@ -117,7 +117,7 @@ const PEER_SPECS: FilterSpecs<PeerFilters> = {
   workspace: textFilter(1024, "Only peers whose workspace contains this text, ignoring case."),
   sessionName: textFilter(256, "Only peers whose session name contains this text, ignoring case."),
   available: booleanFilter("Only peers that do (true) or do not (false) currently accept live messages."),
-  activity: enumFilter(PEER_ACTIVITIES, "Only peers reporting this activity."),
+  activity: enumFilter(PEER_ACTIVITIES, "Only peers with this activity. background: idle foreground with active background tasks or shells. idle: idle foreground with both counts confirmed zero."),
 };
 
 const HOST_SPECS: FilterSpecs<HostFilters> = {
@@ -190,6 +190,8 @@ function contains(filter: string | undefined, fact: string | undefined): boolean
 /**
  * Whether a peer satisfies every given filter. Without `ownHostId` nothing is
  * known about which host is the caller's, so neither value of `own` matches.
+ * Pass a peer already normalized by `normalizeSessionPeerActivity`, so that an
+ * idle row without confirmed zero background counts reads as `unknown`.
  */
 export function matchesPeer(filters: PeerFilters, peer: SessionPeer, ownHostId?: string): boolean {
   return contains(filters.hostName, peer.hostName)

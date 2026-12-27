@@ -423,6 +423,9 @@ jobs:
           dist-test/tests/session-host-observation-pages.test.js
           dist-test/tests/session-host-platform.test.js
           dist-test/tests/session-host-resources.test.js
+          dist-test/tests/session-peer-background.test.js
+          dist-test/tests/session-peer-background-network.test.js
+          dist-test/tests/session-peer-background-tools.test.js
           dist-test/tests/session-peer-own-host.test.js
       - name: Protected peer state and native ACL storage (not terminal UI readiness)
         timeout-minutes: 8

@@ -12,7 +12,10 @@ export interface SessionPeer extends SessionPeerAddress {
   readonly harness: "pi" | "claude" | "codex";
   readonly model: string | null;
   readonly workspace: string;
-  readonly activity: "idle" | "busy" | "unknown";
+  readonly activity: "idle" | "busy" | "background" | "unknown";
+  /** Listing only. Legacy peers and message attribution omit both fields. */
+  readonly activeTasks?: number | null;
+  readonly activeShells?: number | null;
   readonly available: boolean;
 }
 
@@ -68,7 +71,7 @@ export interface SessionPeerTarget {
 }
 
 export type SessionPeerRequest =
-  | { readonly type: "list" }
+  | { readonly type: "list"; readonly background?: true }
   | { readonly type: "availability"; readonly sessionId: string }
   | { readonly type: "send"; readonly envelope: SessionPeerEnvelope }
   | { readonly type: "resolve"; readonly hostRunId: string; readonly rowId: string };
@@ -119,17 +122,39 @@ function label(value: unknown, max = 256): value is string {
   return typeof value === "string" && Buffer.byteLength(value) <= max && !/[\x00-\x1f\x7f-\x9f\p{Cs}]/u.test(value);
 }
 
+const PEER_FIELDS = "hostId sessionId hostName sessionName harness model workspace activity available";
+
+/** An old host's idle assertion covers only the foreground. */
+export function normalizeSessionPeerActivity(peer: SessionPeer): SessionPeer {
+  if (peer.activeTasks !== undefined && peer.activeShells !== undefined) return peer;
+  return { ...peer, activity: peer.activity === "busy" ? "busy" : "unknown", activeTasks: null, activeShells: null };
+}
+
+function validCount(value: unknown): value is number | null {
+  return value === null || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
+}
+
+function validActivity(value: unknown): value is Record<string, unknown> {
+  if (fields(value, PEER_FIELDS)) return value.activity === "idle" || value.activity === "busy" || value.activity === "unknown";
+  if (!fields(value, PEER_FIELDS + " activeTasks activeShells")) return false;
+  const { activeTasks, activeShells, activity } = value;
+  if (!validCount(activeTasks) || !validCount(activeShells)) return false;
+  if (activity === "idle") return activeTasks === 0 && activeShells === 0;
+  if (activity === "background") return (activeTasks ?? 0) > 0 || (activeShells ?? 0) > 0;
+  return activity === "busy" || activity === "unknown";
+}
+
 export function isSessionPeer(value: unknown): value is SessionPeer {
-  return fields(value, "hostId sessionId hostName sessionName harness model workspace activity available")
+  return validActivity(value)
     && isSessionPeerHostId(value.hostId) && isSessionPeerId(value.sessionId)
     && label(value.hostName) && label(value.sessionName) && label(value.workspace, 1024)
     && (value.model === null || label(value.model)) && typeof value.available === "boolean"
-    && (value.harness === "pi" || value.harness === "claude" || value.harness === "codex")
-    && (value.activity === "idle" || value.activity === "busy" || value.activity === "unknown");
+    && (value.harness === "pi" || value.harness === "claude" || value.harness === "codex");
 }
 
 export function isSessionPeerEnvelope(value: unknown): value is SessionPeerEnvelope {
   return fields(value, "from to message messageId") && isSessionPeer(value.from)
+    && fields(value.from, PEER_FIELDS)
     && isSessionPeerAddress(value.to) && validMessage(value.message)
     && typeof value.messageId === "string" && /^[a-f0-9-]{36}$/.test(value.messageId);
 }

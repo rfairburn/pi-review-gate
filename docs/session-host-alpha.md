@@ -1632,13 +1632,28 @@ Read the [relay trust boundary](security-model.md#session-messaging) before enab
    selects peers accepting messages on this host whose workspace contains
    `docs`. `hostName`, `workspace` and `sessionName` match case-insensitive
    substrings. `hostId` is exact. `own: false` selects remote peers. Filter by
-   `harness` (`pi`, `claude`, `codex`), `activity` (`idle`, `busy`, `unknown`)
+   `harness` (`pi`, `claude`, `codex`), `activity` (`idle`, `busy`, `background`, `unknown`)
    or `available` (boolean). Pi, Claude Code and Codex apply all filters together
    before returning text or structured data, even for older remote hosts.
    Unknown filters and invalid values are errors. `excludedCount` counts only
    peers omitted by filters, not peers missing from a partial listing. No match
    is different from no peers; `partial`, `unavailable` and `refused` still mean
    some or all peers are unknown. Filters do not change messaging permissions.
+
+   `SessionPeers({ own: true, activity: "background" })` finds local peers
+   showing **bg work**: their foreground is at rest but at least one task or
+   shell is active. A running foreground stays `busy`. Each peer reports
+   `activeTasks` and `activeShells` even while busy. These are the sidebar's
+   activity counts, not permission to stop the session. `idle` requires a
+   resting foreground and two confirmed zeros. Otherwise, where activity
+   cannot be established, the result is `unknown`.
+
+   A missing or unsupported count is `null`, not zero. For example, Codex
+   observations from the rollout and hooks alone cannot count tasks or
+   shells. Older hosts or relay paths may supply neither count; a legacy
+   foreground-only `idle` then becomes `unknown`. Older readers still receive
+   the original peer format. Activity does not determine whether a peer can
+   receive a message; check `available` separately.
 
    Choose a live recipient by harness, workspace,
    host and session name. The listing includes model information when known,

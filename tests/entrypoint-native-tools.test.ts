@@ -423,7 +423,7 @@ test("#1187: hosted Pi lists and sends under one live codemode with the direct c
   const peer = {
     hostId: `h_${"C".repeat(43)}`, sessionId: `s_${"D".repeat(43)}`,
     hostName: "Test host", sessionName: "Disposable", harness: "pi" as const,
-    model: null, workspace: "/test", activity: "idle" as const, available: true,
+    model: null, workspace: "/test", activity: "idle" as const, activeTasks: 0, activeShells: 0, available: true,
   };
   const capability = {
     titleColumns: 32,
@@ -493,12 +493,12 @@ test("#1044: only the top-level's own live codemode may list SessionPeers; other
   const peerPi = {
     hostId: `h_${"A".repeat(43)}`, sessionId: `s_${"A".repeat(43)}`,
     hostName: "Peer host", sessionName: "Peer session", harness: "pi" as const,
-    model: "some-model", workspace: "/work/peer", activity: "busy" as const, available: true,
+    model: "some-model", workspace: "/work/peer", activity: "busy" as const, activeTasks: 2, activeShells: null, available: true,
   };
   const peerClaude = {
     hostId: `h_${"B".repeat(43)}`, sessionId: `s_${"B".repeat(43)}`,
     hostName: "Other host", sessionName: "Other session", harness: "claude" as const,
-    model: null, workspace: "/work/other", activity: "idle" as const, available: false,
+    model: null, workspace: "/work/other", activity: "idle" as const, activeTasks: 0, activeShells: 0, available: false,
   };
   const capability = {
     titleColumns: 32,

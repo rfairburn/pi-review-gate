@@ -3,9 +3,10 @@ import { stripVTControlCharacters } from "node:util";
 import { truncateToWidth } from "pi-session-host-tui";
 import { SIDEBAR_WIDTH } from "./compositor";
 import type { NativeInstanceView } from "./instances";
+import { isNativeCategoryUnsupported, observedForegroundAtRest } from "./native-status";
 import {
   SESSION_PEER_MAX_PEERS, SESSION_PEER_TIMEOUT_MS, isSessionPeerAddress,
-  isSessionPeerEnvelope, isSessionPeerListing, isSessionPeerSend,
+  isSessionPeerEnvelope, isSessionPeerListing, isSessionPeerSend, normalizeSessionPeerActivity,
   type SessionPeer, type SessionPeerAddress, type SessionPeerClient, type SessionPeerEnvelope,
   type SessionPeerListing, type SessionPeerRequest, type SessionPeerResponse,
   type SessionPeerResult, type SessionPeerSend, type SessionPeerTarget,
@@ -21,7 +22,26 @@ export interface SessionPeerNetwork {
   message(hostId: string, request: SessionPeerRequest, signal: AbortSignal): Promise<SessionPeerResponse>;
 }
 
-type Row = Pick<NativeInstanceView, "id" | "label" | "workspace" | "backend" | "lifecycle" | "hasLiveProcess" | "busy">;
+type Row = Pick<NativeInstanceView, "id" | "label" | "workspace" | "backend" | "lifecycle" | "hasLiveProcess" | "busy">
+  & Partial<Pick<NativeInstanceView, "activeTasks" | "activeShells" | "statusSupport" | "pendingInput" | "inputSurface">>;
+
+function listingActivity(row: Row): Pick<SessionPeer, "activity" | "activeTasks" | "activeShells"> {
+  const count = (kind: "tasks" | "shells", value: number | null | undefined) =>
+    !isNativeCategoryUnsupported(row.statusSupport, kind) && typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+      ? value : null;
+  const activeTasks = count("tasks", row.activeTasks);
+  const activeShells = count("shells", row.activeShells);
+  const work = (activeTasks ?? 0) > 0 || (activeShells ?? 0) > 0;
+  const rest = observedForegroundAtRest(row);
+  // Like the sidebar, only a confirmed resting foreground makes work background-only.
+  let activity: SessionPeer["activity"] = "unknown";
+  if (!isNativeCategoryUnsupported(row.statusSupport, "agent")) {
+    if (row.busy === true || (work && !rest)) activity = "busy";
+    else if (work) activity = "background";
+    else if (rest && activeTasks === 0 && activeShells === 0) activity = "idle";
+  }
+  return { activity, activeTasks, activeShells };
+}
 interface DirectoryOptions {
   network(): SessionPeerNetwork | undefined;
   rows(): readonly Row[];
@@ -78,7 +98,7 @@ export class SessionPeerDirectory {
     this.#options = options;
   }
 
-  #entries(network: SessionPeerNetwork, listing = false): Entry[] {
+  #entries(network: SessionPeerNetwork, mode: "sender" | "legacy" | "listing" = "sender"): Entry[] {
     const entries = new Map<string, Entry | null>();
     for (const row of this.#options.rows()) {
       if (!row.hasLiveProcess || row.lifecycle !== "alive") continue;
@@ -90,7 +110,8 @@ export class SessionPeerDirectory {
       if (target.harness === "claude" && target.transcriptKey) identity.push(target.transcriptKey);
       const sessionId = "s_" + createHash("sha256").update(JSON.stringify(identity)).digest("base64url");
       // Native models are discovery metadata only. Leave sender attribution unchanged.
-      const model = listing || target.harness === "pi" ? target.model : undefined;
+      const model = mode !== "sender" || target.harness === "pi" ? target.model : undefined;
+      const activity: SessionPeer["activity"] = row.busy === null ? "unknown" : row.busy ? "busy" : "idle";
       const peer: SessionPeer = {
         hostId: network.hostId, sessionId, hostName: display(network.hostName),
         // Pi's unsaved title can be the opening prompt. Share only a single
@@ -100,7 +121,7 @@ export class SessionPeerDirectory {
           : display(row.label),
         harness: target.harness, workspace: display(row.workspace, 1024),
         model: model ? display(model) : null,
-        activity: row.busy === null ? "unknown" : row.busy ? "busy" : "idle",
+        ...(mode === "listing" ? listingActivity(row) : { activity }),
         available: target.available,
       };
       // Two simultaneous registrations for one conversation are ambiguous.
@@ -127,14 +148,14 @@ export class SessionPeerDirectory {
           const remote = await Promise.all(network.hosts().map(hostId => this.#remotePeers(network, hostId, collection)));
           if (!current() || !source.target.current() || !this.#current(network)) return refused;
           if (limit.aborted) return unavailable;
-          const peers = this.#entries(network, true).filter(entry => entry.rowId !== rowId).map(entry => entry.peer);
+          const peers = this.#entries(network, "listing").filter(entry => entry.rowId !== rowId).map(entry => entry.peer);
           let partial = false;
           const connected = new Set(network.hosts());
           for (const result of remote) {
             if (result.outcome === "refused") continue;
             if (result.outcome !== "complete") partial = true;
             for (const peer of result.peers) {
-              if (connected.has(peer.hostId)) peers.push(peer);
+              if (connected.has(peer.hostId)) peers.push(normalizeSessionPeerActivity(peer));
               else partial = true;
             }
           }
@@ -159,7 +180,7 @@ export class SessionPeerDirectory {
   }
 
   async #remotePeers(network: SessionPeerNetwork, hostId: string, signal: AbortSignal): Promise<SessionPeerListing> {
-    const reply = await bounded<SessionPeerResponse>(() => network.message(hostId, { type: "list" }, signal),
+    const reply = await bounded<SessionPeerResponse>(() => network.message(hostId, { type: "list", background: true }, signal),
       signal, { type: "error", result: "unavailable" });
     if (reply.type === "error" && reply.result === "refused") return refused;
     return reply.type === "list" && isSessionPeerListing(reply.listing)
@@ -198,7 +219,10 @@ export class SessionPeerDirectory {
     if (!network || network.signal.aborted || signal.aborted || !network.hosts().includes(fromHostId)) return denied;
     const limit = deadline(network, signal);
     switch (request.type) {
-      case "list": return { type: "list", listing: this.#listing(this.#entries(network, true).map(entry => entry.peer)) };
+      case "list": {
+        const entries = this.#entries(network, request.background ? "listing" : "legacy");
+        return { type: "list", listing: this.#listing(entries.map(entry => entry.peer)) };
+      }
       case "availability": {
         const { sessionId } = request;
         const available = this.#entries(network).some(entry => entry.peer.sessionId === sessionId && entry.peer.available);

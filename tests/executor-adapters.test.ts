@@ -211,6 +211,183 @@ test("Claude executor forwards SDK tool_use and tool_result blocks with their ca
   }
 });
 
+test("Claude executor reports invalid parent tool activity without admitting it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-claude-scope-gap-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    await mkdir(artifactDir);
+    const messages = [
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: "invalid.parent",
+        message: { content: [
+          { type: "text", text: "ordinary text" },
+          { type: "tool_use", id: "dropped-use-1", name: "Read", input: { file_path: "dropped.txt" } },
+          { type: "tool_use", id: "dropped-use-2", name: "Read", input: { file_path: "dropped-too.txt" } },
+        ] },
+      },
+      {
+        type: "user", session_id: "claude-session", parent_tool_use_id: "invalid.parent",
+        message: { content: [
+          { type: "text", text: "ordinary result text" },
+          { type: "tool_result", tool_use_id: "dropped-result", content: "private dropped result", is_error: false },
+        ] },
+      },
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: "invalid.parent",
+        message: { content: [{ type: "text", text: "plain text only" }] },
+      },
+      { type: "result", subtype: "success", result: "completed", session_id: "claude-session" },
+    ];
+    const query = {
+      async initializationResult() {},
+      async enqueue() {},
+      async interrupt() { return { still_queued: [] }; },
+      close() {},
+      [Symbol.asyncIterator]() {
+        return (async function* () {
+          for (const message of messages) yield message as never;
+        })();
+      },
+    };
+    const adapter = new ClaudeExecutorAdapter(
+      { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
+      {
+        loadSdk: async () => ({
+          query: ((request: { prompt: AsyncIterable<unknown> }) => {
+            void request.prompt[Symbol.asyncIterator]().next();
+            return query;
+          }) as never,
+        }),
+      },
+    );
+    const observations: ExecutorToolObservation[] = [];
+    let gaps = 0;
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "work",
+      artifactDir,
+      turn: 1,
+      onToolObservation: (event) => observations.push(event),
+      onToolScopeGap: () => { gaps++; },
+    });
+    assert.equal(result.text, "completed");
+    assert.equal(gaps, 2, "one gap per dropped tool-bearing message, none for plain text");
+    assert.deepEqual(observations, [], "invalid parent ids never admit tool observations");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Claude executor retains structured non-media fields while omitting encoded media", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-claude-structured-result-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    await mkdir(artifactDir);
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const extensionlessPath = "/var/tmp/worker-output-without-extension";
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]).toString("base64");
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]).toString("base64");
+    const gif = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00]).toString("base64");
+    const tiffLittle = Buffer.concat([Buffer.from([0x49, 0x49, 0x2a, 0x00]), Buffer.alloc(20, 0x11)]).toString("base64");
+    const tiffBig = Buffer.concat([Buffer.from([0x4d, 0x4d, 0x00, 0x2a]), Buffer.alloc(20, 0x22)]).toString("base64");
+    const ico = Buffer.concat([Buffer.from([0x00, 0x00, 0x01, 0x00]), Buffer.alloc(20, 0x33)]).toString("base64");
+    const photoshop = Buffer.concat([Buffer.from([0x38, 0x42, 0x50, 0x53]), Buffer.alloc(20, 0x44)]).toString("base64");
+    const bitmap = Buffer.from([0x42, 0x4d, 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0]).toString("base64");
+    const privateImage = "private-image-bytes";
+    const privateBytes = "private-byte-value";
+    const messages = [
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: null,
+        message: { content: [{ type: "tool_use", id: "structured-result", name: "Read", input: { file_path: "structured.txt" } }] },
+      },
+      {
+        type: "user", session_id: "claude-session", parent_tool_use_id: null,
+        message: { content: [{ type: "tool_result", tool_use_id: "structured-result", is_error: false,
+          content: {
+            data: commit,
+            content: extensionlessPath,
+            status: "completed",
+            result: "useful sibling",
+            identifier: { data: "Qk0" },
+            bitmap: { data: bitmap },
+            declared: { mime_type: "image/jxl", content: "opaque-image-bytes" },
+            mediaData: { data: png, note: "keep data sibling" },
+            mediaContent: { content: jpeg, note: "keep content sibling" },
+            dataUrl: { data: `data:image/gif;base64,${gif}`, note: "keep URL sibling" },
+            tiffLittle: { data: tiffLittle, note: "keep TIFF little sibling" },
+            tiffBig: { content: tiffBig, note: "keep TIFF big sibling" },
+            ico: { data: ico, note: "keep ICO sibling" },
+            photoshop: { content: photoshop, note: "keep Photoshop sibling" },
+            typedImage: { type: "image", filePath: "/tmp/private.png", caption: "private caption", data: privateImage },
+            byteRecord: { bytes: privateBytes, path: "/tmp/bytes.png" },
+          },
+        }] },
+      },
+      { type: "result", subtype: "success", result: "completed", session_id: "claude-session" },
+    ];
+    const query = {
+      async initializationResult() {},
+      async enqueue() {},
+      async interrupt() { return { still_queued: [] }; },
+      close() {},
+      [Symbol.asyncIterator]() {
+        return (async function* () {
+          for (const message of messages) yield message as never;
+        })();
+      },
+    };
+    const adapter = new ClaudeExecutorAdapter(
+      { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
+      {
+        loadSdk: async () => ({
+          query: ((request: { prompt: AsyncIterable<unknown> }) => {
+            void request.prompt[Symbol.asyncIterator]().next();
+            return query;
+          }) as never,
+        }),
+      },
+    );
+    const observations: ExecutorToolObservation[] = [];
+    let gaps = 0;
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "work",
+      artifactDir,
+      turn: 1,
+      onToolObservation: (event) => observations.push(event),
+      onToolScopeGap: () => { gaps++; },
+    });
+    assert.equal(result.text, "completed");
+    const ended = observations.find(event => event.observationId === "structured-result" && event.stage === "end");
+    assert.ok(ended);
+    assert.deepEqual(ended.result, {
+      data: commit,
+      content: extensionlessPath,
+      status: "completed",
+      result: "useful sibling",
+      identifier: { data: "Qk0" },
+      bitmap: { data: "[media payload omitted]" },
+      declared: { mime_type: "image/jxl", payload: "[media payload omitted]" },
+      mediaData: { data: "[media payload omitted]", note: "keep data sibling" },
+      mediaContent: { content: "[media payload omitted]", note: "keep content sibling" },
+      dataUrl: { data: "[media payload omitted]", note: "keep URL sibling" },
+      tiffLittle: { data: "[media payload omitted]", note: "keep TIFF little sibling" },
+      tiffBig: { content: "[media payload omitted]", note: "keep TIFF big sibling" },
+      ico: { data: "[media payload omitted]", note: "keep ICO sibling" },
+      photoshop: { content: "[media payload omitted]", note: "keep Photoshop sibling" },
+      typedImage: { type: "image", filePath: "/tmp/private.png", caption: "private caption", payload: "[media payload omitted]" },
+      byteRecord: { path: "/tmp/bytes.png", payload: "[media payload omitted]" },
+    });
+    const serialized = JSON.stringify(ended.result);
+    for (const withheld of [png, jpeg, gif, tiffLittle, tiffBig, ico, photoshop, privateImage, privateBytes]) {
+      assert.equal(serialized.includes(withheld), false, "encoded media and private byte payloads stay withheld");
+    }
+    assert.equal(gaps, 0, "media omission is not a worker-scope gap");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Pi executor child loads the review-gate extension in executor role without inheriting disablement", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-executor-env-"));
   try {
@@ -2060,6 +2237,39 @@ test("Codex projector replays items before an ordered retirement marker", () => 
   assert.deepEqual(observations.map((event) => [event.observationId, event.stage]),
     [["cmd-wire", "start"], ["cmd-wire", "end"]]);
   assert.ok(observations.every(event => event.delayed), "a buffered start cannot establish a prestate");
+});
+
+test("Codex projector discloses tool items dropped by a canceled turn start", () => {
+  let textGaps = 0;
+  const textOnly = new CodexAppServerOperationProjector(() => { textGaps++; });
+  textOnly.bindRootThread("root");
+  textOnly.beginRootTurn();
+  textOnly.observe("item/completed", {
+    threadId: "child", turnId: "replacement", item: { type: "agentMessage", text: "ordinary text" },
+  });
+  textOnly.cancelRootTurn();
+  assert.equal(textGaps, 0, "plain text is not withheld tool activity");
+
+  let gaps = 0;
+  const projector = new CodexAppServerOperationProjector(() => { gaps++; });
+  projector.bindRootThread("root");
+  projector.confirmRootTurn("root", "initial");
+  projector.observe("item/completed", {
+    threadId: "root", turnId: "initial",
+    item: { type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", status: "completed", receiverThreadIds: ["child"] },
+  });
+  assert.deepEqual([...projector.provenChildren()], ["child"]);
+  projector.beginRootTurn();
+  const command = { type: "commandExecution", id: "child-command", command: "printf child", status: "completed", exit_code: 0, aggregated_output: "child" };
+  const change = { type: "fileChange", id: "child-change", changes: [{ path: "child.txt", kind: "add" }] };
+  assert.deepEqual(projector.observe("item/completed", { threadId: "child", turnId: "replacement", item: command }), []);
+  assert.deepEqual(projector.observe("item/completed", { threadId: "child", turnId: "replacement", item: change }), []);
+  projector.observe("item/completed", {
+    threadId: "child", turnId: "replacement", item: { type: "agentMessage", text: "ordinary text" },
+  });
+  projector.cancelRootTurn();
+  assert.equal(gaps, 1, "one bounded gap covers the discarded tool batch");
+  assert.deepEqual([...projector.provenChildren()], ["child"], "cancellation does not change child ownership");
 });
 
 test("Codex projector retains every sequential operation, collection entry, and diagnostic tail", () => {

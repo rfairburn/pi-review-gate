@@ -422,7 +422,7 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
             stdout.append(line);
             parser.push(line);
             activity.push(line);
-            observeClaudeToolActivity(message, request.onToolObservation, toolUses, childToolActivity, nativeBackground);
+            observeClaudeToolActivity(message, request.onToolObservation, request.onToolScopeGap, toolUses, childToolActivity, nativeBackground);
             observeClaudeWatchEvent(message, observe);
             if (typeof message.session_id === "string") effectiveSessionId = message.session_id;
             if (message.type === "system" && message.subtype === "background_tasks_changed") {
@@ -930,10 +930,48 @@ const CLAUDE_MEDIA_BYTE_KEYS: ReadonlySet<string> = new Set([
   "base64", "blob", "bytes", "buffer", "imagebytes", "contentbytes",
 ]);
 
+const CLAUDE_MEDIA_SIGNATURES = [
+  { offset: 0, bytes: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] }, // PNG
+  { offset: 0, bytes: [0xff, 0xd8, 0xff] }, // JPEG
+  { offset: 0, bytes: [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] }, // GIF87a
+  { offset: 0, bytes: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] }, // GIF89a
+  { offset: 0, bytes: [0x25, 0x50, 0x44, 0x46, 0x2d] }, // PDF
+  { offset: 0, bytes: [0x49, 0x49, 0x2a, 0x00] }, // TIFF little-endian
+  { offset: 0, bytes: [0x4d, 0x4d, 0x00, 0x2a] }, // TIFF big-endian
+  { offset: 0, bytes: [0x00, 0x00, 0x01, 0x00] }, // ICO
+  { offset: 0, bytes: [0x38, 0x42, 0x50, 0x53] }, // Photoshop
+  { offset: 0, bytes: [0x52, 0x49, 0x46, 0x46] }, // RIFF (WebP, WAV, AVI)
+  { offset: 0, bytes: [0x4f, 0x67, 0x67, 0x53] }, // Ogg
+  { offset: 0, bytes: [0x66, 0x4c, 0x61, 0x43] }, // FLAC
+  { offset: 0, bytes: [0x49, 0x44, 0x33] }, // MP3
+  { offset: 4, bytes: [0x66, 0x74, 0x79, 0x70] }, // MP4/ISO BMFF
+] as const;
+
+function claudeKnownMediaSignature(value: string): boolean {
+  // Only inspect a bounded header. Base64 shape alone is not media evidence:
+  // commit hashes and extensionless paths use the same alphabet.
+  let header = "";
+  for (let i = 0; i < value.length && header.length < 48; i++) {
+    const char = value[i]!;
+    if (!/[\t\r\n ]/u.test(char)) header += char;
+  }
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/u.test(header)) return false;
+  const decoded = Buffer.from(header, "base64");
+  // The two-letter BMP prefix alone also matches short identifiers.
+  const bitmap = decoded.length >= 14 && decoded[0] === 0x42 && decoded[1] === 0x4d
+    && decoded.subarray(6, 10).every(byte => byte === 0) && decoded.readUInt32LE(10) >= 14;
+  return bitmap || CLAUDE_MEDIA_SIGNATURES.some(signature => {
+    const end = signature.offset + signature.bytes.length;
+    return decoded.length >= end
+      && signature.bytes.every((byte, index) => decoded[signature.offset + index] === byte);
+  });
+}
+
 function claudeEncodedMedia(value: unknown): boolean {
   if (typeof value !== "string") return false;
-  return /^data:.*;base64,/iu.test(value)
-    || (value.length >= 32 && /^[A-Za-z0-9+/_-]+={0,2}$/u.test(value));
+  // Explicitly typed media records are handled by claudeMediaRecord. For an
+  // untyped field, require a data URL or positive media-signature evidence.
+  return /^data:.*;base64,/iu.test(value) || claudeKnownMediaSignature(value);
 }
 
 function claudeMediaMime(value: unknown): boolean {
@@ -946,19 +984,21 @@ function claudeMediaMime(value: unknown): boolean {
 function claudeMediaRecord(value: Record<string, unknown>): boolean {
   const type = Object.getOwnPropertyDescriptor(value, "type")?.value;
   if (typeof type === "string" && /^(image|audio|video|document|pdf)$/iu.test(type)) return true;
-  if (["mimeType", "mediaType", "media_type"].some((key) =>
+  if (["mimeType", "mime_type", "mediaType", "media_type"].some((key) =>
     claudeMediaMime(Object.getOwnPropertyDescriptor(value, key)?.value))) return true;
   if (["base64", "blob", "bytes", "buffer", "imageBytes", "contentBytes"].some((key) => Object.hasOwn(value, key))) {
     return true;
   }
-  if (["data", "content"].some((key) => Object.hasOwn(value, key) && claudeEncodedMedia(value[key]))) return true;
+  // Encoded data/content fields are projected individually below so their
+  // non-media siblings survive. Explicit media records still fail closed as
+  // a whole record through the checks above.
   return false;
 }
 
 function claudeMediaMetadata(value: Record<string, unknown>, depth = 0): Record<string, unknown> {
   if (depth >= 4 || !isRecord(value) || Array.isArray(value)) return {};
   const metadata: Record<string, unknown> = {};
-  for (const key of ["type", "caption", "path", "filePath", "uri", "mimeType", "mediaType", "media_type", "name"]) {
+  for (const key of ["type", "caption", "path", "filePath", "uri", "mimeType", "mime_type", "mediaType", "media_type", "name"]) {
     const child = value[key];
     if (typeof child === "string" || typeof child === "number" || typeof child === "boolean" || child === null) {
       metadata[key] = child;
@@ -1079,16 +1119,23 @@ function flushClaudeChildToolObservations(
 function observeClaudeToolActivity(
   message: SDKMessage,
   onObservation: ExecutorRequest["onToolObservation"],
+  onScopeGap: ExecutorRequest["onToolScopeGap"],
   toolUses: Map<string, ClaudeToolUseRecord>,
   childActivity: ClaudeChildToolActivity,
   nativeBackground: ClaudeNativeBackgroundState,
 ): void {
   const value = message as unknown as Record<string, unknown>;
   const parentToolUseId = claudeMessageParentToolUseId(value);
-  if (parentToolUseId === null) return;
-  const scopedId = (id: string) => JSON.stringify([parentToolUseId, id]);
   const payload = isRecord(value.message) ? value.message : undefined;
   const content = payload?.content;
+  if (parentToolUseId === null) {
+    if (Array.isArray(content) && content.some(block =>
+      isRecord(block) && (block.type === "tool_use" || block.type === "tool_result"))) {
+      onScopeGap?.();
+    }
+    return;
+  }
+  const scopedId = (id: string) => JSON.stringify([parentToolUseId, id]);
   if (!Array.isArray(content)) return;
   if (value.type === "assistant") {
     for (const block of content) {

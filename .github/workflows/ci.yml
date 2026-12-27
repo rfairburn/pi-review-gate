@@ -1820,6 +1820,9 @@ jobs:
           --test-name-pattern="^Codex projector replays items before an ordered retirement marker$"
           --test-name-pattern="^Codex projector retains every sequential operation, collection entry, and diagnostic tail$"
           --test-name-pattern="^Codex projector attributes only positively associated native children$"
+          --test-name-pattern="^Claude executor reports invalid parent tool activity without admitting it$"
+          --test-name-pattern="^Claude executor retains structured non-media fields while omitting encoded media$"
+          --test-name-pattern="^Codex projector discloses tool items dropped by a canceled turn start$"
           --test-name-pattern="^Codex projector keeps SessionSend and SessionSpawn payloads withheld$"
           --test-name-pattern="^Claude executor forwards SDK tool_use and tool_result blocks with their call identity$"
           dist-test/tests/executor-adapters.test.js

@@ -149,6 +149,12 @@ function isSpecialItem(type: string): boolean {
     || type === "imagegeneration" || type === "sleep";
 }
 
+function isProjectableToolItemType(type: string): boolean {
+  return isSpecialItem(type) || [
+    "commandexecution", "filechange", "mcptoolcall", "dynamictoolcall", "websearch",
+  ].includes(type);
+}
+
 function isErrorStatus(status: unknown): boolean | undefined {
   if (status === "failed") return true;
   if (status === "completed" || status === "declined") return false;
@@ -624,6 +630,13 @@ export class CodexAppServerOperationProjector {
 
   /** Drop an unconfirmed turn-start window, failing closed rather than guessing its turn. */
   cancelRootTurn(): void {
+    // A failed replacement can discard items from a child that is still
+    // running. Disclose that loss once, without replaying or admitting it.
+    const hasProjectableTool = this.#buffered.some(entry => {
+      if ("retireTurnId" in entry || typeof entry.item.type !== "string") return false;
+      return isProjectableToolItemType(normalized(entry.item.type));
+    });
+    if (hasProjectableTool) this.onScopeGap?.();
     this.#turnStartPending = false;
     this.#buffered.length = 0;
   }
@@ -677,7 +690,7 @@ export class CodexAppServerOperationProjector {
     } else {
       if (!this.#children.get(envelope.threadId)) {
         const type = normalized(envelope.item.type as string);
-        if (!this.#reportedGap && (isSpecialItem(type) || ["commandexecution", "filechange", "mcptoolcall", "dynamictoolcall", "websearch"].includes(type))) {
+        if (!this.#reportedGap && isProjectableToolItemType(type)) {
           this.#reportedGap = true;
           this.onScopeGap?.();
         }

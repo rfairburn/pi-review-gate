@@ -762,6 +762,9 @@
             "^Codex projector replays items before an ordered retirement marker$",
             "^Codex projector retains every sequential operation, collection entry, and diagnostic tail$",
             "^Codex projector attributes only positively associated native children$",
+            "^Claude executor reports invalid parent tool activity without admitting it$",
+            "^Claude executor retains structured non-media fields while omitting encoded media$",
+            "^Codex projector discloses tool items dropped by a canceled turn start$",
             "^Codex projector keeps SessionSend and SessionSpawn payloads withheld$",
             "^Claude executor forwards SDK tool_use and tool_result blocks with their call identity$"
           ]

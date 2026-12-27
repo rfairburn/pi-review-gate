@@ -2181,6 +2181,15 @@ jobs:
       - name: Windows atomic replacement and steering persistence
         timeout-minutes: 5
         run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^#823 " dist-test/tests/durable-write.test.js dist-test/tests/background-controller-steering.test.js
+      - name: Steering several subtasks in one call
+        timeout-minutes: 5
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/multi-target-steer.test.js
+      - name: Managed tool lane action guards
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^guarded Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, and MarkClean and lane-fenced Watch and Models are offered; an action outside the scope stays unavailable$"
+          dist-test/tests/session-host-native-managed-tool-delegate.test.js
       - name: Windows settings save while the config file is being read
         # #1288: a real open read handle makes Windows refuse the rename.
         timeout-minutes: 3

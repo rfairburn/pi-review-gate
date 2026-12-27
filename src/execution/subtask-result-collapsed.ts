@@ -38,6 +38,7 @@
  */
 import { isActiveTaskState, type BackgroundTaskState } from "./task-state";
 import { requestedModelStatus } from "./model-selection";
+import { formatSteerOutcomeCounts, steerOutcomeCounts } from "./steer-outcomes";
 import { recordedFinalRuntime } from "./subtask-notifications";
 import { readToolProtectionRefusal } from "../tool-protection/display";
 import { visibleTerminalText } from "../tool-result-text";
@@ -154,6 +155,11 @@ export const renderSubtaskResultCollapsed: SubtaskCollapsedResultRenderer = (val
 
   const action = details && typeof details.action === "string" ? details.action : undefined;
   const toolName = action ? ACTION_TOOL_NAMES[action] ?? action : operationLabel(details);
+
+  // #1371: a multi-task steer names every task's own outcome, also when none took it.
+  if (action === "steer" && isRecord(details?.multiSteer)) {
+    return cardComponent(withDurabilityWarning(multiSteerCard(details, details.multiSteer, args, isError), details), theme);
+  }
 
   if (isError) {
     // #661: this gate refused the call before the tool was entered, so there is
@@ -629,6 +635,29 @@ function instructionCard(action: "continue" | "steer", details: Record<string, a
   if (args?.interrupt === true || command?.interrupt === true) {
     lines.push(...bodyLines(["Interrupt first: yes"], undefined, 1));
   }
+  return lines;
+}
+
+/** #1371: tasks that missed the instruction come first, so the row bound never hides them behind successes. */
+function multiSteerCard(
+  details: Record<string, any>,
+  multiSteer: Record<string, any>,
+  args: Record<string, any> | undefined,
+  isError: boolean,
+): CardLine[] {
+  const outcomes = Array.isArray(multiSteer.outcomes) ? multiSteer.outcomes.filter(isRecord) : [];
+  const missed = (outcome: Record<string, any>) => outcome.status === "failed" || outcome.status === "skipped";
+  const reach = multiSteer.scope === "all" ? "whole group" : `${outcomes.length} task(s)`;
+  const outcomeWord = isError ? "failed" : multiSteer.complete === true ? "" : "partial";
+  const lines = headerLines("SubtasksSteer", [reach, outcomeWord, formatSteerOutcomeCounts(steerOutcomeCounts(outcomes))].filter(Boolean).join(" · "));
+  if (typeof args?.instructions === "string" && args.instructions.trim()) lines.push(...bodyLines([firstLine(args.instructions)], undefined, 1));
+  if (details.interrupt === true) lines.push(...bodyLines(["Interrupt first: yes"], undefined, 1));
+  const ordered = [...outcomes.filter((outcome) => outcome.status === "failed"), ...outcomes.filter((outcome) => outcome.status === "skipped"), ...outcomes.filter((outcome) => !missed(outcome))];
+  for (const outcome of ordered.slice(0, MAX_INLINE_TASKS)) {
+    const detail = missed(outcome) && typeof outcome.detail === "string" ? ` — ${visibleTerminalText(outcome.detail)}` : "";
+    lines.push(...bodyLines([`${stringOr(outcome.taskId, "?")} · ${stringOr(outcome.status, "unknown")}${detail}`], outcome.status === "failed" ? "error" : undefined, 1));
+  }
+  if (ordered.length > MAX_INLINE_TASKS) lines.push(...bodyLines([`… and ${ordered.length - MAX_INLINE_TASKS} more task(s)`], "muted", 1));
   return lines;
 }
 

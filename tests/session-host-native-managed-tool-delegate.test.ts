@@ -311,11 +311,11 @@ test("the default delegate exposes nothing and reaches no manager", async () => 
   assert.throws(() => createNativeManagedToolDelegate({ resolveScope: "nope" as never }), /scope resolver function/);
 });
 
-test("guarded Start, Add, Inspect, Continue, Interrupt, ForceMerge, and MarkClean and lane-fenced Watch, Steer, and Models are offered; an action outside the scope stays unavailable", async () => {
+test("guarded Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, and MarkClean and lane-fenced Watch and Models are offered; an action outside the scope stays unavailable", async () => {
   assert.deepEqual(NATIVE_LANE_FENCED_ACTIONS, ["start", "add", "inspect", "watch", "continue", "steer", "interrupt", "force_merge", "mark_clean", "models"]);
   assert.ok(Object.isFrozen(NATIVE_LANE_FENCED_ACTIONS));
-  // Every fenced action is either lane-guarded in the controller or finishes synchronously (Watch, Steer, Models).
-  assert.deepEqual(NATIVE_LANE_FENCED_ACTIONS.filter((action) => !EFFECT_GUARDED_ACTIONS.includes(action)), ["watch", "steer", "models"]);
+  // Every fenced action is either lane-guarded in the controller or finishes synchronously (Watch, Models).
+  assert.deepEqual(NATIVE_LANE_FENCED_ACTIONS.filter((action) => !EFFECT_GUARDED_ACTIONS.includes(action)), ["watch", "models"]);
   assert.deepEqual(ALL_ACTIONS.filter((candidate) => !NATIVE_LANE_FENCED_ACTIONS.includes(candidate)), []);
   const host = await hostManager(ALL_ACTIONS);
   try {
@@ -1722,8 +1722,8 @@ test("Steer through the lane commits synchronously after admission, reaches only
     const task = firstTask(hostA, executionId);
     const args = { executionId, taskId: task.taskId, instructions: "change course" };
 
-    // Canonical result with no lane guard (Steer has no await before its
-    // commit); the command is already recorded when the first save runs.
+    // Canonical result with the lane guard (a multi-task Steer can await an
+    // archive lookup before its commit); this command is already recorded when the first save runs.
     const atFirstSave: string[][] = [];
     const steered = await withSaveHook(hostA, () => atFirstSave.push(commandsOf(task, "steer")), () =>
       delegate.callTool(laneA.context, { name: "SubtasksSteer", arguments: args }));
@@ -1732,10 +1732,19 @@ test("Steer through the lane commits synchronously after admission, reaches only
     const call = hostA.handlerCalls.at(-1)!;
     assert.equal(call.action, "steer");
     assert.equal(call.binding.ownerScopedInputsOnly, true);
-    assert.equal(call.binding.effectGuard, undefined, "Steer carries no effect guard");
+    assert.equal(call.binding.effectGuard?.isCurrent(), true, "Steer carries the lane guard");
     assert.match(call.binding.toolCallId, /^native-mcp-call-[0-9a-f-]{36}$/);
     assert.deepEqual(atFirstSave[0], ["queued"], "recorded before the first await");
     assert.deepEqual(commandsOf(task, "steer"), ["queued"]);
+
+    // #1371: the multi-task form takes the same lane, admission, and guard.
+    const { taskId: _taskId, ...group } = args;
+    const many = await delegate.callTool(laneA.context, { name: "SubtasksSteer", arguments: { ...group, taskIds: [task.taskId], instructionId: "lane-many" } });
+    assert.equal(many?.isError, false, JSON.stringify(many?.content));
+    assert.match(JSON.stringify(many?.content), /selected tasks — 1 queued/);
+    assert.equal(hostA.handlerCalls.at(-1)!.binding.effectGuard?.isCurrent(), true);
+    assert.deepEqual(commandsOf(task, "steer"), ["queued", "queued"]);
+    task.commands.pop();
 
     // Another owner's lane cannot steer A's task, and stale lanes reach nothing.
     const handledA = hostA.handlerCalls.length;

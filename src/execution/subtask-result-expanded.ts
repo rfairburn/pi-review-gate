@@ -81,6 +81,7 @@
  */
 import { isActiveTaskState, type BackgroundTaskState } from "./task-state";
 import { requestedModelStatus } from "./model-selection";
+import { formatSteerOutcomeCounts, steerOutcomeCounts } from "./steer-outcomes";
 import { recordedFinalRuntime } from "./subtask-notifications";
 import { readToolProtectionRefusal } from "../tool-protection/display";
 import { visibleTerminalText } from "../tool-result-text";
@@ -326,12 +327,17 @@ export const renderSubtaskResultExpanded: SubtaskExpandedResultRenderer = (value
 
   const action = typeof details.action === "string" ? details.action : undefined;
 
-  if (isError) {
+  // #1371: a multi-task steer lists every task's own outcome, also when none took it.
+  const multiSteer = action === "steer" && isRecord(details.multiSteer) ? details.multiSteer : undefined;
+
+  if (isError && !multiSteer) {
     renderErrorResult(lines, action ? ACTION_TOOL_NAMES[action] ?? action : "Subtasks", details);
     return expandedComponent(lines.build(), theme);
   }
 
-  if (action === "watch") {
+  if (multiSteer) {
+    renderMultiSteer(lines, details, multiSteer, args, isError);
+  } else if (action === "watch") {
     renderWatch(lines, details, args);
   } else if (action === "continue") {
     renderContinueOperation(lines, details, args);
@@ -1208,6 +1214,32 @@ function renderSteer(lines: LineBuilder, details: Record<string, any>, args: Rec
   renderTaskOutcome(lines, task);
 }
 
+/** #1371: the submitted instruction once, then each task's own transport outcome. */
+function renderMultiSteer(
+  lines: LineBuilder,
+  details: Record<string, any>,
+  multiSteer: Record<string, any>,
+  args: Record<string, any> | undefined,
+  isError: boolean,
+): void {
+  const outcomes = Array.isArray(multiSteer.outcomes) ? multiSteer.outcomes.filter(isRecord) : [];
+  lines.heading(`SubtasksSteer · ${stringOr(details.executionId, "?")} · ${multiSteer.scope === "all" ? "whole group" : "selected tasks"}${isError ? " · failed" : multiSteer.complete === true ? "" : " · partial"}`);
+  lines.label("Submitted instructions:");
+  if (typeof args?.instructions === "string" && args.instructions) {
+    for (const line of args.instructions.split("\n")) lines.addPreserved(line);
+  } else {
+    lines.add("(not recorded by this result)", "muted");
+  }
+  lines.add(`Interrupt first: ${details.interrupt === true ? "yes" : "no"}`);
+  lines.label(`Per-task delivery (${formatSteerOutcomeCounts(steerOutcomeCounts(outcomes))}):`);
+  for (const outcome of outcomes) {
+    lines.add(`  ${stringOr(outcome.taskId, "?")} · ${stringOr(outcome.title, "?")} · ${stringOr(outcome.status, "unknown")} · task ${stringOr(outcome.state, "unknown")}`, outcome.status === "failed" ? "error" : undefined);
+    if (typeof outcome.detail === "string") lines.add(`    ${visibleTerminalText(outcome.detail)}`, outcome.status === "failed" ? "error" : "muted");
+  }
+  if (count(multiSteer.archivedCount) > 0) lines.add(`${count(multiSteer.archivedCount)} older finished task(s) are archived and were not steered.`, "muted");
+  lines.add("Task compliance: not established by acknowledgment", "muted");
+}
+
 function renderContinueOperation(lines: LineBuilder, details: Record<string, any>, args: Record<string, any> | undefined): void {
   const task = taskForRequest(details, args);
   lines.heading(`SubtasksContinue · ${stringOr(task?.taskId ?? args?.taskId, "?")}`);
@@ -1521,7 +1553,7 @@ const REFUSED_CALL_FIELDS: Record<string, readonly string[]> = {
   SubtasksInspect: ["executionId", "taskId", "offset", "lines", "evidence"],
   SubtasksWatch: ["executionId", "after", "wake_on"],
   SubtasksContinue: ["executionId", "taskId", "bundle", "instructions", "instructionId", "inPlace"],
-  SubtasksSteer: ["executionId", "taskId", "instructions", "instructionId", "interrupt"],
+  SubtasksSteer: ["executionId", "taskId", "taskIds", "all", "instructions", "instructionId", "interrupt"],
   SubtasksInterrupt: ["executionId", "taskId", "interruptMode", "instructionId"],
   SubtasksForceMerge: ["executionId", "taskId", "mergeAnyhow", "instructionId"],
   SubtasksMarkClean: [],

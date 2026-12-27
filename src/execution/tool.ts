@@ -20,6 +20,8 @@ import {
   type ForceMergeFailureContext,
   type HostActivityCensus,
   type ParentCheckpointSaveResult,
+  MAX_UNSETTLED_TASKS_PER_EXECUTION,
+  type BackgroundMultiSteerResult,
 } from "./background-controller";
 import type { ParentReviewHost } from "./parent-checkpoint-ledger";
 import { persistableExecutionAssociations, supersededExecutionRestore, unresolvedExecutionRestoreReferences, type ExecutionRestoreResult } from "./restore-reconciliation";
@@ -28,6 +30,7 @@ import type { ManagedNativeEventSink } from "./wake-delivery";
 import type { ApplicationSessionReader } from "./application-log";
 import { deliverSubtaskLaunchNotice, deliverSubtaskNotice, launchNoticeGate, type LaunchNoticeGate, type SubtaskLaunchNotice } from "./launch-notice";
 import { formatHumanSteerNotice } from "./steer-notice";
+import { formatSteerOutcomeCounts, steerOutcomeCounts } from "./steer-outcomes";
 import {
   deliverInterruptFeedback,
   formatInterruptSettlementForTool,
@@ -76,6 +79,8 @@ import { executorDisplayLabel } from "./subtask-widget";
 
 /** Per-call batch bound, independent of worker concurrency and group admission. */
 const MAX_TASKS_PER_SUBMISSION = 128;
+/** #1371: matches the most unsettled tasks one execution can hold. */
+const MAX_STEER_TARGETS = MAX_UNSETTLED_TASKS_PER_EXECUTION;
 /** #821: longest executor label SubtasksInspect prints for one task. */
 const EXECUTOR_LABEL_MAX_CHARS = 200;
 
@@ -137,10 +142,11 @@ const SHARED_PROMPT_GUIDELINES = [
   "SubtasksWatch returns immediately, replaces any prior watch for that execution, cancels when an earlier completion/failure/conflict/recovery event arrives, and fires at most once — so call it again to arm the next checkpoint. Use after for a time checkpoint and/or wake_on.match for new-event patterns, optionally with wake_on.sources; after and wake_on can be combined and whichever fires first wins. Checking in on a cadence is ordinary supervision: rearming a watch for each planned check-in, inspecting at intervals, and steering when what you see warrants it are all fine, and a check-in alone is never a violation to correct. What costs interaction and other useful work is a blocking foreground sleep or waiting loop, not a watch or a periodic check.",
   "Use SubtasksSteer for queued, starting, or live tasks: queued steering is durably incorporated before startup and live steering uses the executor transport.",
   "SubtasksSteer accepts an optional interrupt boolean: true interrupts the task's active executor turn first and delivers the instructions to the same task and workspace without cancelling, landing, or terminating it; omitted or false preserves normal steering. If the adapter cannot interrupt an in-flight turn, the request reports a concrete unsupported status instead of claiming interruption.",
+  "When one decision affects several workers of the same execution, send it once: SubtasksSteer with executionId and taskIds steers those tasks, and executionId with all: true steers every task the group holds now (not ones added later). interrupt: true applies to every steered task. Each task is delivered independently and has its own status in the result; tasks that are finished or stopped are skipped. Do not resend to tasks already listed as acknowledged, delivered, or queued — follow up only on the failed or skipped ones that still need it.",
   "Steering wins over review: a steer received while reviewing interrupts that review, resumes the executor with the changed request, and reviews the replacement result.",
   "If an active adapter cannot steer its current long-running command, keep the steer queued for the next executor handoff; do not treat that transport limitation as rejection.",
   lifecycleWakeGuidanceLine(),
-  "SubtasksInspect always requires an explicit taskId, even for a single-task execution; for every other operation a taskId may be omitted only when the supplied executionId contains exactly one task, otherwise use the returned taskId.",
+  "SubtasksInspect always requires an explicit taskId, even for a single-task execution; for every other operation a taskId may be omitted only when the supplied executionId contains exactly one task, otherwise use the returned taskId. SubtasksSteer can instead name several tasks with taskIds, or every task with all: true.",
   completionNotificationGuidanceLine(),
   "Start/add distinguish tasks already assigned for executor startup from tasks still waiting for capacity. Completion events report the COMPLETE verdict or not-yet-complete sibling list, plus the estimated top-off opportunity for SubtasksAdd when scheduling information is available. Use SubtasksInspect for the durable execution revision, peak concurrency, and per-phase task timing instead of expecting them in completion notifications.",
   "A conflicted result means main contains conflict markers and automatic landings are blocked. Resolve it immediately and call SubtasksMarkClean.",
@@ -162,7 +168,7 @@ function toolDescription(action: Action): string {
     case "continue":
       return "Continue a stopped background subtask from its verified checkpoint, optionally using an explicit reattachment bundle. Explicit inPlace: true instead continues a stopped execute task without a verified checkpoint in its exact retained worktree.";
     case "steer":
-      return "Give new authoritative instructions to a queued, running, or reviewing background subtask.";
+      return "Give new authoritative instructions to a queued, running, or reviewing background subtask, to several selected tasks of one execution (taskIds), or to its whole group (all: true).";
     case "interrupt":
       return "Interrupt a queued or active background subtask as failure; execute tasks may explicitly request checkpoint landing.";
     case "force_merge":
@@ -181,7 +187,7 @@ function toolPromptSnippet(action: Action): string {
     case "inspect": return "Use SubtasksInspect for a decision-relevant diagnostic snapshot; purposeful checks are fine, including periodic ones, and event notifications mean you don't have to poll. Keep blocking sleeps and waiting loops out of the foreground so interaction and other work stay available.";
     case "watch": return "Use SubtasksWatch for a deliberate future checkpoint; it fires at most once, so call it again after it fires to arm the next one — checkpoints on a cadence are fine.";
     case "continue": return "Resume stopped work from a verified checkpoint with SubtasksContinue.";
-    case "steer": return "Change queued or in-flight work with SubtasksSteer, optionally interrupting the active turn first (interrupt: true); steering supersedes review.";
+    case "steer": return "Change queued or in-flight work with SubtasksSteer, optionally interrupting the active turn first (interrupt: true); one call can steer several tasks of an execution (taskIds) or all of them (all: true); steering supersedes review.";
     case "interrupt": return "Stop work with SubtasksInterrupt and choose the requested landing semantics explicitly.";
     case "force_merge": return "Use SubtasksForceMerge on a stopped task (verified checkpoint, or salvage when none exists), then inspect main manually.";
     case "mark_clean": return "After resolving materialized conflicts in main, call SubtasksMarkClean.";
@@ -270,6 +276,9 @@ interface NormalizedInput {
   instructions?: string;
   instructionId?: string;
   interruptMode?: "interrupt_as_failure" | "interrupt_with_merge";
+  /** Steer only (#1371): several tasks of the named execution, or all of them. */
+  taskIds?: string[];
+  all?: boolean;
   /** Steer only: interrupt the active executor turn before delivery (issue #63). */
   interrupt?: boolean;
   /** Continue only (#179): explicit same-worktree continuation without a verified checkpoint. */
@@ -325,7 +334,7 @@ interface ManagedHandlerBinding {
   /**
    * #682: trusted per-call lifecycle guard from the owner admission, only for
    * {@linkcode EFFECT_GUARDED_ACTIONS}. Passed to exactly the Start, Add,
-   * Inspect, Continue, Interrupt, ForceMerge, or MarkClean controller call.
+   * Inspect, Continue, Steer, Interrupt, ForceMerge, or MarkClean controller call.
    * Pi never sets it.
    */
   effectGuard?: ControllerEffectGuard;
@@ -354,6 +363,8 @@ interface AdmittedStartSettings {
  * its group; `add` before attaching its tasks to the existing group;
  * `inspect` before each checkpoint backfill update; `continue` on entry, at
  * each continuation admission recheck, and before its first recovery update;
+ * `steer` on entry, its command commit being synchronous, and for selected
+ * tasks again after an archive lookup that precedes that commit;
  * `interrupt` on entry, its command commit being synchronous, and for
  * interrupt_with_merge again before the separate merge, which it carries;
  * `force_merge` on entry, before its backfill update, before recording its
@@ -363,7 +374,7 @@ interface AdmittedStartSettings {
  * supplies a guard for any other action is refused before the handler, so a
  * guard is never silently ignored.
  */
-export const EFFECT_GUARDED_ACTIONS: readonly SharedManagedToolAction[] = Object.freeze(["start", "add", "inspect", "continue", "interrupt", "force_merge", "mark_clean"]);
+export const EFFECT_GUARDED_ACTIONS: readonly SharedManagedToolAction[] = Object.freeze(["start", "add", "inspect", "continue", "steer", "interrupt", "force_merge", "mark_clean"]);
 
 /**
  * #682: the canonical metadata of one shared managed tool — the exact name,
@@ -1703,6 +1714,17 @@ export class ExecutionToolManager {
           return backgroundResult("continue", inspection, false, undefined, undefined, this.notificationDeliveryUnavailable());
         }
         case "steer": {
+          const targets = normalized.all === true ? "all" as const : normalized.taskIds;
+          if (targets) {
+            return multiSteerResult(await this.controller.steerMany({
+              executionId: normalized.executionId!,
+              taskIds: targets,
+              instructions: normalized.instructions!,
+              instructionId,
+              actor: "model",
+              interrupt: normalized.interrupt,
+            }, binding.effectGuard ? { effectGuard: binding.effectGuard } : undefined));
+          }
           const inspection = await this.controller.steer({
             executionId: normalized.executionId,
             taskId: normalized.taskId!,
@@ -1710,7 +1732,7 @@ export class ExecutionToolManager {
             instructionId,
             actor: "model",
             interrupt: normalized.interrupt,
-          });
+          }, binding.effectGuard ? { effectGuard: binding.effectGuard } : undefined);
           return backgroundResult("steer", inspection, false);
         }
         case "interrupt": {
@@ -2169,11 +2191,22 @@ function toolSchema(action: Action): Record<string, unknown> {
     case "steer":
       properties.executionId = executionId;
       properties.taskId = taskId;
+      properties.taskIds = {
+        type: "array",
+        minItems: 1,
+        maxItems: MAX_STEER_TARGETS,
+        items: { type: "string", minLength: 1 },
+        description: "Steer these tasks of the execution with the same instructions. Requires executionId; cannot be combined with taskId or all. An unknown handle refuses the whole call before anything is sent. Otherwise each task is steered independently, finished or stopped tasks are skipped, and the result lists every task's own status.",
+      };
+      properties.all = {
+        type: "boolean",
+        description: "When true, steer every task the execution holds now with the same instructions; tasks added later are not included. Requires executionId; cannot be combined with taskId or taskIds. Finished or stopped tasks are skipped and listed.",
+      };
       properties.instructions = instructions;
       properties.instructionId = instructionId;
       properties.interrupt = {
         type: "boolean",
-        description: "Optional. When true, interrupt the task's active executor turn before delivering the instructions to the same task and workspace. Omitted or false preserves normal steering. This never cancels, lands, or terminates the task; an adapter that cannot interrupt an in-flight turn reports a concrete unsupported status.",
+        description: "Optional. When true, interrupt each steered task's active executor turn before delivering the instructions to the same task and workspace. Omitted or false preserves normal steering. This never cancels, lands, or terminates a task; an adapter that cannot interrupt an in-flight turn reports a concrete unsupported status.",
       };
       required.push("instructions");
       break;
@@ -2274,6 +2307,16 @@ function normalizeInput(action: Action, value: unknown): NormalizedInput {
     if (typeof value.interrupt !== "boolean") throw new Error("interrupt must be boolean");
     normalized.interrupt = value.interrupt;
   }
+  if (value.taskIds !== undefined) {
+    if (!Array.isArray(value.taskIds) || value.taskIds.length < 1 || value.taskIds.length > MAX_STEER_TARGETS) {
+      throw new Error(`taskIds must contain 1..${MAX_STEER_TARGETS} task handles`);
+    }
+    normalized.taskIds = value.taskIds.map((taskId, index) => requiredString(taskId, `taskIds[${index}]`));
+  }
+  if (value.all !== undefined) {
+    if (typeof value.all !== "boolean") throw new Error("all must be boolean");
+    normalized.all = value.all;
+  }
   if (value.inPlace !== undefined) {
     if (typeof value.inPlace !== "boolean") throw new Error("inPlace must be boolean");
     normalized.inPlace = value.inPlace;
@@ -2290,6 +2333,12 @@ function normalizeInput(action: Action, value: unknown): NormalizedInput {
   if ((action === "continue" || action === "steer") && !normalized.instructions) throw new Error(`${action} requires instructions`);
   if ((action === "steer" || action === "interrupt" || action === "force_merge") && !normalized.executionId && !normalized.taskId) {
     throw new Error(`${action} requires executionId or taskId`);
+  }
+  if (normalized.taskIds || normalized.all) {
+    if ([normalized.taskId, normalized.taskIds, normalized.all || undefined].filter((target) => target !== undefined).length > 1) {
+      throw new Error("taskId, taskIds, and all: true are mutually exclusive; choose one way to name the steering targets");
+    }
+    if (!normalized.executionId) throw new Error("taskIds and all: true require executionId");
   }
   if (action === "interrupt" && !normalized.interruptMode) throw new Error("interrupt requires interruptMode");
   if (action === "watch" && (!normalized.executionId || (normalized.afterMs === undefined && normalized.watchRules === undefined))) {
@@ -2362,7 +2411,7 @@ function allowedKeys(action: Action): Set<string> {
     case "inspect": return new Set(["executionId", "taskId", "offset", "lines", "evidence"]);
     case "watch": return new Set(["executionId", "after", "wake_on"]);
     case "continue": return new Set(["executionId", "taskId", "bundle", "instructions", "instructionId", "inPlace"]);
-    case "steer": return new Set(["executionId", "taskId", "instructions", "instructionId", "interrupt"]);
+    case "steer": return new Set(["executionId", "taskId", "taskIds", "all", "instructions", "instructionId", "interrupt"]);
     case "interrupt": return new Set(["executionId", "taskId", "interruptMode", "instructionId"]);
     case "force_merge": return new Set(["executionId", "taskId", "mergeAnyhow", "instructionId"]);
     case "mark_clean":
@@ -2605,6 +2654,44 @@ function formatInspectionForModel(summary: string, inspection: BackgroundInspect
     }
   }
   return lines.join("\n");
+}
+
+/**
+ * #1371: the per-task result of one multi-task steer. It is an error only when
+ * no task holds the instruction; a partial delivery is labelled as such, since
+ * reporting it as a failed call would invite resending to workers that have it.
+ */
+function multiSteerResult(steer: BackgroundMultiSteerResult): Record<string, unknown> {
+  const { outcomes, complete } = steer;
+  const counts = steerOutcomeCounts(outcomes);
+  const reached = counts.failed + counts.skipped < outcomes.length;
+  const headline = !reached
+    ? `SubtasksSteer failed: no task in execution ${steer.executionId} took the instructions`
+    : `SubtasksSteer${complete ? "" : " PARTIAL"}: execution ${steer.executionId}, ${steer.scope === "all" ? "whole group" : "selected tasks"}`;
+  const warnings = outcomes.flatMap((outcome) => outcome.durabilityWarning ? [`${outcome.taskId}: ${outcome.durabilityWarning}`] : []);
+  const durabilityWarning = warnings.length > 0 ? warnings.join(" ") : undefined;
+  const text = [
+    ...(durabilityWarning ? [formatDurabilityWarningLine(durabilityWarning)] : []),
+    `${headline} — ${formatSteerOutcomeCounts(counts)}.`,
+    // The canonical task line ends with the task's state; review evidence reads it.
+    ...outcomes.flatMap((outcome) => [
+      `- ${outcome.taskId} · ${outcome.title} · ${outcome.status} · ${outcome.state}`,
+      ...(outcome.detail ? [`  ${outcome.detail}`] : []),
+    ]),
+    ...(steer.archivedCount > 0 ? [`${steer.archivedCount} older finished task(s) are archived and were not steered.`] : []),
+    ...(reached ? ["Acknowledged means the worker's transport accepted the instructions, not that the worker applied them; delivered means it was sent and has not been acknowledged yet; queued instructions are saved and delivered at startup or the next executor handoff."] : []),
+    ...(reached && !complete ? ["Do not resend to the tasks that took the instructions. To retry the others, name only them, without reusing this instructionId."] : []),
+  ].join("\n");
+  return result(text, {
+    action: "steer",
+    ...(reached ? {} : { diagnostic: `no task took the instructions (${formatSteerOutcomeCounts(counts)})` }),
+    executionId: steer.executionId,
+    kind: steer.kind,
+    instructionId: steer.instructionId,
+    interrupt: steer.interrupt,
+    ...(durabilityWarning ? { durabilityWarning } : {}),
+    multiSteer: { scope: steer.scope, complete, archivedCount: steer.archivedCount, outcomes: outcomes.map(({ durabilityWarning: _reported, ...outcome }) => outcome) },
+  }, !reached);
 }
 
 function result(summary: string, details: unknown, isError: boolean): Record<string, unknown> {
@@ -3055,13 +3142,17 @@ function renderCall(toolName: string, action: Action, args: unknown, theme: Them
       width,
     )]);
   }
+  // #1371: name the reach of a multi-task steer before it runs.
+  const steered = action === "steer" && isRecord(args)
+    ? args.all === true ? " · all tasks" : Array.isArray(args.taskIds) ? ` · ${args.taskIds.length} task${args.taskIds.length === 1 ? "" : "s"}` : ""
+    : "";
   const taskCount = isRecord(args) && Array.isArray(args.tasks) ? ` · ${args.tasks.length} task${args.tasks.length === 1 ? "" : "s"}` : "";
   // #25: surface the explicit execution target at dispatch so the rendered
   // call shows which checkout/worktree the group will capture and land into.
   const workspace = isRecord(args) && typeof args.workspace === "string" && args.workspace.trim() !== ""
     ? ` · ${args.workspace.trim()}`
     : "";
-  return textComponent((width) => [clip(theme.fg("toolTitle", theme.bold(toolName)) + theme.fg("accent", taskCount || ` · ${action}`) + workspace, width)]);
+  return textComponent((width) => [clip(theme.fg("toolTitle", theme.bold(toolName)) + theme.fg("accent", taskCount || `${steered} · ${action}`) + workspace, width)]);
 }
 
 function textComponent(render: (width: number) => string[]) {

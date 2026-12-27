@@ -174,6 +174,18 @@ export function isCleanupUnconfirmed(error: unknown): error is GitCheckpointErro
   return error instanceof GitCheckpointError && error.reason === "cleanup_unconfirmed";
 }
 
+/**
+ * `Promise.all` for operations that own Git children: every one settles before
+ * a failure is reported, so none is left running behind it. A child that may
+ * still be live is reported ahead of any other failure.
+ */
+export async function settleAll<T extends readonly unknown[] | []>(operations: T): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }> {
+  const settled = await Promise.allSettled(operations);
+  const failures = settled.flatMap((result) => result.status === "rejected" ? [result.reason as unknown] : []);
+  if (failures.length > 0) throw failures.find(isCleanupUnconfirmed) ?? failures[0];
+  return settled.map((result) => (result as PromiseFulfilledResult<unknown>).value) as { -readonly [P in keyof T]: Awaited<T[P]> };
+}
+
 /** Our own abort error, or the AbortError a signalled file operation rejects with. */
 export function isAbortClassified(error: unknown): boolean {
   return error instanceof GitCheckpointError ? error.reason === "aborted"

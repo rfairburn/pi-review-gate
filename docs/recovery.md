@@ -395,6 +395,20 @@ continuation is refused. The message names the folder and a marker file,
 `worktree-git-running.txt`, in the task's artifact directory. Once no Git process
 uses the folder, delete that file and continue again.
 
+A subtask also waits up to 60 seconds for a Git process it had to stop while
+creating a commit or converting line endings for a landing. If that process may
+still be running, the subtask fails with `cleanup_unconfirmed` and nothing is
+retried. A worktree that Git may still be using is kept. So is the temporary
+line-ending folder, if one was created, and the message names it; delete it once
+no Git process uses it.
+
+After any `cleanup_unconfirmed` result, the locks the subtask held are still
+released, and other subtasks can start. That result alone does not stop the
+subtask from being continued, except for the unfinished worktree described above.
+This keeps one stuck process from blocking the repository, but new work can
+overlap with it. Before you continue, check that no Git process is still using
+the repository or the subtask's worktree.
+
 ## Explicit salvage of worker work without a checkpoint
 
 Some failed tasks never produce an ordinary verified checkpoint: the executor

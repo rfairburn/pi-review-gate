@@ -28,6 +28,7 @@ import {
   stateTransitionNotice,
 } from "./subtask-notifications";
 import type { ExecutorLiveControl, SubtaskProgressUpdate } from "./types";
+import { stopOnLiveGit } from "./operation-record";
 import { resumeWaveWorker, runWaveWorker, type WaveWorkerResult } from "./wave-worker";
 import { captureWaveBase, discoverWaveSource, readWaveCaptureRecord, type WaveCaptureResult } from "./wave-repository";
 import { createWorkerWorktree, type WorkerWorktree } from "./wave-worktrees";
@@ -212,14 +213,18 @@ async function runResearchWorker(
     onUpdate: (update: SubtaskProgressUpdate) => researchProgress(group, task, update, deps),
   };
   try {
-    return continuation
-      ? await resumeWaveWorker({
+    return await stopOnLiveGit(artifactDir, () => continuation
+      ? resumeWaveWorker({
           ...common,
           priorResult: task.researchResult!,
           feedback: feedback!,
           turn: (task.researchResult?.lastExecutorTurn ?? 1) + 1,
         })
-      : await runWaveWorker(common);
+      : runWaveWorker(common), (result) => {
+      // Still continuable, like any other stopped research task.
+      task.researchResult = result;
+      task.bundle = result.bundle;
+    });
   } finally {
     currentLease.release();
   }

@@ -9,7 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import { GitCheckpointError, SettledGitIndexCorruption, isCaptureDeadlineExpired, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, SettledGitIndexCorruption, isCaptureDeadlineExpired, isCleanupUnconfirmed, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { GIT_CHECKPOINT_DESCRIPTOR_FORMAT, GIT_CHECKPOINT_RECORD_FORMAT, OID_RE_40, OID_RE_64, SCRATCH_SUBDIR, checkpointRefForWindow, encodeGitCheckpointRecord, isSafeWindowId, type GitCheckpointArmStats, type GitCheckpointDescriptor, type GitCheckpointObjectFormat, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, ZERO_OID_SHA1, ZERO_OID_SHA256, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import { assertAuditProofStable, auditRepository, resolveRepo, runAfterInitialAuditHook, type ResolvedRepo } from "./audit";
@@ -327,6 +327,22 @@ export async function armGitCheckpoint(
     // directory and doubles as the arm's generation identity (descriptor
     // `armId`, pin reflog entry).
     const scratchDir = join(repo.gitDir, SCRATCH_SUBDIR, windowId, `arm-${armId}`);
+    // #1320: a Git child that may still be live can be using this arm's scratch,
+    // so its pin and scratch are kept and the result says so.
+    const settleFailedArm = async (error: unknown): Promise<{ result: GitCheckpointResult<never>; cleanupConfirmed: boolean }> => {
+      const kept = (detail: string): { result: GitCheckpointResult<never>; cleanupConfirmed: boolean } => ({
+        result: { status: "failed", reason: "cleanup_unconfirmed", detail: truncateDetail(`${detail}; checkpoint pin and scratch were left untouched`) },
+        cleanupConfirmed: false,
+      });
+      if (isCleanupUnconfirmed(error)) return kept(error.message);
+      try {
+        const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
+        return { result: armFailureResult(error, cleanupConfirmed, spec.signal), cleanupConfirmed };
+      } catch (cleanupError) {
+        if (!isCleanupUnconfirmed(cleanupError)) throw cleanupError;
+        return kept(`${cleanupError.message}; it was cleaning up after: ${messageOf(error)}`);
+      }
+    };
     try {
       await mkdir(scratchDir, { recursive: true });
       // Make the newly created directory entries durable in their parents
@@ -335,8 +351,7 @@ export async function armGitCheckpoint(
       // the arm dir itself around the rename.
       await syncAncestorChain(scratchDir, repo.gitDir);
     } catch (error) {
-      const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      return armFailureResult(error, cleanupConfirmed, spec.signal);
+      return (await settleFailedArm(error)).result;
     }
 
     const maxPatchBytes = options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
@@ -400,8 +415,7 @@ export async function armGitCheckpoint(
         );
       }
     } catch (error) {
-      const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      return armFailureResult(error, cleanupConfirmed, spec.signal);
+      return (await settleFailedArm(error)).result;
     }
 
     let untracked: GitCheckpointUntrackedEntry[];
@@ -433,8 +447,7 @@ export async function armGitCheckpoint(
         throwIfAborted(spec.signal);
       }
     } catch (error) {
-      const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      return armFailureResult(error, cleanupConfirmed, spec.signal);
+      return (await settleFailedArm(error)).result;
     }
 
     let finalAudit: Awaited<ReturnType<typeof auditRepository>> | undefined;
@@ -442,8 +455,7 @@ export async function armGitCheckpoint(
       finalAudit = await auditRepository(gitPath, repo.root, spec);
       assertAuditProofStable(initialAuditProof, finalAudit);
     } catch (error) {
-      const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      const result = armFailureResult(error, cleanupConfirmed, spec.signal);
+      const { result, cleanupConfirmed } = await settleFailedArm(error);
       if (cleanupConfirmed && !isCancelled(spec.signal)) {
         if (finalAudit?.status === "unsupported" && result.status === "unsupported") {
           return { ...result, settledCaptureAuditRefusal: true };
@@ -473,8 +485,7 @@ export async function armGitCheckpoint(
       // torn file that load could trust.
       await publishRecordDurable(scratchDir, encoded, spec.signal);
     } catch (error) {
-      const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      return armFailureResult(error, cleanupConfirmed, spec.signal);
+      return (await settleFailedArm(error)).result;
     }
 
     // Compact descriptor: identity + integrity only, never record content.

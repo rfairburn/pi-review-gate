@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { WaveCaptureResult } from "./wave-repository";
-import { settleReadOnlyChild } from "../capture";
+import { boundKilledChild, settleReadOnlyChild } from "../capture";
 import { isCleanupUnconfirmed, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
 import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
@@ -844,6 +844,9 @@ export type GitDiffSpawn = (
  *
  * `spawnGit` is an internal/test seam (see CommitTreeSpawn); production callers
  * always use the real spawn.
+ *
+ * If the time limit kills the child and its close is not seen in time, this
+ * rejects with `cleanup_unconfirmed` (#1321).
  */
 export async function createCommitWithParent(
   worktreeRoot: string,
@@ -881,11 +884,19 @@ export async function createCommitWithParent(
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
+      bound.end();
       reject(error);
     };
+    // spawn's own `timeout` kills through `child.kill`, which this observes.
+    const bound = boundKilledChild(child, fail);
+    let killError: Error | undefined;
     child.stdout.on("data", (chunk: Buffer | string) => { stdout += chunk; });
     child.stderr.on("data", (chunk: Buffer | string) => { stderr += chunk; });
-    child.on("error", fail);
+    child.on("error", (error) => {
+      // A refused kill proves no exit: report it at the close, up to the bound.
+      if (bound.started() && child.pid !== undefined) killError ??= error;
+      else fail(error);
+    });
     child.stdin.on("error", (error: NodeJS.ErrnoException) => {
       if (!stdinError) stdinError = error;
     });
@@ -895,8 +906,10 @@ export async function createCommitWithParent(
     // new value and fails with a misleading "not a valid SHA1". "close" fires
     // only after the process has exited and every stdio stream has ended.
     child.on("close", (code, signal) => {
+      if (killError) return fail(killError);
       if (settled) return;
       settled = true;
+      bound.end();
       if (code !== 0 || signal) {
         reject(new Error(`git commit-tree exited with code ${code} signal ${signal}: ${stderr.trim()}`));
         return;

@@ -9,7 +9,7 @@
 import { mkdir, rm, rmdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { GitCheckpointError, fsCodeOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, fsCodeOf, isCleanupUnconfirmed, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { checkpointRefForWindow, type GitCheckpointRecord } from "./record";
 import { DEFAULT_TIMEOUT_MS, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
@@ -123,6 +123,9 @@ function sleepMs(ms: number): Promise<void> {
  * applies) and only this arm's own scratch subdirectory is removed; the
  * shared window scratch directory goes away only when empty (rmdir), so a
  * concurrent same-id arm's files are never destroyed.
+ *
+ * Rejects with `cleanup_unconfirmed`, removing nothing more, when one of its own
+ * Git children may still be live.
  */
 export async function cleanupAfterFailedArm(
   gitPath: string,
@@ -152,7 +155,10 @@ export async function cleanupAfterFailedArm(
     let genOut: GitRunOutput | undefined;
     try {
       genOut = await runGit(gitPath, repo.root, ["log", "-g", "-1", "--format=%gs", checkpointRefForWindow(windowId)], cleanupSpec);
-    } catch { /* best effort — no proof, so no delete */ }
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) throw error;
+      /* best effort — no proof, so no delete */
+    }
     const ownsPin = genOut !== undefined && genOut.code === 0 && genOut.stdout.toString("utf8").trim() === pinGenerationMessage(armId);
     // For a published composite, a refused record proof is as disqualifying as
     // a lost pin: nothing under this arm path gets removed.
@@ -166,7 +172,10 @@ export async function cleanupAfterFailedArm(
           cleanupSpec,
         );
         pinRemoved = removed.code === 0 && removed.stderr.trim() === "";
-      } catch { /* best effort */ }
+      } catch (error) {
+        if (isCleanupUnconfirmed(error)) throw error;
+        /* best effort */
+      }
     }
     // Keep a published record if its pin deletion could not be confirmed.
     if (verifyPublishedOwner && !pinRemoved) return false;
@@ -177,7 +186,10 @@ export async function cleanupAfterFailedArm(
     } catch { /* best effort, explicitly unconfirmed to evidence consumers */ }
     // Drop the shared window dir only if empty; never delete other arms.
     try { await rmdir(dirname(armScratchDir)); } catch { /* non-empty */ }
-  } catch { /* no lock/proof: leave the pin for bounded manual recovery */ }
+  } catch (error) {
+    if (isCleanupUnconfirmed(error)) throw error;
+    /* no lock/proof: leave the pin for bounded manual recovery */
+  }
   finally { await unlockPin?.(); }
   return pinRemoved && scratchRemoved;
 }

@@ -11,7 +11,9 @@ import { BINARY_SAMPLE_BYTES, looksBinary, compareSnapshots, createPathSnapshot,
 import { RAW_CHECKPOINT_DAMAGE_PREFIX, captureRawReviewCheckpointAfterGitLoss, captureReviewAfterCheckpoint, captureReviewCheckpoint, compareReviewCheckpoints, loadReviewCheckpoint, locallyArmedGitWorkspace, matchesLocallyArmedGitWorkspace, releaseReviewCheckpoint, reviewCheckpointGitAbsenceSync, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type ReviewCheckpointChange, type ReviewCheckpointScope, type ReviewCheckpointState } from "./review-checkpoint";
 import { buildUnifiedPatch, type PatchBuildResult } from "./diff";
 import { buildEvidenceBundle, collectEvidenceChanges, compareToolPathSnapshots, recordReviewEvidenceNote, redactOutsideSnapshot, type EvidenceEvent, type EvidenceState } from "./evidence";
+import { isCleanupUnconfirmed } from "./checkpoint/errors";
 import {
+  GitCheckpointError,
   compareGitCheckpoints,
   loadGitCheckpoint,
   type GitCheckpointDescriptor,
@@ -683,7 +685,7 @@ async function runReviewCore(input: ReviewRunInput): Promise<ReviewRunOutput> {
       // must restore the original bases and release the private capture before
       // its own error is rethrown. After commitment this is a no-op: the
       // recovered owner stays under normal window/persistence ownership.
-      return rethrowAfterRelease(error, async () => { await settled.cancelSettlement!(); });
+      await settled.cancelSettlement();
     }
     throw error;
   } finally {
@@ -1069,9 +1071,7 @@ async function runReviewSettled(
       if (settled.cancelSettlement && isProvenCancellation(input.signal, error)) {
         throw new PreInvocationRecoveryCancelled();
       }
-      if (settled.cancelSettlement) {
-        return rethrowAfterRelease(error, async () => { await settled.cancelSettlement!(); });
-      }
+      await settled.cancelSettlement?.();
       throw error;
     }
   }
@@ -2827,7 +2827,7 @@ async function settleReviewEvidence(
         // neither fallback disposition may commit a verdict, complete the
         // exchange, move the basis, or latch Tools only over it. The diagnostic
         // keeps its own identity and the next review re-proves the loss.
-        throw new Error(`review gate: the Git-loss replacement capture could not confirm its own cleanup; retry baseline verification (${captured.detail ?? "unconfirmed cleanup"})`);
+        throw checkpointError(captured, `review gate: the Git-loss replacement capture could not confirm its own cleanup; retry baseline verification (${captured.detail ?? "unconfirmed cleanup"})`);
       }
       const descriptor = captured.status === "ok" ? captured.value : undefined;
       if (descriptor?.kind === "raw") {
@@ -3762,7 +3762,12 @@ function sameCheckpoint(a: ReviewCheckpointDescriptor, b: ReviewCheckpointDescri
 }
 
 function checkpointFailure(context: string, result: { reason?: string; detail?: string }): Error {
-  return new Error(`review gate: ${context} failed (${result.reason ?? "unknown"}): ${result.detail ?? "checkpoint unavailable"}; refusing snapshot fallback`);
+  return checkpointError(result, `review gate: ${context} failed (${result.reason ?? "unknown"}): ${result.detail ?? "checkpoint unavailable"}; refusing snapshot fallback`);
+}
+
+/** Keeps a possibly live Git child typed, so its review is never retried or reported as a cancellation. */
+function checkpointError(outcome: { reason?: string }, message: string): Error {
+  return outcome.reason === "cleanup_unconfirmed" ? new GitCheckpointError(message, "cleanup_unconfirmed") : new Error(message);
 }
 
 /**
@@ -4317,9 +4322,7 @@ function sameGitDescriptor(a: GitCheckpointDescriptor, b: GitCheckpointDescripto
 function gitReviewFailure(context: string, outcome: { reason?: string; detail?: string }): Error {
   const reason = outcome.reason ? ` (${outcome.reason})` : "";
   const detail = outcome.detail ? `: ${outcome.detail}` : "";
-  return new Error(
-    `review gate: ${context} failed${reason}${detail}; refusing to fall back to a workspace snapshot`,
-  );
+  return checkpointError(outcome, `review gate: ${context} failed${reason}${detail}; refusing to fall back to a workspace snapshot`);
 }
 
 /**
@@ -4338,10 +4341,11 @@ async function releaseGitReviewPin(cwd: string, descriptor: GitCheckpointDescrip
  * original error. The cleanup is the shared warning-only release, so the
  * original failure keeps its own identity: a cleanup problem is a warning,
  * never a replacement error and never a silently orphaned record.
+ * Nothing is released while the error says a Git child may still be live.
  * Never returns normally.
  */
 async function rethrowAfterRelease(error: unknown, release?: () => Promise<void>): Promise<never> {
-  await release?.();
+  if (!isCleanupUnconfirmed(error)) await release?.();
   throw error;
 }
 

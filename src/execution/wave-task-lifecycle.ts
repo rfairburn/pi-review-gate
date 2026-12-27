@@ -15,7 +15,9 @@
  * save/error/activity/wake ordering (the continuation pipeline keeps its
  * swallowed persistence errors unchanged).
  */
+import { join } from "node:path";
 import type { ExecutorPoolLease } from "./executor-pool";
+import { createReattachmentBundle, readOperationRecord } from "./operation-record";
 import type { BackgroundExecutionGroup } from "./background-group-store";
 import { stoppedReason, transitionTask } from "./application-log";
 import {
@@ -26,6 +28,7 @@ import {
   type BackgroundTaskState,
 } from "./task-state";
 import { stateTransitionNotice } from "./subtask-notifications";
+import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import type { ContinuationProgressUpdate } from "./types";
 import { type ConflictGate as BackgroundConflictGate } from "./conflict-gate-store";
 import { executeWave, type WaveProgressUpdate } from "./wave-controller";
@@ -206,6 +209,8 @@ export async function runWaveTaskFresh(
     },
   });
   task.result = result;
+  const runtime = deps.live.runtime(task.taskId);
+  if (runtime) runtime.captureCloseUnconfirmed ??= result.cleanupUnconfirmed;
   await applySettledExecutorIdentity(task);
   const undeliveredSteering = deps.steering.failUndelivered(task, "The executor turn ended before the queued steering instruction reached a verified transport.");
   const worker = result.taskResults[0];
@@ -469,6 +474,14 @@ export async function runWaveTaskContinuation(
   } catch (error) {
     command.status = "failed";
     command.error = messageOf(error);
+    if (isCleanupUnconfirmed(error)) {
+      // Recorded now, because a failed save below would replace this error.
+      const runtime = deps.live.runtime(task.taskId);
+      if (runtime) runtime.captureCloseUnconfirmed = messageOf(error);
+      // The stopped turn changed the operation record, so the next continuation needs its new revision.
+      const record = await readOperationRecord(join(task.waveRoot!, "artifacts", task.taskId, "operation.json")).catch(() => undefined);
+      if (record) task.bundle = createReattachmentBundle(record, task.waveRoot!);
+    }
     throw error;
   } finally {
     preserveWorkerEvidenceWarnings(task);
@@ -490,7 +503,10 @@ export async function runWaveTaskContinuation(
 function recordUnconfirmedCleanup(task: BackgroundTaskRecord, deps: WaveLifecycleDeps): void {
   const worker = task.result?.taskResults[0];
   const runtime = deps.live.runtime(task.taskId);
-  if (worker?.cleanupUnconfirmed && runtime) runtime.captureCloseUnconfirmed = worker.error ?? worker.summary;
+  if (!worker?.cleanupUnconfirmed || !runtime) return;
+  // An incident the error does not name belongs to an earlier run.
+  const incident = worker.incidents?.find(({ cleanupUnconfirmed }) => cleanupUnconfirmed && worker.error?.includes(cleanupUnconfirmed));
+  runtime.captureCloseUnconfirmed = incident?.cleanupUnconfirmed ?? worker.error ?? worker.summary;
 }
 
 function preserveWorkerEvidenceWarnings(task: BackgroundTaskRecord): void {

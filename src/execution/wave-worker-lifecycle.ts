@@ -101,7 +101,9 @@ import {
   createReattachmentBundle,
   buildOperationDiagnostics,
   createIncident,
+  liveGitSince,
   markUnconfirmedCleanup,
+  withLiveGit,
   readOperationRecord,
   writeOperationRecord,
   type ExecutionIncident,
@@ -1111,6 +1113,22 @@ async function settleReviewEvidenceUnavailable(input: {
  * - Implement integration or landing.
  */
 export async function runWaveWorkerLifecycle(
+  input: WaveWorkerLifecycleInput,
+): Promise<WaveWorkerLifecycleResult> {
+  const artifactDir = resolve(input.artifactDir), startedAt = new Date().toISOString();
+  try {
+    const result = await runLifecycle(input);
+    const live = liveGitSince(artifactDir, startedAt);
+    if (!live) return result;
+    // A failed save can have replaced the error that named the Git child.
+    const error = result.error?.includes(live) ? result.error : [live, result.error].filter(Boolean).join("; then: ");
+    return { ...result, cleanupUnconfirmed: true, error };
+  } catch (error) {
+    throw withLiveGit(artifactDir, startedAt, error);
+  }
+}
+
+async function runLifecycle(
   input: WaveWorkerLifecycleInput,
 ): Promise<WaveWorkerLifecycleResult> {
   const {

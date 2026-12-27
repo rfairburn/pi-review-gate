@@ -23,7 +23,7 @@
  * remains the only caller of its delegation methods for force-merge/mark-clean
  * transactions; wave lifecycle runners consume the same ledger instance.
  */
-import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed } from "../checkpoint/errors";
 import { lstat, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -279,10 +279,10 @@ export class ParentCheckpointLedger {
             recordWorkspace(armed?.root === canonicalSource ? armed : undefined);
             continue;
           }
-          throw new Error(`Parent checkpoint guard refused: ${loaded.reason} ${loaded.detail ?? ""}`);
+          throw parentGuardRefusal(loaded);
         }
         const compared = await compareToGitCheckpoint(checkpointRoot, loaded.value.encoded);
-        if (compared.status !== "ok") throw new Error(`Parent checkpoint guard refused: ${compared.reason} ${compared.detail ?? ""}`);
+        if (compared.status !== "ok") throw parentGuardRefusal(compared);
         changes.set(baseline.descriptor, new Set([
           ...compared.value.trackedChanges.map((change) => change.path),
           ...compared.value.untrackedChanges.map((change) => change.path),
@@ -315,13 +315,13 @@ export class ParentCheckpointLedger {
             recheckRawMetadata.push(guard.recheckMetadata);
             continue;
           }
-          if (guard.kind === "refused") throw new Error(`Parent checkpoint guard refused: ${guard.reason} ${guard.detail}`);
+          if (guard.kind === "refused") throw parentGuardRefusal(guard);
           changes.set(baseline.descriptor, guard.changed);
           recordMode("raw", false);
           recordWorkspace(await observeWorkspaceIdentity(canonicalSource));
         } else {
           const compared = await changedRawCheckpointPaths(sourceRoot, baseline.descriptor, { scope: this.env.state().checkpointScope });
-          if (compared.status !== "ok") throw new Error(`Parent checkpoint guard refused: ${compared.reason} ${compared.detail ?? ""}`);
+          if (compared.status !== "ok") throw parentGuardRefusal(compared);
           changes.set(baseline.descriptor, compared.value);
         }
       }
@@ -348,7 +348,7 @@ export class ParentCheckpointLedger {
             : await loadGitCheckpoint(canonicalSource, descriptor.checkpoint, { signal })
           : await loadReviewCheckpoint(sourceRoot, descriptor, { scope: this.env.state().checkpointScope, signal });
         if (loaded && loaded.status !== "ok") {
-          throw new Error(`Parent checkpoint guard refused: ${loaded.reason} ${loaded.detail ?? ""}`);
+          throw parentGuardRefusal(loaded);
         }
       }
       // Closing consistency check, made with the same wave discovery the capture
@@ -421,7 +421,9 @@ export class ParentCheckpointLedger {
         if (now) combined.set(descriptor, new Set([...paths, ...now]));
       }
       return combined;
-    } catch {
+    } catch (error) {
+      // Nothing has landed yet, so a Git child that may still be live stops here.
+      if (isCleanupUnconfirmed(error)) throw error;
       // Keep checkpointParent's eligibility empty on an uncertain read.
       return undefined;
     }
@@ -595,6 +597,8 @@ export class ParentCheckpointLedger {
         `advanceReviewCheckpoint refused (capture_timeout): ${messageOf(deadline.signal.reason)}`);
       return true;
     };
+    /** Set by an advance whose own cleanup, or Git child, was not confirmed. */
+    const cleanup = { unconfirmed: false };
     try {
       for (const old of [oldWindow, oldExchange]) {
         if (updates.has(old.descriptor)) continue;
@@ -619,7 +623,7 @@ export class ParentCheckpointLedger {
         if (eligiblePaths.length === 0) continue;
         const checkpointId = `parent-landed-${randomUUID()}`;
         if (expired()) return;
-        const advanced = await this.advanceParentReviewEvidence(sourceRoot, old, eligiblePaths, checkpointId, faultContext, deadline.signal);
+        const advanced = await this.advanceParentReviewEvidence(sourceRoot, old, eligiblePaths, checkpointId, faultContext, deadline.signal, cleanup);
         // Register any returned composite for owned cleanup FIRST, so a later
         // revalidation failure can neither promote it nor strand it outside the
         // cleanup path in the finally below.
@@ -702,6 +706,12 @@ export class ParentCheckpointLedger {
       // advance failure that made this composite unreachable in the first
       // place (or turning tolerated bookkeeping into a landing failure).
       for (const update of updates.values()) {
+        if (cleanup.unconfirmed && update.descriptor.kind === "git") {
+          // No Git command starts beside a child the advance may have left live.
+          this.reportParentCheckpointCleanupUnconfirmed(faultContext, "releaseReviewCheckpoint",
+            "release was not attempted: a Git process may still be live", update.descriptor.checkpoint.windowId);
+          continue;
+        }
         try {
           // A raw composite is released at the canonical root it was verified
           // against, which is not necessarily the caller's live source path.
@@ -714,6 +724,7 @@ export class ParentCheckpointLedger {
             // advance's own unconfirmed cleanup is reported, separately from
             // the failure that made this composite unreachable.
             if (update.descriptor.kind === "git" && released.reason === "cleanup_unconfirmed") {
+              cleanup.unconfirmed = true;
               this.reportParentCheckpointCleanupUnconfirmed(faultContext, "releaseReviewCheckpoint", detail, update.descriptor.checkpoint.windowId);
             } else {
               this.reportParentCheckpointCleanupFailure(faultContext, detail);
@@ -768,6 +779,7 @@ export class ParentCheckpointLedger {
     checkpointId: string,
     context: BackgroundFaultContext,
     signal: AbortSignal,
+    cleanup: { unconfirmed: boolean },
   ): Promise<{ ok: true; descriptor: ReviewCheckpointDescriptor } | { ok: false; detail: string; aborted?: boolean }> {
     if (old.descriptor.kind === "git") {
       // Root resolution is an independent precondition, so it stays outside the
@@ -783,6 +795,7 @@ export class ParentCheckpointLedger {
         return { ok: false, detail: `advanceGitCheckpoint threw: ${detail}` };
       }
       if (advanced.status !== "ok") {
+        cleanup.unconfirmed = advanced.reason === "cleanup_unconfirmed" || advanced.cleanupUnconfirmed !== undefined;
         const detail = `advanceGitCheckpoint refused (${advanced.reason}): ${advanced.detail ?? "no detail"}`;
         // The advance ran its own ownership-gated cleanup and reports what it
         // could not confirm; that status is a separate diagnostic and never
@@ -954,6 +967,12 @@ function parentChanged(a: FileSnapshot | undefined, b: FileSnapshot | undefined)
   if (!a && !b) return false;
   if (!a || !b) return true;
   return a.content !== b.content || a.sha256 !== b.sha256 || a.isBinary !== b.isBinary;
+}
+
+/** Keeps a possibly live Git child typed, so its task is not reported as cleanly stopped. */
+function parentGuardRefusal(outcome: { reason: string; detail?: string }): Error {
+  const message = `Parent checkpoint guard refused: ${outcome.reason} ${outcome.detail ?? ""}`;
+  return outcome.reason === "cleanup_unconfirmed" ? new GitCheckpointError(message, "cleanup_unconfirmed") : new Error(message);
 }
 
 function messageOf(error: unknown): string {

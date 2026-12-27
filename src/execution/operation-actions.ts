@@ -38,6 +38,8 @@ import {
   operationRecordPath,
   readOperationRecord,
   releaseOperationOwner,
+  stopOnLiveGit,
+  withLiveGit,
   writeOperationRecord,
   type ExecutionIncident,
   type OperationRecord,
@@ -127,7 +129,8 @@ async function strictContinuationStateRefusal(record: OperationRecord): Promise<
   return incompleteWorktreeRefusal(record);
 }
 
-export async function inspectOperation(bundle: ReattachmentBundle): Promise<OperationInspection> {
+/** `liveGit` names a Git child that may still be live, beside which the checkpoint is not checked. */
+export async function inspectOperation(bundle: ReattachmentBundle, liveGit?: string): Promise<OperationInspection> {
   const { waveRoot, manifest, record } = await resolveOperation(bundle);
   const ownership = operationOwnershipStatus(record);
   const waveOwnership = await inspectWaveOwner(waveRoot);
@@ -137,7 +140,7 @@ export async function inspectOperation(bundle: ReattachmentBundle): Promise<Oper
   const legacyTerminalWave = !waveOwnership.lease && ["completed", "aborted"].includes(manifest.phase);
   const waveProcessAlive = waveOwnership.processAlive && !legacyTerminalWave;
   const activeState = ["running", "compacting", "retrying"].includes(record.state);
-  const checkpointVerification = record.checkpoint
+  const checkpointVerification = liveGit ? { status: "invalid" as const, error: liveGit } : record.checkpoint
     ? await verifyRecoveryCheckpoint(waveRoot, record).then(
         () => ({ status: "verified" as const }),
         (error) => ({ status: "invalid" as const, error: error instanceof Error ? error.message : String(error) }),
@@ -306,7 +309,7 @@ export async function inspectWaveRoot(inputWaveRoot: string): Promise<{
   };
 }
 
-export async function continueOperation(input: {
+async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperation>>, input: {
   bundle: ReattachmentBundle;
   instructions: string;
   instructionId: string;
@@ -352,7 +355,6 @@ export async function continueOperation(input: {
   worktreeWarning?: string;
   landingWarnings?: string[];
 }> {
-  const resolved = await resolveOperation(input.bundle);
   const { waveRoot, manifest } = resolved;
   let record = resolved.record;
   if (input.bundle.expectedRevision !== record.revision) {
@@ -596,7 +598,7 @@ export async function continueOperation(input: {
     await restoreObservedToolEvidence(evidence, record.artifactDir, recoveryWorktree.worktreeRoot, {
       required: task.reviewEvidencePolicy?.toolOnly === true || task.reviewEvidencePolicy?.snapshotFailureFallback === true,
     });
-    continued = await resumeWaveWorker({
+    continued = await stopOnLiveGit(record.artifactDir, () => resumeWaveWorker({
     evidence,
     taskId: record.taskId,
     task,
@@ -616,7 +618,7 @@ export async function continueOperation(input: {
     onLiveControl: publishLiveControl,
     onUpdate: (update) => input.onUpdate?.(update),
     ...(inPlace ? { inPlace: true } : {}),
-    });
+    }));
     await captureObservedToolPathAfterStates(evidence, recoveryWorktree.worktreeRoot, {
       maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
     });
@@ -683,7 +685,8 @@ export async function continueOperation(input: {
     await writeOperationRecord(record);
     await publishContinuationManifest(join(waveRoot, "wave-manifest.json"), manifest, lifecycle);
     await releaseContinuationOwner();
-    return { inspection: await inspectOperation(createReattachmentBundle(record, waveRoot)), lifecycle };
+    const liveGit = lifecycle.cleanupUnconfirmed ? lifecycle.error ?? lifecycle.summary : undefined;
+    return { inspection: await inspectOperation(createReattachmentBundle(record, waveRoot), liveGit), lifecycle };
   }
 
   input.onUpdate?.({
@@ -794,14 +797,30 @@ export async function continueOperation(input: {
   await releaseContinuationOwner().catch(error => saveFailure("wave owner release", error));
   return {
     ...(landingWarnings.length ? { landingWarnings } : {}),
-    inspection: await inspectOperation(createReattachmentBundle(record, waveRoot)),
+    inspection: await inspectOperation(createReattachmentBundle(record, waveRoot), worktreeWarning),
     lifecycle,
     integration,
     landing,
     ...(worktreeWarning ? { worktreeWarning } : {}),
   };
+  } catch (error) {
+    await releaseContinuationOwner().catch((releaseError: unknown) => {
+      // A failed release must not replace the only report of a possibly live child.
+      if (!isCleanupUnconfirmed(error)) throw releaseError;
+    });
+    throw error;
   } finally {
     await releaseContinuationOwner();
+  }
+}
+
+export async function continueOperation(input: Parameters<typeof runContinuation>[1]): ReturnType<typeof runContinuation> {
+  const resolved = await resolveOperation(input.bundle);
+  const startedAt = new Date().toISOString();
+  try {
+    return await runContinuation(resolved, input);
+  } catch (error) {
+    throw withLiveGit(resolved.record.artifactDir, startedAt, error);
   }
 }
 

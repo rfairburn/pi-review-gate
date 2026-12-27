@@ -46,6 +46,9 @@ export interface GitCheckpointAdvanceOutcome {
   descriptor: GitCheckpointDescriptor;
 }
 
+/** #1320: no cleanup runs beside a Git child that may still be using the pin or scratch. */
+const CHILD_MAY_BE_LIVE = "cleanup was not attempted: a Git process may still be live; pin and scratch were left untouched";
+
 /**
  * Advance only `landedPaths` in an existing checkpoint baseline to the live
  * index/worktree state. Paths match literally at component boundaries: a
@@ -97,6 +100,10 @@ export async function advanceGitCheckpoint(
     // alongside the original failure instead of destroying it.
     if (publicationUnverified) {
       return { ...result, cleanupUnconfirmed: "cleanup was not confirmed: publication was attempted but the composite owner was not verified; pin and scratch were left untouched" };
+    }
+    // #1320: a Git child that may still be live can be using this scratch.
+    if (result.status === "failed" && result.reason === "cleanup_unconfirmed") {
+      return { ...result, cleanupUnconfirmed: CHILD_MAY_BE_LIVE };
     }
     return preserveAdvanceFailure(result, async () => {
       const composite = publishedComposite;
@@ -159,9 +166,11 @@ export async function advanceGitCheckpoint(
     if (pin.status !== "ok") {
       // As in arm: a cancelled update-ref may already have published this
       // generation's pin, so its absence or removal has to be confirmed.
-      if (pin.status !== "failed" || (pin.reason !== "aborted" && pin.reason !== "cleanup_unconfirmed")) return pin;
+      if (pin.status !== "failed") return pin;
+      if (pin.reason === "cleanup_unconfirmed") return { ...pin, cleanupUnconfirmed: CHILD_MAY_BE_LIVE };
+      if (pin.reason !== "aborted") return pin;
       return preserveAdvanceFailure(pin, async () =>
-        await reconcileCancelledPin(gitPath, repo, checkpointId, oldRecord.base, armId, spec) && pin.reason === "aborted"
+        await reconcileCancelledPin(gitPath, repo, checkpointId, oldRecord.base, armId, spec)
           ? undefined : "owned checkpoint pin absence or removal was not confirmed after the cancellation");
     }
 

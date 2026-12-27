@@ -9,7 +9,7 @@ import { lstat, readlink } from "node:fs/promises";
 import { join } from "node:path";
 
 import { lstatExact, type ExactFileStat } from "../exact-file-stat";
-import { GitCheckpointError, fsCodeOf, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, fsCodeOf, messageOf, resultFromError, settleAll, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { decodeGitCheckpointRecord, isSafeRelativePath, sameStatIdentity, statIdentityOf, windowIdFromRef, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, type GitRunSpec } from "./run-git";
 import { assertAuditProofStable, auditRepository, resolveRepo, runAfterInitialAuditHook } from "./audit";
@@ -93,7 +93,7 @@ export async function compareToGitCheckpoint(
     // the owned disposable copy, never the live index.
     const liveIndexTree = await snapshotLiveIndexTree(gitPath, repo, trees.scratchDir, spec);
 
-    const [deltaVsIndex, deltaVsWorktree] = await Promise.all([
+    const [deltaVsIndex, deltaVsWorktree] = await settleAll([
       diffTreePaths(gitPath, repo.root, trees.armedWorktreeTree, liveIndexTree, spec),
       worktreeDeltaPaths(gitPath, repo, trees.armedWorktreeTree, spec, join(trees.scratchDir, "compare-index-diff")),
     ]);

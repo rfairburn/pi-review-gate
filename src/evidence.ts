@@ -1955,20 +1955,22 @@ function boundObservedInput(input: Record<string, unknown> | undefined): {
       }
       const limit = MAX_OBSERVED_CANDIDATES;
       if (length > limit) identitiesUnavailable = true;
-      const retained: unknown[] = [];
+      // Filesystem authority is still the exact, bounded prefix. A tail
+      // selected for display must never extend the set of readable targets.
+      const prefix = Array.from({ length: Math.min(length, limit) }, (_, index) => readIdentity(value, String(index)));
+      const retained = prefix.map(item => typeof item === "string" ? retainIdentity(item, MAX_OBSERVED_PATH_LENGTH) : null);
+      bounded[key] = retained;
       const display: unknown[] = [];
-      for (let index = 0; index < Math.min(length, limit); index++) {
-        const item = readIdentity(value, String(index));
-        // Only exact strings can be identities, but ordinary nested JSON
-        // entries still belong in the separate event display projection.
+      // When omitting entries, leave room for the original-range marker
+      // inside the structured formatter's 20-entry share.
+      for (const position of retainedPositions(length, length > limit ? 18 : limit)) {
+        if (typeof position === "string") { display.push(position); continue; }
+        const item = position < prefix.length ? prefix[position] : readIdentity(value, String(position));
         if (item !== undefined && item !== null && typeof item !== "string") hasGenericData = true;
-        const identity = typeof item === "string" ? retainIdentity(item, MAX_OBSERVED_PATH_LENGTH) : null;
-        retained.push(identity);
-        const projected = item === undefined ? null : typeof item === "string"
-          ? identity : boundObservedDisplayValue(item, budget, 2);
+        const projected = item === undefined ? null : typeof item === "string" && position < prefix.length
+          ? retained[position] : boundObservedDisplayValue(item, budget, 2);
         display.push(projected === "[... truncated ...]" ? null : projected);
       }
-      bounded[key] = retained;
       displayCollections[key] = display;
     } catch {
       identitiesUnavailable = true; // e.g. a revoked array Proxy

@@ -2308,6 +2308,20 @@ test("Codex projector retains every sequential operation, collection entry, and 
   assert.match(diagnostic, /HEAD.*characters \d+-\d+ of \d+ omitted.*TAIL/s);
   assert.doesNotMatch(diagnostic, /SECRET_VALUE/);
 
+  const files = Array.from({ length: 150 }, (_, index) => `path-${index + 1}.txt`);
+  const [started] = projector.observe("item/started", { threadId: "root", turnId: "turn",
+    item: { id: "wide", type: "fileChange", status: "inProgress",
+      changes: files.map(path => ({ path, kind: { type: "update" } })) } });
+  for (const event of [started!, { ...started!, toolInput: { paths: files } }]) {
+    const detail = record(event);
+    assert.match(detail, /path-1\.txt/);
+    assert.match(detail, /path-150\.txt/);
+    assert.match(detail, /entries 10-141 of 150 omitted/);
+    assert.equal(detail.match(/truncated: entries/g)?.length, 1);
+    assert.ok(state.events.at(-1)!.candidatePaths.every(path => files.includes(path) && path !== "path-150.txt"));
+    assert.ok(!state.candidates.has("path-150.txt"), "display-only tail does not extend file-read authority");
+  }
+
   const changes = [60_000, 75_000].map((size, index) => ({
     path: `script-${index}.ts`, kind: { type: "update" }, diff: `HEAD-${index}\n${"x".repeat(size)}\nTAIL-${index}`,
   }));

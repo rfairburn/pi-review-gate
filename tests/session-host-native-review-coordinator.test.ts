@@ -1907,6 +1907,89 @@ for (const backend of ["claude", "codex"] as const) {
 }
 
 // ---------------------------------------------------------------------------
+// #1260: a positively attributed native child belongs to the hosted parent's
+// review unless that child has its own independent review.
+// ---------------------------------------------------------------------------
+
+for (const backend of ["claude", "codex"] as const) for (const method of ["Tools only", "Tools + workspace changes"] as const) {
+  test(`#1260 hosted native child ${backend} ${method}: child-only writes earn the parent review before and after a pass`, async () => {
+    const harness = await createHarness({ backend, git: false });
+    const id = "hosted-child-review";
+    const childAgentId = "native-child";
+    if (method === "Tools only") {
+      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+    }
+    const send = (request: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+    const noteChild = (observed: NativeReviewToolObservation): void => {
+      // The activity lane is not a parent write observation. No root tool
+      // observation is reported for either child edit.
+      harness.coordinator.noteToolObservation({ ...observed, childAgentId });
+      harness.coordinator.noteToolActivity(id, { toolName: observed.call?.toolName ?? "Write" });
+    };
+    const read = (toolId: string): NativeReviewToolObservation => backend === "claude"
+      ? claudeTool(id, toolId, "Read", { file_path: "index.ts" },
+        { type: "text", file: { filePath: "index.ts", content: "before\n" } })
+      : {
+          sessionId: id, turnId: "root", toolId,
+          call: passEdge("codex-tui", "web_search", toolId, "start", { query: "index.ts" }),
+          result: passEdge("codex-tui", "web_search", toolId, "end", { action: "read" }),
+        };
+    const launch = (toolId: string): NativeReviewToolObservation => backend === "claude"
+      ? claudeTool(id, toolId, "Task", { description: "inspect", prompt: "read only", subagent_type: "Explore" },
+        { status: "async_launched", agentId: "launched-child" })
+      : {
+          sessionId: id, turnId: "root", toolId,
+          call: passEdge("codex-tui", "spawnAgent", toolId, "start", { prompt: "read only" }),
+          result: passEdge("codex-tui", "spawnAgent", toolId, "end", { status: "completed" }),
+        };
+    const assertChildWriteEvidence = (bundle: { readonly evidence: EvidenceBundle }, toolId: string, exchange: number): void => {
+      const toolName = backend === "claude" ? "Write" : "write";
+      const events = bundle.evidence.events.filter(event => event.exchangeSequence === exchange);
+      assert.deepEqual(events.map(event => [event.phase, event.toolName, event.observationId, event.childAgentId]), [
+        ["tool_call", toolName, toolId, childAgentId],
+        ["tool_result", toolName, toolId, childAgentId],
+      ], "the reviewer receives the child's call and result, not a root relabel");
+      assert.ok(bundle.evidence.markdown.includes(`child=${childAgentId}`),
+        "the reviewer-facing evidence digest retains the child identity");
+    };
+    try {
+      assert.equal((await send(ups(id))).action, "allow");
+      noteChild(hostedWrite(backend, id, "child-initial"));
+      const firstVerdict = await send(stop(id));
+      const first = await observationBundle(firstVerdict, "0001");
+      assert.match(firstVerdict.userMessage ?? "", /passed/);
+      assertChildWriteEvidence(first, "child-initial", 1);
+      assert.equal(await harness.calls(), 1);
+
+      noteChild(hostedWrite(backend, id, "child-after-pass"));
+      const secondVerdict = await send({ ...stop(id, "Confirmed the child edit."), stopHookActive: true });
+      const second = await observationBundle(secondVerdict, "0002");
+      assert.match(secondVerdict.userMessage ?? "", /passed/);
+      assertChildWriteEvidence(second, "child-after-pass", 2);
+      assert.equal(await harness.calls(), 2, "a new child edit after the pass earns exactly one more review");
+
+      // Reads and launching another child are activity, not a recognized write.
+      // Unattributed workspace drift must not rearm the pass either.
+      const rootRead = read("root-read");
+      harness.coordinator.noteToolObservation(rootRead);
+      harness.coordinator.noteToolActivity(id, { toolName: rootRead.call?.toolName ?? "Read" });
+      const rootLaunch = launch("root-launch");
+      harness.coordinator.noteToolObservation(rootLaunch);
+      harness.coordinator.noteToolActivity(id, { toolName: rootLaunch.call?.toolName ?? "Task" });
+      await writeFile(join(harness.workspace, "index.ts"), "unrelated workspace drift\n");
+      const quiet = await send({ ...stop(id, "Read and launched a follow-up; no edit."), stopHookActive: true });
+      assert.equal(quiet.action, "allow");
+      if (method === "Tools only") assert.deepEqual(quiet, { action: "allow" });
+      else assert.match(quiet.userMessage ?? "", /Unattributed changes/, "the drift remains disclosed but unreviewed");
+      assert.equal(await harness.calls(), 2, "read/launch and unrelated drift do not rearm a pass");
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
 // #1211: interrupted, cancelled and failed hosted work keeps its own scope.
 // ---------------------------------------------------------------------------
 

@@ -60,7 +60,8 @@ import {
 } from "./model-selection";
 import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
-import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, verifyInPlaceContinuation, verifyRecoveryCheckpoint } from "./operation-actions";
+import { inPlaceWorkerCanResume } from "./inplace/coordinator";
+import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, restoreRecoveryRoute, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
 import { createReattachmentBundle, operationOwnershipStatus, operationRecordPath, readOperationRecord } from "./operation-record";
 import { resolveArtifactRoot } from "./evidence/sources";
@@ -141,6 +142,7 @@ import {
   finalRuntime,
   finalRuntimeLines,
   isToolResultConfirmedCompletionWake,
+  restorePauseNotice,
   type SubtaskWakeActor,
   type SubtaskWakeKind,
 } from "./subtask-notifications";
@@ -2693,6 +2695,7 @@ export class BackgroundExecutionController {
           });
         }
         for (const task of group.tasks) {
+          const savedState = task.state;
           excludeDowntime(task, group.updatedAt);
           // #781: a non-settled task that names a durable recovery path must
           // still have that path. Execute work keeps its existing full
@@ -2839,6 +2842,17 @@ export class BackgroundExecutionController {
             task.summary = "The prior application ended without a verified clean shutdown; inspect writer ownership before continuing.";
             task.updatedAt = new Date().toISOString();
           }
+          // #1337: every branch above that newly pauses a task owes its owner
+          // one notice. The group save below records that together with the pause.
+          if (task.state === "paused_recoverable" && savedState !== "paused_recoverable") {
+            task.restorePauseNotice = restorePauseNotice(group, task, {
+              route: gatedTaskIds.has(task.taskId) ? "conflict" : await this.restoredTaskRoute(group, task),
+              kind: savedState === "stopped_for_application_exit" || savedState === "queued" ? "stopped" : "lost",
+              inPlaceContinuation: hasQueuedInPlaceContinuation(task),
+              ...(task.restoreRecoveryUnverified === true
+                ? { unverified: evidence.taskRecoveryFailures.get(task.taskId) ?? "recovery verification failed" } : {}),
+            });
+          }
         }
         if (!restoreIsCurrent()) return;
         // #781: normalize dead artifact references before this group's restore
@@ -2959,6 +2973,7 @@ export class BackgroundExecutionController {
       try {
         await this.resolveOrAdoptTask(undefined, undefined, bundle, {
           publishAdoption: async () => { deferredAdoptionPublication = true; },
+          restoring: true,
         });
         restoredOperations.add(bundle.operationId);
       } catch (error) {
@@ -3039,6 +3054,53 @@ export class BackgroundExecutionController {
     this.signalActivityReadiness();
     void this.pump();
     if (durabilityNoticeFailed) throw durabilityNoticeError;
+  }
+
+  /** #1337: what this newly paused task can really do next. Changes nothing. */
+  private async restoredTaskRoute(group: BackgroundExecutionGroup, task: BackgroundTaskRecord): Promise<RestoreRecoveryRoute | undefined> {
+    if (group.kind === "inplace") {
+      return await inPlaceWorkerCanResume(task.taskId, this.inplaceArtifactDir(group, task), group.cwd, task.definition.reviewEvidencePolicy)
+        ? undefined : "replace";
+    }
+    if (task.waveRoot === undefined) return undefined;
+    // Research resumes only from an earlier result.
+    if (group.kind === "research") return task.researchResult === undefined ? "replace" : undefined;
+    try {
+      const bundle = task.bundle ?? await resolveUnverifiedForceMergeBundle(task);
+      if (bundle) return await restoreRecoveryRoute(bundle);
+      return task.pendingContinuation === undefined ? "replace" : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * #1337: tell the owner about each task a restore paused. The host calls this
+   * once it can deliver and its tools are ready, which is later than the restore
+   * itself; `ready` is asked again before each send. Each marker is claimed
+   * before its one send, so overlapping calls send nothing twice; the save then
+   * keeps later restores silent. A stop before that save can repeat a notice. A
+   * send the host refuses is reported like any other failed wake, not retried.
+   */
+  async deliverRestoreNotices(ready: () => boolean = () => true): Promise<void> {
+    const attached = (group: BackgroundExecutionGroup): boolean => !this.shuttingDown && this.detaching === 0
+      && this.activeOwnerRestore === undefined && this.groups.get(group.executionId) === group;
+    for (const group of [...this.groups.values()]) {
+      let claimed = false;
+      for (const task of [...group.tasks]) {
+        const notice = task.restorePauseNotice;
+        if (notice === undefined || !attached(group) || !ready()) continue;
+        delete task.restorePauseNotice;
+        claimed = true;
+        await this.wakes.wake(task, "failure", notice.message, undefined, notice.step).catch(() => undefined);
+      }
+      if (!claimed || !attached(group)) continue;
+      try {
+        await this.save(group);
+      } catch (error) {
+        await Promise.resolve(this.input.notify?.(`review gate: restore notices were sent for ${group.executionId} but could not be recorded, so they may repeat after a restart: ${messageOf(error)}`)).catch(() => undefined);
+      }
+    }
   }
 
   /**
@@ -4513,6 +4575,8 @@ export class BackgroundExecutionController {
     options?: {
       // #781: defer adoption publication until restore finishes reconciliation.
       publishAdoption?: () => Promise<void>;
+      // #1337: restore adopts without a caller, so the owner needs a notice.
+      restoring?: boolean;
       // A known task's explicit bundle must not trigger a partial recovery/save
       // before Continue re-verifies the recovery material it will dispatch.
       deferUnverifiedRestoreRecovery?: boolean;
@@ -4523,7 +4587,7 @@ export class BackgroundExecutionController {
     this.signalHostAdmissionOpened();
     try {
       return await this.resolveOrAdoptTaskAdmitted(executionId, taskId, bundle,
-        options?.publishAdoption ?? (() => this.publishAssociations()), options?.deferUnverifiedRestoreRecovery);
+        options?.publishAdoption ?? (() => this.publishAssociations()), options?.deferUnverifiedRestoreRecovery, options?.restoring);
     } finally {
       this.recoveryAdmissions -= 1;
       this.censusRevision += 1;
@@ -4537,6 +4601,7 @@ export class BackgroundExecutionController {
     bundle: ReattachmentBundle | undefined,
     publishAdoption: () => Promise<void>,
     deferUnverifiedRestoreRecovery = false,
+    restoring = false,
   ): Promise<{ group: BackgroundExecutionGroup; task: BackgroundTaskRecord; archiveOnly?: boolean }> {
     if (bundle) {
       // Stable task handles select the existing record, not missing bundle metadata.
@@ -4582,6 +4647,7 @@ export class BackgroundExecutionController {
         throw new Error("Application shutdown or controller detach is in progress.");
       }
       const inspection = await inspectOperation(bundle);
+      const route = restoring ? await restoreRecoveryRoute(bundle) : undefined;
       if (this.shuttingDown || this.detaching > 0 || this.detachEpoch !== adoptionEpoch) {
         throw new Error("Application shutdown or controller detach began while the execution bundle was being adopted.");
       }
@@ -4654,6 +4720,7 @@ export class BackgroundExecutionController {
       transitionTask(group, task, "paused_recoverable", "recovery");
       task.summary = `Adopted durable operation ${inspection.bundle.operationId} for triage-style continuation.`;
       this.addActivity(task, "recovery", task.summary);
+      if (restoring) task.restorePauseNotice = restorePauseNotice(group, task, { kind: "adopted", ...(group.kind === "execute" ? { route } : {}) });
       group.tasks.push(task);
       // Adoption into an existing execution adds to its unsettled population,
       // so the shared admission cap applies here; only adoption into a fresh

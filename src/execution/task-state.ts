@@ -186,6 +186,12 @@ export interface BackgroundCaptureRejection {
   captureRoot: string;
 }
 
+/** #1337: why a restore paused a task, and the one step its saved state accepts. */
+export interface RestorePauseNotice {
+  message: string;
+  step: string;
+}
+
 export interface BackgroundTaskRecord {
   taskId: string;
   definition: BackgroundTaskDefinition;
@@ -197,6 +203,12 @@ export interface BackgroundTaskRecord {
   bundle?: ReattachmentBundle;
   /** A prior restore refused recovery; re-verify before clearing this hold. */
   restoreRecoveryUnverified?: true;
+  /**
+   * #1337: the owner has not yet been told that a restore paused this task.
+   * Durable, so a restart before delivery cannot lose it. Delivery or any
+   * later state change removes it.
+   */
+  restorePauseNotice?: RestorePauseNotice;
   executorEntryId?: string;
   /**
    * #673: the model this task was started on by choice (a Pi model or external
@@ -302,6 +314,7 @@ export function transitionTaskState(task: BackgroundTaskRecord, next: Background
   const previous = task.state;
   task.updatedAt = at;
   if (previous === next) return previous;
+  delete task.restorePauseNotice;
   const timing = ensureTimingAccumulator(task);
   accumulateStateDuration(timing, previous, timing.stateEnteredAt, at);
   timing.stateEnteredAt = at;

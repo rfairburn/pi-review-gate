@@ -1440,6 +1440,35 @@ jobs:
           dist-test/tests/landing-save-failure.test.js
           dist-test/tests/operation-retry-cancellation.test.js
           dist-test/tests/wave-final-recheck-conflict.test.js
+      - name: Windows restore pause notices (Node 24)
+        timeout-minutes: 5
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/restore-pause-notice.test.js
+      - name: Windows restore notices for real checkpoints (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^an accepted checkpoint paused by restore is reported once and lands with the step it names$"
+          --test-name-pattern="^a legacy operation adopted by restore is reported once, and one adopted by Continue is not$"
+          --test-name-pattern="^restore after a crash during a follow-up names Continue, not the earlier accepted checkpoint$"
+          --test-name-pattern="^restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint$"
+          --test-name-pattern="^a crash in the first turn with evidence fallback On names salvage, which lands the interrupted edit$"
+          --test-name-pattern="^a crash in the first turn with evidence fallback Off names in-place continuation, which finishes the work$"
+          --test-name-pattern="^restore with a follow-up queued behind a landed first result names Continue$"
+          --test-name-pattern="^a crash in a first turn that switched branches names salvage, which lands the interrupted edit$"
+          --test-name-pattern="^a crash in the first turn after a retry names salvage, not the retry checkpoint$"
+          --test-name-pattern="^a crash in the first turn of an in-place task names a replacement, which finishes the work$"
+          --test-name-pattern="^a crash while a follow-up to landed work runs names salvage, which keeps the interrupted edit$"
+          --test-name-pattern="^a crash while a follow-up to a run without changes is reviewed names salvage, which lands the edit$"
+          --test-name-pattern="^restore after an interrupted landing of a follow-up says to copy its files before Continue$"
+          --test-name-pattern="^restore after a crash between accepting and landing a follow-up names ForceMerge, which lands it$"
+          --test-name-pattern="^restore with a follow-up queued behind an unlanded accepted one names ForceMerge first$"
+          --test-name-pattern="^a crash that a first-turn worker outlives says to wait, then names salvage, which lands the edit$"
+          --test-name-pattern="^a crash that a worker outlives during a reviewed follow-up also names the folder that holds the edit$"
+          --test-name-pattern="^a crash that a follow-up worker outlives says to wait, then names salvage, which keeps the edit$"
+          --test-name-pattern="^a crash while a follow-up is reviewed names the retained files, not a refused command$"
+          --test-name-pattern="^restore after an interrupted landing names Continue, which recovers the landing and finishes$"
+          --test-name-pattern="^restore after an interrupted landing with a forged manifest names no command that would be refused$"
+          dist-test/tests/background-accepted-recovery.test.js
       # #833: the early-rejection case proves the worker base-snapshot
       # capture child is genuinely in flight when the abort lands. POSIX
       # holds the real `git ls-files -co --exclude-standard -z` behind a

@@ -596,7 +596,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     const evidence = createEvidenceState();
     evidence.observedEventRolling = true;
     await restoreObservedToolEvidence(evidence, record.artifactDir, recoveryWorktree.worktreeRoot, {
-      required: task.reviewEvidencePolicy?.toolOnly === true || task.reviewEvidencePolicy?.snapshotFailureFallback === true,
+      required: requiresSavedToolEvidence(task),
     });
     continued = await stopOnLiveGit(record.artifactDir, () => resumeWaveWorker({
     evidence,
@@ -1240,6 +1240,74 @@ export async function verifyInPlaceContinuation(input: {
     checkpointError,
     checkpointIncident,
   };
+}
+
+function requiresSavedToolEvidence(task: WaveWorkerTask): boolean {
+  return task.reviewEvidencePolicy?.toolOnly === true || task.reviewEvidencePolicy?.snapshotFailureFallback === true;
+}
+
+/**
+ * #1337: the recovery an interrupted task would accept and complete as it
+ * stands, once any `live_writer` has stopped. `accepted` lands a reviewed checkpoint, `checkpoint` and `in_place`
+ * continue the worker, `salvage` can only force-merge its work, `retained` can
+ * only be copied by hand, and `replace` has nothing to continue or land.
+ */
+export type RestoreRecoveryRoute =
+  | "live_writer" | "accepted" | "accepted_after_landing" | "checkpoint" | "in_place" | "salvage" | "retained" | "replace" | "landing_recovery" | "landing_recovery_partial" | "landing_blocked";
+
+/**
+ * Read-only: apply the recovery commands' own checks, so a restore notice names
+ * a step that works. Undefined when none is known to.
+ */
+export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<RestoreRecoveryRoute | undefined> {
+  try {
+    const inspection = await inspectOperation(bundle);
+    const { record } = inspection;
+    if (inspection.live) return "live_writer";
+    const verified = inspection.checkpointVerification.status === "verified";
+    // After an earlier landing, a continuation takes any newer edits as already
+    // landed: it can report success without applying them.
+    const newerThanLanded = inspection.manifest.landingStatus === "landed" && record.state !== "landed";
+    const continuable = inspection.safeActions.includes("continue");
+    // Force-merge and in-place continuation refuse an unfinished landing; an
+    // ordinary continuation recovers a verified one first.
+    if (inspection.manifest.sourceWorkspace.disposition === "recovery_required") {
+      return !verified || !continuable ? "landing_blocked" : newerThanLanded ? "landing_recovery_partial" : "landing_recovery";
+    }
+    // Admission does not check the saved tool evidence, but a continuation stops
+    // without it. It is saved when a turn ends, retries included, so a crash in
+    // the first turn leaves none even beside a retry's checkpoint.
+    const task = inspection.manifest.task?.task;
+    if (!task) return undefined;
+    const evidenceSaved = await restoreObservedToolEvidence(createEvidenceState(), record.artifactDir, record.worktreeRoot, {
+      required: requiresSavedToolEvidence(task),
+    }).then(() => true, () => false);
+    if (verified) {
+      let accepted: WaveTaskResult | undefined;
+      try {
+        accepted = await readVerifiedAcceptedResult(inspection);
+      } catch {
+        // Continue and force-merge both read this result and refuse. A crash
+        // while a follow-up is reviewed leaves the earlier acceptance beside
+        // the follow-up's newer checkpoint.
+        return "retained";
+      }
+      if (accepted && !["running", "compacting", "retrying", "landed"].includes(record.state)) {
+        if (!newerThanLanded) return "accepted";
+        // Each follow-up is accepted under its own numbered ref; the first
+        // result's ref is the one that already landed.
+        if (!accepted.acceptedRef?.startsWith(`refs/pi-review-gate/waves/${record.waveId}/`)) return "accepted_after_landing";
+        return continuable && evidenceSaved ? "checkpoint" : "salvage";
+      }
+      return continuable && evidenceSaved && !newerThanLanded ? "checkpoint" : "salvage";
+    }
+    if (newerThanLanded || !evidenceSaved) return "salvage";
+    const capture = await readWaveCaptureRecord(inspection.bundle.waveRoot);
+    return await verifyInPlaceContinuation({ waveRoot: inspection.bundle.waveRoot, record, capture, manifest: inspection.manifest })
+      .then(() => "in_place" as const, () => "salvage" as const);
+  } catch {
+    return undefined;
+  }
 }
 
 async function gitRead(args: string[], cwd: string): Promise<string> {

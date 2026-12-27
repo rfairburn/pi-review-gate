@@ -160,6 +160,11 @@
  * adds no delivery path: nothing is queued, resent, or summarized, and no
  * fallback channel exists.
  *
+ * Restore notices (#1337). A restore usually finishes before the run has a
+ * current sender. The manager keeps the notice of each task that restore paused,
+ * and the lane asks it to send them, through the sink above, once the sender is
+ * current: when preparation settles, on a proved request, or on a row change.
+ *
  * Managed activity projection. The lane's optional `activity` view
  * ({@linkcode NativeMcpLaneActivity}) reports each exact held run's managed task
  * contribution from the owning controller's canonical census
@@ -193,7 +198,7 @@ import { realpathSync } from "node:fs";
 
 import { externalAgentCatalog, externalAgentSupportsExecution, resolvedWorkerResources, type ReviewGateConfig } from "../config";
 import type { HostActivityCensus, HostActivityCensusRead } from "../execution/background-controller";
-import { sharedManagedToolDescriptor, type SharedManagedToolAction } from "../execution/tool";
+import { sharedManagedToolDescriptor, type ExecutionToolManager, type SharedManagedToolAction } from "../execution/tool";
 import { SESSION_HOSTS_TOOL_NAME, sessionHostsToolMetadata } from "./hosts-tool";
 import type { ManagedNativeEvent, ManagedNativeEventSink } from "../execution/wake-delivery";
 import {
@@ -288,8 +293,8 @@ export interface NativeManagedHostLane {
   awaitRemovedSlotHandoffs?(retained: ReadonlySet<string>): Promise<void>;
   /**
    * #1060: a row changed, so re-read whether its open lost-callback episode is
-   * over. It can only end one; it starts no episode, sends nothing, and never
-   * wakes or replays. Call it from the manager's change notice. Never throws.
+   * over. It can only end one; it starts no episode and never replays an event.
+   * #1337: it also sends the restore notices that waited for a sender. Call it from the manager's change notice. Never throws.
    */
   recheckCallbackDelivery?(rowId: string): void;
 }
@@ -1308,6 +1313,8 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     /** #822: the hold's sink, Watch predicate, and health, when it has a sink. */
     readonly delivery?: RunDelivery;
   }
+  /** #1337: each prepared run's manager, which holds the notices its restore still owes. */
+  const restoredManagers = new WeakMap<NativeMcpLaneRunScope, Pick<ExecutionToolManager, "deliverRestoreNotices">>();
   const holds = new WeakMap<NativeMcpLaneRunScope, Binding>();
   /** #1060: each runtime row's latest held delivery; dropped at the first check after its run ends. */
   const rowDeliveries = new Map<string, { readonly run: NativeMcpLaneRunScope; readonly slotId: string; readonly delivery: RunDelivery }>();
@@ -1656,6 +1663,22 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     });
   };
 
+  /**
+   * #1337: a restore can finish before the provider has a current sender, and
+   * the sink never retries. The manager keeps the notices until this finds the
+   * sender current; a run without a sink never sends them.
+   */
+  const deliverRestoreNotices = (run: NativeMcpLaneRunScope, rowId: string, slotId: string, delivery: RunDelivery): void => {
+    try {
+      // Asked only when a notice is owed: any other run gains no sender read
+      // that its delivery tracker did not make.
+      const ready = (): boolean => runCurrent(run) && slotOf(rowId) === slotId && delivery.current();
+      void restoredManagers.get(run)?.deliverRestoreNotices(ready).catch(() => undefined);
+    } catch {
+      // Delivery is observational; it never affects the row.
+    }
+  };
+
   /** The run's one hold, acquired at its first proved, current, slot-bound call; otherwise none. */
   const holdFor = (context: NativeMcpLaneContext): Binding | undefined => {
     const run = provedRun(context);
@@ -1713,6 +1736,10 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       else unresolvedHolds.delete(slotId);
     }, () => undefined);
     runActivity.set(run, trackRunActivity(run, hold, unresolved > 0, () => activityChanged(run), (result) => {
+      if (result.status === "ready") {
+        restoredManagers.set(run, result.manager);
+        if (delivery !== undefined) deliverRestoreNotices(run, rowId, slotId, delivery);
+      }
       if (onRestoreNotice === undefined || !runCurrent(run) || slotOf(rowId) !== slotId) return;
       try {
         if (result.status === "ready" && result.diagnostic !== undefined) {
@@ -1773,6 +1800,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         return undefined;
       }
       delivery.health.observe(delivery.current(), delivery.loss);
+      deliverRestoreNotices(run, binding.rowId, binding.slotId, delivery);
       return delivery;
     } catch {
       return undefined;
@@ -1789,6 +1817,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         return;
       }
       if (slotOf(rowId) === held.slotId) held.delivery.health.recover(held.delivery.current);
+      deliverRestoreNotices(held.run, rowId, held.slotId, held.delivery);
     } catch {
       // Disclosure is observational; it never affects the row.
     }

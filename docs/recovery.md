@@ -41,7 +41,9 @@ unconfirmed; process silence alone does not establish settlement.
 A restarted Claude Code or Codex row uses the same execution restore rules as
 Pi. A recovery problem with a prior task does not remove the managed tool
 catalog. Inspect the affected task by its original execution and task IDs; a
-missing checkpoint or workspace does not permit continuation. The next save
+missing checkpoint or workspace does not permit continuation. The conversation
+receives one [notification](delegated-execution.md#notifications-and-ui) for each
+task that restore newly pauses, when the row has a working callback. The next save
 removes references that restore verified no longer point to usable work. Restore does not delete directories
 or take ownership of another conversation's artifacts.
 

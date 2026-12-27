@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,9 +10,12 @@ import { normalizeConfig } from "../src/config";
 import { BackgroundExecutionController, type BackgroundExecutionGroup } from "../src/execution/background-controller";
 import { readGroup, serializeGroupSnapshot, writeGroupSnapshot } from "../src/execution/background-group-store";
 import { inspectOperation } from "../src/execution/operation-actions";
-import { readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
+import { createReattachmentBundle, operationOwnershipStatus, readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
+import { transitionTaskState } from "../src/execution/task-state";
+import { createTestSignedManifest } from "../src/execution/wave-landing";
 import { createState } from "../src/state";
 import type { ExecutionAssociationsSnapshot } from "../src/session-state";
+import type { SubtaskEventMessage } from "./helpers/background-controller-fixtures";
 import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 const exec = promisify(execFile);
@@ -684,6 +688,469 @@ test("a stopped task backfills verified accepted evidence without attempting con
     await new Promise((done) => setTimeout(done, 50));
     assert.equal(internals(restored).runtimes.size, 0, "no executor is launched for a task paused for landing");
   } finally { await f.cleanup(); }
+});
+
+test("an accepted checkpoint paused by restore is reported once and lands with the step it names", async () => {
+  const f = await fixture();
+  const messages: SubtaskEventMessage[] = [];
+  const owner = () => new BackgroundExecutionController({
+    pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
+    config: f.config, state: createState(), cwd: () => f.root,
+  });
+  const first = owner();
+  const second = owner();
+  try {
+    const group = (await readGroup(f.started.root)).group;
+    group.tasks[0]!.state = "stopped_for_application_exit";
+    await writeGroupSnapshot(group.root, serializeGroupSnapshot(group, new Map()));
+    const calls = await readFile(f.calls, "utf8");
+    const associations = f.controller.associations();
+    await f.controller.detach();
+
+    await first.restore(associations);
+    await first.deliverRestoreNotices();
+    assert.equal(first.inspect(group.executionId, f.taskId).tasks[0]!.state, "paused_recoverable");
+    assert.equal(messages.length, 1);
+    assert.match(messages[0]!.content, /its accepted checkpoint has not landed\. Next: use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge/);
+    await first.detach();
+
+    await second.restore(associations);
+    await second.deliverRestoreNotices();
+    assert.equal(messages.length, 1, "the task is still paused, so nothing is repeated");
+    await writeFile(join(f.root, "base.txt"), "base\n");
+    const landed = await second.forceMerge({
+      executionId: group.executionId, taskId: f.taskId, actor: "model", mergeAnyhow: false, instructionId: "notice-step",
+    });
+    assert.equal(landed.tasks[0]!.state, "landed");
+    assert.equal(await readFile(join(f.root, "base.txt"), "utf8"), "accepted\n");
+    assert.equal(await readFile(f.calls, "utf8"), calls, "the worker did not run again");
+  } finally {
+    for (const controller of [first, second]) await controller.detach().catch(() => undefined);
+    await f.cleanup();
+  }
+});
+
+const salvageStep = /the worker cannot be resumed safely, but its files remain\. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed/;
+
+const outlivedStep = /a worker may still be writing\. Wait until SubtasksInspect shows that it has stopped, then use SubtasksForceMerge, not SubtasksContinue, .*If that is refused, copy what you need from /;
+
+async function followUpInterrupted({ state, pending, reason, landedBefore = false, firstLanded = false }: {
+  state: "running" | "stopped_for_application_exit"; pending: boolean; reason: RegExp; landedBefore?: boolean; firstLanded?: boolean;
+}): Promise<void> {
+  const f = await fixture();
+  const messages: SubtaskEventMessage[] = [];
+  const restored = new BackgroundExecutionController({
+    pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
+    config: { ...f.config, execution: { ...f.config.execution!, maxWorkers: 0 } }, state: createState(), cwd: () => f.root,
+  });
+  try {
+    const associations = f.controller.associations();
+    await f.controller.detach();
+    const group = (await readGroup(f.started.root)).group;
+    const task = group.tasks[0]!;
+    assert.ok(task.result?.taskResults[0]?.acceptedCommitSha, "a continuation keeps the earlier accepted result");
+    const command = { instructionId: "follow-up", action: "continue" as const, actor: "model" as const, text: "NEXT_CANDIDATE", createdAt: new Date().toISOString() };
+    task.commands.push({ ...command, status: pending ? "queued" : "delivered" });
+    transitionTaskState(task, "queued");
+    transitionTaskState(task, state);
+    if (pending) task.pendingContinuation = { instructions: command.text, instructionId: command.instructionId };
+    await writeGroupSnapshot(group.root, serializeGroupSnapshot(group, new Map()));
+
+    if (landedBefore || firstLanded) {
+      const wave = join(f.bundle.waveRoot, "wave-manifest.json");
+      await writeFile(wave, JSON.stringify({ ...JSON.parse(await readFile(wave, "utf8")), landingStatus: "landed" }));
+    }
+    if (landedBefore) {
+      // The accepted result belongs to the first follow-up, which has its own refs.
+      const record = await readOperationRecord(join(f.bundle.waveRoot, "artifacts", f.taskId, "operation.json"));
+      const resultPath = join(record.artifactDir, "result.json");
+      const { repositoryPath } = JSON.parse(await readFile(join(f.bundle.waveRoot, "capture.json"), "utf8"));
+      const firstRefs = `refs/pi-review-gate/waves/${record.waveId}/`;
+      const followUpRefs = `refs/pi-review-gate/waves/${record.waveId}-g1/`;
+      for (const line of (await git(repositoryPath, "for-each-ref", "--format=%(objectname) %(refname)", firstRefs)).split("\n")) {
+        const [commit, ref] = line.trim().split(" ");
+        await git(repositoryPath, "update-ref", ref!.replace(firstRefs, followUpRefs), commit!);
+      }
+      await writeFile(resultPath, (await readFile(resultPath, "utf8")).replaceAll(firstRefs, followUpRefs));
+      record.generation = 1;
+      await writeOperationRecord(record);
+    }
+
+    await restored.restore(associations);
+    await restored.deliverRestoreNotices();
+    assert.equal(restored.inspect(group.executionId, f.taskId).tasks[0]!.state, "paused_recoverable");
+    assert.equal(messages.length, 1);
+    if (landedBefore) {
+      assert.match(messages[0]!.content, /check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again\./);
+      assert.equal(messages[0]!.content.includes("Then repeat the queued follow-up."), pending);
+      assertOnlyCheckedStep(messages[0]!);
+      await writeFile(join(f.root, "base.txt"), "base\n");
+      const landed = await restored.forceMerge({ executionId: group.executionId, taskId: f.taskId, actor: "model", mergeAnyhow: false, instructionId: "salvage" });
+      assert.equal(landed.tasks[0]!.state, "landed");
+      assert.equal(await readFile(join(f.root, "base.txt"), "utf8"), "accepted\n");
+      return;
+    }
+    const notice = messages[0]!.content;
+    assert.match(notice, reason);
+    assert.match(notice, /SubtasksContinue to resume from it\. Repeat the interrupted follow-up in its instructions\./);
+    assert.doesNotMatch(notice, /SubtasksForceMerge|has not landed/);
+    const continued = await restored.continueTask({
+      executionId: group.executionId, taskId: f.taskId, actor: "model", instructionId: "repeat", instructions: "NEXT_CANDIDATE",
+    });
+    assert.equal(continued.tasks[0]!.state, "queued", "the named step is accepted");
+  } finally {
+    await restored.detach().catch(() => undefined);
+    await f.cleanup();
+  }
+}
+
+test("restore after a crash during a follow-up names Continue, not the earlier accepted checkpoint", () =>
+  followUpInterrupted({ state: "running", pending: false, reason: /ended without a verified clean shutdown/ }));
+
+test("restore after a crash between accepting and landing a follow-up names ForceMerge, which lands it", () =>
+  followUpInterrupted({ state: "running", pending: false, landedBefore: true, reason: /./ }));
+
+test("restore with a follow-up queued behind an unlanded accepted one names ForceMerge first", () =>
+  followUpInterrupted({ state: "stopped_for_application_exit", pending: true, landedBefore: true, reason: /./ }));
+
+test("restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint", () =>
+  followUpInterrupted({ state: "stopped_for_application_exit", pending: true, reason: /stopped during a follow-up to an accepted checkpoint/ }));
+
+test("restore with a follow-up queued behind a landed first result names Continue", () => followUpInterrupted({
+  state: "stopped_for_application_exit", pending: true, firstLanded: true,
+  reason: /stopped during a follow-up to an accepted checkpoint/,
+}));
+
+/** The generic recovery actions could contradict the step that restore checked. */
+function assertOnlyCheckedStep(message: SubtaskEventMessage): void {
+  const diagnostic = JSON.parse(message.content.slice(message.content.indexOf("\n{"))) as { message: string; recovery: { suggestedActions: string[] } };
+  const [action, ...rest] = diagnostic.recovery.suggestedActions;
+  assert.deepEqual(rest, []);
+  assert.ok(diagnostic.message.toLowerCase().includes(`next: ${action!.toLowerCase()}`.slice(0, 200)), action);
+}
+
+async function landingInterrupted(forged: boolean, landedBefore = false): Promise<void> {
+  const f = await fixture();
+  const messages: SubtaskEventMessage[] = [];
+  const restored = new BackgroundExecutionController({
+    pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
+    config: { ...f.config, review: { ...f.config.review, activeReviewers: [] } }, state: createState(), cwd: () => f.root,
+  });
+  try {
+    const associations = f.controller.associations();
+    await f.controller.detach();
+    const group = (await readGroup(f.started.root)).group;
+    group.tasks[0]!.state = "landing";
+    const accepted = group.tasks[0]!.result!.taskResults[0]!;
+    await writeGroupSnapshot(group.root, serializeGroupSnapshot(group, new Map()));
+    // The crash came after the original was moved aside and before its replacement.
+    const capture = JSON.parse(await readFile(join(f.bundle.waveRoot, "capture.json"), "utf8"));
+    const destination = join(f.root, "base.txt");
+    const key = createHash("sha256").update("base.txt").digest("hex").slice(0, 12);
+    const backup = `${destination}.pi-backup-crash-${key}`;
+    await rm(destination);
+    await mkdir(join(f.bundle.waveRoot, "landing"), { recursive: true });
+    await writeFile(backup, "base\n");
+    const { manifestPath } = await createTestSignedManifest(join(f.bundle.waveRoot, "landing"), {
+      version: 1, timestamp: new Date().toISOString(), sourceRoot: capture.discovery.captureRoot, sourceIdentity: capture.sourceIdentity,
+      baseCommit: capture.baseCommit, integratedCommit: accepted.acceptedCommitSha!, integratedRef: accepted.acceptedRef!,
+      paths: [{
+        path: "base.txt", destination, temp: join(f.root, `.pi-landing-tmp-crash-${key}`), backup, phase: "backup_created", originalState: "present", mode: "100644",
+        blobId: await git(capture.repositoryPath, "rev-parse", `${accepted.acceptedCommitSha}:base.txt`),
+        baseBlobId: await git(capture.repositoryPath, "rev-parse", `${capture.baseCommit}:base.txt`),
+      }],
+      createdDirs: [], state: "in_progress",
+    }, "crash");
+    if (landedBefore) {
+      const wave = join(f.bundle.waveRoot, "wave-manifest.json");
+      await writeFile(wave, JSON.stringify({ ...JSON.parse(await readFile(wave, "utf8")), landingStatus: "landed" }));
+    }
+    if (forged) await writeFile(manifestPath, JSON.stringify({ ...JSON.parse(await readFile(manifestPath, "utf8")), authTag: "00" }));
+
+    await restored.restore(associations);
+    await restored.deliverRestoreNotices();
+    assert.equal(messages.length, 1);
+    const request = { executionId: group.executionId, taskId: f.taskId, actor: "model" as const };
+    await assert.rejects(restored.forceMerge({ ...request, mergeAnyhow: false, instructionId: "refused" }), /landing recovery/);
+    if (forged) {
+      assert.match(messages[0]!.content, /cannot be recovered automatically\. Use SubtasksInspect to find its recovery manifest and resolve it before changing the workspace/);
+      assertOnlyCheckedStep(messages[0]!);
+      return;
+    }
+    if (landedBefore) {
+      assert.match(messages[0]!.content, /First copy the worker's files out of .*SubtasksContinue then recovers the landing, but can report success without the newest edits, so compare/);
+      assertOnlyCheckedStep(messages[0]!);
+      assert.equal(await readFile(join(f.bundle.waveRoot, "workers", f.taskId, "base.txt"), "utf8"), "accepted\n", "the named folder has the edits");
+      return;
+    }
+    assert.match(messages[0]!.content, /check the unfinished landing, then SubtasksContinue, which recovers that landing before any worker runs/);
+    await restored.continueTask({ ...request, instructionId: "recover", instructions: "NEXT_CANDIDATE" });
+    await waitFor(() => restored.inspect(group.executionId).tasks[0]!.state !== "queued" && !internals(restored).runtimes.size);
+    const settled = restored.inspect(group.executionId).tasks[0]!;
+    assert.equal(settled.state, "landed", settled.error ?? settled.summary);
+    assert.equal(await readFile(destination, "utf8"), "next\n");
+  } finally {
+    await restored.shutdown().catch(() => undefined);
+    await restored.detach().catch(() => undefined);
+    await f.cleanup();
+  }
+}
+
+test("restore after an interrupted landing names Continue, which recovers the landing and finishes", () => landingInterrupted(false));
+
+test("restore after an interrupted landing with a forged manifest names no command that would be refused", () => landingInterrupted(true));
+
+test("restore after an interrupted landing of a follow-up says to copy its files before Continue", () => landingInterrupted(false, true));
+
+async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, attached = false, step, act }: {
+  kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean; unchanged?: boolean; outlived?: boolean; attached?: boolean;
+  step: RegExp; act: "salvage" | "in-place" | "replace" | "retained";
+}): Promise<void> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
+  const owned = new Set([root]);
+  const messages: SubtaskEventMessage[] = [];
+  const controllers: BackgroundExecutionController[] = [];
+  try {
+    await git(root, "init", "-q");
+    await git(root, "config", "--local", "core.autocrlf", "false");
+    await git(root, "config", "user.email", "test@example.com");
+    await git(root, "config", "user.name", "Test");
+    await writeFile(join(root, "base.txt"), "base\n");
+    await git(root, "add", "base.txt");
+    await git(root, "commit", "-qm", "base");
+    // The worker edits a file, then kills its own host, so nothing it started outlives it.
+    const config = `(worker, reviewer) => ({ enabled: true, retainBundles: "always",
+      externalAgents: { worker: { adapter: "run-as-binary", command: process.execPath,
+        execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", worker] } },
+        reviewer: { adapter: "generic-cli", command: process.execPath, args: [], review: { args: ["-e", reviewer], timeoutMs: 30000 } } },
+      review: { activeReviewers: ${followUp ? '[{ source: "external", id: "reviewer" }]' : "[]"}, evidence: { snapshotFailureFallback: ${fallback} } },
+      execution: { workerResources: { default: { selection: { source: "external", id: "worker" }, maxConcurrent: 1 } },
+        routes: { execute: [{ resourceId: "default" }], research: [] }, maxWorkers: 1,
+        retryPolicy: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitter: false, maxSameIncidentRepeats: 1 } } })`;
+    const started = join(root, ".git", "started.json");
+    const attempted = join(root, ".git", "attempted");
+    // Every crash waits until the host has recorded what it started.
+    // With a retry, the first attempt fails after its edit and leaves a checkpoint.
+    const fail = retry ? `if(!fs.existsSync(${JSON.stringify(attempted)})){fs.writeFileSync(${JSON.stringify(attempted)},'');process.exit(1);}` : "";
+    const kill = `setInterval(()=>{if(fs.existsSync(${JSON.stringify(started)}))process.kill(HOST,'SIGKILL'),process.exit(1);},10);`;
+    const reply = "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'done'}));";
+    // The follow-up starts once the first result has landed. It ends in its turn, or in its review.
+    const reviewing = `const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>{if(fs.existsSync(${JSON.stringify(attempted)})){${kill}return;}process.stdout.write(JSON.stringify({verdict:'pass',summary:'ok',findings:[]}));});`;
+    const crashing = followUp ? `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');const again=fs.existsSync(${JSON.stringify(attempted)});fs.writeFileSync('base.txt',again?'second\\n':'${unchanged ? "base" : "first"}\\n');${midTurn ? `if(again){${kill}return;}` : ""}${reply}});` : `process.stdin.resume();process.stdin.on('end',()=>{const fs=require('node:fs');fs.writeFileSync('base.txt','unfinished\\n');${fail}${kill}});`;
+    const host = `const { BackgroundExecutionController } = require(${JSON.stringify(require.resolve("../src/execution/background-controller"))});
+      const { normalizeConfig } = require(${JSON.stringify(require.resolve("../src/config"))});
+      const { createState } = require(${JSON.stringify(require.resolve("../src/state"))});
+      const [worker, reviewer] = ${JSON.stringify([crashing, reviewing])}.map((script) => script.replace("HOST", String(process.pid)));
+      const controller = new BackgroundExecutionController({ pi: {}, config: normalizeConfig((${config})(worker, reviewer)), state: createState(), cwd: () => ${JSON.stringify(root)} });
+      controller.start([{ title: "crash", instructions: "Edit base.txt", acceptanceCriteria: ["edited"] }], ${JSON.stringify(kind)}).then((group) =>
+        { const fs = require("node:fs"), path = ${JSON.stringify(started)};
+          fs.writeFileSync(path + ".new", JSON.stringify({ root: group.root, executionId: group.executionId })); fs.renameSync(path + ".new", path);
+          if (${followUp}) { const task = () => controller.inspect(group.executionId).tasks[0];
+            const timer = setInterval(() => { if (task().state !== "landed" || controller.runtimes.size) return; clearInterval(timer);
+              fs.writeFileSync(${JSON.stringify(attempted)}, "");
+              controller.continueTask({ executionId: group.executionId, taskId: task().taskId, actor: "model", instructionId: "more", instructions: "Add more" }); }, 20); } });
+      setTimeout(() => { for (const { executionId } of controller.list()) for (const task of controller.inspect(executionId).tasks) console.error(task.state, task.error ?? task.summary);
+        process.exit(3); }, 60_000);`;
+    const crash = await exec(process.execPath, ["-e", host], { cwd: root }).then(() => undefined, (error: { code?: number; stderr?: string }) => error);
+    assert.ok(crash && crash.code !== 3 && !crash.stderr, `only the worker ended its host: ${crash?.stderr ?? crash?.code}`);
+    const { root: groupRoot, executionId } = JSON.parse(await readFile(started, "utf8")) as { root: string; executionId: string };
+    owned.add(groupRoot);
+    const saved = (await readGroup(groupRoot)).group.tasks[0]!;
+    if (saved.waveRoot) owned.add(saved.waveRoot);
+    assert.equal(saved.bundle === undefined, !followUp, "the interrupted first turn never settled");
+    const record = () => readOperationRecord(join(saved.waveRoot ?? groupRoot, "artifacts", saved.taskId, "operation.json"));
+    // The process that killed the host must be gone too, or it still counts as the writer.
+    for (const deadline = Date.now() + 30_000; operationOwnershipStatus(await record()).processAlive;) {
+      assert.ok(Date.now() < deadline, "the interrupted worker exited");
+      await new Promise((done) => setTimeout(done, 20));
+    }
+
+    const finish = `process.stdin.resume();process.stdin.on('end',()=>{require('node:fs').appendFileSync('base.txt','finished\\n');${reply}});`;
+    const owner = () => {
+      const controller = new BackgroundExecutionController({
+        pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
+        config: normalizeConfig((new Function("process", `return ${config}`)(process) as (...scripts: string[]) => Parameters<typeof normalizeConfig>[0])(finish, reviewing)),
+        state: createState(), cwd: () => root,
+      });
+      controllers.push(controller);
+      return controller;
+    };
+    // A worker can outlive its host: record a running turn whose writer is a live
+    // process until the first restore is done. In a review that is a correction turn.
+    const setWriter = async (hostPid: number): Promise<number> => {
+      const current = await record();
+      const previous = current.owner!.hostPid;
+      current.owner!.hostPid = hostPid;
+      current.owner!.status = "active";
+      current.state = "running";
+      await writeOperationRecord(current);
+      return previous;
+    };
+    // In-place continuation refuses a worktree whose worker left its detached HEAD.
+    if (attached) await git(join(saved.waveRoot!, "workers", saved.taskId), "checkout", "-q", "-b", "worker-branch");
+    const deadHost = outlived ? await setWriter(process.pid) : 0;
+    const associations = { groupRoots: [groupRoot], waveRoots: saved.waveRoot ? [saved.waveRoot] : [], bundles: [] };
+    const first = owner();
+    await first.restore(associations);
+    await first.deliverRestoreNotices();
+    assert.equal(first.inspect(executionId).tasks[0]!.state, "paused_recoverable");
+    assert.equal(messages.length, 1);
+    assert.match(messages[0]!.content, step);
+    assertOnlyCheckedStep(messages[0]!);
+    const request = { executionId, taskId: saved.taskId, actor: "model" as const, instructions: "Finish base.txt" };
+    if (outlived) {
+      const early = { executionId, taskId: saved.taskId, actor: "model" as const, mergeAnyhow: false, instructionId: "early" };
+      await assert.rejects(first.forceMerge(early), /live( or uncertain)? writer/);
+      await setWriter(deadHost);
+    }
+    if (kind === "execute") {
+      assert.equal((await inspectOperation(createReattachmentBundle(await readOperationRecord(join(saved.waveRoot!, "artifacts", saved.taskId, "operation.json")), saved.waveRoot!)))
+        .checkpointVerification.status, retry || followUp ? "verified" : "missing");
+      if (!retry && !followUp) await assert.rejects(first.continueTask({ ...request, instructionId: "strict" }), /Recovery checkpoint is not verified: missing/);
+    }
+    await first.detach();
+
+    const second = owner();
+    await second.restore(associations);
+    await second.deliverRestoreNotices();
+    assert.equal(messages.length, 1, "the task is still paused, so nothing is repeated");
+    if (act === "replace") {
+      const added = await second.add(executionId, [{ title: "replacement", instructions: "Finish base.txt", acceptanceCriteria: ["finished"] }]);
+      const replacement = added.tasks.find((task) => task.taskId !== saved.taskId)!.taskId;
+      await waitFor(() => second.inspect(executionId, replacement).tasks[0]!.state !== "queued" && !internals(second).runtimes.size);
+      const settled = second.inspect(executionId, replacement).tasks[0]!;
+      assert.equal(settled.state, "reported", settled.error ?? settled.summary);
+      assert.equal(await readFile(join(root, "base.txt"), "utf8"), "unfinished\nfinished\n");
+      return;
+    }
+    if (act === "retained") {
+      const mismatch = /Accepted result identity does not match the verified operation checkpoint/;
+      await assert.rejects(second.continueTask({ ...request, instructionId: "continue" }), mismatch);
+      await assert.rejects(second.forceMerge({ executionId, taskId: saved.taskId, actor: "model", mergeAnyhow: false, instructionId: "merge" }), mismatch);
+      const retained = join(saved.waveRoot!, "workers", saved.taskId);
+      assert.ok(messages[0]!.content.includes(JSON.stringify(`${retained}.`).slice(1, -1)), "the notice names the folder");
+      assert.equal(await readFile(join(retained, "base.txt"), "utf8"), "second\n", "the follow-up's edit is there");
+      return;
+    }
+    if (act === "salvage") {
+      const landed = await second.forceMerge({ executionId, taskId: saved.taskId, actor: "model", mergeAnyhow: false, instructionId: "salvage" });
+      if (midTurn) {
+        // Both versions reach the owner; a continuation here would drop the second one.
+        assert.equal(landed.tasks[0]!.state, "conflicted");
+        assert.match(await readFile(join(root, "base.txt"), "utf8"), /<<<<<<< current workspace\nfirst\n[\s\S]*=======\nsecond\n>>>>>>>/);
+        // Another follow-up starts before the conflict is cleared, edits, and is lost with its host.
+        const gated = second.associations();
+        await second.detach();
+        const group = (await readGroup(groupRoot)).group;
+        group.tasks[0]!.state = "running";
+        await writeGroupSnapshot(groupRoot, serializeGroupSnapshot(group, new Map()));
+        const retained = join(saved.waveRoot!, "workers", saved.taskId);
+        await writeFile(join(retained, "base.txt"), "third\n");
+        const third = owner();
+        await third.restore(gated);
+        const before = messages.length;
+        await third.deliverRestoreNotices();
+        assert.equal(messages.length, before + 1);
+        const notice = messages.at(-1)!;
+        assert.match(notice.content, /copy any newer edits you need from .* Then resolve the conflict markers, verify the workspace and call SubtasksMarkClean/);
+        assert.ok(notice.content.includes(JSON.stringify(retained).slice(1, -1)), "the notice names the folder");
+        assertOnlyCheckedStep(notice);
+        await writeFile(join(root, "base.txt"), await readFile(join(retained, "base.txt"), "utf8"));
+        assert.equal((await third.markClean()).cleared, true);
+        assert.equal(third.inspect(executionId).tasks[0]!.state, "landed", "clearing the conflict settles the task, so its folder may go");
+        assert.equal(await readFile(join(root, "base.txt"), "utf8"), "third\n");
+        return;
+      }
+      assert.equal(landed.tasks[0]!.state, "landed");
+      assert.equal(await readFile(join(root, "base.txt"), "utf8"), followUp ? "second\n" : "unfinished\n", "the interrupted edit landed");
+      return;
+    }
+    await second.continueTask({ ...request, instructionId: "in-place", inPlace: true });
+    await waitFor(() => second.inspect(executionId).tasks[0]!.state !== "queued" && !internals(second).runtimes.size);
+    const settled = second.inspect(executionId).tasks[0]!;
+    assert.equal(settled.state, "landed", settled.error ?? settled.summary);
+    assert.equal(await readFile(join(root, "base.txt"), "utf8"), "unfinished\nfinished\n", "the interrupted edit was kept");
+  } finally {
+    for (const controller of controllers) { await controller.shutdown().catch(() => undefined); await controller.detach().catch(() => undefined); }
+    for (const path of owned) await rm(path, { recursive: true, force: true });
+  }
+}
+
+test("a crash in the first turn with evidence fallback On names salvage, which lands the interrupted edit", () =>
+  crashInterrupted({ step: salvageStep, act: "salvage" }));
+
+test("a crash in the first turn with evidence fallback Off names in-place continuation, which finishes the work", () => crashInterrupted({
+  fallback: false, act: "in-place",
+  step: /no saved checkpoint can be used, but the worker's files remain\. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true/,
+}));
+
+test("a crash in a first turn that switched branches names salvage, which lands the interrupted edit", () =>
+  crashInterrupted({ fallback: false, attached: true, step: salvageStep, act: "salvage" }));
+
+test("a crash in the first turn after a retry names salvage, not the retry checkpoint", () =>
+  crashInterrupted({ retry: true, step: salvageStep, act: "salvage" }));
+
+test("a crash in the first turn of an in-place task names a replacement, which finishes the work", () => crashInterrupted({
+  kind: "inplace", act: "replace",
+  step: /the worker cannot be resumed, but its writes remain in the workspace\. Confirm that no worker is still writing and check them there, then start a replacement with SubtasksAdd/,
+}));
+
+test("a crash while a follow-up to landed work runs names salvage, which keeps the interrupted edit", () =>
+  crashInterrupted({ followUp: true, midTurn: true, step: salvageStep, act: "salvage" }));
+
+test("a crash that a follow-up worker outlives says to wait, then names salvage, which keeps the edit", () => crashInterrupted({
+  followUp: true, midTurn: true, outlived: true, act: "salvage",
+  step: outlivedStep,
+}));
+
+test("a crash that a first-turn worker outlives says to wait, then names salvage, which lands the edit", () =>
+  crashInterrupted({ outlived: true, act: "salvage", step: outlivedStep }));
+
+test("a crash that a worker outlives during a reviewed follow-up also names the folder that holds the edit", () =>
+  crashInterrupted({ followUp: true, outlived: true, act: "retained", step: outlivedStep }));
+
+test("a crash while a follow-up to a run without changes is reviewed names salvage, which lands the edit", () =>
+  crashInterrupted({ followUp: true, unchanged: true, step: salvageStep, act: "salvage" }));
+
+test("a crash while a follow-up is reviewed names the retained files, not a refused command", () => crashInterrupted({
+  followUp: true, act: "retained",
+  step: /saved state is inconsistent, so do not rely on SubtasksContinue or SubtasksForceMerge to finish it\. Its files remain in /,
+}));
+
+test("a legacy operation adopted by restore is reported once, and one adopted by Continue is not", async () => {
+  const f = await fixture();
+  const messages: SubtaskEventMessage[] = [];
+  const owner = () => new BackgroundExecutionController({
+    pi: { sendMessage: (message: SubtaskEventMessage) => { messages.push(message); } },
+    config: { ...f.config, execution: { ...f.config.execution!, maxWorkers: 0 } }, state: createState(), cwd: () => f.root,
+  });
+  const controllers = [owner(), owner(), owner()];
+  const [first, second, direct] = controllers as [BackgroundExecutionController, BackgroundExecutionController, BackgroundExecutionController];
+  const adoptedRoots = new Set<string>();
+  try {
+    await f.controller.detach();
+    await first.restore({ waveRoots: [], bundles: [f.bundle], groupRoots: [] });
+    for (const group of internals(first).groups.values()) adoptedRoots.add(group.root);
+    await first.deliverRestoreNotices();
+    assert.equal(messages.length, 1);
+    assert.match(messages[0]!.content, /Restore recovered this task from its saved operation and paused it for your decision\. Next: use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge/);
+    const associations = first.associations();
+    await first.detach();
+    await second.restore(associations);
+    await second.deliverRestoreNotices();
+    assert.equal(messages.length, 1);
+    await second.detach();
+
+    await direct.restore({ waveRoots: [], bundles: [], groupRoots: [] });
+    await direct.continueTask({ bundle: f.bundle, actor: "model", instructionId: "adopt", instructions: "Finish" });
+    for (const group of internals(direct).groups.values()) adoptedRoots.add(group.root);
+    await direct.deliverRestoreNotices();
+    assert.equal(messages.length, 1, "the caller of Continue already has its result");
+  } finally {
+    for (const controller of controllers) await controller.detach().catch(() => undefined);
+    for (const path of adoptedRoots) await rm(path, { recursive: true, force: true });
+    await f.cleanup();
+  }
 });
 
 test("a strict continuation with missing task metadata keeps its command across repeated restores", async () => {

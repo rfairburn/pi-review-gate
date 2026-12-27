@@ -7390,7 +7390,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   function noteManagerChanged(id: string | undefined): void {
     if (id !== undefined) {
       // #1060: a continued conversation clears its own callback line without
-      // waiting for its next managed tool call. This only reads; it sends nothing.
+      // waiting for its next managed tool call. #1337: restore notices that waited
+      // for this row's sender go out here too.
       nativeManagedLane?.recheckCallbackDelivery?.(id);
       messaging.changed(id);
       const waiters = rowReadinessWaiters.get(id);

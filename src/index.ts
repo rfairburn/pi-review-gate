@@ -1057,6 +1057,9 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // detection sees restored groups before any due occurrence can fire.
     scheduledRuntime.attach();
     await sessionPersistence.persist();
+    // #1337: these can start a turn, so they wait for the synced tools and the
+    // restored review state above.
+    if (sessionActive && sessionEpoch === restoreSessionEpoch) await executionTools.deliverRestoreNotices();
     await sendNotice(extractContext(args) ?? pi, `review gate: loaded (${loaded.path ?? "no config path"})`);
     // #292: one informational user-only warning beside the loaded notice when
     // THIS live session's cwd is positively outside any Git worktree. The probe

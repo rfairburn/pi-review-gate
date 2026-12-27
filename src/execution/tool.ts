@@ -608,6 +608,11 @@ export class ExecutionToolManager {
     return result;
   }
 
+  /** #1337: send the notices the last restore owes its owner, once the host can deliver them. */
+  deliverRestoreNotices(ready?: () => boolean): Promise<void> {
+    return this.controller.deliverRestoreNotices(ready);
+  }
+
   private closeSharedOwnerScope(): number {
     this.sharedOwnerScope = undefined;
     return ++this.sharedOwnerEpoch;

@@ -56,8 +56,11 @@ async function fixture(run: (manager: InteractiveBrowserManager, page: Page, url
     } });
     await run(manager, page, `http://navigation.test:${port}`, requests);
   } finally {
-    await manager.shutdown();
-    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    try {
+      await manager.shutdown();
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   }
 }
 

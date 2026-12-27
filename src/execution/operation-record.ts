@@ -154,7 +154,8 @@ export interface OperationRecord {
   /**
    * #1332: saved before the worktree is recreated from the checkpoint and
    * cleared only once it holds the checkpoint. While set, the folder may lack
-   * checkpointed work and is never used as it is.
+   * checkpointed work and is never used as it is. Also set when the record is
+   * read beside the file of an unfinished removal (#1349).
    */
   incompleteWorktree?: {
     startedAt: string;
@@ -475,6 +476,13 @@ export async function readOperationRecord(path: string): Promise<OperationRecord
   record.instructions ??= [];
   record.nextInstructionSequence ??= record.instructions.length + 1;
   normalizeExecutorToolCatalog(record);
+  if (!record.incompleteWorktree) {
+    const removal = await lstat(worktreeRemovalPath(record)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (removal) record.incompleteWorktree = { startedAt: removal.mtime.toISOString() };
+  }
   return record;
 }
 
@@ -504,12 +512,21 @@ function isOperationRecord(value: unknown): value is OperationRecord {
 }
 
 /**
- * #1332: exists from before the first Git command of a worktree recreation until
+ * #1332: exists from before the first Git command of a worktree recreation or removal until
  * every one is known to have exited. It is a file of its own, so a host stop, a
  * failed save or the cleanup of the worktree folder cannot lose it.
  */
 export function worktreeGitMarkerPath(record: Pick<OperationRecord, "artifactDir">): string {
   return join(record.artifactDir, "worktree-git-running.txt");
+}
+
+/**
+ * #1349: exists from before a worktree removal until the folder is gone or known
+ * to have lost nothing. A removal never touches the operation record: a save of
+ * it may still be stuck, and its bundles were already handed out.
+ */
+export function worktreeRemovalPath(record: Pick<OperationRecord, "artifactDir">): string {
+  return join(record.artifactDir, "worktree-removal-unfinished.txt");
 }
 
 /** #1332: nothing may be created in, or removed from, a folder that Git may still be writing. */
@@ -518,7 +535,7 @@ export async function incompleteWorktreeRefusal(record: OperationRecord): Promis
   const marker = worktreeGitMarkerPath(record);
   const present = await lstat(marker).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
   if (!present) return undefined;
-  return `Recreating the worktree ${record.worktreeRoot} did not finish, and its Git command may still be running. Make sure no Git process uses that folder, delete the file ${marker}, and continue again; the worktree is then recreated from the verified checkpoint.`;
+  return `Recreating or removing the worktree ${record.worktreeRoot} did not finish, and its Git command may still be running. Make sure no Git process uses that folder, delete the file ${marker}, and continue again; the worktree is then recreated from the verified checkpoint.`;
 }
 
 export async function buildOperationDiagnostics(record: OperationRecord, waveRoot: string): Promise<OperationDiagnostics> {

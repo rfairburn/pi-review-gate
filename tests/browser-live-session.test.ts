@@ -210,15 +210,18 @@ review: { activeReviewers: [
     await assert.rejects(reloadedWorker.emit("agent_settled", {}, ctx), /bootstrap.*unavailable/);
     await reloadedWorker.emit("session_shutdown", { reason: "quit" }, ctx);
   } finally {
-    await manager.shutdown();
-    await workerManager?.shutdown();
-    for (const browser of browsers) await browser.close();
-    origin.closeAllConnections();
-    await new Promise<void>((resolve) => origin.close(() => resolve()));
-    if (bootstrap) for (const name of Object.keys(piSettlementEnvironment(bootstrap))) delete process.env[name];
-    for (const [name, value] of Object.entries({ PI_REVIEW_GATE_CONFIG: previousConfig, PI_REVIEW_GATE_RUNTIME_ROLE: previousRole, PI_REVIEW_GATE_DISABLED: previousDisabled })) {
-      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    try {
+      await manager.shutdown();
+    } finally {
+      await workerManager?.shutdown();
+      for (const browser of browsers) await browser.close();
+      origin.closeAllConnections();
+      await new Promise<void>((resolve) => origin.close(() => resolve()));
+      if (bootstrap) for (const name of Object.keys(piSettlementEnvironment(bootstrap))) delete process.env[name];
+      for (const [name, value] of Object.entries({ PI_REVIEW_GATE_CONFIG: previousConfig, PI_REVIEW_GATE_RUNTIME_ROLE: previousRole, PI_REVIEW_GATE_DISABLED: previousDisabled })) {
+        if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      }
+      await rm(root, { recursive: true, force: true });
     }
-    await rm(root, { recursive: true, force: true });
   }
 });

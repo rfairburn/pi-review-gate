@@ -2,8 +2,12 @@ import { ChildProcess } from "node:child_process";
 import type { Browser } from "playwright";
 
 export const BROWSER_GRACEFUL_CLOSE_MS = 5_000;
-/** Additional verification allowance, not additional graceful-close time. */
-export const BROWSER_FORCE_VERIFY_MS = 5_000;
+/** Additional verification allowance, not additional graceful-close time. A busy
+ * machine can need well over five seconds to end Chromium's process tree, and an
+ * expired allowance retires the browser manager until Pi restarts. */
+export const BROWSER_FORCE_VERIFY_MS = 15_000;
+/** Longest an owned browser close can take, with a little room to report it. */
+export const OWNED_BROWSER_CLOSE_MS = BROWSER_GRACEFUL_CLOSE_MS + BROWSER_FORCE_VERIFY_MS + 100;
 
 type OwnedProcess = { process: ChildProcess; close(): Promise<void>; kill(): Promise<void> };
 const owned = new WeakMap<Browser, OwnedProcess>();
@@ -26,7 +30,7 @@ export async function prepareOwnedBrowser(browser: Browser): Promise<Browser> {
 
 export function browserCleanupDeadline(browser: Browser | undefined, fallback: number): number {
   return browser && owned.has(browser)
-    ? Math.max(fallback, BROWSER_GRACEFUL_CLOSE_MS + BROWSER_FORCE_VERIFY_MS + 100)
+    ? Math.max(fallback, OWNED_BROWSER_CLOSE_MS)
     : fallback;
 }
 

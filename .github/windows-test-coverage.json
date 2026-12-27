@@ -3959,6 +3959,22 @@
       "reason": "Local host identity in peer discovery.",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
+    "tests/short-folder-names.test.ts": {
+      "triage": "a",
+      "reason": "Only Windows gives a folder a second, 8.3 name. The cases use the volume's own short names and a real Git review.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a workspace file has one name whichever folder spelling the session and the workspace root use",
+        "a short name inside the workspace is shown in full",
+        "a file inside the workspace under its other folder name is not treated as an outside write",
+        "a settled review matches a changed file named through the other folder spelling"
+      ]
+    },
     "tests/review-state-save-contention.test.ts": {
       "triage": "a",
       "reason": "Windows refuses to rename over a file that another process has open. The cases hold real open handles on the saved review state and the delivery record.",

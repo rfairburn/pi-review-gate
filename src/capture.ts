@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { handleStatExact, lstatExact, type ExactFileStat, type FileId } from "./exact-file-stat";
 import { KILLED_CHILD_SETTLE_MS, isCleanupUnconfirmed, killedChildUnconfirmed } from "./checkpoint/errors";
 import { checkReviewCaptureSignal } from "./review-capture-deadline";
+import { relativeByFullName } from "./short-names";
 
 const execFileAsync = promisify(execFile);
 
@@ -1412,7 +1413,7 @@ async function createGitlinkSnapshot(
 }
 
 function pathLabel(cwd: string, absolutePath: string): string {
-  const rel = relative(cwd, absolutePath);
+  const rel = relativeByFullName(cwd, absolutePath);
   if (!rel.startsWith("..") && !isAbsolute(rel)) {
     return normalizeRelativePath(rel);
   }

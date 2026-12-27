@@ -2,7 +2,7 @@ import { lstatSync } from "node:fs";
 import { cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve, isAbsolute, sep } from "node:path";
+import { basename, dirname, join, resolve, isAbsolute, sep } from "node:path";
 import { resolveReviewers, reviewerConfigFingerprint, reviewerDisplayLabel, reviewerDisplayLabels, unresolvedReviewerSelectionsFor, type DeciderConfig, type ReviewGateConfig } from "./config";
 import { createReviewerQuestionBundle, createReviewBundle, removeReviewBundle, stageNativeReviewBundle, syncNativeReviewWindowArtifacts, syncReviewWindowArtifacts, type ReviewBundle, type ReviewBundleInput } from "./bundle";
 import { isDeepStrictEqual } from "node:util";
@@ -36,6 +36,7 @@ import { completeActiveExchange, hasPendingReviewActivity, hasUnresolvedReview, 
 import { aggregateReviewDisposition } from "./review-report";
 import { CAPTURE_TIMEOUT_REASON, describeReviewCheckpointFailure, reviewCaptureTimeoutDetail } from "./review-checkpoint-failure";
 import { startReviewCaptureDeadline } from "./review-capture-deadline";
+import { relativeByFullName } from "./short-names";
 import { isLostLocalGitReviewCheckpoint } from "./review-checkpoint-transition";
 import { acquireReviewWorkspaceSnapshot, unansweredMutations, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, primarySessionFallbackNotice, toolReviewBaseline, hasCapturedPrimaryActivity, hasObservedOutsideCandidate, ReviewEvidenceCaptureFailure, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
 
@@ -3675,7 +3676,7 @@ function workspaceRootSpellings(...roots: Array<string | undefined>): string[] {
 /** The workspace-relative label of `absolutePath` under any accepted root spelling. */
 function insideWorkspaceRoots(absolutePath: string, roots: readonly string[]): string | undefined {
   for (const root of roots) {
-    const path = relative(root, resolve(absolutePath));
+    const path = relativeByFullName(root, absolutePath);
     if (path && !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`)) return path.split(sep).join("/");
   }
   return undefined;

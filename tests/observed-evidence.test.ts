@@ -192,14 +192,18 @@ test("a legacy version-1 external candidate restores and survives a continuation
   await mkdir(workspace, { recursive: true });
   try {
     await writeFile(external, "legacy observed content\n", "utf8");
-    const detail = "x".repeat(50_000) + EVIDENCE_TEXT_TRUNCATION_MARKER;
+    const details = [" plain", " token=", " token=[REDAC"].map(suffix =>
+      "x".repeat(50_000 - suffix.length) + suffix + EVIDENCE_TEXT_TRUNCATION_MARKER);
     await writeFile(join(artifacts, OBSERVED_TOOL_EVIDENCE_FILE), JSON.stringify({
       version: 1,
-      nextSequence: 3,
+      nextSequence: 2 + details.length,
       externalObservationRevision: 1,
       events: [
         { sequence: 1, phase: "tool_call", toolName: "write", adapter: "codex-cli", summary: "write external file", candidatePaths: [external], riskSignals: [] },
-        { sequence: 2, phase: "tool_result", toolName: "write", adapter: "codex-cli", summary: "old result", detail, candidatePaths: [], riskSignals: [] },
+        ...details.map((detail, index) => ({
+          sequence: 2 + index, phase: "tool_result", toolName: "write", adapter: "codex-cli",
+          summary: "old result", detail, candidatePaths: [], riskSignals: [],
+        })),
       ],
       candidates: [{
         path: external,
@@ -235,8 +239,9 @@ test("a legacy version-1 external candidate restores and survives a continuation
 
     const restoredAgain = createEvidenceState();
     await restoreObservedToolEvidence(restoredAgain, artifacts, workspace, { required: true });
-    assert.equal(restoredAgain.events.length, 3);
-    assert.equal(restoredAgain.events[1]!.detail, detail, "an accepted v1 detail survives migration byte-for-byte");
+    assert.equal(restoredAgain.events.length, 2 + details.length);
+    assert.deepEqual(restoredAgain.events.slice(1, -1).map(event => event.detail), details,
+      "accepted v1 details survive migration even if the cut split a redaction marker");
     assert.equal([...restoredAgain.candidates.values()][0]?.toolObserved, true);
     assert.equal([...restoredAgain.candidates.values()][0]?.externalSideEffect, true);
     assert.equal(restoredAgain.externalObservationRevision, 2);

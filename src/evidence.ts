@@ -308,8 +308,12 @@ function redactCheckpointDisplay(display: string): string {
  * content limit. Re-clipping that accepted text changes a durable event. */
 function checkpointDetail(detail: string): string {
   const safe = redactCheckpointDisplay(detail);
-  return isBoundedEvidenceText(safe, MAX_TOOL_EVIDENCE_RESULT_CHARS)
-    ? safe : clipMiddle(safe, MAX_TOOL_EVIDENCE_RESULT_CHARS);
+  if (isBoundedEvidenceText(safe, MAX_TOOL_EVIDENCE_RESULT_CHARS)) return safe;
+  // The legacy cut may split [REDACTED] or end immediately after a key.
+  // Redact first, then reproduce that cut only for the accepted v1 form.
+  return detail.length > MAX_TOOL_EVIDENCE_RESULT_CHARS && isBoundedEvidenceText(detail, MAX_TOOL_EVIDENCE_RESULT_CHARS)
+    ? truncate(safe, MAX_TOOL_EVIDENCE_RESULT_CHARS)
+    : clipMiddle(safe, MAX_TOOL_EVIDENCE_RESULT_CHARS);
 }
 
 /** JSON-safe bounded evidence checkpoint for durable worker continuations. */

@@ -119,7 +119,7 @@ private fun HostCard(
     val connected = host.directConnected
     val endpoint = host.host.endpoint
     if (endpoint == null) {
-        RelayOnlyHostCard(host)
+        RelayOnlyHostCard(host, onIntent)
         return
     }
 
@@ -160,6 +160,14 @@ private fun HostCard(
                             menuOpen = false
                             onIntent(ClientIntent.UiCoverageChanged(UiCoverage.NONE))
                             onIntent(ClientIntent.DisconnectHost(host.host.id))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.action_host_resources)) },
+                        onClick = {
+                            menuOpen = false
+                            onIntent(ClientIntent.UiCoverageChanged(UiCoverage.NONE))
+                            onIntent(ClientIntent.ShowHostResources(host.host.id))
                         },
                     )
                     DropdownMenuItem(
@@ -256,12 +264,38 @@ private fun HostCard(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RelayOnlyHostCard(host: HostUiState) {
+private fun RelayOnlyHostCard(host: HostUiState, onIntent: (ClientIntent) -> Unit) {
+    var menuOpen by remember(host.host.id) { mutableStateOf(false) }
     ClientCard {
-        Text(
-            text = host.host.label.value,
-            style = MaterialTheme.typography.titleMedium,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = host.host.label.value,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Box {
+                TextButton(onClick = {
+                    menuOpen = true
+                    onIntent(ClientIntent.UiCoverageChanged(UiCoverage.OPEN_MENU))
+                }) { Text(stringResource(R.string.action_menu)) }
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = {
+                        menuOpen = false
+                        onIntent(ClientIntent.UiCoverageChanged(UiCoverage.NONE))
+                    },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.action_host_resources)) },
+                        onClick = {
+                            menuOpen = false
+                            onIntent(ClientIntent.UiCoverageChanged(UiCoverage.NONE))
+                            onIntent(ClientIntent.ShowHostResources(host.host.id))
+                        },
+                    )
+                }
+            }
+        }
         Text(
             text = stringResource(R.string.host_route_via, host.relay?.viaLabel.orEmpty()),
             style = MaterialTheme.typography.bodyMedium,

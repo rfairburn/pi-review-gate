@@ -13,6 +13,8 @@ import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerSavedEntry
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerSavedResumeFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
+import io.github.rfairburn.pireviewgate.core.protocol.roster.HostObservation
+import io.github.rfairburn.pireviewgate.core.protocol.roster.HostObservationCodec
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterAckVerdict
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterBounds
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterFrame
@@ -21,8 +23,10 @@ import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterProtocol
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWire
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWireErrorCode
 import io.github.rfairburn.pireviewgate.core.protocol.roster.internal.RosterText
+import io.github.rfairburn.pireviewgate.core.protocol.roster.internal.RosterJson
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.Base64
 
 /**
  * The one roster client endpoint for one configured host on one channel attempt.
@@ -88,17 +92,41 @@ public class RosterClientEndpoint(
     private val idFactory: () -> String,
 ) {
 
-    init {
-        require(generation >= 0L) { "roster client generation must not be negative" }
-    }
-
     // ------------------------------------------------------------------ setup
 
-    private val offered: List<String> = buildList {
-        add(RosterWire.REQUIRED_CAPABILITY)
-        add(RosterWire.CLOSE_CAPABILITY)
-        add(RosterWire.RECOVER_CAPABILITY)
-        for (capability in offeredCapabilities) if (!contains(capability)) add(capability)
+    private val offered: List<String>
+    private val offeredMinor: Long
+
+    init {
+        require(generation >= 0L) { "roster client generation must not be negative" }
+        val named = buildList {
+            add(RosterWire.REQUIRED_CAPABILITY)
+            add(RosterWire.CLOSE_CAPABILITY)
+            add(RosterWire.RECOVER_CAPABILITY)
+            for (capability in offeredCapabilities) if (!contains(capability)) add(capability)
+        }
+        var minor = RosterWire.MINOR
+        var namedCapabilities = named
+        if (namedCapabilities.size > RosterWire.LEGACY_HELLO_CAPABILITIES &&
+            namedCapabilities.contains(RosterWire.RECOVER_CAPABILITY)
+        ) {
+            namedCapabilities = namedCapabilities.filter { it != RosterWire.RECOVER_CAPABILITY }
+            minor = minor or RosterWire.RECOVER_MINOR
+        }
+        if (namedCapabilities.size > RosterWire.LEGACY_HELLO_CAPABILITIES &&
+            namedCapabilities.contains(RosterWire.CALLBACK_PAUSE_CAPABILITY)
+        ) {
+            namedCapabilities = namedCapabilities.filter { it != RosterWire.CALLBACK_PAUSE_CAPABILITY }
+            if (minor != RosterWire.MINOR) minor = minor or RosterWire.CALLBACK_PAUSE_MINOR
+        }
+        if (namedCapabilities.size > RosterWire.LEGACY_HELLO_CAPABILITIES &&
+            namedCapabilities.contains(RosterWire.HOST_OBSERVATION_CAPABILITY)
+        ) {
+            namedCapabilities = namedCapabilities.filter { it != RosterWire.HOST_OBSERVATION_CAPABILITY }
+            if (minor != RosterWire.MINOR) minor = minor or RosterWire.HOST_OBSERVATION_MINOR
+        }
+        offered = namedCapabilities
+        offeredMinor = minor
     }
 
     private var phase: RosterClientPhase = RosterClientPhase.AWAITING_ACK
@@ -106,6 +134,7 @@ public class RosterClientEndpoint(
     private var subscriptionId: String? = null
     private var subscriptionRun: String? = null
     private var capabilities: List<String> = emptyList()
+    private var negotiatedMinor: Long = RosterWire.MINOR
     private var transfer: PartialTransfer? = null
     private var lastComplete: LastComplete? = null
 
@@ -174,7 +203,7 @@ public class RosterClientEndpoint(
         if (phase != RosterClientPhase.AWAITING_ACK) return RosterClientStep.unchanged(snapshot())
         armDeadline(RosterDeadlineKind.HANDSHAKE, generation.toString(), bounds.handshakeTimeoutMs)
         send(
-            RosterFrame.Hello(RosterWire.SERVICE, RosterWire.MAJOR, RosterWire.MINOR, offered),
+            RosterFrame.Hello(RosterWire.SERVICE, RosterWire.MAJOR, offeredMinor, offered),
             SendPurpose.HELLO,
             null,
             RosterSendProof.Control(generation),
@@ -1245,6 +1274,7 @@ public class RosterClientEndpoint(
             is RosterFrame.HelloAck -> onHelloAck(frame)
             is RosterFrame.SnapshotBegin -> onSnapshotBegin(frame)
             is RosterFrame.SnapshotPage -> onSnapshotPage(frame)
+            is RosterFrame.SnapshotObservation -> onSnapshotObservation(frame)
             is RosterFrame.SnapshotEnd -> onSnapshotEnd(frame)
 
             is RosterFrame.Unsubscribed ->
@@ -1293,7 +1323,7 @@ public class RosterClientEndpoint(
             return
         }
         clearDeadline(RosterDeadlineKind.HANDSHAKE, generation.toString())
-        when (val verdict = RosterProtocol.reviewHelloAck(frame, offered)) {
+        when (val verdict = RosterProtocol.reviewHelloAck(frame, offered, offeredMinor)) {
             is RosterAckVerdict.Refused -> {
                 diagnostic(RosterClientDiagnosticCode.HELLO_REFUSED)
                 phase = RosterClientPhase.FAILED
@@ -1307,7 +1337,19 @@ public class RosterClientEndpoint(
                 // The acknowledgement's capability set is all this channel may ever
                 // assume. Nothing is enabled by it beyond protocol support, and it is
                 // never widened here.
-                capabilities = verdict.capabilities.toList()
+                negotiatedMinor = verdict.minor
+                capabilities = buildList {
+                    addAll(verdict.capabilities)
+                    if ((verdict.minor and RosterWire.RECOVER_MINOR) != 0L &&
+                        !contains(RosterWire.RECOVER_CAPABILITY)
+                    ) add(RosterWire.RECOVER_CAPABILITY)
+                    if ((verdict.minor and RosterWire.CALLBACK_PAUSE_MINOR) != 0L &&
+                        !contains(RosterWire.CALLBACK_PAUSE_CAPABILITY)
+                    ) add(RosterWire.CALLBACK_PAUSE_CAPABILITY)
+                    if ((verdict.minor and RosterWire.HOST_OBSERVATION_MINOR) != 0L &&
+                        !contains(RosterWire.HOST_OBSERVATION_CAPABILITY)
+                    ) add(RosterWire.HOST_OBSERVATION_CAPABILITY)
+                }
                 helloSettled = true
                 events += RosterClientEvent.HandshakeAccepted(capabilities)
             }
@@ -1385,7 +1427,8 @@ public class RosterClientEndpoint(
         if (staged == null ||
             frame.transferId != staged.transferId ||
             frame.pageIndex != staged.pageIndex ||
-            frame.pageIndex >= staged.pageCount
+            frame.pageIndex >= staged.pageCount ||
+            staged.observationParts.isNotEmpty()
         ) {
             // Out-of-order, duplicated, or foreign-transfer pages cannot be applied to
             // an atomic snapshot, so the whole transfer fails instead of landing partially.
@@ -1413,9 +1456,45 @@ public class RosterClientEndpoint(
         armDeadline(RosterDeadlineKind.TRANSFER_IDLE, frame.subscriptionId, bounds.transferIdleTimeoutMs)
     }
 
+    private fun onSnapshotObservation(frame: RosterFrame.SnapshotObservation) {
+        if (isRetiringNoise(frame.subscriptionId)) return
+        if (phase != RosterClientPhase.SUBSCRIBED || frame.subscriptionId != subscriptionId) return
+        if (!capabilities.contains(RosterWire.HOST_OBSERVATION_CAPABILITY)) {
+            protocolFailure()
+            return
+        }
+        val staged = transfer
+        if (staged == null || frame.transferId != staged.transferId ||
+            staged.observationComplete || frame.partIndex != staged.observationParts.size.toLong()
+        ) {
+            protocolFailure()
+            return
+        }
+        val part = try {
+            Base64.getDecoder().decode(frame.data)
+        } catch (ignored: IllegalArgumentException) {
+            protocolFailure()
+            return
+        }
+        val bytes = staged.bytes + part.size.toLong()
+        if (bytes > bounds.maxSnapshotBytes) {
+            staged.bytes = bytes
+            abandonSubscription(RosterStalenessReason.TRANSFER_FAILED)
+            return
+        }
+        staged.observationParts += part
+        staged.observationComplete = frame.last
+        staged.bytes = bytes
+        armDeadline(RosterDeadlineKind.TRANSFER_IDLE, frame.subscriptionId, bounds.transferIdleTimeoutMs)
+    }
+
     private fun onSnapshotEnd(frame: RosterFrame.SnapshotEnd) {
         if (isRetiringNoise(frame.subscriptionId)) return
         if (phase != RosterClientPhase.SUBSCRIBED || frame.subscriptionId != subscriptionId) return
+        if (frame.hostObservation != null && !capabilities.contains(RosterWire.HOST_OBSERVATION_CAPABILITY)) {
+            protocolFailure()
+            return
+        }
         if (frame.nativeCliTargets != null && !capabilities.contains(RosterWire.NATIVE_CAPABILITY)) {
             // A catalog on a channel that never acknowledged the native lane is outside
             // the negotiated protocol; it is never published beside these rows.
@@ -1425,6 +1504,15 @@ public class RosterClientEndpoint(
         val staged = transfer
         if (staged == null || frame.transferId != staged.transferId) {
             protocolFailure()
+            return
+        }
+        if (frame.hostObservation != null && staged.observationParts.isNotEmpty()) {
+            protocolFailure()
+            return
+        }
+        if (staged.observationParts.isNotEmpty() && !staged.observationComplete) {
+            diagnostic(RosterClientDiagnosticCode.SNAPSHOT_REJECTED)
+            abandonSubscription(RosterStalenessReason.TRANSFER_FAILED)
             return
         }
         if (frame.revision != staged.revision ||
@@ -1440,6 +1528,33 @@ public class RosterClientEndpoint(
         }
         val published = staged.subscriptionId
         val rows = staged.rows.toList()
+        var hostObservation: HostObservation? = null
+        if (frame.hostObservation != null) {
+            val encoded = HostObservationCodec.encode(frame.hostObservation)
+                ?: run {
+                    protocolFailure()
+                    return
+                }
+            val observationBytes = encoded.toByteArray(Charsets.UTF_8).size.toLong()
+            if (staged.bytes + observationBytes > bounds.maxSnapshotBytes) {
+                abandonSubscription(RosterStalenessReason.TRANSFER_FAILED)
+                return
+            }
+            staged.bytes += observationBytes
+            hostObservation = frame.hostObservation
+        } else if (staged.observationParts.isNotEmpty()) {
+            val bytes = staged.observationParts.fold(ByteArray(0)) { all, part -> all + part }
+            val text = RosterJson.decodeUtf8Strict(bytes)
+                ?: run {
+                    protocolFailure()
+                    return
+                }
+            hostObservation = HostObservationCodec.parseText(text)
+                ?: run {
+                    protocolFailure()
+                    return
+                }
+        }
         transfer = null
         clearTransferDeadlines()
         lastComplete = LastComplete(staged.hostRunId, staged.revision, published)
@@ -1454,6 +1569,7 @@ public class RosterClientEndpoint(
             revision = staged.revision,
             subscriptionId = published,
             nativeCliTargets = frame.nativeCliTargets,
+            hostObservation = hostObservation,
         )
         diagnostic(RosterClientDiagnosticCode.SNAPSHOT_PUBLISHED, rows.size.toLong())
     }
@@ -2610,6 +2726,7 @@ public class RosterClientEndpoint(
         revision: Long? = null,
         subscriptionId: String? = null,
         nativeCliTargets: List<NativeCliTarget>? = null,
+        hostObservation: HostObservation? = null,
     ) {
         val previous = projection
         val nextRun = hostRunId ?: previous.hostRunId
@@ -2617,6 +2734,7 @@ public class RosterClientEndpoint(
         // transition clears it, so a reconnect or lost channel never leaves a
         // previous owner run's provider choice selectable.
         val nextCatalog = if (state == RosterProjectionState.CURRENT) nativeCliTargets else null
+        val nextObservation = if (state == RosterProjectionState.CURRENT) hostObservation else null
         if (nextCatalog != nativeCatalogState) {
             // One lifetime per effective catalog observation. Withdrawal and
             // re-advertisement are two changes, so an older queued create cannot
@@ -2638,6 +2756,7 @@ public class RosterClientEndpoint(
             reason = reason,
             nativeCliTargets = nextCatalog,
             nativeCatalogScope = nextScope,
+            hostObservation = nextObservation,
         )
         if (next == previous) return
         projection = next
@@ -2846,6 +2965,7 @@ public class RosterClientEndpoint(
             savedSequence = savedSequence,
             nativeRenameSequence = nativeRenameSequence,
             armedCloseConfirmationRows = armedRows.toList(),
+            minor = if (helloSettled) negotiatedMinor else null,
         )
     }
 
@@ -2959,6 +3079,8 @@ public class RosterClientEndpoint(
         val ids: MutableSet<String> = mutableSetOf()
         var pageIndex: Long = 0L
         var bytes: Long = 0L
+        val observationParts: MutableList<ByteArray> = mutableListOf()
+        var observationComplete: Boolean = false
     }
 
     private companion object {

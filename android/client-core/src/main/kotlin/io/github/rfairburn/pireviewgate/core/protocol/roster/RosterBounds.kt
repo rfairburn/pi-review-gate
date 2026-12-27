@@ -87,6 +87,10 @@ class RosterBounds(
     val nativeCatalogMaxEntries: Long
         get() = (maxFrameBytes - 2L).coerceAtLeast(0L)
 
+    /** Maximum number of host-observation fragments accepted in one snapshot. */
+    val hostObservationPartLimit: Long
+        get() = minOf(4_096L, maxSnapshotBytes)
+
     /**
      * Upper bound on frames (pages plus fragments) in one Saved window: every row
      * as a page, plus room for fragments of the window byte budget. It is a sanity

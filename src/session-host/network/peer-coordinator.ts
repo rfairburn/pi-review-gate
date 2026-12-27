@@ -756,7 +756,7 @@ export interface PeerCoordinatorOptions {
 	 * asks for a roster snapshot. The bridge samples it on subscription and resync;
 	 * it never derives owner facts from a viewer or grants any operation.
 	 */
-	readonly hostObservation?: () => Promise<HostObservation>;
+	readonly hostObservation?: (force?: boolean) => Promise<HostObservation>;
 	/**
 	 * OWNER side (#493): the explicit declaration that EVERY creation provider
 	 * supplied here (blank create, native create, prompted spawn) honors the

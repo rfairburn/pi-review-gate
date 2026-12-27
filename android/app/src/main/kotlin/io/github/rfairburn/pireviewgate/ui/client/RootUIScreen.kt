@@ -139,6 +139,11 @@ fun RootUIScreen(
                                     onIntent = onIntent,
                                     listState = savedListState,
                                 )
+                                is ClientRoute.HostResources -> HostResourcesScreen(
+                                    state = state,
+                                    onIntent = onIntent,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
                                 is ClientRoute.Terminal -> Unit
                             }
                         }
@@ -179,8 +184,19 @@ private fun NonTerminalScaffold(
                 title = { Text(stringResource(route.titleRes())) },
                 expandedHeight = NON_TERMINAL_HEADER_HEIGHT,
                 navigationIcon = {
-                    if (state.backAction() == BackAction.SHOW_SESSIONS) {
-                        TextButton(onClick = { onIntent(ClientIntent.ShowDestination(NavigationDestination.SESSIONS)) }) {
+                    val backAction = state.backAction()
+                    if (backAction != BackAction.SYSTEM_DEFAULT) {
+                        TextButton(onClick = {
+                            when (backAction) {
+                                BackAction.SHOW_SESSIONS -> onIntent(
+                                    ClientIntent.ShowDestination(NavigationDestination.SESSIONS),
+                                )
+                                BackAction.DISMISS_HOST_RESOURCES -> onIntent(
+                                    ClientIntent.DismissHostResources((route as ClientRoute.HostResources).hostId),
+                                )
+                                BackAction.SYSTEM_DEFAULT -> Unit
+                            }
+                        }) {
                             Text(stringResource(R.string.action_back))
                         }
                     }
@@ -273,8 +289,15 @@ private fun handleBack(state: ClientUiState, onIntent: (ClientIntent) -> Unit) {
         }
         return
     }
-    BackHandler(enabled = state.backAction() == BackAction.SHOW_SESSIONS) {
-        onIntent(ClientIntent.ShowDestination(NavigationDestination.SESSIONS))
+    val backAction = state.backAction()
+    BackHandler(enabled = backAction != BackAction.SYSTEM_DEFAULT) {
+        when (backAction) {
+            BackAction.SHOW_SESSIONS -> onIntent(ClientIntent.ShowDestination(NavigationDestination.SESSIONS))
+            BackAction.DISMISS_HOST_RESOURCES -> onIntent(
+                ClientIntent.DismissHostResources((route as ClientRoute.HostResources).hostId),
+            )
+            BackAction.SYSTEM_DEFAULT -> Unit
+        }
     }
 }
 
@@ -283,5 +306,6 @@ private fun ClientRoute.titleRes(): Int = when (this) {
     is ClientRoute.Hosts -> R.string.hosts_title
     is ClientRoute.Settings -> R.string.settings_title
     is ClientRoute.Saved -> R.string.saved_title
+    is ClientRoute.HostResources -> R.string.host_resources_title
     is ClientRoute.Terminal -> R.string.terminal_title
 }

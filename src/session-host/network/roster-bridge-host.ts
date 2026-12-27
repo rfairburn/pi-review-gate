@@ -379,7 +379,7 @@ export interface RosterBridgeHostOptions {
    * Absence keeps the legacy metadata lane unchanged; this option does not
    * require or imply a native create provider or target catalog.
    */
-  readonly hostObservation?: () => Promise<HostObservation>;
+  readonly hostObservation?: (force?: boolean) => Promise<HostObservation>;
   /**
    * The owner's explicit declaration (#493) that EVERY creation provider supplied
    * here — {@link RosterBridgeHostOptions.createOwnedSession},
@@ -771,6 +771,10 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   #subscriptionId: string | null = null;
   // undefined until the first transfer, null when the optional read failed.
   #subscriptionObservation: HostObservation | null | undefined;
+  // First subscriptions on separate channels share the source's coalescing
+  // window. A later subscription after retirement is an explicit resync and
+  // must bypass that window so its observation is fresh.
+  #observationSubscriptionStarted = false;
   /**
    * Owner-local lifetime number of the live subscription: advanced when one is
    * installed AND when one retires, so two subscriptions of the same run (or a
@@ -1815,6 +1819,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    */
   #readHostObservation(
     deadlineMs: number,
+    force = false,
   ): HostObservation | null | Promise<HostObservation | null> {
     const source = this.#options.hostObservation;
     if (source === undefined || !this.#hostObservationNegotiated()) return null;
@@ -1828,7 +1833,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     let value: unknown;
     let then: unknown;
     try {
-      value = source();
+      value = source(force);
       then = typeof value === "object" && value !== null && !Array.isArray(value)
         ? (value as { then?: unknown }).then
         : undefined;
@@ -3741,11 +3746,15 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     // Sample once per subscription (including an explicit resync). Ordinary
     // busy/idle pushes must not wait on disk probes or start new processes.
     const catalog = nativeRead ? this.#readNativeTargets(this.#bounds.snapshotStartTimeoutMs) : null;
-    const observation = this.#subscriptionObservation !== undefined ? this.#subscriptionObservation
-      : observationRead ? this.#readHostObservation(Math.min(
-      HOST_OBSERVATION_READ_TIMEOUT_MS,
-      Math.floor(this.#bounds.snapshotStartTimeoutMs / 2),
-    )) : null;
+    let observation: HostObservation | null | Promise<HostObservation | null> = this.#subscriptionObservation ?? null;
+    if (this.#subscriptionObservation === undefined && observationRead) {
+      const force = this.#observationSubscriptionStarted;
+      this.#observationSubscriptionStarted = true;
+      observation = this.#readHostObservation(Math.min(
+        HOST_OBSERVATION_READ_TIMEOUT_MS,
+        Math.floor(this.#bounds.snapshotStartTimeoutMs / 2),
+      ), force);
+    }
     if (!(catalog instanceof Promise) && !(observation instanceof Promise)) {
       this.#buildTransfer(subscriptionId, snapshot, rows, catalog, nativeRead, observation);
       return;

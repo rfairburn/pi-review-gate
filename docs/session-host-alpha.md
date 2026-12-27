@@ -294,10 +294,31 @@ directory, unknown entries, review checkpoints or worker output. An ordinary
 POSIX umask of `0002` is supported. Repair cannot undo earlier exposure of
 secrets such as a peer private key.
 
+### Host resources
+
+On desktop, choose **Settings → Host resources**. The right pane always
+opens on **Local**. Click **Host: Local** or press **Enter** to pick another
+host, just as in Review settings. Each change requests a fresh snapshot.
+Use the same row to switch again, including back to **Local**. Scroll with
+**↑**/**↓** or the mouse wheel, press **R** to refresh and **Esc** to go back.
+
+On Android, open **Hosts** and choose **Actions → Host resources** on the
+host's card. The dedicated screen describes the session host, not the phone.
+
+The host reports its operating system, native architecture, CPU usage, free
+memory and free space for each volume, identified by mount path or drive.
+Missing measurements appear as unavailable. For example, if the host reports
+two volumes but no CPU reading, you can still check both volumes.
+
+Opening the view requests a fresh snapshot. Choose **Refresh** to request
+another. The view does not poll. Dismiss it to return to the previous view;
+the sidebar shows no persistent resource readings.
+
 ### Sidebar Settings and themes
 
 The sidebar's **Settings** entry appears above **Quit host** and groups
-**Theme**, **Network**, **Host shortcuts**, and **Logging**. Network and Host shortcuts open
+**Theme**, **Network**, **Host shortcuts**, **Host resources**, and **Logging**.
+Network and Host shortcuts open
 their existing controls as submenus rather than separate roster actions; their
 permissions, defaults, and session routing are unchanged. Back returns from a
 submenu to Settings, and closing Settings returns to the roster.

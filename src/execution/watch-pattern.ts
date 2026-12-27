@@ -18,13 +18,15 @@ export interface WatchMatch {
 
 // Keep actual line breaks in nested text blocks (JSON.stringify would turn a
 // multi-megabyte log into one escaped line). Never join separate events.
-function* fields(value: unknown): Generator<string> {
+function* fields(value: unknown, includeKeys: boolean): Generator<string> {
   if (Array.isArray(value)) {
-    for (const item of value) yield* fields(item);
+    for (const item of value) yield* fields(item, includeKeys);
   } else if (isRecord(value)) {
     for (const [key, child] of Object.entries(value)) {
-      yield redactSensitiveText(key);
-      yield* fields(child);
+      // Argument names are part of a call; result keys like error: null
+      // are not output and must not consume a one-shot watch.
+      if (includeKeys) yield redactSensitiveText(key);
+      yield* fields(child, includeKeys);
     }
   } else if (value != null) yield String(value);
 }
@@ -33,9 +35,9 @@ function* candidates(source: WatchSource, payload: unknown): Generator<string> {
   // Redact before splitting: credentials can span lines or window boundaries.
   if (source === "tool_call" && isRecord(payload) && typeof payload.toolName === "string") {
     yield redactSensitiveText(payload.toolName);
-    yield* fields(redactBrowserToolInput(payload.toolName, payload.input));
+    yield* fields(redactBrowserToolInput(payload.toolName, payload.input), true);
   } else {
-    yield* fields(redactSensitiveValue(payload));
+    yield* fields(redactSensitiveValue(payload), false);
   }
 }
 

@@ -4,6 +4,7 @@ import { observeClaudeWatchEvent } from "../src/execution/adapters/claude-cli";
 import { observeCodexWatchEvent } from "../src/execution/adapters/codex-cli";
 import { observePiWatchLine } from "../src/execution/adapters/pi-model";
 import type { WatchObserver, WatchSource } from "../src/execution/watch-events";
+import { compileWatch, type WatchMatch } from "../src/execution/watch-pattern";
 
 interface RecordedEvent {
   source: WatchSource;
@@ -151,6 +152,23 @@ test("Codex watch events use actual web and dynamic tool outcomes without call w
   for (const event of events.filter((event) => event.source === "tool_result")) {
     assert.equal(JSON.stringify(event.payload).includes("sentinel query"), false);
   }
+});
+
+test("Codex result keys do not consume a watch before a real error arrives", () => {
+  const match = compileWatch({ match: ["error", "exit"] });
+  let hit: WatchMatch | undefined;
+  const observe: WatchObserver = Object.assign(
+    (source: WatchSource, payload: unknown) => { hit ??= match("worker", source, payload); },
+    { armed: () => !hit },
+  );
+  const complete = (item: unknown) => observeCodexWatchEvent("item/completed", { item }, observe);
+  complete({ type: "mcpToolCall", tool: "lookup", status: "completed",
+    result: { content: [{ type: "text", text: "ok" }] }, error: null });
+  complete({ type: "commandExecution", aggregatedOutput: "ok", exitCode: 0 });
+  assert.equal(hit, undefined);
+  complete({ type: "mcpToolCall", tool: "lookup", status: "failed", error: { message: "error: denied" } });
+  assert.deepEqual(hit, { taskId: "worker", source: "tool_result", pattern: "error", excerpt: "error: denied" });
+  assert.equal(match("worker", "tool_call", { toolName: "lookup", input: { errorMode: "strict" } })?.pattern, "error");
 });
 
 test("all adapter watch helpers do no extraction while unarmed", () => {

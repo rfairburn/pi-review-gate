@@ -295,6 +295,7 @@ export class WakeDelivery {
     if (!current?.match) return;
     const { subscription } = current;
     if (subscription.dueAt && Date.now() >= Date.parse(subscription.dueAt)) {
+      clearTimeout(current.timer);
       this.queueWatchDelivery(executionId, subscription);
       return;
     }
@@ -339,7 +340,6 @@ export class WakeDelivery {
   private queueWatchDelivery(executionId: string, expected: BackgroundWatchSubscription, hit?: WatchMatch): void {
     const current = this.watches.get(executionId);
     if (!current || current.subscription !== expected) return;
-    clearTimeout(current.timer);
     this.watches.delete(executionId);
     let inspection: BackgroundInspection & { watchMatch?: WatchMatch };
     try {

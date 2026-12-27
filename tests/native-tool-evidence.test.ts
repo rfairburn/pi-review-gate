@@ -207,6 +207,14 @@ test("bounded native evidence reports Pi detail clipping without changing the di
   assert.ok(end.event.detail!.length <= 50_000);
   assert.match(end.event.detail!, /^x+\n\[.*characters .* omitted .*\]\nx+$/);
 
+  const overIngress = `head${"y".repeat(100_000)}tail`;
+  for (const { event } of [
+    projectObservedToolEvidence({ ...base, stage: "start", toolInput: { command: overIngress } }),
+    projectObservedToolEvidence({ ...base, stage: "end", result: overIngress }),
+  ]) {
+    assert.match(event.detail!, /^heady+\n\[.*characters \d+-\d+ of 100008 omitted .*\]\ny+tail$/);
+  }
+
   const exact = `${"x".repeat(1000 - marker.length)}${marker}`;
   assert.equal(projectObservedToolEvidence({ ...base, stage: "end", result: exact }).incomplete, false);
 });

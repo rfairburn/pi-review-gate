@@ -678,6 +678,16 @@ const clippedFieldText = selectText(MAX_OBSERVED_CONTENT_CHARS, true);
 // leaving room for the full path and JSON framing in the call. A missing
 // part of the body does not make the independently retained path untrusted.
 const frameText = selectText(MAX_NATIVE_REVIEW_STDIN_BYTES);
+// Bound all the edit arguments together below. Clipping old and new strings
+// separately first would make the final gap count an intermediate excerpt.
+const fileInputText: FieldSelector = (value, lost, onClip) => {
+  const text = frameText(value, lost);
+  if (typeof text === "string" && text.length > MAX_OBSERVED_CONTENT_CHARS) {
+    lost();
+    onClip?.();
+  }
+  return text;
+};
 const fileText: FieldSelector = (value, lost) => {
   const text = frameText(value, lost);
   if (typeof text !== "string" || text.length <= MAX_OBSERVED_CONTENT_CHARS) return text;
@@ -723,7 +733,7 @@ const fieldList = (item: FieldSelector): FieldSelector => (value, lost, onClip) 
   });
 };
 
-const editFields = { old_string: fileText, new_string: fileText, replace_all: fieldBoolean };
+const editFields = { old_string: fileInputText, new_string: fileInputText, replace_all: fieldBoolean };
 /** Decides only whether the call was observed whole, by the generic list and text bounds. */
 const patchList = fieldList(fieldObject({
   oldStart: fieldNumber, oldLines: fieldNumber, newStart: fieldNumber, newLines: fieldNumber, lines: fieldList(fieldText),
@@ -759,7 +769,7 @@ const toolFields: Record<ClaudeReviewEvidenceTool, { input: ToolFields; output?:
   PowerShell: { input: shellInput },
   Read: { input: { file_path: fieldText, offset: fieldNumber, limit: fieldNumber, pages: fieldText } },
   Write: {
-    input: { file_path: fieldText, content: fileText },
+    input: { file_path: fieldText, content: fileInputText },
     output: { type: fieldText, filePath: fieldText, content: fileText, structuredPatch: patchList, userModified: fieldBoolean },
   },
   Edit: {
@@ -771,7 +781,7 @@ const toolFields: Record<ClaudeReviewEvidenceTool, { input: ToolFields; output?:
     output: { filePath: fieldText, structuredPatch: patchList, userModified: fieldBoolean },
   },
   NotebookEdit: {
-    input: { notebook_path: fieldText, cell_id: fieldText, new_source: fileText, cell_type: fieldText, edit_mode: fieldText },
+    input: { notebook_path: fieldText, cell_id: fieldText, new_source: fileInputText, cell_type: fieldText, edit_mode: fieldText },
     output: { cell_id: fieldText, old_source: fileText, new_source: fileText, cell_type: fieldText, language: fieldText, edit_mode: fieldText, error: clippedFieldText },
   },
   Glob: { input: searchFields, output: { ...matches, totalMatches: fieldNumber, countIsComplete: fieldBoolean } },
@@ -1287,8 +1297,19 @@ function projectClaudeToolObservation(
   const fields = toolFields[toolName];
 
   let clippedInput = false;
-  const toolInput = selectFields(fields.input, value.tool_input, lost, () => { clippedInput = true; });
+  let toolInput = selectFields(fields.input, value.tool_input, lost, () => { clippedInput = true; });
   const shell = isNativeHookShellLaunchTool(toolName);
+  if (clippedInput && !shell && toolInput) {
+    const pathKey = toolName === "NotebookEdit" ? "notebook_path" : "file_path";
+    const { [pathKey]: path, ...body } = toolInput;
+    const identity = path === undefined ? {} : { [pathKey]: path };
+    const room = MAX_OBSERVED_CONTENT_CHARS - JSON.stringify(identity, null, 2).length;
+    const bounded = boundedStructuredDetail(redactSensitiveValue(body), Math.max(1_000, room));
+    if (isRecord(bounded)) {
+      toolInput = { ...identity, ...bounded };
+      clippedInput = false; // Only the body was shortened; the path is exact.
+    }
+  }
   if (shell && typeof toolInput?.command !== "string") lost();
   const project = projectEnd;
   let result: unknown;

@@ -889,6 +889,7 @@ export function projectObservedToolEvidence(input: {
   const budget: NativeEvidenceBudget = {
     nodes: 1000,
     chars: isStart ? MAX_NATIVE_INPUT_CHARS : MAX_NATIVE_RESULT_CHARS,
+    detailLimit: isStart ? MAX_OBSERVED_CONTENT_CHARS : MAX_TOOL_EVIDENCE_RESULT_CHARS,
     incomplete: false,
   };
   // Classify start arguments from a bounded source name, never the label
@@ -1353,6 +1354,7 @@ const EVIDENCE_VALUE_OMISSION_MARKER = EVIDENCE_TEXT_TRUNCATION_MARKER.trimStart
 interface NativeEvidenceBudget {
   nodes: number;
   chars: number;
+  detailLimit: number;
   incomplete: boolean;
 }
 
@@ -1460,7 +1462,9 @@ function boundNativeEvidenceValue(value: unknown, budget: NativeEvidenceBudget, 
     if (!isNativeEvidenceText(value)) return omitNativeEvidence(budget);
     if (value.length > budget.chars) {
       if (budget.chars < 200) return omitNativeEvidence(budget);
-      const room = budget.chars;
+      // A top-level command or text result is itself the whole display. A
+      // second clip would count the first excerpt instead of the original.
+      const room = depth === 0 ? Math.min(budget.chars, budget.detailLimit) : budget.chars;
       budget.incomplete = true;
       budget.chars = 0;
       return clipMiddle(redactSensitiveText(omitEvidenceMedia(value) as string), room);

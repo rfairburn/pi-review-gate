@@ -2838,6 +2838,14 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     assert.match(content, /characters \d+-\d+ of \d+ omitted[\s\S]*FILE_TAIL$/);
   }
   assert.doesNotMatch(JSON.stringify(largeCreate), /file-private/);
+  await post("PostToolUse", { ...write, tool_name: "Edit", tool_use_id: "large-edit",
+    tool_input: { file_path: "notes.txt", old_string: `BEFORE${"a".repeat(30_000)}OLD`, new_string: `AFTER${"b".repeat(40_000)}NEW` },
+    tool_response: { filePath: "notes.txt", structuredPatch: [] } });
+  const edited = observations.at(-1)!;
+  assert.equal(edited.toolId, "large-edit");
+  const editBody = JSON.parse(edited.call!.detail!);
+  assert.match(editBody.old_string, /^BEFOREa+\n\[.* of 30009 omitted .*\]\na+OLD$/);
+  assert.match(editBody.new_string, /^AFTERb+\n\[.* of 40008 omitted .*\]\nb+NEW$/);
   await post("PostToolUse", { ...write, tool_use_id: "large-single-hunk",
     tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes",
       structuredPatch: [hunk(1, ["-old", "+password=diff-private", `+LINE_HEAD${"x".repeat(70_000)}LINE_TAIL`])] } });

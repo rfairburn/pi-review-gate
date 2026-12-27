@@ -28,6 +28,7 @@ import {
   NATIVE_CODEX_ROOT_EVIDENCE_MAX_OPEN_ITEMS,
   NATIVE_CODEX_ROOT_EVIDENCE_MAX_PROVISIONAL_ITEMS,
   NATIVE_CODEX_ROOT_EVIDENCE_MAX_RETIRED_TURNS,
+  NATIVE_CODEX_ROOT_EVIDENCE_MAX_ENDED_CHILD_TURNS,
   NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER,
   createNativeCodexRootItemEvidenceCapture,
   type NativeCodexProjectToolEvidence,
@@ -5053,10 +5054,26 @@ test("#1260: an agent's own Stop and terminal never end the root's turn, and its
   assert.deepEqual(h.observations.slice(delivered).map(({ toolId }) => toolId), ["img-2", "root-after"]);
 
   h.edge({ kind: "terminal-unproven", threadId: CHILD });
+  assert.deepEqual(h.gaps.at(-1), { reason: "terminal-unproven", count: 1, sessionId: ROOT, turnId: TURN });
   h.edge(childImage({ turnId: "child-turn-2", itemId: "img-3" }));
   h.edge(itemNotice({ itemId: "root-still", command: "ls" }));
   assert.equal(h.observations.at(-1)?.toolId, "root-still", "an unreadable agent terminal stops only that agent");
   assert.ok(!h.observations.some(({ toolId }) => toolId === "img-3"));
+});
+
+test("#1260: exhausted child retirement history discloses the loss to the verified root only", () => {
+  const h = harness();
+  h.edge(spawn([CHILD]));
+  for (let i = 0; i < NATIVE_CODEX_ROOT_EVIDENCE_MAX_ENDED_CHILD_TURNS; i++) {
+    h.lifecycle(lifecycle("turn-terminal", { threadId: CHILD, turnId: `child-${i}`, status: "completed" }));
+  }
+  assert.equal(h.gaps.length, 0);
+  h.lifecycle(lifecycle("turn-terminal", { threadId: CHILD, turnId: "exhausted", status: "completed" }));
+  assert.deepEqual(h.gaps, [{ reason: "history-full", count: 1, sessionId: ROOT, turnId: TURN }]);
+  h.edge(childImage({ turnId: "unproved", itemId: "not-admitted" }));
+  h.edge(itemNotice({ itemId: "root-still", command: "ls" }));
+  assert.equal(h.observations.at(-1)?.toolId, "root-still");
+  assert.ok(!h.observations.some(({ toolId }) => toolId === "not-admitted"));
 });
 
 test("#1260: a busy agent retains 242 settled pairs without exhausting the root's windows", () => {

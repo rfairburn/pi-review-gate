@@ -760,7 +760,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       if (notice.threadId !== null && authority.kind !== "none" && notice.threadId !== authority.threadId) {
         // It cannot end the root turn. A followed agent may have ended, though,
         // so stop following it.
-        this.#children.delete(notice.threadId);
+        this.#stopFollowingChild(authority, notice.threadId, "terminal-unproven");
         return;
       }
       this.#terminalFenced = true;
@@ -1078,14 +1078,23 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     this.#deliver({ ...owner, call: event, ...(incomplete ? { incomplete } : {}) });
   }
 
+  /** Disclose loss of coverage only to a root still proven to own this child.
+   * Remove the association before notifying the sink, never on a later item. */
+  #stopFollowingChild(authority: Authority, threadId: string, reason: "history-full" | "terminal-unproven"): void {
+    const owner = this.#followsChild(authority, threadId) ? authority : undefined;
+    this.#children.delete(threadId);
+    if (owner) this.#discardItem(reason, owner.threadId, owner.turnId, undefined);
+  }
+
   /** An agent's own terminal ends that agent turn only, never the root's. */
   #endChildTurn(threadId: string, turnId: string): void {
     if (!this.#children.has(threadId)) return;
-    // Forgetting an ended turn would re-admit its late frames, so stop following instead.
-    if (this.#endedChildTurns.size >= NATIVE_CODEX_ROOT_EVIDENCE_MAX_ENDED_CHILD_TURNS) this.#children.delete(threadId);
-    else this.#endedChildTurns.add(scopeKey(threadId, turnId));
-    const work = this.#childWork;
     const authority = this.#authority();
+    // Forgetting an ended turn would re-admit its late frames, so stop following instead.
+    if (this.#endedChildTurns.size >= NATIVE_CODEX_ROOT_EVIDENCE_MAX_ENDED_CHILD_TURNS) {
+      this.#stopFollowingChild(authority, threadId, "history-full");
+    } else this.#endedChildTurns.add(scopeKey(threadId, turnId));
+    const work = this.#childWork;
     if (work === undefined || authority.kind === "none") return;
     let lost = 0;
     for (const [key, item] of [...work.open]) {

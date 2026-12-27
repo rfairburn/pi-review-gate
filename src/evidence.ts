@@ -304,6 +304,14 @@ function redactCheckpointDisplay(display: string): string {
   return plain;
 }
 
+/** A v1 checkpoint may already include the standard marker beyond the
+ * content limit. Re-clipping that accepted text changes a durable event. */
+function checkpointDetail(detail: string): string {
+  const safe = redactCheckpointDisplay(detail);
+  return isBoundedEvidenceText(safe, MAX_TOOL_EVIDENCE_RESULT_CHARS)
+    ? safe : clipMiddle(safe, MAX_TOOL_EVIDENCE_RESULT_CHARS);
+}
+
 /** JSON-safe bounded evidence checkpoint for durable worker continuations. */
 export function serializeEvidenceState(state: EvidenceState): PersistedEvidenceState {
   const observedCandidates = [...state.candidates.values()].filter((candidate) => candidate.toolObserved || candidate.externalSideEffect);
@@ -329,7 +337,7 @@ export function serializeEvidenceState(state: EvidenceState): PersistedEvidenceS
     ...(event.observationId !== undefined ? { observationId: truncate(redactSensitiveText(event.observationId), 200) } : {}),
     ...(event.childAgentId !== undefined ? { childAgentId: evidenceChildAgentId(event.childAgentId) } : {}),
     summary: truncate(redactCheckpointDisplay(event.summary), 1000),
-    ...(event.detail !== undefined ? { detail: clipMiddle(redactCheckpointDisplay(event.detail), MAX_TOOL_EVIDENCE_RESULT_CHARS) } : {}),
+    ...(event.detail !== undefined ? { detail: checkpointDetail(event.detail) } : {}),
     candidatePaths: event.candidatePaths.slice(0, MAX_OBSERVED_PATHS_PER_EVENT)
       .map((path) => truncate(redactSensitiveText(path), MAX_OBSERVED_PATH_LENGTH)),
     riskSignals: event.riskSignals.slice(0, 100).map((signal) => truncate(redactSensitiveText(signal), 200)),

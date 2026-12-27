@@ -368,7 +368,7 @@ export interface AskReviewerOutput {
  *
  * The review sequence is read before the asynchronous bundle write and advanced
  * only afterwards, so two overlapping Pi reviews of one window can bind the same
- * numbered directory and the same `current`/`REVIEW.md` root and overwrite each
+ * numbered directory and shared `REVIEW.md` and manifest, overwriting each
  * other's patch and metadata. A settlement guard cannot detect that afterwards:
  * the later verdict would still be a snapshot verdict, just built from the other
  * run's files. Ownership is therefore exclusive for the whole run — settlement,
@@ -377,7 +377,7 @@ export interface AskReviewerOutput {
  * the owner exits.
  *
  * A reviewer question shares that bundle: it reads the same window sequence and
- * writes the same `current/`, `REVIEW.md`, and manifest its reviewer is directed
+ * writes the same `REVIEW.md` and `manifest.json` its reviewer is directed
  * to read, while its own answers live in a separate `questions/` directory that
  * protects none of those files. So a Pi question and a transition-enabled review
  * honor one claim: whichever arrives second is refused before it reads the

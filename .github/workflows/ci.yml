@@ -3200,9 +3200,8 @@ jobs:
       # genuine directory links. The shared quarantine warning is matched as
       # the exact JSON-encoded expected path inside the serialized warning, so
       # the native backslash spelling cannot erase the refusal evidence.
-      # Exactly these three titles are declared for this file in
-      # .github/windows-test-coverage.json; the file's other cases stay in the
-      # Linux full suite.
+      # The same step also exercises pending writes, shared content, native
+      # staging and rollback as declared in .github/windows-test-coverage.json.
       - name: Windows bundle quarantine substitution fixtures (Node 24)
         timeout-minutes: 5
         run: >-

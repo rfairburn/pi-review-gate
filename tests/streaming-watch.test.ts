@@ -106,6 +106,13 @@ test("default sources include tool names, arguments, results and worker messages
   assert.equal(sensitive("t", "tool_result", { password: "private" }), undefined);
 });
 
+test("literal fallback centers the excerpt using original offsets after expanding Unicode lowercase mappings", () => {
+  const match = compileWatch({ match: ["İ["] });
+  const hit = match("t", "message", "İ".repeat(1200) + " marker İ[ end");
+  assert.equal(hit?.pattern, "İ[");
+  assert.match(hit!.excerpt, /marker İ\[ end/);
+});
+
 test("collapsed Pi watch cards display the rule and encode terminal controls in evidence", () => {
   const watchMatch = { taskId: "worker", source: "message", pattern: "found", excerpt: "found \u001b[31m" };
   const card = renderSubtaskWatchCollapsed({ details: { executions: [{ executionId: "group", tasks: [], watchMatch }] } }, {}, {});

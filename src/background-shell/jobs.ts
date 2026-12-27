@@ -192,7 +192,22 @@ export function compileMatcher(pattern: string): (line: string) => boolean {
 }
 
 function compilePattern(pattern: string): CompiledPattern & { indexOf(line: string): number } {
-  const literalIndex = (line: string) => line.toLowerCase().indexOf(pattern.toLowerCase());
+  const needle = pattern.toLowerCase();
+  const literalIndex = (line: string): number => {
+    const folded = line.toLowerCase();
+    const index = folded.indexOf(needle);
+    if (index < 0 || folded.length === line.length) return index;
+    // A lowercase mapping can expand (İ → i + combining dot). Translate
+    // the match back to the original UTF-16 string before slicing evidence.
+    let original = 0;
+    let consumed = 0;
+    for (const character of line) {
+      consumed += character.toLowerCase().length;
+      if (consumed > index) break;
+      original += character.length;
+    }
+    return original;
+  };
   if (RE2) {
     try {
       const re = new RE2(pattern, "iu");

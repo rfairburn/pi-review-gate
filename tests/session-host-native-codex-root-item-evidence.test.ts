@@ -3385,11 +3385,13 @@ test("#1260 real relay: root collaboration, image, and sleep calls keep safe det
     assert.ok(side("img", "call")?.detail?.includes(shot) || side("img", "result")?.detail?.includes(shot), "the image path is kept");
     assert.ok(!JSON.stringify(h.observations).includes(IMAGE_BYTES), "image bytes are never kept");
     assert.ok(!JSON.stringify(h.notices).includes(ASSIGNMENT), "a notice alone still carries no payload");
-    for (const { call, result, sessionId, turnId } of h.observations) {
+    for (const { call, result, sessionId, turnId, childAgentId } of h.observations) {
       const event = call ?? result;
       assert.ok(event !== undefined);
       assert.equal(isReviewableToolObservation(event), false, event.toolName);
-      assert.equal(event.childAgentId, undefined);
+      assert.equal(childAgentId, undefined);
+      assert.equal(Object.hasOwn(call ?? {}, "childAgentId"), false);
+      assert.equal(Object.hasOwn(result ?? {}, "childAgentId"), false);
       assert.deepEqual([sessionId, turnId], [ROOT, TURN]);
     }
     assert.equal(h.captureStats().openNow, 0, "these calls take no pairing slot");
@@ -4835,7 +4837,7 @@ test("#1260: an agent is followed only after an accepted spawn completes, and it
   h.edge(spawn([CHILD, ROOT], { itemId: "spawn-2" }));
   h.edge(childImage());
   const seen = h.observations.at(-1);
-  assert.deepEqual([seen?.sessionId, seen?.turnId, seen?.toolId, seen?.call?.childAgentId], [ROOT, TURN, "img-1", CHILD]);
+  assert.deepEqual([seen?.sessionId, seen?.turnId, seen?.toolId, seen?.childAgentId], [ROOT, TURN, "img-1", CHILD]);
 
   const unrelated = reads();
   h.edge(childImage({ threadId: "thread-unrelated" }));
@@ -4843,7 +4845,8 @@ test("#1260: an agent is followed only after an accepted spawn completes, and it
   assert.equal(h.stats().discards["not-root-thread"], 3, "a proven agent admits no other thread");
 
   h.edge(itemNotice({ itemId: "root-cmd", command: "ls" }));
-  assert.equal(h.observations.at(-1)?.call?.childAgentId, undefined, "the root's own work never names an agent");
+  assert.equal(h.observations.at(-1)?.childAgentId, undefined, "the root's own work never names an agent");
+  assert.equal(Object.hasOwn(h.observations.at(-1)?.call ?? {}, "childAgentId"), false);
 });
 
 test("#1260: a refused collaboration call never proves an agent", () => {
@@ -4865,7 +4868,7 @@ test("#1260: an agent's items pair separately from a root item with the same id"
   h.edge(itemNotice({ ...child, phase: "completed", status: "completed", exitCode: 0, output: "child" }));
   h.edge(itemNotice({ ...child, phase: "completed", status: "completed", exitCode: 0, output: "replay" }));
   h.edge(itemNotice({ phase: "completed", itemId: "same", command: "ls", status: "completed", exitCode: 0, output: "root" }));
-  assert.deepEqual(h.observations.slice(1).map(({ call, result }) => [call ? "call" : "result", (call ?? result)?.childAgentId]),
+  assert.deepEqual(h.observations.slice(1).map(({ call, childAgentId }) => [call ? "call" : "result", childAgentId]),
     [["call", undefined], ["call", CHILD], ["result", CHILD], ["result", undefined]]);
   assert.equal(h.stats().discards["duplicate-item"], 1);
   assert.equal(h.stats().openNow, 0);
@@ -4898,13 +4901,15 @@ test("#1260: an agent's write keeps its call and result and starts no review", (
   h.edge(spawn([CHILD]));
   for (const notice of childWrites()) h.edge(notice);
   const writes = h.observations.slice(1);
-  assert.deepEqual(writes.map(({ toolId, call, result, incomplete }) => [toolId, call?.childAgentId, result?.childAgentId, incomplete]), [
-    ["edit", CHILD, undefined, undefined], ["edit", undefined, CHILD, undefined],
-    ["touch", CHILD, undefined, undefined], ["touch", undefined, CHILD, undefined],
+  assert.deepEqual(writes.map(({ toolId, childAgentId, incomplete }) => [toolId, childAgentId, incomplete]), [
+    ["edit", CHILD, undefined], ["edit", CHILD, undefined],
+    ["touch", CHILD, undefined], ["touch", CHILD, undefined],
   ]);
-  for (const { call, result } of writes) {
-    const event = call ?? result;
-    assert.ok(event !== undefined && !isReviewableToolObservation(event));
+  for (const observation of writes) {
+    const event = observation.call ?? observation.result;
+    assert.ok(event !== undefined);
+    assert.equal(Object.hasOwn(observation.call ?? {}, "childAgentId"), false);
+    assert.equal(Object.hasOwn(observation.result ?? {}, "childAgentId"), false);
   }
   assert.ok(writes[0]?.call?.detail?.includes("/work/a.txt"));
   assert.ok(writes[1]?.result?.detail?.includes("+new"));
@@ -4922,7 +4927,7 @@ test("#1260: an agent's write that never finishes still names the operation", ()
   h.edge(childWrites()[2]!);
   h.lifecycle(lifecycle("turn-terminal", { threadId: CHILD, turnId: CHILD_TURN, status: "interrupted" }));
   const seen = h.observations.at(-1);
-  assert.deepEqual([seen?.toolId, seen?.call?.childAgentId, seen?.result], ["touch", CHILD, undefined]);
+  assert.deepEqual([seen?.toolId, seen?.childAgentId, seen?.result], ["touch", CHILD, undefined]);
   assert.ok(seen?.call?.detail?.includes("touch /work/b.txt"));
   assert.equal(h.stats().discards["terminal-without-cutoff"], 1, "and its missing result is disclosed");
 });
@@ -4948,7 +4953,11 @@ test("#1260: the review lane keeps an agent's writes in a turn and in its same-t
     const release = lane.prepare(cut, window, lane.matchesStop(cut, window));
     const exchange = window.activeExchange!.sequence;
     const events = window.evidence.events.filter((event) => event.exchangeSequence === exchange && event.childAgentId === CHILD)
-      .map((event) => [event.phase, event.observationId]);
+      .map((event) => {
+        assert.equal(isReviewableToolObservation(event), false);
+        assert.deepEqual(event.candidatePaths, []);
+        return [event.phase, event.observationId];
+      });
     completeActiveExchange(window, { workspaceChanges: [], sideEffectChanges: [], workspacePatch: "", sideEffectPatch: "" });
     beginAgentRun(state);
     window.activeExchange!.baseline = window.baseline;
@@ -5042,7 +5051,7 @@ test("#1260: a busy agent retains 242 settled pairs without exhausting the root'
   assert.ok((h.stats().discards["open-items-overflow"] ?? 0) > 0);
   h.edge(itemNotice({ itemId: "root-cmd", command: "ls" }));
   h.edge(itemNotice({ itemId: "root-cmd", phase: "completed", command: "ls", status: "completed", exitCode: 0, output: "" }));
-  assert.deepEqual([h.observations.at(-1)?.toolId, h.observations.at(-1)?.result?.childAgentId], ["root-cmd", undefined]);
+  assert.deepEqual([h.observations.at(-1)?.toolId, h.observations.at(-1)?.childAgentId], ["root-cmd", undefined]);
 });
 
 test("#1260: special details are redacted, never read as a write, and fall back to name and outcome", () => {
@@ -5115,8 +5124,8 @@ test("#1260 real relay: a spawned agent's image view during the root's sleep is 
     both("thread-failed", CHILD_TURN, { id: "failed-img", type: "imageView", path: `/private/${SENTINEL_COMMAND}` });
     send("item/completed", ROOT, TURN, nap);
     await until(() => h.observations.some(({ toolId, result }) => toolId === "nap" && result !== undefined), "the root's sleep completes");
-    assert.deepEqual(h.observations.filter(({ toolId }) => toolId !== "forged" && toolId !== "failed").map(({ sessionId, turnId, toolId, call, result }) =>
-      [sessionId, turnId, toolId, call ? "call" : "result", (call ?? result)?.childAgentId]), [
+    assert.deepEqual(h.observations.filter(({ toolId }) => toolId !== "forged" && toolId !== "failed").map(({ sessionId, turnId, toolId, call, childAgentId }) =>
+      [sessionId, turnId, toolId, call ? "call" : "result", childAgentId]), [
       [ROOT, TURN, "spawn", "call", undefined],
       [ROOT, TURN, "spawn", "result", undefined],
       [ROOT, TURN, "nap", "call", undefined],

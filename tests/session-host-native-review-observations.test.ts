@@ -215,8 +215,7 @@ test("#1217: a prompt still arming leaves its fence and its loss, never a pendin
 
 /** The same call as a native child agent reports it. */
 function byChild(childAgentId: string, observation: NativeReviewToolObservation): NativeReviewToolObservation {
-  const { call: start, result: end } = observation;
-  return { ...observation, ...(start ? { call: { ...start, childAgentId } } : {}), ...(end ? { result: { ...end, childAgentId } } : {}) };
+  return { ...observation, childAgentId };
 }
 
 const pairs = (count: number, prefix: string, exchange: number) => Array.from({ length: count },
@@ -316,15 +315,41 @@ test("#1260: one call ID used by the root and two children stays three operation
   assert.deepEqual(owners(), [...expected, ["tool_call", "child-3", 2], ["tool_result", "child-3", 2]]);
 });
 
-test("#1260: edges that disagree about their child are disclosed, not admitted", () => {
+test("#1260: an edge-free child fallback does not consume a root call with the same id", () => {
   const host = new Host();
   host.prompt("a");
-  const root = write("a", "w");
-  host.note({ ...root, call: byChild("child-1", root).call });
-  host.note(byChild("child\n1", root));
-  const { events, notes } = host.stop("a", "complete");
-  assert.deepEqual(events, []);
-  assert.match(notes.join("\n"), /unmatched or closed boundary/);
+  host.note(write("a", "same", "call"));
+  host.note({ sessionId: "s", turnId: "a", toolId: "same", childAgentId: "child-1", incomplete: true });
+  host.restart();
+  host.note(write("a", "same", "result"));
+  const { events, facts, notes } = host.stop("a", "complete");
+  assert.deepEqual(events, [call("same", 1), result("same", 1)]);
+  assert.deepEqual([facts.pair, facts.mutation], [true, true]);
+  assert.match(notes.join("\n"), /lacked a matching call or result/);
+  assert.equal(host.window.evidence.events.some((event) => event.childAgentId === "child-1"), false);
+
+  const invalid = new Host();
+  invalid.prompt("a");
+  invalid.note(byChild("child\n1", write("a", "bad")));
+  const rejected = invalid.stop("a", "complete");
+  assert.deepEqual(rejected.events, []);
+  assert.match(rejected.notes.join("\n"), /unmatched or closed boundary/);
+});
+
+test("#1260: a hosted child write is retained without independently arming review", () => {
+  const host = new Host();
+  host.prompt("a");
+  host.note(byChild("child-1", write("a", "same")));
+  host.restart();
+  const { events, facts } = host.stop("a", "complete");
+  assert.deepEqual(events, [call("same", 1), result("same", 1)]);
+  assert.deepEqual([facts.pair, facts.mutation, facts.passWrite, facts.pending], [false, false, false, false]);
+  const stored = host.window.evidence.events;
+  assert.equal(stored.length, 2);
+  assert.ok(stored.every((event) => event.childAgentId === "child-1"));
+  assert.deepEqual(stored[0]!.candidatePaths, []);
+  assert.ok(stored[0]!.riskSignals.includes("hosted_extension_tool_effects_unclassified"));
+  assert.match(stored[0]!.detail ?? "", /index\.ts/);
 });
 
 // ---------------------------------------------------------------------------

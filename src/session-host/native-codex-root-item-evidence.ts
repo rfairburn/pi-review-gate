@@ -73,7 +73,7 @@
  * a followed agent is proven the same way.
  *
  * - Its observations carry the root's conversation and turn, plus the agent's
- *   thread as `childAgentId`. They are never presented as the root's own.
+ *   thread as the observation envelope's `childAgentId`. They are never presented as the root's own.
  * - Its items use separate bounded windows, so a busy agent can never exhaust the
  *   fences that protect the root's evidence.
  * - Following an agent adds no authority. Its Stop cuts nothing and its terminal
@@ -204,6 +204,8 @@ export interface NativeCodexRootToolEvidenceObservation {
   readonly sessionId: string;
   readonly turnId: string;
   readonly toolId: string;
+  /** Native subagent scope; absent only for root tool activity. */
+  readonly childAgentId?: string;
   readonly call?: NativeCodexProjectedToolEvidence;
   readonly result?: NativeCodexProjectedToolEvidence;
   readonly incomplete?: boolean;
@@ -248,7 +250,7 @@ export interface NativeCodexRootToolEvidenceSink {
 export type NativeCodexProjectToolEvidence = typeof projectObservedToolEvidence;
 
 /** What the shared projector produces, minus the ledger's own sequence numbers. */
-export type NativeCodexProjectedToolEvidence = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
+export type NativeCodexProjectedToolEvidence = Omit<EvidenceEvent, "sequence" | "exchangeSequence" | "childAgentId">;
 
 /* ------------------------------------------------------------- statistics */
 
@@ -398,11 +400,7 @@ interface ChildWork {
 }
 
 /** The root scope an observation is delivered under, whoever ran the tool. */
-type ObservationOwner = Pick<NativeCodexRootToolEvidenceObservation, "sessionId" | "turnId" | "toolId">;
-
-function attributed(event: NativeCodexProjectedToolEvidence, child: string | undefined): NativeCodexProjectedToolEvidence {
-  return child === undefined ? event : { ...event, childAgentId: child };
-}
+type ObservationOwner = Pick<NativeCodexRootToolEvidenceObservation, "sessionId" | "turnId" | "toolId" | "childAgentId">;
 
 /** #857: a clone request is private from its start through its paired completion. */
 function isPrivateSpawn(payload: NativeCodexTuiRelayRootItemPayload): boolean {
@@ -942,7 +940,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
    * None of these tools writes a workspace file, so whatever its name or fields
    * resemble, no path is kept and none counts as a write.
    */
-  #observeSpecial(item: NativeCodexTuiRelayRootItemNotice, owner: ObservationOwner, child?: string): void {
+  #observeSpecial(item: NativeCodexTuiRelayRootItemNotice, owner: ObservationOwner): void {
     const completed = item.envelope.phase === "completed";
     let special: NativeCodexTuiRelaySpecialItem = {};
     try {
@@ -955,7 +953,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     if (observed === undefined || observed.identityOnly === true) {
       if (!completed) return;
       const { toolName, outcome } = item.readIdentity();
-      this.#deliverIdentity(owner, toolName, codexIdentityIsError(outcome), child);
+      this.#deliverIdentity(owner, toolName, codexIdentityIsError(outcome));
       return;
     }
     let projection: ReturnType<NativeCodexProjectToolEvidence>;
@@ -977,7 +975,6 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     if (observed.extensionTool === true || isWriteObservation(event)) {
       event = { ...event, riskSignals: [...event.riskSignals, UNCLASSIFIED_EFFECTS] };
     }
-    event = attributed(event, child);
     this.#deliver({
       ...owner, ...(completed ? { result: event } : { call: event }), ...(projection.incomplete ? { incomplete: true } : {}),
     });
@@ -1014,9 +1011,9 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     }
     if (this.#historyFull) { discard("history-full"); return; }
     if (this.#terminalFenced) { discard("terminal-unproven"); return; }
-    const owner: ObservationOwner = { sessionId: authority.threadId, turnId: authority.turnId, toolId: envelope.itemId };
+    const owner: ObservationOwner = { sessionId: authority.threadId, turnId: authority.turnId, toolId: envelope.itemId, childAgentId: child };
     if (isNativeCodexIdentityOnlyItem(itemType)) {
-      this.#observeSpecial(item, owner, child);
+      this.#observeSpecial(item, owner);
       return;
     }
 
@@ -1062,17 +1059,13 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       const { outcome } = item.readIdentity();
       if (outcome === "declined") return;
       settle();
-      this.#deliverIdentity(owner, open.toolName, codexIdentityIsError(outcome), child);
+      this.#deliverIdentity(owner, open.toolName, codexIdentityIsError(outcome));
       return;
     }
     const privateSpawn = open?.privateSpawn === true || isPrivateSpawn(payload);
     const projection = this.#projectStage(envelope, payload, privateSpawn);
     if (projection === undefined) return;
-    let event = attributed(projection.event, child);
-    if (isWriteObservation(event)) {
-      // Recorded in full, but never a review trigger of its own.
-      event = { ...event, candidatePaths: [], riskSignals: [...event.riskSignals, UNCLASSIFIED_EFFECTS] };
-    }
+    const event = projection.event;
     const incomplete = projection.incomplete || payload.truncated || privateSpawn || open?.disclosed === true;
     if (completed) {
       settle();
@@ -1125,11 +1118,11 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       open.toolName, codexIdentityIsError(outcome));
   }
 
-  #deliverIdentity(owner: ObservationOwner, toolName: string, isError: boolean | undefined, child?: string): void {
+  #deliverIdentity(owner: ObservationOwner, toolName: string, isError: boolean | undefined): void {
     this.#deliver({
       ...owner, incomplete: true,
-      result: attributed(uncapturedToolResultEvidence(
-        toolName, NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER, owner.toolId, isError), child),
+      result: uncapturedToolResultEvidence(
+        toolName, NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER, owner.toolId, isError),
     });
   }
 

@@ -288,22 +288,19 @@ export function claudeReviewIdentityEvidence(
   toolName: string,
   toolId: string,
   isError: boolean | undefined,
-  childAgentId?: string,
 ): NativeReviewToolEvidenceEvent {
   // The wire decoder compares these exact values, so neither is a display projection.
   return {
     ...uncapturedToolResultEvidence(toolName, CLAUDE_REVIEW_EVIDENCE_ADAPTER, toolId, isError),
     toolName, observationId: toolId,
-    ...(childAgentId === undefined ? {} : { childAgentId }),
   };
 }
 
 /** True only for an edge exactly equal to {@link claudeReviewIdentityEvidence}'s shape for its own fields. */
 export function isClaudeReviewIdentityEvidence(value: unknown): boolean {
   if (!isRecord(value) || Array.isArray(value) || typeof value.toolName !== "string" || typeof value.observationId !== "string"
-    || value.phase !== "tool_result" || (value.isError !== undefined && typeof value.isError !== "boolean")
-    || (value.childAgentId !== undefined && !isClaudeReviewChildAgentId(value.childAgentId))) return false;
-  const expected = claudeReviewIdentityEvidence(value.toolName, value.observationId, value.isError, value.childAgentId);
+    || value.phase !== "tool_result" || (value.isError !== undefined && typeof value.isError !== "boolean")) return false;
+  const expected = claudeReviewIdentityEvidence(value.toolName, value.observationId, value.isError);
   return JSON.stringify(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
     === JSON.stringify(Object.entries(expected).sort(([a], [b]) => a.localeCompare(b)));
 }
@@ -430,18 +427,16 @@ export interface NativeReviewRequest {
 /** The same request before a backend is attached by the authenticated frame. */
 export type NativeReviewProviderSelection = Omit<NativeReviewRequest, "backend">;
 
-export type NativeReviewToolEvidenceEvent = Omit<EvidenceEvent, "sequence" | "exchangeSequence"> & {
-  /** Native subagent scope; absent only for root tool activity. */
-  childAgentId?: string;
-};
+export type NativeReviewToolEvidenceEvent = Omit<EvidenceEvent, "sequence" | "exchangeSequence" | "childAgentId">;
 
 /** Private ingress only. The registration binds the launch; root turnId is Claude prompt_id. */
 export interface NativeReviewToolObservation {
   sessionId: string;
   turnId: string;
   toolId: string;
-  /** The exact provider tool id remains observationId on each fragment. */
+  /** Native subagent scope; absent only for root tool activity. */
   childAgentId?: string;
+  /** The exact provider tool id remains observationId on each fragment. */
   call?: NativeReviewToolEvidenceEvent;
   result?: NativeReviewToolEvidenceEvent;
   incomplete?: boolean;
@@ -538,7 +533,7 @@ const TOOL_OBSERVATION_KEYS: ReadonlySet<string> = new Set([
   "sessionId", "turnId", "toolId", "childAgentId", "call", "result", "incomplete",
 ]);
 const TOOL_EVIDENCE_KEYS: ReadonlySet<string> = new Set([
-  "phase", "toolName", "adapter", "observationId", "childAgentId", "summary", "detail", "candidatePaths", "riskSignals", "isError",
+  "phase", "toolName", "adapter", "observationId", "summary", "detail", "candidatePaths", "riskSignals", "isError",
 ]);
 
 /** Opaque Claude identity, never trimmed, normalized, or constructed from a fallback. */
@@ -941,18 +936,17 @@ function parseToolEvidence(
   token: string,
   redact: boolean,
   incomplete: boolean,
-  childAgentId?: string,
 ): NativeReviewToolEvidenceEvent | undefined {
   if (!isRecord(value) || !hasOnlyKeys(value, TOOL_EVIDENCE_KEYS) || value.phase !== phase
     || value.adapter !== CLAUDE_REVIEW_EVIDENCE_ADAPTER || value.observationId !== toolId
-    || typeof value.toolName !== "string" || value.childAgentId !== childAgentId) return undefined;
+    || typeof value.toolName !== "string") return undefined;
   if (isClaudeReviewIdentityEvidence(value)) {
     // #961: an identity-only edge names a call whose payload was not captured.
     // It never implies completeness, carries no text but its fixed summary, and
     // its name must itself be a bounded, redaction-stable identity.
     if (!incomplete || !isClaudeReviewToolName(value.toolName) || redactSensitiveText(value.toolName) !== value.toolName
       || value.toolName.toLowerCase().includes(token)) return undefined;
-    return claudeReviewIdentityEvidence(value.toolName, toolId, value.isError as boolean | undefined, childAgentId);
+    return claudeReviewIdentityEvidence(value.toolName, toolId, value.isError as boolean | undefined);
   }
   if (!hasClaudeReviewExtendedToolPayloadEvidence(value.toolName)) return undefined;
   // #961: the launch credential authenticates the row, not the relay's
@@ -1044,7 +1038,6 @@ function parseToolEvidence(
     phase, toolName: value.toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId, summary,
     ...(detail === undefined ? {} : { detail }),
     candidatePaths, riskSignals,
-    ...(childAgentId === undefined ? {} : { childAgentId }),
     ...(value.isError === undefined ? {} : { isError: value.isError }),
   };
 }
@@ -1057,9 +1050,9 @@ function parseToolObservation(value: Record<string, unknown>, token: string, red
     || [sessionId, turnId, toolId].some((id) => id.toLowerCase().includes(token))
     || (incomplete !== undefined && typeof incomplete !== "boolean")) return undefined;
   const call = value.call === undefined ? undefined
-    : parseToolEvidence(value.call, "tool_call", toolId, token, redact, incomplete === true, childAgentId);
+    : parseToolEvidence(value.call, "tool_call", toolId, token, redact, incomplete === true);
   const result = value.result === undefined ? undefined
-    : parseToolEvidence(value.result, "tool_result", toolId, token, redact, incomplete === true, childAgentId);
+    : parseToolEvidence(value.result, "tool_result", toolId, token, redact, incomplete === true);
   if ((value.call !== undefined && !call) || (value.result !== undefined && !result)
     || (call && result && call.toolName !== result.toolName) || ((!call || !result) && incomplete !== true)) return undefined;
   return {
@@ -1145,7 +1138,7 @@ export function restrictClaudeReviewManagedEvidence(
     ...identity,
     ...(result === undefined ? {} : {
       result: claudeReviewIdentityEvidence(
-        result.toolName, observation.toolId, result.isError, observation.childAgentId ?? result.childAgentId,
+        result.toolName, observation.toolId, result.isError,
       ),
     }),
     incomplete: true,

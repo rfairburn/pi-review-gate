@@ -13,14 +13,17 @@ import type { ActiveReviewExchange, ReviewWindow } from "../state";
 import { CLAUDE_REVIEW_EVIDENCE_ADAPTER, MAX_NATIVE_REVIEW_ID_BYTES } from "./native-review-hook-protocol";
 
 type Fragment = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
+type ObservationFragment = Omit<Fragment, "childAgentId">;
 
 /** Private, already bounded and sanitized provider projection; never a raw hook payload. */
 export interface NativeReviewToolObservation {
   readonly sessionId: string;
   readonly turnId: string;
   readonly toolId: string;
-  readonly call?: Fragment;
-  readonly result?: Fragment;
+  /** Native subagent scope; absent only for root tool activity. */
+  readonly childAgentId?: string;
+  readonly call?: ObservationFragment;
+  readonly result?: ObservationFragment;
   readonly incomplete?: boolean;
 }
 
@@ -1293,11 +1296,9 @@ export class NativeReviewObservations {
   note(window: ReviewWindow | undefined, observation: NativeReviewToolObservation, unclaimedTurn: boolean): NativeReviewObservationDelta | undefined {
     this.changed();
     const interval = this.interval;
-    const child = observation.call?.childAgentId ?? observation.result?.childAgentId;
+    const child = observation.childAgentId;
     if (!isNativeObservationId(observation.turnId) || !isNativeObservationId(observation.toolId)
-      || (child !== undefined && (!validChildId(child)
-      || (observation.call && observation.call.childAgentId !== child)
-      || (observation.result && observation.result.childAgentId !== child)))) {
+      || (child !== undefined && !validChildId(child))) {
       this.gap = true;
       return { kind: "gap" };
     }
@@ -1372,16 +1373,25 @@ export class NativeReviewObservations {
       delta.incomplete = true;
     }
     const pending = this.intakeFor(window, interval.exchange);
-    const append = (fragment: Fragment | undefined, phase: Fragment["phase"], bit: number): Fragment | undefined => {
+    const append = (fragment: ObservationFragment | undefined, phase: Fragment["phase"], bit: number): Fragment | undefined => {
       if (fragment === undefined || (tool.phases & bit)) return undefined;
-      const copy = copyFragment(fragment, phase);
-      if (copy === undefined) {
+      const admitted = copyFragment({ ...fragment, childAgentId: child }, phase);
+      if (admitted === undefined) {
         tool.disqualified = true;
         interval.incomplete = true;
         delta.disqualified = true;
         delta.incomplete = true;
         return undefined;
       }
+      // Only the hosted lane neutralizes child writes. Keep the attributed
+      // detail, but never use it to arm root review or read candidate files.
+      const copy = child !== undefined && isReviewableToolObservation(admitted)
+        ? {
+            ...admitted,
+            candidatePaths: [],
+            riskSignals: [...admitted.riskSignals, "hosted_extension_tool_effects_unclassified"],
+          }
+        : admitted;
       // Do not admit a result in a response if its purported start was invalid.
       if (interval.response && bit === RESULT && !(tool.phases & CALL)) {
         interval.incomplete = true;
@@ -1418,7 +1428,7 @@ export class NativeReviewObservations {
     const result = append(observation.result, "tool_result", RESULT);
     // Only one complete observation carrying both admitted edges can prove a
     // no-op; a partial, lost, or separately delivered edge stays indeterminate.
-    if (call !== undefined && result !== undefined && observation.incomplete !== true && provesNoEffect(call, result)) {
+    if (child === undefined && call !== undefined && result !== undefined && observation.incomplete !== true && provesNoEffect(call, result)) {
       tool.unchanged = true;
       delta.unchanged = true;
     }

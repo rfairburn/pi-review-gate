@@ -3225,6 +3225,7 @@ jobs:
           dist-test/tests/tool-history.test.js
           dist-test/tests/observed-evidence.test.js
           dist-test/tests/session-host-native-review-intake-journal.test.js
+          dist-test/tests/session-host-native-review-managed-evidence.test.js
           dist-test/tests/session-host-native-review-observations.test.js
       - name: Session sidecar tool evidence
         run: >-

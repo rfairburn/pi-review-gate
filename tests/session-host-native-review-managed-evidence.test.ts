@@ -237,6 +237,41 @@ test("#961: the host keeps a managed payload only for its own exact server name"
   assert.equal(restrictClaudeReviewManagedEvidence(identity, SERVER), identity);
 });
 
+test("#1260: child scope is envelope-only on the wire and through managed restriction", () => {
+  const named = { ...observation("Bash", "identity"), childAgentId: "child-1" };
+  const line = encodeNativeReviewToolObservation(BOOTSTRAP, named);
+  assert.ok(line);
+  const decoded = decodeNativeReviewClientFrame(line);
+  assert.equal(decoded?.kind, "observation");
+  if (decoded?.kind === "observation") {
+    assert.equal(decoded.frame.childAgentId, "child-1");
+    assert.equal(Object.hasOwn(decoded.frame.result ?? {}, "childAgentId"), false);
+    assert.deepEqual(redactNativeReviewToolObservation(decoded.frame), named);
+  }
+
+  const fallback = { sessionId: "s", turnId: "p", toolId: "toolu_fallback", childAgentId: "child-gap", incomplete: true };
+  const fallbackLine = encodeNativeReviewToolObservation(BOOTSTRAP, fallback);
+  assert.ok(fallbackLine);
+  const fallbackDecoded = decodeNativeReviewClientFrame(fallbackLine);
+  assert.equal(fallbackDecoded?.kind, "observation");
+  if (fallbackDecoded?.kind === "observation") {
+    assert.equal(fallbackDecoded.frame.childAgentId, "child-gap");
+    assert.equal(fallbackDecoded.frame.call, undefined);
+    assert.equal(fallbackDecoded.frame.result, undefined);
+  }
+
+  const legacyEdge = { ...named, result: { ...named.result!, childAgentId: "child-1" } } as unknown as NativeReviewToolObservation;
+  assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, legacyEdge), undefined);
+  const wire = JSON.parse(line) as { result: Record<string, unknown> };
+  wire.result.childAgentId = "child-1";
+  assert.equal(decodeNativeReviewClientFrame(JSON.stringify(wire)), undefined);
+
+  const managed = { ...observation(`mcp__${SERVER}__SubtasksMarkClean`), childAgentId: "child-2" };
+  const restricted = restrictClaudeReviewManagedEvidence(managed, "pi_review_gate_ffffffff");
+  assert.equal(restricted.childAgentId, "child-2");
+  assert.equal(Object.hasOwn(restricted.result ?? {}, "childAgentId"), false);
+});
+
 test("#961: identity-only edges cross the wire only as incomplete, canonical, redaction-stable identities", () => {
   const named = observation("mcp__probe_echo__Echo", "identity");
   const line = encodeNativeReviewToolObservation(BOOTSTRAP, named);

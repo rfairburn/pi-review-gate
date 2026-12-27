@@ -99,6 +99,8 @@ import {
   type NativeReviewHookRelayOptions,
 } from "../src/session-host/native-review-hook-relay";
 import { NATIVE_REVIEW_DEADLINE_MS } from "../src/session-host/native-review-coordinator";
+import { NativeReviewObservations } from "../src/session-host/native-review-observations";
+import { beginAgentRun, createState, setReviewWindowCheckpointBaseline } from "../src/state";
 import { InstanceManager, type InstanceSpawnDescriptor } from "../src/session-host/instances";
 import { createNativeCliLauncher } from "../src/session-host/native-cli-launch";
 import { createNativeReviewLaneOwner } from "../src/session-host/native-review-lane-owner";
@@ -2587,8 +2589,8 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     const toolName = ["Agent", "Task", "mcp__unknown__tool"][index]!;
     assert.equal(captured.call?.toolName, toolName);
     assert.equal(captured.result?.toolName, toolName);
-    assert.equal(captured.call?.childAgentId, undefined);
-    assert.equal(captured.result?.childAgentId, undefined);
+    assert.equal(Object.hasOwn(captured.call ?? {}, "childAgentId"), false);
+    assert.equal(Object.hasOwn(captured.result ?? {}, "childAgentId"), false);
     assert.match(captured.call?.detail ?? "", /private-child-prompt/);
     assert.match(captured.result?.detail ?? "", /private-child-result/);
     assert.notEqual(captured.incomplete, true);
@@ -3922,11 +3924,11 @@ test("#1260 focused hosted projections retain bounded child and MCP evidence", a
     assert.equal(child?.childAgentId, "child-A");
     assert.equal(root?.childAgentId, undefined);
     for (const edge of [child?.call, child?.result]) {
-      assert.equal(edge?.childAgentId, "child-A");
+      assert.equal(Object.hasOwn(edge ?? {}, "childAgentId"), false);
       assert.equal(edge?.observationId, "toolu_shared");
     }
-    assert.equal(root?.call?.childAgentId, undefined);
-    assert.equal(root?.result?.childAgentId, undefined);
+    assert.equal(Object.hasOwn(root?.call ?? {}, "childAgentId"), false);
+    assert.equal(Object.hasOwn(root?.result ?? {}, "childAgentId"), false);
     const childVisible = JSON.stringify(child);
     assert.match(childVisible, /child assignment/);
     assert.match(childVisible, /child result/);
@@ -3961,8 +3963,8 @@ test("#1260 focused hosted projections retain bounded child and MCP evidence", a
     const mcp = observations[2]!;
     const mcpVisible = JSON.stringify(mcp);
     assert.equal(mcp.childAgentId, "child-B");
-    assert.equal(mcp.call?.childAgentId, "child-B");
-    assert.equal(mcp.result?.childAgentId, "child-B");
+    assert.equal(Object.hasOwn(mcp.call ?? {}, "childAgentId"), false);
+    assert.equal(Object.hasOwn(mcp.result ?? {}, "childAgentId"), false);
     assert.match(mcpVisible, /keep query/);
     assert.match(mcpVisible, /keep image caption/);
     assert.match(mcpVisible, /\[REDACTED\]/);
@@ -4024,9 +4026,9 @@ test("#1260 focused hosted projections retain bounded child and MCP evidence", a
     assert.equal(boundedMcp.childAgentId, "child-C");
     assert.equal(boundedMcp.incomplete, true);
     assert.ok(boundedMcp.call);
-    assert.equal(boundedMcp.call.childAgentId, "child-C");
+    assert.equal(Object.hasOwn(boundedMcp.call, "childAgentId"), false);
     assert.match(boundedMcp.call.detail ?? "", /assignment survives/);
-    assert.equal(boundedMcp.result?.childAgentId, "child-C");
+    assert.equal(Object.hasOwn(boundedMcp.result ?? {}, "childAgentId"), false);
     assert.match(boundedMcp.result?.detail ?? "", /MCP_HEAD/);
     assert.match(boundedMcp.result?.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
     assert.match(boundedMcp.result?.detail ?? "", /MCP_LAST_DIAGNOSTIC/);
@@ -4088,7 +4090,7 @@ test("#1260 focused hosted projections retain bounded child and MCP evidence", a
     const agentDetail = longAgent.result?.detail ?? "";
     assert.equal(longAgent.childAgentId, "child-long");
     assert.equal(longAgent.incomplete, true);
-    assert.equal(longAgent.result?.childAgentId, "child-long");
+    assert.equal(Object.hasOwn(longAgent.result ?? {}, "childAgentId"), false);
     assert.match(agentDetail, /AGENT_HEAD/);
     assert.match(agentDetail, /entries 11-15 of 25 omitted/);
     assert.match(agentDetail, /AGENT_TAIL/);
@@ -4217,6 +4219,152 @@ test("#1260 focused hosted projections retain bounded child and MCP evidence", a
     assert.ok(quotedMarkerWrite.result);
     assert.deepEqual(quotedMarkerWrite.call.candidatePaths, ["notes.txt"]);
     assert.match(quotedMarkerWrite.call.detail ?? "", /\[\.\.\. truncated: entries 11-11 of 21 omitted \.\.\.\]/);
+
+    await post({
+      tool_use_id: "toolu_multi_wide", tool_name: "MultiEdit",
+      tool_input: {
+        file_path: "notes.txt",
+        edits: Array.from({ length: 25 }, (_, index) => ({
+          old_string: `OLD_${String(index).padStart(2, "0")}${"x".repeat(5_000)}`,
+          new_string: `NEW_${String(index).padStart(2, "0")}${"y".repeat(5_000)}`,
+          replace_all: false,
+        })),
+      },
+      tool_response: { filePath: "notes.txt", structuredPatch: [] },
+    });
+    const multiWide = observations.at(-1)!;
+    const multiDetail = multiWide.call?.detail ?? "";
+    assert.equal(multiWide.incomplete, true);
+    assert.match(multiDetail, /OLD_00/);
+    assert.match(multiDetail, /OLD_24/);
+    assert.match(multiDetail, /entries \d+-\d+ of 25 omitted/);
+    assert.equal(multiDetail.match(/entries \d+-\d+ of 25 omitted/g)?.length, 1);
+    assert.equal(multiDetail.includes("OLD_10"), false, "the omitted middle is disclosed, not retained");
+    assert.ok(multiDetail.length <= MAX_OBSERVED_CONTENT_CHARS, "the list stays within the existing detail budget");
+    assert.deepEqual(multiWide.call?.candidatePaths, ["notes.txt"]);
+    assert.equal(JSON.stringify(multiWide.call?.candidatePaths).includes("truncated"), false);
+
+    for (const [count, size] of [[20, 900], [25, 900], [25, 5_000]] as const) {
+      const code = (label: string): string => {
+        const unit = `${label}\n\tconst message = "${label}"; // "quoted"\n`;
+        return unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+      };
+      await post({
+        tool_use_id: `toolu_multi_code_${count}_${size}`, tool_name: "MultiEdit",
+        tool_input: {
+          file_path: "notes.txt",
+          edits: Array.from({ length: count }, (_, index) => ({
+            old_string: code(`OLD_${String(index).padStart(2, "0")}`),
+            new_string: code(`NEW_${String(index).padStart(2, "0")}`),
+            replace_all: false,
+          })),
+        },
+        tool_response: { filePath: "notes.txt", structuredPatch: [] },
+      });
+      const observed = observations.at(-1)!;
+      const call = observed.call;
+      assert.ok(call, `call edge retained for ${size}-character code`);
+      const detail = call.detail ?? "";
+      assert.equal(observed.incomplete, true);
+      for (const label of ["OLD_00", `OLD_${count - 1}`, "NEW_00", `NEW_${count - 1}`]) {
+        assert.ok(detail.includes(label), `${label} survives for ${size}-character code`);
+      }
+      assert.equal(detail.match(new RegExp(`of ${count} omitted`, "g"))?.length, 1, `one original-range marker for ${size}-character code`);
+      assert.equal(detail.includes("OLD_10"), false, "the omitted middle is not retained");
+      assert.deepEqual(call.candidatePaths, ["notes.txt"]);
+    }
+
+    for (const toolName of ["Glob", "Grep"] as const) {
+      await post({
+        tool_use_id: `toolu_${toolName.toLowerCase()}_wide`, tool_name: toolName,
+        tool_input: toolName === "Glob"
+          ? { pattern: "*.ts", path: "/workspace" }
+          : { pattern: "needle", path: "/workspace", output_mode: "files_with_matches" },
+        tool_response: {
+          filenames: Array.from({ length: 25 }, (_, index) => `file-${String(index).padStart(2, "0")}${"f".repeat(5_000)}`),
+          numFiles: 25, totalMatches: 25, countIsComplete: false,
+        },
+      });
+      const observed = observations.at(-1)!;
+      const detail = observed.result?.detail ?? "";
+      assert.equal(observed.incomplete, true, toolName);
+      assert.match(detail, /file-00/, toolName);
+      assert.match(detail, /file-24/, toolName);
+      assert.match(detail, /entries \d+-\d+ of 25 omitted/, toolName);
+      assert.equal(detail.match(/entries \d+-\d+ of 25 omitted/g)?.length, 1, toolName);
+      assert.equal(detail.includes("file-10"), false, toolName);
+      assert.deepEqual(observed.result?.candidatePaths, [], toolName);
+      assert.equal(JSON.stringify(observed.result?.candidatePaths).includes("truncated"), false, toolName);
+    }
+  } finally {
+    registration.release();
+  }
+});
+
+test("#1260 focused hosted child write uses envelope scope without root authority", async () => {
+  const broker = await makeBroker();
+  const recorded = recordingReview();
+  const observations: NativeReviewToolObservation[] = [];
+  const registration = broker.registerNativeReviewSource(INSTANCE_REVIEW, "claude", {
+    ...recorded.handlers,
+    onToolObservation: (observation) => { observations.push(observation); },
+  });
+  const makeLane = () => {
+    const state = createState();
+    beginAgentRun(state);
+    setReviewWindowCheckpointBaseline(state, { kind: "tool", cwd: process.cwd(), capturedAt: "2026-01-01T00:00:00.000Z" });
+    const window = state.reviewWindow!;
+    const lane = new NativeReviewObservations(process.cwd());
+    lane.openPrompt(lane.cut("UserPromptSubmit", "prompt_One-2"), window);
+    return { window, lane };
+  };
+  try {
+    const post = async (input: Record<string, unknown>): Promise<void> => {
+      const { outcome } = await runRelay(registration.bootstrap, "PostToolUse", relayStdin({ ...CLAUDE_BASH_POST, ...input }));
+      assert.deepEqual(outcome, { status: "observation-acknowledged" });
+    };
+    const write = {
+      tool_use_id: "same", tool_name: "Write",
+      tool_input: { file_path: "notes.txt", content: "child and root write" },
+      tool_response: { type: "update", filePath: "notes.txt", oldString: "a", newString: "b", structuredPatch: [] },
+    };
+    await post({ ...write, agent_id: "child-A", turn_id: "prompt_One-2" });
+    await post(write);
+    assert.equal(observations.length, 2);
+    const child = observations[0]!;
+    const root = observations[1]!;
+    assert.equal(child.childAgentId, "child-A");
+    assert.equal(root.childAgentId, undefined);
+    assert.equal(child.toolId, root.toolId);
+    for (const observation of [child, root]) {
+      assert.equal(Object.hasOwn(observation.call ?? {}, "childAgentId"), false);
+      assert.equal(Object.hasOwn(observation.result ?? {}, "childAgentId"), false);
+    }
+
+    const childOnly = makeLane();
+    childOnly.lane.note(childOnly.window, child, false);
+    const childCut = childOnly.lane.cut("Stop", "prompt_One-2");
+    assert.deepEqual([
+      childOnly.lane.hasMutationAttempt(childCut, childOnly.window),
+      childOnly.lane.hasReviewablePair(childCut, childOnly.window),
+    ], [false, false]);
+    childOnly.lane.prepare(childCut, childOnly.window, childOnly.lane.matchesStop(childCut, childOnly.window))();
+
+    const both = makeLane();
+    both.lane.note(both.window, child, false);
+    both.lane.note(both.window, root, false);
+    const records = (both.lane.snapshot(both.window) as any).interval.tools as Array<{
+      id: string; reviewable?: true; mutationCall?: true;
+    }>;
+    assert.equal(records.find(({ id }) => id === `child-A\0same`)?.reviewable, undefined);
+    assert.equal(records.find(({ id }) => id === `child-A\0same`)?.mutationCall, undefined);
+    assert.equal(records.find(({ id }) => id === "same")?.reviewable, true);
+    const bothCut = both.lane.cut("Stop", "prompt_One-2");
+    assert.deepEqual([
+      both.lane.hasMutationAttempt(bothCut, both.window),
+      both.lane.hasReviewablePair(bothCut, both.window),
+    ], [true, true], "the root write retains its native eligibility");
+    both.lane.prepare(bothCut, both.window, both.lane.matchesStop(bothCut, both.window))();
   } finally {
     registration.release();
   }

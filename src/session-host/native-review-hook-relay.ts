@@ -724,13 +724,23 @@ function selectFields(
 }
 
 const fieldObject = (fields: ToolFields): FieldSelector => (value, lost, onClip) => selectFields(fields, value, lost, onClip);
-const fieldList = (item: FieldSelector): FieldSelector => (value, lost, onClip) => {
+const fieldList = (item: FieldSelector, keep?: number): FieldSelector => (value, lost, onClip) => {
   if (!Array.isArray(value)) { lost(); return undefined; }
-  if (value.length > 20) lost();
-  return value.slice(0, 20).flatMap((entry) => {
-    const retained = item(entry, lost, onClip);
-    return retained === undefined ? [] : [retained];
-  });
+  const retained: unknown[] = [];
+  // Keep a slot for one explicit omitted-range marker so the tail survives
+  // instead of being silently discarded by the old head-only projection.
+  const limit = keep ?? (value.length > 20 ? 18 : 20);
+  for (const position of retainedPositions(value.length, limit)) {
+    if (typeof position === "string") {
+      lost();
+      onClip?.();
+      retained.push(position);
+      continue;
+    }
+    const selected = item(value[position], lost, onClip);
+    if (selected !== undefined) retained.push(selected);
+  }
+  return retained;
 };
 
 const editFields = { old_string: fileInputText, new_string: fileInputText, replace_all: fieldBoolean };
@@ -1212,14 +1222,11 @@ function projectClaudeToolObservation(
   // stays absent, so a same-turn response still withholds a possible
   // prior-exchange tail instead of treating an identity as an established start.
   type Edge = NativeReviewToolObservation["result"];
-  const identityResult = claudeReviewIdentityEvidence(toolName, toolId, outcome, childAgentId);
-  const edges = (call: Edge, result: Edge) => {
-    const scoped = (edge: Edge): Edge => childAgentId === undefined || edge === undefined ? edge : { ...edge, childAgentId };
-    return {
-      ...(call !== undefined ? { call: scoped(call) } : {}),
-      result: scoped(result ?? identityResult),
-    };
-  };
+  const identityResult = claudeReviewIdentityEvidence(toolName, toolId, outcome);
+  const edges = (call: Edge, result: Edge) => ({
+    ...(call !== undefined ? { call } : {}),
+    result: result ?? identityResult,
+  });
   const managed = parseClaudeReviewManagedToolName(toolName);
   const delegated = (toolName === "Agent" || toolName === "Task") && managed === undefined;
   const thirdPartyMcp = toolName.startsWith("mcp__") && managed === undefined;
@@ -1297,14 +1304,34 @@ function projectClaudeToolObservation(
   const fields = toolFields[toolName];
 
   let clippedInput = false;
+  let clippedOutput = false;
   let toolInput = selectFields(fields.input, value.tool_input, lost, () => { clippedInput = true; });
   const shell = isNativeHookShellLaunchTool(toolName);
+  if (toolName === "MultiEdit" && toolInput && !clippedInput
+    && JSON.stringify(redactSensitiveValue(toolInput), null, 2).length > MAX_OBSERVED_CONTENT_CHARS) {
+    clippedInput = true;
+    lost();
+  }
   if (clippedInput && !shell && toolInput) {
     const pathKey = toolName === "NotebookEdit" ? "notebook_path" : "file_path";
     const { [pathKey]: path, ...body } = toolInput;
     const identity = path === undefined ? {} : { [pathKey]: path };
     const room = MAX_OBSERVED_CONTENT_CHARS - JSON.stringify(identity, null, 2).length;
-    const bounded = boundedStructuredDetail(redactSensitiveValue(body), Math.max(1_000, room));
+    const bound = (candidate: Record<string, unknown>): unknown =>
+      boundedStructuredDetail(redactSensitiveValue(candidate), Math.max(1_000, room));
+    let bounded = bound(body);
+    const rawEdits = isRecord(value.tool_input) ? value.tool_input.edits : undefined;
+    if (toolName === "MultiEdit" && Array.isArray(rawEdits)) {
+      // Even fewer than twenty large edits can exhaust the detail budget even after each
+      // string is clipped. Reselect from the original list with fewer entries
+      // so the marker still describes the full list and both ends survive.
+      for (const keep of [12, 8, 4, 2]) {
+        if (isRecord(bounded)) break;
+        if (rawEdits.length <= keep) continue;
+        const edits = fieldList(fieldObject(editFields), keep)(rawEdits, lost);
+        bounded = bound({ ...body, edits });
+      }
+    }
     if (isRecord(bounded)) {
       toolInput = { ...identity, ...bounded };
       clippedInput = false; // Only the body was shortened; the path is exact.
@@ -1328,7 +1355,8 @@ function projectClaudeToolObservation(
     // discriminator must not turn an opaque string into reviewable content.
     lost();
   } else if (fields.output) {
-    const selected = selectFields(fields.output, response, lost);
+    const selected = selectFields(fields.output, response, lost, toolName === "Glob" || toolName === "Grep"
+      ? () => { clippedOutput = true; } : undefined);
     // An empty patch can also mean the provider omitted the diff. Compare
     // returned text before redaction, without forwarding the old file.
     if (toolName === "Write" && selected?.type === "update" && typeof selected.content === "string"
@@ -1348,6 +1376,14 @@ function projectClaudeToolObservation(
     if (isRecord(response) && (response.truncated === true || response.countIsComplete === false)) lost();
   }
 
+  if (clippedOutput && isRecord(result)) {
+    // A wide result list has its own omitted-range marker. Bound the already
+    // selected object after redaction so the shared projector cannot spend its
+    // remaining budget on the head and discard the marker and tail.
+    const bounded = boundedStructuredDetail(redactSensitiveValue(result), MAX_OBSERVED_CONTENT_CHARS, lost);
+    if (isRecord(bounded)) result = bounded;
+    else lost();
+  }
   const call = toolInput === undefined ? undefined : projectStart(toolInput);
   if (clippedInput && call) {
     // A clipped input is display evidence only. In particular, do not let
@@ -1432,7 +1468,7 @@ async function runClaudeToolObservation(
     const toolName = (call ?? result)?.toolName;
     const identityResult = toolName === undefined ? undefined
       : claudeReviewIdentityEvidence(
-        toolName, identity.toolId, event === "PostToolUseFailure" || result?.isError, identity.childAgentId,
+        toolName, identity.toolId, event === "PostToolUseFailure" || result?.isError,
       );
     // Encoding alone only checks the unauthenticated shape. Verify the exact
     // candidate with the broker's redacting decoder too, so an edge that the

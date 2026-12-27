@@ -2969,6 +2969,11 @@
       "reason": "Exercise native session intake append, interrupted writes and checkpoint recovery on Windows.",
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
+    "tests/session-host-native-review-managed-evidence.test.ts": {
+      "triage": "a",
+      "reason": "Exercise child scope through the native hook wire and managed restriction on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/session-host-native-review-observations.test.ts": {
       "triage": "a",
       "reason": "Native observation replay, restoration and child attribution must preserve the same boundaries on Windows.",

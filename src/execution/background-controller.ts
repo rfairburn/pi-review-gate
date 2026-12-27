@@ -61,7 +61,7 @@ import {
 import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import { inPlaceWorkerCanResume } from "./inplace/coordinator";
-import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, restoreRecoveryRoute, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
+import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
 import { createReattachmentBundle, operationOwnershipStatus, operationRecordPath, readOperationRecord } from "./operation-record";
 import { resolveArtifactRoot } from "./evidence/sources";
@@ -4194,11 +4194,26 @@ export class BackgroundExecutionController {
       // A recorded bundle is not proof that restore's refusal was repaired.
       // Reuse the canonical recovery checks before acknowledging this command.
       await this.recoverTaskAssociation(group, task, input.bundle, {
-        verifyContinuationAdmission: true, ...continuationRecoveryFence(effectGuard),
+        verifyContinuationAdmission: true, checkEvidence: true, ...continuationRecoveryFence(effectGuard),
       });
     } else if (group.kind === "execute" && (!task.bundle || input.bundle
       || (!isArchivableTaskState(task.state) && task.result?.taskResults[0]?.acceptedCommitSha))) {
-      await this.recoverTaskAssociation(group, task, input.bundle, continuationRecoveryFence(effectGuard));
+      await this.recoverTaskAssociation(group, task, input.bundle, {
+        checkEvidence: true, ...continuationRecoveryFence(effectGuard),
+      });
+    } else if (group.kind === "execute" && task.bundle && task.waveRoot
+      && !task.commands.some(command => command.instructionId === input.instructionId)) {
+      // Inspect may already have backfilled the bundle after a retry crash.
+      // If the wave itself is unavailable, leave the existing missing-wave
+      // handling intact: we have no evidence policy to verify here.
+      const inspection = await inspectOperation(task.bundle).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (inspection) {
+        await verifyContinuationEvidence(inspection.record, await readOperationTask(inspection.record.artifactDir));
+        if (inspection.checkpointVerification.status === "verified") await readVerifiedAcceptedResult(inspection);
+      }
     }
     // No await between this recheck and command/queue mutation. Recovery may
     // have yielded to shutdown, detach, or another lifecycle state transition.
@@ -4273,7 +4288,7 @@ export class BackgroundExecutionController {
     }
     this.assertInPlaceTaskGates(group, task);
     await this.recoverTaskAssociation(group, task, input.bundle, {
-      inPlace: true,
+      inPlace: true, checkEvidence: true,
       ...(task.restoreRecoveryUnverified === true ? { verifyContinuationAdmission: true } : {}),
       ...continuationRecoveryFence(effectGuard),
     });
@@ -4405,6 +4420,8 @@ export class BackgroundExecutionController {
       requireVerifiedRestartCheckpoint?: boolean;
       /** Re-verify full dispatch eligibility for a manual Continue after a restore refusal. */
       verifyContinuationAdmission?: boolean;
+      /** Manual Continue must not attach a bundle before checking required observations. */
+      checkEvidence?: boolean;
       /** #682: caller admission check, run immediately before the first task update. */
       beforeUpdate?: () => void;
     },
@@ -4472,8 +4489,8 @@ export class BackgroundExecutionController {
       && options?.tolerateUnverifiedCheckpoint !== true) {
       throw new Error(`Recovery checkpoint is not verified: ${inspection.checkpointVerification.error ?? inspection.checkpointVerification.status}`);
     }
-    const accepted = verifiedCheckpoint
-      ? await readVerifiedAcceptedResult(inspection) : undefined;
+    const savedResult = verifiedCheckpoint ? await readVerifiedAcceptedResult(inspection) : undefined;
+    const accepted = savedResult === "outdated" ? undefined : savedResult;
     // #781: a verified checkpoint and a dead writer are not the whole question.
     // The canonical inspection can still refuse an automatic continuation for the
     // recorded operation state — a `failed_critical` record, or a legacy active
@@ -4492,7 +4509,8 @@ export class BackgroundExecutionController {
     // is never asked.
     const dispatchEligible = task.state === "queued"
       || (task.state === "stopped_for_application_exit"
-        && !task.result?.taskResults[0]?.acceptedCommitSha && !accepted?.acceptedCommitSha);
+        && (savedResult === "outdated" || !task.result?.taskResults[0]?.acceptedCommitSha) && !accepted?.acceptedCommitSha);
+    let durableTask: Awaited<ReturnType<typeof readOperationTask>> | undefined;
     if (options?.verifyContinuationAdmission === true || (dispatchEligible
       && (options?.requireVerifiedRestartCheckpoint === true || options?.inPlace === true))) {
       // The canonical continuation refusal is strict-only: an admitted in-place
@@ -4514,12 +4532,15 @@ export class BackgroundExecutionController {
       // truncates its detail, and a bare filesystem code would not say what
       // could not be read.
       try {
-        await readOperationTask(inspection.record.artifactDir);
+        durableTask = await readOperationTask(inspection.record.artifactDir);
       } catch (error) {
         throw new Error(
           `Canonical recovery cannot read this operation's durable task.json metadata: ${messageOf(error)}`,
         );
       }
+    }
+    if (options?.checkEvidence) {
+      await verifyContinuationEvidence(inspection.record, durableTask ?? await readOperationTask(inspection.record.artifactDir));
     }
     if (this.detachEpoch !== epoch || this.detaching > 0) throw new Error("Controller detached during recovery verification.");
     options?.beforeUpdate?.();
@@ -4530,6 +4551,9 @@ export class BackgroundExecutionController {
     if (verifiedCheckpoint || options?.tolerateUnverifiedCheckpoint !== true) {
       task.bundle = { ...inspection.bundle };
     }
+    // ForceMerge uses the cached result to attribute review. Never carry a
+    // previous turn's pass over to a newer, still-unreviewed checkpoint.
+    if (savedResult === "outdated") delete task.result;
     if (accepted && (!task.result || task.result.taskResults[0]?.acceptedCommitSha !== accepted.acceptedCommitSha)) {
       task.result = {
         waveId: inspection.bundle.waveId, waveRoot: ownedRoot, sourceRoot: inspection.manifest.sourceRoot,
@@ -4662,7 +4686,7 @@ export class BackgroundExecutionController {
         if (this.runtimes.has(target.task.taskId) || isActiveTaskState(target.task.state)
           || this.pendingForceMerges.has(target.task.taskId)) throw new Error("Recovery task still has a live or queued writer.");
         if (deferUnverifiedRestoreRecovery && target.task.restoreRecoveryUnverified === true) return target;
-        await this.recoverTaskAssociation(target.group, target.task, bundle);
+        await this.recoverTaskAssociation(target.group, target.task, bundle, { checkEvidence: !restoring });
         await this.save(target.group);
         return target;
       }
@@ -4682,7 +4706,7 @@ export class BackgroundExecutionController {
         const archived = await this.loadArchivedTask(group, taskId);
         if (!archived) throw error;
         const existing = group.tasks.find((candidate) => candidate.taskId === taskId);
-        if (bundle) await this.recoverTaskAssociation(group, existing ?? archived, bundle);
+        if (bundle) await this.recoverTaskAssociation(group, existing ?? archived, bundle, { checkEvidence: !restoring });
         if (existing) return { group, task: existing };
         return { group, task: archived, archiveOnly: true };
       }
@@ -4706,6 +4730,9 @@ export class BackgroundExecutionController {
       }
       const definition = inspection.manifest.task?.task;
       if (!definition) throw new Error("Recovery bundle has no durable task definition and cannot be adopted automatically.");
+      if (!restoring && definition.backgroundKind !== "research") {
+        await verifyContinuationEvidence(inspection.record, await readOperationTask(inspection.record.artifactDir));
+      }
       let group: BackgroundExecutionGroup;
       if (executionId) {
         group = this.resolveGroup(executionId);

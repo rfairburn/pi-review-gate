@@ -1326,7 +1326,11 @@ async function hasProtectedOperation(waveRoot: string, waveLanded: boolean): Pro
     }
     // A verified recovery checkpoint is the only durable copy of unlanded
     // executor work. Never let ordinary TTL pruning remove it.
-    if (!waveLanded && value.checkpoint && typeof value.checkpoint === "object") return true;
+    // A follow-up can be completed (review settled) but not yet landed.
+    // The wave's landing status still describes the preceding turn then.
+    const pendingFollowUp = value.state !== "landed" && Array.isArray(value.instructions)
+      && value.instructions.some(instruction => instruction?.action === "continue");
+    if ((!waveLanded || pendingFollowUp) && value.checkpoint && typeof value.checkpoint === "object") return true;
   }
   return false;
 }

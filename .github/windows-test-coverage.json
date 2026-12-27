@@ -950,21 +950,23 @@
             "^a legacy operation adopted by restore is reported once, and one adopted by Continue is not$",
             "^restore after a crash during a follow-up names Continue, not the earlier accepted checkpoint$",
             "^restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint$",
-            "^a crash in the first turn with evidence fallback On names salvage, which lands the interrupted edit$",
             "^a crash in the first turn with evidence fallback Off names in-place continuation, which finishes the work$",
             "^restore with a follow-up queued behind a landed first result names Continue$",
             "^a crash in a first turn that switched branches names salvage, which lands the interrupted edit$",
-            "^a crash in the first turn after a retry names salvage, not the retry checkpoint$",
             "^a crash in the first turn of an in-place task names a replacement, which finishes the work$",
-            "^a crash while a follow-up to landed work runs names salvage, which keeps the interrupted edit$",
-            "^a crash while a follow-up to a run without changes is reviewed names salvage, which lands the edit$",
-            "^restore after an interrupted landing of a follow-up says to copy its files before Continue$",
+            "^restore after an interrupted landing of a follow-up names Continue, which recovers the landing$",
+            "^a crash in the first turn with evidence fallback On refuses in-place continuation, then salvages the interrupted edit$",
+            "^a crash in the first turn after a retry refuses strict continuation, then salvages$",
+            "^a crash between accepting and landing a follow-up preserves both edits on Continue$",
+            "^a crash mid-follow-up names Continue and lands second plus other.txt after a fresh review$",
+            "^a crash while a follow-up to no-changes work is reviewed names Continue and recovers$",
+            "^a crash while a follow-up is reviewed names Continue and runs a fresh review without skipping second$",
+            "^a forged older acceptance refuses Continue and ForceMerge before mutation, then recovers$",
             "^restore after a crash between accepting and landing a follow-up names ForceMerge, which lands it$",
             "^restore with a follow-up queued behind an unlanded accepted one names ForceMerge first$",
             "^a crash that a first-turn worker outlives says to wait, then names salvage, which lands the edit$",
             "^a crash that a worker outlives during a reviewed follow-up also names the folder that holds the edit$",
             "^a crash that a follow-up worker outlives says to wait, then names salvage, which keeps the edit$",
-            "^a crash while a follow-up is reviewed names the retained files, not a refused command$",
             "^restore after an interrupted landing names Continue, which recovers the landing and finishes$",
             "^restore after an interrupted landing with a forged manifest names no command that would be refused$"
           ]
@@ -4456,7 +4458,8 @@
             "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$",
             "^discoverWaveSource \\u2014 committed repo$",
             "^capture \\u2014 executable mode is preserved$",
-            "^capture \\u2014 unsupported entry type fails explicitly for a real directory at an index blob path$"
+            "^capture \\u2014 unsupported entry type fails explicitly for a real directory at an index blob path$",
+            "^wave artifact GC removes expired successes but preserves recovery roots$"
           ]
         },
         {

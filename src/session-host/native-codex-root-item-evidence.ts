@@ -78,9 +78,8 @@
  *   fences that protect the root's evidence.
  * - Following an agent adds no authority. Its Stop cuts nothing and its terminal
  *   retires only its own turn. The root's terminal ends all of it.
- * - Its writes start no review. Both sides are delivered with their content, but
- *   a write carries no candidate path and the unclassified marker, which the
- *   shared write check ignores.
+ * - A recognized agent write counts toward the root's review, including after
+ *   a pass. A launch or wait alone is not a write.
  * - Frames that arrive before the spawn completes prove nothing and are refused.
  *
  * ## Two different endings: Stop cuts material, a terminal retires the turn

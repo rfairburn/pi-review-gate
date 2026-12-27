@@ -4324,7 +4324,7 @@ test("#1260 focused hosted projections retain bounded child and MCP evidence", a
   }
 });
 
-test("#1260 focused hosted child write uses envelope scope without root authority", async () => {
+test("#1260 focused hosted Claude child write qualifies for parent review with separate identity", async () => {
   const broker = await makeBroker();
   const recorded = recordingReview();
   const observations: NativeReviewToolObservation[] = [];
@@ -4370,7 +4370,8 @@ test("#1260 focused hosted child write uses envelope scope without root authorit
     assert.deepEqual([
       childOnly.lane.hasMutationAttempt(childCut, childOnly.window),
       childOnly.lane.hasReviewablePair(childCut, childOnly.window),
-    ], [false, false]);
+      childOnly.lane.hasQualifyingPassWrite(childCut, childOnly.window),
+    ], [true, true, true]);
     childOnly.lane.prepare(childCut, childOnly.window, childOnly.lane.matchesStop(childCut, childOnly.window))();
 
     const both = makeLane();
@@ -4379,8 +4380,8 @@ test("#1260 focused hosted child write uses envelope scope without root authorit
     const records = (both.lane.snapshot(both.window) as any).interval.tools as Array<{
       id: string; reviewable?: true; mutationCall?: true;
     }>;
-    assert.equal(records.find(({ id }) => id === `child-A\0same`)?.reviewable, undefined);
-    assert.equal(records.find(({ id }) => id === `child-A\0same`)?.mutationCall, undefined);
+    assert.equal(records.find(({ id }) => id === `child-A\0same`)?.reviewable, true);
+    assert.equal(records.find(({ id }) => id === `child-A\0same`)?.mutationCall, true);
     assert.equal(records.find(({ id }) => id === "same")?.reviewable, true);
     const bothCut = both.lane.cut("Stop", "prompt_One-2");
     assert.deepEqual([

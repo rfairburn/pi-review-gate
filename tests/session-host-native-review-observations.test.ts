@@ -336,20 +336,30 @@ test("#1260: an edge-free child fallback does not consume a root call with the s
   assert.match(rejected.notes.join("\n"), /unmatched or closed boundary/);
 });
 
-test("#1260: a hosted child write is retained without independently arming review", () => {
+test("#1260: a hosted child write survives restart and qualifies for its parent's review", () => {
   const host = new Host();
   host.prompt("a");
   host.note(byChild("child-1", write("a", "same")));
   host.restart();
   const { events, facts } = host.stop("a", "complete");
   assert.deepEqual(events, [call("same", 1), result("same", 1)]);
-  assert.deepEqual([facts.pair, facts.mutation, facts.passWrite, facts.pending], [false, false, false, false]);
+  assert.deepEqual([facts.pair, facts.mutation, facts.passWrite, facts.pending], [true, true, true, true]);
   const stored = host.window.evidence.events;
   assert.equal(stored.length, 2);
   assert.ok(stored.every((event) => event.childAgentId === "child-1"));
-  assert.deepEqual(stored[0]!.candidatePaths, []);
-  assert.ok(stored[0]!.riskSignals.includes("hosted_extension_tool_effects_unclassified"));
+  assert.deepEqual(stored[0]!.candidatePaths, ["index.ts"]);
   assert.match(stored[0]!.detail ?? "", /index\.ts/);
+
+  host.note(byChild("child-1", write("a", "same")));
+  host.note(byChild("child-1", write("a", "identical", "both", true)));
+  const noop = host.stop("a", "complete", true);
+  assert.equal(noop.facts.pair, true);
+  assert.equal(noop.facts.passWrite, false, "neither a replay nor a proved identical rewrite rearms a pass");
+
+  host.note(byChild("child-1", write("a", "unfinished", "call")));
+  const partial = host.stop("a", "complete", true);
+  assert.equal(partial.facts.pair, false);
+  assert.equal(partial.facts.passWrite, true, "a fresh recognized child write with an unknown outcome still counts");
 });
 
 // ---------------------------------------------------------------------------

@@ -1378,23 +1378,16 @@ export class NativeReviewObservations {
     const pending = this.intakeFor(window, interval.exchange);
     const append = (fragment: ObservationFragment | undefined, phase: Fragment["phase"], bit: number): Fragment | undefined => {
       if (fragment === undefined || (tool.phases & bit)) return undefined;
-      const admitted = copyFragment({ ...fragment, childAgentId: child }, phase);
-      if (admitted === undefined) {
+      // Scope the performer separately for pairing, but classify a proven
+      // native child's work in the same review as the parent’s own calls.
+      const copy = copyFragment({ ...fragment, childAgentId: child }, phase);
+      if (copy === undefined) {
         tool.disqualified = true;
         interval.incomplete = true;
         delta.disqualified = true;
         delta.incomplete = true;
         return undefined;
       }
-      // Only the hosted lane neutralizes child writes. Keep the attributed
-      // detail, but never use it to arm root review or read candidate files.
-      const copy = child !== undefined && isReviewableToolObservation(admitted)
-        ? {
-            ...admitted,
-            candidatePaths: [],
-            riskSignals: [...admitted.riskSignals, "hosted_extension_tool_effects_unclassified"],
-          }
-        : admitted;
       // Do not admit a result in a response if its purported start was invalid.
       if (interval.response && bit === RESULT && !(tool.phases & CALL)) {
         interval.incomplete = true;
@@ -1431,7 +1424,7 @@ export class NativeReviewObservations {
     const result = append(observation.result, "tool_result", RESULT);
     // Only one complete observation carrying both admitted edges can prove a
     // no-op; a partial, lost, or separately delivered edge stays indeterminate.
-    if (child === undefined && call !== undefined && result !== undefined && observation.incomplete !== true && provesNoEffect(call, result)) {
+    if (call !== undefined && result !== undefined && observation.incomplete !== true && provesNoEffect(call, result)) {
       tool.unchanged = true;
       delta.unchanged = true;
     }

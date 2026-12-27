@@ -424,9 +424,12 @@ A native Claude Code or Codex child can have its own tool observations. When
 the provider establishes that relationship, the child’s calls carry a separate
 identity. The parent’s assignment, the launch, and the returned result are
 different evidence: a successful launch says nothing about whether the child
-completed its task. In hosted primary sessions those child calls do not
-independently trigger a review. A workspace change can still qualify under
-the workspace method. A Review Gate subtask that received its own review is not
+completed its task. In hosted primary sessions, a recognized write by an
+attributed native child counts toward the parent’s review under either
+evidence method, even if the parent only reads the result. The same rule
+applies after a pass: a fresh child edit can require another review, but a
+launch, a read, or a proved in-workspace no-op cannot. The parent’s `Stop`
+still owns the review. A Review Gate subtask that received its own review is not
 reviewed again by replaying its internal calls. For example, the hosted Claude
 Code hook retains the assignment and handles for a managed `SubtasksStart`
 call and a status summary, not a second copy of the worker transcript. It

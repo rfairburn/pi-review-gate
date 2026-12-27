@@ -4913,7 +4913,7 @@ function childWrites(suffix = ""): NativeCodexTuiRelayRootEdgeNotice[] {
   ];
 }
 
-test("#1260: an agent's write keeps its call and result and starts no review", () => {
+test("#1260: a proven agent's write keeps its call, result and write classification", () => {
   const h = harness(undefined, { project: projectObservedToolEvidence });
   h.edge(spawn([CHILD]));
   for (const notice of childWrites()) h.edge(notice);
@@ -4925,6 +4925,7 @@ test("#1260: an agent's write keeps its call and result and starts no review", (
   for (const observation of writes) {
     const event = observation.call ?? observation.result;
     assert.ok(event !== undefined);
+    if (observation.call) assert.equal(isReviewableToolObservation(observation.call), true);
     assert.equal(Object.hasOwn(observation.call ?? {}, "childAgentId"), false);
     assert.equal(Object.hasOwn(observation.result ?? {}, "childAgentId"), false);
   }
@@ -4971,8 +4972,10 @@ test("#1260: the review lane keeps an agent's writes in a turn and in its same-t
     const exchange = window.activeExchange!.sequence;
     const events = window.evidence.events.filter((event) => event.exchangeSequence === exchange && event.childAgentId === CHILD)
       .map((event) => {
-        assert.equal(isReviewableToolObservation(event), false);
-        assert.deepEqual(event.candidatePaths, []);
+        if (event.phase === "tool_call") {
+          assert.equal(isReviewableToolObservation(event), true);
+          assert.deepEqual(event.candidatePaths, [event.observationId?.startsWith("edit") ? "/work/a.txt" : "/work/b.txt"]);
+        }
         return [event.phase, event.observationId];
       });
     completeActiveExchange(window, { workspaceChanges: [], sideEffectChanges: [], workspacePatch: "", sideEffectPatch: "" });
@@ -4985,9 +4988,9 @@ test("#1260: the review lane keeps an agent's writes in a turn and in its same-t
   const both = (id: string) => [["tool_call", id], ["tool_result", id]];
 
   feed([spawn([CHILD]), ...childWrites()]);
-  assert.deepEqual(stop(false), { mutation: false, events: [...both("edit"), ...both("touch")] });
+  assert.deepEqual(stop(false), { mutation: true, events: [...both("edit"), ...both("touch")] });
   feed(childWrites("-fix"));
-  assert.deepEqual(stop(true), { mutation: false, events: [...both("edit-fix"), ...both("touch-fix")] },
+  assert.deepEqual(stop(true), { mutation: true, events: [...both("edit-fix"), ...both("touch-fix")] },
     "the correction's writes reach its reviewer");
 });
 

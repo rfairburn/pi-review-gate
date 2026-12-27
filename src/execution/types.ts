@@ -36,6 +36,8 @@ export interface ExecutorToolObservation {
   isError?: boolean;
   /** The adapter withheld the payload; record only canonical identity/outcome evidence. */
   identityOnly?: true;
+  /** Buffered for attribution or turn confirmation; delivery cannot prove a pre-operation boundary. */
+  delayed?: true;
   /** Adapter-local tool-use id when its stream supplies one. */
   observationId?: string;
   /** Native subagent responsible for this operation, not a managed task. */

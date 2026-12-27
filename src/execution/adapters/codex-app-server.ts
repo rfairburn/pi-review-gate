@@ -62,13 +62,6 @@ interface ItemState {
   readonly stage: "start" | "end";
 }
 
-// Only an individual oversized text value is bounded. Operation counts and
-// JSON collections are not capped here: dropping them would lose operations or
-// their diagnostic tails. The transport/evidence layers own their storage
-// bounds, while this projector preserves every projected entry.
-const MAX_PROJECTED_STRING_CHARS = 50_000;
-const PROJECTED_STRING_EDGE_CHARS = 20_000;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -82,21 +75,10 @@ function normalized(value: string): string {
   return value.toLowerCase().replace(/[_-]/g, "");
 }
 
-/** Redact first, then retain both diagnostic ends of an oversized text value. */
-function projectedString(value: string): string {
-  const redacted = redactSensitiveText(value);
-  if (redacted.length <= MAX_PROJECTED_STRING_CHARS) return redacted;
-  const omitted = redacted.length - PROJECTED_STRING_EDGE_CHARS * 2;
-  return `${redacted.slice(0, PROJECTED_STRING_EDGE_CHARS)}\n`
-    + `[... omitted ${omitted} characters from the middle; head and tail retained ...]\n`
-    + redacted.slice(-PROJECTED_STRING_EDGE_CHARS);
-}
-
-/** Mask typed media and data URLs before any string clipping. A property
- * named `data` alone is not evidence of media (e.g. a JSON query result). */
+/** Mask typed media and data URLs before redaction. Let the shared recorder
+ * budget the complete item once so gap lengths describe the original text. */
 function safeJson(value: unknown): unknown {
-  const projected = omitEvidenceMedia(value);
-  return typeof projected === "string" ? projectedString(projected) : redactSensitiveValue(projected);
+  return redactSensitiveValue(omitEvidenceMedia(value));
 }
 
 function safeText(value: unknown): string | undefined {
@@ -660,7 +642,7 @@ export class CodexAppServerOperationProjector {
         this.#retiredRootTurns.add(entry.retireTurnId);
         continue;
       }
-      observations.push(...this.#process(entry));
+      for (const event of this.#process(entry)) observations.push({ ...event, delayed: true });
     }
     return observations;
   }

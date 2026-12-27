@@ -931,6 +931,23 @@
         }
       ]
     },
+    "tests/inplace-snapshot-noop.test.ts": {
+      "triage": "a",
+      "reason": "The foreground Claude child fixtures use an injected SDK and an owned Node reviewer to test both InPlace evidence methods.",
+      "nativeCases": [
+        "InPlace Tools only reviews a delayed foreground Claude child write after a pass",
+        "InPlace snapshot reviews a delayed foreground Claude child write after a pass"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^InPlace Tools only reviews a delayed foreground Claude child write after a pass$",
+            "^InPlace snapshot reviews a delayed foreground Claude child write after a pass$"
+          ]
+        }
+      ]
+    },
     "tests/in-place-continuation.test.ts": {
       "triage": "a",
       "reason": "The run-as-binary executor runs through the host Node executable, and on an unprivileged Windows host turn 1 first pins the disposable wave repository's repo-local core.symlinks=false with git config --local (a repository setting only, never global or system), then stages the escaping /etc/hosts symlink natively as a genuine mode 120000 entry (git hash-object -w --stdin of the literal target, git update-index --add --cacheinfo, checked out as Git's regular-file representation by a plain checkout-index), so the product's own later git add . reads the same effective setting, preserves the real staged symlink, and its real candidate-staging validation raises the same refusal natively instead of the fixture faking one. The first case also asserts the repo-local core.symlinks=false pin. Only these three titles are scheduled: the staging-failure/repeated-refusal/landing case, the reviewed-landing case, and the admitted-continuation restore case; the rest of the file stays in the Linux full suite.",

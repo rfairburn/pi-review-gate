@@ -1044,7 +1044,7 @@ function emitClaudeToolObservation(
     return;
   }
   const pending = activity.pending.get(parentToolUseId) ?? [];
-  pending.push(observation);
+  pending.push({ ...observation, delayed: true });
   activity.pending.set(parentToolUseId, pending);
 }
 

@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import * as capture from "../src/capture";
+import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import { normalizeConfig, resolvedExecutorPool } from "../src/config";
 import { readReviewerEvidence } from "./reviewer-evidence";
 import { runInplaceLifecycle, type InPlaceLifecycleInput } from "../src/execution/inplace-worker";
@@ -215,6 +216,62 @@ for (const mode of ["tool", "fallback"] as const) {
     }
   });
 }
+
+async function delayedClaudeChildWrite(t: TestContext, mode: "tool" | "snapshot") {
+  const f = await fixture(t, mode);
+  const file = join(f.workspaceRoot, "SCRIPT");
+  const content = "changed by foreground child after pass\n";
+  const query = {
+    async initializationResult() {},
+    async enqueue() {},
+    async interrupt() { return { still_queued: [] }; },
+    close() {},
+    async *[Symbol.asyncIterator]() {
+      const session_id = "fixture-session";
+      yield { type: "assistant", session_id, message: { content: [
+        { type: "tool_use", id: "launch", name: "Agent", input: { prompt: "Edit SCRIPT" } },
+      ] } };
+      yield { type: "assistant", session_id, parent_tool_use_id: "launch", message: { content: [
+        { type: "tool_use", id: "edit", name: "Write", input: { file_path: file, content } },
+      ] } };
+      await writeFile(file, content);
+      yield { type: "user", session_id, parent_tool_use_id: "launch", message: { content: [
+        { type: "tool_result", tool_use_id: "edit", content: "written", is_error: false },
+      ] } };
+      yield { type: "user", session_id, tool_use_result: { agentId: "child-1" }, message: { content: [
+        { type: "tool_result", tool_use_id: "launch", content: "finished", is_error: false },
+      ] } };
+      yield { type: "result", subtype: "success", result: "completed", session_id };
+    },
+  };
+  const claude = new ClaudeExecutorAdapter(
+    { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
+    { loadSdk: async () => ({ query: ((input: { prompt: AsyncIterable<unknown> }) => {
+      void input.prompt[Symbol.asyncIterator]().next();
+      return query;
+    }) as never }) },
+  );
+  f.setAction(async (request, turn) => {
+    if (turn === 1) await f.observedWrite(request, script);
+    if (turn === 2) {
+      const result = await claude.run({ cwd: request.cwd, artifactDir: request.artifactDir, prompt: request.prompt,
+        turn, onToolObservation: request.onToolObservation });
+      assert.equal(result.text, "completed");
+    }
+  });
+  const result = await runInplaceLifecycle(f.input);
+  assert.equal(result.status, "reviewed", result.error ?? result.status);
+  assert.equal(await readFile(file, "utf8"), content);
+  assert.equal(result.reviewCycles.length, 2, "a late start cannot establish an unchanged file");
+  assert.equal(f.turns, 3, "one idle confirmation after the second pass");
+  const review = readReviewerEvidence(result.reviewCycles[1]!.reviewOutput.invocationDir!);
+  const child = review.events.filter(event => event.childAgentId === "child-1");
+  assert.deepEqual(child.map(event => event.phase), ["tool_call", "tool_result"]);
+  assert.match(child[0]!.detail!, /changed by foreground child after pass/);
+}
+
+test("InPlace Tools only reviews a delayed foreground Claude child write after a pass", async t => delayedClaudeChildWrite(t, "tool"));
+test("InPlace snapshot reviews a delayed foreground Claude child write after a pass", async t => delayedClaudeChildWrite(t, "snapshot"));
 
 test("new in-root SCRIPT plus unknown overflow advances both review revisions and reaches a second tool review", async (t) => {
   const f = await fixture(t, "tool");

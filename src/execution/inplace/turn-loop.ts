@@ -445,7 +445,9 @@ export async function runInplaceTurnLoop(input: {
             // boundary (or at settlement when the result never arrives).
             const key = observationKey(event);
             if (event.stage === "start") {
-              const pre = boundaryObservations(incompleteTargets ? [] : observableIdentities(observedPaths));
+              // A start held for child or turn attribution may arrive after the
+              // edit. Two post-edit snapshots cannot prove a no-op.
+              const pre = boundaryObservations(incompleteTargets || event.delayed ? [] : observableIdentities(observedPaths));
               const starts = observationStarts.get(key) ?? [];
               starts.push({ event: observation, paths: observedPaths, reviewable, pre });
               observationStarts.set(key, starts);

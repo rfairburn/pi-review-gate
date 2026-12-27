@@ -202,6 +202,8 @@ test("Claude executor forwards SDK tool_use and tool_result blocks with their ca
     assert.deepEqual(child.map(event => [event.stage, event.toolName, event.observationId]), [
       ["start", "Read", "tool-1"], ["end", "Read", "tool-1"],
     ]);
+    assert.ok(child.every(event => event.delayed), "unresolved child scope was flushed after the operation");
+    assert.ok(parent.every(event => !event.delayed));
     assert.equal(child[1]?.isError, undefined);
     assert.match(JSON.stringify(child[1]?.result), /block-0.*entries 11-14 of 24 omitted.*block-23/);
   } finally {
@@ -2057,6 +2059,7 @@ test("Codex projector replays items before an ordered retirement marker", () => 
   const observations = projector.confirmRootTurn("root", "turn");
   assert.deepEqual(observations.map((event) => [event.observationId, event.stage]),
     [["cmd-wire", "start"], ["cmd-wire", "end"]]);
+  assert.ok(observations.every(event => event.delayed), "a buffered start cannot establish a prestate");
 });
 
 test("Codex projector retains every sequential operation, collection entry, and diagnostic tail", () => {
@@ -2083,11 +2086,30 @@ test("Codex projector retains every sequential operation, collection entry, and 
 
   const large = `HEAD apiKey=SECRET_VALUE ${"x".repeat(60_000)} TAIL`;
   const sleep = projectCodexSpecialItem({ type: "sleep", durationMs: large, status: "completed" }, "end");
-  const diagnostic = String((sleep?.result as Record<string, unknown>).durationMs);
-  assert.match(diagnostic, /HEAD/);
-  assert.match(diagnostic, /TAIL/);
-  assert.match(diagnostic, /omitted \d+ characters from the middle; head and tail retained/);
-  assert.doesNotMatch(diagnostic, /SECRET_VALUE/, "redaction happens before the head/tail bound");
+  const state = createEvidenceState();
+  const record = (event: ExecutorToolObservation) => recordObservedToolEventEvidence({
+    ...event, state, cwd: process.cwd(), selectedRoot: process.cwd(), adapter: "codex-cli",
+  }).event.detail!;
+  assert.ok(sleep);
+  assert.doesNotMatch(JSON.stringify(sleep), /SECRET_VALUE/, "redaction precedes the recorder's bound");
+  const diagnostic = record(sleep);
+  assert.match(diagnostic, /HEAD.*characters \d+-\d+ of \d+ omitted.*TAIL/s);
+  assert.doesNotMatch(diagnostic, /SECRET_VALUE/);
+
+  const changes = [60_000, 75_000].map((size, index) => ({
+    path: `script-${index}.ts`, kind: { type: "update" }, diff: `HEAD-${index}\n${"x".repeat(size)}\nTAIL-${index}`,
+  }));
+  const completed = projector.observe("item/completed", { threadId: "root", turnId: "turn",
+    item: { id: "two-edits", type: "fileChange", status: "completed", changes } });
+  const result = JSON.parse(record(completed.find(event => event.stage === "end")!));
+  for (const [index, { diff }] of changes.entries()) {
+    const shown = result.changes[index].diff as string;
+    const gap = /\n\[\.\.\. truncated: characters (\d+)-(\d+) of (\d+) omitted \.\.\.\]\n/.exec(shown);
+    assert.ok(gap);
+    assert.equal(Number(gap[3]), diff.length);
+    assert.equal(shown.slice(0, gap.index), diff.slice(0, Number(gap[1]) - 1));
+    assert.equal(shown.slice(gap.index + gap[0].length), diff.slice(Number(gap[2])));
+  }
 });
 
 test("Codex projector attributes only positively associated native children", () => {

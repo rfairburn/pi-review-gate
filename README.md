@@ -47,6 +47,9 @@ told.
   inspect, steer, continue, watch, interrupt, force-merge, mark-clean) in isolated
   worktrees with independent landing, conflict gates, bounded retry, and failover
   ([Delegated execution](docs/delegated-execution.md)).
+- **Worker-to-parent messages** — workers can report findings or ask questions
+  mid-run. Only the parent can relay instructions to other workers
+  ([Worker-to-parent messages](docs/delegated-execution.md#worker-to-parent-messages)).
 - **Native web tools** — `WebSearch` (API-key-free DDGS), `WebFetch` (indexed
   HTML/PDF reading), `BrowserExtract` (single-page rendered fallback), and a
   bounded Pi-native semantic browser (`BrowserOpen`, `BrowserNavigate`,

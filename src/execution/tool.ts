@@ -1,4 +1,4 @@
-import { deferredPiToolsEnabled, externalAgentCatalog, externalAgentSupportsExecution, resolvedWorkerResources, type ReviewGateConfig, type ScheduledTaskReviewOverride } from "../config";
+import { deferredPiToolsEnabled, externalAgentCatalog, externalAgentSupportsExecution, resolvedWorkerResources, workerMessagesEnabled, type ReviewGateConfig, type ScheduledTaskReviewOverride } from "../config";
 import { admittedPiCommandOrUndefined } from "../pi-invocation";
 import { editNativeTextField } from "../native-text-field";
 import type { NativeEditorCustomFactory, NativeEditorFactory } from "../native-editor-bridge";
@@ -207,6 +207,8 @@ interface ExecutionToolManagerInput {
   notify?: (message: string) => void | Promise<void>;
   /** #682: explicit native owner sink for canonical managed events; Pi hosts never pass it. */
   nativeEventSink?: ManagedNativeEventSink;
+  workerMessagesEnabled?: () => boolean;
+  workerMessageDeliveryCurrent?: () => boolean;
   /** #1309: the owning conversation's ids for application-log correlation only. */
   applicationSession?: ApplicationSessionReader;
   onAssociationsChanged?: (associations: ExecutionAssociationsSnapshot) => ParentCheckpointSaveResult | Promise<ParentCheckpointSaveResult>;
@@ -1519,6 +1521,17 @@ export class ExecutionToolManager {
     }
   }
 
+  // A host without a callback cannot deliver an asynchronous capability
+  // notice. Tell the caller in the launch result, beside the task handles.
+  private launchResult(action: "start" | "add" | "continue", inspection: BackgroundInspection): Record<string, unknown> {
+    const unavailable = this.notificationDeliveryUnavailable();
+    const noChannel = unavailable || (this.hostExposedTools !== undefined && !this.input.nativeEventSink);
+    const warning = noChannel && (this.input.workerMessagesEnabled?.() ?? workerMessagesEnabled(this.input.config))
+      ? `SubtasksSend is unavailable for the ${action === "add" ? "newly added" : action === "continue" ? "continued" : "listed"} tasks: this parent has no active message transport.`
+      : undefined;
+    return backgroundResult(action, inspection, false, action === "continue" ? undefined : this.input.config, warning, unavailable);
+  }
+
   /**
    * #93: wraps the shared expandableResult callback so Start/Add dispatch
    * lifecycle preparation runs before expansion routing:
@@ -1663,7 +1676,7 @@ export class ExecutionToolManager {
               ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
             },
           );
-          return backgroundResult("start", inspection, false, this.input.config, undefined, this.notificationDeliveryUnavailable());
+          return this.launchResult("start", inspection);
         }
         case "add": {
           const kind = this.controller.inspect(normalized.executionId).kind;
@@ -1677,7 +1690,7 @@ export class ExecutionToolManager {
               ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
             },
           );
-          return backgroundResult("add", inspection, false, this.input.config, undefined, this.notificationDeliveryUnavailable());
+          return this.launchResult("add", inspection);
         }
         case "inspect": {
           // Finding 15: exact task handles also recover settled tasks whose
@@ -1711,7 +1724,7 @@ export class ExecutionToolManager {
             actor: "model",
             ...(normalized.inPlace === true ? { inPlace: true } : {}),
           }, binding.effectGuard ? { effectGuard: binding.effectGuard } : undefined);
-          return backgroundResult("continue", inspection, false, undefined, undefined, this.notificationDeliveryUnavailable());
+          return this.launchResult("continue", inspection);
         }
         case "steer": {
           const targets = normalized.all === true ? "all" as const : normalized.taskIds;

@@ -47,6 +47,12 @@ test("subtask notification preference does not change execution configuration id
   const noisy = normalizeConfig({ enabled: true, execution: { subtaskNotifications: "noisy" } });
   assert.equal(configDigest(quiet), configDigest(noisy));
 });
+
+test("worker message preference does not change execution configuration identity", () => {
+  const off = normalizeConfig({ enabled: true, execution: { workerMessages: false } });
+  const on = normalizeConfig({ enabled: true, execution: { workerMessages: true } });
+  assert.equal(configDigest(off), configDigest(on));
+});
 import {
   beginAgentRun,
   continueCappedCorrection,

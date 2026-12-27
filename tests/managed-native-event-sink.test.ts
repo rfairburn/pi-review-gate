@@ -69,6 +69,8 @@ async function landingScenario(sink: ManagedNativeEventSink): Promise<{
         },
       },
       execution: {
+        // Count only lifecycle deliveries, not the binary capability notice.
+        workerMessages: false,
         maxWorkers: 1,
         workerResources: { default: { selection: { source: "external", id: "fake" }, maxConcurrent: 1 } },
         routes: { execute: [{ resourceId: "default" }], research: [] },

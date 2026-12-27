@@ -285,8 +285,13 @@ test("for identical facts, native Start/Add/Watch results use Pi's ordinary word
           assert.ok(wording(result).startsWith(piLead), `${label}: ${name} keeps Pi's lead`);
         }
       } else {
-        assert.equal(wording(results.start), piStart, `${label}: Start wording equals Pi`);
-        assert.equal(wording(results.add), piAdd, `${label}: Add wording equals Pi`);
+        // A notifier alone can carry task updates, but not worker messages.
+        for (const [result, expected, scope] of [[results.start, piStart, "listed"], [results.add, piAdd, "newly added"]] as const) {
+          const notice = `SubtasksSend is unavailable for the ${scope} tasks: this parent has no active message transport.\n`;
+          const text = wording(result);
+          if (!options.sink) assert.ok(text.includes(notice), `${label}: identify workers without a return channel`);
+          assert.equal(options.sink ? text : text.replace(notice, ""), expected, `${label}: ordinary notification wording equals Pi`);
+        }
         for (const result of Object.values(results)) {
           assert.doesNotMatch(result.content[0].text as string, RETIRED_NATIVE_CAVEATS, `${label}: no transport-specific caveat`);
         }

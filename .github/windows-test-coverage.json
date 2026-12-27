@@ -4066,9 +4066,20 @@
       "reason": "Compares the test suite's reusable permission helper with production's one PowerShell process per check, on real directories and descriptors.",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
+    "tests/config.test.ts": {
+      "triage": "a",
+      "reason": "Worker messaging settings and launch defaults (#1312).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^worker message", "^#1312 ", "^the subtask controls group under one root Subtasks row"] }]
+    },
+    "tests/settings.test.ts": {
+      "triage": "a",
+      "reason": "Worker messaging settings and launch defaults (#1312).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^worker message", "^#1312 ", "^the subtask controls group under one root Subtasks row"] }]
+    },
     "tests/session-state.test.ts": {
-      "triage": "c",
-      "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
+      "triage": "a",
+      "reason": "Worker messaging settings and launch defaults (#1312).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^worker message", "^#1312 ", "^the subtask controls group under one root Subtasks row"] }]
     },
     "tests/settings-cli-availability.test.ts": {
       "triage": "b",
@@ -4108,8 +4119,9 @@
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
     "tests/settings-persistence.test.ts": {
-      "triage": "c",
-      "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
+      "triage": "a",
+      "reason": "Worker messaging settings and launch defaults (#1312).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^worker message", "^#1312 ", "^the subtask controls group under one root Subtasks row"] }]
     },
     "tests/settings-target-switch.test.ts": {
       "triage": "b",
@@ -4118,6 +4130,21 @@
     "tests/settings-workspace-editor.test.ts": {
       "triage": "b",
       "reason": "The only Windows branch sets USERPROFILE as the homedir source."
+    },
+    "tests/worker-message.test.ts": {
+      "triage": "a",
+      "reason": "Shared worker-to-parent message validation.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/worker-message-launch.test.ts": {
+      "triage": "a",
+      "reason": "Worker message settings at dispatch and Pi worker tool registration.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/worker-message-delivery.test.ts": {
+      "triage": "a",
+      "reason": "Worker launch capabilities, adapter calls and parent notifications.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/watch-adapter-events.test.ts": {
       "triage": "a",

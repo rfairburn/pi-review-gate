@@ -197,6 +197,8 @@ function writeLandingSettings(scratch: Scratch, gated: boolean): void {
     review: { activeReviewers: [] },
     externalAgents: { fake: { adapter: "run-as-binary", command: executor, execution: { protocol: "pi-review-executor-jsonl-v1" } } },
     execution: {
+      // Isolate completion delivery from the binary worker's capability notice.
+      workerMessages: false,
       maxWorkers: 1,
       workerResources: { default: { selection: { source: "external", id: "fake" }, maxConcurrent: 1 } },
       routes: { execute: [{ resourceId: "default" }], research: [] },

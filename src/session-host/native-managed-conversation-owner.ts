@@ -94,6 +94,7 @@
  * request's abort nor on the run's revocation; retirement and any restart
  * policy are the host's.
  */
+import { workerMessagesEnabled } from "../config";
 import { ExecutionToolManager, type ManagedStartSettings, type SharedManagedToolAction } from "../execution/tool";
 import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import type { ManagedNativeEventSink } from "../execution/wake-delivery";
@@ -230,6 +231,13 @@ export function createNativeManagedConversationOwner(options: NativeManagedConve
       const manager = new ExecutionToolManager({
         pi: undefined,
         config: structuredClone(base.config),
+        // Continue and queued launches need the current toggle without
+        // replacing the rest of the owner's admitted settings snapshot.
+        workerMessagesEnabled: () => {
+          const saved = readPersistedReviewGateSnapshot(settings);
+          return saved.status === "available" && workerMessagesEnabled(saved.config);
+        },
+        ...(watchDeliveryCurrent === undefined ? {} : { workerMessageDeliveryCurrent: watchAllowed }),
         // Empty: the parent's window lives in this run's review lane, if it has one.
         state: createState(),
         parentReview: parentReviewForRun(run),

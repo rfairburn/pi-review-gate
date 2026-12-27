@@ -9,6 +9,7 @@ import {
   activeExternalExecutor,
   automaticReviewEnabled,
   deferredPiToolsEnabled,
+  workerMessagesEnabled,
   duplicateReviewerSelectionsFor,
   unresolvedReviewerSelectionsFor,
   loadConfig,
@@ -262,6 +263,20 @@ test("deferred Pi-native tools default on and require a boolean override", () =>
   assert.throws(
     () => normalizeConfig({ enabled: true, execution: { deferredPiTools: "off" } }),
     /execution\.deferredPiTools must be a boolean/,
+  );
+});
+
+test("worker messages default on and require a boolean override", () => {
+  assert.equal(workerMessagesEnabled(normalizeConfig({ enabled: true })), true);
+  assert.equal(normalizeConfig({ enabled: true, execution: {} }).execution?.workerMessages, true);
+  assert.equal(
+    workerMessagesEnabled(normalizeConfig({ enabled: true, execution: { workerMessages: false } })),
+    false,
+  );
+  assert.equal(normalizeConfig({ enabled: true, execution: { workerMessages: true } }).execution?.workerMessages, true);
+  assert.throws(
+    () => normalizeConfig({ enabled: true, execution: { workerMessages: "off" } }),
+    /execution\.workerMessages must be a boolean/,
   );
 });
 

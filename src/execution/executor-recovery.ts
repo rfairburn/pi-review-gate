@@ -1,6 +1,7 @@
 import type { ExecutionRetryPolicy } from "../config";
 import { normalizeCandidate, type PriorCandidate } from "./wave-commits";
 import type { WaveCaptureResult } from "./wave-repository";
+import { workerMessagesForLaunch } from "./worker-message-context";
 import { ExecutorLifecycleError, type ExecutorAdapter, type ExecutorRequest, type ExecutorTurn, type SubtaskDispatchRecord } from "./types";
 import type { WorkerWorktree } from "./wave-worktrees";
 import { computeRetryDelay } from "./retry-delay";
@@ -110,6 +111,7 @@ export async function runExecutorWithRecovery(input: {
       `${process.pid}:${process.processGroupId === undefined ? "none" : process.processGroupId}`;
     try {
       turn = await input.adapter.run({
+        workerMessages: workerMessagesForLaunch(input.adapter.kind),
         ...input.request,
         prompt,
         turn: turnNumber,

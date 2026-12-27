@@ -11,6 +11,7 @@ import {
   resolvedWorkerResources,
   resolvedWorkerRoute,
   subtaskModelSelectionEnabled,
+  workerMessagesEnabled,
   workerResourceSupportsResearch,
 } from "../config";
 import { expandHomePath } from "../apply-patch/paths";
@@ -174,6 +175,7 @@ import type { StartLiveness } from "../tool-call-fingerprint";
  */
 export { formatWatchEvent } from "./subtask-notifications";
 import { withWatchObserver } from "./watch-events";
+import { withWorkerMessages } from "./worker-message-context";
 import type { WatchRules } from "./watch-pattern";
 export type { WakeFailureDiagnostic } from "./subtask-notifications";
 export {
@@ -626,6 +628,8 @@ interface BackgroundControllerInput {
    * one-shot Watch events (see ManagedNativeEventSink). Pi hosts never pass it.
    */
   nativeEventSink?: ManagedNativeEventSink;
+  workerMessagesEnabled?: () => boolean;
+  workerMessageDeliveryCurrent?: () => boolean;
   /** #1309: the owning conversation's ids for application-log correlation only. */
   applicationSession?: ApplicationSessionReader;
   /**
@@ -6643,9 +6647,20 @@ export class BackgroundExecutionController {
             ? runWaveTaskContinuation(group, task, abort, lease, this.waveDeps)
             : runWaveTaskFresh(group, task, abort, lease, this.waveDeps);
     let settled = false;
+    const epoch = this.detachEpoch;
+    const ownsGroup = () => this.ownerEpochCurrent(epoch) && this.groups.get(group.executionId) === group;
+    const active = () => !settled && !abort.signal.aborted && ownsGroup();
+    // Corrections, retries and failover reuse this launch. Only a new launch
+    // (including a continuation) takes a fresh settings snapshot.
+    const messagesEnabled = this.input.workerMessagesEnabled?.() ?? workerMessagesEnabled(this.input.config);
+    const reportedUnavailable = new Set<string>();
     const lifecycle = withWatchObserver(
       (source, payload) => this.wakes.observeWatch(group.executionId, task.taskId, source, payload),
-      run,
+      () => withWorkerMessages((adapter) => {
+        if (!messagesEnabled || !active()) return undefined;
+        return this.wakes.workerChannel(group, task, adapter, active, ownsGroup,
+          this.input.workerMessageDeliveryCurrent?.(), reportedUnavailable);
+      }, run),
       () => !settled && !abort.signal.aborted && this.groups.get(group.executionId) === group
         && !!this.wakes.watches.get(group.executionId)?.match,
     );

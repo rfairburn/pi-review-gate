@@ -2076,11 +2076,24 @@ jobs:
           "where.exe pwsh.exe elapsed seconds: $($where.TotalSeconds)"
           # Diagnosis only: this step reports and never fails the job.
           exit 0
-      - name: Streaming subtask watches
+      - name: Worker message settings
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^worker message"
+          --test-name-pattern="^#1312 "
+          --test-name-pattern="^the subtask controls group under one root Subtasks row"
+          dist-test/tests/config.test.js
+          dist-test/tests/settings.test.js
+          dist-test/tests/session-state.test.js
+          dist-test/tests/settings-persistence.test.js
+      - name: Streaming subtask watches and worker messages
         run: >-
           node --test
           dist-test/tests/streaming-watch.test.js
           dist-test/tests/watch-adapter-events.test.js
+          dist-test/tests/worker-message.test.js
+          dist-test/tests/worker-message-delivery.test.js
+          dist-test/tests/worker-message-launch.test.js
           dist-test/tests/managed-tool-watch-parity.test.js
       - name: Streaming watch schema
         run: node --test --test-name-pattern="^SubtasksWatch validates live rules and forwards pattern, combined, and time-only calls$" dist-test/tests/execution-tool-batch.test.js

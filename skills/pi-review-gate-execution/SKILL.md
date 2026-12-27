@@ -28,6 +28,20 @@ execution role may do, how tools are discovered, and how results must be reporte
   role's actual discovery set, then activate with exact names. Baseline tools the
   role loads automatically never need activation.
 
+## Worker-to-parent messages
+
+A delegated `execute`, `research`, or `inplace` worker launched with worker messages
+enabled can use `SubtasksSend({message})` only when it is in the actual authorized
+catalog. It sends only to your own parent and is automatically attributed;
+workers cannot message one another. Findings, questions, and responses are advisory:
+continue independent work, report unresolved blockers, and do not treat silence as
+approval. The parent chooses which tasks are affected and relays instructions through
+authoritative `SubtasksSteer`.
+
+Each send is one best-effort attempt with truthful transport status; no retry is
+made. If a worker or host lacks support, the task still starts normally and the
+parent is informed which lack the capability.
+
 ## Tool discovery and activation
 
 - The startup inventory lists this role's discovery set — its deferred authorized

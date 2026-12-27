@@ -268,6 +268,7 @@ test("an actual fast worker completion stays behind the human steer acknowledgem
     const started = await h.start();
     const taskId = started.tasks[0].taskId;
     await waitFor(() => existsSync(join(h.root, "ready")));
+    await waitFor(() => h.messages.some(m => m.customType === "pi-review-worker-messages"));
     liveControl(h, taskId, async () => {
       await rm(h.hold);
       return { status: "acknowledged", message: "accepted" };
@@ -286,7 +287,11 @@ test("an actual fast worker completion stays behind the human steer acknowledgem
     await pending;
     await waitFor(() => h.messages.some((m) => m.customType === "pi-review-subtask-event" && /COMPLETE/.test(m.content)));
     assert.equal(h.notices("steer").length, 1);
-    assert.equal(h.messages[0].customType, "pi-review-subtask-steer");
+    // The binary adapter announces its missing return channel at launch,
+    // before the human can steer. It is not a steer or a completion.
+    const advisory = h.messages.find(m => m.customType === "pi-review-worker-messages");
+    assert.ok(advisory?.content.includes(taskId) && advisory.content.includes("SubtasksSend unavailable"));
+    assert.equal(h.messages.find(m => m.customType !== "pi-review-worker-messages").customType, "pi-review-subtask-steer");
   } finally { release?.(); await h.close(); }
 });
 

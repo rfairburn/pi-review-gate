@@ -79,6 +79,8 @@ function config(executor: string): ReviewGateConfig {
       "interrupt-host": { adapter: "run-as-binary", command: executor, execution: { protocol: "pi-review-executor-jsonl-v1" } },
     },
     execution: {
+      // This host fixture counts turns triggered by the interrupt alone.
+      workerMessages: false,
       maxWorkers: 2,
       workerResources: { default: { selection: { source: "external", id: "interrupt-host" }, maxConcurrent: 2 } },
       routes: { execute: [{ resourceId: "default" }], research: [] },

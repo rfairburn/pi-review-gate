@@ -104,9 +104,20 @@ const cases: { name: string; kind: BackgroundTaskKind; task: () => BackgroundTas
     absent: /SubtasksForceMerge/,
   },
   {
+    name: "a follow-up to landed work whose saved state cannot be read", kind: "execute",
+    task: () => taskIn("running", (task) => {
+      transitionTaskState(task, "landed");
+      transitionTaskState(task, "queued");
+      task.waveRoot = join(tmpdir(), "wave-not-present");
+      task.pendingContinuation = { instructions: "More", instructionId: "more-1" };
+    }),
+    expected: [/this task landed earlier, and its saved state cannot show whether newer edits remain/, /SubtasksForceMerge, not SubtasksContinue, .* If that is refused, copy what you need from .*workers/, /Problem: /],
+    absent: /then use SubtasksContinue|SubtasksContinue to resume|SubtasksContinue \(/,
+  },
+  {
     name: "a follow-up lost while an earlier conflict was unresolved", kind: "execute", gated: true,
     task: () => taskIn("running", (task) => { task.waveRoot = join(tmpdir(), "wave-not-present"); }),
-    expected: [/still has unresolved conflicts\. First use SubtasksInspect .* and copy any newer edits you need from .*workers.*: clearing the conflict marks this task landed/, /Then resolve the conflict markers, verify the workspace and call SubtasksMarkClean/],
+    expected: [/still has unresolved conflicts\. First use SubtasksInspect and wait until no worker is still writing, then copy any newer edits you need from .*workers.*: clearing the conflict marks this task landed/, /Then resolve the conflict markers, verify the workspace and call SubtasksMarkClean/],
     absent: /SubtasksContinue|SubtasksForceMerge/,
   },
 ];
@@ -149,7 +160,7 @@ for (const { name, kind, task: makeTask, expected, absent, gated } of cases) {
 test("an accepted follow-up that has not landed is never sent to Continue, even with damaged records", () => {
   const task = taskIn("queued", (queued) => { accept(queued); queued.pendingContinuation = { instructions: "More", instructionId: "more-2" }; });
   const { message, step } = restorePauseNotice({ kind: "execute" }, task, { kind: "stopped", route: "accepted_after_landing", unverified: "task.json is not valid JSON" });
-  assert.match(message, /fix the problem below, then use SubtasksForceMerge, not SubtasksContinue, to land the accepted checkpoint .* Then repeat the queued follow-up\. Problem: task\.json is not valid JSON$/);
+  assert.match(message, /fix the problem below if you can, then use SubtasksForceMerge, not SubtasksContinue, to land the accepted checkpoint .* Then repeat the queued follow-up\. Problem: task\.json is not valid JSON$/);
   assert.match(step, /^Use SubtasksInspect and fix the problem/);
 });
 

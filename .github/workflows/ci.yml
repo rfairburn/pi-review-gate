@@ -1376,15 +1376,9 @@ jobs:
           dist-test/tests/review-git-baseline.test.js
       - name: Windows raw checkpoint regressions (Node 24)
         run: node --test dist-test/tests/review-checkpoint-windows.test.js dist-test/tests/review-checkpoint-session-storage.test.js
-      # #833: the genuine no-review artifact-sync failure plants a regular file
-      # where the bundle directory belongs. Native Windows reports the
-      # concurrent manifest and review document opens below that file as
-      # ENOENT, and either open can reject first, so the case pins the exact
-      # code, open syscall, and one of those two exact bundle paths and
-      # proves the fixture file keeps its bytes; POSIX keeps its
-      # ENOTDIR/EEXIST match. The anchored filter selects exactly the title
-      # declared for this file in .github/windows-test-coverage.json; the
-      # file's posixOnly cases stay in the Linux full suite.
+      # #833: Windows refuses recursive exchange mkdir at the fixture file
+      # before sync can publish the index. Check the exact error and unchanged
+      # file bytes. The posixOnly cases stay in the Linux full suite.
       - name: Windows no-review artifact-sync refusal below a file (Node 24)
         run: node --test --test-name-pattern="^a genuine no-review artifact-sync failure preserves its error and releases the still-private recovery$" dist-test/tests/review-checkpoint-abort-recovery.test.js
       - name: Windows review capture deadline during enumeration and content reads

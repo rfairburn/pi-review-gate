@@ -1573,7 +1573,7 @@
     },
     "tests/review-checkpoint-abort-recovery.test.ts": {
       "triage": "a",
-      "reason": "The genuine no-review artifact-sync failure plants a regular file at the bundle path; native Windows reports the concurrent manifest and review document opens below it as ENOENT, and either open can reject first, so the case pins the exact code, open syscall, and one of those two exact bundle paths and the fixture file's unchanged bytes, while POSIX keeps its ENOTDIR/EEXIST match. Only that case is scheduled; the posixOnly cases skip on win32 (L60) and stay in the Linux full suite.",
+      "reason": "The genuine no-review artifact-sync failure plants a regular file at the bundle path. Windows refuses recursive exchange mkdir at that file; POSIX refuses the initial manifest open. The case pins ENOTDIR, the exact syscall and path, and unchanged fixture bytes. Only that case is scheduled; the posixOnly cases skip on win32 and stay in the Linux full suite.",
       "nativeCases": ["a genuine no-review artifact-sync failure preserves its error and releases the still-private recovery"],
       "invocations": [
         {

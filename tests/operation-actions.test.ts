@@ -35,6 +35,7 @@ test("landed operation can rehydrate its checkpoint, continue, land, and dedupli
       "const fs=require('node:fs'),path=require('node:path');",
       "const turn=process.env.PI_REVIEW_EXECUTOR_TURN;",
       "fs.appendFileSync(path.join(process.cwd(),'continued.txt'),`turn-${turn}\\n`);",
+      "if(turn==='2')fs.writeFileSync('earlier.txt','worker');",
       "console.log(JSON.stringify({type:'session',sessionId:'durable-operation-session'}));",
       "console.log(JSON.stringify({type:'assistant',text:`completed turn ${turn}`}));",
       "});",
@@ -71,6 +72,12 @@ workerResources: { "default": { selection: { source: "external", id: "continuabl
     assert.equal(inspection.record.state, "completed");
     assert.equal(inspection.record.checkpoint?.verified, true);
 
+    // Existing waves have the successful integration mapping but no per-task landing field.
+    const manifestPath = join(wave.waveRoot, "wave-manifest.json");
+    const legacy = JSON.parse(await readFile(manifestPath, "utf8"));
+    assert.equal(legacy.tasks[0].lastLandedCommitSha, inspection.record.checkpoint?.commitSha);
+    delete legacy.tasks[0].lastLandedCommitSha;
+    await writeFile(manifestPath, JSON.stringify(legacy));
     const progress: ContinuationProgressUpdate[] = [];
     const continued = await continueOperation({
       bundle: inspection.bundle,
@@ -88,7 +95,6 @@ workerResources: { "default": { selection: { source: "external", id: "continuabl
     assert.ok(progress.some((update) => update.phase === "landing"));
 
     // Durable publication leaves the expected host-reported mode and no temp litter.
-    const manifestPath = join(wave.waveRoot, "wave-manifest.json");
     assert.equal((await stat(manifestPath)).mode & 0o777, EXPECTED_PUBLISHED_MODE);
     assert.equal(
       (await readdir(wave.waveRoot)).some((name) => name.startsWith("wave-manifest.json.tmp.")),
@@ -105,10 +111,20 @@ workerResources: { "default": { selection: { source: "external", id: "continuabl
     assert.equal(duplicate.duplicateInstruction, true);
     assert.equal(await readFile(join(root, "continued.txt"), "utf8"), "turn-1\nturn-2\n");
 
-    const tamperedRecord = await readOperationRecord(`${continued.inspection.record.artifactDir}/operation.json`);
+    // A later follow-up must not replay the last landing over the owner's edit.
+    assert.equal(await readFile(join(root, "earlier.txt"), "utf8"), "worker");
+    await writeFile(join(root, "earlier.txt"), "owner");
+    const next = await continueOperation({
+      bundle: continued.inspection.bundle, instructions: "append another marker", instructionId: "continuation-2", config,
+    });
+    assert.equal(next.landing?.status, "landed");
+    assert.equal(await readFile(join(root, "earlier.txt"), "utf8"), "owner");
+    assert.equal(await readFile(join(root, "continued.txt"), "utf8"), "turn-1\nturn-2\nturn-3\n");
+
+    const tamperedRecord = await readOperationRecord(`${next.inspection.record.artifactDir}/operation.json`);
     tamperedRecord.checkpoint!.treeSha = "0".repeat(40);
     await writeOperationRecord(tamperedRecord);
-    const tamperedInspection = await inspectOperation(continued.inspection.bundle);
+    const tamperedInspection = await inspectOperation(next.inspection.bundle);
     assert.equal(tamperedInspection.checkpointVerification.status, "invalid");
     assert.ok(!tamperedInspection.safeActions.includes("continue"));
     await assert.rejects(
@@ -123,7 +139,7 @@ workerResources: { "default": { selection: { source: "external", id: "continuabl
     const blockedRecord = await readOperationRecord(`${continued.inspection.record.artifactDir}/operation.json`);
     assert.equal(blockedRecord.state, "failed_critical");
     assert.equal(blockedRecord.incidents.at(-1)?.terminalCode, "recovery_state_corrupt_or_unverifiable");
-    assert.equal(await readFile(join(root, "continued.txt"), "utf8"), "turn-1\nturn-2\n");
+    assert.equal(await readFile(join(root, "continued.txt"), "utf8"), "turn-1\nturn-2\nturn-3\n");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

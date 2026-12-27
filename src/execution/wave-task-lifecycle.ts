@@ -193,6 +193,7 @@ export async function runWaveTaskFresh(
         reason: `Task ${task.taskId} requires immediate conflict resolution.`,
       };
       deps.gates.install(conflictGate);
+      task.conflictCandidate = { manifestPath: materialized.manifestPath, commitSha: plan.integratedCommitSha };
       transitionTask(group, task, "conflicted");
       deps.activity.add(task, "conflicted", `Conflicts materialized in ${materialized.paths.join(", ")}.`);
       await deps.persistence.save(group);
@@ -339,6 +340,7 @@ export async function runWaveTaskContinuation(
   try {
     const result = await continueOperation({
       bundle: task.bundle!,
+      manualLandingBase: () => task.manualLandingBase,
       instructions: pending.instructions,
       instructionId: pending.instructionId,
       ...(inPlace ? { inPlace: true } : {}),
@@ -392,6 +394,7 @@ export async function runWaveTaskContinuation(
         // As above: a failed parent checkpoint never leaves markers ungated.
         await deps.bookkeeping.tolerate(task, "parent checkpoint", () =>
           deps.ledger.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, materialized.appliedPaths, { executionId: group.executionId, taskId: task.taskId }, landedReviewStatus(task)), "conflicted");
+        task.conflictCandidate = { manifestPath: materialized.manifestPath, commitSha: plan.integratedCommitSha };
         const conflictGate = activateConflictGate(
           group, task, materialized.paths, materialized.manifestPath, deps,
           `Continued task ${task.taskId} requires immediate conflict resolution.`,
@@ -421,6 +424,7 @@ export async function runWaveTaskContinuation(
       return;
     }
     if (result.landing?.status === "landed") {
+      delete task.manualLandingBase;
       task.summary = "Continued task landed independently in the main workspace.";
       // Completion delivery owns a copied task snapshot. Preserve actual-use
       // warnings before that snapshot/save/wake, not only in final bookkeeping.

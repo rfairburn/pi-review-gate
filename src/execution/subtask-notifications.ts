@@ -767,8 +767,6 @@ export function restorePauseNotice(
     step = `a worker may still be writing. Wait until SubtasksInspect shows that it has stopped, then use SubtasksForceMerge, not SubtasksContinue, to salvage its files unreviewed. If that is refused, copy what you need from ${retained}. Start a replacement with SubtasksAdd for anything left.`;
   } else if (cause.route === "landing_recovery") {
     step = `use SubtasksInspect to check the unfinished landing, then SubtasksContinue, which recovers that landing before any worker runs.${followUp}`;
-  } else if (cause.route === "landing_recovery_partial") {
-    step = `a later landing did not finish. First copy the worker's files out of ${retained}. SubtasksContinue then recovers the landing, but can report success without the newest edits, so compare the workspace with your copy afterwards.`;
   } else if (cause.route === "landing_blocked") {
     step = "a landing did not finish and cannot be recovered automatically. Use SubtasksInspect to find its recovery manifest and resolve it before changing the workspace; SubtasksContinue and SubtasksForceMerge are refused until then.";
   } else if (cause.route === "retained") {
@@ -788,8 +786,7 @@ export function restorePauseNotice(
     step = "the worker cannot be resumed safely, but its files remain. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed, or start a replacement with SubtasksAdd.";
   } else if (cause.route === undefined && group.kind === "execute" && task.waveRoot !== undefined
     && task.stateHistory?.some((entry) => entry.state === "landed")) {
-    // Nothing shows whether edits are newer than the landing. If any are, a
-    // continuation could report success without them.
+    // No verified route: keep the fallback independent of continuation eligibility.
     step = `this task landed earlier, and its saved state cannot show whether newer edits remain. Use SubtasksInspect and fix any problem reported below if you can, then use SubtasksForceMerge, not SubtasksContinue, to salvage them unreviewed. If that is refused, copy what you need from ${retained}. Start a replacement with SubtasksAdd for anything left.`;
   } else if (cause.unverified !== undefined) {
     const otherwise = group.kind === "execute" && task.waveRoot !== undefined

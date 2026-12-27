@@ -331,7 +331,8 @@ export async function evaluateCandidateAgainstCheckpoint(
   checkpointTree: string,
   candidateTree: string,
   classification: SalvagePathClassification,
-  headSha?: string,
+  headSha: string,
+  finalTree: string,
 ): Promise<CheckpointSupersession> {
   const repoPath = capture.repositoryPath;
   const baseTree = await treeShaOf(repoPath, capture.baseCommit);
@@ -342,14 +343,21 @@ export async function evaluateCandidateAgainstCheckpoint(
       beyondPaths.push(path);
     }
   }
-  const provablyNewer = headSha ? await isDescendantOfCheckpointTree(repoPath, headSha, checkpointTree) : false;
+  const provablyNewer = await isDescendantOfCheckpointTree(repoPath, headSha, checkpointTree);
   let subsumesCheckpoint = true;
   for (const path of await diffPaths(repoPath, baseTree, checkpointTree)) {
     if (entriesEqual(await treeEntry(repoPath, checkpointTree, path), await treeEntry(repoPath, candidateTree, path))) continue;
-    if (!attributed.has(path) || !provablyNewer) {
-      subsumesCheckpoint = false;
-      break;
+    if (!attributed.has(path)) {
+      // Returning to capture (including deleting a checkpoint addition) is
+      // invisible to capture-relative attribution. Check the raw worktree:
+      // filtering ambiguous or baseline-only paths can also restore base bytes.
+      if (!entriesEqual(await treeEntry(repoPath, finalTree, path), await treeEntry(repoPath, baseTree, path))) {
+        subsumesCheckpoint = false;
+        continue;
+      }
+      beyondPaths.push(path);
     }
+    if (!provablyNewer) subsumesCheckpoint = false;
   }
   return { beyondPaths, subsumesCheckpoint };
 }
@@ -456,6 +464,7 @@ export interface WorktreeSalvageSnapshot {
 export async function captureWorktreeSnapshot(
   capture: WaveCaptureResult,
   worktreeRoot: string,
+  checkpointTree?: string,
 ): Promise<WorktreeSalvageSnapshot> {
   const resolvedRoot = resolve(worktreeRoot);
   // The worktree must belong to this capture's private repository (the same
@@ -477,15 +486,26 @@ export async function captureWorktreeSnapshot(
   const tempDir = await mkdtemp(join(tmpdir(), "pi-review-salvage-"));
   try {
     const indexEnv = { GIT_INDEX_FILE: join(tempDir, "index") };
-    // Seed the temporary index from the captured base before staging. An empty
-    // index makes every worktree path "untracked", so `git add` would apply
-    // ignore rules to base-tracked paths that happen to match them (tracked and
-    // indexed files are always part of the captured base) and silently drop
-    // them; the resulting tree then reports a worker deletion for a path no
-    // worker touched and the landing deletes the target's copy. Ordinary
-    // normalization starts from the real, base-populated index and never has
-    // this gap.
-    await gitOut(resolvedRoot, ["read-tree", capture.baseCommit], indexEnv);
+    // A new ignore rule must not hide checkpoint files. Conversely, a file
+    // removed from the checkpoint with rm --cached may still exist on disk:
+    // seeding from capture would put that ignored file back into the candidate.
+    await gitOut(resolvedRoot, ["read-tree", checkpointTree ?? capture.baseCommit], indexEnv);
+    if (checkpointTree) {
+      // Mirror changes in tracking since the checkpoint (including force-add
+      // and rm --cached). Apply removals first for file/directory swaps. Only
+      // the temporary index is written; add below reads actual worktree bytes.
+      const changes = await gitOut(resolvedRoot, ["diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
+        "--diff-filter=AD", "-z", checkpointTree]);
+      const fields = changes.split("\0");
+      const additions: string[] = [];
+      for (let i = 0; i < fields.length - 1; i += 2) {
+        const [, mode, , oid, status] = fields[i]!.split(" ");
+        const path = fields[i + 1]!;
+        if (status === "D") await gitOut(resolvedRoot, ["update-index", "--force-remove", "--", path], indexEnv);
+        else additions.push(`${mode},${oid},${path}`);
+      }
+      for (const entry of additions) await gitOut(resolvedRoot, ["update-index", "--add", "--cacheinfo", entry], indexEnv);
+    }
     // Stage the on-disk content into the temporary index only. `git add -A .`
     // captures modifications, deletions of tracked files, and new non-ignored
     // files; untracked ignored paths are still excluded exactly as in ordinary

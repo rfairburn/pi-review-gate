@@ -200,6 +200,10 @@ export interface BackgroundTaskRecord {
   updatedAt: string;
   generation: number;
   waveRoot?: string;
+  /** A manual landing settles a worker snapshot without publishing a wave landing. */
+  manualLandingBase?: string;
+  /** Bound to the actual materialized candidate, not a later recovery checkpoint. */
+  conflictCandidate?: { manifestPath: string; commitSha: string };
   bundle?: ReattachmentBundle;
   /** A prior restore refused recovery; re-verify before clearing this hold. */
   restoreRecoveryUnverified?: true;

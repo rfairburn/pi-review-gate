@@ -286,11 +286,11 @@ export async function identifyWorkBeyondCheckpoint(
 
   const worktreeStat = await stat(record.worktreeRoot).catch(() => undefined);
   if (!worktreeStat?.isDirectory() || record.incompleteWorktree) return { kind: "none" };
-  const snapshot = await captureWorktreeSnapshot(capture, record.worktreeRoot);
+  const snapshot = await captureWorktreeSnapshot(capture, record.worktreeRoot, checkpointTree);
   if (snapshot.finalTree === checkpointTree) return { kind: "none" };
   const candidateTree = await buildAttributedCandidateTree(capture, snapshot.finalTree, snapshot.classification);
   const supersession = await evaluateCandidateAgainstCheckpoint(
-    capture, checkpointTree, candidateTree, snapshot.classification, snapshot.headSha,
+    capture, checkpointTree, candidateTree, snapshot.classification, snapshot.headSha, snapshot.finalTree,
   );
   if (supersession.beyondPaths.length === 0) return { kind: "none" };
   if (!supersession.subsumesCheckpoint) {
@@ -303,6 +303,7 @@ export async function identifyWorkBeyondCheckpoint(
     candidate: {
       ...commit,
       ...snapshot.classification,
+      attributedPaths: [...new Set([...snapshot.classification.attributedPaths, ...supersession.beyondPaths])],
       sourceKind: "worktree",
       headSha: snapshot.headSha,
       ...(snapshot.branchName ? { branchName: snapshot.branchName } : {}),

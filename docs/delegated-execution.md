@@ -1438,6 +1438,17 @@ subtask tools are ready. If the session closes first, the next restore sends it.
 Later restores of the paused task do not repeat it, and a task that restore
 queues again sends nothing.
 
+For an interrupted execute follow-up, `SubtasksContinue` resumes the worker's
+work but compares its reviewed changes with what last landed. A newer
+checkpoint is not proof of landing. If review was interrupted, an earlier
+acceptance does not cover the new checkpoint. Repeat the unfinished instructions
+and check the resulting landing or conflicts.
+
+If Tools only review or snapshot-failure fallback requires saved tool observations
+and the first turn crashed before saving them, Continue refuses before queuing
+work, even with a retry checkpoint or `inPlace: true`. Inspect the retained
+files before using `SubtasksForceMerge`: that salvages work without review.
+
 An attention notice also wakes the orchestrator in both modes. It reports a
 task that is still running but cannot settle for a verified reason. Today, the
 only source is a Pi executor that is waiting on background jobs whose

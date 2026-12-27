@@ -1,0 +1,1 @@
+- The browser download tests no longer leave a file write running after a test ends, which could fail the whole test file on a busy machine.

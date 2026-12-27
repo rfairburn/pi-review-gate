@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chmod, mkdtemp, mkdir, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -34,7 +35,8 @@ interface FakeDownloadOptions {
 let stagedSerial = 0;
 function makeFakeDownload(options: FakeDownloadOptions, dir: string) {
   const stagedPath = path.join(dir, `staged-${++stagedSerial}`);
-  void writeFile(stagedPath, options.content ?? Buffer.from("private-staged-bytes-42"));
+  // Synchronous, so no write can outlive the test and hit its removed folder.
+  writeFileSync(stagedPath, options.content ?? Buffer.from("private-staged-bytes-42"));
   let canceled = false;
   let deleted = false;
   return {

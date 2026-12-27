@@ -331,7 +331,8 @@ export async function evaluateCandidateAgainstCheckpoint(
   checkpointTree: string,
   candidateTree: string,
   classification: SalvagePathClassification,
-  headSha?: string,
+  headSha: string,
+  finalTree: string,
 ): Promise<CheckpointSupersession> {
   const repoPath = capture.repositoryPath;
   const baseTree = await treeShaOf(repoPath, capture.baseCommit);
@@ -342,14 +343,21 @@ export async function evaluateCandidateAgainstCheckpoint(
       beyondPaths.push(path);
     }
   }
-  const provablyNewer = headSha ? await isDescendantOfCheckpointTree(repoPath, headSha, checkpointTree) : false;
+  const provablyNewer = await isDescendantOfCheckpointTree(repoPath, headSha, checkpointTree);
   let subsumesCheckpoint = true;
   for (const path of await diffPaths(repoPath, baseTree, checkpointTree)) {
     if (entriesEqual(await treeEntry(repoPath, checkpointTree, path), await treeEntry(repoPath, candidateTree, path))) continue;
-    if (!attributed.has(path) || !provablyNewer) {
-      subsumesCheckpoint = false;
-      break;
+    if (!attributed.has(path)) {
+      // Returning to capture (including deleting a checkpoint addition) is
+      // invisible to capture-relative attribution. Check the raw worktree:
+      // filtering ambiguous or baseline-only paths can also restore base bytes.
+      if (!entriesEqual(await treeEntry(repoPath, finalTree, path), await treeEntry(repoPath, baseTree, path))) {
+        subsumesCheckpoint = false;
+        continue;
+      }
+      beyondPaths.push(path);
     }
+    if (!provablyNewer) subsumesCheckpoint = false;
   }
   return { beyondPaths, subsumesCheckpoint };
 }

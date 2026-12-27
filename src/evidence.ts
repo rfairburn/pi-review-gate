@@ -1823,6 +1823,7 @@ export function boundedStructuredDetail(redacted: unknown, limit: number, onClip
   onClip?.();
 
   let room = 0;
+  let textShare = 500;
   const short = (value: unknown, depth: number): unknown => {
     const saved = room;
     room = 0;
@@ -1832,7 +1833,9 @@ export function boundedStructuredDetail(redacted: unknown, limit: number, onClip
   };
   /** Choose entries from both ends: a fixed share, then more while they fit. */
   const select = <T>(entries: T[], share: number, depth: number): { head: T[]; tail: T[]; omitted?: string } => {
-    if (entries.length <= share) return { head: entries, tail: [] };
+    // Ingress can supply a full share plus an original-range marker in
+    // the middle. Keep that extra slot without parsing provider text.
+    if (entries.length <= share + 1) return { head: entries, tail: [] };
     let head = share / 2;
     let end = entries.length - share / 2;
     for (let fromEnd = true; head < end; fromEnd = !fromEnd) {
@@ -1850,12 +1853,12 @@ export function boundedStructuredDetail(redacted: unknown, limit: number, onClip
   };
   const render = (value: unknown, depth = 0): unknown => {
     if (typeof value === "string") {
-      if (value.length <= 500) return value;
-      const available = room + encode(clipMiddle(value, 500)).length;
+      if (value.length <= textShare) return value;
+      const available = room + encode(clipMiddle(value, textShare)).length;
       let shown = value;
       // Escapes make the encoded text longer, so shrink in proportion until it fits.
       for (let kept = value.length, size = encode(shown).length; size > available; size = encode(shown).length) {
-        kept = Math.max(500, Math.min(kept - 1, Math.floor(kept * available / size)));
+        kept = Math.max(textShare, Math.min(kept - 1, Math.floor(kept * available / size)));
         shown = clipMiddle(value, kept);
       }
       room = available - encode(shown).length;
@@ -1880,8 +1883,15 @@ export function boundedStructuredDetail(redacted: unknown, limit: number, onClip
     }
     return value;
   };
-  // Leave room for omission markers and for redaction to complete a clipped marker.
-  room = Math.max(0, limit - 1000 - encode(short(redacted, 0)).length);
+  // Shrink individual strings before cutting through a collection's gap.
+  // Recompute from the redacted source, not a previously clipped excerpt.
+  // Escaped strings can cost several times their original character count.
+  let minimum = encode(short(redacted, 0)).length;
+  while (minimum > limit && textShare > 100) {
+    textShare = Math.max(100, Math.floor(textShare / 2));
+    minimum = encode(short(redacted, 0)).length;
+  }
+  room = Math.max(0, limit - 1000 - minimum);
   const shown = render(redacted);
   const encoded = encode(shown);
   return encoded.length <= limit ? shown : clipMiddle(encoded, limit);

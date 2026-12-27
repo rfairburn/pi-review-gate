@@ -2042,6 +2042,7 @@ jobs:
           --test-name-pattern="^production bundle refuses transformed/marker external addresses, retaining safe external after-content$"
           --test-name-pattern="^worker evidence keeps the late failure of a 1204-character command log for the reviewer$"
           --test-name-pattern="^worker evidence keeps long file edits and provider diffs for the reviewer$"
+          --test-name-pattern="^worker detail preserves original wide collection ranges when escaped edits exceed the display budget$"
           --test-name-pattern="^worker detail limits keep result metadata and redact before clipping oversized inputs and results$"
           --test-name-pattern="^worker evidence keeps discovery, collaboration, and extension payloads but never peer messages$"
           --test-name-pattern="^tool evidence omits image bytes but keeps image paths, types, and failures$"

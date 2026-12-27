@@ -141,7 +141,7 @@ process.stdin.on('end', () => {
       assert.match(details[0].options.large, /^x+[^]+truncated: characters [^]+LATE-GENERIC-STRING$/);
       assert.equal(details[0].options.accessor, '[... truncated ...]');
       assert.equal(details[0].options.items.length, 21);
-      assert.match(details[0].options.items[10], /items 11-11 of 21 omitted/);
+      assert.match(details[0].options.items[10], /entries 11-11 of 21 omitted/);
       assert.equal(details[0].options.items[19], 'item-19');
       assert.equal(details[0].options.items[20], '[... truncated ...]');
       assert.equal(details[1].field29, 'kept-29');
@@ -811,6 +811,39 @@ test("worker evidence keeps long file edits and provider diffs for the reviewer"
     await review(root, workspace, before, evidence, {
       details: [["OLD-TAIL", "NEW-TAIL"], ["OLD-STRING", "NEW-STRING"], ["WRITE-TAIL"], ["+DIFF-TAIL"]], absent: [secret],
     });
+  });
+});
+
+test("worker detail preserves original wide collection ranges when escaped edits exceed the display budget", async () => {
+  await fixture(async (root, workspace) => {
+    const edits = (fill: string) => Array.from({ length: 150 }, (_, index) => ({
+      oldText: `OLD-${index}-${fill}`, newText: `${fill}-NEW-${index}`,
+    }));
+    const fields = Object.fromEntries(Array.from({ length: 150 }, (_, index) =>
+      [`field${index}`, `VALUE-${index}-${'"'.repeat(480)}`]));
+    const inputs = [
+      { edits: edits("x".repeat(480)) },
+      { description: "d".repeat(18_000), edits: edits('"'.repeat(480)) },
+      { fields },
+    ];
+    const { events } = await savedWorkerEvidence(root, workspace,
+      inputs.map(toolInput => ({ stage: "start", toolName: "mcp__example__request", toolInput })));
+    for (const [index, event] of events.entries()) {
+      const detail = event.detail!;
+      assert.ok(detail.length <= 20_000);
+      assert.equal(detail.match(/of 150 omitted/g)?.length, 1);
+      assert.doesNotMatch(detail, /of (?:21|31) omitted/);
+      const shown = JSON.parse(detail);
+      if (index === 2) {
+        assert.match(shown.fields.field0, /^VALUE-0-/);
+        assert.match(shown.fields.field149, /^VALUE-149-/);
+        assert.match(detail, /entries 16-135 of 150 omitted/);
+      } else {
+        assert.match(shown.edits[0].oldText, /^OLD-0-/);
+        assert.match(shown.edits.at(-1).newText, /-NEW-149$/);
+        assert.match(detail, /entries 11-140 of 150 omitted/);
+      }
+    }
   });
 });
 

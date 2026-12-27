@@ -917,7 +917,7 @@ test("restore after an interrupted landing of a follow-up names Continue, which 
 
 async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, attached = false, forgeAccepted = false, afterAcceptance = false, manual, refuse, step, act }: {
   kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean; unchanged?: boolean; outlived?: boolean; attached?: boolean;
-  forgeAccepted?: boolean; afterAcceptance?: boolean; manual?: "clean" | "conflict" | "waiting" | "revert" | "delete" | "ignored"; refuse?: "strict" | "in-place";
+  forgeAccepted?: boolean; afterAcceptance?: boolean; manual?: "clean" | "conflict" | "waiting" | "revert" | "delete" | "ignored" | "untrack"; refuse?: "strict" | "in-place";
   step: RegExp; act: "salvage" | "in-place" | "replace" | "continue";
 }): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
@@ -954,7 +954,13 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
     const passReviewing = `const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>{${reviewLog}process.stdout.write(JSON.stringify({verdict:'pass',summary:'ok',findings:[]}));});`;
     const reviewing = afterAcceptance ? passReviewing : passReviewing.replace("process.stdout.write",
       `if(fs.existsSync(${JSON.stringify(attempted)})){${kill}return;}process.stdout.write`);
-    const edit = manual === "ignored"
+    const edit = manual === "untrack"
+      ? `if(again){
+           fs.writeFileSync('base.txt','base\\n');
+           fs.writeFileSync('.gitignore','base.txt\\n');
+           require('node:child_process').execFileSync('git',['rm','--cached','--ignore-unmatch','base.txt']);
+         }else{fs.writeFileSync('base.txt','first\\n');}`
+      : manual === "ignored"
       ? `if(again){
            fs.writeFileSync('.gitignore','*.log\\n');
            fs.writeFileSync('base.txt','second\\n');
@@ -1187,6 +1193,16 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
     if (act === "continue") {
       if (manual) {
         assert.equal(await readFile(join(root, "base.txt"), "utf8"), "first\n");
+        if (manual === "untrack") {
+          assert.match(messages[0]!.content, step);
+          assert.equal(await readFile(join(saved.waveRoot!, "workers", saved.taskId, "base.txt"), "utf8"), "base\n");
+          const merged = await second.forceMerge({ executionId, taskId: saved.taskId, actor: "model",
+            mergeAnyhow: false, instructionId: "force-untrack" });
+          assert.equal(merged.tasks[0]!.state, "landed");
+          assert.equal(await readFile(join(root, ".gitignore"), "utf8"), "base.txt\n");
+          await assert.rejects(readFile(join(root, "base.txt")), { code: "ENOENT" });
+          return;
+        }
         if (manual === "ignored") {
           assert.match(messages[0]!.content, step);
           if (midTurn) assert.equal(await readFile(join(root, "out.log"), "utf8"), "tracked\n");
@@ -1278,6 +1294,15 @@ test("ForceMerge keeps a checkpoint file ignored during an interrupted follow-up
 
 test("ForceMerge lands a force-added ignored file from an accepted follow-up", () =>
   crashInterrupted({ followUp: true, afterAcceptance: true, manual: "ignored", act: "continue", step: /SubtasksForceMerge/ }));
+
+test("ForceMerge respects an ignored index deletion after a mid-turn crash", () =>
+  crashInterrupted({ followUp: true, midTurn: true, outlived: true, manual: "untrack", act: "continue", step: outlivedStep }));
+
+test("ForceMerge respects an ignored index deletion after a review crash", () =>
+  crashInterrupted({ followUp: true, manual: "untrack", act: "continue", step: /SubtasksContinue/ }));
+
+test("ForceMerge respects an ignored index deletion after an acceptance crash", () =>
+  crashInterrupted({ followUp: true, afterAcceptance: true, manual: "untrack", act: "continue", step: /SubtasksForceMerge/ }));
 
 test("Continue respects an owner edit after ForceMerge lands an accepted follow-up", () =>
   crashInterrupted({ followUp: true, afterAcceptance: true, manual: "clean", act: "continue", step: /SubtasksForceMerge/ }));

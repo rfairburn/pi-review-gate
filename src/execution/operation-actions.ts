@@ -311,6 +311,8 @@ export async function inspectWaveRoot(inputWaveRoot: string): Promise<{
 
 async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperation>>, input: {
   bundle: ReattachmentBundle;
+  /** Last snapshot settled by ForceMerge or MarkClean, not by a wave landing. */
+  manualLandingBase?: string;
   instructions: string;
   instructionId: string;
   /**
@@ -479,7 +481,8 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   priorCheckpoint = record.checkpoint;
   }
   const manifestTask = manifest.tasks.find(item => item.taskId === record.taskId);
-  const previouslyLanded = record.state === "landed" || manifest.landingStatus === "landed" || manifestTask?.lastLandedCommitSha !== undefined;
+  const previouslyLanded = record.state === "landed" || manifest.landingStatus === "landed"
+    || manifestTask?.lastLandedCommitSha !== undefined || input.manualLandingBase !== undefined;
   if (previouslyLanded && !priorCheckpoint) {
     throw new Error(`${IN_PLACE_REFUSED} this wave previously landed, but no verified checkpoint identifies the landed base: ${inPlacePreflight?.checkpointError ?? "checkpoint missing"}.`);
   }
@@ -489,7 +492,8 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   let continuationLandingBase: string | undefined;
   if (previouslyLanded) {
     const landed = record.state === "landed" ? priorCheckpoint!.commitSha
-      : manifestTask?.lastLandedCommitSha ?? manifest.integrationWorkerMappings?.find(item => item.taskId === record.taskId)?.originalCommitSha
+      : input.manualLandingBase ?? manifestTask?.lastLandedCommitSha
+        ?? manifest.integrationWorkerMappings?.find(item => item.taskId === record.taskId)?.originalCommitSha
         ?? (manifest.integrationStatus === "no_changes" ? capture.baseCommit : undefined);
     if (!landed || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(landed)) {
       throw new Error("Cannot verify the last landing's worker commit; preserve the retained files and inspect the wave before continuing.");

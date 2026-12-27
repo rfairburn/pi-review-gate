@@ -908,9 +908,9 @@ test("restore after an interrupted landing with a forged manifest names no comma
 
 test("restore after an interrupted landing of a follow-up names Continue, which recovers the landing", () => landingInterrupted(false, true));
 
-async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, attached = false, forgeAccepted = false, afterAcceptance = false, refuse, step, act }: {
+async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, attached = false, forgeAccepted = false, afterAcceptance = false, manual, refuse, step, act }: {
   kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean; unchanged?: boolean; outlived?: boolean; attached?: boolean;
-  forgeAccepted?: boolean; afterAcceptance?: boolean; refuse?: "strict" | "in-place";
+  forgeAccepted?: boolean; afterAcceptance?: boolean; manual?: "clean" | "conflict"; refuse?: "strict" | "in-place";
   step: RegExp; act: "salvage" | "in-place" | "replace" | "continue";
 }): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
@@ -1054,7 +1054,7 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
         && !internals(controller).runtimes.size);
       const settled = controller.inspect(executionId).tasks[0]!;
       assert.equal(settled.state, "landed", settled.error ?? settled.summary);
-      assert.equal(await readFile(join(root, "base.txt"), "utf8"), followUp ? "second\n" : "unfinished\n");
+      assert.equal(await readFile(join(root, "base.txt"), "utf8"), manual ? "first\n" : "second\n");
       assert.equal(await readFile(join(root, "other.txt"), "utf8"), "other\n");
       assert.equal(await reviewCount(), beforeReviews + 1, "the recovered candidate gets a fresh review");
       const cycle = settled.result?.taskResults[0]?.reviewCycles?.at(-1);
@@ -1062,7 +1062,7 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
       assert.equal(cycle!.verdict, "pass");
       const capture = JSON.parse(await readFile(join(saved.waveRoot!, "capture.json"), "utf8"));
       assert.equal(await git(capture.repositoryPath, "show", `${cycle!.candidateCommit}:base.txt`),
-        followUp ? "second" : "unfinished", "the fresh review contains the interrupted edit");
+        "second", "the fresh review contains the interrupted edit");
       assert.equal(await git(capture.repositoryPath, "show", `${cycle!.candidateCommit}:other.txt`), "other",
         "the fresh review also contains other.txt");
       if (expectContinueNotice) {
@@ -1155,6 +1155,23 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
       return;
     }
     if (act === "continue") {
+      if (manual) {
+        // ForceMerge compares with the original capture. Either allow it to
+        // apply cleanly or keep the owner's side of its conflict, then restart.
+        if (manual === "clean") await writeFile(join(root, "base.txt"), "base\n");
+        const merged = await second.forceMerge({ executionId, taskId: saved.taskId, actor: "model",
+          mergeAnyhow: false, instructionId: "force-follow-up" });
+        assert.equal(merged.tasks[0]!.state, manual === "clean" ? "landed" : "conflicted");
+        if (manual === "clean") assert.equal(await readFile(join(root, "base.txt"), "utf8"), "second\n");
+        await writeFile(join(root, "base.txt"), "first\n");
+        if (manual === "conflict") assert.equal((await second.markClean()).cleared, true);
+        const resumed = second.associations();
+        await second.detach();
+        const third = owner();
+        await third.restore(resumed);
+        await recoverWithContinue(third, false);
+        return;
+      }
       await recoverWithContinue(second, !forgeAccepted && !outlived);
       return;
     }
@@ -1191,6 +1208,12 @@ test("a crash in the first turn of an in-place task names a replacement, which f
 test("a crash between accepting and landing a follow-up preserves both edits on Continue", () =>
   crashInterrupted({ followUp: true, afterAcceptance: true, act: "continue",
     step: /SubtasksForceMerge to land it without running the worker again/ }));
+
+test("Continue respects an owner edit after ForceMerge lands an accepted follow-up", () =>
+  crashInterrupted({ followUp: true, afterAcceptance: true, manual: "clean", act: "continue", step: /SubtasksForceMerge/ }));
+
+test("Continue respects the conflict resolution after MarkClean settles a follow-up", () =>
+  crashInterrupted({ followUp: true, afterAcceptance: true, manual: "conflict", act: "continue", step: /SubtasksForceMerge/ }));
 
 test("a crash mid-follow-up names Continue and lands second plus other.txt after a fresh review", () =>
   crashInterrupted({ followUp: true, midTurn: true, act: "continue",

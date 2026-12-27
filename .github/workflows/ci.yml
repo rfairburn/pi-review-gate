@@ -1472,6 +1472,8 @@ jobs:
           --test-name-pattern="^a crash in the first turn with evidence fallback On refuses in-place continuation, then salvages the interrupted edit$"
           --test-name-pattern="^a crash in the first turn after a retry refuses strict continuation, then salvages$"
           --test-name-pattern="^a crash between accepting and landing a follow-up preserves both edits on Continue$"
+          --test-name-pattern="^Continue respects an owner edit after ForceMerge lands an accepted follow-up$"
+          --test-name-pattern="^Continue respects the conflict resolution after MarkClean settles a follow-up$"
           --test-name-pattern="^a crash mid-follow-up names Continue and lands second plus other.txt after a fresh review$"
           --test-name-pattern="^a crash while a follow-up to no-changes work is reviewed names Continue and recovers$"
           --test-name-pattern="^a crash while a follow-up is reviewed names Continue and runs a fresh review without skipping second$"

@@ -958,6 +958,8 @@
             "^a crash in the first turn with evidence fallback On refuses in-place continuation, then salvages the interrupted edit$",
             "^a crash in the first turn after a retry refuses strict continuation, then salvages$",
             "^a crash between accepting and landing a follow-up preserves both edits on Continue$",
+            "^Continue respects an owner edit after ForceMerge lands an accepted follow-up$",
+            "^Continue respects the conflict resolution after MarkClean settles a follow-up$",
             "^a crash mid-follow-up names Continue and lands second plus other.txt after a fresh review$",
             "^a crash while a follow-up to no-changes work is reviewed names Continue and recovers$",
             "^a crash while a follow-up is reviewed names Continue and runs a fresh review without skipping second$",

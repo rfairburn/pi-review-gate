@@ -5739,6 +5739,7 @@ export class BackgroundExecutionController {
           ...(gateSidecars.length > 0 ? { sidecars: gateSidecars } : {}),
         };
         this.setConflictGate(conflictGate);
+        task.conflictCandidate = { manifestPath: materialized.manifestPath, commitSha };
         pending.gateChanges.created.push(conflictGate);
         transitionTask(group, task, "conflicted", "conflict");
         const salvageConflictNote = source.kind === "salvage" && source.supersededCheckpoint
@@ -5810,6 +5811,7 @@ export class BackgroundExecutionController {
         await this.completeLandedBookkeeping(task, "salvage provenance", () =>
           recordSalvageProvenanceIncident(task, salvageProvenance));
       }
+      task.manualLandingBase = commitSha;
       transitionTask(group, task, "landed", "recovery");
       await this.completeLandedBookkeeping(task, "durable save", () => this.save(group), "landed", recordWarning);
       await this.completeLandedBookkeeping(task, "association publish", () => this.publishAssociations(), "landed", recordWarning);
@@ -5996,6 +5998,10 @@ export class BackgroundExecutionController {
       const group = this.groups.get(gate.executionId);
       const task = group?.tasks.find((candidate) => candidate.taskId === gate.taskId);
       if (task) {
+        if (task.conflictCandidate && task.conflictCandidate.manifestPath === gate.manifestPath) {
+          task.manualLandingBase = task.conflictCandidate.commitSha;
+          delete task.conflictCandidate;
+        }
         transitionTask(group!, task, "landed", "conflict");
         task.summary = "Conflict resolution was validated and marked landed.";
         task.updatedAt = new Date().toISOString();

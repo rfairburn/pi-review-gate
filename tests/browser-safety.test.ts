@@ -35,8 +35,11 @@ async function fixture(html: string, shortDeadlines = false) {
       return ref;
     },
     async close() {
-      await manager.shutdown();
-      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      try {
+        await manager.shutdown();
+      } finally {
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
     },
   };
 }

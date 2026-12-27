@@ -423,10 +423,13 @@ test("chess-like page initializes real WebSocket state through the authenticated
     assert.ok(closed.broker && closed.broker.connections >= 2, "page and websocket connections accounted for");
     await eventually(async () => assert.equal(harness.sockets.size, 0), 15_000);
   } finally {
-    await harness.manager.shutdown();
-    wsOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      wsOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -493,11 +496,14 @@ probe("secure", "wss://wss.test:${securePort}/echo");
     assert.ok(closed.broker && closed.broker.connections >= 3);
     await eventually(async () => assert.equal(harness.sockets.size, 0), 15_000);
   } finally {
-    await harness.manager.shutdown();
-    plainOrigin.close();
-    secureOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      plainOrigin.close();
+      secureOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -531,10 +537,13 @@ window.__openCross = (url) => new Promise((resolve, reject) => {
     assert.equal(created?.origin, `ws://ws.test:${echoPort}`, "diagnostic origin is the socket target, not the page host");
     await harness.manager.close(opened.session);
   } finally {
-    await harness.manager.shutdown();
-    echoOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      echoOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -567,10 +576,13 @@ setTimeout(() => {
     assert.equal(created?.origin, `ws://ws.test:${echoPort}`, "delayed socket recorded created");
     await harness.manager.close(opened.session);
   } finally {
-    await harness.manager.shutdown();
-    echoOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      echoOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -782,10 +794,13 @@ window.__attempt = (name, url) => new Promise((resolve) => {
     assert.ok(failures.includes("websocket URL exceeds bound"));
     await harness.manager.close(opened.session);
   } finally {
-    await harness.manager.shutdown();
-    wsOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      wsOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -824,10 +839,13 @@ test("origin error and close drain live WebSockets without leaking sockets", asy
     await eventually(async () => assert.equal(harness.sockets.size, 0), 15_000);
     await eventually(async () => assert.equal(wsOrigin.clients.length, 0), 15_000);
   } finally {
-    await harness.manager.shutdown();
-    wsOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      wsOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -942,10 +960,13 @@ test("frame payload markers never appear in diagnostics or tool text", async () 
     const closed = await harness.manager.close(opened.session);
     assert.ok(!JSON.stringify(closed).includes(marker), "close result carries no frame content");
   } finally {
-    await harness.manager.shutdown();
-    wsOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      wsOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -985,9 +1006,12 @@ test("duplicate open with a live WebSocket preserves recovery guidance and the s
     assert.equal(closed.closed, true);
     await eventually(async () => assert.equal(harness.sockets.size, 0), 15_000);
   } finally {
-    await harness.manager.shutdown();
-    wsOrigin.close();
-    httpOrigin.server.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await harness.manager.shutdown();
+    } finally {
+      wsOrigin.close();
+      httpOrigin.server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });

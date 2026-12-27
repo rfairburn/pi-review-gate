@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { settleWritingChild } from "../capture";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { worktreeGitMarkerPath, worktreeRemovalPath } from "./operation-record";
 import { WaveCaptureResult } from "./wave-repository";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 
@@ -528,11 +529,13 @@ export async function isWorktreeClean(worktreePath: string): Promise<boolean> {
  * Conservatively remove a managed worktree.
  *
  * Only removes if the worktree is clean. Refuses dirty or untracked worktrees
- * and leaves recovery data intact. No force-remove option.
+ * and leaves recovery data intact. No force-remove option. `beforeRemove` runs
+ * once the worktree is known to be clean and before anything is deleted.
  */
 export async function removeWorktree(
   worktreePath: string,
   repoPath: string,
+  beforeRemove?: () => Promise<void>,
 ): Promise<void> {
   // Removal deregisters the worktree in the repository's shared
   // administration, so it is serialized with concurrent registration and
@@ -550,9 +553,47 @@ export async function removeWorktree(
       );
     }
 
+    await beforeRemove?.();
     // No --force: git itself refuses worktrees with untracked/modified files.
     await gitCmd(["worktree", "remove", worktreePath], repoPath);
   });
+}
+
+/**
+ * #1349: remove a task's worktree so that a removal that stops partway is never
+ * mistaken for a retained worktree.
+ */
+export async function removeTaskWorktree(task: { worktreeRoot: string; artifactDir: string }, repoPath: string): Promise<void> {
+  const { worktreeRoot } = task;
+  const removal = worktreeRemovalPath(task);
+  const gitMarker = worktreeGitMarkerPath(task);
+  try {
+    await removeWorktree(worktreeRoot, repoPath, async () => {
+      await fs.mkdir(task.artifactDir, { recursive: true });
+      await fs.writeFile(removal, `Removing ${worktreeRoot} did not finish, so files may be missing from it.\n`);
+      await fs.writeFile(gitMarker, `Git may still be using ${worktreeRoot}. Delete this file only when no Git process uses that folder.\n`);
+    });
+  } catch (error) {
+    if (isCleanupUnconfirmed(error)) throw error;
+    // Git refuses, for example, a file that has just appeared. Such a folder is
+    // kept and used as it is. If a file here stays, the folder is only refused.
+    if (await lostNoFiles(worktreeRoot)) await fs.rm(removal, { force: true }).catch(() => undefined);
+    await fs.rm(gitMarker, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await fs.rm(gitMarker, { force: true });
+  await fs.rm(removal, { force: true });
+}
+
+/** Whether a worktree that was clean before its removal failed still has its Git link and every tracked file. */
+async function lostNoFiles(worktreeRoot: string): Promise<boolean> {
+  try {
+    await fs.lstat(join(worktreeRoot, ".git"));
+    return await gitOut(["ls-files", "--deleted"], worktreeRoot) === "";
+  } catch (error) {
+    ignoreConfirmedFailure(error);
+    return false;
+  }
 }
 
 // ── ref pinning ──────────────────────────────────────────────────────────────

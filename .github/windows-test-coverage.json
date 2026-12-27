@@ -401,6 +401,7 @@
       "reason": "A real Chromium tree must disappear after the owned force-close path while the test owner remains alive.",
       "nativeCases": [
         "real local Chromium hung graceful close forces owned process tree after five seconds with owner alive",
+        "a forced Chromium stop that needs over five seconds is still confirmed",
         "a recorded descendant whose intermediate parent exited first is still verified, and a failed probe proves nothing"
       ],
       "invocations": [{
@@ -4379,6 +4380,22 @@
     "tests/windows-powershell-discovery.test.ts": {
       "triage": "b",
       "reason": "Injected where/existence-check seams for findWindowsExecutable and findWindowsPowerShell."
+    },
+    "tests/windows-worker-second-taskkill.test.ts": {
+      "triage": "a",
+      "reason": "Windows-only (skip !== win32): real Pi, Codex and Claude worker processes are ended by the real taskkill /T /F, and the second attempt comes due before Node reports their exit.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a late second taskkill keeps a stopped Pi worker's cleanup certain",
+        "a late second taskkill keeps a failed Pi compaction's cleanup certain",
+        "a late second taskkill keeps a cancelled Codex worker's cleanup certain",
+        "a late second taskkill keeps an interrupted Claude worker's shutdown verified"
+      ]
     },
     "tests/windows-file-id-precision.test.ts": {
       "triage": "a",

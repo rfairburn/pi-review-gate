@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { CodexExecutorConfig } from "../../config";
 import { codexDynamicToolIsError } from "../../evidence";
-import { reviewerEnv, terminateProcessTree, waitForProcessCloseBounded, waitForPromiseBounded, type BoundedProcessClose, type ProcessRunResult } from "../../adapters/process";
+import { processTreeTerminator, reviewerEnv, waitForProcessCloseBounded, waitForPromiseBounded, type BoundedProcessClose, type ProcessRunResult } from "../../adapters/process";
 import { BoundedTextAccumulator, MEBIBYTE } from "../../jsonl";
 import { writeExecutorArtifacts } from "../artifacts";
 import type {
@@ -625,14 +625,15 @@ class AppServerRpc {
     // latches uncertainty before local destruction can synthesize a close.
     void waitForProcessCloseBounded(this.proc, CODEX_TERMINAL_DRAIN_MS, (close) => this.finishClose(close))
       .then((close) => this.finishClose(close));
+    const terminateTree = processTreeTerminator(this.proc);
     this.forceKillTimer = setTimeout(() => {
       this.forceKillTimer = undefined;
       // POSIX groups remain owned even after leader exit. Native Windows
       // exited-root/undefined-PID safeguards remain in terminateProcessTree.
-      this.recordTerminationFailure(terminateProcessTree(this.proc, "SIGKILL"));
+      this.recordTerminationFailure(terminateTree("SIGKILL"));
     }, CODEX_TERMINATION_ESCALATION_MS);
     this.forceKillTimer.unref?.();
-    this.recordTerminationFailure(terminateProcessTree(this.proc, "SIGTERM"));
+    this.recordTerminationFailure(terminateTree("SIGTERM"));
     return nativeReply;
   }
 

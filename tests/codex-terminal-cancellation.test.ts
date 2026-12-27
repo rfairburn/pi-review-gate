@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CodexExecutorAdapter } from "../src/execution/adapters/codex-cli";
-import { terminateProcessTree } from "../src/adapters/process";
+import { processTreeTerminator, terminateProcessTree } from "../src/adapters/process";
 import type { ExecutorLiveControl, ExecutorRequest, ExecutorTurn } from "../src/execution/types";
 
 function deferred<T>() {
@@ -513,9 +513,9 @@ test('POSIX owned-group escalation still reaches inherited-pipe descendants afte
 });
 
 test('supplemental simulated signaling refusal: actual root close cannot confirm owned-group cleanup',async()=>{
-  const processModule=require('../src/adapters/process') as {terminateProcessTree:typeof terminateProcessTree};
-  const original=processModule.terminateProcessTree;
-  processModule.terminateProcessTree=(child,signal)=>{
+  const processModule=require('../src/adapters/process') as {processTreeTerminator:typeof processTreeTerminator};
+  const original=processModule.processTreeTerminator;
+  processModule.processTreeTerminator=child=>signal=>{
     // Test-only failure injection, NOT OS evidence of a failed group signal.
     // The real root still closes; the production safety path must not turn
     // that close into verified descendant cleanup or an ownership release.
@@ -530,5 +530,5 @@ test('supplemental simulated signaling refusal: actual root close cannot confirm
       assert.match(result.failure?.message??'',/SIMULATED/);
       assert.equal(f.exits.length,0);
     });
-  }finally{processModule.terminateProcessTree=original;}
+  }finally{processModule.processTreeTerminator=original;}
 });

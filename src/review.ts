@@ -2463,6 +2463,7 @@ async function settleReviewEvidence(
     // Latch only after the mandatory local warning and cancellation check. A
     // staged settlement latches at the commit that actually keeps its basis.
     if (sessionTransition && local.deferSessionLatch !== true) latchPrimarySnapshotFallback(policy.session);
+    const kept = input.window?.activeExchange?.baseline ?? baseline;
     return { evidenceMethod: method, evidenceCoverageNotice: coverageNotice, workspaceChanges: [], exchangeWorkspaceChanges: [],
       snapshotOmissions: [], snapshotOmissionsTruncated: false, ownershipTransferred: false,
       // Staged, not published: the native lane pairs the window with this basis
@@ -2474,7 +2475,9 @@ async function settleReviewEvidence(
       // own basis. A consultation mutates nothing and keeps the window's basis.
       reviewedBaseline: stageNativeFallback || (fallback && deferBaselinePromotion && options.preserveWindowBaseline !== true)
         ? baseline
-        : (input.window?.activeExchange?.baseline ?? baseline),
+        // #1348: an isolated worker's fallback keeps a snapshot older than the
+        // work it just assessed, so the next response's own delta is unknown.
+        : fallback && policy.scope === "worktree" ? withUnmeasuredExchange(kept) : kept,
       // A staged NATIVE fallback gets no shared promotion callback at all. The
       // lane commits the basis itself, with the recorded transmission: handing
       // `runReviewSettled` a promotion here would publish the Tools-only basis
@@ -3469,11 +3472,16 @@ async function settleReviewEvidence(
       input.signal?.throwIfAborted();
       const basis = input.window?.activeExchange?.baseline ?? legacyOrTypedBasis();
       return { ...settleExactChangeOnly(exact, input.exactChange, input.window,
-        basis.kind === "snapshot" ? { ...basis, exchangeUnmeasured: true } : basis), request };
+        withUnmeasuredExchange(basis)), request };
     }
     return evidenceUnavailable(failure, legacyOrTypedBasis(), error instanceof ReviewEvidenceUnavailable ? error.localCause
       : timedOut ? describeReviewCheckpointFailure("capturing the workspace snapshot", error) : undefined);
   }
+}
+
+/** Mark a kept snapshot basis that predates work already reviewed (#1286, #1348). The original object is not changed. */
+function withUnmeasuredExchange(basis: ReviewBaseline): ReviewBaseline {
+  return basis.kind === "snapshot" ? { ...basis, exchangeUnmeasured: true } : basis;
 }
 
 /** Settle on the exact patch alone; `basis` stays the comparison basis for later rounds (#1286). */

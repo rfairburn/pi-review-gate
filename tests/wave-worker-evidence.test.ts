@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFile, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import test, { mock } from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
@@ -1240,6 +1240,74 @@ test("#1286 a failed binary listing is disclosed and never costs the exact patch
   } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
 });
 
+for (const failure of ["the patch is unavailable", "the settlement snapshot fails"] as const) {
+  test(`#1348 a correction after a Tools only fallback is not credited with earlier work when ${failure}`, async () => {
+    const f = await fixture();
+    try {
+      const cfg = config(f.root); cfg.maxCorrectionCycles = 3;
+      cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REVIEW_NEEDS_CHANGES: "1" };
+      if (failure === "the patch is unavailable") {
+        const build = waveCommits.buildCandidateReviewPatch; let attempts = 0;
+        mock.method(waveCommits, "buildCandidateReviewPatch", async (...args: Parameters<typeof build>) => {
+          if (++attempts === 1) throw new waveCommits.CandidateReviewPatchAcquisitionFailure("candidate_review_patch", "capture_timeout");
+          return build(...args);
+        });
+      } else {
+        const snapshot = captureModule.createWorkspaceSnapshot; let captures = 0;
+        mock.method(captureModule, "createWorkspaceSnapshot", async (cwd: string, options: Parameters<typeof snapshot>[1]) => {
+          if (++captures === 2) throw new Error("unreadable entry");
+          return snapshot(cwd, options);
+        });
+      }
+      installAdapter(async (request, turn) => { if (turn <= 3) await observedWrite(request, `CREDIT-${turn}\n`); });
+      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+      const outputs = result.reviewCycles.map((cycle) => cycle.reviewOutput);
+      assert.deepEqual(outputs.map((output) => output.evidenceMethod), ["tool-only-fallback", "snapshot", "snapshot"], result.error);
+      const record = (response: string, file: string) => readFile(join(outputs[2]!.bundleDir!, "exchanges", response, file), "utf8");
+      assert.match(await record("0001", "submitted.patch"), /own workspace delta was not measured/);
+      assert.match(await record("0001", "side-effects.patch"), /no captured side-effect changes/, "committed work is not relabelled as a side effect");
+      assert.match(await record("0002", "submitted.patch"), /-CREDIT-2\n\+CREDIT-3/, "the next response is measured again");
+      const inputs = await proof(f.root);
+      assert.match(inputs[1]!.patch, /\+CREDIT-2/); assert.match(inputs[2]!.patch, /\+CREDIT-3/);
+      const metadata = JSON.parse(await readFile(join(outputs[1]!.invocationDir!, "metadata.json"), "utf8"));
+      assert.equal(metadata.exactSnapshotReviewed, true, "the full comparison of that round is still certified");
+    } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  });
+}
+
+for (const interruption of ["timeout", "cancellation"] as const) {
+  test(`#1348 a binary listing ${interruption} with a stuck Git child reports cleanup_unconfirmed`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "prg-stuck-listing-")), oldPath = process.env.PATH;
+    let child: number | undefined;
+    try {
+      // Node stands in for Git, so this also hangs on Windows: `git diff …` runs the script named diff.
+      const bin = join(root, "bin"), pid = join(root, "pid"); await mkdir(bin);
+      if (process.platform === "win32") await copyFile(process.execPath, join(bin, "git.exe"));
+      else await symlink(process.execPath, join(bin, "git"));
+      await writeFile(join(root, "diff"), `require("node:fs").writeFileSync(${JSON.stringify(pid)}, String(process.pid)); setInterval(() => {}, 1000);`);
+      process.env.PATH = `${bin}${delimiter}${oldPath}`;
+      const bounds = stickDiff("--numstat"), abort = new AbortController();
+      const outcome = waveCommits.listCandidateBinaryPaths(root, "a", "b", { signal: abort.signal, timeoutMs: interruption === "timeout" ? 3_000 : 60_000 })
+        .then((value) => ({ value }), (error: Error) => ({ error }));
+      const deadline = Date.now() + 20_000;
+      while (!(child = Number(await readFile(pid, "utf8").catch(() => "")) || undefined)) { assert.ok(Date.now() < deadline, "Git started"); await new Promise((done) => setTimeout(done, 20)); }
+      if (interruption === "cancellation") abort.abort(new Error("user cancelled"));
+      const settled = await outcome;
+      assert.ok("error" in settled, "a Git process that may still run is not a missing label");
+      assert.match(settled.error.message, /^cleanup_unconfirmed: /);
+      assert.deepEqual(bounds, [60_000]);
+      assert.ok(alive(child));
+    } finally {
+      process.env.PATH = oldPath; mock.restoreAll();
+      if (child !== undefined) {
+        try { process.kill(child, "SIGKILL"); } catch { /* already gone */ }
+        for (let tries = 0; alive(child) && tries < 200; tries++) await new Promise((done) => setTimeout(done, 25));
+      }
+      await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  });
+}
+
 test("#1286 a review alias moved during an expired settlement snapshot blocks the review", async () => {
   const f = await fixture();
   try {
@@ -1286,10 +1354,10 @@ test("#1200 cancellation during a hanging review patch settles cancelled, never 
 });
 
 /** Accept kills of the hung diff without effect, and shorten only the settlement bound. */
-function stickDiff(): number[] {
+function stickDiff(word = "--raw"): number[] {
   const kill = ChildProcess.prototype.kill, timeout = globalThis.setTimeout, bounds: number[] = [];
   mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess, signal?: NodeJS.Signals) {
-    return this.spawnargs.includes("--raw") ? true : kill.call(this, signal);
+    return this.spawnargs.includes(word) ? true : kill.call(this, signal);
   });
   mock.method(globalThis, "setTimeout", ((run: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
     if (ms === 30_000 || !run.toString().includes("killedChildUnconfirmed")) return timeout(run, ms, ...args);

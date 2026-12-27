@@ -20,7 +20,9 @@ import * as review from "../src/review";
 import * as processArtifacts from "../src/adapters/process";
 import { fakeNeedsChangesConfig } from "./helpers";
 
-async function until(probe: () => boolean | Promise<boolean>, label: string, ms = 5000): Promise<void> {
+// Starting a process can take over five seconds on a busy machine. Stay below
+// the fixture processes' own 18 second lifetime.
+async function until(probe: () => boolean | Promise<boolean>, label: string, ms = 15_000): Promise<void> {
   const deadline = Date.now() + ms;
   while (!await probe()) {
     assert.ok(Date.now() < deadline, `bounded fixture wait: ${label}`);

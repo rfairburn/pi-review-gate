@@ -17,6 +17,7 @@ import {
   createWorkerWorktree,
   pinCommit,
   ignoreConfirmedFailure,
+  removeTaskWorktree,
   removeWorktree,
   worktreeCleanupWarning,
   isWorktreeClean,
@@ -632,11 +633,12 @@ function buildTaskStatuses(
 async function cleanupWorktree(
   worktreeRoot: string,
   repoPath: string,
+  artifactDir?: string,
 ): Promise<Error | undefined> {
   try {
     const clean = await isWorktreeClean(worktreeRoot);
     if (clean) {
-      await removeWorktree(worktreeRoot, repoPath);
+      await (artifactDir ? removeTaskWorktree({ worktreeRoot, artifactDir }, repoPath) : removeWorktree(worktreeRoot, repoPath));
     }
     // If not clean, preserve for diagnosis.
   } catch (error) {
@@ -1866,8 +1868,8 @@ async function cleanupWorktrees(
   integrationWorktree?: string,
 ): Promise<Error | undefined> {
   // Clean integration worktree last, if provided and clean.
-  for (const root of [...handles.map((handle) => handle.worktreeRoot), ...(integrationWorktree ? [integrationWorktree] : [])]) {
-    const unconfirmed = await cleanupWorktree(root, capture.repositoryPath);
+  for (const { worktreeRoot, artifactDir } of [...handles, ...(integrationWorktree ? [{ worktreeRoot: integrationWorktree, artifactDir: undefined }] : [])]) {
+    const unconfirmed = await cleanupWorktree(worktreeRoot, capture.repositoryPath, artifactDir);
     if (unconfirmed) return unconfirmed;
   }
   return undefined;

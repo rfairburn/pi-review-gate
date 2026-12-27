@@ -141,9 +141,9 @@ const CLAUDE_RESEARCH_POLICY_FLAGS = [
 
 export interface ClaudeExecutorDependencies {
   loadSdk?: () => Promise<{ query: typeof import("@anthropic-ai/claude-agent-sdk")["query"] }>;
-  /** Bound for explicit-interrupt acknowledgement plus terminal result (#310). */
+  /** Bound for explicit-interrupt acknowledgement plus terminal result (#310), and for the interrupt a timeout or cancellation sends. */
   interruptSettleMs?: number;
-  /** Per-signal grace for verifying owned process shutdown after explicit interruption (#310). */
+  /** Per-signal grace for verifying owned process shutdown after interruption, timeout or cancellation (#310). */
   processCleanupGraceMs?: number;
 }
 
@@ -202,9 +202,9 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
     let aborted = false;
     let interruptedByControl = false;
     let finished = false;
-    // The single owned-process shutdown of an explicit interruption (#310):
-    // started at the interruption's settlement boundary, awaited by both the
-    // interrupt acknowledgement and run cleanup. Resolves with a diagnostic
+    // The single owned-process shutdown of an explicit interruption (#310),
+    // timeout or cancellation: started at the settlement boundary, awaited by
+    // both the interrupt acknowledgement and run cleanup. Resolves with a diagnostic
     // when shutdown could not be verified, undefined otherwise.
     let ownedShutdown: Promise<string | undefined> | undefined;
     let terminationFailure: string | undefined;
@@ -249,7 +249,7 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
       }
       lifecycleExit = new Promise((resolvePromise) => {
         child!.once("exit", (code, signal) => {
-          if (interruptedByControl) {
+          if (interruptedByControl || ownedShutdown) {
             resolvePromise();
             return;
           }
@@ -496,15 +496,32 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
       abortController.abort();
       settleNow?.();
     };
+    // End the whole owned tree before the session closes, because closing it
+    // ends only the root. A root that already exited by itself has reported its
+    // own exit, and its tree can no longer be found through it.
+    const shutDownLiveProcess = (): void => {
+      if (child && child.exitCode === null && child.signalCode === null) void shutDownOwnedProcess();
+    };
+    // The SDK never bounds its interrupt request, so a worker too stuck to
+    // answer must not keep a timed-out or cancelled run alive.
+    const stopUnfinishedRun = (): void => {
+      void waitForPromiseBounded(
+        Promise.resolve().then(() => query?.interrupt()),
+        this.dependencies.interruptSettleMs ?? CLAUDE_INTERRUPT_SETTLE_MS,
+      ).then(() => {
+        shutDownLiveProcess();
+        closeQuerySession();
+      });
+    };
     const timeout = setTimeout(() => {
       timedOut = true;
-      void query?.interrupt().catch(() => undefined).finally(() => closeQuerySession());
+      stopUnfinishedRun();
     }, this.config.timeoutMs ?? 1_800_000);
     timeout.unref?.();
     const onAbort = () => {
       aborted = true;
       if (interruptedByControl) return;
-      void query?.interrupt().catch(() => undefined).finally(() => closeQuerySession());
+      stopUnfinishedRun();
     };
     request.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -716,11 +733,12 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
       request.signal?.removeEventListener("abort", onAbort);
       request.onLiveControl?.(undefined);
       input.close();
+      if (timedOut || aborted) shutDownLiveProcess();
       closeQuerySession();
       abortController.abort();
-      if (interruptedByControl) {
-        // Explicit interruption acknowledges only verified owned shutdown;
-        // an unverifiable group is reported, never assumed (#310).
+      if (interruptedByControl || ownedShutdown) {
+        // A stopped run acknowledges only verified owned shutdown; an
+        // unverifiable group is reported, never assumed (#310).
         terminationFailure = await shutDownOwnedProcess();
       } else {
         await lifecycleExit;
@@ -743,7 +761,7 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
         : finalResult.errors.join("; ") || finalResult.subtype
       : parsed.error;
     const terminationDiagnostic = terminationFailure
-      ? `Claude CLI shutdown after explicit interruption was not verified: ${terminationFailure}`
+      ? `Claude CLI shutdown after ${interruptedByControl ? "explicit interruption" : timedOut ? "timeout" : "cancellation"} was not verified: ${terminationFailure}`
       : undefined;
     const code = protocolFailure || resultError || steerDeliveryFailure || terminationDiagnostic ? 1 : 0;
     const output: ProcessRunResult = {

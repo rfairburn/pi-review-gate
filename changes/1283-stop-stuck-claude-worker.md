@@ -1,0 +1,1 @@
+- A Claude worker that times out or is cancelled now ends together with every program it started. It is also stopped when it is too stuck to answer the interrupt; before, such a run could wait forever.

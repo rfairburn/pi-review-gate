@@ -101,6 +101,7 @@ import {
   type NativeExchangeGuardSnapshot,
 } from "./session-host-windows-native-exchange-guard-contract";
 import { NODE_SECURITY_FLOOR_TEXT, stableNodeMeetsSecurityFloor } from "./node-security-floor";
+import { onExitWithCode } from "./windows-pty-exit";
 import { formatWindowsStartupDiagnostic } from "./session-host-windows-startup-trace-contract";
 
 export {
@@ -1015,7 +1016,7 @@ export class WindowsMainPtyDriver {
     this.initialModes = this.surface.inputModes();
     this.refreshFrame();
     this.dataSubscription = this.pty.onData((data) => this.onData(data));
-    this.exitSubscription = this.pty.onExit((event) => {
+    this.exitSubscription = onExitWithCode(this.pty, (event) => {
       this.exitEvent = event;
       this.exitSignal.notify();
       this.frameSignal.notify();

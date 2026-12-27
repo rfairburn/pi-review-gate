@@ -97,6 +97,7 @@ import {
   type WindowsPowerShellPin,
 } from "./session-host-native-windows-harness";
 import { NODE_SECURITY_FLOOR_TEXT, stableNodeMeetsSecurityFloor } from "./node-security-floor";
+import { onExitWithCode } from "./windows-pty-exit";
 
 export { WindowsOwnedExitObserver };
 export type { NativePtyHandle };
@@ -834,7 +835,7 @@ export class LauncherPtyDriver {
     this.modeSnapshots.push(this.initialModes);
     this.refreshFrame();
     this.dataSubscription = this.pty.onData((data) => this.onData(data));
-    this.exitSubscription = this.pty.onExit((event) => {
+    this.exitSubscription = onExitWithCode(this.pty, (event) => {
       this.exitEvent = event;
       this.exitSignal.notify();
       this.frameSignal.notify();

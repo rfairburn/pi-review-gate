@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import test, { after } from "node:test";
 import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
+import { onExitWithCode } from "./helpers/windows-pty-exit";
 
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import {
@@ -404,6 +405,8 @@ interface RealHandle {
   childPid?: number;
   /** Whether this fixture's own child reported the console-close notification. */
   consoleCloseNotice?: boolean;
+  /** The code the exit event itself carried; Windows can leave it out (#1369). */
+  reportedCode?: number;
   exit?: { exitCode: number; signal?: number };
 }
 
@@ -568,7 +571,8 @@ function makeHarness(label: string, root: string, options: HarnessOptions,
       const handle: RealHandle = { descriptor, pty, observation };
       handles.push(handle);
       nativeHandleWitness.push({ label, handle });
-      exitRegistrations.push(pty.onExit((event) => {
+      exitRegistrations.push(pty.onExit((event) => { handle.reportedCode = event.exitCode; }));
+      exitRegistrations.push(onExitWithCode(pty, (event) => {
         handle.exit = { exitCode: event.exitCode, ...(event.signal === undefined ? {} : { signal: event.signal }) };
       }));
       return pty;
@@ -1409,9 +1413,10 @@ test("a deliberate fixture exit and a confirmed owned Stop settle truthfully wit
     while (viewOf(harness.manager, exitId).lifecycle !== "exited" && Date.now() < exitDeadline) await sleep(25);
     const exited = viewOf(harness.manager, exitId);
     assert.equal(exited.lifecycle, "exited", "the manager settled the row on the real child's exit event");
-    assert.equal(exited.exitCode, 3, "the child's exit code propagates through the batch shim to the row");
+    while (exitHandle.exit === undefined && Date.now() < exitDeadline) await sleep(25);
+    assert.equal(exited.exitCode, exitHandle.reportedCode, "the row shows the code its exit event carried, or none when it carried none");
     assert.equal(exited.hasLiveProcess, false);
-    assert.equal(exitHandle.exit?.exitCode, 3, "this file witnessed the same exit on its own handle");
+    assert.equal(exitHandle.exit?.exitCode, 3, "the child's exit code propagates through the batch shim");
     assert.equal(harness.manager.resizeInstance(exitId, 90, 20), false, "a settled row is never resized");
 
     // 2. An unconfirmed Stop signals nothing and changes nothing: it makes no
@@ -1450,6 +1455,8 @@ test("a deliberate fixture exit and a confirmed owned Stop settle truthfully wit
     const stoppedView = viewOf(harness.manager, stopId);
     assert.equal(stoppedView.lifecycle, "exited");
     assert.equal(stoppedView.hasLiveProcess, false);
+    const stopDeadline = Date.now() + 15_000;
+    while (stopHandle.exit === undefined && Date.now() < stopDeadline) await sleep(25);
     assert.ok(stopHandle.exit, "this file witnessed the owned handle's exit event");
     assert.equal(typeof stopHandle.exit?.exitCode, "number", "the settled handle carries an observed exit code");
     // A Windows console child IS notified by the operating system when its own

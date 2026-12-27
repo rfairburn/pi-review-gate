@@ -101,6 +101,7 @@ import { DEFAULT_SHUTDOWN_KILL_MS } from "../../src/session-host/instances";
 import { resolveTrustedSystemPowerShell } from "../../src/session-host/network/peer-state-windows-permissions";
 import { TerminalSurface } from "../../src/session-host/terminal-surface";
 import { captureOwnedConptyReader, type OwnedConptyReaderRecord } from "../../src/session-host/windows-conpty-reader";
+import { onExitWithCode } from "../helpers/windows-pty-exit";
 
 const BOUND_MS = 20_000;
 const NONCE_EXIT_BOUND_MS = 5_000;
@@ -411,9 +412,9 @@ class OwnedWrapperSession {
       this.sawOutput = true;
       onData(chunk);
     });
-    child.onExit((event) => {
+    child.onExit(() => { this.exitAt = performance.now(); });
+    onExitWithCode(child, (event) => {
       this.exit = event;
-      this.exitAt = performance.now();
       resolve();
     });
   }

@@ -660,7 +660,9 @@ passed, the reviewer can see the discrepancy. A reply is a peer's report,
 not a locally observed test, human instruction or approval. Sending does not
 prove anyone read the message. Pi records the incoming custom message at
 consumption; hosted Claude Code and Codex record confirmed handoffs, not
-prompt echoes. `SubtasksSend` is recorded on the sending worker only. Message
+prompt echoes. A handoff before a hosted review interval opens waits in
+memory for the same live target. A restart or target change before it attaches
+can lose that report. `SubtasksSend` is recorded on the sending worker only. Message
 text uses the same size limits and best-effort secret redaction as other tool
 evidence. Do not rely on redaction to remove every sensitive value.
 

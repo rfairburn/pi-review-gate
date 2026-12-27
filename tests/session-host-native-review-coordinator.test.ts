@@ -1944,7 +1944,7 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
           call: passEdge("codex-tui", "spawnAgent", toolId, "start", { prompt: "read only" }),
           result: passEdge("codex-tui", "spawnAgent", toolId, "end", { status: "completed" }),
         };
-    const assertChildWriteEvidence = (bundle: { readonly evidence: EvidenceBundle }, toolId: string, exchange: number): void => {
+    const assertChildWriteEvidence = (bundle: { readonly evidence: ReturnType<typeof readReviewerEvidence> }, toolId: string, exchange: number): void => {
       const toolName = backend === "claude" ? "Write" : "write";
       const events = bundle.evidence.events.filter(event => event.exchangeSequence === exchange);
       assert.deepEqual(events.map(event => [event.phase, event.toolName, event.observationId, event.childAgentId]), [
@@ -2739,7 +2739,9 @@ test("#772: early replay ledger overflow withholds new-turn observations but not
     }
     const overflow = observation(session, "turn-b", "overflow", "untracked early tool");
     coordinator.noteToolObservation(overflow);
-    assert.deepEqual(await send(ups(session), "turn-b"), { action: "allow" });
+    const opening = send(ups(session), "turn-b");
+    coordinator.notePeerMessage(session, "confirmed during overflow", () => true);
+    assert.deepEqual(await opening, { action: "allow" });
     coordinator.noteToolObservation(overflow);
     coordinator.noteToolObservation(observation(session, "turn-b", "new", "new tool"));
     await writeFile(join(harness.workspace, "index.ts"), "independently qualified edit\n");
@@ -2748,6 +2750,7 @@ test("#772: early replay ledger overflow withholds new-turn observations but not
     assert.deepEqual(evidence.events, []);
     assert.equal(evidence.toolObservationRevision, 0);
     assert.match(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
+    assert.match(evidence.toolObservabilityNotes.join("\n"), /confirmed peer report/i);
     assert.equal(await harness.calls(), 1);
   } finally {
     await harness.dispose();

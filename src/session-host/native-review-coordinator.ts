@@ -897,11 +897,27 @@ export function createNativeReviewCoordinator(
   // may consume it. A provider's prompt echo is not a second receipt (and a
   // pasted notice is not evidence that a peer sent anything).
   const awaitingArm: { sessionId: string; message: ReturnType<typeof incomingPeerEvidence>; current: () => boolean }[] = [];
+  function admitPeerMessage(c: Conversation, message: ReturnType<typeof incomingPeerEvidence>, duringArm: boolean): boolean {
+    const window = c.state.reviewWindow;
+    const delta = c.observations.notePeerMessage(window, message);
+    if (delta) {
+      // An opening already publishes its full snapshot.
+      if (!duringArm) saveIntakeActivity(c, delta);
+      return true;
+    }
+    if (!window || !c.observations.admissionExhausted) return false;
+    recordToolEventObservability(window.evidence, "Native review", {
+      mode: "structured",
+      description: "A confirmed peer report could not be retained because the observation interval could not be established.",
+    });
+    c.observations.requireFullSnapshot();
+    if (!duringArm) saveActivity(c);
+    return true;
+  }
   function attachPeerMessages(c: Conversation): void {
     for (const pending of awaitingArm.splice(0)) {
-      if (pending.sessionId === c.sessionId && pending.current()) {
-        c.observations.notePeerMessage(c.state.reviewWindow, pending.message);
-      }
+      if (!pending.current()) continue;
+      if (pending.sessionId !== c.sessionId || !admitPeerMessage(c, pending.message, true)) awaitingArm.push(pending);
     }
   }
   // Only authenticated held cuts can claim identities. Keep tombstones across
@@ -3237,6 +3253,7 @@ export function createNativeReviewCoordinator(
         // interval needed to prove a later retry belongs to this exact turn.
         if (attempt.delivery && response && !scopeRevoked && response.window === conversation.state.reviewWindow) {
           conversation.observations.openResponse(observationCut, response.window, response.exchange);
+          attachPeerMessages(conversation);
         }
         return interruptedAnswer(verdict, false);
       }
@@ -3712,10 +3729,8 @@ export function createNativeReviewCoordinator(
       if (!config || !primaryReviewEnabled(config)) return;
       const message = incomingPeerEvidence(text);
       const c = conversations.get(sessionId);
-      const delta = c && !c.closed && sessionId === currentSessionId
-        ? c.observations.notePeerMessage(c.state.reviewWindow, message) : undefined;
-      if (delta) saveIntakeActivity(c, delta);
-      else awaitingArm.push({ sessionId, message, current });
+      if (c && !c.closed && sessionId === currentSessionId && admitPeerMessage(c, message, false)) return;
+      awaitingArm.push({ sessionId, message, current });
     },
     noteAcceptedUserSteer(sessionId, turnId) {
       if (deps.backend === "codex" && currentSessionId === sessionId) {

@@ -907,6 +907,10 @@ export class NativeReviewObservations {
     return this.interval?.state === "discarded" ? undefined : this.interval?.turnId;
   }
 
+  /** Overflow fences new prompts for this conversation. A sealed interval
+   * can still open its own response, so wait for that boundary first. */
+  get admissionExhausted(): boolean { return this.earlyToolsOverflow && this.interval === undefined; }
+
   /** Keep receipt order with tool events, but never give a peer message a
    * local call identity, replay slot, mutation or activity fact. */
   notePeerMessage(window: ReviewWindow | undefined, message: Fragment): NativeReviewObservationDelta | undefined {

@@ -209,6 +209,8 @@ export async function runWaveTaskFresh(
     },
   });
   task.result = result;
+  const runtime = deps.live.runtime(task.taskId);
+  if (runtime) runtime.captureCloseUnconfirmed ??= result.cleanupUnconfirmed;
   await applySettledExecutorIdentity(task);
   const undeliveredSteering = deps.steering.failUndelivered(task, "The executor turn ended before the queued steering instruction reached a verified transport.");
   const worker = result.taskResults[0];

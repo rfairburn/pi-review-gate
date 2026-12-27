@@ -200,6 +200,8 @@ export interface WaveResult {
   landing?: WaveLandingOutcome;
   /** Non-fatal infrastructure failures that occurred after later state was published. */
   infrastructureWarnings?: string[];
+  /** The report of a worktree cleanup whose Git child may still be live. */
+  cleanupUnconfirmed?: string;
 }
 
 /** Input for the bounded wave controller. */
@@ -876,12 +878,15 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     });
     return publication;
   };
-  const infrastructureWarnings = (): Pick<WaveResult, "infrastructureWarnings"> => {
+  const infrastructureWarnings = (): Pick<WaveResult, "infrastructureWarnings" | "cleanupUnconfirmed"> => {
     const warnings = [
       ...(manifestPersistenceWarning ? [manifestPersistenceWarning] : []),
       ...(worktreeCleanupError ? [worktreeCleanupWarning(worktreeCleanupError)] : []),
     ];
-    return warnings.length > 0 ? { infrastructureWarnings: warnings } : {};
+    return {
+      ...(warnings.length > 0 ? { infrastructureWarnings: warnings } : {}),
+      ...(worktreeCleanupError ? { cleanupUnconfirmed: worktreeCleanupError.message } : {}),
+    };
   };
 
   const startWorker = async (taskIndex: number, initialLease: ExecutorPoolLease): Promise<void> => {

@@ -128,7 +128,8 @@ async function strictContinuationStateRefusal(record: OperationRecord): Promise<
   return incompleteWorktreeRefusal(record);
 }
 
-export async function inspectOperation(bundle: ReattachmentBundle): Promise<OperationInspection> {
+/** `liveGit` names a Git child that may still be live, beside which the checkpoint is not checked. */
+export async function inspectOperation(bundle: ReattachmentBundle, liveGit?: string): Promise<OperationInspection> {
   const { waveRoot, manifest, record } = await resolveOperation(bundle);
   const ownership = operationOwnershipStatus(record);
   const waveOwnership = await inspectWaveOwner(waveRoot);
@@ -138,7 +139,7 @@ export async function inspectOperation(bundle: ReattachmentBundle): Promise<Oper
   const legacyTerminalWave = !waveOwnership.lease && ["completed", "aborted"].includes(manifest.phase);
   const waveProcessAlive = waveOwnership.processAlive && !legacyTerminalWave;
   const activeState = ["running", "compacting", "retrying"].includes(record.state);
-  const checkpointVerification = record.checkpoint
+  const checkpointVerification = liveGit ? { status: "invalid" as const, error: liveGit } : record.checkpoint
     ? await verifyRecoveryCheckpoint(waveRoot, record).then(
         () => ({ status: "verified" as const }),
         (error) => ({ status: "invalid" as const, error: error instanceof Error ? error.message : String(error) }),
@@ -794,7 +795,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   await releaseContinuationOwner().catch(error => saveFailure("wave owner release", error));
   return {
     ...(landingWarnings.length ? { landingWarnings } : {}),
-    inspection: await inspectOperation(createReattachmentBundle(record, waveRoot)),
+    inspection: await inspectOperation(createReattachmentBundle(record, waveRoot), worktreeWarning),
     lifecycle,
     integration,
     landing,

@@ -487,6 +487,39 @@ for (const { name, words, held, file } of [
   await closed();
 });
 
+test("#1321 a landed continuation runs no Git beside its stuck worktree removal", async (t) => {
+  const { next } = await landedWave(t);
+  const { later, closed } = holdGit(t, / worktree remove /);
+  const result = await next();
+  assert.equal(result.landing?.status, "landed");
+  assert.match(result.worktreeWarning ?? "", /cleanup_unconfirmed/);
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+});
+
+test("#1321 a failed task reports a stuck worktree cleanup when its save fails", async (t) => {
+  const { root } = await repository(t);
+  const controller = new BackgroundExecutionController({ pi: {}, config: workerConfig("process.exitCode = 1"), state: createState(), cwd: () => root });
+  t.after(async () => {
+    await controller.shutdown().catch(() => undefined);
+    await controller.detach().catch(() => undefined);
+  });
+  const saves = controller as unknown as { save(group: unknown): Promise<unknown>; runtimes: Map<string, unknown> };
+  const save = saves.save.bind(controller);
+  const { closed } = holdGit(t, / worktree remove /);
+  let task: { state: string; error?: string } | undefined, failures = 0;
+  t.mock.method(saves, "save", async (group: { tasks: Array<{ state: string; error?: string }> }) => {
+    task = group.tasks[0];
+    if (task?.state === "paused_recoverable" && (failures += 1) === 1) throw new Error("the save failed");
+    return save(group);
+  });
+  const group = await controller.start([{ title: "fails", instructions: "fail", acceptanceCriteria: ["done"] }]);
+  await waitFor(() => !saves.runtimes.has(group.tasks[0]!.taskId));
+  assert.ok(failures > 0, "the last save failed");
+  assert.match(task?.error ?? "", /cleanup_unconfirmed.*the save failed/);
+  await closed();
+});
+
 test("#1321 a continued task reports a stuck commit-tree when its save fails, and can be continued again", async (t) => {
   const { root } = await repository(t);
   const ready = join(root, "..", "ready");

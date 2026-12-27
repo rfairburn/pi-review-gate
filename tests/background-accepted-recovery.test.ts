@@ -734,8 +734,8 @@ const salvageStep = /the worker cannot be resumed safely, but its files remain\.
 
 const outlivedStep = /a worker may still be writing\. Wait until SubtasksInspect shows that it has stopped, then use SubtasksForceMerge, not SubtasksContinue, .*If that is refused, copy what you need from /;
 
-async function followUpInterrupted({ state, pending, reason, landedBefore = false }: {
-  state: "running" | "stopped_for_application_exit"; pending: boolean; reason: RegExp; landedBefore?: boolean;
+async function followUpInterrupted({ state, pending, reason, landedBefore = false, firstLanded = false }: {
+  state: "running" | "stopped_for_application_exit"; pending: boolean; reason: RegExp; landedBefore?: boolean; firstLanded?: boolean;
 }): Promise<void> {
   const f = await fixture();
   const messages: SubtaskEventMessage[] = [];
@@ -756,9 +756,11 @@ async function followUpInterrupted({ state, pending, reason, landedBefore = fals
     if (pending) task.pendingContinuation = { instructions: command.text, instructionId: command.instructionId };
     await writeGroupSnapshot(group.root, serializeGroupSnapshot(group, new Map()));
 
-    if (landedBefore) {
+    if (landedBefore || firstLanded) {
       const wave = join(f.bundle.waveRoot, "wave-manifest.json");
       await writeFile(wave, JSON.stringify({ ...JSON.parse(await readFile(wave, "utf8")), landingStatus: "landed" }));
+    }
+    if (landedBefore) {
       // The accepted result belongs to the first follow-up, which has its own refs.
       const record = await readOperationRecord(join(f.bundle.waveRoot, "artifacts", f.taskId, "operation.json"));
       const resultPath = join(record.artifactDir, "result.json");
@@ -813,6 +815,11 @@ test("restore with a follow-up queued behind an unlanded accepted one names Forc
 
 test("restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint", () =>
   followUpInterrupted({ state: "stopped_for_application_exit", pending: true, reason: /stopped during a follow-up to an accepted checkpoint/ }));
+
+test("restore with a follow-up queued behind a landed first result names Continue", () => followUpInterrupted({
+  state: "stopped_for_application_exit", pending: true, firstLanded: true,
+  reason: /stopped during a follow-up to an accepted checkpoint/,
+}));
 
 /** The generic recovery actions could contradict the step that restore checked. */
 function assertOnlyCheckedStep(message: SubtaskEventMessage): void {
@@ -895,8 +902,8 @@ test("restore after an interrupted landing with a forged manifest names no comma
 
 test("restore after an interrupted landing of a follow-up says to copy its files before Continue", () => landingInterrupted(false, true));
 
-async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, step, act }: {
-  kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean; unchanged?: boolean; outlived?: boolean;
+async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, attached = false, step, act }: {
+  kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean; unchanged?: boolean; outlived?: boolean; attached?: boolean;
   step: RegExp; act: "salvage" | "in-place" | "replace" | "retained";
 }): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
@@ -979,6 +986,8 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
       await writeOperationRecord(current);
       return previous;
     };
+    // In-place continuation refuses a worktree whose worker left its detached HEAD.
+    if (attached) await git(join(saved.waveRoot!, "workers", saved.taskId), "checkout", "-q", "-b", "worker-branch");
     const deadHost = outlived ? await setWriter(process.pid) : 0;
     const associations = { groupRoots: [groupRoot], waveRoots: saved.waveRoot ? [saved.waveRoot] : [], bundles: [] };
     const first = owner();
@@ -1056,6 +1065,9 @@ test("a crash in the first turn with evidence fallback Off names in-place contin
   fallback: false, act: "in-place",
   step: /no saved checkpoint can be used, but the worker's files remain\. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true/,
 }));
+
+test("a crash in a first turn that switched branches names salvage, which lands the interrupted edit", () =>
+  crashInterrupted({ fallback: false, attached: true, step: salvageStep, act: "salvage" }));
 
 test("a crash in the first turn after a retry names salvage, not the retry checkpoint", () =>
   crashInterrupted({ retry: true, step: salvageStep, act: "salvage" }));

@@ -907,6 +907,8 @@
             "^restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint$",
             "^a crash in the first turn with evidence fallback On names salvage, which lands the interrupted edit$",
             "^a crash in the first turn with evidence fallback Off names in-place continuation, which finishes the work$",
+            "^restore with a follow-up queued behind a landed first result names Continue$",
+            "^a crash in a first turn that switched branches names salvage, which lands the interrupted edit$",
             "^a crash in the first turn after a retry names salvage, not the retry checkpoint$",
             "^a crash in the first turn of an in-place task names a replacement, which finishes the work$",
             "^a crash while a follow-up to landed work runs names salvage, which keeps the interrupted edit$",

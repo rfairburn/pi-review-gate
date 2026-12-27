@@ -1453,6 +1453,8 @@ jobs:
           --test-name-pattern="^restore after a clean exit with a follow-up queued names Continue, not the earlier accepted checkpoint$"
           --test-name-pattern="^a crash in the first turn with evidence fallback On names salvage, which lands the interrupted edit$"
           --test-name-pattern="^a crash in the first turn with evidence fallback Off names in-place continuation, which finishes the work$"
+          --test-name-pattern="^restore with a follow-up queued behind a landed first result names Continue$"
+          --test-name-pattern="^a crash in a first turn that switched branches names salvage, which lands the interrupted edit$"
           --test-name-pattern="^a crash in the first turn after a retry names salvage, not the retry checkpoint$"
           --test-name-pattern="^a crash in the first turn of an in-place task names a replacement, which finishes the work$"
           --test-name-pattern="^a crash while a follow-up to landed work runs names salvage, which keeps the interrupted edit$"

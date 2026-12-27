@@ -1156,6 +1156,42 @@ existing review-to-executor handoff. Adapters that cannot interrupt an in-flight
 turn report a concrete unsupported status as a failed steering acknowledgement
 instead of acknowledging a queued delivery as an interruption.
 
+**Steering several tasks at once (#1371).** One `SubtasksSteer` call can give
+the same instructions to several tasks of one execution group. Both forms
+require `executionId`:
+
+```js
+SubtasksSteer({ executionId, taskIds: ["task-a", "task-b"], instructions })
+SubtasksSteer({ executionId, all: true, instructions })
+```
+
+`taskIds` names 1 to 128 tasks. `all: true` means every task the group holds at
+that moment; tasks added later are not included. `taskId`, `taskIds`, and
+`all: true` are mutually exclusive. Naming no target in a group with several
+tasks is still refused as ambiguous and never becomes a broadcast.
+
+- **Refused before sending.** An unknown task handle, or an invalid combination
+  of targets, refuses the whole call and steers nobody.
+- **Independent delivery.** Every other task is steered exactly as a single-task
+  call would steer it, with its own command record. Instructions that reached
+  one worker are not withdrawn when another worker's delivery fails.
+- **Skipped tasks.** Finished and stopped tasks cannot take steering, so they
+  are skipped and get no command record. A stopped task may need
+  `SubtasksContinue` instead. Finished tasks that have moved to the group's
+  archive are only counted in a whole-group result.
+- **Result.** The result lists each task as `acknowledged`, `delivered`,
+  `queued`, `failed`, or `skipped`, with the reason for the last two. The call is
+  an error only when no task took the instructions. If a steer failed, or a task
+  named in `taskIds` was skipped, a successful result is labelled `PARTIAL`. Do
+  not resend to the tasks that took the instructions.
+- **Interrupting.** `interrupt: true` applies to every steered task, each with
+  the single-task behavior above.
+- **Repeating a call.** With the same `instructionId`, tasks that already have
+  the command report its recorded status and are not sent it again, including
+  those whose steer failed. Retry a failed task with a new call that names it.
+
+The human `/subtask-steer` command still steers one task at a time.
+
 Claude activity reporting distinguishes positively correlated owned
 interruptions from failures. Interrupting steering and explicit Interrupt can
 report `model turn

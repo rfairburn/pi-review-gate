@@ -1146,6 +1146,11 @@
         ] }
       ]
     },
+    "tests/multi-target-steer.test.ts": {
+      "triage": "a",
+      "reason": "Every multi-task steering case runs on Windows against real controller persistence with simulated worker transports.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/native-fixture-disposal.test.ts": {
       "triage": "a",
       "reason": "Windows CI selects the timed-out-body retention control to exercise a real Windows path through nested node:test TAP reporting. The parent compares the hex receipt against the exact retained root it located itself. Other external ownership controls require POSIX paths and modes; portable Saved Main observation controls remain in Linux CI.",
@@ -2753,6 +2758,11 @@
     "tests/session-host-native-managed-owner-restore.test.ts": {
       "triage": "b",
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
+    },
+    "tests/session-host-native-managed-tool-delegate.test.ts": {
+      "triage": "a",
+      "reason": "The renamed lane guard case runs on Windows; it lists and calls the managed tools in process and starts no executor.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^guarded Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, and MarkClean and lane-fenced Watch and Models are offered; an action outside the scope stays unavailable$"] }]
     },
     "tests/session-host-native-mcp-lane-instances.test.ts": {
       "triage": "a",

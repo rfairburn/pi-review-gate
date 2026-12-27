@@ -3799,6 +3799,7 @@ test("the startup options helper resolves only the own compiled package scripts 
       "checkpoint/errors.js",
       "exact-file-stat.js",
       "review-capture-deadline.js",
+      "short-names.js",
       "redaction.js",
       "apply-patch/envelope.js",
       "apply-patch/paths.js",

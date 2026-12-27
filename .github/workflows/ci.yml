@@ -879,7 +879,7 @@ jobs:
     # check and the reused release verification.
     name: Windows shell (Node 24)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"
     steps:
@@ -1459,8 +1459,10 @@ jobs:
       - name: Windows restore pause notices (Node 24)
         timeout-minutes: 5
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/restore-pause-notice.test.js
+      # The follow-up cases run real crash/restart cycles under both evidence
+      # methods, including a failed Continue and an interrupted reviewer retry.
       - name: Windows restore notices for real checkpoints (Node 24)
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^an accepted checkpoint paused by restore is reported once and lands with the step it names$"

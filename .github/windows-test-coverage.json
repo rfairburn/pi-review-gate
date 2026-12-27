@@ -494,6 +494,21 @@
       ],
       "nativeCases": ["Claude reviewer streams native activity without exposing its final JSON"]
     },
+    "tests/claude-worker-tree-stop.test.ts": {
+      "triage": "a",
+      "reason": "Interrupting, cancelling or timing out a real Claude worker process must also end the real child process it started; Windows ends the tree with taskkill /T.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "interrupting a Claude worker ends the programs it started",
+        "cancelling a Claude worker ends the programs it started",
+        "a timed-out Claude worker that never answers the interrupt is stopped with the programs it started"
+      ]
+    },
     "tests/cli-launch-preparation.test.ts": {
       "triage": "a",
       "reason": "Three real-Windows-only cases (skip !== win32 at L522, 680, 702): a bare reviewer .cmd shim beside the npm shim through the trusted cmd.exe; a UNC working directory fails as a launch error before any process starts; root-relative shim/PATH resolution on the launch volume.",

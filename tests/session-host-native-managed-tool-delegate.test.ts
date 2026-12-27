@@ -1737,6 +1737,15 @@ test("Steer through the lane commits synchronously after admission, reaches only
     assert.deepEqual(atFirstSave[0], ["queued"], "recorded before the first await");
     assert.deepEqual(commandsOf(task, "steer"), ["queued"]);
 
+    // #1371: the multi-task form takes the same lane, admission, and guard.
+    const { taskId: _taskId, ...group } = args;
+    const many = await delegate.callTool(laneA.context, { name: "SubtasksSteer", arguments: { ...group, taskIds: [task.taskId], instructionId: "lane-many" } });
+    assert.equal(many?.isError, false, JSON.stringify(many?.content));
+    assert.match(JSON.stringify(many?.content), /selected tasks — 1 queued/);
+    assert.equal(hostA.handlerCalls.at(-1)!.binding.effectGuard?.isCurrent(), true);
+    assert.deepEqual(commandsOf(task, "steer"), ["queued", "queued"]);
+    task.commands.pop();
+
     // Another owner's lane cannot steer A's task, and stale lanes reach nothing.
     const handledA = hostA.handlerCalls.length;
     const foreign = await delegate.callTool(laneB.context, { name: "SubtasksSteer", arguments: args });

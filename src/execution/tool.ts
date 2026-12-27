@@ -20,6 +20,7 @@ import {
   type ForceMergeFailureContext,
   type HostActivityCensus,
   type ParentCheckpointSaveResult,
+  MAX_UNSETTLED_TASKS_PER_EXECUTION,
   type BackgroundMultiSteerResult,
 } from "./background-controller";
 import type { ParentReviewHost } from "./parent-checkpoint-ledger";
@@ -72,12 +73,14 @@ import { isToolCallFingerprint, toolCallFingerprint, type StartLiveness, type Su
 import { SESSION_SPAWN_TOOL_NAME } from "../session-host/spawn-tool";
 import { SESSION_HOSTS_TOOL_NAME } from "../session-host/hosts-tool";
 import { SESSION_PEER_TOOL_NAMES } from "../session-host/session-peer-tools";
-import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, MAX_STEER_TARGETS, type ExecutionToolAction } from "./tool-names";
+import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, type ExecutionToolAction } from "./tool-names";
 import { formatSubtaskModelInventory, requestedModelStatus, SubtaskModelRefusal } from "./model-selection";
 import { executorDisplayLabel } from "./subtask-widget";
 
 /** Per-call batch bound, independent of worker concurrency and group admission. */
 const MAX_TASKS_PER_SUBMISSION = 128;
+/** #1371: matches the most unsettled tasks one execution can hold. */
+const MAX_STEER_TARGETS = MAX_UNSETTLED_TASKS_PER_EXECUTION;
 /** #821: longest executor label SubtasksInspect prints for one task. */
 const EXECUTOR_LABEL_MAX_CHARS = 200;
 
@@ -2577,10 +2580,9 @@ function formatInspectionForModel(summary: string, inspection: BackgroundInspect
  * reporting it as a failed call would invite resending to workers that have it.
  */
 function multiSteerResult(steer: BackgroundMultiSteerResult): Record<string, unknown> {
-  const { outcomes } = steer;
+  const { outcomes, complete } = steer;
   const counts = steerOutcomeCounts(outcomes);
   const reached = counts.failed + counts.skipped < outcomes.length;
-  const complete = counts.failed === 0 && (steer.scope === "all" || counts.skipped === 0);
   const headline = !reached
     ? `SubtasksSteer failed: no task in execution ${steer.executionId} took the instructions`
     : `SubtasksSteer${complete ? "" : " PARTIAL"}: execution ${steer.executionId}, ${steer.scope === "all" ? "whole group" : "selected tasks"}`;
@@ -2595,7 +2597,7 @@ function multiSteerResult(steer: BackgroundMultiSteerResult): Record<string, unk
       ...(outcome.detail ? [`  ${outcome.detail}`] : []),
     ]),
     ...(steer.archivedCount > 0 ? [`${steer.archivedCount} older finished task(s) are archived and were not steered.`] : []),
-    ...(reached ? ["Acknowledged means the worker's transport accepted the instructions, not that the worker applied them; queued instructions are saved and delivered at startup or the next executor handoff."] : []),
+    ...(reached ? ["Acknowledged means the worker's transport accepted the instructions, not that the worker applied them; delivered means it was sent and has not been acknowledged yet; queued instructions are saved and delivered at startup or the next executor handoff."] : []),
     ...(reached && !complete ? ["Do not resend to the tasks that took the instructions. To retry the others, name only them, without reusing this instructionId."] : []),
   ].join("\n");
   return result(text, {

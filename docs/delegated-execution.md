@@ -1176,19 +1176,27 @@ tasks is still refused as ambiguous and never becomes a broadcast.
   call would steer it, with its own command record. Instructions that reached
   one worker are not withdrawn when another worker's delivery fails.
 - **Skipped tasks.** Finished and stopped tasks cannot take steering, so they
-  are skipped and get no command record. A stopped task may need
-  `SubtasksContinue` instead. Finished tasks that have moved to the group's
+  are skipped and get no command record. The result says what a stopped task may
+  need instead: `SubtasksContinue`, or resolving its conflicts and then
+  `SubtasksMarkClean`. Finished tasks that have moved to the group's
   archive are only counted in a whole-group result.
 - **Result.** The result lists each task as `acknowledged`, `delivered`,
   `queued`, `failed`, or `skipped`, with the reason for the last two. The call is
-  an error only when no task took the instructions. If a steer failed, or a task
-  named in `taskIds` was skipped, a successful result is labelled `PARTIAL`. Do
-  not resend to the tasks that took the instructions.
+  an error only when no task took the instructions. Otherwise it is labelled
+  `PARTIAL` if any steer failed or any task was skipped, except that finished
+  tasks do not make a whole-group steer partial. Do not resend to the tasks that
+  took the instructions.
+- **Unanswered delivery.** The call waits up to 60 seconds for workers to
+  acknowledge. A worker that has not answered by then is reported as
+  `delivered`, or `queued` if an earlier steer is still in the way, so it cannot
+  hold back the other results. A later failure still arrives as an event.
 - **Interrupting.** `interrupt: true` applies to every steered task, each with
   the single-task behavior above.
 - **Repeating a call.** With the same `instructionId`, tasks that already have
   the command report its recorded status and are not sent it again, including
-  those whose steer failed. Retry a failed task with a new call that names it.
+  those whose steer failed. Retry a failed task with a new call that names it. An
+  `instructionId` that already names another kind of command on a target refuses
+  the whole call.
 
 The human `/subtask-steer` command still steers one task at a time.
 

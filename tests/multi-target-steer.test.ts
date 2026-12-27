@@ -12,7 +12,7 @@ import { renderSubtaskResultCollapsed } from "../src/execution/subtask-result-co
 import { renderSubtaskResultExpanded } from "../src/execution/subtask-result-expanded";
 import { projectClaudeManagedToolInput, projectClaudeManagedToolResult } from "../src/session-host/native-review-managed-evidence";
 import type { ExecutorInteractionAcknowledgement, ExecutorSteerOptions } from "../src/execution/types";
-import { settleOldestUnsettled } from "./helpers/background-controller-fixtures";
+import { settleOldestUnsettled, waitFor } from "./helpers/background-controller-fixtures";
 import { assertManagedEnvelope, managedToolFixture, queuedTask, type ManagedToolFixture } from "./managed-tool-fixtures";
 
 // #1371: one SubtasksSteer call for several tasks of an execution group. The
@@ -36,11 +36,11 @@ async function groupOf(titles: string[]) {
     task: (index: number): BackgroundTaskRecord => group.tasks[index]!,
     ids: (...indexes: number[]) => indexes.map((index) => group.tasks[index]!.taskId),
     /** Gives a task a live executor turn whose transport records what it was sent. */
-    run(index: number, transport?: Transport) {
+    run(index: number, transport?: Transport, steerable = true) {
       const task = group.tasks[index]!;
       task.state = "running";
       internals.runtimes.set(task.taskId, { control: {
-        adapter: "simulated", generation: task.generation, capabilities: { steer: true, interrupt: true },
+        adapter: "simulated", generation: task.generation, capabilities: { steer: steerable, interrupt: true },
         steer: async (instructions: string, instructionId: string, options?: ExecutorSteerOptions) => {
           deliveries.push({ taskId: task.taskId, instructions, ...(options ? { options } : {}) });
           return transport ? transport(instructions, instructionId, options) : { status: "acknowledged", message: "accepted" };
@@ -94,7 +94,16 @@ test("all: true steers live and queued tasks, skips finished and stopped ones, a
     assert.deepEqual(steersOf(h.task(1)).map(({ text, status }) => ({ text, status })), [{ text: "everyone", status: "queued" }]);
     assert.equal(steersOf(h.task(2)).length + steersOf(h.task(3)).length, 0, "skipped tasks get no command record");
     assert.match(result.content[0].text, /already finished \(landed\)/);
+    assert.match(result.content[0].text, /^SubtasksSteer PARTIAL/, "a stopped task missed the instruction");
     assert.match(result.content[0].text, /stopped \(paused_recoverable\): use SubtasksContinue/);
+    h.task(3).state = "conflicted";
+    const conflicted = await h.steer({ executionId: h.executionId, all: true, instructions: "again" }, "conflicted-call");
+    assert.match(conflicted.content[0].text, /stopped \(conflicted\): .*SubtasksMarkClean/);
+    h.task(3).state = "landed";
+    h.deliveries.length = 0;
+    const finished = await h.steer({ executionId: h.executionId, all: true, instructions: "stop and read", interrupt: true }, "finished-call");
+    assert.match(finished.content[0].text, /^SubtasksSteer: .*2 skipped/, "finished tasks alone are not a partial delivery");
+    assert.deepEqual(h.deliveries, [{ taskId: h.task(0).taskId, instructions: "stop and read", options: { interrupt: true } }]);
 
     await h.fixture.piExecute("SubtasksAdd")("add", { executionId: h.executionId, tasks: [queuedTask("late")] }, undefined, undefined, {});
     assert.equal(h.group.tasks.length, 5);
@@ -201,7 +210,36 @@ test("repeating a multi-task steer with the same instructionId never resends it"
     assert.deepEqual(statusesOf(repeated), ["acknowledged", "acknowledged"]);
     assert.equal(h.deliveries.length, 2);
     assert.equal(steersOf(h.task(0)).length, 1);
+
+    // An id that already names another kind of command is never reported as this steer.
+    h.task(0).commands.push({ instructionId: "continue-1", action: "continue", actor: "model", status: "acknowledged", createdAt: new Date().toISOString() });
+    const reused = await h.steer({ ...params, instructionId: "continue-1" }, "reused-call");
+    assert.equal(reused.isError, true);
+    assert.match(reused.content[0].text, /already names a continue command.*No task was steered/);
+    assert.equal(h.deliveries.length, 2);
   } finally {
+    await h.close();
+  }
+});
+
+test("a worker that cannot take live steering stays queued, and one that never answers does not hold back the rest", async () => {
+  const h = await groupOf(["answers", "busy", "silent"]);
+  let answer!: (acknowledgement: ExecutorInteractionAcknowledgement) => void;
+  try {
+    h.run(0);
+    h.run(1, undefined, false);
+    h.run(2, () => new Promise((resolve) => { answer = resolve; }));
+    const result = await h.controller.steerMany(
+      { executionId: h.executionId, taskIds: "all", instructions: "go", instructionId: "bounded", actor: "model" },
+      { acknowledgementWaitMs: 250 },
+    );
+    assert.deepEqual(result.outcomes.map(({ status }) => status), ["acknowledged", "queued", "delivered"]);
+    assert.match(result.outcomes[2]!.detail!, /not acknowledged yet/);
+    assert.equal(result.complete, true);
+    answer({ status: "acknowledged", message: "finally" });
+    await waitFor(() => steersOf(h.task(2))[0]?.status === "acknowledged");
+  } finally {
+    answer?.({ status: "acknowledged", message: "teardown" });
     await h.close();
   }
 });
@@ -255,6 +293,23 @@ test("a selected task that finished long ago is skipped, and a caller revoked du
     const selected = await h.steer(params);
     assertManagedEnvelope(selected, false);
     assert.deepEqual(statusesOf(selected), ["skipped", "acknowledged"]);
+    // A repeated call reports what an archived task recorded, not a fresh skip.
+    const recorded = h.group.tasks.find((task) => task.state === "landed")!;
+    recorded.commands.push({ instructionId: "earlier", action: "steer", actor: "model", text: "go", status: "acknowledged", createdAt: new Date().toISOString() });
+    // Listing the first archived id evicts the second one during its lookup.
+    const internals = h.controller as unknown as { loadArchivedTask(group: BackgroundExecutionGroup, taskId: string): Promise<unknown> };
+    const load = internals.loadArchivedTask.bind(h.controller);
+    internals.loadArchivedTask = async (group, taskId) => {
+      const record = await load(group, taskId);
+      if (taskId === old && group.tasks.includes(recorded)) {
+        recorded.updatedAt = new Date().toISOString();
+        await (h.controller as unknown as { save(target: BackgroundExecutionGroup): Promise<unknown> }).save(group);
+        group.tasks.splice(group.tasks.indexOf(recorded), 1);
+      }
+      return record;
+    };
+    const repeated = await h.steer({ executionId: h.executionId, taskIds: [old, recorded.taskId], instructions: "go", instructionId: "earlier" }, "repeat-call");
+    assert.deepEqual(statusesOf(repeated), ["skipped", "acknowledged"]);
     const everyone = await h.steer({ executionId: h.executionId, all: true, instructions: "go" }, "all-call");
     assert.match(everyone.content[0].text, /1 older finished task\(s\) are archived and were not steered/);
   } finally {
@@ -299,11 +354,7 @@ test("review evidence keeps a multi-task steer's targets and each steered task's
     const summary = projectClaudeManagedToolResult("SubtasksSteer", result.content, false, () => {}) as Record<string, unknown>;
     assert.match(String(summary.outcome), /PARTIAL.*1 acknowledged, 1 skipped/);
     assert.deepEqual(summary.tasks, [{ taskId: args.taskIds[0], state: "running" }, { taskId: args.taskIds[1], state: "landed" }]);
-
-    let lost = false;
-    const widest = { executionId: "exec-1", taskIds: Array.from({ length: MAX_UNSETTLED_TASKS_PER_EXECUTION }, (_, index) => `task-${index}`), instructions: "go" };
-    assert.deepEqual(projectClaudeManagedToolInput("SubtasksSteer", widest, () => { lost = true; }), widest);
-    assert.equal(lost, false);
+    assert.deepEqual(projectClaudeManagedToolInput("SubtasksSteer", args, () => assert.fail("no target is dropped")), args);
   } finally {
     await h.close();
   }

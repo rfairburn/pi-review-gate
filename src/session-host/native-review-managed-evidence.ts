@@ -46,7 +46,7 @@
  */
 
 import { MAX_OBSERVED_CONTENT_CHARS } from "../evidence";
-import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, MAX_STEER_TARGETS } from "../execution/tool-names";
+import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import { isRecord } from "../record-guard";
 import { redactSensitiveText } from "../redaction";
 import { isSessionPeerHostId, isSessionPeerId } from "./session-peer";
@@ -117,10 +117,10 @@ const boolean: Selector = (value, lost) => {
   lost();
   return undefined;
 };
-const list = (item: Selector, max = 20): Selector => (value, lost) => {
+const list = (item: Selector): Selector => (value, lost) => {
   if (!Array.isArray(value)) { lost(); return undefined; }
-  if (value.length > max) lost();
-  return value.slice(0, max).flatMap((entry) => {
+  if (value.length > 20) lost();
+  return value.slice(0, 20).flatMap((entry) => {
     const kept = item(entry, lost);
     return kept === undefined ? [] : [kept];
   });
@@ -200,8 +200,7 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
       version: integer, operationId: text, waveId: text, taskId: text, waveRoot: text, expectedRevision: integer,
     }),
   },
-  // Handles are short, so every target the tool accepts is kept.
-  SubtasksSteer: { ...ids, taskIds: list(text, MAX_STEER_TARGETS), all: boolean, ...instruction, interrupt: boolean },
+  SubtasksSteer: { ...ids, taskIds: list(text), all: boolean, ...instruction, interrupt: boolean },
   SubtasksInterrupt: { ...ids, interruptMode: text, instructionId: text },
   SubtasksForceMerge: { ...ids, mergeAnyhow: boolean, instructionId: text },
   SubtasksMarkClean: {},

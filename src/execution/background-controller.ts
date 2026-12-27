@@ -775,6 +775,8 @@ export interface BackgroundMultiSteerResult {
   scope: "selected" | "all";
   instructionId: string;
   interrupt: boolean;
+  /** No steer failed, and every skipped task had simply finished in a whole-group steer. */
+  complete: boolean;
   outcomes: BackgroundSteerOutcome[];
   /** Whole-group steers only: finished tasks held only in the archive, never listed in `outcomes`. */
   archivedCount: number;
@@ -923,9 +925,13 @@ export const EFFECT_GUARD_FORCE_MERGE_REVOKED =
 export const EFFECT_GUARD_MARK_CLEAN_REVOKED =
   "The calling session is no longer current; no conflict gate or task was changed.";
 
+/** #1371: how long a multi-task steer waits for transports before it reports what each task's steer reached. */
+const MULTI_STEER_ACKNOWLEDGEMENT_WAIT_MS = 60_000;
+
 function steerSkipReason(task: BackgroundTaskRecord): string {
   if (isArchivableTaskState(task.state)) return `already finished (${task.state})`;
   if (isActiveTaskState(task.state)) return `${task.state}: no executor startup or live turn can accept steering`;
+  if (task.state === "conflicted") return "stopped (conflicted): resolve its conflicts in the main workspace, then call SubtasksMarkClean";
   return `stopped (${task.state}): use SubtasksContinue if it should resume`;
 }
 
@@ -4794,7 +4800,9 @@ export class BackgroundExecutionController {
    * recorded. Each target that can take steering then gets its own ordinary
    * steer command and settles independently, exactly as a single steer would;
    * the others are reported as skipped, with no command recorded. One target's
-   * failure never withdraws or hides another's delivery.
+   * failure never withdraws or hides another's delivery, and neither does one
+   * whose transport does not answer: after a bounded wait its steer is reported
+   * as it stands, and it still settles (and wakes on failure) on its own.
    */
   async steerMany(input: {
     executionId: string;
@@ -4810,6 +4818,8 @@ export class BackgroundExecutionController {
      * held in memory; from there every command is recorded synchronously.
      */
     effectGuard?: ControllerEffectGuard;
+    /** Tests shorten the wait; see {@linkcode MULTI_STEER_ACKNOWLEDGEMENT_WAIT_MS}. */
+    acknowledgementWaitMs?: number;
   }): Promise<BackgroundMultiSteerResult> {
     requireEffectGuard(options?.effectGuard, EFFECT_GUARD_STEER_REVOKED);
     const group = this.resolveGroup(input.executionId);
@@ -4817,8 +4827,11 @@ export class BackgroundExecutionController {
     const held = (taskId: string) => group.tasks.find((task) => task.taskId === taskId);
     const archived = new Map<string, BackgroundTaskRecord>();
     const requested = input.taskIds === "all" ? undefined : [...new Set(input.taskIds)];
-    const missing = requested?.filter((taskId) => !held(taskId)) ?? [];
-    if (missing.length > 0) {
+    // Repeated because a save can move another finished target to the archive
+    // during the lookup; each pass finds or refuses every id it looks up.
+    for (;;) {
+      const missing = requested?.filter((taskId) => !held(taskId) && !archived.has(taskId)) ?? [];
+      if (missing.length === 0) break;
       const unknown: string[] = [];
       for (const taskId of missing) {
         const record = await this.loadArchivedTask(group, taskId);
@@ -4833,14 +4846,15 @@ export class BackgroundExecutionController {
         throw new Error("The owning session changed while the targets were being resolved; no task was steered.");
       }
     }
-    // Resolved again after the lookup: a continuation may have brought an
-    // archived task back, or an active one may have settled into the archive.
+    // The held record wins: a continuation may have brought an archived task back.
     const targets = (requested ?? group.tasks.map((task) => task.taskId)).map((taskId) => {
-      const task = held(taskId);
-      const record = task ?? archived.get(taskId);
-      if (!record) throw new Error(`Task ${taskId} left execution ${group.executionId} while the targets were being resolved; no task was steered.`);
-      const duplicate = task?.commands.find((command) => command.instructionId === input.instructionId);
-      return { task: record, duplicate, steerable: task !== undefined && this.canAcceptSteering(task) };
+      const live = held(taskId);
+      const task = live ?? archived.get(taskId)!;
+      const duplicate = task.commands.find((command) => command.instructionId === input.instructionId);
+      if (duplicate && duplicate.action !== "steer") {
+        throw new Error(`instructionId ${input.instructionId} already names a ${duplicate.action} command of task ${taskId}; use a new one. No task was steered.`);
+      }
+      return { task, duplicate, steerable: live !== undefined && this.canAcceptSteering(live) };
     });
     // Recorded together, before the first save can yield control, and
     // published with that one save.
@@ -4859,7 +4873,7 @@ export class BackgroundExecutionController {
       } catch (error) {
         saveFailure = { error };
       }
-      await Promise.all(fresh.map(async (attempt) => {
+      const settled = Promise.all(fresh.map(async (attempt) => {
         const command = attempt.command!;
         try {
           if (saveFailure) this.failUnsavedSteer(command, "queued", saveFailure.error);
@@ -4868,9 +4882,19 @@ export class BackgroundExecutionController {
           attempt.error = messageOf(error);
         }
       }));
+      let timer: NodeJS.Timeout | undefined;
+      const waited = new Promise<void>((resolveWait) => {
+        timer = setTimeout(resolveWait, options?.acknowledgementWaitMs ?? MULTI_STEER_ACKNOWLEDGEMENT_WAIT_MS);
+      });
+      try {
+        await Promise.race([settled, waited]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
     const outcomes = attempts.map(({ task, command, skipped, error }): BackgroundSteerOutcome => {
-      const detail = skipped ?? command?.error ?? error;
+      const detail = skipped ?? command?.error ?? error
+        ?? (command?.status === "delivered" ? "sent, but not acknowledged yet; a failure will be reported as an event" : undefined);
       const durabilityWarning = command && this.steerWarnings.get(command);
       return {
         taskId: task.taskId,
@@ -4887,6 +4911,8 @@ export class BackgroundExecutionController {
       scope: requested ? "selected" : "all",
       instructionId: input.instructionId,
       interrupt: input.interrupt === true,
+      complete: attempts.every(({ task, command, skipped }) => command?.status !== "failed"
+        && (skipped === undefined || (!requested && isArchivableTaskState(task.state)))),
       outcomes,
       archivedCount: requested ? 0 : group.settledArchivedCount ?? 0,
     };

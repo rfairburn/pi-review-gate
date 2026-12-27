@@ -3,12 +3,12 @@ import type { ToolHistory } from "../src/tool-history";
 
 /** Read only documented reviewer files. Kept self-contained so generic CLI
  * test reviewers can run this function in their own process. */
-export function readReviewerEvidence(invocation: string): EvidenceBundle {
+export function readReviewerEvidence(invocation: string): EvidenceBundle & { markdown: string } {
   const { readFileSync } = require("node:fs") as typeof import("node:fs");
   const { join } = require("node:path") as typeof import("node:path");
   const root = join(invocation, "..", "..");
   const text = (path: string) => readFileSync(path, "utf8");
-  const snapshot = JSON.parse(text(join(invocation, "evidence.json"))) as Omit<EvidenceBundle, "events" | "markdown"> & {
+  const snapshot = JSON.parse(text(join(invocation, "evidence.json"))) as Omit<EvidenceBundle, "events"> & {
     toolSegmentCount: number; focus: [number, number][];
   };
   const events: EvidenceEvent[] = [];

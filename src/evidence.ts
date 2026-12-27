@@ -91,8 +91,9 @@ export function codexDynamicToolIsError(status: unknown, success: unknown): bool
   return status === "failed" || success === false ? true : success === true ? false : undefined;
 }
 
-/** Root item types whose payloads are never captured, hosted or delegated. */
-export const CODEX_IDENTITY_ONLY_ITEM_TYPES = ["collabAgentToolCall", "imageView", "imageGeneration", "sleep"] as const;
+/** Bypass the ordinary payload reader. Both Codex lanes project only selected,
+ * redacted fields for these items, with identity alone as a fallback. */
+export const CODEX_SPECIAL_ITEM_TYPES = ["collabAgentToolCall", "imageView", "imageGeneration", "sleep"] as const;
 
 /** The shared bound for a Codex root item's provider-supplied display name. */
 export const CODEX_ROOT_ITEM_IDENTITY_MAX_NAME_CHARS = 256;
@@ -229,7 +230,6 @@ export interface EvidenceBundle {
   toolObservationRevision: number;
   requiresReview: boolean;
   changedCandidatePaths: string[];
-  markdown: string;
 }
 
 const DISCOVERY_TOOLS = new Set([
@@ -1069,7 +1069,7 @@ export function buildEvidenceBundle(
     };
   });
 
-  const bundle: Omit<EvidenceBundle, "markdown"> = {
+  return {
     events: normalizeEvidenceEventPaths(focus?.events ?? state.events, pathRoots),
     candidates,
     finalAssistantSummaries: focus?.finalAssistantSummaries ?? state.finalAssistantSummaries,
@@ -1081,11 +1081,6 @@ export function buildEvidenceBundle(
     toolObservationRevision: state.toolObservationRevision ?? 0,
     requiresReview: state.requiresReview === true,
     changedCandidatePaths,
-  };
-
-  return {
-    ...bundle,
-    markdown: renderEvidenceMarkdown(bundle),
   };
 }
 
@@ -1575,7 +1570,7 @@ export function renderAssistantSummaries(summaries: readonly string[]): string[]
   ])];
 }
 
-export function renderEvidenceMarkdown(bundle: Omit<EvidenceBundle, "markdown">): string {
+export function renderEvidenceMarkdown(bundle: EvidenceBundle): string {
   const lines: string[] = ["## Session Evidence", ""];
   const reviewEvidenceNotes = bundle.reviewEvidenceNotes ?? [];
   const reviewEvidenceNotesTruncated = bundle.reviewEvidenceNotesTruncated === true;

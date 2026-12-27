@@ -120,7 +120,7 @@ export function planToolHistory(
 /** Preserve the invocation's precise focus without duplicating index rows. */
 export function evidenceSnapshot(evidence: EvidenceBundle | undefined, toolHistory: ToolHistory) {
   if (!evidence) return null;
-  const { events, markdown: _rendered, candidates, ...metadata } = evidence;
+  const { events, candidates, ...metadata } = evidence;
   const focus = sequenceRanges(events);
   return {
     // A pass sees an immutable prefix of the manifest, not its own copy of

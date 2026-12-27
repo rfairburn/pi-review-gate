@@ -9,6 +9,7 @@ import test from "node:test";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import {
   buildEvidenceBundle,
+  renderEvidenceMarkdown,
   captureObservedToolPathAfterStates,
   createEvidenceState,
   recordObservedToolEventEvidence,
@@ -189,11 +190,12 @@ for (const symbol of ["é", "漢", "🦊"]) {
           assert.equal(bundle.requiresReview, true);
           assert.equal(bundle.toolObservationsTruncated, false);
           assert.deepEqual(bundle.changedCandidatePaths, [], "external observations are not fabricated workspace diffs");
-          assert.ok(bundle.markdown.includes(path));
-          assert.ok(bundle.markdown.includes(content));
-          assert.ok(!bundle.markdown.includes(report));
-          assert.ok(!bundle.markdown.includes(unrelated));
-          if (isError) assert.match(bundle.markdown, /ERROR.*partial write/);
+          const markdown = renderEvidenceMarkdown(bundle);
+          assert.ok(markdown.includes(path));
+          assert.ok(markdown.includes(content));
+          assert.ok(!markdown.includes(report));
+          assert.ok(!markdown.includes(unrelated));
+          if (isError) assert.match(markdown, /ERROR.*partial write/);
           assert.deepEqual(jsonl, records.map((record) => `${record}\n`));
           const output = rpc.output(0, false, false);
           assert.equal(output.stdout, `${records.join("\n")}\n`);

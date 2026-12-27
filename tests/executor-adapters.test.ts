@@ -14,7 +14,7 @@ import { PiExecutorAdapter, PiRpc, type PiExecutorOptions } from "../src/executi
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import { piWorkerToolArgs } from "../src/execution/tool-catalog";
 import type { ExecutorLiveControl, ExecutorRequest, ExecutorToolObservation } from "../src/execution/types";
-import { buildEvidenceBundle, createEvidenceState, recordObservedToolEventEvidence, reportedToolOutcome } from "../src/evidence";
+import { buildEvidenceBundle, renderEvidenceMarkdown, createEvidenceState, recordObservedToolEventEvidence, reportedToolOutcome } from "../src/evidence";
 import { isReviewableToolObservation } from "../src/review-evidence";
 import { RENAME_INTO_PLACE_SOURCE } from "./helpers/rename-into-place";
 
@@ -2074,7 +2074,7 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
     const ended = (id: string) => observations.find(event => event.observationId === id && event.stage === "end");
     assert.deepEqual(["webSearch", "dynamicToolCall", "dyn-silent", "dyn-failed", "cmd-1", "mcp-ok", "mcp-bad"].map(id => ended(id)?.isError),
       [undefined, false, undefined, true, false, false, true], "an MCP call always carries `error`, null when there is none");
-    assert.match(buildEvidenceBundle(state, []).markdown, /web_search.* OUTCOME NOT REPORTED/);
+    assert.match(renderEvidenceMarkdown(buildEvidenceBundle(state, [])), /web_search.* OUTCOME NOT REPORTED/);
     const untrusted = observations.filter(event => event.observationId?.endsWith("ToolCall"));
     assert.deepEqual(untrusted.map(event => [event.stage, "extensionTool" in event && event.extensionTool]),
       [["start", true], ["end", true], ["start", true], ["end", true]]);

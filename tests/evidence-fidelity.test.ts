@@ -10,6 +10,7 @@ import { createWorkspaceSnapshot } from "../src/capture";
 import { registerApplyPatchTool } from "../src/apply-patch/tool";
 import {
   buildEvidenceBundle,
+  renderEvidenceMarkdown,
   captureObservedToolPathAfterStates,
   createEvidenceState,
   recordObservedToolEventEvidence,
@@ -1013,7 +1014,7 @@ test("child agent attribution survives saving and keeps children apart from the 
     assert.equal(evidence.requiresReview, false);
     assert.equal(evidence.externalObservationRevision, 0);
 
-    const { markdown } = buildEvidenceBundle(evidence, []);
+    const markdown = renderEvidenceMarkdown(buildEvidenceBundle(evidence, []));
     assert.ok(markdown.includes("tool_call codex-cli/bash id=call-1 child=child-a: npm test"));
     assert.ok(markdown.includes("- wait id=call-1: outcome not reported"));
     assert.ok(markdown.includes("- wait id=call-1 child=child-a: outcome not reported"));

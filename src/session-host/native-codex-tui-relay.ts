@@ -261,7 +261,7 @@ import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import {
-  CODEX_IDENTITY_ONLY_ITEM_TYPES,
+  CODEX_SPECIAL_ITEM_TYPES,
   CODEX_ROOT_ITEM_IDENTITY_MAX_NAME_CHARS,
   EVIDENCE_TEXT_TRUNCATION_MARKER,
   MAX_OBSERVED_CONTENT_CHARS,
@@ -1476,14 +1476,14 @@ const CAPTURED_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Se
   "mcpToolCall",
   "dynamicToolCall",
   "webSearch",
-  ...CODEX_IDENTITY_ONLY_ITEM_TYPES,
+  ...CODEX_SPECIAL_ITEM_TYPES,
 ]);
 
-const IDENTITY_ONLY_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Set(CODEX_IDENTITY_ONLY_ITEM_TYPES);
+const SPECIAL_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Set(CODEX_SPECIAL_ITEM_TYPES);
 
 /** True for a tool item read through `readSpecial()`, never through `readPayload()`. */
 export function isNativeCodexIdentityOnlyItem(itemType: NativeCodexTuiRelayRootItemType): boolean {
-  return IDENTITY_ONLY_ITEM_TYPES.has(itemType);
+  return SPECIAL_ITEM_TYPES.has(itemType);
 }
 
 /** Codex rust-v0.171.0 preserves `unifiedExecStartup` for model `exec_command`. */
@@ -1528,7 +1528,7 @@ export type NativeCodexTuiRelayRootItemType =
   | "mcpToolCall"
   | "dynamicToolCall"
   | "webSearch"
-  | typeof CODEX_IDENTITY_ONLY_ITEM_TYPES[number];
+  | typeof CODEX_SPECIAL_ITEM_TYPES[number];
 
 /**
  * The identity half of one provider tool item, read BEFORE any payload field.
@@ -2099,7 +2099,7 @@ function readRootItemEnvelope(
         // say-so, and never at all for an item the caller rejects on identity.
         readPayload: () => readRootItemPayload(itemType, phase, rawItem),
         readIdentity: () => codexRootItemIdentity(itemType, rawItem),
-        ...(IDENTITY_ONLY_ITEM_TYPES.has(itemType)
+        ...(SPECIAL_ITEM_TYPES.has(itemType)
           ? { readSpecial: () => readSpecialItem(phase, threadId, rawItem) } : {}),
       },
     },
@@ -2145,7 +2145,7 @@ function readRootItemPayload(
   phase: "started" | "completed",
   rawItem: Record<string, unknown>,
 ): NativeCodexTuiRelayRootItemPayload | null {
-  if (IDENTITY_ONLY_ITEM_TYPES.has(itemType)) return null;
+  if (SPECIAL_ITEM_TYPES.has(itemType)) return null;
   const reader = new CaptureReader();
   /** How many REQUIRED fields for this type were present-but-malformed. */
   let requiredMalformed = 0;

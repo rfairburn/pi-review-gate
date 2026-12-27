@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildEvidenceBundle, createEvidenceState, isUncapturedToolEvidence, type EvidenceEvent } from "../src/evidence";
+import { buildEvidenceBundle, renderEvidenceMarkdown, createEvidenceState, isUncapturedToolEvidence, type EvidenceEvent } from "../src/evidence";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../src/execution/tool-names";
 import { sharedManagedToolDescriptor } from "../src/execution/tool";
 import { BACKGROUND_TASK_STATES } from "../src/execution/task-state";
@@ -307,14 +307,14 @@ test("#961: the evidence digest names uncaptured calls and guides corroboration 
   const state = createEvidenceState();
   const push = (event: Omit<EvidenceEvent, "sequence">) => state.events.push({ ...event, sequence: state.nextSequence++ });
   push({ phase: "tool_call", toolName: "Bash", adapter: "claude-cli", observationId: "toolu_a", summary: "ls", detail: "ls", candidatePaths: [], riskSignals: [] });
-  const plain = buildEvidenceBundle(state, []).markdown;
+  const plain = renderEvidenceMarkdown(buildEvidenceBundle(state, []));
   assert.doesNotMatch(plain, /Uncaptured tool payloads/);
 
   const tool = `mcp__${SERVER}__SubtasksMarkClean`;
   push(claudeReviewIdentityEvidence(tool, "toolu_b", false));
   push(claudeReviewIdentityEvidence("ToolSearch", "toolu_c", true));
   assert.equal(state.events.filter(isUncapturedToolEvidence).length, 2);
-  const markdown = buildEvidenceBundle(state, []).markdown;
+  const markdown = renderEvidenceMarkdown(buildEvidenceBundle(state, []));
   assert.match(markdown, /### Uncaptured tool payloads/);
   assert.match(markdown, /claim to corroborate, not missing work/);
   assert.ok(markdown.includes(`- ${tool} id=toolu_b: outcome success`));

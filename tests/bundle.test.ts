@@ -56,7 +56,6 @@ test("artifact publication keeps colliding sanitized paths distinct", async () =
     finalAssistantSummaries: [],
     acceptedReviewerQuestions: [],
     changedCandidatePaths: [],
-    markdown: "",
     candidates: [
       { path: "a+b", absolutePath: join(dir, "a+b"), sources: ["test"], baseline: "captured", baselineSnapshot: snapshot(join(dir, "a+b"), "plus") },
       { path: "a=b", absolutePath: join(dir, "a=b"), sources: ["test"], baseline: "captured", baselineSnapshot: snapshot(join(dir, "a=b"), "equals") },

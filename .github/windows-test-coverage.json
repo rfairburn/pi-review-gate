@@ -3998,6 +3998,19 @@
         "the roster store reports a refused save as one that can be tried again"
       ]
     },
+    "tests/windows-pty-late-exit-code.test.ts": {
+      "triage": "a",
+      "reason": "Windows reports a terminal's exit and its exit code separately. One case ends a real terminal's console host before its process.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a real terminal that closes before its process ends still yields the exact exit code"
+      ]
+    },
     "tests/review-state-save-contention.test.ts": {
       "triage": "a",
       "reason": "Windows refuses to rename over a file that another process has open. The cases hold real open handles on the saved review state and the delivery record.",

@@ -2707,12 +2707,12 @@ export function createNativeReviewCoordinator(
       }
 
       if (output.result?.verdict === "needs_changes") {
-        if (isRepeatedNoProgressFeedback({
+        // A scoped write is new correction evidence even when only a child
+        // acted and the root activity counter did not move. The cap still applies.
+        if (!mutationAttempt && isRepeatedNoProgressFeedback({
           previous: window.lastCorrectionFeedback,
           result: output.result,
           changes: output.changes,
-          // The separate activity count stands in for Pi's evidence-event count: a correction
-          // turn that ran tools made progress, whatever its fingerprint looks like.
           evidenceEventCount: activityCount(conversation.sessionId),
         })) {
           const transmission = await transmit("sent_at_cap", "deferred");

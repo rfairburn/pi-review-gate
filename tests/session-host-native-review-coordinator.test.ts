@@ -1997,6 +1997,34 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
   });
 }
 
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1260 hosted native child ${backend} Tools only: correction writes show progress but still reach the cap`, async () => {
+    const harness = await createHarness({ backend, git: false });
+    const id = "child-correction-progress";
+    const send = (request: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+    try {
+      harness.config = { ...harness.config, maxCorrectionCycles: 2,
+        review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+      await harness.setMode("needs_changes");
+      await send(ups(id));
+      // Identical feedback and no snapshot delta: only the child's new write
+      // distinguishes each correction from a turn with no new evidence.
+      for (const attempt of [1, 2, 3]) {
+        harness.coordinator.noteToolObservation({ ...hostedWrite(backend, id, `write-${attempt}`), childAgentId: "child" });
+        const verdict = await send({ ...stop(id), stopHookActive: attempt > 1 });
+        assert.equal(await harness.calls(), attempt);
+        assert.equal(verdict.action, "block");
+        assert.doesNotMatch(verdict.userMessage ?? "", /no new correction evidence/);
+        if (attempt < 3) assert.match(verdict.reason ?? "", /Action: Review found blocking issues/);
+        else assert.match(verdict.userMessage ?? "", /automatic correction cap reached/);
+      }
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
 // #1211: interrupted, cancelled and failed hosted work keeps its own scope.
 // ---------------------------------------------------------------------------

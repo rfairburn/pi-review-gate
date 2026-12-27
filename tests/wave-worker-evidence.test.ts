@@ -191,6 +191,7 @@ for (const later of ["report", "same-path", "unknown-scope"] as const) {
       mock.method(captureModule, "createWorkspaceSnapshot", () => { throw new Error("Direct tool-only must not take a full-root REVIEW-EVIDENCE snapshot"); });
       const adapter = installAdapter(async (request, turn) => {
         assert.ok(turn < 5, "no REPORT-only review churn");
+        request.onToolObservation?.({ stage: "end", toolName: "imageView", identityOnly: true, observationId: `image-${turn}` });
         if (turn === 1 || (turn === 2 && later === "same-path")) await observedWrite(request, `SCRIPT-${turn}\n`);
         if (turn === 2 && later === "unknown-scope") {
           request.onToolObservation?.({ stage: "start", toolName: "opaque", toolInput: { body: "x".repeat(501) } });
@@ -206,6 +207,7 @@ for (const later of ["report", "same-path", "unknown-scope"] as const) {
       assert.equal(result.reviewCycles.length, rereview ? 2 : 1);
       assert.equal(adapter.turns(), rereview ? 3 : 2);
       const inputs = await proof(f.root);
+      assert.match(inputs[0]!.md, /imageView id=image-1 OUTCOME NOT REPORTED: \[payload not captured; identity only; outcome not reported\]/);
       assert.equal(inputs[0]!.evidence.candidates.find(c => c.path === "SCRIPT")?.afterSnapshot?.content, "SCRIPT-1\n");
       for (const input of inputs) {
         assert.match(input.prompt, /SCRIPT-1/); assert.match(input.md, /SCRIPT-1|SCRIPT-2/);

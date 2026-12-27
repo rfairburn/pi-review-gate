@@ -13,7 +13,7 @@ import { PiExecutorAdapter, PiRpc, type PiExecutorOptions } from "../src/executi
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import { piWorkerToolArgs } from "../src/execution/tool-catalog";
 import type { ExecutorLiveControl, ExecutorRequest, ExecutorToolObservation } from "../src/execution/types";
-import { buildEvidenceBundle, createEvidenceState, recordObservedToolEventEvidence } from "../src/evidence";
+import { buildEvidenceBundle, createEvidenceState, isUncapturedToolEvidence, recordObservedToolEventEvidence, uncapturedToolResultSummary } from "../src/evidence";
 import { isReviewableToolObservation } from "../src/review-evidence";
 import { RENAME_INTO_PLACE_SOURCE } from "./helpers/rename-into-place";
 
@@ -1870,6 +1870,120 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
     assert.ok(observations.some((event) => event.stage === "start" && event.toolName === "write" && event.observationId === "change-1" && Array.isArray(event.toolInput?.files) && event.toolInput.files.includes(externalPath)));
     assert.ok(observations.some((event) => event.stage === "end" && event.toolName === "write" && event.observationId === "change-1"));
     assert.ok(observations.some((event) => event.stage === "start" && event.toolName === "write" && event.observationId === "mcp-1"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex delegated identity-only items retain reviewer-safe name and outcome evidence (#1260)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-codex-identity-only-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "codex-identity-only.cjs");
+    await mkdir(artifactDir);
+    const sentinel = "PRIVATE_1260_SENTINEL";
+    const observedPath = join(root, "observed.txt");
+    const identityItems = [
+      { type: "collabAgentToolCall", id: "collab-1", tool: "wait", status: "failed", prompt: sentinel, receiverThreadIds: ["child"], agents: [{ prompt: sentinel }] },
+      { type: "imageView", id: "image-1", tool: "view_image", path: `/private/${sentinel}.png`, content: sentinel },
+      { type: "imageGeneration", id: "image-gen-1", tool: "generate_image", status: "completed", prompt: sentinel, output: sentinel },
+      { type: "imageGeneration", id: "image-gen-2", status: "completed", failure: { message: sentinel }, result: sentinel },
+      { type: "sleep", id: "sleep-1", duration: 1, metadata: { prompt: sentinel } },
+    ];
+    const misleadingItems = [
+      { type: "collabAgentToolCall", id: "collab-write", tool: "write", status: "completed", path: observedPath, prompt: sentinel },
+      { type: "collabAgentToolCall", id: "collab-edit", tool: "edit", status: "completed", path: observedPath, prompt: sentinel },
+      { type: "collabAgentToolCall", id: "collab-applypatch", tool: "applypatch", status: "completed", path: observedPath, prompt: sentinel },
+      { type: "collabAgentToolCall", id: "collab-bash", tool: "bash", status: "completed", command: `touch ${observedPath}`, prompt: sentinel },
+    ];
+    const change = { type: "fileChange", id: "change-1", changes: [{ path: observedPath, kind: "add" }], status: "completed" };
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "let input='';process.stdin.setEncoding('utf8');const send=(value)=>console.log(JSON.stringify(value));",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c.id)continue;",
+      "if(c.method==='initialize')send({jsonrpc:'2.0',id:c.id,result:{userAgent:'codex-test/1.0'}});",
+      "else if(c.method==='thread/start')send({jsonrpc:'2.0',id:c.id,result:{thread:{id:'thread-identity'}}});",
+      `else if(c.method==='turn/start'){
+        send({jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-identity'}}});
+        for(const item of ${JSON.stringify([change, ...identityItems, ...misleadingItems])}) {
+          for(const method of ['item/started','item/completed']) send({jsonrpc:'2.0',method,params:{item}});
+        }
+        send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'identity evidence complete'}}});
+        send({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-identity',turn:{id:'turn-identity',status:'completed'}}});
+      }`,
+      "}});",
+    ].join("\n"), "utf8");
+    const observations: ExecutorToolObservation[] = [];
+    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "work",
+      artifactDir,
+      turn: 1,
+      onToolObservation: (event) => observations.push(event),
+    });
+    assert.equal(result.text, "identity evidence complete");
+
+    const identityIds = identityItems.map((item) => item.id);
+    const misleadingIds = misleadingItems.map((item) => item.id);
+    const state = createEvidenceState();
+    for (const observation of observations) {
+      if (misleadingIds.includes(observation.observationId ?? "")) continue;
+      const { event } = recordObservedToolEventEvidence({ ...observation, state, cwd: root, selectedRoot: root, adapter: "codex-cli" });
+      if (identityIds.includes(observation.observationId ?? "")) {
+        assert.equal(observation.identityOnly, true);
+        assert.equal(observation.toolInput, undefined);
+        assert.equal(observation.result, undefined);
+        assert.equal(event.detail, undefined);
+        assert.deepEqual(event.candidatePaths, []);
+        assert.ok(isUncapturedToolEvidence(event));
+        assert.equal(event.summary, uncapturedToolResultSummary(event.isError));
+      }
+    }
+    for (const id of identityIds) {
+      assert.deepEqual(observations.filter((event) => event.observationId === id).map((event) => event.stage), ["end"], `${id} has one completion edge`);
+    }
+    const identityEvents = state.events.filter((event) => identityIds.includes(event.observationId ?? ""));
+    assert.equal(identityEvents.length, identityItems.length, "started items do not add a second evidence edge");
+    assert.deepEqual(identityEvents.map((event) => [event.toolName, event.isError, event.summary]), [
+      ["wait", true, uncapturedToolResultSummary(true)],
+      ["view_image", undefined, uncapturedToolResultSummary(undefined)],
+      ["generate_image", false, uncapturedToolResultSummary(false)],
+      ["imageGeneration", true, uncapturedToolResultSummary(true)],
+      ["sleep", undefined, uncapturedToolResultSummary(undefined)],
+    ]);
+    assert.ok(identityEvents.every((event) => !isReviewableToolObservation(event)), "identity-only results do not become writes");
+
+    const misleadingState = createEvidenceState();
+    for (const observation of observations) {
+      if (!misleadingIds.includes(observation.observationId ?? "")) continue;
+      const { event } = recordObservedToolEventEvidence({ ...observation, state: misleadingState, cwd: root, selectedRoot: root, adapter: "codex-cli" });
+      assert.equal(event.toolName, observation.toolName);
+      assert.deepEqual(event.candidatePaths, []);
+      assert.ok(isUncapturedToolEvidence(event));
+      assert.ok(!isReviewableToolObservation(event));
+    }
+    assert.deepEqual(misleadingState.events.map((event) => event.toolName), ["write", "edit", "applypatch", "bash"]);
+    assert.equal(misleadingState.requiresReview, false);
+    assert.equal(misleadingState.externalObservationRevision, 0);
+    assert.equal(misleadingState.candidates.size, 0);
+    assert.ok(!JSON.stringify(misleadingState.events).includes(sentinel));
+
+    const changeEvents = state.events.filter((event) => event.observationId === "change-1");
+    assert.equal(changeEvents.length, 2);
+    assert.ok(changeEvents.some((event) => isReviewableToolObservation(event)), "the ordinary file-change write control remains reviewable");
+    assert.ok(!JSON.stringify(observations).includes(sentinel));
+    assert.ok(!JSON.stringify(state.events).includes(sentinel));
+
+    const markdown = buildEvidenceBundle(state, []).markdown;
+    assert.ok(markdown.includes("tool_result codex-cli/wait id=collab-1 ERROR risks=tool_result_error: [payload not captured; identity only; outcome failure]"));
+    assert.ok(markdown.includes("tool_result codex-cli/view_image id=image-1 OUTCOME NOT REPORTED: [payload not captured; identity only; outcome not reported]"));
+    assert.ok(markdown.includes("tool_result codex-cli/generate_image id=image-gen-1: [payload not captured; identity only; outcome success]"));
+    assert.ok(markdown.includes("tool_result codex-cli/sleep id=sleep-1 OUTCOME NOT REPORTED: [payload not captured; identity only; outcome not reported]"));
+    assert.ok(markdown.includes("### Uncaptured tool payloads"));
+    assert.ok(markdown.includes("tool_result codex-cli/write id=change-1"));
+    assert.ok(!markdown.includes(sentinel));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

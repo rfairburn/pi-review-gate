@@ -257,7 +257,7 @@
 import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
-import { codexDynamicToolIsError } from "../evidence";
+import { CODEX_IDENTITY_ONLY_ITEM_TYPES, CODEX_ROOT_ITEM_IDENTITY_MAX_NAME_CHARS, codexRootItemIdentity, type CodexRootItemIdentity } from "../evidence";
 import { isRecord } from "../record-guard";
 import { nativePeerModel } from "./native-peer-model";
 import { isUserGuidance } from "./native-review-guidance";
@@ -312,7 +312,7 @@ export const NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS = 256;
 /** Command text and aggregated output. */
 export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS = 16 * 1024;
 /** Names, paths, and queries: server, tool, status, file path, search query. */
-export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS = 256;
+export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS = CODEX_ROOT_ITEM_IDENTITY_MAX_NAME_CHARS;
 /** Page references inside a web-search action. */
 export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_URL_CHARS = 2_048;
 /** File-change entries retained from one item. */
@@ -1457,18 +1457,10 @@ const CAPTURED_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Se
   "mcpToolCall",
   "dynamicToolCall",
   "webSearch",
-  "collabAgentToolCall",
-  "imageView",
-  "imageGeneration",
-  "sleep",
+  ...CODEX_IDENTITY_ONLY_ITEM_TYPES,
 ]);
 
-const IDENTITY_ONLY_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Set([
-  "collabAgentToolCall",
-  "imageView",
-  "imageGeneration",
-  "sleep",
-]);
+const IDENTITY_ONLY_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Set(CODEX_IDENTITY_ONLY_ITEM_TYPES);
 
 /** True for a root tool item whose payload this edge never reads. */
 export function isNativeCodexIdentityOnlyItem(itemType: NativeCodexTuiRelayRootItemType): boolean {
@@ -1517,18 +1509,7 @@ export type NativeCodexTuiRelayRootItemType =
   | "mcpToolCall"
   | "dynamicToolCall"
   | "webSearch"
-  | "collabAgentToolCall"
-  | "imageView"
-  | "imageGeneration"
-  | "sleep";
-
-/** What one completed item says about its call without any of its payload. */
-export interface NativeCodexTuiRelayRootItemIdentity {
-  /** The provider's bounded tool name, or its item type when it names none. */
-  readonly toolName: string;
-  /** `not reported` whenever the provider reported no recognized final outcome. */
-  readonly outcome: "success" | "failure" | "declined" | "not reported";
-}
+  | typeof CODEX_IDENTITY_ONLY_ITEM_TYPES[number];
 
 /**
  * The identity half of one provider tool item, read BEFORE any payload field.
@@ -1653,7 +1634,7 @@ export interface NativeCodexTuiRelayRootItemNotice {
   readonly envelope: NativeCodexTuiRelayRootItemEnvelope;
   readPayload(): NativeCodexTuiRelayRootItemPayload | null;
   /** The tool's name and final outcome only, for an item whose payload is not captured. */
-  readIdentity(): NativeCodexTuiRelayRootItemIdentity;
+  readIdentity(): CodexRootItemIdentity;
 }
 
 /**
@@ -1947,30 +1928,10 @@ function readRootItemEnvelope(
         // A thunk: identity crosses the edge now, payload only on the caller's
         // say-so, and never at all for an item the caller rejects on identity.
         readPayload: () => readRootItemPayload(itemType, phase, rawItem),
-        readIdentity: () => readRootItemIdentity(itemType, rawItem),
+        readIdentity: () => codexRootItemIdentity(itemType, rawItem),
       },
     },
   };
-}
-
-/** Read a completed item's name and outcome. Nothing else of the item is read. */
-function readRootItemIdentity(
-  itemType: NativeCodexTuiRelayRootItemType,
-  rawItem: Record<string, unknown>,
-): NativeCodexTuiRelayRootItemIdentity {
-  const { status, exitCode } = rawItem;
-  const failed = status === "failed" || (itemType === "commandExecution" && Number.isSafeInteger(exitCode) && exitCode !== 0)
-    || (itemType === "mcpToolCall" && rawItem.error != null)
-    || (itemType === "dynamicToolCall" && codexDynamicToolIsError(status, rawItem.success) === true)
-    || (itemType === "imageGeneration" && rawItem.failure != null);
-  // A result field that is unreadable reports no outcome, whatever the status says.
-  const unreported = (itemType === "commandExecution" && exitCode != null && !Number.isSafeInteger(exitCode))
-    || (itemType === "dynamicToolCall" && codexDynamicToolIsError(status, rawItem.success) === undefined);
-  return Object.freeze({
-    toolName: new CaptureReader().text(rawItem.tool, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS) || itemType,
-    outcome: status === "declined" ? "declined" : failed ? "failure"
-      : status === "completed" && !unreported ? "success" : "not reported",
-  });
 }
 
 /**

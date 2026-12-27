@@ -423,6 +423,7 @@ export async function runInplaceTurnLoop(input: {
               toolInput: event.toolInput,
               result: event.result,
               isError: event.isError,
+              identityOnly: event.identityOnly,
             });
             // Classify every observation, including ones a full bounded ledger
             // no longer retains, from the recorder's canonical projection. One

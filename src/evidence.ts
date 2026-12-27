@@ -91,6 +91,47 @@ export function codexDynamicToolIsError(status: unknown, success: unknown): bool
   return status === "failed" || success === false ? true : success === true ? false : undefined;
 }
 
+/** Root item types whose payloads are never captured, hosted or delegated. */
+export const CODEX_IDENTITY_ONLY_ITEM_TYPES = ["collabAgentToolCall", "imageView", "imageGeneration", "sleep"] as const;
+
+/** The shared bound for a Codex root item's provider-supplied display name. */
+export const CODEX_ROOT_ITEM_IDENTITY_MAX_NAME_CHARS = 256;
+
+export interface CodexRootItemIdentity {
+  readonly toolName: string;
+  readonly outcome: "success" | "failure" | "declined" | "not reported";
+}
+
+/** Map a Codex identity-only completion to the review digest's three outcomes. */
+export function codexIdentityIsError(outcome: CodexRootItemIdentity["outcome"]): boolean | undefined {
+  return outcome === "not reported" ? undefined : outcome === "failure";
+}
+
+/**
+ * Read a Codex root item's name and outcome without reading its payload.
+ * Hosted and delegated evidence use this same projection.
+ */
+export function codexRootItemIdentity(itemType: string, rawItem: Record<string, unknown>): CodexRootItemIdentity {
+  const { status, exitCode } = rawItem;
+  const failed = status === "failed" || (itemType === "commandExecution" && Number.isSafeInteger(exitCode) && exitCode !== 0)
+    || (itemType === "mcpToolCall" && rawItem.error != null)
+    || (itemType === "dynamicToolCall" && codexDynamicToolIsError(status, rawItem.success) === true)
+    || (itemType === "imageGeneration" && rawItem.failure != null);
+  // A result field that is unreadable reports no outcome, whatever the status says.
+  const unreported = (itemType === "commandExecution" && exitCode != null && !Number.isSafeInteger(exitCode))
+    || (itemType === "dynamicToolCall" && codexDynamicToolIsError(status, rawItem.success) === undefined);
+  const tool = rawItem.tool;
+  const toolName = typeof tool === "string" && tool.length > 0
+    && tool.length <= CODEX_ROOT_ITEM_IDENTITY_MAX_NAME_CHARS
+    && !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u.test(tool)
+    ? tool : itemType;
+  return Object.freeze({
+    toolName,
+    outcome: status === "declined" ? "declined" : failed ? "failure"
+      : status === "completed" && !unreported ? "success" : "not reported",
+  });
+}
+
 /** The one digest label for a result's outcome; success stays unmarked. */
 export function toolOutcomeLabel(event: Pick<EvidenceEvent, "phase" | "isError">): string {
   return event.isError ? " ERROR" : event.phase === "tool_result" && event.isError === undefined ? " OUTCOME NOT REPORTED" : "";
@@ -101,7 +142,7 @@ export const OMITTED_DIFF_EVIDENCE = "not captured: missing, unreadable, or over
 
 /** The canonical identity-only result edge for one call whose payload was not captured. */
 export function uncapturedToolResultEvidence(
-  toolName: string, adapter: string, observationId: string, isError: boolean | undefined,
+  toolName: string, adapter: string, observationId: string | undefined, isError: boolean | undefined,
 ): Omit<EvidenceEvent, "sequence" | "exchangeSequence"> {
   const { event } = projectObservedToolEvidence({ stage: "end", toolName, adapter, observationId, isError });
   return { ...event, summary: uncapturedToolResultSummary(isError) };
@@ -507,10 +548,13 @@ export function recordObservedToolEventEvidence(input: {
   toolInput?: Record<string, unknown>;
   result?: unknown;
   isError?: boolean;
+  /** An adapter withheld the payload; retain only the canonical name/outcome edge. */
+  identityOnly?: true;
 }): { event: EvidenceEvent; observedPaths: string[]; incompleteTargets?: true } {
-  input = redactSessionEvidence(input);
-  const boundedInput = boundObservedInput(input.toolInput);
-  const inputDetail = detailedToolInput(input.toolName, boundedInput.displayInput, boundedInput.hasGenericData);
+  const identityOnly = input.identityOnly === true && input.stage === "end";
+  if (!identityOnly) input = redactSessionEvidence(input);
+  const boundedInput = boundObservedInput(identityOnly ? undefined : input.toolInput);
+  const inputDetail = identityOnly ? undefined : detailedToolInput(input.toolName, boundedInput.displayInput, boundedInput.hasGenericData);
   // Generic fields can still overflow the serialized detail cap. Preserve the
   // existing display caps for fully retained raw commands/patches: clipping
   // their formatted display alone does not mean the exact identity was lost.
@@ -524,9 +568,11 @@ export function recordObservedToolEventEvidence(input: {
   }
   // Parse only transient, bounded raw identities, never display-redacted text
   // or a clipped command/patch whose last token could name a different file.
-  const extracted = input.extensionTool
-    ? { paths: [], riskSignals: ["extension_tool_effects_unclassified"] }
-    : extractCandidatePaths(input.toolName, boundedInput.input);
+  const extracted = identityOnly
+    ? { paths: [], riskSignals: [], untargetedWrite: false }
+    : input.extensionTool
+      ? { paths: [], riskSignals: ["extension_tool_effects_unclassified"] }
+      : extractCandidatePaths(input.toolName, boundedInput.input);
   if (boundedInput.identitiesUnavailable) {
     input.state.toolObservationsTruncated = true;
     recordToolEventObservability(input.state, input.adapter, {
@@ -546,7 +592,7 @@ export function recordObservedToolEventEvidence(input: {
   }
   // Overflow still exposes bounded classification metadata to the caller, but
   // never starts retaining/serializing an otherwise discarded result payload.
-  const boundedResult = eventWindowFull ? undefined : redactLargeValues(redactSensitiveValue(input.result));
+  const boundedResult = identityOnly || eventWindowFull ? undefined : redactLargeValues(redactSensitiveValue(input.result));
   const observedPaths = extracted.paths.slice(0, MAX_OBSERVED_PATHS_PER_EVENT);
   const usableObservedPaths = observedPaths.filter(({ path }) => path.length <= MAX_OBSERVED_PATH_LENGTH);
   if (extracted.paths.length > observedPaths.length || usableObservedPaths.length !== observedPaths.length) {
@@ -556,22 +602,28 @@ export function recordObservedToolEventEvidence(input: {
   const targetCoverage = extracted.untargetedWrite || boundedInput.identitiesUnavailable
     || usableObservedPaths.length < extracted.paths.length ? { incompleteTargets: true as const } : {};
   const candidatePaths = unique(observedPaths.map(({ path }) => truncate(redactSensitiveText(path), MAX_OBSERVED_PATH_LENGTH)));
-  const event: EvidenceEvent = {
-    sequence: eventWindowFull ? input.state.nextSequence : input.state.nextSequence++,
-    phase: input.stage === "start" ? "tool_call" : "tool_result",
-    toolName: truncate(redactSensitiveText(input.toolName || "unknown"), 200),
-    adapter: truncate(redactSensitiveText(input.adapter), 100),
-    ...(input.observationId ? { observationId: truncate(redactSensitiveText(input.observationId), 200) } : {}),
-    summary: eventWindowFull ? "" : input.stage === "start"
-      ? summarizeToolInput(input.toolName, boundedInput.displayInput, boundedInput.hasGenericData)
-      : summarizeToolResult(boundedResult, input.isError),
-    detail: eventWindowFull ? undefined : input.stage === "start"
-      ? inputDetail
-      : detailedToolResult(boundedResult),
-    candidatePaths,
-    riskSignals: unique([...extracted.riskSignals, ...(input.isError && input.stage === "end" ? ["tool_result_error"] : [])]),
-    ...(input.stage === "end" ? { isError: input.isError } : {}),
-  };
+  const event: EvidenceEvent = identityOnly
+    ? {
+        ...uncapturedToolResultEvidence(input.toolName, input.adapter, input.observationId, input.isError),
+        sequence: eventWindowFull ? input.state.nextSequence : input.state.nextSequence++,
+        ...(eventWindowFull ? { summary: "" } : {}),
+      }
+    : {
+        sequence: eventWindowFull ? input.state.nextSequence : input.state.nextSequence++,
+        phase: input.stage === "start" ? "tool_call" : "tool_result",
+        toolName: truncate(redactSensitiveText(input.toolName || "unknown"), 200),
+        adapter: truncate(redactSensitiveText(input.adapter), 100),
+        ...(input.observationId ? { observationId: truncate(redactSensitiveText(input.observationId), 200) } : {}),
+        summary: eventWindowFull ? "" : input.stage === "start"
+          ? summarizeToolInput(input.toolName, boundedInput.displayInput, boundedInput.hasGenericData)
+          : summarizeToolResult(boundedResult, input.isError),
+        detail: eventWindowFull ? undefined : input.stage === "start"
+          ? inputDetail
+          : detailedToolResult(boundedResult),
+        candidatePaths,
+        riskSignals: unique([...extracted.riskSignals, ...(input.isError && input.stage === "end" ? ["tool_result_error"] : [])]),
+        ...(input.stage === "end" ? { isError: input.isError } : {}),
+      };
   if (isWriteObservation(event)) {
     input.state.requiresReview = true;
     const revision = input.state.externalObservationRevision ?? 0;

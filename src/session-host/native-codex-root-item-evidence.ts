@@ -127,7 +127,7 @@
  */
 
 import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
-import { codexDynamicToolIsError, OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
+import { codexDynamicToolIsError, codexIdentityIsError, OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
 import {
   isSessionSendToolName,
   redactSessionPeerToolInput,
@@ -898,7 +898,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     // An unconfirmed turn holds payload stages only. Disclose, never publish.
     if (token !== undefined) { discard("authority-unproven"); return; }
     const { toolName, outcome } = item.readIdentity();
-    this.#deliverIdentity(item.envelope, toolName, outcome === "not reported" ? undefined : outcome === "failure");
+    this.#deliverIdentity(item.envelope, toolName, codexIdentityIsError(outcome));
   }
 
   /** A paired call completed, but its result shape was unreadable: keep its name and outcome. */
@@ -911,7 +911,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     if (outcome === "declined") return;
     this.#open.delete(envelope.itemId);
     this.#noteSettled(itemKey, envelope.itemType);
-    this.#deliverIdentity(envelope, open.toolName, outcome === "not reported" ? undefined : outcome === "failure");
+    this.#deliverIdentity(envelope, open.toolName, codexIdentityIsError(outcome));
   }
 
   #deliverIdentity(envelope: NativeCodexTuiRelayRootItemEnvelope, toolName: string, isError: boolean | undefined): void {

@@ -888,6 +888,7 @@ async function runWithPoolFailover(input: {
             toolInput: event.toolInput,
             result: event.result,
             isError: event.isError,
+            identityOnly: event.identityOnly,
           }); }
           : undefined,
       },

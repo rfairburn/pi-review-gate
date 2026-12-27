@@ -747,7 +747,8 @@
           "job": "ci.yml#windows-shell",
           "filter": [
             "#971",
-            "^Codex executor settles from a real child close that lands while durable PID persistence is pending \\(\\x23234\\)$"
+            "^Codex executor settles from a real child close that lands while durable PID persistence is pending \\(\\x23234\\)$",
+            "^Codex delegated identity-only items retain reviewer-safe name and outcome evidence \\(\\x231260\\)$"
           ]
         },
         {

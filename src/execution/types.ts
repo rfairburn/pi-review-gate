@@ -34,6 +34,8 @@ export interface ExecutorToolObservation {
   toolInput?: Record<string, unknown>;
   result?: unknown;
   isError?: boolean;
+  /** The adapter withheld the payload; record only canonical identity/outcome evidence. */
+  identityOnly?: true;
   /** Adapter-local tool-use id when its stream supplies one. */
   observationId?: string;
 }

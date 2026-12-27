@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { CodexExecutorConfig } from "../../config";
-import { codexDynamicToolIsError } from "../../evidence";
+import { CODEX_IDENTITY_ONLY_ITEM_TYPES, codexDynamicToolIsError, codexIdentityIsError, codexRootItemIdentity } from "../../evidence";
 import { processTreeTerminator, reviewerEnv, waitForProcessCloseBounded, waitForPromiseBounded, type BoundedProcessClose, type ProcessRunResult } from "../../adapters/process";
 import { BoundedTextAccumulator, MEBIBYTE } from "../../jsonl";
 import { writeExecutorArtifacts } from "../artifacts";
@@ -767,6 +767,10 @@ function reportedOutcome(isError: boolean | undefined): { isError?: boolean } {
   return isError === undefined ? {} : { isError };
 }
 
+const IDENTITY_ONLY_BY_NORMALIZED_TYPE = new Map<string, string>(
+  CODEX_IDENTITY_ONLY_ITEM_TYPES.map((type) => [type.toLowerCase(), type] as const),
+);
+
 const CODEX_WATCH_RESULT_KEYS: Record<string, readonly string[]> = {
   commandexecution: ["aggregated_output", "aggregatedOutput", "exit_code", "exitCode", "status", "error", "output"],
   filechange: ["changes", "status", "error", "diff"],
@@ -871,6 +875,20 @@ function codexToolObservations(method: string, params: unknown): ExecutorToolObs
       stage, toolName: "web_search",
       ...(typeof item.id === "string" ? { observationId: item.id } : {}),
       ...(stage === "end" ? { result: "(web search payload not captured)", ...reportedOutcome(item.status === "failed" ? true : undefined) } : {}),
+    }];
+  }
+  const identityType = IDENTITY_ONLY_BY_NORMALIZED_TYPE.get(type);
+  if (identityType !== undefined) {
+    // These items have no delegated payload capture. Publish only their
+    // completion identity; the recorder projects the canonical uncaptured edge.
+    if (stage === "start") return [];
+    const identity = codexRootItemIdentity(identityType, item);
+    return [{
+      stage: "end",
+      toolName: identity.toolName,
+      identityOnly: true,
+      ...(typeof item.id === "string" ? { observationId: item.id } : {}),
+      ...reportedOutcome(codexIdentityIsError(identity.outcome)),
     }];
   }
   if (type === "dynamictoolcall") {

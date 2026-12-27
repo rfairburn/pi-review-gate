@@ -316,6 +316,12 @@ current-work tool evidence. The
 contract and the warning-bearing fallback, including allowed first-baseline
 fallback for InPlace before work.
 
+For Codex workers, completed collaboration, image viewing, image generation,
+and sleep calls show the tool name and outcome with “payload not captured”.
+If Codex gives no outcome, the reviewer sees “not reported”, not success.
+These observations omit collaboration prompts, agent data, image paths, and
+image content. They do not count as writes or trigger review on their own.
+
 Tool-only review never replaces the isolated input capture needed to construct a
 worker workspace, nor its verified candidate checkpoint or landing inputs. Even
 with fallback On, shared stages needed for checkpoint or landing may remain

@@ -149,7 +149,7 @@
  */
 
 import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
-import { codexDynamicToolIsError, codexIdentityIsError, OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence, isWriteObservation, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
+import { codexDynamicToolIsError, codexIdentityIsError, projectObservedToolEvidence, isWriteObservation, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
 import {
   isSessionSendToolName,
   redactSessionPeerToolInput,
@@ -158,10 +158,9 @@ import {
 } from "./session-peer-tools";
 import { hasWithheldSessionSpawnCreation, isSessionSpawnToolName, redactSessionSpawnToolInput } from "./spawn-evidence";
 import { SAFE_CLONE_NOTICES } from "./workspace-creation";
-import { isNativeCodexIdentityOnlyItem } from "./native-codex-tui-relay";
+import { isNativeCodexIdentityOnlyItem, nativeCodexFileChangeResult } from "./native-codex-tui-relay";
 import { isNativeObservationId } from "./native-review-observations";
 import type {
-  NativeCodexTuiRelayFileChange,
   NativeCodexTuiRelayMetadataEvent,
   NativeCodexTuiRelayRootEdgeNotice,
   NativeCodexTuiRelayRootItemEnvelope,
@@ -489,33 +488,6 @@ function toolInputOf(payload: NativeCodexTuiRelayRootItemPayload): Record<string
 /** The fixed marker a SessionSpawn clone completion keeps in place of any other provider text or error. */
 const SESSION_SPAWN_WITHHELD_CLONE_DIAGNOSTIC = "[clone diagnostic withheld]";
 
-/**
- * Name the provider's `diff` text for what it is: a unified diff only for an
- * update, and the file's whole content for an add or delete. A change that did
- * not complete is labelled as proposed, so it never reads as an applied edit.
- */
-function changeOf({ path, kind, diff }: NativeCodexTuiRelayFileChange, applied: boolean): Record<string, unknown> {
-  const field = kind === "update" ? "diff" : kind === "add" ? "newContent" : kind === "delete" ? "oldContent" : undefined;
-  if (diff === undefined || field === undefined) return { path, kind, diffOmitted: OMITTED_DIFF_EVIDENCE };
-  return { path, kind, ...(applied ? { [field]: diff } : { proposed: { [field]: diff } }) };
-}
-
-/** Room for one item's changes inside the shared projector's result detail. */
-const MAX_FILE_CHANGE_DETAIL_CHARS = 45_000;
-
-/** Keep whole diffs while they fit, in order; every path and kind stays, and each lost diff says so. */
-function changesOf(changes: readonly NativeCodexTuiRelayFileChange[], applied: boolean): Record<string, unknown>[] {
-  const bare = changes.map((change) => changeOf({ path: change.path, kind: change.kind }, applied));
-  let used = JSON.stringify(bare).length;
-  return changes.map((change, index) => {
-    const full = changeOf(change, applied);
-    const extra = JSON.stringify(full).length - JSON.stringify(bare[index]).length;
-    if (used + extra > MAX_FILE_CHANGE_DETAIL_CHARS) return bare[index]!;
-    used += extra;
-    return full;
-  });
-}
-
 function resultOf(payload: NativeCodexTuiRelayRootItemPayload, privateSpawn: boolean): unknown {
   // #857: a SessionSpawn clone completion keeps the provider status and only an
   // exact fixed clone notice; any other result text or error (which could quote
@@ -543,7 +515,7 @@ function resultOf(payload: NativeCodexTuiRelayRootItemPayload, privateSpawn: boo
     case "fileChange":
       return {
         status: payload.status,
-        changes: changesOf(payload.changes, payload.status === "completed"),
+        changes: payload.changes.map(change => nativeCodexFileChangeResult(change, payload.status === "completed")),
       };
     case "mcpToolCall":
       return { status: payload.status, result: payload.result, error: payload.error };
@@ -1660,11 +1632,12 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
           observationId,
           ...(toolInput === undefined ? {} : { toolInput }),
         });
-      // Redaction can grow a diff past the projector's bound. The operation was
-      // still observed whole, so give up its diffs, not its completeness. A call
-      // that is incomplete even without them keeps the diffs it has.
+      // If the shared projector still cannot retain a file-change result, retry
+      // with explicit per-file omissions. The relay has already bounded and
+      // clipped each diff once; if the call is incomplete even without diffs,
+      // keep the diffs it has.
       if (isResult && projection?.incomplete && payload.itemType === "fileChange" && payload.changes.some(({ diff }) => diff !== undefined)) {
-        const bare = projectResult({ status: payload.status, changes: payload.changes.map(({ path, kind }) => changeOf({ path, kind }, true)) });
+        const bare = projectResult({ status: payload.status, changes: payload.changes.map(({ path, kind }) => nativeCodexFileChangeResult({ path, kind }, true)) });
         if (bare?.incomplete === false) projection = bare;
       }
     } catch {

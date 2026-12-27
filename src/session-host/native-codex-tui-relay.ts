@@ -264,6 +264,7 @@ import {
   CODEX_IDENTITY_ONLY_ITEM_TYPES,
   CODEX_ROOT_ITEM_IDENTITY_MAX_NAME_CHARS,
   EVIDENCE_TEXT_TRUNCATION_MARKER,
+  OMITTED_DIFF_EVIDENCE,
   clipMiddle,
   codexRootItemIdentity,
   omitEvidenceMedia,
@@ -1622,16 +1623,37 @@ export interface NativeCodexTuiRelayFileChange {
   /**
    * The provider's own `diff` text, read at completion only. For an `update` it
    * is a unified diff; for an `add` or `delete` it is that file's whole content.
-   * Absent before completion.
+   * Absent before completion. Readable values are media-omitted and redacted
+   * in full, then clipped once with an explicit omitted range when the shared
+   * item budget requires it.
    */
   readonly diff?: string;
-  /**
-   * The completed item's diff was missing, unreadable, or over the text bound.
-   * Kept apart from the item's `truncated`: the operation itself was read whole,
-   * so losing its diff must not make the call look half observed.
-   */
-  readonly diffOmitted?: true;
 }
+
+function fileChangeField(kind: string | null): "diff" | "newContent" | "oldContent" | undefined {
+  return kind === "update" ? "diff" : kind === "add" ? "newContent" : kind === "delete" ? "oldContent" : undefined;
+}
+
+/**
+ * Map one bounded relay change to the result shape used by the evidence
+ * projector. The relay also uses this transient shape for its encoded-size
+ * check; no second diff representation is retained.
+ */
+export function nativeCodexFileChangeResult(
+  { path, kind, diff }: NativeCodexTuiRelayFileChange,
+  applied: boolean,
+): Record<string, unknown> {
+  const field = fileChangeField(kind);
+  if (diff === undefined || field === undefined) {
+    return { path, kind, diffOmitted: OMITTED_DIFF_EVIDENCE };
+  }
+  return { path, kind, ...(applied ? { [field]: diff } : { proposed: { [field]: diff } }) };
+}
+
+/** The shared projector's compact result-detail budget. */
+const MAX_FILE_CHANGE_DETAIL_CHARS = 45_000;
+/** Control characters the shared projector refuses in native text. */
+const FILE_CHANGE_CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u;
 
 /**
  * One item at one phase, as it crosses the private edge.
@@ -2008,9 +2030,11 @@ function readSpecialItem(
  * `null` in that field with the shape still valid, and any clip, omission, or
  * unreadable optional field sets `truncated` so the consumer is told.
  *
- * A file change's `diff` is read only at completion, under the same text bound
- * as any other field (#1222). The workspace diff cannot stand in for it: that
- * diff misses files outside the workspace and does not exist under Tools only.
+ * A file change's `diff` is read only at completion. Each value has the usual
+ * text bound, and the available values share one bounded item budget; oversized
+ * values are redacted and middle-clipped with an explicit omitted range (#1260).
+ * The workspace diff cannot stand in for it: that diff misses files outside the
+ * workspace and does not exist under Tools only.
  */
 function readRootItemPayload(
   itemType: NativeCodexTuiRelayRootItemType,
@@ -2082,11 +2106,15 @@ function readRootItemPayload(
   }
 
   if (itemType === "fileChange") {
+    const status = reqStatus(rawItem.status);
+    const applied = status === "completed";
     const changes: NativeCodexTuiRelayFileChange[] = [];
     if (Array.isArray(rawItem.changes)) {
       const entries = rawItem.changes as readonly unknown[];
       if (entries.length > NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS) reader.truncated = true;
-      for (const entry of entries.slice(0, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS)) {
+      const retainedEntries = entries.slice(0, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS);
+      const readable: NativeCodexTuiRelayFileChange[] = [];
+      for (const entry of retainedEntries) {
         if (!isRecord(entry)) {
           reader.malformed += 1;
           reader.truncated = true;
@@ -2098,18 +2126,65 @@ function readRootItemPayload(
           continue;
         }
         const kind = readChangeKind(entry.kind, reader);
-        if (phase !== "completed") { changes.push({ path, kind }); continue; }
-        const text = new CaptureReader().text(entry.diff, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS);
-        // The shared projector also refuses C1 controls, for the whole result.
-        const diff = text !== null && /[\u0080-\u009F]/u.test(text) ? null : text;
-        changes.push({ path, kind, ...(diff === null ? { diffOmitted: true as const } : { diff }) });
+        if (phase !== "completed") { readable.push({ path, kind }); continue; }
+        // Read the complete value with a separate reader. Clipping is deferred
+        // until the encoded item budget is known, and never marks the item
+        // truncated merely because a diff was middle-clipped.
+        const rawDiff = entry.diff;
+        const diffReader = new CaptureReader();
+        const text = typeof rawDiff === "string" && FILE_CHANGE_CONTROL_CHARS.test(rawDiff)
+          ? null
+          : diffReader.text(rawDiff, Number.MAX_SAFE_INTEGER);
+        // Omit media before redaction, then measure and clip the safe value.
+        // Every candidate starts at this full safe text, never at an earlier
+        // clipped result, so the marker always describes the original omission.
+        const safe = text === null ? undefined : redactSensitiveText(omitEvidenceMedia(text) as string);
+        const diff = safe !== undefined && !FILE_CHANGE_CONTROL_CHARS.test(safe) ? safe : undefined;
+        readable.push({ path, kind, ...(diff === undefined ? {} : { diff }) });
+      }
+      if (phase === "completed") {
+        const render = (limit: number): NativeCodexTuiRelayFileChange[] => readable.map((change) => {
+          if (change.diff === undefined) return change;
+          return {
+            ...change,
+            diff: change.diff.length <= limit ? change.diff : clipMiddle(change.diff, limit),
+          };
+        });
+        const fits = (candidate: readonly NativeCodexTuiRelayFileChange[]): boolean =>
+          JSON.stringify({
+            status,
+            // Include the actual result fields and proposed wrapper, not just
+            // raw diff lengths: escaping and field names consume the budget.
+            changes: candidate.map((change) => nativeCodexFileChangeResult(change, applied)),
+          }).length <= MAX_FILE_CHANGE_DETAIL_CHARS;
+        let bounded = render(NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS);
+        if (!fits(bounded)) {
+          // Find the largest common per-diff limit. Short values remain whole;
+          // every candidate is clipped from the full safe text only once.
+          let low = 0;
+          let high = NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS;
+          while (low < high) {
+            const middle = Math.ceil((low + high) / 2);
+            if (fits(render(middle))) low = middle;
+            else high = middle - 1;
+          }
+          bounded = render(low);
+        }
+        if (!fits(bounded)) {
+          // If even the smallest markers cannot fit, preserve paths and kinds
+          // with explicit omissions rather than exceeding the item bound.
+          bounded = readable.map(({ path, kind }) => ({ path, kind }));
+        }
+        changes.push(...bounded);
+      } else {
+        changes.push(...readable);
       }
     } else {
       // `changes` is required by the pinned schema: absent or not-an-array
       // fails the shape rather than reading as "this item changed nothing".
       requiredMalformed += 1;
     }
-    return done({ itemType, status: reqStatus(rawItem.status), changes });
+    return done({ itemType, status, changes });
   }
 
   if (itemType === "mcpToolCall") {

@@ -49,7 +49,9 @@ import {
   type NativeCodexTuiRelaySpecialItem,
 } from "../src/session-host/native-codex-tui-relay";
 import type { NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native-codex-tui-root-facts";
-import { projectObservedToolEvidence, type EvidenceEvent } from "../src/evidence";
+import { buildEvidenceBundle, projectObservedToolEvidence, type EvidenceEvent } from "../src/evidence";
+import { createReviewBundle, removeReviewBundle } from "../src/bundle";
+import { readReviewerEvidence } from "./reviewer-evidence";
 import { sessionPeerHostId } from "../src/session-host/session-peer";
 import { sessionSendResult } from "../src/session-host/session-peer-tools";
 import { cloneFailureNotice } from "../src/session-host/workspace-creation";
@@ -2862,31 +2864,186 @@ test("#1222 real relay: a completed file change carries its actual diff, and a l
     assert.deepEqual(await run("refused", "failed", [{ path: "a.txt", kind: update, diff }]),
       { incomplete: undefined, isError: true, changes: [{ path: "a.txt", kind: "update", proposed: { diff } }] });
 
-    // Eligibility reads `incomplete`; losing only a diff is disclosed on its own entry instead.
+    // Eligibility reads `incomplete`; a missing or unreadable diff is disclosed
+    // on its own entry, while an oversized available diff keeps both ends.
     const diffOmitted = "not captured: missing, unreadable, or over the size limit";
-    assert.deepEqual(await run("lost", "completed", [
+    const lost = await run("lost", "completed", [
       { path: "big.txt", kind: update, diff: `@@ -1 +1 @@\n+${"b".repeat(20 * 1024)}` },
       { path: "none.txt", kind: update },
       { path: "ok.txt", kind: update, diff },
-    ]), { incomplete: undefined, isError: false, changes: [
-      { path: "big.txt", kind: "update", diffOmitted }, { path: "none.txt", kind: "update", diffOmitted }, { path: "ok.txt", kind: "update", diff },
-    ] });
+    ]);
+    assert.equal(lost.incomplete, undefined);
+    assert.equal(lost.isError, false);
+    assert.match(lost.changes[0].diff, /truncated: characters \d+-\d+ of \d+ omitted/);
+    assert.equal(lost.changes[0].diffOmitted, undefined);
+    assert.deepEqual(lost.changes.slice(1), [
+      { path: "none.txt", kind: "update", diffOmitted }, { path: "ok.txt", kind: "update", diff },
+    ]);
     const many = await run("many", "completed", Array.from({ length: 6 }, (_, index) =>
       ({ path: `f${index}.txt`, kind: update, diff: `@@ -1 +1 @@\n+${"c".repeat(12 * 1024)}` })));
     assert.equal(many.incomplete, undefined);
-    assert.deepEqual(many.changes.map((change: Record<string, unknown>) => Object.hasOwn(change, "diff")), [true, true, true, false, false, false]);
+    assert.deepEqual(many.changes.map((change: Record<string, unknown>) => Object.hasOwn(change, "diff")), [true, true, true, true, true, true]);
     // A control character the projector refuses loses only that file's diff.
     assert.deepEqual(await run("control", "completed", [{ path: "c1.txt", kind: update, diff: "+a\u0085b" }, { path: "ok.txt", kind: update, diff }]),
       { incomplete: undefined, isError: false, changes: [{ path: "c1.txt", kind: "update", diffOmitted }, { path: "ok.txt", kind: "update", diff }] });
-    // Redaction can grow text past the detail bound: the diffs go, the call stays whole.
+    // Redaction happens before the item budget is shared; growth does not make
+    // every diff disappear or change the operation's completeness.
     const grown = await run("grown", "completed", Array.from({ length: 3 }, (_, index) =>
       ({ path: `g${index}.txt`, kind: update, diff: "token: a ".repeat(1_600) })));
     assert.equal(grown.incomplete, undefined);
-    assert.deepEqual(grown.changes, [0, 1, 2].map((index) => ({ path: `g${index}.txt`, kind: "update", diffOmitted })));
+    assert.equal(grown.changes.every((change: Record<string, unknown>) => typeof change.diff === "string" && !change.diffOmitted), true);
+    assert.ok(JSON.stringify(grown.changes).includes("[REDACTED]"));
+    assert.equal(JSON.stringify(grown.changes).includes("token: a "), false);
     // A call the shared 20-entry bound already leaves incomplete keeps the diffs it has.
     const listed = await run("listed", "completed", Array.from({ length: 21 }, (_, index) => ({ path: `l${index}.txt`, kind: update, diff })));
     assert.equal(listed.incomplete, true);
     assert.equal(listed.changes.filter((change: Record<string, unknown>) => change.diff === diff).length, 20);
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("#1260 real relay: oversized hosted file edits keep both diagnostic ends and redaction for Tools only review", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  const update = { type: "update", move_path: null };
+  const send = (method: string, item: Record<string, unknown>) =>
+    h.backend.send({ jsonrpc: "2.0", method, params: { threadId: ROOT, turnId: TURN, item: { type: "fileChange", ...item } } });
+  const run = async (id: string, changes: readonly Record<string, unknown>[]) => {
+    const seen = h.observations.length;
+    send("item/started", { id, status: "inProgress", changes });
+    send("item/completed", { id, status: "completed", changes });
+    await until(() => h.observations.length >= seen + 2, `${id} captured`);
+    const pair = h.observations.slice(seen);
+    const call = pair.find((observation) => observation.call !== undefined);
+    const result = pair.find((observation) => observation.result !== undefined);
+    assert.ok(call && result, `${id} has both stages`);
+    return { call, result };
+  };
+  try {
+    await bindRoot(tui, h);
+    const head = "FILE-HEAD-1260";
+    const ending = "FILE-ENDING-DIAGNOSTIC-1260";
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    const mediaPayload = "A".repeat(40 * 1024);
+    const diff = `${head}\n@@ -1 +1 @@\n${"b".repeat(40 * 1024)}\n${ending}\nsecret=${secret}\ndata:image/png;base64,${mediaPayload}`;
+    const updated = await run("oversized-update", [{ path: "big.txt", kind: update, diff }]);
+    assert.equal(updated.result.incomplete, undefined, "diff clipping does not change item completeness");
+    assert.equal(isReviewableToolObservation(updated.call.call!), true, "the write remains eligible");
+    assert.deepEqual(updated.call.call!.candidatePaths, ["big.txt"], "the path identity is unchanged");
+    const updatedDetail = updated.result.result?.detail ?? "";
+    assert.ok(updatedDetail.includes(head), "the update head survives");
+    assert.ok(updatedDetail.includes(ending), "the update ending diagnostic survives");
+    assert.match(updatedDetail, /truncated: characters \d+-\d+ of \d+ omitted/, "the omitted range is explicit");
+    assert.ok(updatedDetail.includes("secret=[REDACTED]"), "redaction precedes clipping");
+    assert.ok(updatedDetail.includes("[media bytes omitted]"), "media bytes are omitted before clipping");
+    assert.equal(updatedDetail.includes(secret), false, "the raw credential never reaches reviewer evidence");
+    assert.equal(updatedDetail.includes(mediaPayload), false, "the media payload never reaches reviewer evidence");
+    assert.equal(updatedDetail.includes("A".repeat(1024)), false, "no clipped media prefix survives");
+    const updatedChanges = JSON.parse(updatedDetail).changes as Record<string, unknown>[];
+    assert.equal(updatedChanges[0]?.diffOmitted, undefined);
+    assert.equal(typeof updatedChanges[0]?.diff, "string");
+
+    const addHead = "ADD-HEAD-1260";
+    const addEnding = "ADD-ENDING-DIAGNOSTIC-1260";
+    const added = await run("oversized-add", [{
+      path: "new.txt", kind: { type: "add" }, diff: `${addHead}${"n".repeat(40 * 1024)}${addEnding}`,
+    }]);
+    assert.equal(added.result.incomplete, undefined);
+    const addedDetail = added.result.result?.detail ?? "";
+    assert.ok(addedDetail.includes(addHead) && addedDetail.includes(addEnding), "a single oversized add keeps both ends");
+    assert.match(addedDetail, /truncated: characters \d+-\d+ of \d+ omitted/);
+    const addedChanges = JSON.parse(addedDetail).changes as Record<string, unknown>[];
+    assert.equal(typeof addedChanges[0]?.newContent, "string");
+    assert.equal(addedChanges[0]?.diffOmitted, undefined);
+
+    const sharedHead = (index: number) => `SHARED-${index}-HEAD-1260`;
+    const sharedEnding = (index: number) => `SHARED-${index}-ENDING-1260`;
+    const assertSingleClip = (text: string, original: string, label: string) => {
+      const match = /\n\[\.\.\. truncated: characters (\d+)-(\d+) of (\d+) omitted \.\.\.\]\n/.exec(text);
+      assert.ok(match, `${label} has an explicit omitted range`);
+      assert.equal(Number(match[3]), original.length, `${label} reports the original safe length`);
+      assert.equal(
+        text.slice(0, match.index),
+        original.slice(0, Number(match[1]) - 1),
+        `${label} keeps the original head`,
+      );
+      assert.equal(
+        text.slice(match.index + match[0].length),
+        original.slice(Number(match[2])),
+        `${label} keeps the original tail`,
+      );
+    };
+    const sharedDiffs = Array.from({ length: 6 }, (_, index) =>
+      `${sharedHead(index)}${"c".repeat(12 * 1024)}${sharedEnding(index)}`);
+    const shared = await run("shared-budget", sharedDiffs.map((diff, index) => ({
+      path: `shared-${index}.txt`, kind: update, diff,
+    })));
+    assert.equal(shared.result.incomplete, undefined);
+    const sharedChanges = JSON.parse(shared.result.result?.detail ?? "{}").changes as Record<string, unknown>[];
+    assert.equal(sharedChanges.length, 6);
+    for (const [index, change] of sharedChanges.entries()) {
+      if (typeof change.diff !== "string") assert.fail(`diff ${index} is retained`);
+      const text = change.diff;
+      assert.ok(text.includes(sharedHead(index)), `diff ${index} keeps its head`);
+      assert.ok(text.includes(sharedEnding(index)), `diff ${index} keeps its ending`);
+      assertSingleClip(text, sharedDiffs[index]!, `diff ${index}`);
+    }
+
+    // Escape-heavy values exercise the encoded budget as well as raw length.
+    // Each marker must still describe the full original diff, not a prior clip.
+    const escapeUnit = String.fromCharCode(34, 92, 9, 10); // quote, backslash, tab, newline
+    const escapeDiffs = Array.from({ length: 4 }, (_, index) =>
+      `${sharedHead(index)}${escapeUnit.repeat(3_072)}${sharedEnding(index)}`);
+    const escaped = await run("escape-heavy-budget", escapeDiffs.map((diff, index) => ({
+      path: `escape-${index}.txt`, kind: update, diff,
+    })));
+    assert.equal(escaped.result.incomplete, undefined);
+    const escapeChanges = JSON.parse(escaped.result.result?.detail ?? "{}").changes as Record<string, unknown>[];
+    assert.equal(escapeChanges.length, 4);
+    for (const [index, change] of escapeChanges.entries()) {
+      if (typeof change.diff !== "string") assert.fail(`escape diff ${index} is retained`);
+      assertSingleClip(change.diff, escapeDiffs[index]!, `escape diff ${index}`);
+    }
+
+    // Retrieve the same fragments through the hosted Tools-only observation
+    // lane, as the reviewer does after an earlier pass, not just at the sink.
+    const state = createState();
+    beginAgentRun(state);
+    setReviewWindowCheckpointBaseline(state, { kind: "tool", cwd: "/work", capturedAt: "2026-01-01T00:00:00.000Z" });
+    const window = state.reviewWindow!;
+    const lane = new NativeReviewObservations("/work");
+    lane.openPrompt(lane.cut("UserPromptSubmit", TURN), window);
+    for (const observation of h.observations) lane.note(window, observation, false);
+    const cut = lane.cut("Stop", TURN);
+    const release = lane.prepare(cut, window, lane.matchesStop(cut, window));
+    const pass = await createReviewBundle({ cwd: process.cwd(), request: "Review the file edits", submittedChanges: [],
+      patch: "", evidenceMethod: "tool-only", evidence: buildEvidenceBundle(window.evidence, []) });
+    t.after(() => removeReviewBundle(pass.dir));
+    completeActiveExchange(window, { workspaceChanges: [], sideEffectChanges: [], workspacePatch: "", sideEffectPatch: "" });
+    beginAgentRun(state);
+    window.activeExchange!.baseline = window.baseline;
+    release();
+    lane.openResponse(cut, window, window.activeExchange!);
+    const retained = readReviewerEvidence(pass.invocationDir).events;
+    const reviewerDetail = (id: string): string => {
+      const event = retained.find((candidate) => candidate.observationId === id && candidate.phase === "tool_result");
+      assert.ok(event, `${id} result reaches the reviewer`);
+      return event.detail ?? "";
+    };
+    const reviewedUpdate = reviewerDetail("oversized-update");
+    assert.ok(reviewedUpdate.includes(head) && reviewedUpdate.includes(ending));
+    assert.match(reviewedUpdate, /truncated: characters \d+-\d+ of \d+ omitted/);
+    assert.ok(reviewedUpdate.includes("secret=[REDACTED]") && reviewedUpdate.includes("[media bytes omitted]"));
+    assert.equal(reviewedUpdate.includes(secret) || reviewedUpdate.includes(mediaPayload), false);
+    const reviewedAdd = reviewerDetail("oversized-add");
+    assert.ok(reviewedAdd.includes(addHead) && reviewedAdd.includes(addEnding));
+    const reviewedShared = reviewerDetail("shared-budget");
+    for (let index = 0; index < 6; index += 1) {
+      assert.ok(reviewedShared.includes(sharedHead(index)) && reviewedShared.includes(sharedEnding(index)));
+    }
   } finally {
     tui.close();
     await h.close();

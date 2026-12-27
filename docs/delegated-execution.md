@@ -197,6 +197,9 @@ interface change; the parent decides which tasks need a steer.
 Findings, questions, and responses are advisory. The parent chooses the affected
 tasks and relays instructions through authoritative `SubtasksSteer`. Workers continue
 independent work and report unresolved blockers; silence is not approval.
+The worker's reviewer can inspect the outgoing message and reported result in
+the [tool history](review-workflow.md). The parent's notification is not a
+second tool call or proof that the parent read it.
 
 When messaging is enabled, a message wakes a quiet parent. Brief compact batching is
 independent of `SubtasksWatch`. `SubtasksInspect` is unchanged, and there is no

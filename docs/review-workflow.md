@@ -651,7 +651,18 @@ bounded. Oversized text keeps the beginning and end and identifies the omitted
 range. An unavailable field or an unsafe file identity cannot be reconstructed.
 Known secrets are redacted. Image evidence can include paths, requests and
 result or failure details, but not image bytes. A path is not a historical
-copy of the image. Private peer messages are not tool evidence.
+copy of the image.
+
+For `SessionSend`, compare the outgoing message in the call with any incoming
+`peer_message` entries in the receiving session's history. For example, if a
+session asks a Windows peer to test build 12345 and the reply says build 1234
+passed, the reviewer can see the discrepancy. A reply is a peer's report,
+not a locally observed test, human instruction or approval. Sending does not
+prove anyone read the message. Pi records the incoming custom message at
+consumption; hosted Claude Code and Codex record confirmed handoffs, not
+prompt echoes. `SubtasksSend` is recorded on the sending worker only. Message
+text uses the same size limits and best-effort secret redaction as other tool
+evidence. Do not rely on redaction to remove every sensitive value.
 
 Tool-only review follows supported observed calls, their retained
 content/results, and associated task context rather than treating every

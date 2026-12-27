@@ -245,9 +245,9 @@ export function hasClaudeReviewToolEvidence(toolName: string): toolName is Claud
 }
 
 /**
- * #961: tools whose payload this lane may carry: the closed Claude built-in set
- * above, plus Review Gate's own managed MCP tools (./native-review-managed-evidence),
- * whose schemas this project defines. Every other root tool is identity only.
+ * #961: the closed Claude built-in set above, plus Review Gate's own managed
+ * MCP tools (./native-review-managed-evidence). Native delegation and ordinary
+ * MCP payloads use the separate bounded projection below.
  */
 export function hasClaudeReviewToolPayloadEvidence(toolName: string): boolean {
   return hasClaudeReviewToolEvidence(toolName) || parseClaudeReviewManagedToolName(toolName) !== undefined;

@@ -258,8 +258,10 @@ test("#961: identity-only edges cross the wire only as incomplete, canonical, re
     const bad = observation(toolName, "identity");
     assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, bad), undefined, toolName);
   }
-  // An unsupported tool still cannot smuggle a payload edge.
-  assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, observation("mcp__probe_echo__Echo")), undefined);
+  // Third-party MCP has a bounded payload projection now. An unsupported
+  // tool outside that family still cannot smuggle a payload edge.
+  assert.ok(encodeNativeReviewToolObservation(BOOTSTRAP, observation("mcp__probe_echo__Echo")));
+  assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, observation("UnsupportedTool")), undefined);
 });
 
 test("#961: the evidence digest names uncaptured calls and guides corroboration only when they exist", () => {

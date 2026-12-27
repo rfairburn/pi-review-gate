@@ -668,7 +668,8 @@ externalAgents: {
       args: ["-e", [
           "const fs=require('node:fs');const path=require('node:path');",
           "process.stdin.resume();process.stdin.on('end',()=>setTimeout(()=>{",
-          "const request=fs.readFileSync(path.join(process.env.PI_REVIEW_GATE_BUNDLE_DIR,'request.md'),'utf8');",
+          "const root=process.env.PI_REVIEW_GATE_BUNDLE_DIR;const {current}=JSON.parse(fs.readFileSync(path.join(root,'manifest.json'),'utf8'));",
+          "const request=fs.readFileSync(path.join(root,current.request),'utf8');",
           "const visible=request.includes('[steer:review-steer-1] Write false instead.')&&request.includes('Later updates supersede');",
           "process.stdout.write(JSON.stringify(visible?{verdict:'pass',summary:'authoritative steering visible',findings:[]}:{verdict:'needs_changes',summary:'steering missing',findings:[{severity:'blocking',issue:'steering missing',recommendation:'include steering'}]}));",
           "},2000))",
@@ -739,7 +740,8 @@ externalAgents: {
       args: ["-e", [
           "const fs=require('node:fs');const path=require('node:path');",
           "process.stdin.resume();process.stdin.on('end',()=>setTimeout(()=>{",
-          "const request=fs.readFileSync(path.join(process.env.PI_REVIEW_GATE_BUNDLE_DIR,'request.md'),'utf8');",
+          "const root=process.env.PI_REVIEW_GATE_BUNDLE_DIR;const {current}=JSON.parse(fs.readFileSync(path.join(root,'manifest.json'),'utf8'));",
+          "const request=fs.readFileSync(path.join(root,current.request),'utf8');",
           "const visible=request.includes('[steer:review-steer-interrupt] Write false instead.')&&request.includes('Later updates supersede');",
           "process.stdout.write(JSON.stringify(visible?{verdict:'pass',summary:'authoritative steering visible',findings:[]}:{verdict:'needs_changes',summary:'steering missing',findings:[{severity:'blocking',issue:'steering missing',recommendation:'include steering'}]}));",
           "},2000))",

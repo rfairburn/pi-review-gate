@@ -446,11 +446,11 @@
     },
     "tests/bundle-initialization.test.ts": {
       "triage": "a",
-      "reason": "The two symlink substitutions now plant their absolute real-directory targets with the shared directory-link helper - real junctions on win32, where unprivileged default directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the unsafe-ownership cleanup refusal beside an initialization failure and both rename-boundary quarantine substitutions need native proof through genuine directory links. The shared quarantine warning is matched as the exact JSON-encoded expected path inside the serialized warning, so the native backslash spelling cannot erase the refusal evidence. Only these three titles are scheduled; the file's other cases stay in the Linux full suite.",
+      "reason": "The two symlink substitutions now plant their absolute real-directory targets with the shared directory-link helper - real junctions on win32, where unprivileged default directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the unsafe-ownership cleanup refusal beside an initialization failure and both rename-boundary quarantine substitutions need native proof through genuine directory links. The shared quarantine warning is matched as the exact JSON-encoded expected path inside the serialized warning, so the native backslash spelling cannot erase the refusal evidence. The file-content storage and native rollback fixtures also run against the Windows filesystem.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
-          "filter": ["^symlink: cleanup refuses unsafe ownership without masking initialization failure$", "^directory substitution at the rename boundary is preserved in quarantine, never deleted$", "^symlink substitution at the rename boundary is preserved in quarantine, never deleted$"]
+          "filter": ["^symlink: cleanup refuses unsafe ownership without masking initialization failure$", "^directory substitution at the rename boundary is preserved in quarantine, never deleted$", "^symlink substitution at the rename boundary is preserved in quarantine, never deleted$", "^unchanged and repeated file content is stored once across passes, exchanges and questions$", "^native staging references published content, and discard or rollback leaves it untouched$", "^rollback of a first native content directory removes it$", "^a native no-review exchange publishes only new content and stages nothing for a completed one$", "^an interrupted or damaged content write is never referenced by a later pass$"]
         }
       ]
     },
@@ -677,13 +677,17 @@
     "tests/evidence-fidelity.test.ts": {
       "triage": "a",
       "reason": "The transformed/marker external-address refusal case runs natively: the observed files input keeps the literal LF decoy spelling on every platform, and because Windows file names cannot contain LF, the Windows fixture materializes the real DECOY-TRUNCATED bytes at the separator-free bracketed marker spelling and adds that path to the same files input immediately after the LF spelling, so the production marker check refuses both spellings regardless of LF and only the safe external file remains a readable candidate with no decoy or private bytes durable. The remaining POSIX /dev/null and assignment-syntax cases still skip on win32.",
-      "nativeCases": ["production bundle refuses transformed/marker external addresses, retaining safe external after-content"],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^production bundle refuses transformed/marker external addresses, retaining safe external after-content$"] }]
+      "nativeCases": ["production bundle refuses transformed/marker external addresses, retaining safe external after-content","worker evidence keeps the late failure of a 1204-character command log for the reviewer","worker evidence keeps long file edits and provider diffs for the reviewer","worker detail limits keep result metadata and redact before clipping oversized inputs and results","worker evidence keeps discovery, collaboration, and extension payloads but never peer messages","tool evidence omits image bytes but keeps image paths, types, and failures","child agent attribution survives saving and keeps children apart from the root agent"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^production bundle refuses transformed/marker external addresses, retaining safe external after-content$","^worker evidence keeps the late failure of a 1204-character command log for the reviewer$","^worker evidence keeps long file edits and provider diffs for the reviewer$","^worker detail limits keep result metadata and redact before clipping oversized inputs and results$","^worker evidence keeps discovery, collaboration, and extension payloads but never peer messages$","^tool evidence omits image bytes but keeps image paths, types, and failures$","^child agent attribution survives saving and keeps children apart from the root agent$"] }]
     },
     "tests/evidence.test.ts": {
       "triage": "a",
       "reason": "The two outside-worktree pre-capture cases run natively: the write case hands the host temp path to the write tool raw and compares the returned evidence path, unchanged, against the capture machinery's slash spelling of that same file, and the Bash case quotes its synthetic redirection target as a single-quoted literal so shell tokenization keeps the Windows backslashes while the POSIX command stays unquoted; the exact count, status, content omission, and outside_workspace reason are proven without normalizing any actual value. The remaining POSIX /dev/null and assignment-syntax cases still skip on win32.",
       "nativeCases": [
+        "Pi discovery retains successful calls and results without making them writes",
+        "durable evidence preserves long histories and discloses oversized fields",
+        "tool path limits disclose missing paths without dropping later events",
+        "evidence overview stays compact while the full history remains inspectable",
         "evidence pre-captures a missing outside-worktree file before creation",
         "evidence pre-captures an existing outside-worktree file before modification"
       ],
@@ -691,6 +695,10 @@
         {
           "job": "ci.yml#windows-shell",
           "filter": [
+            "^Pi discovery retains successful calls and results without making them writes$",
+            "^durable evidence preserves long histories and discloses oversized fields$",
+            "^tool path limits disclose missing paths without dropping later events$",
+            "^evidence overview stays compact while the full history remains inspectable$",
             "^evidence pre-captures a missing outside-worktree file before creation$",
             "^evidence pre-captures an existing outside-worktree file before modification$"
           ]
@@ -748,7 +756,14 @@
           "filter": [
             "#971",
             "^Codex executor settles from a real child close that lands while durable PID persistence is pending \\(\\x23234\\)$",
-            "^Codex delegated identity-only items retain reviewer-safe name and outcome evidence \\(\\x231260\\)$"
+            "^Codex app-server preserves a turn delivered in one stdout chunk$",
+            "^Codex special items project structured details without scope state or media bytes \\(\\x231260\\)$",
+            "^Codex recorder receives raw command and file identities but retains redacted evidence$",
+            "^Codex projector replays items before an ordered retirement marker$",
+            "^Codex projector retains every sequential operation, collection entry, and diagnostic tail$",
+            "^Codex projector attributes only positively associated native children$",
+            "^Codex projector keeps SessionSend and SessionSpawn payloads withheld$",
+            "^Claude executor forwards SDK tool_use and tool_result blocks with their call identity$"
           ]
         },
         {
@@ -2930,6 +2945,16 @@
         }
       ]
     },
+    "tests/session-host-native-review-intake-journal.test.ts": {
+      "triage": "a",
+      "reason": "Exercise native session intake append, interrupted writes and checkpoint recovery on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/session-host-native-review-observations.test.ts": {
+      "triage": "a",
+      "reason": "Native observation replay, restoration and child attribution must preserve the same boundaries on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/session-host-native-review-hook-launch-prep.test.ts": {
       "triage": "a",
       "reason": "Real Windows DACL checks cover the staged review plugin, including a temp directory with a sandbox-style grant. POSIX-mode cases skip.",
@@ -4091,8 +4116,9 @@
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
     "tests/session-state.test.ts": {
-      "triage": "c",
-      "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
+      "triage": "a",
+      "reason": "Exercise session sidecar reference storage, restore and rejection on Windows independently of the POSIX mode and symlink tests.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^session state retains equal exchange event payloads once and preserves historical values$", "^session state restores inline event history and rejects unresolved event references$"] }]
     },
     "tests/settings-cli-availability.test.ts": {
       "triage": "b",
@@ -4251,6 +4277,16 @@
       "triage": "a",
       "reason": "The whole file runs natively: portable duplicate-call admission over synthetic Pi events, plus one case that backs up and rereads real files.",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/observed-evidence.test.ts": {
+      "triage": "a",
+      "reason": "Exercise immutable segment publication, atomic checkpoint replacement and failure recovery on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/tool-history.test.ts": {
+      "triage": "a",
+      "reason": "Review and question indexes, child correlation, native cancellation and bundle-relative payload retrieval use the same on-disk contract on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/tool-protection-override-admission.test.ts": {
       "triage": "b",

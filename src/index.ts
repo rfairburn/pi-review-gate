@@ -14,8 +14,7 @@ import { registerCommands } from "./commands";
 import {
   recordToolCallEvidence,
   recordToolResultEvidence,
-  shouldRecordToolCallEvidence,
-  shouldRecordToolResultEvidence,
+  isDiscoveryTool,
 } from "./evidence";
 import { registerHook, captureSessionNotice, extractContext, extractCwd, extractInputSource, extractInputText, extractSignal, extractToolArgs, extractToolCallId, extractToolName, sendLocalWarning, sendNotice, setStatus, type HookHandler } from "./pi";
 import { createReviewCancellationCoordinator } from "./review-cancellation";
@@ -66,7 +65,7 @@ import { createSessionPersistence } from "./activation/persistence";
 import { deferredToolPromptInjection, executionPromptInjection, extractSystemPrompt } from "./activation/prompt-composition";
 import { buildCompletionGuidancePrompt, resolveCompletionSkillPath } from "./activation/completion-guidance";
 import { recoverPendingModelDeliveries, releaseQueuedUserInputs } from "./activation/pending-delivery";
-import { createReviewTurnCoordinator, isToolError } from "./activation/review-turn";
+import { createReviewTurnCoordinator } from "./activation/review-turn";
 import { createPrimaryEvidenceSettings, sendPrimaryEvidenceWarning } from "./activation/primary-evidence";
 import { sendNonGitWorkspaceWarning } from "./activation/non-git-workspace";
 import { capturePrimaryOperationBoundary, markBlockedPrimaryOperation, latchPrimarySnapshotFallback, primaryEvidencePolicy, retainPrimaryToolAfter, settlePrimaryOperationBoundary, toolReviewBaseline } from "./review-evidence";
@@ -1336,17 +1335,18 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
         : nativeToolAuthorizationBlock(name, nested, deferredTools.primaryRoleDenialReason(name, nested));
     const toolArgs = extractToolArgs(args);
     const window = state.reviewWindow;
-    const recordCall = shouldRecordToolCallEvidence(name);
-    if (window?.activeExchange && !recordCall) {
+    const discovery = isDiscoveryTool(name);
+    if (window?.activeExchange && discovery) {
       window.activeExchange.discoveryActivity = true;
       if (window.activeExchange.interruptedPassNextSequence !== undefined) window.activeExchange.subsequentDiscoveryActivity = true;
     }
     let callSequence: number | undefined;
     const passResponse = isPrimaryPassResponseExchange(window?.activeExchange);
-    if (window && recordCall) {
+    if (window) {
       try {
         await reviewTurn.trackEvidenceCapture(recordToolCallEvidence({
           onRecorded: sequence => { callSequence = sequence; },
+          observationId: extractToolCallId(args),
           state: window.evidence,
           cwd: currentCwd,
           toolName: name,
@@ -1357,7 +1357,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
           },
           exchangeSequence: window.activeExchange?.sequence,
         }));
-        if (passResponse && !decision) {
+        if (passResponse && !decision && !discovery) {
           // Same-pass eligibility needs this operation's own prestate; it lives
           // transiently only until the matching result hook.
           await capturePrimaryOperationBoundary({
@@ -1424,13 +1424,14 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const toolArgs = extractToolArgs(args);
     reviewTurn.observeBackgroundToolResult(name, args[0]);
     const window = state.reviewWindow;
-    const toolError = isToolError(args[0]);
-    if (!window || !shouldRecordToolResultEvidence(name, toolError)) {
-      return;
-    }
+    if (!window) return;
+    const result = args[0];
+    const toolError = result && typeof result === "object" && "isError" in result && typeof result.isError === "boolean"
+      ? result.isError : undefined;
+    const discovery = isDiscoveryTool(name);
     const evidencePolicy = primaryEvidencePolicy(config, state);
-    if (evidencePolicy.toolOnly || evidencePolicy.snapshotFailureFallback || window.baseline?.kind === "tool"
-      || isPrimaryPassResponseExchange(window.activeExchange)) {
+    if (!discovery && (evidencePolicy.toolOnly || evidencePolicy.snapshotFailureFallback || window.baseline?.kind === "tool"
+      || isPrimaryPassResponseExchange(window.activeExchange))) {
       await reviewTurn.trackEvidenceCapture(retainPrimaryToolAfter({
         state: window.evidence, cwd: currentCwd, toolName: name, toolInput: toolArgs, config,
       }));
@@ -1442,11 +1443,12 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
       state: window.evidence,
       toolName: name,
       toolInput: toolArgs,
-      result: args[0],
+      observationId: toolCallId,
+      result,
       isError: toolError,
       exchangeSequence,
     });
-    if (samePassResponse) {
+    if (samePassResponse && !discovery) {
       await settlePrimaryOperationBoundary({
         state: window.evidence, cwd: currentCwd, toolName: name, toolCallId,
         exchangeSequence, config,

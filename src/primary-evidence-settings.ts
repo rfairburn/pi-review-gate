@@ -131,8 +131,11 @@ export function createPrimaryEvidenceSettings(input: {
         clearReviewCheckpointFailure(window);
         // Keep task direction and delivery bookkeeping; old review material is
         // not reusable as certification for the explicitly reset window.
-        const acceptedReviewerQuestions = window.evidence.acceptedReviewerQuestions;
+        // Historical indexes remain immutable in this same bundle. Never
+        // reuse one of their event numbers for an operation after the reset.
+        const { acceptedReviewerQuestions, nextSequence } = window.evidence;
         window.evidence = createEvidenceState();
+        window.evidence.nextSequence = nextSequence;
         window.evidence.acceptedReviewerQuestions = acceptedReviewerQuestions;
         window.exchanges = [];
         // Review findings, correction budgets/authorizations, accepted direction,

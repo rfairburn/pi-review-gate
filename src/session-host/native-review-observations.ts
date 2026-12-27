@@ -4,8 +4,6 @@ import {
   MAX_OBSERVED_CONTENT_CHARS,
   MAX_OBSERVED_PATH_LENGTH,
   MAX_OBSERVED_PATHS_PER_EVENT,
-  MAX_OBSERVED_TOOL_EVENTS,
-  isUncapturedToolEvidence,
   recordToolEventObservability,
   type EvidenceEvent,
 } from "../evidence";
@@ -35,9 +33,10 @@ export function isNativeObservationId(value: unknown): value is string {
 // Never evict a still-replayable identity. Exhaustion disables admission of
 // new scopes, not automatic review or responses on an already bound scope.
 export const MAX_NATIVE_OBSERVATION_SCOPES = 4096;
-// IDs are replay fences, not payload. Keep a separate bound across same-turn
-// responses so making room for current payload never re-admits an old ID.
-const MAX_NATIVE_TURN_TOOL_IDS = 4096;
+// IDs of turns no prompt has claimed yet. This bounds unowned identities only:
+// exhaustion withholds later scopes. An owned turn keeps every ID it saw, so
+// neither its history nor its replay fence has a size limit.
+export const MAX_UNCLAIMED_TOOL_IDS = 200;
 
 function boundedList(value: unknown, count: number, length: number): value is string[] {
   return Array.isArray(value) && value.length <= count && value.every((item) => isBoundedEvidenceText(item, length));
@@ -54,6 +53,7 @@ function copyFragment(event: Fragment, phase: Fragment["phase"]): Fragment | und
   if (!isBoundedEvidenceText(event.toolName, 200) || !isBoundedEvidenceText(event.summary, summaryLimit)
     || (event.adapter !== undefined && !isBoundedEvidenceText(event.adapter, 100))
     || (event.observationId !== undefined && !isBoundedEvidenceText(event.observationId, 200))
+    || (event.childAgentId !== undefined && !validChildId(event.childAgentId))
     || (event.detail !== undefined && !isBoundedEvidenceText(event.detail, detailLimit))
     || (event.isError !== undefined && typeof event.isError !== "boolean")
     || !boundedList(event.candidatePaths, MAX_OBSERVED_PATHS_PER_EVENT, MAX_OBSERVED_PATH_LENGTH)
@@ -62,6 +62,7 @@ function copyFragment(event: Fragment, phase: Fragment["phase"]): Fragment | und
     phase, toolName: event.toolName, summary: event.summary,
     ...(event.adapter === undefined ? {} : { adapter: event.adapter }),
     ...(event.observationId === undefined ? {} : { observationId: event.observationId }),
+    ...(event.childAgentId === undefined ? {} : { childAgentId: event.childAgentId }),
     ...(event.detail === undefined ? {} : { detail: event.detail }),
     ...(event.isError === undefined ? {} : { isError: event.isError }),
     candidatePaths: [...event.candidatePaths], riskSignals: [...event.riskSignals],
@@ -130,10 +131,10 @@ interface Interval {
   readonly turnId: string;
   readonly tools: Map<string, SeenTool>;
   readonly response: boolean;
-  readonly rollingPayload: boolean;
   readonly staged: Fragment[];
   state: "open" | "sealed" | "discarded";
   incomplete: boolean;
+  /** Loss a retired admission limit left in older saved evidence. Only a restore sets it. */
   overflow: boolean;
   exactGap: boolean;
   scopedGap: boolean;
@@ -194,7 +195,7 @@ interface Cut {
   /**
    * #754, frozen at receipt for a matched Stop: an admitted positive write
    * finding (complete or not), or loss whose identity is unknown (an exact,
-   * scoped, or late gap, or the observation limit). Disclosure only: it never
+   * scoped, or late gap, or a restored admission limit). Disclosure only: it never
    * qualifies a turn, and reads, unknowns, or missing inputs alone never set it.
    */
   readonly unreviewedRisk?: true;
@@ -234,7 +235,7 @@ interface SavedObservations {
   readonly gap: boolean;
   readonly earlyToolsOverflow: boolean;
   readonly earlyTools: readonly { readonly turnId: string; readonly toolId: string }[];
-  readonly interval?: Pick<Interval, "turnId" | "response" | "rollingPayload" | "staged" | "state" | "incomplete"
+  readonly interval?: Pick<Interval, "turnId" | "response" | "staged" | "state" | "incomplete"
     | "overflow" | "exactGap" | "scopedGap" | "lateGap" | "retainedPayload"> & {
     readonly exchange: SavedExchange;
     readonly tools: readonly (SeenTool & { readonly id: string })[];
@@ -280,7 +281,21 @@ function savedId(value: unknown): string {
   return value;
 }
 
-function savedList<T>(value: unknown, limit: number, read: (item: unknown) => T): T[] {
+function validChildId(value: unknown): value is string {
+  return isNativeObservationId(value) && isBoundedEvidenceText(value, 200);
+}
+
+/** Provider IDs cannot contain NUL, so root keys remain unchanged while
+ * children have disjoint replay fences even when they reuse a call ID. */
+function savedToolKey(value: unknown): string {
+  savedCheck(typeof value === "string");
+  const separator = value.indexOf("\0");
+  if (separator < 0) return savedId(value);
+  savedCheck(validChildId(value.slice(0, separator)) && isNativeObservationId(value.slice(separator + 1)));
+  return value;
+}
+
+function savedList<T>(value: unknown, read: (item: unknown) => T, limit = Infinity): T[] {
   savedCheck(Array.isArray(value) && value.length <= limit);
   return Array.from(value as unknown[], read);
 }
@@ -299,7 +314,7 @@ function savedFacts(value: unknown): PendingFacts {
 }
 
 function savedTools(value: unknown, exchangeSequence: number): Map<string, SeenTool> {
-  const entries = savedList(value, MAX_NATIVE_TURN_TOOL_IDS, (item): [string, SeenTool] => {
+  const entries = savedList(value, (item): [string, SeenTool] => {
     const saved = savedRecord(item);
     const tool: SeenTool = {
       ...(saved.exchangeSequence === undefined ? {} : { exchangeSequence: savedInteger(saved.exchangeSequence, 1, exchangeSequence) }),
@@ -311,11 +326,304 @@ function savedTools(value: unknown, exchangeSequence: number): Map<string, SeenT
     savedCheck((!tool.mutationCall || (tool.reviewable === true && (tool.phases & CALL) !== 0))
       && ((!tool.reviewable && !tool.outside) || tool.phases !== 0)
       && (!tool.unchanged || tool.phases === (CALL | RESULT)));
-    return [savedId(saved.id), tool];
+    return [savedToolKey(saved.id), tool];
   });
   const tools = new Map(entries);
   savedCheck(tools.size === entries.length);
   return tools;
+}
+
+/**
+ * A small, sanitized description of one observation admission. Deltas describe
+ * state changes, not provider payloads: invalid edges are represented only by
+ * the gap/incomplete facts they produced, and admitted fragments have already
+ * passed through {@linkcode copyFragment}.
+ */
+export type NativeReviewObservationDelta =
+  | { readonly kind: "gap" }
+  | { readonly kind: "early"; readonly turnId: string; readonly toolId?: string; readonly overflow?: true }
+  | { readonly kind: "opening"; readonly turnId: string; readonly toolId?: string;
+    readonly exactGap?: true; readonly ambiguousGap?: true }
+  | { readonly kind: "interval"; readonly turnId: string; readonly exchangeSequence: number;
+    readonly toolId?: string; readonly createTool?: true; readonly tombstone?: true;
+    readonly call?: Fragment; readonly result?: Fragment;
+    readonly disqualified?: true; readonly reviewable?: true; readonly mutationCall?: true;
+    readonly outside?: true; readonly unchanged?: true; readonly incomplete?: true;
+    readonly exactGap?: true; readonly scopedGap?: true; readonly lateGap?: true; readonly globalGap?: true };
+
+/** The native-only intake delta carried by the recovery journal. Observation
+ * history stays in the full snapshot; the other admitted intake facts are
+ * small enough to carry forward so a restart cannot lose a metadata change. */
+export interface NativeReviewIntakeDelta {
+  readonly version: 1;
+  readonly mark: number;
+  readonly activity: number;
+  readonly tracked: boolean;
+  readonly structured: boolean;
+  readonly toolOnly: boolean;
+  readonly captureFailed: boolean;
+  readonly provisional?: string;
+  readonly disabled?: "tools_only" | "capture" | "aborted";
+  readonly interrupted?: number;
+  /** Turn IDs are carried by full boundary snapshots, not repeated in every
+   * high-frequency observation delta. */
+  readonly turns?: readonly string[];
+  readonly failures: readonly (readonly [string, string])[];
+  readonly methodNotice?: string;
+  readonly observation?: NativeReviewObservationDelta;
+}
+
+function deltaKeys(value: Record<string, unknown>, keys: readonly string[]): void {
+  savedCheck(Object.keys(value).every(key => keys.includes(key)));
+}
+
+const DELTA_FRAGMENT_KEYS: readonly string[] = [
+  "phase", "toolName", "summary", "adapter", "observationId", "childAgentId", "detail", "isError",
+  "candidatePaths", "riskSignals",
+];
+
+function deltaFragment(value: unknown): Fragment {
+  const event = savedRecord(value);
+  // Do not carry unknown provider fields into a journal, even when the known
+  // projection could be sanitized later by restore().
+  savedCheck(Object.keys(event).every(key => DELTA_FRAGMENT_KEYS.includes(key)));
+  return savedFragment(event);
+}
+
+function readObservationDelta(value: unknown): NativeReviewObservationDelta {
+  const delta = savedRecord(value);
+  switch (delta.kind) {
+    case "gap":
+      deltaKeys(delta, ["kind"]);
+      return { kind: "gap" };
+    case "early": {
+      deltaKeys(delta, ["kind", "turnId", "toolId", "overflow"]);
+      const toolId = delta.toolId === undefined ? undefined : savedToolKey(delta.toolId);
+      return { kind: "early", turnId: savedId(delta.turnId), ...(toolId === undefined ? {} : { toolId }),
+        ...savedMark(delta, "overflow") };
+    }
+    case "opening": {
+      deltaKeys(delta, ["kind", "turnId", "toolId", "exactGap", "ambiguousGap"]);
+      const toolId = delta.toolId === undefined ? undefined : savedToolKey(delta.toolId);
+      return { kind: "opening", turnId: savedId(delta.turnId), ...(toolId === undefined ? {} : { toolId }),
+        ...savedMark(delta, "exactGap"), ...savedMark(delta, "ambiguousGap") };
+    }
+    case "interval": {
+      deltaKeys(delta, ["kind", "turnId", "exchangeSequence", "toolId", "createTool", "tombstone", "call", "result",
+        "disqualified", "reviewable", "mutationCall", "outside", "unchanged", "incomplete", "exactGap", "scopedGap",
+        "lateGap", "globalGap"]);
+      const toolId = delta.toolId === undefined ? undefined : savedToolKey(delta.toolId);
+      const createTool = savedMark(delta, "createTool");
+      const tombstone = savedMark(delta, "tombstone");
+      const call = delta.call === undefined ? undefined : deltaFragment(delta.call);
+      const result = delta.result === undefined ? undefined : deltaFragment(delta.result);
+      const flags = { ...savedMark(delta, "disqualified"), ...savedMark(delta, "reviewable"),
+        ...savedMark(delta, "mutationCall"), ...savedMark(delta, "outside"), ...savedMark(delta, "unchanged") };
+      const gaps = { ...savedMark(delta, "exactGap"), ...savedMark(delta, "scopedGap"),
+        ...savedMark(delta, "lateGap"), ...savedMark(delta, "globalGap"), ...savedMark(delta, "incomplete") };
+      savedCheck(!(createTool.createTool && tombstone.tombstone));
+      const hasToolFields = toolId !== undefined || call !== undefined || result !== undefined
+        || createTool.createTool === true || tombstone.tombstone === true || Object.keys(flags).length > 0;
+      savedCheck(!hasToolFields || toolId !== undefined);
+      savedCheck(!tombstone.tombstone || (!call && !result && !createTool.createTool && Object.keys(flags).length === 0));
+      savedCheck([gaps.exactGap, gaps.scopedGap, gaps.lateGap].filter(Boolean).length <= 1);
+      return { kind: "interval", turnId: savedId(delta.turnId),
+        exchangeSequence: savedInteger(delta.exchangeSequence, 1, Number.MAX_SAFE_INTEGER),
+        ...(toolId === undefined ? {} : { toolId }), ...createTool, ...tombstone,
+        ...(call === undefined ? {} : { call }), ...(result === undefined ? {} : { result }), ...flags, ...gaps };
+    }
+    default:
+      savedCheck(false);
+      throw new Error("Saved hosted review observations are invalid.");
+  }
+}
+
+type IntervalDelta = Extract<NativeReviewObservationDelta, { readonly kind: "interval" }>;
+type MutableIntervalDelta = { -readonly [K in keyof IntervalDelta]: IntervalDelta[K] };
+
+function intervalForDelta(saved: Record<string, any>, delta: IntervalDelta): Record<string, any> {
+  const interval = savedRecord(saved.interval);
+  savedCheck(interval.turnId === delta.turnId);
+  savedCheck(savedRecord(interval.exchange).sequence === delta.exchangeSequence);
+  return interval;
+}
+
+function toolForDelta(interval: Record<string, any>, delta: IntervalDelta): Record<string, any> {
+  const id = delta.toolId;
+  savedCheck(id !== undefined);
+  const tools = interval.tools as Record<string, any>[];
+  savedList(tools, savedRecord);
+  const matches = tools.filter(tool => tool.id === id);
+  savedCheck(matches.length <= 1);
+  let tool = matches[0];
+  if (tool === undefined) {
+    savedCheck(delta.createTool === true || delta.tombstone === true);
+    tool = { id, ...(delta.tombstone ? {} : { exchangeSequence: delta.exchangeSequence }), phases: 0 };
+    tools.push(tool);
+  }
+  if (delta.tombstone) savedCheck(tool.exchangeSequence === undefined && tool.phases === 0);
+  else savedCheck(tool.exchangeSequence === delta.exchangeSequence);
+  return tool;
+}
+
+function appendDeltaFragment(interval: Record<string, any>, tool: Record<string, any>, fragment: Fragment, phase: Fragment["phase"]): void {
+  const bit = phase === "tool_call" ? CALL : RESULT;
+  savedCheck(typeof tool.phases === "number" && (tool.phases & bit) === 0);
+  const staged = interval.staged as Fragment[];
+  savedList(staged, savedRecord);
+  staged.push(deltaFragment(fragment));
+  tool.phases |= bit;
+}
+
+function applyObservationDelta(saved: Record<string, any>, delta: NativeReviewObservationDelta): void {
+  switch (delta.kind) {
+    case "gap":
+      saved.gap = true;
+      return;
+    case "early": {
+      const early = saved.earlyTools as Record<string, any>[];
+      savedList(early, savedRecord);
+      if (delta.toolId !== undefined && !early.some(entry => entry.turnId === delta.turnId && entry.toolId === delta.toolId)) {
+        early.push({ turnId: delta.turnId, toolId: delta.toolId });
+      }
+      if (delta.overflow) saved.earlyToolsOverflow = true;
+      saved.gap = true;
+      return;
+    }
+    case "opening": {
+      const opening = savedRecord(saved.opening);
+      savedCheck(opening.turnId === delta.turnId);
+      if (delta.toolId !== undefined) {
+        const ids = opening.toolIds as string[];
+        savedList(ids, savedToolKey);
+        if (!ids.includes(delta.toolId)) ids.push(delta.toolId);
+        saved.gap = true;
+      } else {
+        if (delta.exactGap) opening.exactGap = true;
+        if (delta.ambiguousGap) opening.ambiguousGap = true;
+      }
+      return;
+    }
+    case "interval": {
+      const interval = intervalForDelta(saved, delta);
+      if (delta.globalGap) saved.gap = true;
+      if (delta.exactGap) { savedCheck(interval.state === "open"); interval.exactGap = true; }
+      if (delta.scopedGap) { savedCheck(interval.state === "open"); interval.scopedGap = true; }
+      if (delta.lateGap) { savedCheck(interval.state === "sealed"); interval.lateGap = true; }
+      if (delta.incomplete) interval.incomplete = true;
+      if (delta.toolId === undefined) return;
+      const openToolMutation = delta.createTool || delta.call || delta.result || delta.disqualified
+        || delta.reviewable || delta.mutationCall || delta.outside || delta.unchanged;
+      if (openToolMutation) savedCheck(interval.state === "open");
+      const tool = toolForDelta(interval, delta);
+      if (delta.call) appendDeltaFragment(interval, tool, delta.call, "tool_call");
+      if (delta.result) appendDeltaFragment(interval, tool, delta.result, "tool_result");
+      for (const key of ["disqualified", "reviewable", "mutationCall", "outside", "unchanged"] as const) {
+        if (delta[key]) tool[key] = true;
+      }
+      return;
+    }
+  }
+}
+
+const INTAKE_DELTA_KEYS: readonly string[] = [
+  "version", "mark", "activity", "tracked", "structured", "toolOnly", "captureFailed",
+  "provisional", "disabled", "interrupted", "turns", "failures", "methodNotice", "observation",
+];
+const INTAKE_REQUIRED_KEYS: readonly string[] = [
+  "version", "mark", "activity", "tracked", "structured", "toolOnly", "captureFailed", "failures",
+];
+const REVIEW_FAILURE_KINDS = new Set(["interrupted", "disconnected", "timeout", "cancelled", "failure"]);
+
+function readIntakeDelta(value: unknown): NativeReviewIntakeDelta {
+  const delta = savedRecord(value);
+  deltaKeys(delta, INTAKE_DELTA_KEYS);
+  for (const key of INTAKE_REQUIRED_KEYS) savedCheck(Object.hasOwn(delta, key));
+  savedCheck(delta.version === 1);
+  const mark = savedInteger(delta.mark, 0, Number.MAX_SAFE_INTEGER);
+  const activity = savedInteger(delta.activity, 0, Number.MAX_SAFE_INTEGER);
+  savedCheck(activity >= mark);
+  const tracked = savedBoolean(delta.tracked);
+  const structured = savedBoolean(delta.structured);
+  const toolOnly = savedBoolean(delta.toolOnly);
+  const captureFailed = savedBoolean(delta.captureFailed);
+  const provisional = delta.provisional === undefined ? undefined : savedId(delta.provisional);
+  const disabled = delta.disabled;
+  savedCheck(disabled === undefined || disabled === "tools_only" || disabled === "capture" || disabled === "aborted");
+  const interrupted = delta.interrupted === undefined
+    ? undefined : savedInteger(delta.interrupted, 0, Number.MAX_SAFE_INTEGER);
+  const turns = delta.turns === undefined ? undefined
+    : savedList(delta.turns, savedId, MAX_NATIVE_OBSERVATION_SCOPES);
+  if (turns !== undefined) savedCheck(new Set(turns).size === turns.length);
+  const failures = savedList(delta.failures, (item): [string, string] => {
+    savedCheck(Array.isArray(item) && item.length === 2);
+    const pair = item as unknown[];
+    const [kind, notice] = pair;
+    savedCheck(typeof kind === "string" && REVIEW_FAILURE_KINDS.has(kind));
+    savedCheck(isBoundedEvidenceText(notice, MAX_OBSERVED_CONTENT_CHARS));
+    return [kind, notice];
+  }, MAX_NATIVE_OBSERVATION_SCOPES);
+  savedCheck(new Set(failures.map(([kind]) => kind)).size === failures.length);
+  const methodNotice = delta.methodNotice === undefined
+    ? undefined : isBoundedEvidenceText(delta.methodNotice, MAX_OBSERVED_CONTENT_CHARS) ? delta.methodNotice : savedCheck(false);
+  const observation = delta.observation === undefined ? undefined : readObservationDelta(delta.observation);
+  return {
+    version: 1, mark, activity, tracked, structured, toolOnly, captureFailed,
+    ...(provisional === undefined ? {} : { provisional }),
+    ...(disabled === undefined ? {} : { disabled }),
+    ...(interrupted === undefined ? {} : { interrupted }),
+    ...(turns === undefined ? {} : { turns }), failures,
+    ...(methodNotice === undefined ? {} : { methodNotice }),
+    ...(observation === undefined ? {} : { observation }),
+  };
+}
+
+function validateNativeIntakeBase(base: unknown): Record<string, unknown> {
+  const intake = savedRecord(base);
+  savedCheck(intake.version === 1);
+  // Validate the old metadata once per journal restore; a delta must not
+  // launder a malformed base. The observation body is validated by restore().
+  readIntakeDelta({
+    version: intake.version, mark: intake.mark, activity: intake.activity, tracked: intake.tracked,
+    structured: intake.structured, toolOnly: intake.toolOnly, captureFailed: intake.captureFailed,
+    provisional: intake.provisional, disabled: intake.disabled, interrupted: intake.interrupted,
+    turns: intake.turns, failures: intake.failures, methodNotice: intake.methodNotice,
+  });
+  savedCheck(Array.isArray(intake.turns));
+  savedRecord(intake.observations);
+  return intake;
+}
+
+function applyIntakeMetadata(next: Record<string, unknown>, delta: NativeReviewIntakeDelta): void {
+  const metadata: Record<string, unknown> = {
+    version: 1, mark: delta.mark, activity: delta.activity, tracked: delta.tracked,
+    structured: delta.structured, toolOnly: delta.toolOnly, captureFailed: delta.captureFailed,
+    provisional: delta.provisional, disabled: delta.disabled, interrupted: delta.interrupted,
+    failures: delta.failures.map(([kind, notice]) => [kind, notice] as [string, string]),
+    methodNotice: delta.methodNotice,
+  };
+  if (delta.turns !== undefined) metadata.turns = [...delta.turns];
+  Object.assign(next, metadata);
+}
+
+/** Apply a verified sequence to one clone of the parsed full snapshot. The
+ * base is never mutated, and the whole history is cloned only once per restore,
+ * not once per delta. */
+export function applyNativeReviewIntakeDeltas(base: unknown, values: readonly unknown[]): unknown {
+  if (values.length === 0) return base;
+  const intake = validateNativeIntakeBase(base);
+  const next = structuredClone(intake) as Record<string, unknown>;
+  for (const value of values) {
+    const delta = readIntakeDelta(value);
+    applyIntakeMetadata(next, delta);
+    if (delta.observation !== undefined) applyObservationDelta(savedRecord(next.observations), delta.observation);
+  }
+  return next;
+}
+
+/** Convenience form for one delta; journal restore uses the sequence form. */
+export function applyNativeReviewIntakeDelta(base: unknown, value: unknown): unknown {
+  return applyNativeReviewIntakeDeltas(base, [value]);
 }
 
 /** One conversation's observation admission, never a router or an eligibility source. */
@@ -331,6 +639,30 @@ export class NativeReviewObservations {
   private earlyToolsOverflow = false;
   /** An invocation temporarily holds the sealed batch in the window's own evidence. */
   private promoting = false;
+  private revision = 0;
+  private fullRequiredRevision: number | undefined;
+
+  get mutationRevision(): number { return this.revision; }
+  get requiresFullSnapshot(): boolean { return this.fullRequiredRevision !== undefined; }
+
+  fullSnapshotPersisted(revision: number): void {
+    // A mutation after the snapshot was captured needs another publication,
+    // even when it was only an ordinary observation delta.
+    if (this.revision > revision) this.fullRequiredRevision = this.revision;
+    else if (this.fullRequiredRevision !== undefined && this.fullRequiredRevision <= revision) {
+      this.fullRequiredRevision = undefined;
+    }
+  }
+
+  requireFullSnapshot(): void {
+    this.revision += 1;
+    this.fullRequiredRevision = this.revision;
+  }
+
+  private changed(full = false): void {
+    this.revision += 1;
+    if (full) this.fullRequiredRevision = this.revision;
+  }
 
   /** Resolves observed target spellings for outside-root classification only;
    * it is never read. Omitted, no target is classified as outside. */
@@ -357,6 +689,7 @@ export class NativeReviewObservations {
     const previous = stop.interval;
     if (!window || stop !== this.latest || !previous || previous !== this.interval
       || !this.matchesStop(stop, window)) return undefined;
+    this.changed(true);
     previous.state = "discarded";
     this.interval = undefined;
     this.gap ||= previous.lateGap || previous.scopedGap || previous.exactGap;
@@ -370,12 +703,14 @@ export class NativeReviewObservations {
   detachQueuedPredecessor(turnId: string, window: ReviewWindow): void {
     const prior = this.interval;
     if (prior?.state !== "sealed" || prior.turnId !== turnId || prior.window !== window) return;
+    this.changed(true);
     this.gap ||= prior.lateGap || prior.scopedGap || prior.exactGap;
     this.interval = undefined;
   }
 
   /** Freeze at hook receipt, before any queued or in-flight settlement can yield. */
   cut(event: "UserPromptSubmit" | "Stop", turnId: string | undefined, stopHookActive?: boolean): Cut {
+    this.changed(true);
     const interval = this.interval;
     const matches = event === "Stop" && interval !== undefined && interval.turnId === turnId && interval.state !== "discarded"
       && (!interval.response || stopHookActive === true);
@@ -442,7 +777,8 @@ export class NativeReviewObservations {
     sealed.overflow ||= interval.overflow;
     sealed.owed = { mutation: sealed.owed.mutation || own.mutation, pair: sealed.owed.pair || own.pair,
       passWrite: sealed.owed.passWrite || own.passWrite };
-    sealed.staged.push(...interval.staged);
+    // A long turn can exceed the engine's argument limit for a spread call.
+    for (const event of interval.staged) sealed.staged.push(event);
     interval.staged.length = 0;
     this.sealed = sealed;
   }
@@ -455,7 +791,10 @@ export class NativeReviewObservations {
   /** Remember the proved replacement on the old cut even if busy becomes idle before its arm resumes. */
   supersedePendingPrompt(): void {
     const opening = this.latest?.opening;
-    if (opening?.pending) opening.superseded = true;
+    if (opening?.pending) {
+      this.changed(true);
+      opening.superseded = true;
+    }
   }
 
   armedTurn(): string | undefined {
@@ -488,6 +827,7 @@ export class NativeReviewObservations {
     const intake = this.sealed;
     if (!interval || interval.state !== "sealed" || interval.window.activeExchange !== interval.exchange
       || !boundary || !intake || intake.id !== boundary.intakeId) return;
+    this.changed(true);
     intake.staged.splice(boundary.start);
     intake.incomplete = boundary.incomplete;
     intake.overflow = boundary.overflow;
@@ -507,6 +847,7 @@ export class NativeReviewObservations {
 
   abandonPrompt(cut: Cut): void {
     if (cut !== this.latest) return;
+    this.changed(true);
     cut.opening?.tools.clear();
     this.latest = undefined;
   }
@@ -583,8 +924,9 @@ export class NativeReviewObservations {
       && (this.intakeFor(window, interval.exchange)?.staged.length ?? 0) > 0);
   }
 
-  openPrompt(cut: Cut, window: ReviewWindow | undefined, rollingPayload = false): void {
+  openPrompt(cut: Cut, window: ReviewWindow | undefined): void {
     if (cut !== this.latest) return;
+    this.changed(true);
     if (cut.opening) cut.opening.pending = false;
     if (cut.turnId === undefined || !window?.baseline || !window.activeExchange?.baseline) return;
     if (this.interval?.staged.length) {
@@ -600,25 +942,17 @@ export class NativeReviewObservations {
       return;
     }
     const tools = cut.opening?.tools ?? new Map<string, SeenTool>();
-    let overflow = false;
     for (const [key, early] of this.earlyTools) {
       if (early.turnId !== cut.turnId) continue;
       this.earlyTools.delete(key);
-      if (tools.has(early.toolId)) continue;
-      if (tools.size >= MAX_OBSERVED_TOOL_EVENTS) overflow = true;
-      else tools.set(early.toolId, { phases: 0 });
+      if (!tools.has(early.toolId)) tools.set(early.toolId, { phases: 0 });
     }
-    if (tools.size > 0 || overflow) this.gap = true;
-    for (const id of cut.retiredToolIds ?? []) {
-      if (tools.size >= MAX_NATIVE_TURN_TOOL_IDS) { overflow = this.gap = true; break; }
-      tools.set(id, { phases: 0 });
-    }
-    if (!overflow) {
-      const interval = this.open(window, window.activeExchange, cut.turnId, tools, false, rollingPayload);
-      interval.exactGap = cut.opening?.exactGap ?? false;
-      interval.scopedGap = cut.opening?.ambiguousGap ?? false;
-      this.interval = interval;
-    }
+    if (tools.size > 0) this.gap = true;
+    for (const id of cut.retiredToolIds ?? []) tools.set(id, { phases: 0 });
+    const interval = this.open(window, window.activeExchange, cut.turnId, tools, false);
+    interval.exactGap = cut.opening?.exactGap ?? false;
+    interval.scopedGap = cut.opening?.ambiguousGap ?? false;
+    this.interval = interval;
   }
 
   openResponse(cut: Cut, window: ReviewWindow, exchange: ActiveReviewExchange): void {
@@ -626,82 +960,19 @@ export class NativeReviewObservations {
     if (previous === undefined || previous !== this.interval || previous.window !== window || previous.state !== "sealed") return;
     // Even if another cut is already queued, this delivered block consumed
     // the old interval. That queued request cannot reopen its stale binding.
+    this.changed(true);
     previous.state = "discarded";
     previous.staged.length = 0;
     this.retainOnlyActiveIntake(window);
     if (cut !== this.latest || !window.baseline || window.activeExchange !== exchange || !exchange.baseline
       || exchange.sequence <= previous.exchange.sequence) return;
-    this.interval = this.open(window, exchange, previous.turnId, previous.tools, true, previous.rollingPayload);
+    this.interval = this.open(window, exchange, previous.turnId, previous.tools, true);
     this.interval.scopedGap = previous.lateGap;
   }
 
-  private open(window: ReviewWindow, exchange: ActiveReviewExchange, turnId: string, tools: Map<string, SeenTool>, response: boolean, rollingPayload: boolean): Interval {
-    return { window, exchange, turnId, tools, response, rollingPayload, staged: [], state: "open", incomplete: false, overflow: false,
+  private open(window: ReviewWindow, exchange: ActiveReviewExchange, turnId: string, tools: Map<string, SeenTool>, response: boolean): Interval {
+    return { window, exchange, turnId, tools, response, staged: [], state: "open", incomplete: false, overflow: false,
       exactGap: false, scopedGap: false, lateGap: false };
-  }
-
-  /**
-   * Drop one identity-only edge to admit captured payload, oldest first: one an
-   * earlier exchange already retained in the window's live evidence, then one
-   * in this exchange's sealed intake still waiting to be bound (for example
-   * after a cancelled Stop; binding promotes and clears it synchronously, so a
-   * started invocation never changes), then one staged in this unsealed
-   * interval. Completed bundle files are immutable;
-   * only the in-memory copies (the window's events and each completed
-   * exchange's own list) lose the name, so a later pass cannot restore it.
-   */
-  private evictUncapturedEdge(interval: Interval): boolean {
-    const { window, exchange } = interval;
-    const events = window.evidence.events;
-    const rolling = window.evidence.observedEventRolling === true;
-    // Only events before this exchange's own window: its retained events stay put.
-    const firstOwn = rolling ? events.findIndex(({ sequence }) => sequence > exchange.evidenceEventStart) : exchange.evidenceEventStart;
-    const earlier = events.slice(0, firstOwn === -1 ? events.length : firstOwn).findIndex(isUncapturedToolEvidence);
-    if (earlier !== -1) {
-      const [removed] = events.splice(earlier, 1);
-      if (!rolling) exchange.evidenceEventStart -= 1;
-      for (const completed of window.exchanges) {
-        completed.evidenceEvents = completed.evidenceEvents.filter(({ sequence }) => sequence !== removed!.sequence);
-      }
-      window.evidence.toolObservationsTruncated = true;
-    } else {
-      const pending = this.intakeFor(window, exchange);
-      const sealed = pending?.staged.findIndex(isUncapturedToolEvidence) ?? -1;
-      if (pending !== undefined && sealed !== -1) {
-        pending.staged.splice(sealed, 1);
-        pending.incomplete = true;
-      } else {
-        const staged = interval.staged.findIndex(isUncapturedToolEvidence);
-        if (staged === -1) return false;
-        interval.staged.splice(staged, 1);
-        interval.incomplete = true;
-      }
-    }
-    recordToolEventObservability(window.evidence, "Native review", { mode: "structured",
-      description: "Some uncaptured tool call identities were omitted to retain captured tool payloads within the event limit." });
-    return true;
-  }
-
-  private makePayloadRoom(interval: Interval): boolean {
-    const { window, exchange } = interval;
-    const first = window.evidence.events[0];
-    if (!interval.rollingPayload || first?.exchangeSequence === undefined || exchange.evidenceEventStart === 0) return false;
-    const previous = window.exchanges.find(({ sequence }) => sequence === first.exchangeSequence);
-    if (!previous) return false;
-    // Retire one whole older exchange's live tool payload. The current cut
-    // keeps its own observations, and completed bundle files are immutable.
-    // Drop the completed exchange's in-memory copy too so correction focus
-    // cannot put the omitted payload back or grow beyond the event cap.
-    const count = window.evidence.events.slice(0, exchange.evidenceEventStart)
-      .filter(({ exchangeSequence }) => exchangeSequence === previous.sequence).length;
-    if (count === 0) return false;
-    window.evidence.events.splice(0, count);
-    previous.evidenceEvents = [];
-    exchange.evidenceEventStart -= count;
-    window.evidence.toolObservationsTruncated = true;
-    recordToolEventObservability(window.evidence, "Native review", { mode: "structured",
-      description: "Earlier exchange observations were omitted from current evidence to retain work from this exchange; prior review artifacts are unchanged." });
-    return true;
   }
 
   private intakeFor(window: ReviewWindow, exchange: ActiveReviewExchange | undefined): SealedIntake | undefined {
@@ -716,6 +987,7 @@ export class NativeReviewObservations {
    * not the provider turn. Keep identity tombstones: a late result from before
    * the reset cannot resurrect that call or pair with a new observation. */
   resetEvidence(): void {
+    this.changed(true);
     this.sealed = undefined;
     this.gap = false;
     const interval = this.interval;
@@ -728,6 +1000,7 @@ export class NativeReviewObservations {
   }
 
   close(endConversation = false): void {
+    this.changed(true);
     this.sealed = undefined;
     if (this.interval) this.interval.staged.length = 0;
     this.interval = undefined;
@@ -766,7 +1039,7 @@ export class NativeReviewObservations {
       earlyTools: [...this.earlyTools.values()],
       ...(interval === undefined ? {} : { interval: {
         exchange: savedExchange(interval.exchange), turnId: interval.turnId, state: interval.state,
-        response: interval.response, rollingPayload: interval.rollingPayload,
+        response: interval.response,
         tools: [...interval.tools].map(([id, tool]) => ({ id, ...tool })), staged: interval.staged,
         incomplete: interval.incomplete, overflow: interval.overflow,
         exactGap: interval.exactGap, scopedGap: interval.scopedGap, lateGap: interval.lateGap,
@@ -793,7 +1066,7 @@ export class NativeReviewObservations {
    * #1217: replace this conversation's pending evidence with a saved one, bound
    * to the restored window and its exchange. The caller has already proved the
    * same conversation and workspace. Everything is validated first, so data that
-   * is malformed, over a limit, or saved for another exchange throws and leaves
+   * is malformed, over an identity limit, or saved for another exchange throws and leaves
    * the current state untouched. Nothing is completed or paired here: an open
    * turn stays open until its own Stop or the next boundary.
    */
@@ -802,10 +1075,10 @@ export class NativeReviewObservations {
     savedCheck(saved.version === 1);
     const gap = savedBoolean(saved.gap);
     const earlyToolsOverflow = savedBoolean(saved.earlyToolsOverflow);
-    const early = savedList(saved.earlyTools, MAX_OBSERVED_TOOL_EVENTS, (item) => {
+    const early = savedList(saved.earlyTools, (item) => {
       const { turnId, toolId } = savedRecord(item);
-      return { turnId: savedId(turnId), toolId: savedId(toolId) };
-    });
+      return { turnId: savedId(turnId), toolId: savedToolKey(toolId) };
+    }, MAX_UNCLAIMED_TOOL_IDS);
     const earlyTools = new Map(early.map((entry) => [JSON.stringify([entry.turnId, entry.toolId]), entry]));
     savedCheck(earlyTools.size === early.length);
 
@@ -828,7 +1101,7 @@ export class NativeReviewObservations {
       const from = savedRecord(saved.sealed);
       sealed = {
         id: Symbol(), window, exchange: exchangeOf(from.exchange),
-        staged: savedList(from.staged, MAX_OBSERVED_TOOL_EVENTS, savedFragment),
+        staged: savedList(from.staged, savedFragment),
         incomplete: savedBoolean(from.incomplete), overflow: savedBoolean(from.overflow),
         interrupted: savedBoolean(from.interrupted), ...savedMark(from, "interruptedResponse"), owed: savedFacts(from.owed),
       };
@@ -840,11 +1113,12 @@ export class NativeReviewObservations {
       const from = savedRecord(saved.interval);
       const { state } = from;
       savedCheck(state === "open" || state === "sealed" || state === "discarded");
+      // Older saved evidence names its retired retention mode. Nothing depends on it.
+      savedCheck(from.rollingPayload === undefined || typeof from.rollingPayload === "boolean");
       const exchange = exchangeOf(from.exchange);
       interval = {
         window, exchange, turnId: savedId(from.turnId), state, tools: savedTools(from.tools, exchange.sequence),
-        response: savedBoolean(from.response), rollingPayload: savedBoolean(from.rollingPayload),
-        staged: savedList(from.staged, MAX_OBSERVED_TOOL_EVENTS - (sealed?.staged.length ?? 0), savedFragment),
+        response: savedBoolean(from.response), staged: savedList(from.staged, savedFragment),
         incomplete: savedBoolean(from.incomplete), overflow: savedBoolean(from.overflow),
         exactGap: savedBoolean(from.exactGap), scopedGap: savedBoolean(from.scopedGap), lateGap: savedBoolean(from.lateGap),
         ...savedMark(from, "retainedPayload"),
@@ -858,10 +1132,10 @@ export class NativeReviewObservations {
           intakeId: sealed.id, start: savedInteger(boundary.start, 0, sealed.staged.length),
           incomplete: savedBoolean(boundary.incomplete), overflow: savedBoolean(boundary.overflow), owed: savedFacts(boundary.owed),
           ...(boundary.provisionalNotes === undefined ? {} : {
-            provisionalNotes: savedList(boundary.provisionalNotes, MAX_OBSERVABILITY_NOTES, (note) => {
+            provisionalNotes: savedList(boundary.provisionalNotes, (note) => {
               savedCheck(isBoundedEvidenceText(note, 1000));
               return note;
-            }),
+            }, MAX_OBSERVABILITY_NOTES),
           }),
         };
       }
@@ -876,7 +1150,7 @@ export class NativeReviewObservations {
         savedCheck(interval !== undefined && interval.turnId === turnId);
         tools = interval.tools;
       } else {
-        const ids = savedList(from.toolIds, MAX_NATIVE_TURN_TOOL_IDS, savedId);
+        const ids = savedList(from.toolIds, savedToolKey);
         tools = new Map(ids.map((id) => [id, { phases: 0 }]));
         savedCheck(tools.size === ids.length);
       }
@@ -894,90 +1168,127 @@ export class NativeReviewObservations {
     this.interval = interval;
     this.latest = latest;
     this.promoting = false;
+    this.revision = 0;
+    this.fullRequiredRevision = undefined;
   }
 
-  noteGap(window: ReviewWindow | undefined, turnId: string | undefined): void {
+  noteGap(window: ReviewWindow | undefined, turnId: string | undefined): NativeReviewObservationDelta | undefined {
+    this.changed();
     const interval = this.interval;
     const cut = this.latest;
     const opening = cut?.opening;
     if (opening !== undefined && opening.tools !== interval?.tools) {
-      if (turnId === undefined) opening.ambiguousGap = true;
-      else if (turnId === cut?.turnId) opening.exactGap = true;
-      return;
+      if (turnId === undefined) {
+        opening.ambiguousGap = true;
+        return { kind: "opening", turnId: cut!.turnId!, ambiguousGap: true };
+      }
+      if (turnId === cut?.turnId) {
+        opening.exactGap = true;
+        return { kind: "opening", turnId: cut!.turnId!, exactGap: true };
+      }
+      return undefined;
     }
     if (interval === undefined || interval.window !== window || !window.baseline
-      || (turnId !== undefined && turnId !== interval.turnId)) return;
+      || (turnId !== undefined && turnId !== interval.turnId)) return undefined;
     if (interval.state === "open" && window.activeExchange === interval.exchange && interval.exchange.baseline) {
-      if (turnId === undefined) interval.scopedGap = true;
-      else interval.exactGap = true;
-    } else if (interval.state === "sealed" && turnId !== undefined) {
+      const delta: IntervalDelta = { kind: "interval", turnId: interval.turnId, exchangeSequence: interval.exchange.sequence };
+      if (turnId === undefined) {
+        interval.scopedGap = true;
+        return { ...delta, scopedGap: true };
+      }
+      interval.exactGap = true;
+      return { ...delta, exactGap: true };
+    }
+    if (interval.state === "sealed" && turnId !== undefined) {
       // Do not change the sealed intake or the cut that owns it. Only a later
       // matching Stop or a committed same-turn response can carry this loss.
       interval.lateGap = true;
+      return { kind: "interval", turnId: interval.turnId, exchangeSequence: interval.exchange.sequence, lateGap: true };
     }
+    return undefined;
   }
 
-  note(window: ReviewWindow | undefined, observation: NativeReviewToolObservation, unclaimedTurn: boolean): void {
+  note(window: ReviewWindow | undefined, observation: NativeReviewToolObservation, unclaimedTurn: boolean): NativeReviewObservationDelta | undefined {
+    this.changed();
     const interval = this.interval;
+    const child = observation.call?.childAgentId ?? observation.result?.childAgentId;
+    if (!isNativeObservationId(observation.turnId) || !isNativeObservationId(observation.toolId)
+      || (child !== undefined && (!validChildId(child)
+      || (observation.call && observation.call.childAgentId !== child)
+      || (observation.result && observation.result.childAgentId !== child)))) {
+      this.gap = true;
+      return { kind: "gap" };
+    }
+    const toolId = child === undefined ? observation.toolId : `${child}\0${observation.toolId}`;
     const opening = this.latest?.opening?.tools;
     if (opening !== undefined && opening !== interval?.tools && observation.turnId === this.latest?.turnId) {
-      if (isNativeObservationId(observation.toolId) && opening.size < MAX_OBSERVED_TOOL_EVENTS) {
-        opening.set(observation.toolId, { phases: 0 });
-      }
+      opening.set(toolId, { phases: 0 });
       this.gap = true;
-      return;
+      return { kind: "opening", turnId: observation.turnId, toolId };
     }
     // The live baselined window owns ID-only replay protection even after
     // the core completes an exchange and before the verdict commits.
-    if (unclaimedTurn && window?.baseline && isNativeObservationId(observation.toolId)) {
-      const { turnId, toolId } = observation;
+    if (unclaimedTurn && window?.baseline) {
+      const { turnId } = observation;
       const key = JSON.stringify([turnId, toolId]);
+      let added = false;
       if (!this.earlyToolsOverflow && !this.earlyTools.has(key)) {
-        if (this.earlyTools.size >= MAX_OBSERVED_TOOL_EVENTS) this.earlyToolsOverflow = true;
-        else this.earlyTools.set(key, { turnId, toolId });
+        if (this.earlyTools.size >= MAX_UNCLAIMED_TOOL_IDS) this.earlyToolsOverflow = true;
+        else {
+          this.earlyTools.set(key, { turnId, toolId });
+          added = true;
+        }
       }
       this.gap = true;
-      return;
+      return { kind: "early", turnId, ...(added ? { toolId } : {}),
+        ...(this.earlyToolsOverflow ? { overflow: true as const } : {}) };
     }
-    if (interval === undefined || interval.window !== window || !window.baseline) return;
-    if (observation.turnId !== interval.turnId || !isNativeObservationId(observation.toolId)) {
+    if (interval === undefined || interval.window !== window || !window.baseline) return undefined;
+    if (observation.turnId !== interval.turnId) {
       this.gap = true;
-      return;
+      return { kind: "gap" };
     }
-    const seen = interval.tools.get(observation.toolId);
-    const idLimit = interval.rollingPayload ? MAX_NATIVE_TURN_TOOL_IDS : MAX_OBSERVED_TOOL_EVENTS;
+    const seen = interval.tools.get(toolId);
     if (interval.state !== "open" || window.activeExchange !== interval.exchange || !interval.exchange.baseline) {
       // In-flight settlements are immutable. Tombstone a first-seen ID in this
       // gap, but carry its coverage loss only to a subsequent held boundary.
-      if (seen === undefined && interval.tools.size < idLimit) {
-        interval.tools.set(observation.toolId, { phases: 0 });
-      }
-      if (seen === undefined || (observation.call !== undefined && !(seen.phases & CALL))
-        || (observation.result !== undefined && !(seen.phases & RESULT))) this.gap = true;
-      return;
+      const tombstone = seen === undefined;
+      if (tombstone) interval.tools.set(toolId, { phases: 0 });
+      const gap = seen === undefined || (observation.call !== undefined && !(seen.phases & CALL))
+        || (observation.result !== undefined && !(seen.phases & RESULT));
+      if (gap) this.gap = true;
+      if (!tombstone && !gap) return undefined;
+      return { kind: "interval", turnId: interval.turnId, exchangeSequence: interval.exchange.sequence,
+        ...(tombstone ? { toolId, tombstone: true as const } : {}), ...(gap ? { globalGap: true as const } : {}) };
     }
-    // An in-flight or queued Stop's payload is sealed before the next prompt
-    // can open, so rolling retention cannot mutate that invocation.
+    // An earlier exchange owns this identity, whichever edge arrives now.
     if (seen !== undefined && seen.exchangeSequence !== interval.exchange.sequence) {
-      if ((observation.call !== undefined && !(seen.phases & CALL))
-        || (observation.result !== undefined && !(seen.phases & RESULT))) interval.incomplete = true;
-      return;
-    }
-    if (seen === undefined && interval.tools.size >= idLimit) {
-      interval.overflow = true;
-      return;
+      const incomplete = (observation.call !== undefined && !(seen.phases & CALL))
+        || (observation.result !== undefined && !(seen.phases & RESULT));
+      if (incomplete) interval.incomplete = true;
+      return incomplete ? { kind: "interval", turnId: interval.turnId, exchangeSequence: interval.exchange.sequence,
+        incomplete: true } : undefined;
     }
     // Within a same-turn response, an unpaired result may be the tail of the
     // prior exchange. Even a later call with that ID may just be out of order.
     if (interval.response && seen === undefined && observation.call === undefined) {
-      interval.tools.set(observation.toolId, { phases: 0 });
+      interval.tools.set(toolId, { phases: 0 });
       interval.incomplete = true;
-      return;
+      return { kind: "interval", turnId: interval.turnId, exchangeSequence: interval.exchange.sequence,
+        toolId, tombstone: true, incomplete: true };
     }
+    const delta: MutableIntervalDelta = { kind: "interval", turnId: interval.turnId,
+      exchangeSequence: interval.exchange.sequence, toolId, ...(seen === undefined ? { createTool: true as const } : {}) };
     const tool = seen ?? { exchangeSequence: interval.exchange.sequence, phases: 0 };
-    interval.tools.set(observation.toolId, tool);
-    if (observation.incomplete) tool.disqualified = true;
-    if (observation.incomplete || (observation.call === undefined && observation.result === undefined)) interval.incomplete = true;
+    interval.tools.set(toolId, tool);
+    if (observation.incomplete) {
+      tool.disqualified = true;
+      delta.disqualified = true;
+    }
+    if (observation.incomplete || (observation.call === undefined && observation.result === undefined)) {
+      interval.incomplete = true;
+      delta.incomplete = true;
+    }
     const pending = this.intakeFor(window, interval.exchange);
     const append = (fragment: Fragment | undefined, phase: Fragment["phase"], bit: number): Fragment | undefined => {
       if (fragment === undefined || (tool.phases & bit)) return undefined;
@@ -985,35 +1296,39 @@ export class NativeReviewObservations {
       if (copy === undefined) {
         tool.disqualified = true;
         interval.incomplete = true;
+        delta.disqualified = true;
+        delta.incomplete = true;
         return undefined;
       }
       // Do not admit a result in a response if its purported start was invalid.
       if (interval.response && bit === RESULT && !(tool.phases & CALL)) {
         interval.incomplete = true;
+        delta.incomplete = true;
         return undefined;
       }
       // #1211: a bare result under an earlier turn's call identity must not complete that call.
       if (bit === RESULT && !(tool.phases & CALL) && pending?.staged.some((event) => event.phase === "tool_call"
-        && event.toolName === copy.toolName && event.observationId === copy.observationId)) {
+        && event.childAgentId === copy.childAgentId && event.toolName === copy.toolName && event.observationId === copy.observationId)) {
         interval.incomplete = true;
-        return undefined;
-      }
-      // #961: an identity-only edge never displaces captured payload. It gets
-      // no room of its own, and a payload edge first evicts an older identity.
-      // Re-read the sealed intake's size per edge: an eviction can shrink it.
-      const pendingCount = pending?.staged.length ?? 0;
-      if (window.evidence.events.length + pendingCount + interval.staged.length >= MAX_OBSERVED_TOOL_EVENTS
-        && (isUncapturedToolEvidence(copy) || (!this.evictUncapturedEdge(interval) && !this.makePayloadRoom(interval)))) {
-        interval.overflow = true;
+        delta.incomplete = true;
         return undefined;
       }
       tool.phases |= bit;
+      if (bit === CALL) delta.call = copy;
+      else delta.result = copy;
       if (isReviewableToolObservation(copy)) {
         tool.reviewable = true;
-        if (bit === CALL) tool.mutationCall = true;
+        delta.reviewable = true;
+        if (bit === CALL) {
+          tool.mutationCall = true;
+          delta.mutationCall = true;
+        }
       }
       // Lexical classification of an already admitted spelling; nothing is read.
-      if (this.cwd !== undefined && hasObservedOutsideCandidate({ ...copy, sequence: 0 }, this.cwd)) tool.outside = true;
+      if (this.cwd !== undefined && hasObservedOutsideCandidate({ ...copy, sequence: 0 }, this.cwd)) {
+        tool.outside = true;
+        delta.outside = true;
+      }
       interval.staged.push(copy);
       return copy;
     };
@@ -1023,11 +1338,14 @@ export class NativeReviewObservations {
     // no-op; a partial, lost, or separately delivered edge stays indeterminate.
     if (call !== undefined && result !== undefined && observation.incomplete !== true && provesNoEffect(call, result)) {
       tool.unchanged = true;
+      delta.unchanged = true;
     }
+    return delta;
   }
 
   /** Bind the sealed intake to this invocation, never to a different exchange. */
   prepare(cut: Cut, window: ReviewWindow, promote: boolean): () => void {
+    this.changed(true);
     this.retainOnlyActiveIntake(window);
     const sealed = this.sealed;
     const boundCut = cut.interval?.window === window && cut.interval.state === "sealed";
@@ -1079,6 +1397,7 @@ export class NativeReviewObservations {
     const notes = window.evidence.toolObservabilityNotes;
     const scopedNoteCount = (notes?.length ?? 0) - scopedNoteStart;
     return () => {
+      this.changed(true);
       if (promoted > 0) this.promoting = false;
       // Only the invocation's immutable copy keeps these scope-specific notes.
       if (scopedNoteCount > 0) notes?.splice(scopedNoteStart, scopedNoteCount);

@@ -5,16 +5,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
+import { readReviewerEvidence } from "./reviewer-evidence";
 import { createWorkspaceSnapshot } from "../src/capture";
 import { registerApplyPatchTool } from "../src/apply-patch/tool";
 import {
+  buildEvidenceBundle,
   captureObservedToolPathAfterStates,
   createEvidenceState,
   recordObservedToolEventEvidence,
   recordToolCallEvidence,
   recordToolResultEvidence,
+  restoreEvidenceState,
   serializeEvidenceState,
+  type EvidenceState,
 } from "../src/evidence";
+import { persistObservedToolEvidence, restoreObservedToolEvidence } from "../src/execution/observed-evidence";
 import { runReview } from "../src/review";
 import { fakeNeedsChangesConfig } from "./helpers";
 
@@ -33,7 +38,7 @@ process.stdin.on('end', () => {
   try {
     const root = path.join(process.env.PI_REVIEW_GATE_BUNDLE_DIR, 'reviews', '0001');
     const text = p => fs.readFileSync(path.join(root, p), 'utf8');
-    const evidence = JSON.parse(text('evidence.json'));
+    const evidence = (${readReviewerEvidence.toString()})(root);
     const index = JSON.parse(text('artifacts/index.json'));
     const content = (kind, name) => {
       const entry = index.find(e => e.kind === kind && e.path === name);
@@ -128,21 +133,23 @@ process.stdin.on('end', () => {
       assert.equal(evidence.requiresReview, false);
       assert.equal(evidence.toolObservationsTruncated, true);
       assert.ok(evidence.toolObservabilityNotes.some(n => /tool input evidence is incomplete/i.test(n)));
-      assert.ok(text('evidence.md').includes('additional observations were omitted'));
+      assert.ok(text('evidence.md').includes('marked omissions'));
       assert.equal(evidence.candidates.length, 0);
       const details = evidence.events.map(e => JSON.parse(e.detail));
       assert.equal(details[0].url, 'https://example.test');
       assert.equal(details[0].options.method, 'POST');
-      assert.equal(details[0].options.large, '[... truncated ...]');
+      assert.match(details[0].options.large, /^x+[^]+truncated: characters [^]+LATE-GENERIC-STRING$/);
       assert.equal(details[0].options.accessor, '[... truncated ...]');
-      assert.equal(details[0].options.items.length, 20);
+      assert.equal(details[0].options.items.length, 21);
+      assert.match(details[0].options.items[10], /items 11-11 of 21 omitted/);
       assert.equal(details[0].options.items[19], 'item-19');
+      assert.equal(details[0].options.items[20], '[... truncated ...]');
       assert.equal(details[1].field29, 'kept-29');
-      assert.ok(!Object.hasOwn(details[1], 'field30'));
+      assert.equal(details[1].field30, '[... truncated ...]');
       assert.equal(details[2].options.field29, 'kept-29');
-      assert.ok(!Object.hasOwn(details[2].options, 'field30'));
-      for (const omitted of ['OMITTED-GENERIC-FIELD', 'OMITTED-GENERIC-STRING', 'OMITTED-GENERIC-ITEM']) {
-        assert.ok(!text('evidence.json').includes(omitted));
+      assert.equal(details[2].options.field30, '[... truncated ...]');
+      for (const omitted of ['OMITTED-GENERIC-FIELD', 'OMITTED-GENERIC-ITEM']) {
+        assert.ok(!JSON.stringify(evidence).includes(omitted));
       }
     }
     if (expected.recordOmission) {
@@ -159,14 +166,15 @@ process.stdin.on('end', () => {
       assert.equal(evidence.toolObservationsTruncated, true);
       assert.ok(evidence.toolObservabilityNotes.some(n => /path.*unavailable.*bounded identity retention/i.test(n)));
       assert.ok(text('evidence.md').includes('unavailable'));
-      assert.ok(text('evidence.md').includes('additional observations were omitted'));
+      assert.ok(text('evidence.md').includes('marked omissions'));
       assert.equal(evidence.candidates.length, 1, 'only the safely retained exact address is readable');
       const safe = evidence.candidates[0];
       assert.equal(safe.path, expected.boundedIdentity);
       assert.equal(safe.baseline, 'unverified');
       assert.equal(safe.afterSnapshot?.content, 'SAFE-EXTERNAL');
       assert.equal(text('side-effect.patch.diff'), '', 'no fabricated clean/missing-file diff');
-      for (const forbidden of ['DECOY-PREFIX', 'ORIGINAL-UNRETAINED', 'prefix-decoy', 'beyond-limit']) {
+      for (const forbidden of ['DECOY-PREFIX', 'ORIGINAL-UNRETAINED', 'beyond-limit']) {
+        assert.ok(!JSON.stringify(evidence).includes(forbidden));
         assert.ok(!text('evidence.json').includes(forbidden), 'no substituted or unretained evidence: ' + forbidden);
         assert.ok(!text('evidence.md').includes(forbidden));
         assert.ok(!index.some(e => e.path.includes(forbidden)));
@@ -189,6 +197,20 @@ process.stdin.on('end', () => {
         assert.ok(!text('evidence.json').includes(forbidden), 'private/decoy bytes absent: ' + forbidden);
         assert.ok(!text('side-effect.patch.diff').includes(forbidden));
       }
+    }
+    if (expected.details) {
+      const digest = text('evidence.md');
+      for (const [index, retained] of expected.details.entries()) {
+        for (const value of retained) {
+          assert.ok(evidence.events[index].detail.includes(value), 'event ' + index + ' detail keeps ' + value);
+          assert.ok(!digest.includes(value), 'digest stays a preview: ' + value);
+        }
+      }
+      for (const forbidden of expected.absent) {
+        assert.ok(!text('evidence.json').includes(forbidden), 'absent from evidence.json: ' + forbidden);
+        assert.ok(!digest.includes(forbidden), 'absent from evidence.md: ' + forbidden);
+      }
+      assert.equal(evidence.toolObservationsTruncated, false);
     }
     process.stdout.write(JSON.stringify({verdict:'pass',summary:'retained bundle content verified',findings:[]}));
   } catch (error) {
@@ -433,7 +455,7 @@ for (const kind of ["command", "patch", "path", "paths", "files"] as const) {
       let toolInput: Record<string, unknown>;
       if (kind === "command") {
         // The 20k boundary lands exactly after a real, existing decoy's name.
-        const tail = `printf ORIGINAL-UNRETAINED > ${decoy}`;
+        const tail = `printf observed > ${decoy}`;
         const command = `${" ".repeat(20_000 - tail.length)}${tail}-original`;
         toolName = "bash";
         toolInput = { command, cmd: `touch ${alias}` };
@@ -462,7 +484,11 @@ for (const kind of ["command", "patch", "path", "paths", "files"] as const) {
       }
       await captureObservedToolPathAfterStates(evidence, workspace, snapshotOptions);
       assert.equal(evidence.candidates.size, 1);
-      assert.ok(!JSON.stringify(serializeEvidenceState(evidence)).includes("prefix-decoy"), "unsupported raw identity is not durable");
+      const persisted = serializeEvidenceState(evidence);
+      assert.ok(!JSON.stringify(persisted.candidates).includes("prefix-decoy"), "a clipped display must never become a target");
+      if (kind === "command" || kind === "patch") {
+        assert.match(persisted.events[0]!.detail!, /truncated: characters [^]+prefix-decoy-original/);
+      }
       await review(root, workspace, before, evidence, { boundedIdentity: safe });
     });
   });
@@ -521,6 +547,17 @@ for (const adapter of ["pi-model", "claude-sdk", "codex-cli"]) {
       // must not invent an external filesystem effect or require review.
       await writeFile(join(workspace, "submitted.txt"), "NORMAL-WORKSPACE-DELTA");
       await review(root, workspace, before, evidence, { genericArgs: true });
+      recordObservedToolEventEvidence({
+        state: evidence, cwd: workspace, selectedRoot: workspace, adapter, stage: "end", toolName: "mcp__example__request",
+        result: { report: "password=fixture-secret\nFAILURE-1260\nretry later" }, isError: true,
+      });
+      const saved = serializeEvidenceState(evidence).events.at(-1)!;
+      assert.equal(JSON.parse(saved.detail!).report, "password=[REDACTED]\nFAILURE-1260\nretry later");
+      assert.match(saved.summary, /FAILURE-1260/);
+      assert.doesNotMatch(JSON.stringify(saved), /fixture-secret/);
+      // A redaction marker elsewhere must not exempt sensitive suffix keys.
+      evidence.events.at(-1)!.detail = JSON.stringify({ report: "password=[REDACTED]\nFAILURE", myToken: "suffix-secret" });
+      assert.doesNotMatch(serializeEvidenceState(evidence).events.at(-1)!.detail!, /suffix-secret/);
     });
   });
 }
@@ -532,7 +569,7 @@ test("production bundle discloses generic field, array, string and accessor omis
     const items = Array.from({ length: 21 }, (_, index) => `item-${index}`);
     items[20] = "OMITTED-GENERIC-ITEM";
     Object.defineProperty(items, "20", { get(): never { throw new Error("out-of-bounds item read"); } });
-    const options = { method: "POST", large: `${"x".repeat(500)}OMITTED-GENERIC-STRING`, items };
+    const options = { method: "POST", large: `${"x".repeat(40_000)}LATE-GENERIC-STRING`, items };
     Object.defineProperty(options, "accessor", { enumerable: true, get(): never { throw new Error("accessor invoked"); } });
     const fields = Object.fromEntries(Array.from({ length: 31 }, (_, index) => [`field${index}`, index === 30 ? "OMITTED-GENERIC-FIELD" : `kept-${index}`]));
     Object.defineProperty(fields, "field30", { enumerable: true, get(): never { throw new Error("out-of-bounds field read"); } });
@@ -563,8 +600,9 @@ test("generic JSON capture bounds depth and a shared node budget before redactio
     assert.equal(state.externalObservationRevision, 0);
     assert.equal(state.candidates.size, 0);
     assert.ok(state.events.every(event => event.detail!.includes("visible")));
-    assert.ok(state.events.every(event => event.detail!.includes("[... truncated ...]")));
-    assert.ok(state.events.every(event => event.detail!.length <= 20_024));
+    assert.ok(state.events[0]!.detail!.includes("[... truncated ...]"));
+    assert.match(state.events[1]!.detail!, /\[\.\.\. truncated: characters \d+-\d+ of \d+ omitted \.\.\.\]/);
+    assert.ok(state.events.every(event => event.detail!.length <= 20_000));
   });
 });
 
@@ -577,8 +615,8 @@ test("serialized generic detail overflow is explicitly incomplete even within fi
     assert.equal(state.toolObservationsTruncated, true);
     assert.equal(state.externalObservationRevision, 0);
     assert.equal(state.candidates.size, 0);
-    assert.match(state.events[0]!.detail!, /\[\.\.\. truncated \.\.\.\]$/);
-    assert.ok(state.events[0]!.detail!.length <= 20_024);
+    assert.match(state.events[0]!.detail!, /\[\.\.\. truncated: characters \d+-\d+ of \d+ omitted \.\.\.\][^]+"field29": "v+"\n  \}\n\}$/);
+    assert.ok(state.events[0]!.detail!.length <= 20_000);
     assert.ok(state.toolObservabilityNotes?.some(note => /tool input evidence is incomplete/i.test(note)));
   });
 });
@@ -626,8 +664,8 @@ test("late incomplete generic observations do not advance revisions even with a 
     for (let index = 0; index < 200; index++) recordObservedToolEventEvidence({ ...observation, toolInput: { url: "https://example.test" } });
     assert.equal(state.externalObservationRevision, 0);
     for (let index = 0; index < 2; index++) {
-      recordObservedToolEventEvidence({ ...observation, toolInput: { options: { large: "x".repeat(501) } } });
-      assert.equal(state.events.length, 200);
+      recordObservedToolEventEvidence({ ...observation, toolInput: { options: { large: "x".repeat(20_001) } } });
+      assert.equal(state.events.length, 201 + index);
       assert.equal(state.externalObservationRevision, 0);
       assert.equal(state.requiresReview, false);
       assert.equal(state.toolObservationsTruncated, true);
@@ -644,16 +682,16 @@ test("late path-free observations do not invalidate identity when the event ledg
     }
     assert.equal(evidence.externalObservationRevision, 0);
     assert.equal(evidence.toolObservationRevision, 0);
-    for (const [, action] of ["first omitted request", "second omitted request"].entries()) {
+    for (const [index, action] of ["first late request", "second late request"].entries()) {
       recordObservedToolEventEvidence({ ...observation, toolInput: { action } });
-      assert.equal(evidence.events.length, 200);
+      assert.equal(evidence.events.length, 201 + index);
       assert.equal(evidence.candidates.size, 0, "generic requests do not invent filesystem candidates");
       assert.equal(evidence.toolObservationRevision, 0, "no mutation path was observed");
       assert.equal(evidence.requiresReview, false);
-      assert.equal(evidence.toolObservationsTruncated, true);
+      assert.equal(evidence.toolObservationsTruncated, false);
       assert.equal(serializeEvidenceState(evidence).externalObservationRevision, 0,
-        "overflow alone is disclosure, not positive write evidence");
-      assert.ok(!JSON.stringify(evidence.events).includes(action), "the event window remains bounded");
+        "retaining late requests is not positive write evidence");
+      assert.ok(evidence.events.at(-1)?.detail?.includes(action));
     }
   });
 });
@@ -687,9 +725,9 @@ test("distinct late identity-unavailable observations advance canonical revision
       recordObservedToolEventEvidence({ ...observation, toolName: "other", toolInput: {} });
     }
     assert.equal(evidence.externalObservationRevision, 0);
-    for (const [, target] of ["late-first", "late-second"].entries()) {
+    for (const [index, target] of ["late-first", "late-second"].entries()) {
       recordObservedToolEventEvidence({ ...observation, toolName: "bash", toolInput: { command: `${" ".repeat(20_000)}touch ../${target}` } });
-      assert.equal(evidence.events.length, 200);
+      assert.equal(evidence.events.length, 201 + index);
       assert.equal(evidence.candidates.size, 0);
       assert.equal(evidence.requiresReview, false);
       assert.equal(evidence.toolObservationsTruncated, true);
@@ -709,5 +747,231 @@ test("external after-state retains later same-path bytes without claiming tool a
     await execute(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'LATER-INDEPENDENT-WRITER')", path], { cwd: workspace, timeout: 10_000 });
     await captureObservedToolPathAfterStates(evidence, workspace, snapshotOptions);
     await review(root, workspace, before, evidence, { timing: path });
+  });
+});
+
+/** Record worker observations, then save and reload them as a worker continuation does. */
+async function savedWorkerEvidence(root: string, workspace: string, observations: Array<Record<string, unknown>>): Promise<EvidenceState> {
+  const state = createEvidenceState();
+  for (const observation of observations) {
+    recordObservedToolEventEvidence({
+      state, cwd: workspace, selectedRoot: workspace, adapter: "pi-model", stage: "end", toolName: "bash", ...observation,
+    });
+  }
+  const artifacts = join(root, "artifacts");
+  await mkdir(artifacts, { recursive: true });
+  await persistObservedToolEvidence(state, artifacts);
+  const restored = createEvidenceState();
+  await restoreObservedToolEvidence(restored, artifacts, workspace, { required: true });
+  return restored;
+}
+
+test("worker evidence keeps the late failure of a 1204-character command log for the reviewer", async () => {
+  await fixture(async (root, workspace) => {
+    const before = await createWorkspaceSnapshot(workspace, snapshotOptions);
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz012345";
+    const failure = "LATE-FAILURE: expected 3, got 4";
+    // The secret crosses the old 500-character cut.
+    const head = `${"a".repeat(480)} ${secret} `;
+    const log = `${head}${"b".repeat(1204 - head.length - failure.length - 1)}\n${failure}`;
+    assert.equal(log.length, 1204);
+    const evidence = await savedWorkerEvidence(root, workspace, [
+      { result: { content: [{ type: "text", text: log }], details: { privateField: "PI-PRIVATE-DETAILS" } }, isError: true },
+      { adapter: "claude-sdk", toolName: "Bash", result: log, isError: true },
+      { adapter: "claude-sdk", toolName: "Bash", result: [{ type: "text", text: log }], isError: true },
+      { adapter: "codex-cli", result: { output: log, exitCode: 1, status: "failed" }, isError: true },
+    ]);
+    assert.equal(evidence.requiresReview, false, "a longer detail is not a write");
+    assert.equal(JSON.parse(evidence.events[3]!.detail!).output, log.replace(secret, "[REDACTED]"));
+    assert.equal(JSON.parse(evidence.events[3]!.detail!).exitCode, 1);
+    assert.ok(evidence.events.every((event) => event.summary.length < 700));
+    await writeFile(join(workspace, "submitted.txt"), "CHANGE");
+    await review(root, workspace, before, evidence, {
+      details: evidence.events.map(() => [failure]), absent: [secret, "sk-abc", "PI-PRIVATE-DETAILS"],
+    });
+  });
+});
+
+test("worker evidence keeps long file edits and provider diffs for the reviewer", async () => {
+  await fixture(async (root, workspace) => {
+    const before = await createWorkspaceSnapshot(workspace, snapshotOptions);
+    const secret = "hunter2-private-value";
+    const long = (tail: string) => `password=${secret}\n${"const line = 1;\n".repeat(60)}${tail}`;
+    const start = { stage: "start" };
+    const evidence = await savedWorkerEvidence(root, workspace, [
+      { ...start, toolName: "edit", toolInput: { path: "a.ts", edits: [{ oldText: long("OLD-TAIL"), newText: long("NEW-TAIL") }] } },
+      { ...start, adapter: "claude-sdk", toolName: "Edit", toolInput: { file_path: "b.ts", old_string: long("OLD-STRING"), new_string: long("NEW-STRING") } },
+      { ...start, toolName: "write", toolInput: { content: long("WRITE-TAIL"), path: "c.ts" } },
+      { adapter: "codex-cli", toolName: "write", toolInput: { files: ["d.ts"] },
+        result: { type: "fileChange", id: "change-1", changes: [{ path: "d.ts", kind: { type: "update" }, diff: long("+DIFF-TAIL") }], status: "completed" } },
+    ]);
+    assert.deepEqual(evidence.events.map((event) => event.candidatePaths), [["a.ts"], ["b.ts"], ["c.ts"], ["d.ts"]]);
+    assert.ok(evidence.events[0]!.summary.includes("[... truncated ...]"), "the digest still names omitted text");
+    await writeFile(join(workspace, "submitted.txt"), "CHANGE");
+    await review(root, workspace, before, evidence, {
+      details: [["OLD-TAIL", "NEW-TAIL"], ["OLD-STRING", "NEW-STRING"], ["WRITE-TAIL"], ["+DIFF-TAIL"]], absent: [secret],
+    });
+  });
+});
+
+test("worker detail limits keep result metadata and redact before clipping oversized inputs and results", async () => {
+  await fixture(async (root, workspace) => {
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz012345";
+    const escaped = `HEAD${"\u001b[31mred\u001b[0m\n".repeat(5_000)}TAIL`;
+    const rows = Array.from({ length: 700 }, (_, index) => ({ id: index, text: "r".repeat(60) }));
+    const fields = Object.fromEntries(Array.from({ length: 900 }, (_, index) => [`field${index}`, "f".repeat(60)]));
+    const long = `HEAD ${"x".repeat(24_500)} ${secret} ${"x".repeat(40_000)} ${secret} TAIL`;
+    const observations = [
+      { adapter: "codex-cli", result: { output: escaped, exitCode: 7, status: "failed" }, isError: true },
+      { adapter: "codex-cli", toolName: "write", toolInput: { files: ["one", "two"] },
+        result: { changes: [{ path: "one", diff: `HEAD${"x".repeat(60_000)}TAIL` }, { path: "two", diff: `HEAD${"y".repeat(600)}TAIL` }], status: "completed" } },
+      { result: { content: [{ type: "text", text: long }] } },
+      { adapter: "claude-sdk", toolName: "Bash", result: long },
+      { toolName: "mcp__example__list", result: { rows, status: "partial" } },
+      { toolName: "mcp__example__fields", result: fields },
+      { stage: "start", toolName: "write", toolInput: { content: `HEAD${"\n".repeat(19_000)}TAIL`, path: "three" } },
+      { stage: "start", toolName: "write", toolInput: { content: "z".repeat(40_001), path: "four" } },
+    ];
+    const { events } = await savedWorkerEvidence(root, workspace, observations);
+    const details = events.map((event) => event.detail!);
+    assert.ok(details.slice(0, 6).every((detail) => detail.length <= 50_000) && details.slice(6).every((detail) => detail.length <= 20_000));
+    assert.ok(!details.join("").includes("sk-abc"), "no part of a secret survives a clip");
+    const cut = /^HEAD[^]+\n\[\.\.\. truncated: characters \d+-\d+ of \d+ omitted \.\.\.\]\n[^]+TAIL$/;
+
+    const command = JSON.parse(details[0]!);
+    assert.match(command.output, cut);
+    assert.ok(command.output.length > 25_000);
+    assert.deepEqual([command.exitCode, command.status], [7, "failed"]);
+    const { changes, status } = JSON.parse(details[1]!);
+    assert.match(changes[0].diff, cut);
+    assert.ok(changes[0].diff.length > 45_000);
+    assert.match(changes[1].diff, cut, "a long diff leaves later files visible");
+    assert.deepEqual([changes[1].path, status], ["two", "completed"]);
+
+    // The stated range is exactly what is missing from the redacted text.
+    const redacted = long.replaceAll(secret, "[REDACTED]");
+    for (const detail of details.slice(2, 4)) {
+      const [, head, from, to, total, tail] = detail.match(/^([^]+)\n\[\.\.\. truncated: characters (\d+)-(\d+) of (\d+) omitted \.\.\.\]\n([^]+)$/)!;
+      assert.equal(Number(total), redacted.length);
+      assert.equal(head, redacted.slice(0, Number(from) - 1));
+      assert.equal(tail, redacted.slice(Number(to)));
+      assert.ok(detail.length > 49_900);
+    }
+
+    const list = JSON.parse(details[4]!);
+    const gap = list.rows.findIndex((row: unknown) => typeof row === "string");
+    assert.equal(list.rows[gap], `[... truncated: items ${gap + 1}-${700 - (list.rows.length - gap - 1)} of 700 omitted ...]`);
+    assert.deepEqual([list.rows[0].id, list.rows.at(-1).id, list.status], [0, 699, "partial"]);
+    assert.ok(list.rows.length > 300, "an oversized list fills the budget");
+    const record = JSON.parse(details[5]!);
+    assert.ok("field0" in record && "field899" in record && !("field450" in record));
+    assert.match(record["[... truncated ...]"], /^fields \d+-\d+ of 900 omitted$/);
+
+    assert.match(details[6]!, /^\{\n  "path": "three"[^]+HEAD[^]+truncated: characters \d+-\d+ of \d+ omitted[^]+TAIL"\n\}$/);
+    assert.equal(JSON.parse(details[7]!).path, "four");
+    assert.match(JSON.parse(details[7]!).content, /^z+[^]+truncated: characters [^]+z+$/);
+  });
+});
+
+test("worker evidence keeps discovery, collaboration, and extension payloads but never peer messages", async () => {
+  await fixture(async (root, workspace) => {
+    const before = await createWorkspaceSnapshot(workspace, snapshotOptions);
+    const secret = "hunter2-private-value";
+    const long = (tail: string) => `${"p".repeat(600)} password=${secret} ${tail}`;
+    const tools = [{ toolName: "grep" }, { toolName: "Agent" }, { toolName: "mcp__example__request" }, { toolName: "write", extensionTool: true }];
+    // More entries than the preview shows, still inside the detail budget.
+    const matches = Array.from({ length: 40 }, (_, index) => ({ file: `src/${index}.ts`, note: index === 39 ? long("LAST-MATCH") : "hit" }));
+    const evidence = await savedWorkerEvidence(root, workspace, [
+      ...tools.filter((tool) => tool.toolName !== "write").map((tool) => ({ ...tool, stage: "start", toolInput: { prompt: long("INPUT-TAIL"), options: { body: long("NESTED-TAIL") } } })),
+      ...tools.map((tool) => ({ ...tool, result: { content: [{ type: "text", text: long("RESULT-TAIL") }] } })),
+      { toolName: "mcp__example__search", extensionTool: true, result: { matches } },
+      { toolName: "SessionSend", stage: "start", toolInput: { message: "PEER-MESSAGE" } },
+      { toolName: "SessionSend", toolInput: { message: "PEER-MESSAGE" }, result: { content: [{ type: "text", text: "PEER-MESSAGE" }] } },
+      { toolName: "mcp__host__SessionSend", result: "PEER-MESSAGE refused", isError: true },
+      { toolName: "unknown", result: undefined },
+    ]);
+    assert.match(evidence.events.at(-1)!.summary, /payload not captured.*outcome not reported/);
+    assert.equal(evidence.requiresReview, false, "kept payloads do not change what needs review");
+    assert.ok(evidence.events.every((event) => event.candidatePaths.length === 0));
+    await writeFile(join(workspace, "submitted.txt"), "CHANGE");
+    await review(root, workspace, before, evidence, {
+      details: [...Array(3).fill(["INPUT-TAIL", "NESTED-TAIL"]), ...Array(4).fill(["RESULT-TAIL"]), ["LAST-MATCH"]],
+      absent: [secret, "PEER-MESSAGE"],
+    });
+  });
+});
+
+test("tool evidence omits image bytes but keeps image paths, types, and failures", async () => {
+  await fixture(async (root, workspace) => {
+    const bytes = "iVBORw0KGgoAAAANSUhEUg";
+    const url = `data:image/png;base64,${bytes}`;
+    const accessor = Object.defineProperty({ type: "image", mimeType: "image/png" }, "data", {
+      enumerable: true, get(): never { throw new Error("accessor invoked"); },
+    });
+    const results: Array<[string, unknown]> = [
+      ["read", { content: [{ type: "image", data: bytes, mimeType: "image/png" }] }],
+      ["Read", [{ type: "image", source: { type: "base64", media_type: "image/png", data: bytes } }]],
+      ["mcp__shots__take", { content: [{ type: "resource", resource: { uri: "file:///shot.png", mimeType: "image/png", blob: bytes } }] }],
+      ["mcp__shots__take", [{ type: "input_image", image_url: url }]],
+      ["read", { content: [{ type: "text", text: `/tmp/shot.png failed: ${url} is too large` }] }],
+      ["read", { content: [accessor] }],
+      ["read", { type: "image", path: "/tmp/shot.png", bytes: Buffer.from(bytes) }],
+      ["render", { b64_json: bytes, imageBytes: bytes, path: "/tmp/shot.png", data: "useful data" }],
+    ];
+    const primary = createEvidenceState();
+    for (const [toolName, result] of results) recordToolResultEvidence({ state: primary, toolName, result, isError: true });
+    await recordToolCallEvidence({ state: primary, cwd: workspace, toolName: "mcp__shots__compare", toolInput: { path: "/tmp/shot.png", image: url }, snapshotOptions });
+    const worker = await savedWorkerEvidence(root, workspace, [
+      ...results.map(([toolName, result]) => ({ toolName, result, isError: true })),
+      { stage: "start", toolName: "mcp__shots__compare", toolInput: { path: "/tmp/shot.png", image: url } },
+    ]);
+    for (const { events } of [primary, worker]) {
+      const saved = JSON.stringify(events);
+      assert.ok(!saved.includes(bytes) && !saved.includes(Buffer.from(bytes).toString("base64")));
+      assert.ok(events.slice(0, 5).every((event) => event.detail!.includes("[media bytes omitted]") && event.isError));
+      assert.ok([0, 1, 2].every((index) => events[index]!.detail!.includes("image/png")));
+      assert.ok(events[2]!.detail!.includes("file:///shot.png"));
+      assert.match(events[4]!.detail!, /^\/tmp\/shot\.png failed: .* is too large$/);
+      assert.ok([6, 7, 8].every((index) => events[index]!.detail!.includes("/tmp/shot.png")));
+      assert.match(events[7]!.detail!, /useful data/);
+    }
+  });
+});
+
+test("child agent attribution survives saving and keeps children apart from the root agent", async () => {
+  await fixture(async (root, workspace) => {
+    const call = { adapter: "codex-cli", observationId: "call-1" };
+    const long = "c".repeat(200);
+    const evidence = await savedWorkerEvidence(root, workspace, [
+      { ...call, stage: "start", toolInput: { command: "npm test" }, childAgentId: "child-a" },
+      { ...call, result: "ok", childAgentId: "child-a" },
+      { ...call, identityOnly: true, toolName: "wait" },
+      { ...call, identityOnly: true, toolName: "wait", childAgentId: "child-a" },
+      { ...call, identityOnly: true, toolName: "wait", childAgentId: "child-b" },
+      ...[`${long}1`, `${long}2`, "token=PRIVATE-ONE", "token=PRIVATE-TWO", "line\nbreak", ""].map((childAgentId) => ({ ...call, result: "ok", childAgentId })),
+    ]);
+    const ids = evidence.events.map((event) => event.childAgentId);
+    assert.deepEqual(ids.slice(0, 5), ["child-a", "child-a", undefined, "child-a", "child-b"]);
+    assert.ok(ids.slice(5, 10).every((id) => /^sha256:[0-9a-f]{64}$/.test(id!)));
+    assert.equal(new Set(ids.slice(5)).size, 6, "unusable spellings never merge children");
+    assert.equal(ids[10], "unidentified-child", "an unusable id is not the root agent");
+    assert.equal(evidence.requiresReview, false);
+    assert.equal(evidence.externalObservationRevision, 0);
+
+    const { markdown } = buildEvidenceBundle(evidence, []);
+    assert.ok(markdown.includes("tool_call codex-cli/bash id=call-1 child=child-a: npm test"));
+    assert.ok(markdown.includes("- wait id=call-1: outcome not reported"));
+    assert.ok(markdown.includes("- wait id=call-1 child=child-a: outcome not reported"));
+    assert.ok(markdown.includes("- wait id=call-1 child=child-b: outcome not reported"));
+    assert.ok(markdown.includes("the others by the root agent"));
+    assert.ok(!markdown.includes("PRIVATE-"));
+
+    // Malformed attribution is dropped and disclosed, never shown as root work.
+    const saved = serializeEvidenceState(evidence) as unknown as { events: Array<Record<string, unknown>> };
+    saved.events[0]!.childAgentId = 7;
+    const restored = createEvidenceState();
+    restoreEvidenceState(restored, saved, workspace);
+    assert.equal(restored.events.length, evidence.events.length - 1);
+    assert.equal(restored.toolObservationsTruncated, true);
   });
 });

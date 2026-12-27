@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import { canonicalStableJson as stableJson } from "./canonical-json";
-import { link, open, readFile, realpath, unlink, type FileHandle } from "node:fs/promises";
+import { link, lstat, open, readFile, realpath, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { syncDirectoryBestEffort } from "./file-publication";
 import { replaceFile } from "./replace-file";
@@ -12,7 +13,7 @@ import {
   type ReviewGateConfig,
 } from "./config";
 import { EVIDENCE_TEXT_TRUNCATION_MARKER, MAX_OBSERVABILITY_NOTES, MAX_REVIEW_EVIDENCE_NOTES } from "./evidence";
-import type { EvidenceCandidate, EvidenceState } from "./evidence";
+import type { EvidenceCandidate, EvidenceEvent, EvidenceState } from "./evidence";
 import type { ReattachmentBundle } from "./execution/operation-record";
 import { decodeGitCheckpointDescriptor, GIT_CHECKPOINT_DESCRIPTOR_FORMAT, isSafeWindowId } from "./git-checkpoint";
 import type { GitCheckpointDescriptor } from "./git-checkpoint";
@@ -33,6 +34,10 @@ const SNAPSHOT_REFERENCE_FORMAT = "pi-review-gate-workspace-snapshot";
 const SNAPSHOT_REFERENCE_VERSION = 1;
 const GIT_CHECKPOINT_REFERENCE_FORMAT = "pi-review-gate-git-checkpoint";
 const GIT_CHECKPOINT_REFERENCE_VERSION = 1;
+const EVIDENCE_EVENT_REFERENCE_FORMAT = "pi-review-gate-evidence-event";
+const EVIDENCE_EVENT_REFERENCE_VERSION = 1;
+const NATIVE_INTAKE_DELTA_FORMAT = "pi-review-gate-native-intake-delta";
+const NATIVE_INTAKE_DELTA_VERSION = 1;
 /** Matches the length bound the evidence recorder applies to each observability note. */
 const MAX_OBSERVABILITY_NOTE_CHARS = 1000;
 
@@ -237,6 +242,27 @@ export interface SessionPersistenceIdentity {
   cwd: string;
 }
 
+/** Native recovery alone supplies the semantic intake-delta applier. */
+export type NativeIntakeDeltaApplier = (base: unknown, deltas: readonly unknown[]) => unknown;
+
+interface NativeJournalBase {
+  readonly revision: number;
+  readonly integritySha256: string;
+  readonly previousSha256: string;
+  readonly sequence: number;
+}
+
+interface PersistedNativeIntakeDelta {
+  readonly format: typeof NATIVE_INTAKE_DELTA_FORMAT;
+  readonly version: typeof NATIVE_INTAKE_DELTA_VERSION;
+  readonly baseRevision: number;
+  readonly baseIntegritySha256: string;
+  readonly sequence: number;
+  readonly previousSha256: string;
+  readonly delta: unknown;
+  readonly integritySha256: string;
+}
+
 interface PersistedSessionState {
   version: 1 | 2 | 3 | 4;
   revision: number;
@@ -267,6 +293,19 @@ interface PersistedReviewGateState {
   pendingModelDeliveries: ReviewGateState["pendingModelDeliveries"];
 }
 
+interface PersistedEvidenceEventReference {
+  $evidenceEventRef: {
+    format: typeof EVIDENCE_EVENT_REFERENCE_FORMAT;
+    version: typeof EVIDENCE_EVENT_REFERENCE_VERSION;
+    sequence: number;
+  };
+}
+
+type PersistedEvidenceEvent = EvidenceEvent | PersistedEvidenceEventReference;
+type PersistedReviewExchange = Omit<ReviewWindow["exchanges"][number], "evidenceEvents"> & {
+  evidenceEvents: PersistedEvidenceEvent[];
+};
+
 interface PersistedReviewWindow {
   id: number;
   startedAt: string;
@@ -282,7 +321,7 @@ interface PersistedReviewWindow {
   baselineArmed?: boolean;
   evidence: PersistedEvidenceState;
   reviewHistory: ReviewWindow["reviewHistory"];
-  exchanges: ReviewWindow["exchanges"];
+  exchanges: PersistedReviewExchange[];
   activeExchange?: {
     sequence: number;
     startedAt: string;
@@ -406,10 +445,15 @@ export class SessionStateStore {
   private tail: Promise<void> = Promise.resolve();
   private markerAppended = false;
   private unavailableReason: string | undefined;
+  private nativeBase: NativeJournalBase | undefined;
+  private nativeNeedsSeparator = false;
+  /** An admitted delta did not reach the journal. No later delta may skip it. */
+  private nativeGap = false;
 
   constructor(
     readonly identity: SessionPersistenceIdentity,
     private readonly appendEntry?: (customType: string, data: unknown) => void,
+    private readonly applyNativeIntakeDelta?: NativeIntakeDeltaApplier,
   ) {}
 
   get path(): string {
@@ -418,6 +462,11 @@ export class SessionStateStore {
 
   setRevision(revision: number): void {
     this.revision = Math.max(this.revision, revision);
+  }
+
+  /** True when an incremental native delta has a verified full-snapshot base. */
+  get nativeRecoveryReady(): boolean {
+    return this.applyNativeIntakeDelta !== undefined && this.nativeBase !== undefined && !this.nativeGap;
   }
 
   /**
@@ -473,6 +522,16 @@ export class SessionStateStore {
     const operation = this.tail.then(async () => {
       const body = `${JSON.stringify(snapshot)}\n`;
       await atomicWrite(this.path, body);
+      if (this.applyNativeIntakeDelta) {
+        // Replacing the journal with this full snapshot is the atomic fold:
+        // before rename the old base plus deltas remains readable; after rename
+        // the new base already contains every preceding delta.
+        this.nativeBase = { revision: snapshot.revision, integritySha256: snapshot.integritySha256,
+          previousSha256: snapshot.integritySha256, sequence: 0 };
+        this.nativeNeedsSeparator = false;
+        // A full current snapshot is the only way to heal a delta gap.
+        this.nativeGap = false;
+      }
       if (!this.markerAppended && this.appendEntry) {
         this.markerAppended = true;
         this.appendEntry(SESSION_STATE_ENTRY_TYPE, {
@@ -486,6 +545,64 @@ export class SessionStateStore {
     this.tail = operation.catch(() => undefined);
     await operation;
     return true;
+  }
+
+  /**
+   * Append one native-only intake delta to the canonical sidecar journal.
+   * The full snapshot and all following delta records share one file, so a
+   * full publication can atomically fold them without a second mirror.
+   */
+  async saveNativeDelta(delta: unknown, authorized: () => boolean = () => true): Promise<boolean> {
+    if (this.unavailableReason !== undefined || this.applyNativeIntakeDelta === undefined) return false;
+    // Freeze the admitted payload at call time; later caller mutation cannot
+    // change a record after its observation has been admitted.
+    let canonicalDelta: unknown;
+    try {
+      canonicalDelta = JSON.parse(JSON.stringify(delta)) as unknown;
+    } catch (error) {
+      this.nativeGap = true;
+      throw error;
+    }
+    const operation = this.tail.then(async () => {
+      if (this.unavailableReason !== undefined || this.nativeGap) return false;
+      try {
+        if (!authorized()) {
+          this.nativeGap = true;
+          return false;
+        }
+        const base = this.nativeBase;
+        if (!base || this.unavailableReason !== undefined) {
+          this.nativeGap = true;
+          return false;
+        }
+        const sequence = base.sequence + 1;
+        if (!Number.isSafeInteger(sequence)) throw new Error("native recovery delta sequence exhausted");
+        const unsigned = {
+          format: NATIVE_INTAKE_DELTA_FORMAT,
+          version: NATIVE_INTAKE_DELTA_VERSION,
+          baseRevision: base.revision,
+          baseIntegritySha256: base.integritySha256,
+          sequence,
+          previousSha256: base.previousSha256,
+          delta: canonicalDelta,
+        };
+        const canonicalUnsigned = JSON.parse(JSON.stringify(unsigned)) as Omit<PersistedNativeIntakeDelta, "integritySha256">;
+        const integritySha256 = createHash("sha256").update(stableJson(canonicalUnsigned)).digest("hex");
+        const record: PersistedNativeIntakeDelta = { ...canonicalUnsigned, integritySha256 };
+        const body = `${this.nativeNeedsSeparator ? "\n" : ""}${JSON.stringify(record)}\n`;
+        await appendNativeRecord(this.path, body, () => this.markUnavailable("native recovery delta append was incomplete"));
+        this.nativeBase = { ...base, sequence, previousSha256: integritySha256 };
+        this.nativeNeedsSeparator = false;
+        return true;
+      } catch (error) {
+        // The observation was already admitted in memory. Do not let a later
+        // activity-only record advance the chain as though this one existed.
+        this.nativeGap = true;
+        throw error;
+      }
+    });
+    this.tail = operation.then(() => undefined, () => undefined);
+    return operation;
   }
 
   async drain(): Promise<void> {
@@ -503,6 +620,7 @@ export class SessionStateStore {
     checkpointScope: ReviewCheckpointScope | undefined = { agentDir: piAgentDir(process.env), sessionId: this.identity.sessionId },
     options: { retainPrimaryReview?: boolean } = {},
   ): Promise<RestoredSessionState | undefined> {
+    this.nativeBase = undefined;
     let text: string;
     try {
       text = await readFile(this.path, "utf8");
@@ -511,12 +629,21 @@ export class SessionStateStore {
       throw error;
     }
     let parsed: unknown;
-    try {
-      parsed = JSON.parse(text) as unknown;
-    } catch {
-      // Replace JSON.parse's error (which quotes file content) with a typed
-      // error so raw sidecar text can never reach callers or notices.
-      throw new SessionStateParseError(this.path);
+    let nativeRecords: unknown[] = [];
+    let tornTail = false;
+    if (this.applyNativeIntakeDelta) {
+      const journal = parseNativeJournal(text, this.path);
+      parsed = journal.parsed;
+      nativeRecords = journal.records;
+      tornTail = journal.tornTail;
+    } else {
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        // Replace JSON.parse's error (which quotes file content) with a typed
+        // error so raw sidecar text can never reach callers or notices.
+        throw new SessionStateParseError(this.path);
+      }
     }
     if (!isPersistedSessionState(parsed)) {
       throw new SessionStateInvalidStateError(this.path);
@@ -549,6 +676,30 @@ export class SessionStateStore {
       && parsed.reviewerSelectionDigest === undefined) {
       throw new SessionStateMissingSelectionDigestError();
     }
+    let primaryIntake = parsed.primaryIntake;
+    const nativeDeltas = this.applyNativeIntakeDelta
+      ? verifyNativeIntakeDeltas(nativeRecords, parsed, this.path) : [];
+    if (this.applyNativeIntakeDelta && nativeDeltas.length > 0) {
+      try {
+        primaryIntake = this.applyNativeIntakeDelta(primaryIntake, nativeDeltas.map(record => record.delta));
+      } catch {
+        // A delta is part of the canonical checkpoint, just like the base.
+        // Never apply a partial or semantically invalid reconstruction.
+        throw new SessionStateInvalidStateError(this.path);
+      }
+    }
+    if (tornTail && primaryIntake !== undefined) {
+      // The lost fragment may have contained an observation or its activity.
+      // Restore only the verified prefix, disclose the loss, and keep the
+      // store in full-snapshot mode until that loss is folded into a new base.
+      if (!isRecord(primaryIntake) || !isRecord(primaryIntake.observations)) {
+        throw new SessionStateInvalidStateError(this.path);
+      }
+      primaryIntake = {
+        ...primaryIntake,
+        observations: { ...primaryIntake.observations, gap: true },
+      };
+    }
     // Authentic pre-cutover sidecars keep execution associations and unrelated
     // state, but old review windows/verdicts are not migrated or deemed passed.
     // The next request opens a fresh window: edits already in the workspace
@@ -557,7 +708,7 @@ export class SessionStateStore {
     const cutover = preCutover && Boolean(parsed.state.reviewWindow || parsed.state.lastQuestionWindow);
     const state = deserializeState(cutover
       ? { ...parsed.state, reviewWindow: undefined, lastQuestionWindow: undefined, pendingAcceptedReviewerQuestions: [] }
-      : parsed.state);
+      : parsed.state, this.path);
     // Only an authentic current-format unified descriptor with a damaged
     // owned record/pin qualifies. Malformed sidecars, foreign descriptors and
     // legacy Git baselines remain fail-closed. No state is applied on failure.
@@ -592,17 +743,204 @@ export class SessionStateStore {
         }
       }
     }
+    if (this.applyNativeIntakeDelta) {
+      this.nativeBase = { revision: parsed.revision, integritySha256: parsed.integritySha256,
+        previousSha256: nativeDeltas.at(-1)?.integritySha256 ?? parsed.integritySha256, sequence: nativeDeltas.length };
+      this.nativeNeedsSeparator = !text.endsWith("\n");
+      this.nativeGap ||= tornTail;
+    }
     this.revision = parsed.revision;
     return {
       revision: parsed.revision,
       ...(primaryFailures.length ? { unavailableCheckpointReason: primaryFailures[0]!.reason } : {}),
-      ...(parsed.primaryIntake !== undefined && !preCutover ? { primaryIntake: parsed.primaryIntake } : {}),
+      ...(primaryIntake !== undefined && !preCutover ? { primaryIntake } : {}),
       state,
       execution: cloneExecutionAssociations(parsed.execution),
       reviewerSelectionDigest: cutover || damagedCheckpointReason ? undefined : parsed.reviewerSelectionDigest,
       reviewCutover: damagedCheckpointReason ? "damaged_checkpoint" : cutover ? "fresh_review_required" : undefined,
       damagedCheckpointReason,
     };
+  }
+}
+
+interface NativeJournalParse {
+  readonly parsed: unknown;
+  readonly records: unknown[];
+  /** An uncommitted, unterminated final fragment was discarded. */
+  readonly tornTail: boolean;
+}
+
+/** Parse either an old single full snapshot or one full snapshot plus deltas.
+ * The base may be pretty-printed by an older writer; find its complete JSON
+ * object without treating newlines inside that object as record separators.
+ * A crash can leave an unterminated final JSON fragment. Only that fragment
+ * is disposable; malformed newline-terminated records remain fatal. */
+function parseNativeJournal(text: string, path: string): NativeJournalParse {
+  try {
+    return { parsed: JSON.parse(text) as unknown, records: [], tornTail: false };
+  } catch {
+    // Fall through to the journal form.
+  }
+  let start = 0;
+  while (start < text.length && /\s/.test(text[start]!)) start += 1;
+  if (text[start] !== "{") throw new SessionStateParseError(path);
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let end = -1;
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === "\"") inString = false;
+      continue;
+    }
+    if (character === "\"") {
+      inString = true;
+    } else if (character === "{" || character === "[") {
+      depth += 1;
+    } else if (character === "}" || character === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        end = index;
+        break;
+      }
+      if (depth < 0) break;
+    }
+  }
+  if (end < 0) throw new SessionStateParseError(path);
+  let parsed: unknown;
+  const records: unknown[] = [];
+  let tornTail = false;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1)) as unknown;
+    const remainder = text.slice(end + 1);
+    const firstNewline = remainder.indexOf("\n");
+    // A journal record must follow the base's newline separator. Do not
+    // mistake arbitrary trailing bytes on a damaged base for a torn append.
+    if ((firstNewline < 0 && remainder.trim().length > 0)
+      || (firstNewline >= 0 && remainder.slice(0, firstNewline).trim().length > 0)) {
+      throw new Error("native journal record has no base separator");
+    }
+    const lines = remainder.split("\n");
+    const terminated = text.endsWith("\n");
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index]!;
+      const finalFragment = index === lines.length - 1 && !terminated;
+      if (line.trim().length === 0) {
+        // Whitespace without a terminating newline is also an incomplete
+        // append, not a reason to hide a lost record.
+        if (finalFragment && line.length > 0) {
+          if (lines.length < 2) throw new Error("unterminated native journal data");
+          tornTail = true;
+        }
+        continue;
+      }
+      try {
+        records.push(JSON.parse(line) as unknown);
+      } catch (error) {
+        if (!finalFragment || lines.length < 2) throw error;
+        tornTail = true;
+      }
+    }
+  } catch {
+    throw new SessionStateParseError(path);
+  }
+  return { parsed, records, tornTail };
+}
+
+/** Verify the base binding, contiguous sequence and hash chain before use. */
+function verifyNativeIntakeDeltas(
+  records: readonly unknown[], parsed: PersistedSessionState, path: string,
+): PersistedNativeIntakeDelta[] {
+  if (records.length === 0) return [];
+  if (parsed.version !== SESSION_STATE_VERSION) throw new SessionStateInvalidStateError(path);
+  const keys = ["format", "version", "baseRevision", "baseIntegritySha256", "sequence", "previousSha256", "delta", "integritySha256"];
+  let previousSha256 = parsed.integritySha256;
+  return records.map((value, index): PersistedNativeIntakeDelta => {
+    if (!isRecord(value) || Object.keys(value).length !== keys.length || !keys.every(key => Object.hasOwn(value, key))) {
+      throw new SessionStateInvalidStateError(path);
+    }
+    if (value.format !== NATIVE_INTAKE_DELTA_FORMAT || value.version !== NATIVE_INTAKE_DELTA_VERSION
+      || !Number.isInteger(value.baseRevision) || typeof value.baseIntegritySha256 !== "string"
+      || !Number.isSafeInteger(value.sequence) || value.sequence < 1 || typeof value.previousSha256 !== "string"
+      || typeof value.integritySha256 !== "string") {
+      throw new SessionStateInvalidStateError(path);
+    }
+    const { integritySha256, ...unsigned } = value;
+    const actualIntegrity = createHash("sha256").update(stableJson(unsigned)).digest("hex");
+    if (integritySha256 !== actualIntegrity || value.baseRevision !== parsed.revision
+      || value.baseIntegritySha256 !== parsed.integritySha256 || value.sequence !== index + 1
+      || value.previousSha256 !== previousSha256) {
+      throw new SessionStateIntegrityError(path);
+    }
+    previousSha256 = integritySha256;
+    return value as PersistedNativeIntakeDelta;
+  });
+}
+
+/**
+ * Append at the old EOF with an owned rollback. A short/failed write is removed
+ * when possible; if rollback itself fails, the store is made unavailable rather
+ * than risking a later duplicate or a silently damaged journal.
+ */
+async function appendNativeRecord(path: string, body: string, onIncomplete: () => void): Promise<void> {
+  let file: FileHandle | undefined;
+  let originalSize: number | undefined;
+  let originalDevice: number | undefined;
+  let originalInode: number | undefined;
+  let appendStarted = false;
+  let pathChanged = false;
+  try {
+    // The full-publish path never follows a sidecar symlink. Apply the same
+    // rule to append: reject links, open without following where supported,
+    // and verify that the opened handle is the file that was inspected.
+    const before = await lstat(path);
+    if (!before.isFile() || before.isSymbolicLink()) throw new Error("native recovery sidecar is not a regular file");
+    file = await open(path, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0));
+    const opened = await file.stat();
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+      throw new Error("native recovery sidecar changed while opening");
+    }
+    originalSize = opened.size;
+    originalDevice = opened.dev;
+    originalInode = opened.ino;
+    appendStarted = true;
+    const written = await file.write(body, originalSize, "utf8");
+    if (written.bytesWritten !== Buffer.byteLength(body, "utf8")) throw new Error("short native recovery delta write");
+    await file.sync();
+    let current;
+    try {
+      current = await lstat(path);
+    } catch (error) {
+      pathChanged = true;
+      throw error;
+    }
+    if (!current.isFile() || current.dev !== originalDevice || current.ino !== originalInode) {
+      pathChanged = true;
+      throw new Error("native recovery sidecar changed during append");
+    }
+    await file.close();
+    file = undefined;
+    appendStarted = false;
+  } catch (error) {
+    if (file) {
+      if (appendStarted && originalSize !== undefined) {
+        try {
+          // Roll back the opened inode, never a path that may have been
+          // replaced by a symlink or another writer.
+          await file.truncate(originalSize);
+          await file.sync();
+          await syncDirectoryBestEffort(dirname(path));
+        } catch {
+          onIncomplete();
+        }
+      }
+      await file.close().catch(() => undefined);
+    }
+    if (pathChanged) onIncomplete();
+    throw error;
   }
 }
 
@@ -760,12 +1098,12 @@ function serializeState(state: ReviewGateState): PersistedReviewGateState {
   };
 }
 
-function deserializeState(state: PersistedReviewGateState): ReviewGateState {
+function deserializeState(state: PersistedReviewGateState, path: string): ReviewGateState {
   return {
     nextReviewWindowId: state.nextReviewWindowId,
     ownedBundleDirs: new Set(),
-    reviewWindow: state.reviewWindow ? deserializeWindow(state.reviewWindow) : undefined,
-    lastQuestionWindow: state.lastQuestionWindow ? deserializeWindow(state.lastQuestionWindow) : undefined,
+    reviewWindow: state.reviewWindow ? deserializeWindow(state.reviewWindow, path) : undefined,
+    lastQuestionWindow: state.lastQuestionWindow ? deserializeWindow(state.lastQuestionWindow, path) : undefined,
     pendingAcceptedReviewerQuestions: state.pendingAcceptedReviewerQuestions.map((entry) => ({ ...entry })),
     reviewsPaused: state.reviewsPaused,
     reviewInProgress: false,
@@ -799,6 +1137,8 @@ function serializeWindow(window: ReviewWindow): PersistedReviewWindow {
   const sharesWindowBaseline = window.baseline !== undefined
     && exchangeBaseline !== undefined
     && sameBaselineIdentity(window.baseline, exchangeBaseline);
+  const evidence = serializeEvidence(window.evidence);
+  const canonicalEvents = indexCanonicalEvidenceEvents(evidence.events);
   return {
     id: window.id,
     startedAt: window.startedAt,
@@ -810,7 +1150,7 @@ function serializeWindow(window: ReviewWindow): PersistedReviewWindow {
     lastCorrectionFeedback: window.lastCorrectionFeedback ? { ...window.lastCorrectionFeedback } : undefined,
     baseline,
     baselineArmed: Boolean(window.baseline || exchangeBaseline),
-    evidence: serializeEvidence(window.evidence),
+    evidence,
     reviewHistory: window.reviewHistory.map((entry) => ({
       ...entry,
       reviewerResults: entry.reviewerResults.map((result) => ({
@@ -825,7 +1165,7 @@ function serializeWindow(window: ReviewWindow): PersistedReviewWindow {
       // Side effects are always persisted in full (see the asymmetry note
       // above): they have no durable checkpoint fallback.
       sideEffectChanges: entry.sideEffectChanges.map((change) => ({ ...change })),
-      evidenceEvents: entry.evidenceEvents.map((event) => ({ ...event, candidatePaths: [...event.candidatePaths], riskSignals: [...event.riskSignals] })),
+      evidenceEvents: serializeExchangeEvidenceEvents(entry.evidenceEvents, canonicalEvents),
       assistantSummaries: [...entry.assistantSummaries],
       userRequests: entry.userRequests.map((request) => ({ ...request })),
       actingUsage: entry.actingUsage ? { ...entry.actingUsage } : undefined,
@@ -847,7 +1187,7 @@ function serializeWindow(window: ReviewWindow): PersistedReviewWindow {
   };
 }
 
-function deserializeWindow(window: PersistedReviewWindow): ReviewWindow {
+function deserializeWindow(window: PersistedReviewWindow, path: string): ReviewWindow {
   const baseline = window.baseline ? deserializeBaseline(window.baseline) : undefined;
   const persistedExchangeBaseline = window.activeExchange?.baseline;
   const exchangeBaseline = persistedExchangeBaseline === undefined
@@ -857,6 +1197,8 @@ function deserializeWindow(window: PersistedReviewWindow): ReviewWindow {
       || isPersistedCheckpointReference(persistedExchangeBaseline)
       ? baseline
       : deserializeBaseline(persistedExchangeBaseline);
+  const evidence = deserializeEvidence(window.evidence);
+  const canonicalEvents = indexCanonicalEvidenceEvents(evidence.events);
   return {
     id: window.id,
     startedAt: window.startedAt,
@@ -866,7 +1208,7 @@ function deserializeWindow(window: PersistedReviewWindow): ReviewWindow {
     lastCappedFollowUp: window.lastCappedFollowUp,
     lastCorrectionFeedback: window.lastCorrectionFeedback ? { ...window.lastCorrectionFeedback } : undefined,
     baseline,
-    evidence: deserializeEvidence(window.evidence),
+    evidence,
     reviewHistory: window.reviewHistory.map((entry) => ({
       ...entry,
       reviewerResults: entry.reviewerResults.map((result) => ({
@@ -879,7 +1221,7 @@ function deserializeWindow(window: PersistedReviewWindow): ReviewWindow {
       ...entry,
       workspaceChanges: entry.workspaceChanges.map((change) => ({ ...change })),
       sideEffectChanges: entry.sideEffectChanges.map((change) => ({ ...change })),
-      evidenceEvents: entry.evidenceEvents.map((event) => ({ ...event, candidatePaths: [...event.candidatePaths], riskSignals: [...event.riskSignals] })),
+      evidenceEvents: deserializeExchangeEvidenceEvents(entry.evidenceEvents, canonicalEvents, path),
       assistantSummaries: [...entry.assistantSummaries],
       userRequests: entry.userRequests.map((request) => ({ ...request })),
       actingUsage: entry.actingUsage ? { ...entry.actingUsage } : undefined,
@@ -1009,10 +1351,70 @@ function createGitCheckpointReference(): PersistedGitCheckpointReference {
   };
 }
 
+function cloneEvidenceEvent(event: EvidenceEvent): EvidenceEvent {
+  return { ...event, candidatePaths: [...event.candidatePaths], riskSignals: [...event.riskSignals] };
+}
+
+/** Index canonical events without ever choosing between ambiguous duplicates. */
+function indexCanonicalEvidenceEvents(events: readonly EvidenceEvent[]): Map<number, EvidenceEvent | undefined> {
+  const indexed = new Map<number, EvidenceEvent | undefined>();
+  for (const event of events) {
+    indexed.set(event.sequence, indexed.has(event.sequence) ? undefined : event);
+  }
+  return indexed;
+}
+
+/** Compare the same JSON values that the sidecar writer will persist. */
+function evidenceEventKey(event: EvidenceEvent): string {
+  return stableJson(JSON.parse(JSON.stringify(event)) as unknown);
+}
+
+function createEvidenceEventReference(sequence: number): PersistedEvidenceEventReference {
+  return {
+    $evidenceEventRef: {
+      format: EVIDENCE_EVENT_REFERENCE_FORMAT,
+      version: EVIDENCE_EVENT_REFERENCE_VERSION,
+      sequence,
+    },
+  };
+}
+
+/** Keep historical or evicted values inline; only equal canonical events are references. */
+function serializeExchangeEvidenceEvents(
+  events: readonly EvidenceEvent[],
+  canonicalEvents: ReadonlyMap<number, EvidenceEvent | undefined>,
+): PersistedEvidenceEvent[] {
+  return events.map((event) => {
+    const canonical = canonicalEvents.get(event.sequence);
+    if (canonical !== undefined
+      && isNonNegativeSafeInteger(event.sequence)
+      && evidenceEventKey(canonical) === evidenceEventKey(event)) {
+      return createEvidenceEventReference(event.sequence);
+    }
+    return cloneEvidenceEvent(event);
+  });
+}
+
+function deserializeExchangeEvidenceEvents(
+  events: readonly PersistedEvidenceEvent[],
+  canonicalEvents: ReadonlyMap<number, EvidenceEvent | undefined>,
+  path: string,
+): EvidenceEvent[] {
+  return events.map((event) => {
+    if (isPersistedEvidenceEventReference(event)) {
+      const canonical = canonicalEvents.get(event.$evidenceEventRef.sequence);
+      if (canonical === undefined) throw new SessionStateInvalidStateError(path);
+      // A reference is a persistence alias, not a mutable runtime alias.
+      return cloneEvidenceEvent(canonical);
+    }
+    return cloneEvidenceEvent(event);
+  });
+}
+
 function serializeEvidence(evidence: EvidenceState): PersistedEvidenceState {
   return {
     nextSequence: evidence.nextSequence,
-    events: evidence.events.map((event) => ({ ...event, candidatePaths: [...event.candidatePaths], riskSignals: [...event.riskSignals] })),
+    events: evidence.events.map(cloneEvidenceEvent),
     candidates: [...evidence.candidates.entries()].map(([key, candidate]) => [key, {
       ...candidate,
       sources: [...candidate.sources],
@@ -1049,7 +1451,7 @@ function boundObservabilityNotes(notes: readonly unknown[]): string[] {
 function deserializeEvidence(evidence: PersistedEvidenceState): EvidenceState {
   return {
     nextSequence: evidence.nextSequence,
-    events: evidence.events.map((event) => ({ ...event, candidatePaths: [...event.candidatePaths], riskSignals: [...event.riskSignals] })),
+    events: evidence.events.map(cloneEvidenceEvent),
     candidates: new Map(evidence.candidates.map(([key, candidate]) => [key, {
       ...candidate,
       sources: [...candidate.sources],
@@ -1152,8 +1554,35 @@ function isPersistedSessionState(value: unknown): value is PersistedSessionState
   return true;
 }
 
+function isValidPersistedEvidenceEventReferences(value: Record<string, any>, version: 1 | 2 | 3 | 4): boolean {
+  const evidence = isRecord(value.evidence) ? value.evidence : undefined;
+  const canonicalEvents = evidence && Array.isArray(evidence.events) ? evidence.events as unknown[] : [];
+  const canonicalSequenceCounts = new Map<number, number>();
+  for (const event of canonicalEvents) {
+    if (!isRecord(event)) continue;
+    // Canonical events are the inline payload source and cannot themselves be refs.
+    if (Object.hasOwn(event, "$evidenceEventRef")) return false;
+    if (typeof event.sequence === "number" && Number.isSafeInteger(event.sequence)) {
+      canonicalSequenceCounts.set(event.sequence, (canonicalSequenceCounts.get(event.sequence) ?? 0) + 1);
+    }
+  }
+  if (!Array.isArray(value.exchanges)) return true;
+  for (const exchange of value.exchanges) {
+    if (!isRecord(exchange) || !Array.isArray(exchange.evidenceEvents)) continue;
+    for (const event of exchange.evidenceEvents) {
+      if (!isRecord(event) || !Object.hasOwn(event, "$evidenceEventRef")) continue;
+      // References are a current-writer extension; older inline sidecars never
+      // need (or permit) this shape. A missing or ambiguous target is invalid.
+      if (version !== SESSION_STATE_VERSION || !isPersistedEvidenceEventReference(event)) return false;
+      if (canonicalSequenceCounts.get(event.$evidenceEventRef.sequence) !== 1) return false;
+    }
+  }
+  return true;
+}
+
 function isValidPersistedReviewWindow(value: unknown, version: 1 | 2 | 3 | 4): boolean {
   if (!isRecord(value)) return false;
+  if (!isValidPersistedEvidenceEventReferences(value, version)) return false;
   // The Git-loss forward-only snapshot boundary is an exchange sequence number.
   if (value.forwardOnlyGap !== undefined && (typeof value.forwardOnlyGap !== "number"
     || !Number.isSafeInteger(value.forwardOnlyGap) || value.forwardOnlyGap < 0)) return false;
@@ -1266,6 +1695,16 @@ function isPersistedWorkspaceSnapshot(value: unknown): value is PersistedWorkspa
     && typeof value.cwd === "string"
     && typeof value.capturedAt === "string"
     && Array.isArray(value.files);
+}
+
+/** Strict current-format reference to one canonical event in the same window. */
+function isPersistedEvidenceEventReference(value: unknown): value is PersistedEvidenceEventReference {
+  if (!isRecord(value) || Object.keys(value).length !== 1 || !isRecord(value.$evidenceEventRef)) return false;
+  const reference = value.$evidenceEventRef;
+  return Object.keys(reference).length === 3
+    && reference.format === EVIDENCE_EVENT_REFERENCE_FORMAT
+    && reference.version === EVIDENCE_EVENT_REFERENCE_VERSION
+    && isNonNegativeSafeInteger(reference.sequence);
 }
 
 function isPersistedWorkspaceSnapshotReference(value: unknown): value is PersistedWorkspaceSnapshotReference {

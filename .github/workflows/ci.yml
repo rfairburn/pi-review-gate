@@ -1271,6 +1271,10 @@ jobs:
       - name: Windows outside-worktree evidence pre-capture cases (Node 24)
         run: >-
           node --test
+          --test-name-pattern="^Pi discovery retains successful calls and results without making them writes$"
+          --test-name-pattern="^durable evidence preserves long histories and discloses oversized fields$"
+          --test-name-pattern="^tool path limits disclose missing paths without dropping later events$"
+          --test-name-pattern="^evidence overview stays compact while the full history remains inspectable$"
           --test-name-pattern="^evidence pre-captures a missing outside-worktree file before creation$"
           --test-name-pattern="^evidence pre-captures an existing outside-worktree file before modification$"
           dist-test/tests/evidence.test.js
@@ -1810,7 +1814,14 @@ jobs:
           node --test
           --test-name-pattern="#971"
           --test-name-pattern="^Codex executor settles from a real child close that lands while durable PID persistence is pending \(\x23234\)$"
-          --test-name-pattern="^Codex delegated identity-only items retain reviewer-safe name and outcome evidence \(\x231260\)$"
+          --test-name-pattern="^Codex app-server preserves a turn delivered in one stdout chunk$"
+          --test-name-pattern="^Codex special items project structured details without scope state or media bytes \(\x231260\)$"
+          --test-name-pattern="^Codex recorder receives raw command and file identities but retains redacted evidence$"
+          --test-name-pattern="^Codex projector replays items before an ordered retirement marker$"
+          --test-name-pattern="^Codex projector retains every sequential operation, collection entry, and diagnostic tail$"
+          --test-name-pattern="^Codex projector attributes only positively associated native children$"
+          --test-name-pattern="^Codex projector keeps SessionSend and SessionSpawn payloads withheld$"
+          --test-name-pattern="^Claude executor forwards SDK tool_use and tool_result blocks with their call identity$"
           dist-test/tests/executor-adapters.test.js
       # #833: the two real-launch Codex research cases keep the owned shebang
       # .cjs app-server fixture as the adapter command; on native Windows a
@@ -2026,6 +2037,12 @@ jobs:
         run: >-
           node --test
           --test-name-pattern="^production bundle refuses transformed/marker external addresses, retaining safe external after-content$"
+          --test-name-pattern="^worker evidence keeps the late failure of a 1204-character command log for the reviewer$"
+          --test-name-pattern="^worker evidence keeps long file edits and provider diffs for the reviewer$"
+          --test-name-pattern="^worker detail limits keep result metadata and redact before clipping oversized inputs and results$"
+          --test-name-pattern="^worker evidence keeps discovery, collaboration, and extension payloads but never peer messages$"
+          --test-name-pattern="^tool evidence omits image bytes but keeps image paths, types, and failures$"
+          --test-name-pattern="^child agent attribution survives saving and keeps children apart from the root agent$"
           dist-test/tests/evidence-fidelity.test.js
       # #833: the uncorrected stale-pooled-socket case is selected natively.
       # The discovery GET and draft-creation POST leave a keep-alive pooled
@@ -3189,7 +3206,25 @@ jobs:
           --test-name-pattern="^symlink: cleanup refuses unsafe ownership without masking initialization failure$"
           --test-name-pattern="^directory substitution at the rename boundary is preserved in quarantine, never deleted$"
           --test-name-pattern="^symlink substitution at the rename boundary is preserved in quarantine, never deleted$"
+          --test-name-pattern="^unchanged and repeated file content is stored once across passes, exchanges and questions$"
+          --test-name-pattern="^native staging references published content, and discard or rollback leaves it untouched$"
+          --test-name-pattern="^rollback of a first native content directory removes it$"
+          --test-name-pattern="^a native no-review exchange publishes only new content and stages nothing for a completed one$"
+          --test-name-pattern="^an interrupted or damaged content write is never referenced by a later pass$"
           dist-test/tests/bundle-initialization.test.js
+      - name: Reviewer tool history and payload retrieval
+        run: >-
+          node --test
+          dist-test/tests/tool-history.test.js
+          dist-test/tests/observed-evidence.test.js
+          dist-test/tests/session-host-native-review-intake-journal.test.js
+          dist-test/tests/session-host-native-review-observations.test.js
+      - name: Session sidecar tool evidence
+        run: >-
+          node --test
+          --test-name-pattern="^session state retains equal exchange event payloads once and preserves historical values$"
+          --test-name-pattern="^session state restores inline event history and rejects unresolved event references$"
+          dist-test/tests/session-state.test.js
       - name: Displaced arm directory staging refusal through a junction (native)
         # The displaced-arm staging refusal is proven through a genuine
         # Windows directory link: the owned arm is renamed aside and the

@@ -28,7 +28,6 @@ import {
   NATIVE_CODEX_ROOT_EVIDENCE_MAX_OPEN_ITEMS,
   NATIVE_CODEX_ROOT_EVIDENCE_MAX_PROVISIONAL_ITEMS,
   NATIVE_CODEX_ROOT_EVIDENCE_MAX_RETIRED_TURNS,
-  NATIVE_CODEX_ROOT_EVIDENCE_MAX_SETTLED_ITEMS,
   NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER,
   createNativeCodexRootItemEvidenceCapture,
   type NativeCodexProjectToolEvidence,
@@ -47,6 +46,7 @@ import {
   type NativeCodexTuiRelayRootEdgeNotice,
   type NativeCodexTuiRelayRootItemPayload,
   type NativeCodexTuiRelayRootItemType,
+  type NativeCodexTuiRelaySpecialItem,
 } from "../src/session-host/native-codex-tui-relay";
 import type { NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native-codex-tui-root-facts";
 import { projectObservedToolEvidence, type EvidenceEvent } from "../src/evidence";
@@ -54,6 +54,8 @@ import { sessionPeerHostId } from "../src/session-host/session-peer";
 import { sessionSendResult } from "../src/session-host/session-peer-tools";
 import { cloneFailureNotice } from "../src/session-host/workspace-creation";
 import { isReviewableToolObservation } from "../src/review-evidence";
+import { NativeReviewObservations } from "../src/session-host/native-review-observations";
+import { beginAgentRun, completeActiveExchange, createState, setReviewWindowCheckpointBaseline } from "../src/state";
 
 type ProjectedEvent = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
 
@@ -493,18 +495,19 @@ test("an open partner from another turn or another item type never satisfies a c
   assert.equal(h.observations.length, 1, "only the original call was ever published");
 });
 
-test("a filled settled window FAILS CLOSED: the oldest id cannot come back as new work", () => {
+test("settled ids retain both edges after 242 calls and still refuse the oldest replay", () => {
   const h = harness();
-  // Fill the settled window completely, oldest first.
-  for (let index = 0; index < NATIVE_CODEX_ROOT_EVIDENCE_MAX_SETTLED_ITEMS; index += 1) {
+  const count = 242;
+  for (let index = 0; index < count; index += 1) {
     const itemId = `settled-${index}`;
     h.edge(itemNotice({ itemId, command: "echo a" }));
     h.edge(itemNotice({ phase: "completed", itemId, status: "completed", exitCode: 0 }));
   }
-  assert.equal(h.observations.length, NATIVE_CODEX_ROOT_EVIDENCE_MAX_SETTLED_ITEMS * 2);
+  assert.equal(h.observations.length, count * 2);
+  assert.equal(h.stats().discards["history-full"], undefined, "settled history does not exhaust capture");
 
-  // Replay the OLDEST settled item. A window that evicted would let this through
-  // as brand-new work; a window that fails closed does not.
+  // Replay the OLDEST settled item. No eviction is allowed to make this look
+  // like brand-new work, and identity rejection happens before payload access.
   const before = reads();
   const published = h.observations.length;
   h.edge(itemNotice({ itemId: "settled-0", command: SENTINEL_COMMAND }));
@@ -513,27 +516,20 @@ test("a filled settled window FAILS CLOSED: the oldest id cannot come back as ne
   assert.equal(reads() - before, 0, "and its payload is never even extracted");
   assert.ok((h.stats().discards["duplicate-item"] ?? 0) >= 1, "the replay is named as a replay");
 
-  // Fresh work after saturation is refused too: the lane can no longer police
-  // replays, so it stops rather than silently over-counting. The result is
-  // rejected BEFORE its payload is read.
+  // Fresh work remains admissible: the exact settled ids are retained without
+  // turning a large completed turn into a capture fence.
   const freshReads = reads();
   const beforeFresh = h.observations.length;
   h.edge(itemNotice({ itemId: "brand-new", command: SENTINEL_COMMAND }));
   h.edge(itemNotice({ phase: "completed", itemId: "brand-new", status: "completed", exitCode: 0, output: SENTINEL_OUTPUT }));
-  assert.equal(h.observations.length, beforeFresh + 1, "only the call side appears; the unrecordable result does not");
-  assert.equal(
-    reads() - freshReads,
-    1,
-    "only the fresh call was read: the unrecordable result is refused BEFORE extraction",
-  );
-  assert.ok((h.stats().discards["history-full"] ?? 0) >= 1, "the exhaustion itself is told");
+  assert.equal(h.observations.length, beforeFresh + 2, "both edges of fresh work are retained");
+  assert.equal(reads() - freshReads, 2, "both fresh payload stages are read");
+  assert.equal(h.stats().discards["history-full"], undefined);
 
-  // And everything after is refused, so the lane cannot drift past a fence it
-  // has already admitted it cannot hold.
   const afterFull = h.observations.length;
   h.edge(itemNotice({ itemId: "after-full", command: "echo more" }));
   h.edge(itemNotice({ phase: "completed", itemId: "after-full", status: "completed", exitCode: 0 }));
-  assert.equal(h.observations.length, afterFull, "a saturated selection admits nothing further");
+  assert.equal(h.observations.length, afterFull + 2, "later completed operations are not cut off");
 });
 
 test("a filled retirement window FAILS CLOSED: a still-bound retired turn stays fenced", () => {
@@ -1419,6 +1415,8 @@ const SENTINEL_COMMAND = "SENTINEL-COMMAND-772";
 const SENTINEL_OUTPUT = "SENTINEL-OUTPUT-772";
 const SENTINEL_QUERY = "SENTINEL-QUERY-772";
 const SENTINEL_DIFF = "SENTINEL-DIFF-772";
+const ASSIGNMENT = "Compare the two screenshots and report the differences";
+const IMAGE_BYTES = "iVBORw0KGgoAAAANSUhEUgSENTINELBYTES";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1991,7 +1989,7 @@ test("real relay: a second connection generation is a new fence, and a stale ite
   }
 });
 
-test("real relay: operator-shell and collaboration payloads are never read", async (t) => {
+test("real relay: operator-shell payloads are never read, and a collaboration item has no ordinary payload", async (t) => {
   const h = await startRelayHarness();
   const tui = await connectFakeTui(h.readiness.endpoint);
   t.afterEach(() => tui.close());
@@ -2004,7 +2002,7 @@ test("real relay: operator-shell and collaboration payloads are never read", asy
         { ...userShell, status: "inProgress", exitCode: null },
         { id: "unified-1", type: "commandExecution", command: SENTINEL_COMMAND, source: "unifiedExecInteraction", status: "inProgress" },
         { id: "weird-1", type: "commandExecution", command: SENTINEL_COMMAND, source: { subAgent: { threadId: CHILD } }, status: "inProgress" },
-        { id: "collab-1", type: "collabAgentToolCall", tool: "spawn", senderThreadId: ROOT, prompt: SENTINEL_COMMAND },
+        { id: "collab-1", type: "collabAgentToolCall", tool: "spawnAgent", status: "inProgress", senderThreadId: ROOT, receiverThreadIds: [], prompt: SENTINEL_COMMAND },
         { id: "sub-1", type: "subAgentActivity", kind: "started", agentThreadId: CHILD, agentPath: "/child" },
       ].map((item) => serverFrame({ jsonrpc: "2.0", method: "item/started", params: { threadId: ROOT, turnId: TURN, item } })),
       serverFrame({ jsonrpc: "2.0", method: "item/completed", params: { threadId: ROOT, turnId: TURN, item: { ...userShell, status: "completed", exitCode: 0 } } }),
@@ -2012,11 +2010,10 @@ test("real relay: operator-shell and collaboration payloads are never read", asy
     h.backend.sendRawBytes(bytes);
     await until(() => Buffer.concat(tui.receivedRaw).length >= before + bytes.length, "excluded frames forwarded");
     assert.deepEqual(Buffer.concat(tui.receivedRaw).subarray(before), bytes);
-    assert.deepEqual(h.observations, []);
-    assert.deepEqual(h.projected, []);
+    assert.deepEqual(h.observations.map(({ toolId }) => toolId), ["collab-1"], "only the root's own collaboration call");
     assert.deepEqual(h.notices.filter((notice) => notice.kind === "excluded").map((notice) => notice.reason),
       ["foreign-source", "foreign-source", "source-unreadable", "foreign-source"]);
-    // #1222: a collaboration call crosses by identity only; its payload thunk is always empty.
+    // #1260: a collaboration call is read through its own thunk, never this one.
     assert.deepEqual(h.notices.filter((notice) => notice.kind === "item").map((notice) => [notice.item.envelope.itemId, notice.item.readPayload()]),
       [["collab-1", null]], "no payload is offered for excluded items");
     // The notices are identity-only: a child or operator payload is not merely
@@ -2031,12 +2028,16 @@ test("real relay: operator-shell and collaboration payloads are never read", asy
   }
 });
 
-test("real relay: oversize output and an unreadable item shape are disclosed, never silent", async (t) => {
-  const h = await startRelayHarness();
+test("real relay: oversized shell output retains redacted head, omission range, and ending diagnostic", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
   const tui = await connectFakeTui(h.readiness.endpoint);
   t.afterEach(() => tui.close());
   try {
     await bindRoot(tui, h);
+    const head = "SHELL-HEAD-1260";
+    const ending = "SHELL-ENDING-DIAGNOSTIC-1260";
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    const output = `${head}\n${"x".repeat(40 * 1024)}\n${ending}\nsecret=${secret}`;
     h.backend.send({
       jsonrpc: "2.0",
       method: "item/started",
@@ -2046,7 +2047,7 @@ test("real relay: oversize output and an unreadable item shape are disclosed, ne
         item: {
           id: "big-1",
           type: "commandExecution",
-          command: "cat huge && echo " + "q".repeat(40 * 1024),
+          command: "cat huge",
           source: "agent",
           status: "inProgress",
         },
@@ -2064,9 +2065,9 @@ test("real relay: oversize output and an unreadable item shape are disclosed, ne
           // The pinned schema requires `command` on both phases; supplying it
           // here keeps this test about OVERSIZE output, not about a missing field.
           command: "cat huge",
-          status: "completed",
-          exitCode: 0,
-          aggregatedOutput: "x".repeat(40 * 1024),
+          status: "failed",
+          exitCode: 1,
+          aggregatedOutput: output,
         },
       },
     });
@@ -2079,25 +2080,171 @@ test("real relay: oversize output and an unreadable item shape are disclosed, ne
         item: { id: "no-turn", type: "commandExecution", command: "echo", source: "agent", status: "inProgress" },
       },
     });
-    await until(() => h.observations.length >= 2, "both stages of the oversize item");
+    await until(() => h.observations.length >= 2
+      && h.notices.some((notice) => notice.kind === "excluded" && notice.reason === "item-shape"), "both oversize stages and the shape gap");
     const [call, result] = h.observations;
     assert.equal(call?.toolId, "big-1");
-    assert.equal(call?.incomplete, true, "a clipped command is disclosed on the call too");
     assert.equal(result?.toolId, "big-1");
-    assert.equal(result?.incomplete, true, "a clipped output is disclosed, never silently shortened");
-    assert.ok(
-      JSON.stringify(result?.result ?? "").length < 40 * 1024,
-      "the projection is far smaller than the provider's own output",
-    );
-    // An over-limit raw field is DROPPED, never handed on as a fragment: a
-    // clipped PEM body loses the closing delimiter the redactor needs, and a
-    // clipped path becomes a different candidate address.
-    assert.equal(
-      JSON.stringify(result?.result ?? {}).includes("x".repeat(64)),
-      false,
-      "no raw prefix of the over-limit output survives",
-    );
+    assert.equal(result?.incomplete, true, "the clipped output is disclosed");
+    assert.equal(result?.result?.isError, true, "the failed shell outcome is preserved");
+    const detail = result?.result?.detail ?? "";
+    assert.ok(detail.includes(head), "the output head survives");
+    assert.ok(detail.includes(ending), "the ending diagnostic survives");
+    assert.match(detail, /truncated: characters \d+-\d+ of \d+ omitted/, "the omitted character range is explicit");
+    assert.ok(detail.includes("secret=[REDACTED]"), "redaction happens before head/tail retention");
+    assert.equal(detail.includes(secret), false, "the raw credential never reaches evidence");
+    assert.equal(detail.includes("x".repeat(40 * 1024)), false, "the projection is bounded");
     assert.equal(h.notices.some((notice) => notice.kind === "excluded" && notice.reason === "item-shape"), true);
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: oversized MCP text retains head, omission range, and ending diagnostic", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const head = "MCP-HEAD-1260";
+    const ending = "MCP-ENDING-DIAGNOSTIC-1260";
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    const text = `${head}\n${"m".repeat(40 * 1024)}\n${ending}\nsecret=${secret}`;
+    const item = { id: "mcp-big", type: "mcpToolCall", server: "fixture", tool: "lookup" };
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } },
+    });
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "completed",
+        result: { content: [{ type: "text", text }], structuredContent: null, _meta: null }, error: null } },
+    });
+    await until(() => h.observations.length >= 2, "both MCP stages");
+    const result = h.observations.find((observation) => observation.toolId === "mcp-big" && observation.result !== undefined);
+    assert.ok(result);
+    assert.equal(result.incomplete, true);
+    const detail = result.result?.detail ?? "";
+    assert.ok(detail.includes(head), "the MCP text head survives");
+    assert.ok(detail.includes(ending), "the MCP ending diagnostic survives");
+    assert.match(detail, /truncated: characters \d+-\d+ of \d+ omitted/);
+    assert.ok(detail.includes("secret=[REDACTED]"));
+    assert.equal(detail.includes(secret), false);
+    assert.equal(detail.includes("m".repeat(40 * 1024)), false, "the MCP projection is bounded");
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: MCP keeps a long block whole when short blocks leave aggregate room", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const longHead = "LONG-BLOCK-HEAD-1260";
+    const longEnding = "LONG-BLOCK-ENDING-1260";
+    const longText = `${longHead}${"L".repeat(10_000 - longHead.length - longEnding.length)}${longEnding}`;
+    assert.equal(longText.length, 10_000);
+    const shortBlocks = Array.from({ length: 15 }, (_, index) => ({ type: "text", text: `short-${index}` }));
+    const content = [
+      ...shortBlocks.slice(0, 7),
+      { type: "text", text: longText },
+      ...shortBlocks.slice(7),
+    ];
+    const item = { id: "mcp-mixed-budget", type: "mcpToolCall", server: "fixture", tool: "lookup" };
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } },
+    });
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "completed",
+        result: { content, structuredContent: null, _meta: null }, error: null } },
+    });
+    await until(() => h.observations.length >= 2, "both mixed-budget MCP stages");
+    const result = h.observations.find((observation) => observation.toolId === "mcp-mixed-budget" && observation.result !== undefined);
+    assert.ok(result);
+    assert.equal(result.incomplete, undefined, "the whole long block and short blocks fit without a relay omission");
+    const detail = result.result?.detail ?? "";
+    assert.ok(detail.includes(longText), "the 10,000-character block is retained whole");
+    assert.ok(detail.includes("short-0"));
+    assert.ok(detail.includes("short-14"));
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: MCP large blocks retain the last ending diagnostic", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const content = Array.from({ length: 16 }, (_, index) => ({
+      type: "text",
+      text: `LARGE-${index}-HEAD-1260${"x".repeat(20_000)}LARGE-${index}-ENDING-1260`,
+    }));
+    const item = { id: "mcp-many-large", type: "mcpToolCall", server: "fixture", tool: "lookup" };
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } },
+    });
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "completed",
+        result: { content, structuredContent: null, _meta: null }, error: null } },
+    });
+    await until(() => h.observations.length >= 2, "both large-block MCP stages");
+    const result = h.observations.find((observation) => observation.toolId === "mcp-many-large" && observation.result !== undefined);
+    assert.ok(result);
+    assert.equal(result.incomplete, true, "the aggregate clip is disclosed");
+    const detail = result.result?.detail ?? "";
+    assert.ok(detail.includes("LARGE-15-ENDING-1260"), "the last block's ending diagnostic survives");
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: an oversized command is not promoted to a write identity", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const target = "/work/clipped-decoy-1260";
+    const command = `${" ".repeat(40 * 1024)}touch ${target}`;
+    const item = { id: "clipped-command", type: "commandExecution", command, source: "agent" };
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } },
+    });
+    await until(() => h.observations.some((observation) => observation.toolId === "clipped-command"), "the command call");
+    const call = h.observations.find((observation) => observation.toolId === "clipped-command");
+    assert.ok(call);
+    assert.equal(call.incomplete, true);
+    assert.deepEqual(call.call?.candidatePaths, [], "a clipped command supplies no target");
+    assert.equal(call.call?.riskSignals.includes("shell_touch"), false, "a clipped command supplies no write signal");
+
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "completed", exitCode: 0, aggregatedOutput: "done" } },
+    });
+    await until(() => h.observations.some((observation) => observation.toolId === "clipped-command" && observation.result !== undefined), "the command result");
+    const result = h.observations.find((observation) => observation.toolId === "clipped-command" && observation.result !== undefined);
+    assert.deepEqual(result?.result?.candidatePaths, []);
   } finally {
     tui.close();
     await h.close();
@@ -2169,15 +2316,15 @@ test("real relay: malformed command results are not admitted after a valid start
   }
 });
 
-test("real relay: a too-long output carrying a PEM marker is dropped whole, never clipped across the cutoff", async (t) => {
-  const h = await startRelayHarness();
+test("real relay: a too-long output carrying a PEM marker is redacted before clipping", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
   const tui = await connectFakeTui(h.readiness.endpoint);
   t.afterEach(() => tui.close());
   try {
     await bindRoot(tui, h);
-    // A synthetic private key whose BODY straddles the old slice point: a clipped
-    // prefix would keep the BEGIN line, lose the END delimiter the shared
-    // redactor requires, and therefore survive redaction looking innocuous.
+    // A synthetic private key whose BODY straddles the old slice point. The
+    // whole value is redacted before either end is retained, so no clipped
+    // prefix can defeat the redactor's closing-delimiter requirement.
     const pemBody = "MIIpen".repeat(2_048);
     const marker = `-----BEGIN PRIVATE KEY-----\n${pemBody}\n-----END PRIVATE KEY-----`;
     const output = `verification passed\n${marker}\nsecret=${"Z".repeat(20 * 1024)}`;
@@ -2214,6 +2361,73 @@ test("real relay: a too-long output carrying a PEM marker is dropped whole, neve
     assert.equal(rendered.includes("MIIpen"), false, "no part of the key body survives in projected evidence");
     assert.equal(rendered.includes("-----BEGIN PRIVATE KEY-----"), false, "not even the delimiter alone");
     assert.equal(result.incomplete, true, "the retained stage is disclosed as incomplete");
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: oversized media output is omitted before head/tail clipping", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const mediaPayload = "A".repeat(40 * 1024);
+    const output = `MEDIA-HEAD\ndata:image/png;base64,${mediaPayload}\n${"!".repeat(40 * 1024)}\nMEDIA-ENDING`;
+    const item = { id: "media-big", type: "commandExecution", command: "show media", source: "agent" };
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } },
+    });
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "completed", exitCode: 0, aggregatedOutput: output } },
+    });
+    await until(() => h.observations.some((observation) => observation.result !== undefined), "the media result");
+    const result = h.observations.find((observation) => observation.result !== undefined)!;
+    const rendered = JSON.stringify(result.result ?? {});
+    assert.ok(rendered.includes("MEDIA-HEAD"));
+    assert.ok(rendered.includes("MEDIA-ENDING"));
+    assert.ok(rendered.includes("[media bytes omitted]"));
+    assert.equal(rendered.includes(mediaPayload), false, "no media payload survives the relay");
+    assert.equal(rendered.includes("A".repeat(1024)), false, "no clipped media prefix survives");
+    assert.match(result.result?.detail ?? "", /truncated: characters \d+-\d+ of \d+ omitted/);
+    assert.equal(result.incomplete, true);
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: an unquoted secret media data URL cannot leak its payload", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const mediaPayload = "A".repeat(40 * 1024);
+    const output = `secret=data:image/png;base64,${mediaPayload}\n${"!".repeat(40 * 1024)}\nMEDIA-SECRET-ENDING`;
+    const item = { id: "media-secret", type: "commandExecution", command: "show media", source: "agent" };
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/started",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" } },
+    });
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "completed", exitCode: 0, aggregatedOutput: output } },
+    });
+    await until(() => h.observations.some((observation) => observation.result !== undefined), "the secret media result");
+    const result = h.observations.find((observation) => observation.result !== undefined)!;
+    const rendered = JSON.stringify(result.result ?? {});
+    assert.ok(rendered.includes("MEDIA-SECRET-ENDING"), "the ending diagnostic is retained");
+    assert.equal(rendered.includes(mediaPayload), false, "no complete media payload survives");
+    assert.equal(rendered.includes("A".repeat(1024)), false, "no payload run survives in the summary or detail");
+    assert.equal(result.incomplete, true);
   } finally {
     tui.close();
     await h.close();
@@ -2679,33 +2893,40 @@ test("#1222 real relay: a completed file change carries its actual diff, and a l
   }
 });
 
-test("#1222 real relay: a root tool without a captured payload keeps its name and outcome only", async (t) => {
-  const h = await startRelayHarness();
+test("#1260 real relay: root collaboration, image, and sleep calls keep safe details and a separate outcome", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
   const tui = await connectFakeTui(h.readiness.endpoint);
   t.afterEach(() => tui.close());
   try {
     await bindRoot(tui, h);
+    const shot = "/work/shot.png";
     const items = [
-      { id: "c-ok", type: "collabAgentToolCall", tool: "spawnAgent", status: "completed", prompt: SENTINEL_COMMAND, receiverThreadIds: [CHILD] },
-      { id: "c-bad", type: "collabAgentToolCall", tool: "wait", status: "failed", prompt: SENTINEL_COMMAND },
-      { id: "c-stop", type: "collabAgentToolCall", tool: "wait", status: "interrupted" },
-      { id: "img", type: "imageView", path: `/private/${SENTINEL_COMMAND}` },
+      { id: "c-ok", type: "collabAgentToolCall", tool: "spawnAgent", status: "completed", senderThreadId: ROOT, prompt: ASSIGNMENT, receiverThreadIds: [CHILD], agentsStates: {} },
+      { id: "c-bad", type: "collabAgentToolCall", tool: "wait", status: "failed", senderThreadId: ROOT, prompt: null, receiverThreadIds: [CHILD], agentsStates: {} },
+      { id: "c-stop", type: "collabAgentToolCall", tool: "wait", status: "interrupted", senderThreadId: ROOT, prompt: null, receiverThreadIds: [CHILD], agentsStates: {} },
+      { id: "img", type: "imageView", path: shot },
+      { id: "gen", type: "imageGeneration", status: "completed", revisedPrompt: "a red kite", result: IMAGE_BYTES, savedPath: shot, failure: null, generationId: null },
+      { id: "nap", type: "sleep", durationMs: 1200 },
     ];
     for (const item of items) for (const method of ["item/started", "item/completed"]) {
       h.backend.send({ jsonrpc: "2.0", method, params: { threadId: ROOT, turnId: TURN, item } });
     }
-    // A child's own call is still not this root's evidence.
-    h.backend.send({ jsonrpc: "2.0", method: "item/completed", params: { threadId: CHILD, turnId: TURN, item: { ...items[0], id: "child" } } });
-    await until(() => h.observations.length >= items.length, "every root call named");
-    await sleep(40);
-    assert.deepEqual(h.observations.map(({ toolId, call, result, incomplete }) => [toolId, call, result?.toolName, result?.isError, incomplete]), [
-      ["c-ok", undefined, "spawnAgent", false, true],
-      ["c-bad", undefined, "wait", true, true],
-      ["c-stop", undefined, "wait", undefined, true],
-      ["img", undefined, "imageView", undefined, true],
-    ]);
-    assert.ok(!JSON.stringify([h.observations, h.notices]).includes(SENTINEL_COMMAND), "no prompt or path crosses");
-    assert.equal(h.captureStats().openNow, 0, "identity-only calls take no pairing slot");
+    await until(() => h.observations.some(({ toolId, result }) => toolId === "nap" && result !== undefined), "every root call named");
+    const side = (id: string, phase: "call" | "result") => h.observations.find((seen) => seen.toolId === id && seen[phase] !== undefined)?.[phase];
+    assert.deepEqual(items.map(({ id }) => side(id, "result")?.isError), [false, true, undefined, undefined, false, undefined],
+      "a missing or interrupted outcome is never a success");
+    assert.ok(side("c-ok", "call")?.detail?.includes(ASSIGNMENT), "the assignment stays on the call");
+    assert.ok(side("img", "call")?.detail?.includes(shot) || side("img", "result")?.detail?.includes(shot), "the image path is kept");
+    assert.ok(!JSON.stringify(h.observations).includes(IMAGE_BYTES), "image bytes are never kept");
+    assert.ok(!JSON.stringify(h.notices).includes(ASSIGNMENT), "a notice alone still carries no payload");
+    for (const { call, result, sessionId, turnId } of h.observations) {
+      const event = call ?? result;
+      assert.ok(event !== undefined);
+      assert.equal(isReviewableToolObservation(event), false, event.toolName);
+      assert.equal(event.childAgentId, undefined);
+      assert.deepEqual([sessionId, turnId], [ROOT, TURN]);
+    }
+    assert.equal(h.captureStats().openNow, 0, "these calls take no pairing slot");
   } finally {
     tui.close();
     await h.close();
@@ -3311,6 +3532,7 @@ test("real relay: MCP completion needs a usable outcome, but start and decline d
       assert.equal(start?.incomplete, undefined, `${id}: no outcome is required on start`);
       assert.equal(end?.incomplete, incomplete, `${id}: disclose unusable outcomes`);
       assert.equal(end?.result?.isError, isError, id);
+      assert.equal(end?.result?.riskSignals.includes("approval_declined"), status === "declined", id);
       assert.deepEqual(JSON.parse(end?.result?.detail ?? "null"), { status, result, error }, id);
     }
   } finally {
@@ -3356,6 +3578,7 @@ test("real relay: dynamic tool completion needs explicit success and content, bu
       assert.equal(end?.result?.phase, "tool_result", id);
       assert.equal(end?.incomplete, incomplete, `${id}: disclose unusable outcomes`);
       assert.equal(end?.result?.isError, reported ? isError : undefined, `${id}: only an explicit success is one`);
+      assert.equal(end?.result?.riskSignals.includes("approval_declined"), status === "declined", id);
       assert.deepEqual(JSON.parse(end?.result?.detail ?? "null"), { status, success, contentItems }, id);
     }
   } finally {
@@ -3894,14 +4117,20 @@ test("real relay: opaque content and search queries are bounded before they are 
     const result = bigContent.result;
     assert.notEqual(result, null, "a result was projected");
     if (result === null) return;
-    assert.equal(result.texts.length, cap, "retained content entries are capped BEFORE storage");
+    assert.equal(result.texts.length, cap + 1, "head/tail entries plus one explicit omission marker are retained");
+    assert.equal(result.texts[0], "line 0");
+    assert.equal(result.texts.at(-1), `line ${over - 1}`);
+    assert.ok(result.texts.some((text) => text.includes("truncated: entries")), "the omitted entry range is explicit");
     assert.equal(result.omitted, over - cap, "the entries that did not fit are counted");
     assert.equal(bigContent.truncated, true, "a capped content array marks the view partial");
 
     const action = bigQueries.action;
     assert.notEqual(action, null, "an action was projected");
     if (action === null || action.kind !== "search") return;
-    assert.equal(action.queries.length, cap, "retained search queries are capped too");
+    assert.equal(action.queries.length, cap + 1, "head/tail queries plus one omission marker are retained");
+    assert.equal(action.queries[0], "q0");
+    assert.equal(action.queries.at(-1), `q${over - 1}`);
+    assert.ok(action.queries.some((query) => query.includes("truncated: entries")));
     assert.equal(bigQueries.truncated, true, "a capped query list marks the view partial");
   } finally {
     tui.close();
@@ -4085,4 +4314,355 @@ test("#1020: a failed SessionSend completion keeps its status and failure bit bu
   const unrecognized = asked[3] as { result: unknown; isError: boolean };
   assert.deepEqual(unrecognized.result, { status: "completed", result: "[peer send diagnostic withheld]" });
   assert.equal(unrecognized.isError, false);
+});
+
+/* ==================================================== native agents (#1260) */
+
+const CHILD_TURN = "turn-of-the-child";
+
+/** One collaboration, image, or sleep notice whose special read is counted like a payload read. */
+function specialNotice(
+  input: ItemNoticeInput & { readonly special?: NativeCodexTuiRelaySpecialItem | "throws" },
+): NativeCodexTuiRelayRootEdgeNotice {
+  const { special = {}, ...rest } = input;
+  const notice = itemNotice({ sourceScope: "unspecified", ...rest });
+  assert.ok(notice.kind === "item");
+  return {
+    kind: "item",
+    item: {
+      ...notice.item,
+      readSpecial: () => {
+        payloadReads += 1;
+        if (special === "throws") throw new Error("projection refused");
+        return special;
+      },
+    },
+  };
+}
+
+function spawn(threadIds: readonly string[], input: Partial<ItemNoticeInput> & { readonly spawned?: boolean } = {}): NativeCodexTuiRelayRootEdgeNotice {
+  const { spawned = true, ...rest } = input;
+  return specialNotice({
+    phase: "completed", itemType: "collabAgentToolCall", itemId: "spawn-1", ...rest,
+    special: { observation: { stage: "end", toolName: "spawnAgent", isError: false }, agents: { spawned, threadIds } },
+  });
+}
+
+function childImage(input: Partial<ItemNoticeInput> = {}): NativeCodexTuiRelayRootEdgeNotice {
+  return specialNotice({
+    itemType: "imageView", itemId: "img-1", threadId: CHILD, turnId: CHILD_TURN, ...input,
+    special: { observation: { stage: "start", toolName: "imageView", toolInput: { path: "/work/shot.png" } } },
+  });
+}
+
+test("#1260: an agent is followed only after an accepted spawn completes, and its work names the agent", () => {
+  const h = harness();
+  const before = reads();
+  h.edge(childImage());
+  assert.equal(reads() - before, 0, "an unproven agent is never read");
+  assert.equal(h.stats().discards["not-root-thread"], 1);
+
+  h.edge(spawn([CHILD], { spawned: false }));
+  h.edge(childImage());
+  assert.equal(h.stats().discards["not-root-thread"], 2, "a spawn that did not complete proves nothing");
+
+  h.edge(spawn([CHILD, ROOT], { itemId: "spawn-2" }));
+  h.edge(childImage());
+  const seen = h.observations.at(-1);
+  assert.deepEqual([seen?.sessionId, seen?.turnId, seen?.toolId, seen?.call?.childAgentId], [ROOT, TURN, "img-1", CHILD]);
+
+  const unrelated = reads();
+  h.edge(childImage({ threadId: "thread-unrelated" }));
+  assert.equal(reads() - unrelated, 0);
+  assert.equal(h.stats().discards["not-root-thread"], 3, "a proven agent admits no other thread");
+
+  h.edge(itemNotice({ itemId: "root-cmd", command: "ls" }));
+  assert.equal(h.observations.at(-1)?.call?.childAgentId, undefined, "the root's own work never names an agent");
+});
+
+test("#1260: a refused collaboration call never proves an agent", () => {
+  const h = harness();
+  const before = reads();
+  h.edge(spawn([CHILD], { threadId: "thread-unrelated" }));
+  h.edge(spawn([CHILD], { turnId: "turn-other" }));
+  h.edge(childImage());
+  assert.equal(reads() - before, 0);
+  assert.equal(h.observations.length, 0);
+});
+
+test("#1260: an agent's items pair separately from a root item with the same id", () => {
+  const h = harness();
+  h.edge(spawn([CHILD]));
+  const child = { threadId: CHILD, turnId: CHILD_TURN, itemId: "same", command: "npm test" };
+  h.edge(itemNotice({ itemId: "same", command: "ls" }));
+  h.edge(itemNotice(child));
+  h.edge(itemNotice({ ...child, phase: "completed", status: "completed", exitCode: 0, output: "child" }));
+  h.edge(itemNotice({ ...child, phase: "completed", status: "completed", exitCode: 0, output: "replay" }));
+  h.edge(itemNotice({ phase: "completed", itemId: "same", command: "ls", status: "completed", exitCode: 0, output: "root" }));
+  assert.deepEqual(h.observations.slice(1).map(({ call, result }) => [call ? "call" : "result", (call ?? result)?.childAgentId]),
+    [["call", undefined], ["call", CHILD], ["result", CHILD], ["result", undefined]]);
+  assert.equal(h.stats().discards["duplicate-item"], 1);
+  assert.equal(h.stats().openNow, 0);
+});
+
+test("#1260: an agent's shell command still needs the provider's own agent origin", () => {
+  const h = harness();
+  h.edge(spawn([CHILD]));
+  const before = reads();
+  h.edge(itemNotice({ threadId: CHILD, turnId: CHILD_TURN, command: "ls", sourceScope: "unspecified" }));
+  assert.equal(reads() - before, 0);
+  assert.equal(h.stats().discards["source-unproven"], 1);
+});
+
+/** An agent's edit and write command, each phase as one notice. */
+function childWrites(suffix = ""): NativeCodexTuiRelayRootEdgeNotice[] {
+  const child = { threadId: CHILD, turnId: CHILD_TURN };
+  const edit = { ...child, itemId: `edit${suffix}`, itemType: "fileChange" as const };
+  const touch = { ...child, itemId: `touch${suffix}`, command: "touch /work/b.txt" };
+  return [
+    itemNotice({ ...edit, status: "inProgress", changes: [{ path: "/work/a.txt", kind: "update" }] }),
+    itemNotice({ ...edit, phase: "completed", status: "completed", changes: [{ path: "/work/a.txt", kind: "update", diff: "-old\n+new" }] }),
+    itemNotice(touch),
+    itemNotice({ ...touch, phase: "completed", status: "completed", exitCode: 0, output: "" }),
+  ];
+}
+
+test("#1260: an agent's write keeps its call and result and starts no review", () => {
+  const h = harness(undefined, { project: projectObservedToolEvidence });
+  h.edge(spawn([CHILD]));
+  for (const notice of childWrites()) h.edge(notice);
+  const writes = h.observations.slice(1);
+  assert.deepEqual(writes.map(({ toolId, call, result, incomplete }) => [toolId, call?.childAgentId, result?.childAgentId, incomplete]), [
+    ["edit", CHILD, undefined, undefined], ["edit", undefined, CHILD, undefined],
+    ["touch", CHILD, undefined, undefined], ["touch", undefined, CHILD, undefined],
+  ]);
+  for (const { call, result } of writes) {
+    const event = call ?? result;
+    assert.ok(event !== undefined && !isReviewableToolObservation(event));
+  }
+  assert.ok(writes[0]?.call?.detail?.includes("/work/a.txt"));
+  assert.ok(writes[1]?.result?.detail?.includes("+new"));
+  assert.ok(writes[2]?.call?.detail?.includes("touch /work/b.txt"));
+
+  // The root's own write still counts.
+  h.edge(itemNotice({ itemId: "root-touch", command: "touch /work/c.txt" }));
+  const root = h.observations.at(-1)?.call;
+  assert.ok(root !== undefined && isReviewableToolObservation(root));
+});
+
+test("#1260: an agent's write that never finishes still names the operation", () => {
+  const h = harness(undefined, { project: projectObservedToolEvidence });
+  h.edge(spawn([CHILD]));
+  h.edge(childWrites()[2]!);
+  h.lifecycle(lifecycle("turn-terminal", { threadId: CHILD, turnId: CHILD_TURN, status: "interrupted" }));
+  const seen = h.observations.at(-1);
+  assert.deepEqual([seen?.toolId, seen?.call?.childAgentId, seen?.result], ["touch", CHILD, undefined]);
+  assert.ok(seen?.call?.detail?.includes("touch /work/b.txt"));
+  assert.equal(h.stats().discards["terminal-without-cutoff"], 1, "and its missing result is disclosed");
+});
+
+test("#1260: the review lane keeps an agent's writes in a turn and in its same-turn correction, with no write of its own", () => {
+  const h = harness(undefined, { project: projectObservedToolEvidence });
+  const state = createState();
+  beginAgentRun(state);
+  setReviewWindowCheckpointBaseline(state, { kind: "tool", cwd: "/work", capturedAt: "2026-01-01T00:00:00.000Z" });
+  const window = state.reviewWindow!;
+  const lane = new NativeReviewObservations("/work");
+  lane.openPrompt(lane.cut("UserPromptSubmit", TURN), window);
+  let noted = 0;
+  const feed = (notices: readonly NativeCodexTuiRelayRootEdgeNotice[]): void => {
+    for (const notice of notices) h.edge(notice);
+    for (const observation of h.observations.slice(noted)) lane.note(window, observation, false);
+    noted = h.observations.length;
+  };
+  /** One Stop: what it hands the reviewer, and whether anything counted as a write. */
+  const stop = (hookActive: boolean) => {
+    const cut = lane.cut("Stop", TURN, hookActive);
+    const mutation = lane.hasMutationAttempt(cut, window);
+    const release = lane.prepare(cut, window, lane.matchesStop(cut, window));
+    const exchange = window.activeExchange!.sequence;
+    const events = window.evidence.events.filter((event) => event.exchangeSequence === exchange && event.childAgentId === CHILD)
+      .map((event) => [event.phase, event.observationId]);
+    completeActiveExchange(window, { workspaceChanges: [], sideEffectChanges: [], workspacePatch: "", sideEffectPatch: "" });
+    beginAgentRun(state);
+    window.activeExchange!.baseline = window.baseline;
+    release();
+    lane.openResponse(cut, window, window.activeExchange!);
+    return { mutation, events };
+  };
+  const both = (id: string) => [["tool_call", id], ["tool_result", id]];
+
+  feed([spawn([CHILD]), ...childWrites()]);
+  assert.deepEqual(stop(false), { mutation: false, events: [...both("edit"), ...both("touch")] });
+  feed(childWrites("-fix"));
+  assert.deepEqual(stop(true), { mutation: false, events: [...both("edit-fix"), ...both("touch-fix")] },
+    "the correction's writes reach its reviewer");
+});
+
+test("#1260: a later turn follows an agent again only once a call in that turn names it", () => {
+  const h = harness();
+  h.edge(spawn([CHILD]));
+  h.lifecycle(lifecycle("turn-terminal", { threadId: ROOT, turnId: TURN, status: "completed" }));
+  h.edge(childImage());
+  assert.equal(h.stats().discards["not-root-thread"], 1, "the root's terminal ends it");
+
+  h.setFacts(snapshot({ ...BOUND, rootTurnId: "turn-2" }));
+  h.openWindow(ROOT, WINDOW + 1);
+  h.resolveWindow("turn-2", WINDOW + 1);
+  h.edge(childImage());
+  assert.equal(h.stats().discards["not-root-thread"], 2);
+  h.edge(spawn([CHILD, "thread-unrelated"], { spawned: false, phase: "started", turnId: "turn-2", itemId: "wait-1" }));
+  h.edge(childImage({ itemId: "img-2" }));
+  h.edge(childImage({ itemId: "img-3", threadId: "thread-unrelated" }));
+  assert.deepEqual([h.observations.at(-1)?.toolId, h.observations.at(-1)?.turnId], ["img-2", "turn-2"]);
+  assert.equal(h.stats().discards["not-root-thread"], 3, "naming a thread that was never spawned proves nothing");
+
+  h.setFacts(snapshot({ ...BOUND, rootTurnId: "turn-2", selection: 1 }));
+  h.edge(childImage({ itemId: "img-4" }));
+  assert.equal(h.observations.at(-1)?.toolId, "img-2", "a new selection inherits no agent");
+});
+
+test("#1260: an agent's own Stop and terminal never end the root's turn, and its open work is a gap", () => {
+  const h = harness();
+  h.edge(spawn([CHILD]));
+  const child = { threadId: CHILD, turnId: CHILD_TURN, command: "npm test" };
+  h.edge(itemNotice({ ...child, itemId: "open-child" }));
+  h.edge({ kind: "stop-hook", threadId: CHILD, turnId: CHILD_TURN });
+  assert.equal(h.stats().cutoffs, 0);
+  const delivered = h.observations.length;
+  h.edge({ kind: "stop-hook", threadId: ROOT, turnId: TURN });
+  assert.equal(h.observations.length, delivered, "an open agent item is never reported as an unattributed root item");
+  assert.equal(h.stats().discards["open-at-cutoff"], 1);
+
+  h.lifecycle(lifecycle("turn-terminal", { threadId: CHILD, turnId: CHILD_TURN, status: "completed" }));
+  h.edge(itemNotice({ ...child, itemId: "late-child" }));
+  h.edge(childImage());
+  assert.equal(h.observations.length, delivered, "an ended agent turn admits nothing");
+  h.edge(childImage({ turnId: "child-turn-2", itemId: "img-2" }));
+  h.edge(itemNotice({ itemId: "root-after", command: "ls" }));
+  assert.deepEqual(h.observations.slice(delivered).map(({ toolId }) => toolId), ["img-2", "root-after"]);
+
+  h.edge({ kind: "terminal-unproven", threadId: CHILD });
+  h.edge(childImage({ turnId: "child-turn-2", itemId: "img-3" }));
+  h.edge(itemNotice({ itemId: "root-still", command: "ls" }));
+  assert.equal(h.observations.at(-1)?.toolId, "root-still", "an unreadable agent terminal stops only that agent");
+  assert.ok(!h.observations.some(({ toolId }) => toolId === "img-3"));
+});
+
+test("#1260: a busy agent retains 242 settled pairs without exhausting the root's windows", () => {
+  const h = harness();
+  h.edge(spawn([CHILD]));
+  const child = { threadId: CHILD, turnId: CHILD_TURN, command: "ls" };
+  const count = 242;
+  for (let index = 0; index < count; index += 1) {
+    h.edge(itemNotice({ ...child, itemId: `c-${index}` }));
+    h.edge(itemNotice({ ...child, itemId: `c-${index}`, phase: "completed", status: "completed", exitCode: 0, output: "" }));
+  }
+  const childEdges = h.observations.filter(({ toolId }) => /^c-\d+$/.test(toolId));
+  assert.equal(childEdges.length, count * 2, "every child call and result is retained");
+  assert.equal(h.stats().discards["history-full"], undefined, "child settled history is not a capture fence");
+
+  // The oldest child id remains a replay fence too, before payload access.
+  const before = reads();
+  const published = h.observations.length;
+  h.edge(itemNotice({ ...child, itemId: "c-0" }));
+  h.edge(itemNotice({ ...child, itemId: "c-0", phase: "completed", status: "completed", exitCode: 0, output: SENTINEL_OUTPUT }));
+  assert.equal(h.observations.length, published);
+  assert.equal(reads() - before, 0, "the child replay is refused before either payload is read");
+  assert.ok((h.stats().discards["duplicate-item"] ?? 0) >= 1);
+
+  // The independent open-item boundary is unchanged.
+  for (let index = 0; index <= NATIVE_CODEX_ROOT_EVIDENCE_MAX_OPEN_ITEMS; index += 1) h.edge(itemNotice({ ...child, itemId: `o-${index}` }));
+  assert.ok((h.stats().discards["open-items-overflow"] ?? 0) > 0);
+  h.edge(itemNotice({ itemId: "root-cmd", command: "ls" }));
+  h.edge(itemNotice({ itemId: "root-cmd", phase: "completed", command: "ls", status: "completed", exitCode: 0, output: "" }));
+  assert.deepEqual([h.observations.at(-1)?.toolId, h.observations.at(-1)?.result?.childAgentId], ["root-cmd", undefined]);
+});
+
+test("#1260: special details are redacted, never read as a write, and fall back to name and outcome", () => {
+  const h = harness(undefined, { project: projectObservedToolEvidence });
+  const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+  const collab = { itemType: "collabAgentToolCall" as const };
+  h.edge(specialNotice({ ...collab, itemId: "w", special: { observation: {
+    stage: "start", toolName: "write", toolInput: { path: "/work/a.txt", prompt: `use ${secret}` },
+  } } }));
+  const call = h.observations[0]?.call;
+  assert.ok(call !== undefined && !isReviewableToolObservation(call));
+  assert.deepEqual(call.candidatePaths, []);
+  assert.ok(!JSON.stringify(call).includes(secret));
+
+  h.edge(specialNotice({ ...collab, itemId: "x", phase: "completed", special: "throws" }));
+  h.edge(specialNotice({ ...collab, itemId: "y", special: {} }));
+  h.edge(specialNotice({ ...collab, itemId: "y", phase: "completed", special: {} }));
+  assert.deepEqual(h.observations.slice(1).map(({ toolId, result, incomplete }) => [toolId, result?.isError, incomplete]),
+    [["x", undefined, true], ["y", undefined, true]]);
+  assert.equal(h.stats().discards["projector-error"], 1);
+});
+
+test("#1260: a special result keeps its own risk signals beside the unclassified marker", () => {
+  const h = harness(undefined, { project: (input) => {
+    const { event, incomplete } = projectObservedToolEvidence(input);
+    return { event: { ...event, riskSignals: [...event.riskSignals, "approval_declined"] }, incomplete };
+  } });
+  const collab = { itemType: "collabAgentToolCall" as const, phase: "completed" as const };
+  h.edge(specialNotice({ ...collab, itemId: "plain", special: { observation: { stage: "end", toolName: "wait", isError: true } } }));
+  h.edge(specialNotice({ ...collab, itemId: "extension", special: { observation: { stage: "end", toolName: "wait", extensionTool: true } } }));
+  assert.deepEqual(h.observations.map(({ result }) => result?.riskSignals), [
+    ["tool_result_error", "approval_declined"],
+    ["approval_declined", "codex_extension_tool_effects_unclassified"],
+  ]);
+});
+
+test("#1260: a special call in an unconfirmed turn is disclosed without being read", () => {
+  const h = harness(snapshot(CANDIDATE));
+  h.openWindow();
+  const before = reads();
+  h.edge(spawn([CHILD], { token: WINDOW }));
+  assert.equal(reads() - before, 0);
+  assert.equal(h.stats().discards["authority-unproven"], 1);
+});
+
+test("#1260 real relay: a spawned agent's image view during the root's sleep is the agent's, and other threads stay out", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const send = (method: string, threadId: string, turnId: string, item: Record<string, unknown>): void =>
+      h.backend.send({ jsonrpc: "2.0", method, params: { threadId, turnId, item } });
+    const both = (threadId: string, turnId: string, item: Record<string, unknown>): void => {
+      send("item/started", threadId, turnId, item);
+      send("item/completed", threadId, turnId, item);
+    };
+    const spawnItem = { id: "spawn", type: "collabAgentToolCall", tool: "spawnAgent", senderThreadId: ROOT, prompt: ASSIGNMENT, agentsStates: {} };
+    // A collaboration call sent by another thread proves nothing here.
+    send("item/completed", ROOT, TURN, { ...spawnItem, id: "forged", senderThreadId: "thread-unrelated", status: "completed", receiverThreadIds: ["thread-other"] });
+    // Neither does a spawn the provider reports as failed.
+    send("item/completed", ROOT, TURN, { ...spawnItem, id: "failed", status: "failed", receiverThreadIds: ["thread-failed"] });
+    send("item/started", ROOT, TURN, { ...spawnItem, status: "inProgress", receiverThreadIds: [] });
+    send("item/completed", ROOT, TURN, { ...spawnItem, status: "completed", receiverThreadIds: [CHILD] });
+    const nap = { id: "nap", type: "sleep", durationMs: 1500 };
+    send("item/started", ROOT, TURN, nap);
+    both(CHILD, CHILD_TURN, { id: "child-img", type: "imageView", path: "/work/shot.png" });
+    both("thread-unrelated", CHILD_TURN, { id: "other-img", type: "imageView", path: `/private/${SENTINEL_COMMAND}` });
+    both("thread-other", CHILD_TURN, { id: "forged-img", type: "imageView", path: `/private/${SENTINEL_COMMAND}` });
+    both("thread-failed", CHILD_TURN, { id: "failed-img", type: "imageView", path: `/private/${SENTINEL_COMMAND}` });
+    send("item/completed", ROOT, TURN, nap);
+    await until(() => h.observations.some(({ toolId, result }) => toolId === "nap" && result !== undefined), "the root's sleep completes");
+    assert.deepEqual(h.observations.filter(({ toolId }) => toolId !== "forged" && toolId !== "failed").map(({ sessionId, turnId, toolId, call, result }) =>
+      [sessionId, turnId, toolId, call ? "call" : "result", (call ?? result)?.childAgentId]), [
+      [ROOT, TURN, "spawn", "call", undefined],
+      [ROOT, TURN, "spawn", "result", undefined],
+      [ROOT, TURN, "nap", "call", undefined],
+      [ROOT, TURN, "child-img", "call", CHILD],
+      [ROOT, TURN, "child-img", "result", CHILD],
+      [ROOT, TURN, "nap", "result", undefined],
+    ]);
+    assert.ok(JSON.stringify(h.observations.filter(({ toolId }) => toolId === "child-img")).includes("/work/shot.png"));
+    assert.ok(!JSON.stringify([h.observations, h.notices]).includes(SENTINEL_COMMAND));
+    assert.equal(h.captureStats().discards["not-root-thread"], 6);
+  } finally {
+    tui.close();
+    await h.close();
+  }
 });

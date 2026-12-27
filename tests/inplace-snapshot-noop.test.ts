@@ -5,10 +5,11 @@ import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import * as capture from "../src/capture";
 import { normalizeConfig, resolvedExecutorPool } from "../src/config";
-import { MAX_OBSERVED_TOOL_EVENTS, type PersistedEvidenceState } from "../src/evidence";
+import { readReviewerEvidence } from "./reviewer-evidence";
 import { runInplaceLifecycle, type InPlaceLifecycleInput } from "../src/execution/inplace-worker";
 import { buildInPlaceCompletionLines, inPlaceReviewDisposition } from "../src/execution/inplace-task-lifecycle";
-import { OBSERVED_TOOL_EVIDENCE_FILE } from "../src/execution/observed-evidence";
+import { readObservedToolEvidence } from "../src/execution/observed-evidence";
+const MAX_OBSERVED_TOOL_EVENTS = 200; // Former retention boundary, not a production limit.
 import type { ExecutorAdapter, ExecutorLiveControl, ExecutorRequest } from "../src/execution/types";
 
 const script = "#!/bin/sh\nprintf 'retained no-op SCRIPT content'\n";
@@ -78,7 +79,7 @@ async function fixture(t: TestContext, mode: "snapshot" | "tool" | "fallback" = 
     unavailableObservations() { unavailable = true; },
     setAction(next: typeof action) { action = next; },
     async prompts() { return (await readFile(prompts, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string); },
-    async evidence() { return JSON.parse(await readFile(join(artifactDir, OBSERVED_TOOL_EVIDENCE_FILE), "utf8")) as PersistedEvidenceState; },
+    async evidence() { return readObservedToolEvidence(artifactDir); },
   };
 }
 
@@ -207,7 +208,8 @@ for (const mode of ["tool", "fallback"] as const) {
     assert.equal(prompts.length, 1);
     assert.ok(prompts[0]!.includes(script.trim()), "actual SCRIPT content reaches reviewer stdin");
     for (const file of ["evidence.json", "evidence.md"]) {
-      const body = await readFile(join(result.reviewCycles[0]!.reviewOutput.invocationDir!, file), "utf8");
+      const invocation = result.reviewCycles[0]!.reviewOutput.invocationDir!;
+      const body = file === "evidence.json" ? JSON.stringify(readReviewerEvidence(invocation)) : await readFile(join(invocation, file), "utf8");
       assert.ok(body.includes("retained no-op SCRIPT content"));
       assert.ok(!body.includes("independent REPORT writer"));
     }
@@ -860,8 +862,8 @@ test("#759 truncated tool capture keeps the cautionary pass-response wording", a
   f.setAction(async (request, turn) => {
     if (turn === 1) {
       await f.observedWrite(request, "reviewed SCRIPT\n");
-      // Fill the bounded ledger before review so the evidence is truncated.
-      for (let i = 0; i <= MAX_OBSERVED_TOOL_EVENTS; i++) await request.onToolObservation?.({ stage: "end", toolName: "read", toolInput: { path: "SCRIPT" }, result: "x" });
+      // An oversized identity cannot be kept as a complete path.
+      await request.onToolObservation?.({ stage: "start", toolName: "read", toolInput: { path: "x".repeat(100_000) } });
     }
   });
   const result = await runInplaceLifecycle(f.input);

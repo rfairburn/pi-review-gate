@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { SessionStateStore } from "../session-state";
+import { applyNativeReviewIntakeDeltas } from "./native-review-observations";
 import { createSessionHostStateDirectoryAsync, sessionHostStateDir } from "./roster-store";
 
 export interface NativeReviewRecovery {
@@ -47,7 +48,8 @@ export async function acquireReviewStore(recovery: NativeReviewRecovery, backend
   try {
     await reviewDirectory(root, true);
     await reviewDirectory(agentDir, false);
-    const store = new SessionStateStore({ sessionFile: join(agentDir, "primary"), sessionId, cwd });
+    const store = new SessionStateStore({ sessionFile: join(agentDir, "primary"), sessionId, cwd }, undefined,
+      applyNativeReviewIntakeDeltas);
     const stat = await lstat(store.path).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
       return undefined;

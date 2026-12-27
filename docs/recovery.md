@@ -141,6 +141,15 @@ An unavailable checkpoint does not erase pending findings. The
 [review evidence failure policy](#review-evidence-failure-and-fallback) applies
 only after the review state and its conversation and workspace match.
 
+Hosted Claude Code and Codex sessions append tool observations to their
+current checkpoint instead of rewriting the full history for each call.
+Recovery verifies the checkpoint and the ordered records that follow it.
+If an interruption left the last append unfinished, recovery keeps the
+verified prefix, reports a gap in tool evidence and requires a full save
+before appending again. A damaged complete record still blocks recovery.
+The next full save folds the observations into the checkpoint. Pi session
+sidecars do not use this append format.
+
 Restored review windows reconcile to the current reviewer configuration. The
 persisted sidecar records which review settings produced it; when those settings
 changed before the reload, the window continues with the currently configured

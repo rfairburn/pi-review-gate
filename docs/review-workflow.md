@@ -419,39 +419,24 @@ the host's answer. Then:
 **Review evidence.** The reviewer sees the user's prompt, the provider's final
 answer, and the evidence the host could establish. The staged Claude Code
 review hooks and the owned Codex relay can supply bounded, redacted observations
-from the exact root scope. Missing events or phases do not prove nothing ran.
-On a Claude Code row, every root tool call the hooks observe in the window is
-named in the bundle's tool event digest by its exact tool name, call id, and
-observed outcome (success, failure, or not reported). An interrupted or
-still-running background shell command has not reported its outcome. Inputs and results are retained only for
-Claude's built-in shell, file, search, and web tools and for this host's own
-managed MCP tools (the `Subtasks*` tools, `SessionSpawn`, and `SessionHosts`).
-A managed call keeps its handles, mode flags, and the caller's own
-instructions, and from a successful result only a status summary: the outcome
-line, task states, and group, landing, and conflict-gate status. A failed
-managed call, whether reported as a hook failure or by the MCP result's error
-flag, still keeps its bounded input, but its result keeps only the name, call
-id, and failure outcome, because diagnostic text can carry executor or
-transport detail. `SessionHosts` keeps host
-ids and kinds from its structured result, never saved labels. Subtask
-transcripts, worker output, and review bundles are never copied. A managed call is always recorded as partial
-evidence and does not by itself identify a workspace write, so it never
-qualifies a turn for review on its own. Third-party MCP tools,
-other unsupported tools such as `ToolSearch`, `Skill`, and agent tools, and any
-payload the hooks could not retain are marked "payload not captured". On a
-Codex row, collaboration, image, and sleep calls, and a completed call whose
-result could not be read, are marked the same way (a declined call with an
-unreadable result is only noted as a gap): only the tool name, call id,
-and outcome are kept, never a collaboration prompt or an agent's data. The
-bundle lists those calls and tells the reviewer that a named but uncaptured
-call is a claim to corroborate from durable state it is shown, not missing
-work. An uncaptured call is recorded by its outcome only, never as a start, so a
-late result that may belong to the previous exchange is withheld from a
-correction rather than attributed to it. Uncaptured names share the existing
-event limit but never displace captured inputs and results; when the limit is
-reached, the oldest uncaptured names are omitted first, including names an
-earlier exchange retained, and the bundle says so. A
-message typed into a busy Claude Code turn, or into the continuation after a
+from the bound conversation. Missing events or phases do not prove nothing ran.
+A native Claude Code or Codex child can have its own tool observations. When
+the provider establishes that relationship, the child’s calls carry a separate
+identity. The parent’s assignment, the launch, and the returned result are
+different evidence: a successful launch says nothing about whether the child
+completed its task. A Review Gate subtask that received its own review is not
+reviewed again by replaying its internal calls. For example, the hosted Claude
+Code hook retains the assignment and handles for a managed `SubtasksStart`
+call and a status summary, not a second copy of the worker transcript. It
+withholds managed failure diagnostics that could contain worker data.
+
+A tool result reports success, failure, a declined approval, or “not reported”.
+An interrupted or still-running shell command has no confirmed final outcome. If the host can
+establish only the tool name, call ID and outcome, the record says “payload
+not captured”. It is a claim to corroborate from other evidence, not proof of
+missing work. A result that might belong to the previous exchange cannot
+supply a missing start for the next one. A message typed into a busy Claude
+Code turn, or into the continuation after a
 `needs_changes` correction, re-submits that turn's own prompt identity; it
 joins the open review window instead of discarding the turn's observations.
 
@@ -602,8 +587,9 @@ the model-facing verdict or feedback.
 On Claude Code, also type a follow-up message while a tool-using turn is still
 running and verify that the reviewed bundle keeps the turn's calls from before
 and after it. In an orchestrating row, verify that a `SubtasksMarkClean` call
-and its status summary appear in the bundle, and that a third-party MCP call is
-named with its outcome and no payload.
+and its status summary appear in the bundle. Check that a third-party MCP
+call with available arguments and a result retains safe details and reports
+any omissions.
 Verify observable review and provider settlement before disposing of the staged
 workspace; do not publish raw tool output, session histories, or credentials as
 acceptance evidence.
@@ -625,6 +611,40 @@ observations, targeted candidate capture, and reviewer read-only inspection
 remain available. It is not a sandbox or a prohibition on reading files. The
 [Evidence methods menu](settings.md#evidence-methods) owns staging and apply
 timing.
+
+### Inspecting tool history
+
+Both methods use the same history. Start with `REVIEW.md` and the numbered
+invocation’s `evidence.md` for the latest activity. The overview selects recent
+events, failures and write operations. Its length is not a retention limit.
+Successful Pi reads and searches are recorded too. Recording discovery,
+collaboration, image or sleep operations does not classify them as writes.
+
+For a particular pass, read `toolSegmentCount` from its `evidence.json`. Use
+that many entries from the start of `toolHistory.segments` in the bundle's
+`manifest.json`. Each entry gives a bundle-relative index path and the first
+and last event numbers in that segment. Later passes add segments without
+rewriting earlier ones. In a `tool-events.json` index:
+
+- Search by tool name, path, `observationId`, `childAgentId` or outcome.
+  Read a page by line range: each event occupies one line starting at line 2.
+- Look up a sequence number and follow `relatedSequence` to its matching
+  call or result when the provider supplied a usable ID. Read `detail`,
+  `summary` when `detailIsSummary` is true, or the bundle-relative
+  `detailPath` for a large payload. A preview is not the full result. If a
+  question captured a call before it finished, search the newer indexes for
+  its number in `relatedSequence`; the earlier index does not change.
+- For example, find the failed check in the earlier pass, inspect the end of
+  its log, then look up the rerun in the new segment. For file versions, use
+  that pass’s `artifacts/index.json`; each `artifactPath` is relative to its
+  invocation or exchange. Identical bytes share one file within the bundle.
+
+There is no 200-event cutoff. Input and result details are individually
+bounded. Oversized text keeps the beginning and end and identifies the omitted
+range. An unavailable field or an unsafe file identity cannot be reconstructed.
+Known secrets are redacted. Image evidence can include paths, requests and
+result or failure details, but not image bytes. A path is not a historical
+copy of the image. Private peer messages are not tool evidence.
 
 Tool-only review follows supported observed calls, their retained
 content/results, and associated task context rather than treating every
@@ -1264,8 +1284,8 @@ baseline.
 
 ## Retained bundle layout
 
-Retained review bundles include `REVIEW.md`, `manifest.json`, `request.md`, a
-`current/` cumulative view, immutable `exchanges/<sequence>/` evidence, numbered
+Retained review bundles include `REVIEW.md`, `manifest.json` with paths to the
+current invocation, immutable `exchanges/<sequence>/` evidence, numbered
 `reviews/<sequence>/` and `questions/<sequence>/` invocations, `sessions.json`,
 per-pass `review-telemetry.json`, and captured before/after artifacts. Reviewer
 outputs remain isolated under each invocation's `reviewers/<id>/` directory. A

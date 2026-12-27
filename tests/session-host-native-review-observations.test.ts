@@ -5,8 +5,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { MAX_OBSERVED_TOOL_EVENTS, projectObservedToolEvidence } from "../src/evidence";
-import { NativeReviewObservations, type NativeReviewToolObservation } from "../src/session-host/native-review-observations";
+import { projectObservedToolEvidence } from "../src/evidence";
+import { MAX_UNCLAIMED_TOOL_IDS, NativeReviewObservations, type NativeReviewToolObservation } from "../src/session-host/native-review-observations";
 import { beginAgentRun, completeActiveExchange, createState, setReviewWindowCheckpointBaseline, type ReviewWindow } from "../src/state";
 
 const CWD = "/workspace";
@@ -35,9 +35,9 @@ class Host {
     this.observations.restore(this.window, JSON.parse(saved));
   }
 
-  prompt(turn: string, rolling = true): void {
+  prompt(turn: string): void {
     const cut = this.observations.cut("UserPromptSubmit", turn);
-    this.observations.openPrompt(cut, this.window, rolling);
+    this.observations.openPrompt(cut, this.window);
   }
 
   note(observation: NativeReviewToolObservation, unclaimed = false): void {
@@ -213,17 +213,118 @@ test("#1217: a prompt still arming leaves its fence and its loss, never a pendin
   assert.match(notes.join("\n"), /unmatched or closed boundary/);
 });
 
-test("#1217: full pending evidence round trips and stays bounded", () => {
+/** The same call as a native child agent reports it. */
+function byChild(childAgentId: string, observation: NativeReviewToolObservation): NativeReviewToolObservation {
+  const { call: start, result: end } = observation;
+  return { ...observation, ...(start ? { call: { ...start, childAgentId } } : {}), ...(end ? { result: { ...end, childAgentId } } : {}) };
+}
+
+const pairs = (count: number, prefix: string, exchange: number) => Array.from({ length: count },
+  (_, index) => [call(`${prefix}${index}`, exchange), result(`${prefix}${index}`, exchange)]).flat();
+
+test("#1260: every admitted operation is retained across turns, exchanges and restarts", () => {
   const host = new Host();
   host.prompt("a");
-  for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS / 4; index += 1) host.note(write("a", `a${index}`));
+  for (let index = 0; index < 130; index += 1) host.note(write("a", `a${index}`));
+  // An interrupted turn seals its batch; the next one adds to the same exchange.
   host.prompt("b");
-  for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS / 4; index += 1) host.note(write("b", `b${index}`));
+  for (let index = 0; index < 130; index += 1) host.note(write("b", `b${index}`));
   host.restart();
-  host.note(write("b", "extra"));
-  const { events, notes } = host.stop("b", "complete");
-  assert.equal(events.length, MAX_OBSERVED_TOOL_EVENTS);
-  assert.match(notes.join("\n"), /observation limit was reached/);
+  host.note(write("b", "a0"));
+  const cancelled = host.stop("b", "retry");
+  const first = [...pairs(130, "a", 1), ...pairs(130, "b", 1), call("a0", 1), result("a0", 1)];
+  assert.deepEqual(cancelled.events, first);
+  assert.equal(host.window.evidence.events.length, 0, "a cancelled review gives the whole batch back");
+  host.restart();
+  assert.deepEqual(host.stop("b", "complete").events, first, "a retry reviews the same batch once");
+
+  // The response exchange adds to the history and replays nothing from it.
+  for (let index = 0; index < 130; index += 1) host.note(write("b", `b${index}`));
+  for (let index = 0; index < 130; index += 1) host.note(write("b", `c${index}`));
+  host.restart();
+  const response = host.stop("b", "complete", true);
+  assert.deepEqual(response.events, [...first, ...pairs(130, "c", 2)]);
+  assert.deepEqual(host.window.exchanges.map((exchange) => exchange.evidenceEvents.length), [first.length, 260]);
+  assert.deepEqual(host.window.evidence.events.map((event) => event.sequence), response.events.map((_, index) => index + 1));
+  assert.equal(host.window.evidence.toolObservationsTruncated, false);
+  assert.doesNotMatch(response.notes.join("\n"), /limit was reached|were omitted/);
+});
+
+test("#1260: one owned turn has no history limit and still refuses every replay", () => {
+  const host = new Host();
+  const count = 4200;
+  host.prompt("a");
+  for (let index = 0; index < count; index += 1) host.note(write("a", `r${index}`));
+  host.restart();
+  for (let index = 0; index < count; index += 1) host.note(write("a", `r${index}`));
+  assert.deepEqual(host.stop("a", "complete").events, pairs(count, "r", 1));
+  for (let index = 0; index < count; index += 1) host.note(write("a", `r${index}`));
+  host.note(write("a", "correction"));
+  const response = host.stop("a", "complete", true);
+  assert.equal(response.events.length, 2 * count + 2);
+  assert.deepEqual(response.events.slice(-2), [call("correction", 2), result("correction", 2)]);
+});
+
+test("#1260: a revoked Stop drops only its own tail of a long batch", () => {
+  const host = new Host();
+  host.prompt("a");
+  for (let index = 0; index < 130; index += 1) host.note(write("a", `a${index}`));
+  host.stop("a", "retry");
+  host.prompt("b");
+  for (let index = 0; index < 130; index += 1) host.note(write("b", `b${index}`));
+  host.stop("b", "revoked");
+  host.prompt("c");
+  assert.deepEqual(host.stop("c", "complete").events, pairs(130, "a", 1));
+});
+
+test("#1260: every identity seen while a prompt arms stays fenced", () => {
+  const host = new Host();
+  const cut = host.observations.cut("UserPromptSubmit", "a");
+  for (let index = 0; index < 250; index += 1) host.note(write("a", `early${index}`, "call"));
+  host.observations.openPrompt(cut, host.window);
+  for (let index = 0; index < 250; index += 1) host.note(write("a", `early${index}`));
+  host.note(write("a", "own"));
+  const { events, notes } = host.stop("a", "complete");
+  assert.deepEqual(events, [call("own", 1), result("own", 1)]);
+  assert.match(notes.join("\n"), /unmatched or closed boundary/);
+});
+
+test("#1260: one call ID used by the root and two children stays three operations", () => {
+  const host = new Host();
+  const owners = () => host.window.evidence.events.map((event) => [event.phase, event.childAgentId, event.exchangeSequence]);
+  host.prompt("a");
+  host.note(write("a", "same", "call"));
+  host.note(byChild("child-1", write("a", "same", "call")));
+  host.note(byChild("child-2", write("a", "same")));
+  host.restart();
+  // Each result completes its own owner's call; a repeat of either edge is a replay.
+  host.note(byChild("child-1", write("a", "same", "result")));
+  host.note(byChild("child-2", write("a", "same")));
+  host.note(byChild("child-1", write("a", "same", "call")));
+  const first = host.stop("a", "complete");
+  const expected = [["tool_call", undefined, 1], ["tool_call", "child-1", 1], ["tool_call", "child-2", 1],
+    ["tool_result", "child-2", 1], ["tool_result", "child-1", 1]];
+  assert.deepEqual(owners(), expected);
+  assert.match(first.notes.join("\n"), /lacked a matching call or result/, "a child's result does not complete the root call");
+
+  // The fences survive into the response, and the root's late result stays out of it.
+  host.restart();
+  host.note(byChild("child-1", write("a", "same")));
+  host.note(write("a", "same", "result"));
+  host.note(byChild("child-3", write("a", "same")));
+  host.stop("a", "complete", true);
+  assert.deepEqual(owners(), [...expected, ["tool_call", "child-3", 2], ["tool_result", "child-3", 2]]);
+});
+
+test("#1260: edges that disagree about their child are disclosed, not admitted", () => {
+  const host = new Host();
+  host.prompt("a");
+  const root = write("a", "w");
+  host.note({ ...root, call: byChild("child-1", root).call });
+  host.note(byChild("child\n1", root));
+  const { events, notes } = host.stop("a", "complete");
+  assert.deepEqual(events, []);
+  assert.match(notes.join("\n"), /unmatched or closed boundary/);
 });
 
 // ---------------------------------------------------------------------------
@@ -296,8 +397,9 @@ test("#1217: invalid saved data throws and leaves the current evidence alone", (
     ["an unsafe tool id", open, (s) => { s.interval.tools[0].id = "x".repeat(257); }],
     ["a repeated tool id", open, (s) => { s.interval.tools.push(s.interval.tools[0]); }],
     ["a repeated early id", open, (s) => { s.earlyTools.push(s.earlyTools[0]); }],
-    ["too many early ids", open, (s) => { s.earlyTools = Array.from({ length: MAX_OBSERVED_TOOL_EVENTS + 1 }, (_, i) => ({ turnId: "z", toolId: `${i}` })); }],
-    ["too many tool ids", open, (s) => { s.interval.tools = Array.from({ length: 4097 }, (_, i) => ({ id: `${i}`, phases: 0 })); }],
+    ["too many early ids", open, (s) => { s.earlyTools = Array.from({ length: MAX_UNCLAIMED_TOOL_IDS + 1 }, (_, i) => ({ turnId: "z", toolId: `${i}` })); }],
+    ["a retired retention mode of another type", open, (s) => { s.interval.rollingPayload = 1; }],
+    ["a child tool id with no call id", open, (s) => { s.interval.tools[0].id = "child-1\0"; }],
     ["an unknown phase", open, (s) => { s.interval.tools[0].phases = 4; }],
     ["a mutation with no call", open, (s) => { s.interval.tools[0].phases = 2; }],
     ["a no-op proof with no result", open, (s) => { s.interval.tools[0].unchanged = true; }],
@@ -307,7 +409,6 @@ test("#1217: invalid saved data throws and leaves the current evidence alone", (
     ["an unknown fragment phase", open, (s) => { s.interval.staged[0].phase = "tool_guess"; }],
     ["an oversized fragment", open, (s) => { s.interval.staged[0].summary = "x".repeat(2000); }],
     ["a fragment without paths", open, (s) => { delete s.sealed.staged[0].candidatePaths; }],
-    ["too many fragments together", open, (s) => { s.sealed.staged = Array(MAX_OBSERVED_TOOL_EVENTS).fill(s.sealed.staged[0]); }],
     ["a sparse list", open, (s) => { s.sealed.staged = Array(3); }],
     ["missing owed facts", open, (s) => { delete s.sealed.owed; }],
     ["an interrupted response with no interruption", open, (s) => { s.sealed.interrupted = false; s.sealed.interruptedResponse = true; }],
@@ -328,4 +429,18 @@ test("#1217: invalid saved data throws and leaves the current evidence alone", (
   const ended = structuredClone(open.window);
   ended.activeExchange = undefined;
   assert.throws(() => new NativeReviewObservations(CWD).restore(ended, open.observations.snapshot(open.window)), /invalid/);
+});
+
+test("#1260: evidence saved under the retired event limit restores with its disclosed loss", () => {
+  for (const rollingPayload of [true, false]) {
+    const host = openHost();
+    const saved = host.observations.snapshot(host.window) as any;
+    Object.assign(saved.interval, { rollingPayload, overflow: true });
+    host.observations.restore(host.window, saved);
+    for (let index = 0; index < 130; index += 1) host.note(write("b", `n${index}`));
+    const { events, facts, notes } = host.stop("b", "complete");
+    assert.deepEqual(events, [call("w1", 1), result("w1", 1), call("w2", 1), ...pairs(130, "n", 1)]);
+    assert.equal(facts.risk, true);
+    assert.match(notes.join("\n"), /observation limit was reached/);
+  }
 });

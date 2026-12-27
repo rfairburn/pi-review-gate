@@ -1823,7 +1823,7 @@ export class PiRpc {
           toolName: event.toolName,
           ...(isRecord(event.args) ? { toolInput: event.args } : {}),
           result: event.result,
-          isError: event.isError === true,
+          ...(typeof event.isError === "boolean" ? { isError: event.isError } : {}),
           ...(typeof event.toolCallId === "string" ? { observationId: event.toolCallId } : {}),
         });
       } else if (event.type === "tool_execution_start" && typeof event.toolName === "string") {

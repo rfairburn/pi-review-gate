@@ -10,7 +10,7 @@ import {
 } from "../src/execution/tool-catalog";
 import { EVIDENCE_COMMAND_TOOL_NAMES } from "../src/execution/evidence/types";
 import { PiJsonlActivityExtractor } from "../src/execution/progress";
-import { extractCandidatePaths, shouldRecordToolCallEvidence } from "../src/evidence";
+import { extractCandidatePaths } from "../src/evidence";
 import { createState } from "../src/state";
 
 /**
@@ -286,7 +286,6 @@ test("powershell command evidence receives the same extraction as bash", () => {
   assert.ok(powershellResult.riskSignals.includes("shell_redirection"));
   assert.ok(powershellResult.riskSignals.includes("tee_write"));
   assert.deepEqual(extractCandidatePaths("powershell", { command: "Remove-Item /tmp/a" }).paths, [{ path: "/tmp/a", source: "powershell:command" }]);
-  assert.equal(shouldRecordToolCallEvidence("powershell"), true);
   assert.equal(EVIDENCE_COMMAND_TOOL_NAMES.has("powershell"), true);
 });
 

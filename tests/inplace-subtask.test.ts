@@ -12,6 +12,7 @@ import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
+import { readObservedToolEvidence } from "../src/execution/observed-evidence";
 import { promisify } from "node:util";
 import { BackgroundExecutionController } from "../src/execution/background-controller";
 import {
@@ -698,10 +699,7 @@ test("external tool observations survive a stopped turn and reach the continuati
     assert.equal(continued.changedSinceLaunch.length, 0);
     assert.deepEqual(continued.observedExternalPaths, [externalPath]);
     assert.equal(await readFile(externalPath, "utf8"), "written before the turn stopped\n");
-    const persistedEvidence = JSON.parse(await readFile(join(artifactDir, "observed-tool-evidence.json"), "utf8")) as {
-      events: unknown[];
-      candidates: Array<{ externalSideEffect?: boolean; absolutePath?: string }>;
-    };
+    const persistedEvidence = await readObservedToolEvidence(artifactDir);
     assert.equal(persistedEvidence.events.length, 2);
     assert.equal(persistedEvidence.candidates[0]?.externalSideEffect, true);
     const reviewerPrompt = await readFile(reviewPromptFile, "utf8");

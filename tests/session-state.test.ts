@@ -11,6 +11,7 @@ import { materializeReviewConfig, normalizeConfig, unresolvedReviewerSelectionsF
 import { queueModelDelivery } from "../src/durable-delivery";
 import {
   createEvidenceState,
+  type EvidenceEvent,
   EVIDENCE_TEXT_TRUNCATION_MARKER,
   MAX_OBSERVABILITY_NOTES,
   recordToolEventObservability,
@@ -1960,5 +1961,138 @@ test("a malformed correction budget or observation revision fails closed and pre
       await assert.rejects(store.restore(root), SessionStateInvalidStateError, `${target}: ${String(value)}`);
       assert.equal(await readFile(store.path, "utf8"), text);
     }
+  }
+}));
+
+function evidenceEventSnapshotFixture(root: string) {
+  const state = openToolWindow(root);
+  const window = state.reviewWindow!;
+  const makeEvent = (sequence: number, detail: string, exchangeSequence = 1): EvidenceEvent => ({
+    sequence,
+    exchangeSequence,
+    phase: "tool_result",
+    toolName: "bash",
+    summary: `result-${sequence}`,
+    detail,
+    candidatePaths: [`path-${sequence}.txt`],
+    riskSignals: [`risk-${sequence}`],
+    isError: false,
+  });
+  const copy = (event: EvidenceEvent): EvidenceEvent => ({
+    ...event,
+    candidatePaths: [...event.candidatePaths],
+    riskSignals: [...event.riskSignals],
+  });
+  const current = makeEvent(1, "current-event-payload");
+  const historical = { ...current, detail: "historical-event-payload" };
+  const evicted = makeEvent(2, "evicted-event-payload", 2);
+  const exchange = (sequence: number, evidenceEvents: EvidenceEvent[]) => ({
+    sequence,
+    startedAt: "2026-08-20T00:00:00.000Z",
+    endedAt: "2026-08-20T00:01:00.000Z",
+    workspaceChanges: [],
+    sideEffectChanges: [],
+    workspacePatch: "",
+    sideEffectPatch: "",
+    evidenceEvents,
+    assistantSummaries: [],
+    userRequests: [],
+  });
+  window.activeExchange = undefined;
+  window.evidence.events = [current];
+  window.evidence.nextSequence = 3;
+  window.exchanges = [
+    exchange(1, [copy(historical)]),
+    exchange(2, [copy(current), copy(evicted)]),
+    exchange(3, [copy(current)]),
+  ];
+  window.nextExchangeSequence = 4;
+  return { state, current, historical, evicted };
+}
+
+test("session state retains equal exchange event payloads once and preserves historical values", async () => withSidecarRoot(async (root, sessionFile) => {
+  const { state, current, historical, evicted } = evidenceEventSnapshotFixture(root);
+  const config = normalizeConfig({ enabled: true, review: { activeReviewers: [] } });
+  const store = new SessionStateStore({ sessionId: "conversation-events", sessionFile, cwd: root });
+  await store.save(state, NO_ASSOCIATIONS, config);
+
+  const text = await readFile(store.path, "utf8");
+  const raw = JSON.parse(text);
+  const exchanges = raw.state.reviewWindow.exchanges;
+  const expectedReference = {
+    $evidenceEventRef: {
+      format: "pi-review-gate-evidence-event",
+      version: 1,
+      sequence: 1,
+    },
+  };
+  assert.deepEqual(exchanges[1].evidenceEvents[0], expectedReference);
+  assert.deepEqual(exchanges[2].evidenceEvents[0], expectedReference);
+  assert.equal(exchanges[0].evidenceEvents[0].detail, "historical-event-payload");
+  assert.equal(exchanges[1].evidenceEvents[1].detail, "evicted-event-payload");
+  assert.equal(text.split("current-event-payload").length - 1, 1, "the canonical detail is written once");
+
+  const restored = (await store.restore(root))!;
+  const window = restored.state.reviewWindow!;
+  assert.deepEqual(window.evidence.events, [current]);
+  assert.deepEqual(window.exchanges[0]?.evidenceEvents, [historical]);
+  assert.deepEqual(window.exchanges[1]?.evidenceEvents, [current, evicted]);
+  assert.deepEqual(window.exchanges[2]?.evidenceEvents, [current]);
+  const canonical = window.evidence.events[0]!;
+  for (const exchange of [window.exchanges[1]!, window.exchanges[2]!]) {
+    const event = exchange.evidenceEvents[0]!;
+    assert.notStrictEqual(event, canonical, "a reference must not alias the canonical event object");
+    assert.notStrictEqual(event.candidatePaths, canonical.candidatePaths);
+    assert.notStrictEqual(event.riskSignals, canonical.riskSignals);
+  }
+
+  // Restored references are ordinary events and must survive another save/restore.
+  await store.save(restored.state, NO_ASSOCIATIONS, config);
+  const again = (await store.restore(root))!;
+  assert.deepEqual(again.state.reviewWindow?.evidence.events, [current]);
+  assert.deepEqual(again.state.reviewWindow?.exchanges[0]?.evidenceEvents, [historical]);
+  assert.deepEqual(again.state.reviewWindow?.exchanges[1]?.evidenceEvents, [current, evicted]);
+}));
+
+test("session state restores inline event history and rejects unresolved event references", async () => withSidecarRoot(async (root, sessionFile) => {
+  const { state, current, historical, evicted } = evidenceEventSnapshotFixture(root);
+  const config = normalizeConfig({ enabled: true, review: { activeReviewers: [] } });
+  const store = new SessionStateStore({ sessionId: "conversation-event-refs", sessionFile, cwd: root });
+  await store.save(state, NO_ASSOCIATIONS, config);
+  const valid = await readFile(store.path, "utf8");
+
+  // Expand the new references to reproduce the prior inline-event sidecar shape.
+  const inline = JSON.parse(valid);
+  const inlineWindow = inline.state.reviewWindow;
+  for (const exchange of inlineWindow.exchanges) {
+    exchange.evidenceEvents = exchange.evidenceEvents.map((event: any) => {
+      if (!event.$evidenceEventRef) return event;
+      const canonical = inlineWindow.evidence.events.find((candidate: any) =>
+        candidate.sequence === event.$evidenceEventRef.sequence);
+      assert.ok(canonical);
+      return canonical;
+    });
+  }
+  signSidecarForTest(inline);
+  await writeFile(store.path, JSON.stringify(inline));
+  const restored = (await store.restore(root))!;
+  assert.deepEqual(restored.state.reviewWindow?.evidence.events, [current]);
+  assert.deepEqual(restored.state.reviewWindow?.exchanges[0]?.evidenceEvents, [historical]);
+  assert.deepEqual(restored.state.reviewWindow?.exchanges[1]?.evidenceEvents, [current, evicted]);
+
+  const invalidMutations = [
+    (raw: any) => { raw.state.reviewWindow.exchanges[1].evidenceEvents[0].$evidenceEventRef.sequence = 999; },
+    (raw: any) => { raw.state.reviewWindow.exchanges[1].evidenceEvents[0].$evidenceEventRef.version = 2; },
+    (raw: any) => { raw.state.reviewWindow.exchanges[1].evidenceEvents[0].$evidenceEventRef.extra = true; },
+    (raw: any) => { raw.state.reviewWindow.evidence.events.push(raw.state.reviewWindow.evidence.events[0]); },
+  ];
+  for (const mutate of invalidMutations) {
+    const invalid = JSON.parse(valid);
+    mutate(invalid);
+    signSidecarForTest(invalid);
+    const text = JSON.stringify(invalid);
+    await writeFile(store.path, text);
+    await assert.rejects(store.restore(root), SessionStateInvalidStateError);
+    assert.equal(await readFile(store.path, "utf8"), text, "a failed restore preserves the sidecar");
   }
 }));

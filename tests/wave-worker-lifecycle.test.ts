@@ -3,6 +3,7 @@ import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
+import { readReviewerEvidence } from "./reviewer-evidence";
 import { captureWaveBase, WaveCaptureResult } from "../src/execution/wave-repository";
 import { createWorkerWorktree, removeWorktree, workerRefName } from "../src/execution/wave-worktrees";
 import { reviewerProgressLabel, runWaveWorkerLifecycle, type WaveWorkerLifecycleResult } from "../src/execution/wave-worker-lifecycle";
@@ -218,7 +219,7 @@ function scriptedReviewer(root: string, verdicts: Array<"pass" | "needs_changes"
     "    fs.appendFileSync(process.env.REVIEW_PROOF,JSON.stringify({",
     "      call,verdict,prompt,",
     "      request:fs.readFileSync(path.join(dir,'request.md'),'utf8'),",
-    "      evidence:JSON.parse(fs.readFileSync(path.join(dir,'evidence.json'),'utf8')),",
+    `      evidence:(${readReviewerEvidence.toString()})(dir),`,
     "      patch:fs.readFileSync(path.join(dir,'patch.diff'),'utf8'),",
     "      markdown:fs.readFileSync(path.join(dir,'evidence.md'),'utf8'),",
     "    })+'\\n');",
@@ -1388,7 +1389,8 @@ test("lifecycle: checks-only progress with an unchanged tree and unchanged obser
     assert.match(proofs[1]!.markdown, /npm run check:static/);
     assert.ok(proofs[1]!.evidence.events.some((event) => event.toolName === "bash"),
       "the real check events must be retained evidence for the subsequent review");
-    assert.match(proofs[2]!.markdown, /npm run check:static/);
+    assert.doesNotMatch(proofs[2]!.markdown, /npm run check:static/);
+    assert.match(JSON.stringify(proofs[2]!.evidence.events), /npm run check:static/);
     assert.match(proofs[2]!.markdown, /npm run build:test/);
     assert.deepEqual(proofs[2]!.evidence.changedCandidatePaths, proofs[0]!.evidence.changedCandidatePaths,
       "the corrections added no workspace change for the passing review to land");
@@ -1501,7 +1503,7 @@ function delayedPassReviewerWithProof(root: string, delayMs: number): ExternalAg
     "  const dir=path.join(bundle,'reviews',reviews.at(-1));",
     "  fs.appendFileSync(process.env.REVIEW_PROOF,JSON.stringify({",
     "    prompt,",
-    "    evidence:JSON.parse(fs.readFileSync(path.join(dir,'evidence.json'),'utf8')),",
+    `    evidence:(${readReviewerEvidence.toString()})(dir),`,
     "    markdown:fs.readFileSync(path.join(dir,'evidence.md'),'utf8'),",
     "    patch:fs.readFileSync(path.join(dir,'patch.diff'),'utf8'),",
     "  })+'\\n');",

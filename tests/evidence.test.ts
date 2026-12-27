@@ -19,8 +19,9 @@ import {
   serializeEvidenceState,
   rememberFinalAssistantSummary,
   rememberFinalAssistantSummaryText,
-  shouldRecordToolCallEvidence,
-  shouldRecordToolResultEvidence,
+  isDiscoveryTool,
+  isWriteObservation,
+  recordToolResultEvidence,
 } from "../src/evidence";
 
 const snapshotOptions = {
@@ -115,7 +116,7 @@ test("observed external evidence persists across continuations and stays bounded
   }
 });
 
-test("durable evidence clips oversized event histories and discloses the loss", () => {
+test("durable evidence preserves long histories and discloses oversized fields", () => {
   const state = createEvidenceState();
   for (let index = 1; index <= 205; index += 1) {
     state.events.push({
@@ -130,8 +131,8 @@ test("durable evidence clips oversized event histories and discloses the loss", 
   state.nextSequence = 206;
 
   const persisted = serializeEvidenceState(state);
-  assert.equal(persisted.events.length, 200);
-  assert.equal(persisted.events[0]?.sequence, 6);
+  assert.equal(persisted.events.length, 205);
+  assert.equal(persisted.events[0]?.sequence, 1);
   assert.equal(persisted.events.at(-1)?.candidatePaths.length, 25);
   assert.equal(persisted.toolObservationsTruncated, true);
   assert.equal(persisted.requiresReview, true);
@@ -242,7 +243,7 @@ test("an unavailable event stream is disclosed without inventing a tool observat
   assert.match(bundle.markdown, /The evidence limitation alone is not a review block/);
 });
 
-test("tool path and event limits stay bounded and force review when evidence is truncated", async () => {
+test("tool path limits disclose missing paths without dropping later events", async () => {
   const scratch = await mkdtemp(join(process.cwd(), ".pi-review-gate-inplace-bounds-"));
   const workspace = join(scratch, "root");
   await mkdir(workspace, { recursive: true });
@@ -275,7 +276,7 @@ test("tool path and event limits stay bounded and force review when evidence is 
         result: "observed",
       });
     }
-    assert.equal(state.events.length, 200);
+    assert.equal(state.events.length, 205);
     assert.equal(state.toolObservationsTruncated, true);
     assert.equal(state.requiresReview, true);
   } finally {
@@ -599,14 +600,18 @@ test("a compound null redirect and destructive sink command keeps the deletion c
   }
 });
 
-test("successful discovery tools are transient while their failures remain review evidence", () => {
-  for (const toolName of ["read", "grep", "glob", "find", "ls", "Read", "GREP", "BrowserScreenshot"]) {
-    assert.equal(shouldRecordToolCallEvidence(toolName), false, toolName);
-    assert.equal(shouldRecordToolResultEvidence(toolName, false), false, toolName);
-    assert.equal(shouldRecordToolResultEvidence(toolName, true), true, toolName);
+test("Pi discovery retains successful calls and results without making them writes", async () => {
+  for (const toolName of ["read", "grep", "glob", "find", "ls", "Read", "GREP", "BrowserScreenshot", "WebSearch", "WebFetch"]) {
+    const state = createEvidenceState();
+    const input = { state, toolName, toolInput: { path: "SCRIPT" }, observationId: "discovery-1" };
+    assert.ok(isDiscoveryTool(toolName));
+    await recordToolCallEvidence({ ...input, cwd: process.cwd(), snapshotOptions });
+    recordToolResultEvidence({ ...input, result: "matched input", isError: false });
+    assert.deepEqual(state.events.map(event => event.observationId), ["discovery-1", "discovery-1"]);
+    assert.equal(state.events[1]?.detail, "matched input");
+    assert.equal(state.events.some(isWriteObservation), false, toolName);
+    assert.equal(state.candidates.size, 0);
   }
-  assert.equal(shouldRecordToolCallEvidence("write"), true);
-  assert.equal(shouldRecordToolResultEvidence("bash", false), true);
 });
 
 test("browser form tool-call evidence structurally removes exact values and selections", async () => {
@@ -911,7 +916,7 @@ test("review-window evidence does not discard older assistant summaries", () => 
   assert.match(bundle.markdown, /Summary 12\n\nsummary 12/);
 });
 
-test("evidence markdown preserves every tool event in the review window", () => {
+test("evidence overview stays compact while the full history remains inspectable", () => {
   const state = createEvidenceState();
   for (let index = 1; index <= 200; index += 1) {
     state.events.push({
@@ -926,13 +931,10 @@ test("evidence markdown preserves every tool event in the review window", () => 
 
   const bundle = buildEvidenceBundle(state, []);
 
-  assert.match(bundle.markdown, /#1 tool_call bash: event 1/);
-  assert.match(bundle.markdown, /#40 tool_call bash: event 40/);
-  assert.match(bundle.markdown, /#41 tool_call bash: event 41/);
-  assert.match(bundle.markdown, /#80 tool_call bash: event 80/);
-  assert.match(bundle.markdown, /#81 tool_call bash: event 81/);
+  assert.equal(bundle.events.length, 200);
   assert.match(bundle.markdown, /#200 tool_call bash: event 200/);
-  assert.doesNotMatch(bundle.markdown, /events omitted/);
+  assert.doesNotMatch(bundle.markdown, /#40 tool_call bash: event 40/);
+  assert.ok(bundle.markdown.length < 4000);
 });
 
 test("accepted reviewer questions and edited answers become structured evidence", () => {

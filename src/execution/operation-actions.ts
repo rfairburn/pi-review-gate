@@ -591,10 +591,9 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   let continued: WaveWorkerResult;
   try {
     // An explicit continuation runs its first turn before the normal lifecycle
-    // resumes. Record that turn in the same bounded ledger, not just the later
-    // confirmation, so the first reviewer sees the current operation.
+    // resumes. Include it in the same history as the later confirmation so
+    // the first reviewer sees the current operation.
     const evidence = createEvidenceState();
-    evidence.observedEventRolling = true;
     await restoreObservedToolEvidence(evidence, record.artifactDir, recoveryWorktree.worktreeRoot, {
       required: requiresSavedToolEvidence(task),
     });

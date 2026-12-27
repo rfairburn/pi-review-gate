@@ -146,7 +146,7 @@ import { join } from "node:path";
 import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
 import { automaticPrimaryReviewEnabled, effectiveReviewEvidenceSettings, resolveReviewers, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
-import { MAX_OBSERVED_TOOL_EVENTS, recordToolEventObservability, rememberFinalAssistantSummaryText } from "../evidence";
+import { recordToolEventObservability, rememberFinalAssistantSummaryText } from "../evidence";
 import {
   isProvenCancellation,
   raceNativeDetachedWork,
@@ -234,6 +234,8 @@ import {
   isNativeObservationId,
   MAX_NATIVE_OBSERVATION_SCOPES,
   NativeReviewObservations,
+  type NativeReviewIntakeDelta,
+  type NativeReviewObservationDelta,
   type NativeReviewToolObservation,
 } from "./native-review-observations";
 
@@ -461,11 +463,11 @@ interface Conversation {
   interruptForPrompt?: (turnId: string) => boolean;
   pendingUserTurn?: string;
   /** Claude queues B under A's id but runs it under a new id without a second
-   * prompt hook. Quarantine its bounded observations until the transcript
+   * prompt hook. Quarantine its observations until the transcript
    * confirms the successor. A new id alone is never proof. */
   queuedClaude?: {
     previous: string; prompt: string; window: ReviewWindow;
-    observations: NativeReviewToolObservation[]; overflow: boolean; checking?: boolean;
+    observations: NativeReviewToolObservation[]; checking?: boolean;
   };
   steeredStop?: NativeObservationCut;
   scope: ReviewCheckpointScope;
@@ -1007,19 +1009,25 @@ export function createNativeReviewCoordinator(
 
   const activityCount = (sessionId: string): number => toolActivity.get(sessionId) ?? 0;
 
-  function intake(c: Conversation, window: ReviewWindow) {
+  function intakeMetadata(c: Conversation, window: ReviewWindow) {
     return {
-      version: 1, mark: c.mark, activity: c.detachedActivity ?? activityCount(c.sessionId), tracked: activityTracked,
+      version: 1 as const, mark: c.mark, activity: c.detachedActivity ?? activityCount(c.sessionId), tracked: activityTracked,
       structured: c.captureWindow?.window === window, toolOnly: configuredToolOnly(c, window),
       captureFailed: reviewCheckpointFailureFor(window) !== undefined, provisional: c.provisionalFallbackTurn,
       disabled: c.reviewDisabled?.window === window ? c.reviewDisabled.reason : undefined,
       interrupted: c.interruptedResponse && c.interruptedResponse.exchange === window.activeExchange
         ? c.interruptedResponse.activity : undefined,
-      observations: c.observations.snapshot(window),
-      turns: [...observationScopes].map(key => JSON.parse(key) as [string, string])
-        .filter(([id]) => id === c.sessionId).map(([, turn]) => turn),
       failures: [...c.owedFailures], methodNotice: c.pendingMethodNotice,
     };
+  }
+
+  function intakeTurns(c: Conversation): string[] {
+    return [...observationScopes].map(key => JSON.parse(key) as [string, string])
+      .filter(([id]) => id === c.sessionId).map(([, turn]) => turn);
+  }
+
+  function intake(c: Conversation, window: ReviewWindow) {
+    return { ...intakeMetadata(c, window), observations: c.observations.snapshot(window), turns: intakeTurns(c) };
   }
 
   function references(c: Conversation): Set<string> {
@@ -1115,16 +1123,32 @@ export function createNativeReviewCoordinator(
       const config = window?.reviewConfig ?? (window ? deps.readConfig() : undefined);
       if (window && !config) return false;
       const pinned = references(c);
-      if (!await c.storage.store.save(c.state, { waveRoots: [], bundles: [] }, config, window && intake(c, window))) return false;
+      const observationRevision = c.observations.mutationRevision;
+      const primaryIntake = window && intake(c, window);
+      if (!await c.storage.store.save(c.state, { waveRoots: [], bundles: [] }, config, primaryIntake)) {
+        c.observations.requireFullSnapshot();
+        return false;
+      }
+      if (window) {
+        c.observations.fullSnapshotPersisted(observationRevision);
+        if (c.observations.requiresFullSnapshot && !c.closed) {
+          // Observations can arrive while the atomic rename is in flight. Publish
+          // one more stable snapshot behind this chain rather than dropping them.
+          queueMicrotask(() => saveActivity(c));
+        }
+      }
       c.protectedOwners = pinned;
       c.durableWindow = !!window || c.state.pendingModelDeliveries.some(d => d.status === "uncertain");
       return true;
     } catch (error) {
+      c.observations.requireFullSnapshot();
       c.saveError = error;
       return false;
     }
   }
 
+  /** Persist the complete canonical state. Delivery, review and other stateful
+   * callers use this path; an intake-only delta is not a substitute for it. */
   function saveActivity(c: Conversation | undefined): void {
     if (!c?.storage || c.savingActivity || c.closed || !deps.recovery?.verified(c.sessionId)) return;
     c.savingActivity = true;
@@ -1134,6 +1158,44 @@ export function createNativeReviewCoordinator(
       // this chain. The lease still owns this already-admitted batch only.
       if (!await persist(c, c.closed)) c.recoveryNotice = reviewStateSaveNotice(c.saveError);
     });
+  }
+
+  /** Persist only observation/activity intake when no canonical state field
+   * changed. Any boundary or stateful caller falls back to saveActivity(). */
+  function saveIntakeActivity(c: Conversation | undefined, observation?: NativeReviewObservationDelta): void {
+    if (!c?.storage || c.closed) return;
+    if (!deps.recovery?.verified(c.sessionId)) {
+      // The observation was already admitted in memory. Do not let a later
+      // delta skip it when identity proof temporarily returns.
+      c.observations.requireFullSnapshot();
+      return;
+    }
+    if (!c.state.reviewWindow && !c.durableWindow) return;
+    const window = c.state.reviewWindow;
+    if (window === undefined || c.observations.requiresFullSnapshot || !c.storage.store.nativeRecoveryReady) {
+      saveActivity(c);
+      return;
+    }
+    const storage = c.storage;
+    const delta: NativeReviewIntakeDelta = {
+      ...intakeMetadata(c, window),
+      ...(observation === undefined ? {} : { observation }),
+    };
+    c.saveError = undefined;
+    void storage.store.saveNativeDelta(delta, () => c.closed || deps.recovery?.verified(c.sessionId) === true)
+      .then(saved => {
+        if (!saved) {
+          c.recoveryNotice = reviewStateSaveNotice(c.saveError);
+          // The store has a gap (or never had a base). Publish the complete
+          // current intake rather than letting a later activity-only delta
+          // skip the observation that was admitted but not appended.
+          saveActivity(c);
+        }
+      }, error => {
+        c.saveError = error;
+        c.recoveryNotice = reviewStateSaveNotice(error);
+        saveActivity(c);
+      });
   }
 
   function openConversation(sessionId: string): Conversation {
@@ -1279,10 +1341,7 @@ export function createNativeReviewCoordinator(
         else conversation.unscopedToolOnly = evidence.primaryToolOnly;
         if (evidence.primaryToolOnly) {
           conversation.observations.resetEvidence();
-          if (conversation.queuedClaude) {
-            conversation.queuedClaude.observations.length = 0;
-            conversation.queuedClaude.overflow = false;
-          }
+          if (conversation.queuedClaude) conversation.queuedClaude.observations.length = 0;
           conversation.mark = activityCount(conversation.sessionId);
           conversation.interruptedResponse = undefined;
           conversation.provisionalFallbackTurn = undefined;
@@ -2896,7 +2955,7 @@ export function createNativeReviewCoordinator(
         const window = conversation.state.reviewWindow;
         if (seen && conversation.interruptForPrompt?.(turnId) && window && request.prompt) {
           conversation.observations.detachQueuedPredecessor(turnId, window);
-          conversation.queuedClaude = { previous: turnId, prompt: request.prompt, window, observations: [], overflow: false };
+          conversation.queuedClaude = { previous: turnId, prompt: request.prompt, window, observations: [] };
         } else if (canClaim) {
           const previous = conversation.observations.armedTurn();
           if (previous) conversation.interruptForPrompt?.(previous);
@@ -2906,8 +2965,12 @@ export function createNativeReviewCoordinator(
     }
     if (turnId !== undefined && key !== undefined) {
       // Claim only admitted boundaries. An unpaired Stop still claims its ID.
-      if (canClaim) observationScopes.add(key);
-      else if (request.event === "UserPromptSubmit") {
+      if (canClaim) {
+        observationScopes.add(key);
+        // Replay scope is part of the full boundary snapshot, not a repeated
+        // array in every high-frequency observation delta.
+        conversation.observations.requireFullSnapshot();
+      } else if (request.event === "UserPromptSubmit") {
         if (seen && deps.backend === "codex" && captureScope !== undefined) {
           if (typeof captureScope === "object" && exactCaptureScope(captureScope)) {
             steeringCut = steeredStop?.turnId === turnId && userPrompt
@@ -3185,7 +3248,7 @@ export function createNativeReviewCoordinator(
           pendingFallbackArm = undefined;
         }
         if (verdict.action === "allow" && armedPrompt !== undefined && armedPrompt === conversation.state.reviewWindow) {
-          conversation.observations.openPrompt(observationCut, armedPrompt, captureScope !== undefined);
+          conversation.observations.openPrompt(observationCut, armedPrompt);
         } else {
           abandonObservationPrompt();
         }
@@ -3332,7 +3395,7 @@ export function createNativeReviewCoordinator(
             trace.note("deferred", "identity-change");
             // No interval owns these events. Keep the disclosure on the window
             // itself; an interval-scoped gap would disappear before the next arm.
-            const loss = successor.observations.length || successor.overflow
+            const loss = successor.observations.length
               ? "Buffered tool observations were discarded because Claude's queued prompt could not be verified. Tools only cannot reconstruct those actions from workspace changes."
               : undefined;
             if (loss) recordToolEventObservability(successor.window.evidence, "Native review", { mode: "structured", description: loss });
@@ -3341,11 +3404,10 @@ export function createNativeReviewCoordinator(
           }
           const observations = conversation.observations;
           const opening = observations.cut("UserPromptSubmit", turnId);
-          observations.openPrompt(opening, successor.window, true);
+          observations.openPrompt(opening, successor.window);
           for (const event of successor.observations) {
             if (event.turnId === turnId) observations.note(successor.window, event, false);
           }
-          if (successor.overflow) observations.noteGap(successor.window, turnId);
           observationCut = observations.cut("Stop", turnId, request.stopHookActive);
           if (superseded) observations.detachQueuedPredecessor(turnId, successor.window);
           if (controller.signal.aborted) return { action: "allow" };
@@ -3560,6 +3622,9 @@ export function createNativeReviewCoordinator(
       c.observations.close(true);
       await releaseConversation(c);
     } finally {
+      // Incremental writes use the store's own tail rather than the request
+      // chain. Drain them before dropping the single-owner lease.
+      await c.storage?.store.drain();
       c.storage?.release();
     }
   }
@@ -3657,12 +3722,11 @@ export function createNativeReviewCoordinator(
         && !observationScopes.has(JSON.stringify([currentSessionId, observation.turnId]));
       const queued = conversation.queuedClaude;
       if (unclaimedTurn && queued && !queued.checking && queued.window === conversation.state.reviewWindow) {
-        if (queued.observations.length < MAX_OBSERVED_TOOL_EVENTS) queued.observations.push(observation);
-        else queued.overflow = true;
+        queued.observations.push(observation);
         return;
       }
-      conversation.observations.note(conversation.state.reviewWindow, observation, unclaimedTurn);
-      saveActivity(conversation);
+      const delta = conversation.observations.note(conversation.state.reviewWindow, observation, unclaimedTurn);
+      saveIntakeActivity(conversation, delta);
     },
 
     noteToolObservationGap(sessionId, turnId) {
@@ -3670,8 +3734,8 @@ export function createNativeReviewCoordinator(
         || (turnId !== undefined && !isNativeObservationId(turnId))) return;
       const conversation = conversations.get(currentSessionId);
       if (conversation === undefined || conversation.closed) return;
-      conversation.observations.noteGap(conversation.state.reviewWindow, turnId);
-      saveActivity(conversation);
+      const delta = conversation.observations.noteGap(conversation.state.reviewWindow, turnId);
+      saveIntakeActivity(conversation, delta);
     },
 
     noteToolActivity(sessionId) {
@@ -3679,7 +3743,7 @@ export function createNativeReviewCoordinator(
       if (disposed) return;
       const conversation = conversations.get(sessionId);
       toolActivity.set(sessionId, (toolActivity.get(sessionId) ?? 0) + 1);
-      saveActivity(conversation);
+      saveIntakeActivity(conversation);
     },
 
     get activityTracked(): boolean {

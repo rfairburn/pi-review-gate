@@ -26,6 +26,8 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { readReviewerEvidence } from "./reviewer-evidence";
+import { readObservedToolEvidence } from "../src/execution/observed-evidence";
 import { normalizeConfig, resolvedExecutorPool, type ReviewGateConfig } from "../src/config";
 import { createEvidenceState, rememberFinalAssistantSummaryText } from "../src/evidence";
 import { setDurableWriteFaultInjectionForTesting } from "../src/execution/durable-write";
@@ -230,7 +232,7 @@ interface EvidenceSnapshotFile {
 }
 
 async function readObservedEvidence(artifactDir: string): Promise<EvidenceSnapshotFile> {
-  return JSON.parse(await readFile(join(artifactDir, "observed-tool-evidence.json"), "utf8")) as EvidenceSnapshotFile;
+  return readObservedToolEvidence(artifactDir);
 }
 
 /** Assert the reviewer-facing artifacts carry the completed summary through
@@ -246,7 +248,7 @@ async function assertReviewerChannels(result: InPlaceLifecycleResult, marker: st
   const bundleDir = cycle.reviewOutput.bundleDir;
   assert.ok(invocationDir && bundleDir, "the reviewer bundle and invocation directories are retained");
 
-  const evidence = JSON.parse(await readFile(join(invocationDir, "evidence.json"), "utf8")) as EvidenceSnapshotFile;
+  const evidence = readReviewerEvidence(invocationDir);
   assert.deepEqual(evidence.finalAssistantSummaries, [marker], "reviewer evidence.json contains exactly the completed summary");
   assert.ok(evidence.events.length > 0, "tool observations stay present alongside the summary (not substituted)");
   assert.ok(evidence.candidates.some((candidate) => candidate.externalSideEffect === true), "external evidence stays present alongside the summary");
@@ -255,14 +257,16 @@ async function assertReviewerChannels(result: InPlaceLifecycleResult, marker: st
   assert.match(evidenceMd, /Agent final summaries/);
   assert.ok(evidenceMd.includes(marker), "reviewer evidence.md contains the completed summary");
 
-  const bundleCurrentEvidence = JSON.parse(await readFile(join(bundleDir, "current", "evidence.json"), "utf8")) as EvidenceSnapshotFile;
+  const { snapshot } = JSON.parse(await readFile(join(bundleDir, "current", "evidence.json"), "utf8"));
+  const bundleCurrentEvidence = JSON.parse(await readFile(join(bundleDir, snapshot), "utf8")) as EvidenceSnapshotFile;
   assert.deepEqual(bundleCurrentEvidence.finalAssistantSummaries, [marker], "the bundle's current evidence carries the completed summary");
 
-  const request = await readFile(join(bundleDir, "request.md"), "utf8");
+  const request = await readFile(join(invocationDir, "request.md"), "utf8");
   assert.ok(request.includes(marker), "the review request itself contains the completed summary");
   if (options?.externalPath) {
-    assert.match(request, /Tool-observed external side-effect candidates/);
-    assert.ok(request.includes(options.externalPath), "the request keeps the external tool observation alongside the summary");
+    assert.doesNotMatch(request, /Tool event digest/, "the task request does not repeat the tool digest");
+    assert.match(evidenceMd, /Tool-observed external side-effect candidates/);
+    assert.ok(evidenceMd.includes(options.externalPath), "the shared overview keeps the external observation alongside the summary");
   }
 
   const prompts = await readCapturedPrompts(promptLog);

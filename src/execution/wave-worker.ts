@@ -885,6 +885,7 @@ async function runWithPoolFailover(input: {
             extensionTool: event.extensionTool,
             toolName: event.toolName,
             observationId: event.observationId,
+            childAgentId: event.childAgentId,
             toolInput: event.toolInput,
             result: event.result,
             isError: event.isError,

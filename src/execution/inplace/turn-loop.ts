@@ -326,7 +326,8 @@ export async function runInplaceTurnLoop(input: {
         return snapshots;
       };
       const observableIdentities = (paths: string[]) => paths.filter(isObservablePathAddress).map(boundaryIdentity);
-      const observationKey = (event: ExecutorToolObservation) => event.observationId ?? event.toolName;
+      const observationKey = (event: ExecutorToolObservation) =>
+        JSON.stringify([event.childAgentId, event.observationId ?? event.toolName]);
       const settleBoundary = async (capture: BoundaryCapture | undefined) => capture
         ? new Map(await Promise.all([...capture].map(async ([identity, snapshot]) => [identity, await snapshot] as const)))
         : undefined;
@@ -420,6 +421,7 @@ export async function runInplaceTurnLoop(input: {
               extensionTool: event.extensionTool,
               toolName: event.toolName,
               observationId: event.observationId,
+              childAgentId: event.childAgentId,
               toolInput: event.toolInput,
               result: event.result,
               isError: event.isError,

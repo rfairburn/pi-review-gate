@@ -101,15 +101,15 @@ test("wrapper matching uses executable basename; finding carries the decoded tar
 });
 
 test("overflow and incomplete arguments disclose gaps but only writes advance the review revision", () => {
-  for (const observedEventRolling of [false, true]) {
+  {
     const state = createEvidenceState();
-    state.observedEventRolling = observedEventRolling;
     const add = (command: string) => recordObservedToolEventEvidence({ state, adapter: "pi-model",
       cwd: process.cwd(), selectedRoot: process.cwd(), stage: "start", toolName: "bash", toolInput: { command } });
     for (let i = 0; i < 210; i++) add("unknown");
     add("x".repeat(100000));
     const restored = createEvidenceState();
     restoreEvidenceState(restored, serializeEvidenceState(state), process.cwd());
+    assert.equal(restored.events.length, 211);
     assert.ok(restored.toolObservationsTruncated);
     assert.equal(restored.requiresReview, false);
     assert.equal(restored.externalObservationRevision, 0);

@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import test from "node:test";
+import { createReviewBundle, createReviewerQuestionBundle, removeReviewBundle, stageNativeReviewBundle } from "../src/bundle";
+import {
+  buildEvidenceBundle, createEvidenceState, projectObservedToolEvidence, recordObservedToolEventEvidence,
+  recordToolCallEvidence, recordToolResultEvidence, type EvidenceEvent,
+} from "../src/evidence";
+import type { ToolHistory } from "../src/tool-history";
+
+const input = { cwd: process.cwd(), request: "fix script and verify", submittedChanges: [], patch: "" };
+function command(sequence: number, id: string, output: string, failed: boolean, childAgentId?: string): EvidenceEvent[] {
+  const base = { toolName: "bash", observationId: id, childAgentId, candidatePaths: [], riskSignals: [] };
+  return [
+    { ...base, sequence, phase: "tool_call", summary: "npm run check", detail: "npm run check" },
+    { ...base, sequence: sequence + 1, phase: "tool_result", summary: output.slice(0, 80), detail: output, isError: failed },
+  ];
+}
+
+type IndexRow = EvidenceEvent & { relatedSequence?: number; detailPath?: string; outcome?: string };
+async function currentHistory(dir: string): Promise<ToolHistory> {
+  return JSON.parse(await readFile(join(dir, "manifest.json"), "utf8")).toolHistory;
+}
+async function readPass(dir: string, invocation: string) {
+  const snapshot = JSON.parse(await readFile(join(invocation, "evidence.json"), "utf8"));
+  assert.equal("toolHistory" in snapshot, false, "only the manifest owns the segment list");
+  const history = { segments: (await currentHistory(dir)).segments.slice(0, snapshot.toolSegmentCount) };
+  const rows: IndexRow[] = [];
+  for (const segment of history.segments) {
+    const page = await readFile(join(dir, segment.index), "utf8");
+    assert.equal(page.trimEnd().split("\n").length, segment.count + 2, "one line per event plus array delimiters");
+    rows.push(...JSON.parse(page));
+  }
+  return { history, rows };
+}
+
+test("#1260 a reviewer can retrieve a previous long failure and current rerun without duplicating the initial worker pass", async t => {
+  const state = createEvidenceState();
+  const log = "test output\n".repeat(1800) + "EARLY-FAILURE-1260";
+  state.events.push(...command(1, "test-1", log, true));
+  const first = await createReviewBundle({ ...input, evidenceMethod: "tool-only", evidence: buildEvidenceBundle(state, []) });
+  t.after(() => removeReviewBundle(first.dir));
+  const { dir } = first;
+  const initial = await readPass(dir, first.invocationDir);
+  const original = await readFile(join(dir, initial.history.segments[0]!.index));
+  assert.match(first.bundlePrompt, /REVIEW.md/);
+  assert.match(await readFile(join(dir, "REVIEW.md"), "utf8"), /tool-events.json/);
+  assert.doesNotMatch(first.prompt + first.bundlePrompt, /EARLY-FAILURE-1260/);
+  state.events.push(...command(3, "test-2", "verification succeeded", false));
+  const second = await createReviewBundle({ ...input, dir, reviewSequence: 2, evidenceMethod: "tool-only", evidence: buildEvidenceBundle(state, []) });
+  const { history, rows } = await readPass(dir, second.invocationDir);
+  assert.equal((await currentHistory(dir)).reviewedThrough, 4);
+  assert.deepEqual(history.segments.map(segment => [segment.first, segment.last]), [[1, 2], [3, 4]]);
+  assert.deepEqual(rows.map(row => row.relatedSequence), [2, 1, 4, 3]);
+  const failure = rows.find(row => row.outcome === "failure")!;
+  assert.equal(await readFile(join(dir, failure.detailPath!), "utf8"), log);
+  assert.equal(rows.find(row => row.outcome === "success")!.summary, "verification succeeded");
+  assert.deepEqual(await readFile(join(dir, initial.history.segments[0]!.index)), original);
+  assert.deepEqual(await readPass(dir, first.invocationDir), initial);
+  assert.doesNotMatch(second.prompt, /test-1|EARLY-FAILURE-1260/);
+  assert.match(second.prompt, /test-2/);
+});
+
+test("#1260 question and revoked native publication do not advance the review boundary or mix parent and child", async t => {
+  const state = createEvidenceState();
+  const root = command(1, "shared-id", "parent", false);
+  const child = command(2, "shared-id", "child", true, "child-1");
+  root[1]!.sequence = 4;
+  delete root[1]!.isError;
+  state.events.push(root[0]!, ...child, root[1]!);
+  const first = await createReviewerQuestionBundle({ ...input, question: "inspect the result", evidence: buildEvidenceBundle(state, []) });
+  t.after(() => removeReviewBundle(first.dir));
+  const { dir } = first;
+  const { rows } = await readPass(dir, first.invocationDir);
+  assert.equal((await currentHistory(dir)).reviewedThrough, 0);
+  assert.deepEqual(rows.map(row => row.relatedSequence), [4, 3, 2, 1]);
+  assert.equal(rows[3]?.outcome, "not reported");
+  assert.equal(rows[2]?.childAgentId, "child-1");
+  const manifest = await readFile(join(dir, "manifest.json"));
+  state.events.push(...command(5, "later", "not-published".repeat(200), false));
+  const stage = await stageNativeReviewBundle({ ...input, dir, reviewSequence: 2, evidence: buildEvidenceBundle(state, []) });
+  stage.discard();
+  assert.deepEqual(await readFile(join(dir, "manifest.json")), manifest);
+  const second = await createReviewBundle({ ...input, dir, reviewSequence: 2, evidence: buildEvidenceBundle(state, []) });
+  const published = await readPass(dir, second.invocationDir);
+  assert.equal((await currentHistory(dir)).reviewedThrough, 6);
+  assert.deepEqual(published.rows.map(row => row.sequence), [1, 2, 3, 4, 5, 6]);
+});
+
+test("#1260 a canceled standalone pass does not hide its work or leave a broken index on retry", async t => {
+  const state = createEvidenceState();
+  state.events.push(...command(1, "before-cancel", "retry this failure", true));
+  const first = await createReviewBundle({ ...input, evidence: buildEvidenceBundle(state, []) });
+  t.after(() => removeReviewBundle(first.dir));
+  // recordCanceledInvocation replaces the invocation, including its private
+  // index, with a tombstone. The durable source still owns these operations.
+  await rm(first.invocationDir, { recursive: true });
+  await mkdir(first.invocationDir);
+  await writeFile(join(first.invocationDir, "CANCELED.md"), "Canceled");
+  state.events.push(...command(3, "after-cancel", "rerun passed", false));
+  const retry = await createReviewBundle({ ...input, dir: first.dir, reviewSequence: 2, evidence: buildEvidenceBundle(state, []) });
+  const { history, rows } = await readPass(first.dir, retry.invocationDir);
+  assert.deepEqual(history.segments.map(segment => segment.index), ["reviews/0002/tool-events.json"]);
+  assert.deepEqual(rows.map(event => event.sequence), [1, 2, 3, 4]);
+  assert.match(retry.prompt, /retry this failure/);
+  assert.match(retry.prompt, /rerun passed/);
+});
+
+test("#1260 a result delivered after a question links back without changing what the question saw", async t => {
+  const state = createEvidenceState();
+  const [call, result] = command(1, "running", "later failure", true);
+  state.events.push(call!);
+  const first = await createReviewerQuestionBundle({ ...input, question: "check status", evidence: buildEvidenceBundle(state, []) });
+  t.after(() => removeReviewBundle(first.dir));
+  const before = await readPass(first.dir, first.invocationDir);
+  assert.equal(before.rows[0]?.relatedSequence, undefined);
+  state.events.push(result!);
+  const next = await createReviewBundle({ ...input, dir: first.dir, reviewSequence: 2, evidence: buildEvidenceBundle(state, []) });
+  const after = await readPass(first.dir, next.invocationDir);
+  assert.deepEqual(after.rows.map(row => [row.sequence, row.relatedSequence]), [[1, undefined], [2, 1]]);
+  assert.deepEqual(await readPass(first.dir, first.invocationDir), before);
+});
+
+test("#1260 a declined Codex approval is not indexed as a successful command", async t => {
+  const state = createEvidenceState();
+  const end = { stage: "end" as const, toolName: "bash", isError: false, result: { status: "declined" } };
+  recordObservedToolEventEvidence({ ...end, state, cwd: input.cwd, selectedRoot: input.cwd, adapter: "codex-cli" });
+  state.events.push({ ...projectObservedToolEvidence({ ...end, adapter: "codex-tui" }).event, sequence: state.nextSequence++ });
+  const pass = await createReviewBundle({ ...input, evidence: buildEvidenceBundle(state, []) });
+  t.after(() => removeReviewBundle(pass.dir));
+  const { rows } = await readPass(pass.dir, pass.invocationDir);
+  assert.deepEqual(rows.map(row => row.outcome), ["declined", "declined"]);
+  assert.ok(rows.every(row => !("isError" in row)), "one outcome per index row");
+  assert.match(pass.prompt, /DECLINED/);
+});
+
+test("#1260 both review methods expose the same diagnostic through primary and worker tool indexes", async t => {
+  const log = `start check\n${"progress\n".repeat(8000)}token=private-value\nFAIL: missing closing bracket`;
+  const toolInput = { command: "npm run check" };
+  const state = createEvidenceState();
+  const pi = { state, cwd: input.cwd, toolName: "bash", observationId: "pi", toolInput };
+  const piResult = { content: [{ type: "text", text: log }] };
+  await recordToolCallEvidence({ ...pi, snapshotOptions: { maxFileBytes: 1024, maxSnapshotBytes: 1024 } });
+  recordToolResultEvidence({ ...pi, result: piResult, isError: true });
+  for (const adapter of ["claude-cli", "codex-tui"]) {
+    const common = { adapter, toolName: "bash", observationId: adapter };
+    for (const edge of [{ stage: "start", toolInput }, { stage: "end", result: log, isError: true }] as const) {
+      const { event } = projectObservedToolEvidence({ ...common, ...edge });
+      state.events.push({ ...event, sequence: state.nextSequence++ });
+    }
+  }
+  for (const [adapter, result] of [["pi-model", piResult], ["claude-cli", log], ["codex-cli", { output: log, exitCode: 1 }]] as const) {
+    const common = { state, cwd: input.cwd, selectedRoot: input.cwd, toolName: "bash", adapter, observationId: `worker-${adapter}`, toolInput };
+    recordObservedToolEventEvidence({ ...common, stage: "start" });
+    recordObservedToolEventEvidence({ ...common, stage: "end", result, isError: true });
+  }
+  const evidence = buildEvidenceBundle(state, []);
+  assert.equal(evidence.requiresReview, false);
+  for (const evidenceMethod of ["tool-only", "snapshot"] as const) {
+    const pass = await createReviewBundle({ ...input, evidenceMethod, evidence });
+    t.after(() => removeReviewBundle(pass.dir));
+    const { rows } = await readPass(pass.dir, pass.invocationDir);
+    assert.equal(rows.length, 12);
+    assert.doesNotMatch(pass.prompt + pass.bundlePrompt, /missing closing bracket|private-value/);
+    for (let index = 1; index < rows.length; index += 2) {
+      const result = rows[index]!;
+      assert.equal(result.outcome, "failure");
+      assert.equal(result.relatedSequence, rows[index - 1]!.sequence);
+      const detail = await readFile(join(pass.dir, result.detailPath!), "utf8");
+      assert.match(detail, /start check.*characters \d+-\d+ of \d+ omitted.*FAIL: missing closing bracket/s);
+      assert.doesNotMatch(detail, /private-value/);
+    }
+  }
+});

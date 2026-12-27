@@ -1,13 +1,14 @@
-import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
 import { rm } from "node:fs/promises";
+import { BUNDLE_CONTENT_DIR, BundleContentStore, holdsBundleContent } from "./bundle-content-store";
 import { allocateBundleRoot, BundleInitialization, cleanupFailedBundleRoot, releaseBundleRoot } from "./bundle-initialization";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import type { ChangedFile, SnapshotOmission } from "./capture";
 import type { ChangeIdentity } from "./schema";
 import { summarizeReviewChanges } from "./change-context";
-import { normalizeEvidenceEventPaths, toolOutcomeLabel, type EvidenceBundle, type EvidencePathRoots } from "./evidence";
+import { normalizeEvidenceEventPaths, renderEvidenceMarkdown, type EvidenceBundle, type EvidenceEvent, type EvidencePathRoots } from "./evidence";
+import { evidenceSnapshot, planToolHistory, priorToolHistory, toolHistoryGuide, toolIndex, type ToolHistory } from "./tool-history";
 import {
   buildReviewerPrompt,
   buildReviewerQuestionPrompt,
@@ -140,6 +141,17 @@ function publishNativeArtifacts(stage: string, dir: string): void {
   };
   try {
     mkdirSync(backups);
+    // Content first: every published reference resolves from the moment it is visible.
+    const content = join(stage, BUNDLE_CONTENT_DIR);
+    if (exists(content)) {
+      const target = join(dir, BUNDLE_CONTENT_DIR);
+      ensureDirectory(target);
+      for (const name of readdirSync(content)) {
+        const source = join(content, name);
+        // Another publication may have stored the same bytes since staging.
+        if (!holdsBundleContent(join(target, name), readFileSync(source))) replaceFile(source, join(target, name));
+      }
+    }
     for (const group of ["exchanges", "reviews"] as const) {
       const source = join(stage, group);
       if (!exists(source)) continue;
@@ -160,7 +172,7 @@ function publishNativeArtifacts(stage: string, dir: string): void {
       for (const entry of files) replaceFile(join(current, entry), join(target, entry));
       if (!files.includes("change-identity.json")) saveFile(join(target, "change-identity.json"));
     }
-    for (const file of ["request.md", "manifest.json", "REVIEW.md"]) {
+    for (const file of ["manifest.json", "REVIEW.md"]) {
       const source = join(stage, file);
       if (exists(source)) replaceFile(source, join(dir, file));
     }
@@ -204,11 +216,25 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
   const question = input.kind === "question";
   const reviewSequence = input.reviewSequence ?? 1;
   const invocationDir = join(dir, question ? "questions" : "reviews", sequencePath(reviewSequence));
+  const store = new BundleContentStore(dir, publishedDir, work);
   await work.mkdir(invocationDir, { recursive: true });
   const workspaceRoot = input.workspaceRoot ?? input.cwd;
   const pathRoots: EvidencePathRoots | undefined = input.workspaceRoot
     ? { selectedCwd: input.cwd, workspaceRoot: input.workspaceRoot }
     : undefined;
+  const prior = await priorToolHistory(publishedDir);
+  const exchanges = input.dir ? (input.exchanges ?? []).slice(-1) : input.exchanges ?? [];
+  const invocationPath = `${question ? "questions" : "reviews"}/${sequencePath(reviewSequence)}`;
+  const { history, standalone, byExchange } = planToolHistory(prior, exchanges, input.evidence?.events ?? [],
+    { path: invocationPath, question });
+  const guide = toolHistoryGuide(history, prior.reviewedThrough);
+  const overview = input.evidence ? renderEvidenceMarkdown({
+    ...input.evidence, events: input.evidence.events.filter(event => event.sequence > prior.reviewedThrough),
+  }) : "";
+  if (standalone.length) {
+    const index = await toolIndex(standalone, store, dir, input.evidence!.events);
+    await work.writeFile(join(invocationDir, "tool-events.json"), index, "utf8");
+  }
   const promptContext = {
     evidenceMethod: input.evidenceMethod,
     request: input.request,
@@ -218,7 +244,7 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
     sideEffectPatch: input.sideEffectPatch,
     cwd: workspaceRoot,
     bundleDir: publishedDir,
-    evidenceMarkdown: input.evidence?.markdown,
+    evidenceMarkdown: [overview, guide].filter(Boolean).join("\n\n"),
     guidanceEscalation: input.guidanceEscalation,
     changeIdentity: input.changeIdentity,
     snapshotOmissions: input.snapshotOmissions,
@@ -250,12 +276,11 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
     }, null, 2), "utf8"),
     work.writeFile(join(invocationDir, "reviewer-context.md"), prompt, "utf8"),
     work.writeFile(join(invocationDir, "reviewer-instructions.md"), buildReviewerInstructions(input.guidanceEscalation), "utf8"),
-    work.writeFile(join(invocationDir, "evidence.json"), JSON.stringify(input.evidence ?? null, null, 2), "utf8"),
-    work.writeFile(join(invocationDir, "evidence.md"), input.evidence?.markdown ?? "", "utf8"),
-    work.run(() => writeReviewArtifacts(invocationDir, input.submittedChanges, input.sideEffectChanges ?? [], input.evidence, work)),
-    work.run(() => writeCurrentReviewFiles(dir, input.request, changedFiles, input.patch, input.sideEffectPatch ?? "", prompt, input.evidence, input.changeIdentity, work)),
-    work.run(() => writeExchangeArtifacts(dir, input.dir ? (input.exchanges ?? []).slice(-1) : input.exchanges ?? [], pathRoots, work)),
-    work.run(() => writeReviewIndex(dir, workspaceRoot, input.cwd, reviewSequence, input.exchanges ?? [], question, work, publishedDir)),
+    work.writeFile(join(invocationDir, "evidence.json"), JSON.stringify(evidenceSnapshot(input.evidence, history), null, 2), "utf8"),
+    work.writeFile(join(invocationDir, "evidence.md"), overview, "utf8"),
+    work.run(() => writeReviewArtifacts(invocationDir, input.submittedChanges, input.sideEffectChanges ?? [], input.evidence, store, work)),
+    work.run(() => writeCurrentReviewFiles(dir, invocationPath, input.changeIdentity, work)),
+    work.run(() => writeExchangeArtifacts(dir, exchanges, pathRoots, store, work, publishedDir, byExchange)),
   ];
   if (question) {
     writes.push(work.writeFile(join(invocationDir, "question.md"), input.question, "utf8"));
@@ -263,6 +288,7 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
     writes.push(work.writeFile(join(invocationDir, "acting-model-usage.json"), JSON.stringify(input.actingUsage ?? null, null, 2), "utf8"));
   }
   await Promise.all(writes);
+  await writeReviewIndex(dir, workspaceRoot, input.cwd, reviewSequence, input.exchanges ?? [], question, work, publishedDir, history, guide);
 
   const publishedInvocation = join(publishedDir, question ? "questions" : "reviews", sequencePath(reviewSequence));
   return {
@@ -310,13 +336,15 @@ export async function syncNativeReviewWindowArtifacts(
   }
 }
 
-async function writeWindowArtifacts(input: ReviewWindowArtifactInput, dir: string, work?: BundleInitialization): Promise<void> {
-  await Promise.all([
-    writeExchangeArtifacts(dir, input.exchanges.slice(-1), input.workspaceRoot
-      ? { selectedCwd: input.cwd, workspaceRoot: input.workspaceRoot }
-      : undefined, work),
-    writeReviewIndex(dir, input.workspaceRoot ?? input.cwd, input.cwd, input.currentReviewSequence, input.exchanges, false, work, input.dir),
-  ]);
+async function writeWindowArtifacts(input: ReviewWindowArtifactInput, dir: string, work = new BundleInitialization()): Promise<void> {
+  const prior = await priorToolHistory(input.dir);
+  const exchanges = input.exchanges.slice(-1);
+  const { history, byExchange } = planToolHistory(prior, exchanges, []);
+  await writeExchangeArtifacts(dir, exchanges, input.workspaceRoot
+    ? { selectedCwd: input.cwd, workspaceRoot: input.workspaceRoot }
+    : undefined, new BundleContentStore(dir, input.dir, work), work, input.dir, byExchange);
+  await writeReviewIndex(dir, input.workspaceRoot ?? input.cwd, input.cwd, input.currentReviewSequence, input.exchanges,
+    false, work, input.dir, history, toolHistoryGuide(history, prior.reviewedThrough));
 }
 
 interface ReviewExchangeBundleOwner {
@@ -326,25 +354,14 @@ interface ReviewExchangeBundleOwner {
 
 async function writeCurrentReviewFiles(
   dir: string,
-  request: string,
-  changedFiles: unknown,
-  patch: string,
-  sideEffectPatch: string,
-  prompt: string,
-  evidence: EvidenceBundle | undefined,
+  invocationPath: string,
   changeIdentity: ChangeIdentity | undefined,
   work = new BundleInitialization(),
 ): Promise<void> {
   const currentDir = join(dir, "current");
   await work.mkdir(currentDir, { recursive: true });
   const writes: Array<Promise<void>> = [
-    work.writeFile(join(dir, "request.md"), request, "utf8"),
-    work.writeFile(join(currentDir, "changed-files.json"), JSON.stringify(changedFiles, null, 2), "utf8"),
-    work.writeFile(join(currentDir, "cumulative.patch"), patch, "utf8"),
-    work.writeFile(join(currentDir, "side-effect.patch"), sideEffectPatch, "utf8"),
-    work.writeFile(join(currentDir, "reviewer-context.md"), prompt, "utf8"),
-    work.writeFile(join(currentDir, "evidence.json"), JSON.stringify(evidence ?? null, null, 2), "utf8"),
-    work.writeFile(join(currentDir, "evidence.md"), evidence?.markdown ?? "", "utf8"),
+    work.writeFile(join(currentDir, "evidence.json"), JSON.stringify({ snapshot: `${invocationPath}/evidence.json` }), "utf8"),
   ];
   if (changeIdentity) {
     writes.push(work.writeFile(join(currentDir, "change-identity.json"), JSON.stringify(changeIdentity, null, 2), "utf8"));
@@ -355,19 +372,20 @@ async function writeCurrentReviewFiles(
 }
 
 async function writeExchangeArtifacts(
-  dir: string, exchanges: ReviewExchangeContext[], pathRoots?: EvidencePathRoots,
-  work = new BundleInitialization(),
+  dir: string, exchanges: ReviewExchangeContext[], pathRoots: EvidencePathRoots | undefined,
+  store: BundleContentStore, work: BundleInitialization, publishedDir: string, byExchange: Map<number, EvidenceEvent[]>,
 ): Promise<void> {
   for (const exchange of exchanges) {
-    const evidenceEvents = normalizeEvidenceEventPaths(exchange.evidenceEvents, pathRoots);
-    const artifactExchange = { ...exchange, evidenceEvents };
     const exchangeDir = join(dir, "exchanges", sequencePath(exchange.sequence));
     const metadataPath = join(exchangeDir, "metadata.json");
     const completionPath = join(exchangeDir, ".complete");
-    if (await work.access(completionPath).then(() => true, () => false)) {
+    // Completed exchanges are immutable; do not stage a copy publication would discard.
+    if (await work.access(join(publishedDir, "exchanges", sequencePath(exchange.sequence), ".complete")).then(() => true, () => false)) {
       continue;
     }
     await work.mkdir(exchangeDir, { recursive: true });
+    const events = normalizeEvidenceEventPaths(byExchange.get(exchange.sequence) ?? [], pathRoots);
+    const index = await toolIndex(events, store, dir, exchange.evidenceEvents);
     await Promise.all([
       work.writeFile(metadataPath, JSON.stringify({
         sequence: exchange.sequence,
@@ -379,12 +397,11 @@ async function writeExchangeArtifacts(
       }, null, 2), "utf8"),
       work.writeFile(join(exchangeDir, "submitted.patch"), exchange.workspacePatch || "(no submitted workspace changes)", "utf8"),
       work.writeFile(join(exchangeDir, "side-effects.patch"), exchange.sideEffectPatch || "(no captured side-effect changes)", "utf8"),
-      work.writeFile(join(exchangeDir, "tool-events.json"), JSON.stringify(evidenceEvents, null, 2), "utf8"),
-      work.writeFile(join(exchangeDir, "tool-events.md"), renderExchangeEvents(artifactExchange), "utf8"),
+      work.writeFile(join(exchangeDir, "tool-events.json"), index, "utf8"),
       work.writeFile(join(exchangeDir, "assistant-summary.md"), exchange.assistantSummaries.join("\n\n---\n\n"), "utf8"),
       work.writeFile(join(exchangeDir, "user-guidance.md"), exchange.userRequests.map((request) => request.text).join("\n\n---\n\n"), "utf8"),
       work.writeFile(join(exchangeDir, "acting-model-usage.json"), JSON.stringify(exchange.actingUsage ?? null, null, 2), "utf8"),
-      work.run(() => writeReviewArtifacts(exchangeDir, exchange.workspaceChanges, exchange.sideEffectChanges, undefined, work)),
+      work.run(() => writeReviewArtifacts(exchangeDir, exchange.workspaceChanges, exchange.sideEffectChanges, undefined, store, work)),
     ]);
     await work.writeFile(completionPath, "", "utf8");
   }
@@ -397,12 +414,16 @@ async function writeReviewIndex(
   reviewSequence: number,
   exchanges: ReviewExchangeContext[],
   question: boolean,
-  work = new BundleInitialization(),
-  publishedDir = dir,
+  work: BundleInitialization,
+  publishedDir: string,
+  toolHistory: ToolHistory,
+  guide: string,
 ): Promise<void> {
   const latestExchange = exchanges.at(-1)?.sequence;
+  const invocation = toolHistory.publication?.path;
   const manifest = {
-    version: 1,
+    version: 2,
+    toolHistory,
     workspace: workspaceRoot,
     ...(workspaceRoot !== cwd ? { selectedCwd: cwd } : {}),
     bundleDir: publishedDir,
@@ -411,13 +432,13 @@ async function writeReviewIndex(
     exchangeSequences: exchanges.map((exchange) => exchange.sequence),
     latestExchange,
     entrypoint: "REVIEW.md",
-    current: {
-      request: "request.md",
-      changedFiles: "current/changed-files.json",
-      cumulativePatch: "current/cumulative.patch",
-      sideEffectPatch: "current/side-effect.patch",
-      evidence: "current/evidence.md",
-      reviewerContext: "current/reviewer-context.md",
+    current: invocation && {
+      request: `${invocation}/request.md`,
+      changedFiles: `${invocation}/changed-files.json`,
+      cumulativePatch: `${invocation}/patch.diff`,
+      sideEffectPatch: `${invocation}/side-effect.patch.diff`,
+      evidence: `${invocation}/evidence.md`,
+      reviewerContext: `${invocation}/reviewer-context.md`,
     },
   };
   const lines = [
@@ -428,10 +449,13 @@ async function writeReviewIndex(
     `Current ${question ? "question" : "review"}: ${reviewSequence}`,
     `Latest completed exchange: ${latestExchange ?? "none"}`,
     "",
-    "Read `request.md`, `current/changed-files.json`, and the current workspace before deciding.",
-    "On the first review, start with `current/cumulative.patch`. For correction reviews, start with the latest `exchanges/<sequence>/submitted.patch`, tool events, and assistant summary, plus the immediately preceding review transmission that caused that exchange.",
-    "`current/reviewer-context.md` contains the complete inlined fallback context. Do not read it by default during a correction review; use it only when the targeted artifacts and current files are insufficient.",
-    "Earlier exchange directories and review results are historical evidence; the current workspace is ground truth.",
+    invocation ? `In \`${invocation}/\`, read \`request.md\`, \`changed-files.json\` and the \`evidence.md\` overview before deciding.` : "No active reviewer invocation. Inspect the completed exchanges below.",
+    "Inspect the workspace within the disclosed evidence method; unrelated changes are not tool observations.",
+    guide,
+    "For retained file versions, use the invocation's `artifacts/index.json`. artifactPath is relative to that invocation.",
+    "On the first review, start with the invocation's `patch.diff`. For correction reviews, start with the latest `exchanges/<sequence>/submitted.patch`, tool events, and assistant summary, plus the immediately preceding review transmission that caused that exchange.",
+    "The invocation's `reviewer-context.md` contains the complete inlined fallback context. Do not read it by default during a correction review; use it only when the targeted artifacts and current files are insufficient.",
+    "Earlier exchanges and review results are historical evidence, not evidence that the current workspace is unchanged.",
     "Do not read every earlier review pass by default. Consult older `implementing-model-transmission.md` and `delivery.json` files only when the latest correction evidence identifies a concrete unresolved dependency or contradiction.",
     "Do not inspect `sessions/`, raw model streams, invocation diagnostics, or any `reviews/<sequence>/reviewers/` and `questions/<sequence>/reviewers/` directories. Those are runtime/output artifacts, not review evidence; official prior results are in `implementing-model-transmission.md`.",
     "A numbered invocation containing `CANCELED.md` is a cancellation tombstone, not a completed reviewer result. It preserves sequence history but contributes no verdict or findings.",
@@ -474,16 +498,6 @@ function buildBundlePrompt(dir: string, invocationDir: string, question: boolean
   ].join("\n");
 }
 
-function renderExchangeEvents(exchange: ReviewExchangeContext): string {
-  if (exchange.evidenceEvents.length === 0) {
-    return "(no tool events captured)\n";
-  }
-  return exchange.evidenceEvents.map((event) => {
-    const paths = event.candidatePaths.length > 0 ? ` paths=${event.candidatePaths.join(",")}` : "";
-    return `- #${event.sequence} ${event.phase} ${event.toolName}${toolOutcomeLabel(event)}${paths}: ${event.summary}`;
-  }).join("\n") + "\n";
-}
-
 function sequencePath(sequence: number): string {
   return String(sequence).padStart(4, "0");
 }
@@ -493,18 +507,24 @@ async function writeReviewArtifacts(
   submittedChanges: ChangedFile[],
   sideEffectChanges: ChangedFile[],
   evidence: EvidenceBundle | undefined,
-  work = new BundleInitialization(),
+  store: BundleContentStore,
+  work: BundleInitialization,
 ): Promise<void> {
   const writes: Array<Promise<void>> = [];
   const artifactIndex: Array<{ kind: string; path: string; artifactPath: string; omitted?: string }> = [];
 
   for (const change of submittedChanges) {
-    writes.push(...writeChangeContent(dir, "submitted", change, artifactIndex, work));
+    writes.push(...writeChangeContent(dir, "submitted", change, artifactIndex, store));
   }
   for (const change of sideEffectChanges) {
-    writes.push(...writeChangeContent(dir, "side-effect", change, artifactIndex, work));
+    writes.push(...writeChangeContent(dir, "side-effect", change, artifactIndex, store));
   }
   for (const candidate of evidence?.candidates ?? []) {
+    if (candidate.afterSnapshot?.content !== undefined) {
+      const { path: artifactPath, written } = store.put(candidate.afterSnapshot.content, dir);
+      writes.push(written);
+      artifactIndex.push({ kind: "evidence-after", path: candidate.path, artifactPath });
+    }
     const snapshot = candidate.baselineSnapshot;
     if (!snapshot?.content) {
       artifactIndex.push({
@@ -515,12 +535,15 @@ async function writeReviewArtifacts(
       });
       continue;
     }
-    const artifactPath = join("artifacts", "evidence-baseline", safeArtifactPath(candidate.path));
-    writes.push(work.run(() => writeArtifact(dir, artifactPath, snapshot.content!, work)));
+    const { path: artifactPath, written } = store.put(snapshot.content, dir);
+    writes.push(written);
     artifactIndex.push({ kind: "evidence-baseline", path: candidate.path, artifactPath });
   }
 
-  writes.push(work.run(() => writeArtifact(dir, join("artifacts", "index.json"), JSON.stringify(artifactIndex, null, 2), work)));
+  writes.push(work.run(async () => {
+    await work.mkdir(join(dir, "artifacts"), { recursive: true });
+    await work.writeFile(join(dir, "artifacts", "index.json"), JSON.stringify(artifactIndex, null, 2), "utf8");
+  }));
   await Promise.all(writes);
 }
 
@@ -529,7 +552,7 @@ function writeChangeContent(
   kind: "submitted" | "side-effect",
   change: ChangedFile,
   artifactIndex: Array<{ kind: string; path: string; artifactPath: string; omitted?: string }>,
-  work: BundleInitialization,
+  store: BundleContentStore,
 ): Array<Promise<void>> {
   const writes: Array<Promise<void>> = [];
   for (const side of ["before", "after"] as const) {
@@ -543,27 +566,9 @@ function writeChangeContent(
       });
       continue;
     }
-    const artifactPath = join("artifacts", kind, side, safeArtifactPath(change.path));
-    writes.push(work.run(() => writeArtifact(dir, artifactPath, content, work)));
+    const { path: artifactPath, written } = store.put(content, dir);
+    writes.push(written);
     artifactIndex.push({ kind: `${kind}-${side}`, path: change.path, artifactPath });
   }
   return writes;
-}
-
-async function writeArtifact(dir: string, relativePath: string, content: string, work: BundleInitialization): Promise<void> {
-  const path = join(dir, relativePath);
-  await work.mkdir(dirname(path), { recursive: true });
-  await work.writeFile(path, content, "utf8");
-}
-
-function safeArtifactPath(path: string): string {
-  const normalized = path.replace(/\\/g, "/");
-  const withoutRoot = normalized.startsWith("/") ? `__absolute__/${normalized.slice(1)}` : normalized;
-  const readable = withoutRoot
-    .split("/")
-    .filter((part) => part && part !== "." && part !== "..")
-    .map((part) => part.replace(/[^a-zA-Z0-9._-]+/g, "_"))
-    .join("/") || "unnamed";
-  const digest = createHash("sha256").update(path).digest("hex").slice(0, 12);
-  return `${readable}--${digest}`;
 }

@@ -38,6 +38,8 @@ export interface ExecutorToolObservation {
   identityOnly?: true;
   /** Adapter-local tool-use id when its stream supplies one. */
   observationId?: string;
+  /** Native subagent responsible for this operation, not a managed task. */
+  childAgentId?: string;
 }
 
 export type ExecutorToolEventObservability =

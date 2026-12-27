@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import test from "node:test";
-import { createReviewBundle, createReviewerQuestionBundle, removeTransientWindowBundle, type ReviewBundleInput } from "../src/bundle";
+import {
+  createReviewBundle, createReviewerQuestionBundle, removeTransientWindowBundle, stageNativeReviewBundle,
+  syncNativeReviewWindowArtifacts, syncReviewWindowArtifacts, type ReviewBundleInput,
+} from "../src/bundle";
 import type { ReviewExchangeContext } from "../src/state";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
 
@@ -71,6 +75,47 @@ function exchange(): ReviewExchangeContext {
   return { sequence: 1, startedAt: "test", endedAt: "test", workspaceChanges: [], sideEffectChanges: [], workspacePatch: "", sideEffectPatch: "", evidenceEvents: [], assistantSummaries: [], userRequests: [] };
 }
 
+function sha256(bytes: string | Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Bundle-relative location of these exact bytes, computed independently of the store. */
+function stored(content: string): string {
+  return join("content", sha256(content));
+}
+
+function change(oldContent: string, newContent: string, path = "large.ts") {
+  return { path, status: "modified" as const, binary: false, oversized: false, oldContent, newContent };
+}
+
+/** Read one pass's or exchange's captured content the way a reviewer does: through its index only.
+ * Digests of the bytes read keep failures legible. */
+async function retrieve(dir: string): Promise<Record<string, string>> {
+  const index = JSON.parse(await fsp.readFile(join(dir, "artifacts", "index.json"), "utf8")) as Array<{ kind: string; path: string; artifactPath: string }>;
+  const contents: Record<string, string> = {};
+  for (const entry of index) {
+    assert.equal(isAbsolute(entry.artifactPath), false);
+    contents[`${entry.kind} ${entry.path}`] = sha256(await fsp.readFile(join(dir, entry.artifactPath)));
+  }
+  return contents;
+}
+
+function digests(contents: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(contents).map(([label, content]) => [label, sha256(content)]));
+}
+
+async function contentNames(dir: string): Promise<string[]> {
+  return (await fsp.readdir(join(dir, "content"))).sort();
+}
+
+function namesOf(...contents: string[]): string[] {
+  return contents.map(sha256).sort();
+}
+
+const LARGE = Array.from({ length: 20_000 }, (_, line) => `export const value${line} = ${line};\n`).join("");
+const EDIT_1 = LARGE.replace("value7 = 7;", "value7 = 'first edit';");
+const EDIT_2 = EDIT_1.replace("value9 = 9;", "value9 = 'second edit \u2713';");
+
 for (const question of [false, true]) {
   test(`failed ${question ? "question" : "review"} invocation mkdir removes only its newly owned root`, async () => {
     await fixture(async ({ input, patch, roots, warnings }) => {
@@ -92,7 +137,7 @@ test("failure drains late artifact, current and exchange writes before removing 
     let settled = 0;
     const failure = new Error("initial write failed");
     patch(mutableFsp, "mkdir", async (path: string, ...args: unknown[]) => {
-      const kind = path.includes(join("artifacts", "submitted")) ? "artifact"
+      const kind = basename(path) === "content" ? "artifact"
         : path.endsWith("current") ? "current" : path.includes(join("exchanges", "0001")) ? "exchange" : undefined;
       if (kind) {
         started.add(kind);
@@ -104,7 +149,7 @@ test("failure drains late artifact, current and exchange writes before removing 
     patch(mutableFsp, "writeFile", async (path: string, ...args: unknown[]) => {
       if (path.endsWith(join("reviews", "0001", "request.md"))) throw failure;
       await (real.writeFile as Function)(path, ...args);
-      if (path.includes(join("artifacts", "submitted")) || path.includes(join("current", "")) || path.includes(join("exchanges", "0001"))) settled++;
+      if (path.includes(join("content", "")) || path.includes(join("current", "")) || path.includes(join("exchanges", "0001"))) settled++;
     });
     const run = createReviewBundle({ ...input, exchanges: [exchange()], submittedChanges: [{ path: "late/file", status: "modified", binary: false, oversized: false, oldContent: "before", newContent: "after" }] });
     let finished = false;
@@ -130,8 +175,8 @@ test("a rejected nested artifact helper still drains its later sibling writes", 
     const started = deferred();
     const failure = new Error("artifact failed");
     patch(mutableFsp, "writeFile", async (path: string, ...args: unknown[]) => {
-      if (path.includes(join("submitted", "before"))) throw failure;
-      if (path.includes(join("submitted", "after"))) { started.resolve(); await gate.promise; }
+      if (path.includes(stored("before"))) throw failure;
+      if (path.includes(stored("after"))) { started.resolve(); await gate.promise; }
       return (real.writeFile as Function)(path, ...args);
     });
     let finished = false;
@@ -153,12 +198,12 @@ test("synchronous nested artifact setup failure drains writes started before its
     const failure = new Error("nested content getter failed");
     let lateWriteCompleted = false;
     patch(mutableFsp, "mkdir", async (path: string, ...args: unknown[]) => {
-      if (path.includes(join("submitted", "before"))) await gate.promise;
+      if (basename(path) === "content") await gate.promise;
       return (real.mkdir as Function)(path, ...args);
     });
     patch(mutableFsp, "writeFile", async (path: string, ...args: unknown[]) => {
       await (real.writeFile as Function)(path, ...args);
-      if (path.includes(join("submitted", "before"))) lateWriteCompleted = true;
+      if (path.includes(stored("before"))) lateWriteCompleted = true;
     });
     const change = {
       path: "late/file", status: "modified" as const, binary: false, oversized: false,
@@ -348,5 +393,146 @@ test("successful review/question initialization and transient retention are unch
     assert.equal(window.bundleDir, undefined);
     assert.equal(fs.existsSync(review.dir), false);
     assert.equal(warnings.length, 0);
+  });
+});
+
+test("unchanged and repeated file content is stored once across passes, exchanges and questions", async () => {
+  await fixture(async ({ input, parent }) => {
+    const first = await createReviewBundle({ ...input, submittedChanges: [change(LARGE, EDIT_1)] });
+    const exchanges: ReviewExchangeContext[] = [{ ...exchange(), workspaceChanges: [change(EDIT_1, EDIT_2)], sideEffectChanges: [change(LARGE, "", "/outside/copy.ts")] }];
+    const later = { ...input, dir: first.dir, exchanges, submittedChanges: [change(LARGE, EDIT_2)] };
+    await createReviewBundle({ ...later, reviewSequence: 2 });
+    await createReviewerQuestionBundle({ ...later, reviewSequence: 3, question: "why?" });
+    exchanges.push({ ...exchange(), sequence: 2, workspaceChanges: [change(EDIT_2, EDIT_1)] });
+    await syncReviewWindowArtifacts({ dir: first.dir, cwd: parent, currentReviewSequence: 3, exchanges });
+
+    // The references depend on nothing outside the bundle, including its location.
+    const moved = join(parent, "moved");
+    real.renameSync(first.dir, moved);
+    assert.deepEqual(await contentNames(moved), namesOf(LARGE, EDIT_1, EDIT_2, ""));
+    assert.deepEqual(await retrieve(join(moved, "reviews", "0001")),
+      digests({ "submitted-before large.ts": LARGE, "submitted-after large.ts": EDIT_1 }), "the earlier change stays inspectable");
+    for (const invocation of [join("reviews", "0002"), join("questions", "0003")]) {
+      assert.deepEqual(await retrieve(join(moved, invocation)), digests({ "submitted-before large.ts": LARGE, "submitted-after large.ts": EDIT_2 }));
+    }
+    assert.deepEqual(await retrieve(join(moved, "exchanges", "0001")), digests({
+      "submitted-before large.ts": EDIT_1, "submitted-after large.ts": EDIT_2,
+      "side-effect-before /outside/copy.ts": LARGE, "side-effect-after /outside/copy.ts": "",
+    }));
+    assert.deepEqual(await retrieve(join(moved, "exchanges", "0002")), digests({ "submitted-before large.ts": EDIT_2, "submitted-after large.ts": EDIT_1 }));
+  });
+});
+
+test("native staging references published content, and discard or rollback leaves it untouched", async () => {
+  await fixture(async ({ input, patch, roots, warnings }) => {
+    const { dir } = await createReviewBundle({ ...input, submittedChanges: [change(LARGE, EDIT_1)] });
+    const second = { ...input, dir, reviewSequence: 2, submittedChanges: [change(LARGE, EDIT_2)],
+      exchanges: [{ ...exchange(), workspaceChanges: [change(EDIT_1, EDIT_2)] }] };
+    const unpublished = async () => {
+      assert.deepEqual(await contentNames(dir), namesOf(LARGE, EDIT_1));
+      assert.deepEqual(await retrieve(join(dir, "reviews", "0001")), digests({ "submitted-before large.ts": LARGE, "submitted-after large.ts": EDIT_1 }));
+      assert.equal(fs.existsSync(join(dir, "reviews", "0002")), false);
+      assert.equal(fs.existsSync(join(dir, "exchanges")), false);
+    };
+
+    const discarded = await stageNativeReviewBundle(second);
+    assert.deepEqual(await contentNames(roots.at(-1)!), namesOf(EDIT_2), "only content the bundle lacks is staged");
+    discarded.discard();
+    await unpublished();
+
+    const refused = await stageNativeReviewBundle(second);
+    const failure = new Error("publication refused");
+    let refuse = true;
+    patch(mutableFs, "renameSync", (from: string, to: string) => {
+      if (refuse && to === join(dir, "manifest.json")) { refuse = false; throw failure; }
+      real.renameSync(from, to);
+    });
+    assert.throws(refused.publish, (error) => error === failure);
+    refused.discard();
+    await unpublished();
+
+    // Two stages can both hold content that neither found published.
+    const [winner, sibling] = [await stageNativeReviewBundle(second), await stageNativeReviewBundle({ ...second, reviewSequence: 3 })];
+    winner.publish(); winner.discard();
+    sibling.publish(); sibling.discard();
+    assert.deepEqual(await contentNames(dir), namesOf(LARGE, EDIT_1, EDIT_2));
+    for (const review of ["0002", "0003"]) {
+      assert.deepEqual(await retrieve(join(dir, "reviews", review)), digests({ "submitted-before large.ts": LARGE, "submitted-after large.ts": EDIT_2 }));
+    }
+    assert.deepEqual(await retrieve(join(dir, "exchanges", "0001")), digests({ "submitted-before large.ts": EDIT_1, "submitted-after large.ts": EDIT_2 }));
+    for (const root of roots.slice(1)) assert.equal(fs.existsSync(root), false, "every staging and cleanup root is gone");
+    assert.equal(warnings.length, 0);
+  });
+});
+
+test("rollback of a first native content directory removes it", async () => {
+  await fixture(async ({ input, patch }) => {
+    const { dir } = await createReviewBundle(input);
+    const stage = await stageNativeReviewBundle({ ...input, dir, reviewSequence: 2, submittedChanges: [change("a", "b")] });
+    const failure = new Error("publication refused");
+    patch(mutableFs, "renameSync", (from: string, to: string) => {
+      if (to === join(dir, "REVIEW.md") && !from.includes(".publish-backups")) throw failure;
+      real.renameSync(from, to);
+    });
+    assert.throws(stage.publish, (error) => error === failure);
+    stage.discard();
+    assert.equal(fs.existsSync(join(dir, "content")), false);
+  });
+});
+
+test("a native no-review exchange publishes only new content and stages nothing for a completed one", async () => {
+  await fixture(async ({ input, parent, roots }) => {
+    const { dir } = await createReviewBundle({ ...input, submittedChanges: [change(LARGE, EDIT_1)] });
+    const window = { dir, cwd: parent, currentReviewSequence: 1, exchanges: [{ ...exchange(), workspaceChanges: [change(EDIT_1, EDIT_2)] }] };
+    await assert.rejects(syncNativeReviewWindowArtifacts(window, () => { throw new Error("no longer owned"); }), /no longer owned/);
+    assert.deepEqual(await contentNames(dir), namesOf(LARGE, EDIT_1));
+    await syncNativeReviewWindowArtifacts(window, (publish) => publish());
+    assert.deepEqual(await contentNames(dir), namesOf(LARGE, EDIT_1, EDIT_2));
+
+    window.exchanges[0]!.workspaceChanges = [change(EDIT_1, "replacement")];
+    await syncNativeReviewWindowArtifacts(window, (publish) => {
+      assert.deepEqual(fs.readdirSync(roots.at(-1)!).sort(), ["REVIEW.md", "manifest.json"]);
+      publish();
+    });
+    assert.deepEqual(await contentNames(dir), namesOf(LARGE, EDIT_1, EDIT_2), "no unreferenced content is published");
+    assert.deepEqual(await retrieve(join(dir, "exchanges", "0001")), digests({ "submitted-before large.ts": EDIT_1, "submitted-after large.ts": EDIT_2 }));
+  });
+});
+
+test("an interrupted or damaged content write is never referenced by a later pass", async () => {
+  await fixture(async ({ input, patch, neighbor }) => {
+    const review = { ...input, dir: neighbor, submittedChanges: [change(LARGE, EDIT_1)] };
+    const failure = new Error("disk full");
+    let interrupt = true;
+    patch(mutableFsp, "writeFile", async (path: string, ...args: unknown[]) => {
+      // Not even a killed process may leave partial bytes under a content name.
+      assert.ok(![LARGE, EDIT_1, EDIT_2].some((content) => path.endsWith(stored(content))));
+      if (interrupt && path.includes(stored(EDIT_1))) {
+        await real.writeFile(path, EDIT_1.slice(0, 100));
+        throw failure;
+      }
+      return (real.writeFile as Function)(path, ...args);
+    });
+    // The bundle belongs to the caller, so the failed pass does not remove it.
+    await assert.rejects(createReviewBundle(review), (error) => error === failure);
+    interrupt = false;
+    assert.equal(fs.existsSync(join(neighbor, stored(EDIT_1))), false, "partial bytes never take a content name");
+    await createReviewBundle(review);
+    assert.deepEqual(await contentNames(neighbor), namesOf(LARGE, EDIT_1));
+
+    await real.writeFile(join(neighbor, stored(LARGE)), "damaged");
+    const stage = await stageNativeReviewBundle({ ...review, reviewSequence: 2 });
+    stage.publish(); stage.discard();
+    assert.equal(sha256(await fsp.readFile(join(neighbor, stored(LARGE)))), sha256(LARGE));
+    await real.writeFile(join(neighbor, stored(LARGE)), "damaged");
+    const third = await createReviewBundle({ ...review, reviewSequence: 3 });
+    assert.deepEqual(await retrieve(third.invocationDir), digests({ "submitted-before large.ts": LARGE, "submitted-after large.ts": EDIT_1 }));
+
+    const concurrent = await Promise.all([4, 5, 6].map((reviewSequence) =>
+      createReviewBundle({ ...review, reviewSequence, submittedChanges: [change(EDIT_1, EDIT_2)] })));
+    for (const { invocationDir } of concurrent) {
+      assert.deepEqual(await retrieve(invocationDir), digests({ "submitted-before large.ts": EDIT_1, "submitted-after large.ts": EDIT_2 }));
+    }
+    assert.deepEqual(await contentNames(neighbor), namesOf(LARGE, EDIT_1, EDIT_2));
   });
 });

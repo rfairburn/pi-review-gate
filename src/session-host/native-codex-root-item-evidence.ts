@@ -7,8 +7,9 @@
  * The relay already decodes the genuine native TUI's own provider traffic in
  * order to project its closed metadata union. This module is the SEPARATE,
  * PRIVATE second path at that same decode edge: it receives the relay's
- * identity-only envelope for the five provider tool item types, decides whether
- * that item belongs to THIS row's exact bound root thread and actual turn, and
+ * identity-only envelope for the provider tool item types, decides whether that
+ * item belongs to THIS row's exact bound root thread and actual turn, or to a
+ * native agent that turn positively owns (see "Native agents" below), and
  * only then asks for the bounded payload, projects one redacted observation, and
  * notes it to the review lane that owns it.
  *
@@ -62,6 +63,26 @@
  *   attested `agent` under the same exact item id and item type. That carries
  *   the provider's own attestation forward; it never invents one.
  *
+ * ## Native agents (#1260)
+ *
+ * A native agent runs on its own thread, so thread and turn ids alone never make
+ * its work this root's. One thing does: a completed `spawnAgent` call, itself
+ * accepted here, that names the agent's thread. That agent is then followed for
+ * the confirmed root turn that spawned it. A later turn follows it again only
+ * once an accepted collaboration call in that turn names it. An agent spawned by
+ * a followed agent is proven the same way.
+ *
+ * - Its observations carry the root's conversation and turn, plus the agent's
+ *   thread as `childAgentId`. They are never presented as the root's own.
+ * - Its items use separate bounded windows, so a busy agent can never exhaust the
+ *   fences that protect the root's evidence.
+ * - Following an agent adds no authority. Its Stop cuts nothing and its terminal
+ *   retires only its own turn. The root's terminal ends all of it.
+ * - Its writes start no review. Both sides are delivered with their content, but
+ *   a write carries no candidate path and the unclassified marker, which the
+ *   shared write check ignores.
+ * - Frames that arrive before the spawn completes prove nothing and are refused.
+ *
  * ## Two different endings: Stop cuts material, a terminal retires the turn
  *
  * A Codex `Stop` hook run begins BEFORE the turn's terminal, and a blocked
@@ -104,9 +125,10 @@
  *   is REJECTED and counted, not projected: the lane is told the gap through
  *   the gap signal, and is never handed a payload whose call side is invented.
  *
- * A bounded history that runs out FAILS CLOSED (`history-full`) rather than
- * deleting a fence: an evicted settled id, or an evicted retirement for a turn
- * the binder still names, would otherwise come back as brand-new work.
+ * A bounded retirement history that runs out FAILS CLOSED (`history-full`)
+ * rather than deleting a fence: an evicted retirement for a turn the binder
+ * still names would otherwise come back as brand-new work. Settled item ids
+ * are exact, scope-lifetime replay fences and are never evicted.
  *
  * ## Failure containment, disclosure, and privacy
  *
@@ -117,7 +139,7 @@
  * thread, retired turn, unproven origin, a frame that was not well-formed text,
  * a required field that was malformed, provisional overflow or supersession,
  * selection re-arm, scope loss, an open item at a cutoff or at a terminal, open
- * item or settled-window overflow, a throwing projector, or a throwing sink.
+ * item or retirement overflow, a throwing projector, or a throwing sink.
  *
  * The observation envelope carries only the binder's exact ids, the provider's
  * exact item id, and the shared projector's already redacted bounded
@@ -127,7 +149,7 @@
  */
 
 import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
-import { codexDynamicToolIsError, codexIdentityIsError, OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
+import { codexDynamicToolIsError, codexIdentityIsError, OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence, isWriteObservation, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
 import {
   isSessionSendToolName,
   redactSessionPeerToolInput,
@@ -137,6 +159,7 @@ import {
 import { hasWithheldSessionSpawnCreation, isSessionSpawnToolName, redactSessionSpawnToolInput } from "./spawn-evidence";
 import { SAFE_CLONE_NOTICES } from "./workspace-creation";
 import { isNativeCodexIdentityOnlyItem } from "./native-codex-tui-relay";
+import { isNativeObservationId } from "./native-review-observations";
 import type {
   NativeCodexTuiRelayFileChange,
   NativeCodexTuiRelayMetadataEvent,
@@ -144,6 +167,7 @@ import type {
   NativeCodexTuiRelayRootItemEnvelope,
   NativeCodexTuiRelayRootItemNotice,
   NativeCodexTuiRelayRootItemPayload,
+  NativeCodexTuiRelaySpecialItem,
 } from "./native-codex-tui-relay";
 import type { NativeCodexTuiRootFactsSnapshot } from "./native-codex-tui-root-facts";
 
@@ -152,11 +176,18 @@ import type { NativeCodexTuiRootFactsSnapshot } from "./native-codex-tui-root-fa
 /** The `adapter` label the shared projector records for this ingress. */
 export const NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER = "codex-tui";
 
-/** Bounded windows, per capture. */
+/** Bounded windows, per capture; settled item ids are scope-lifetime fences. */
 export const NATIVE_CODEX_ROOT_EVIDENCE_MAX_OPEN_ITEMS = 32;
-export const NATIVE_CODEX_ROOT_EVIDENCE_MAX_SETTLED_ITEMS = 128;
+/** Bound for ended child-turn history; settled item ids have no eviction bound. */
+export const NATIVE_CODEX_ROOT_EVIDENCE_MAX_ENDED_CHILD_TURNS = 128;
 export const NATIVE_CODEX_ROOT_EVIDENCE_MAX_PROVISIONAL_ITEMS = 16;
 export const NATIVE_CODEX_ROOT_EVIDENCE_MAX_RETIRED_TURNS = 32;
+/** Native agents followed per selection. */
+export const NATIVE_CODEX_ROOT_EVIDENCE_MAX_CHILDREN = 64;
+/** The shared evidence bound on `childAgentId`. */
+const MAX_CHILD_ID_CHARS = 200;
+/** The marker the shared write check ignores, for a tool whose name proves nothing. */
+const UNCLASSIFIED_EFFECTS = "codex_extension_tool_effects_unclassified";
 
 /* --------------------------------------------------------------- the sink */
 
@@ -358,6 +389,26 @@ interface OpenItem {
   readonly privateSpawn: boolean;
   agentAttested: boolean;
   disclosed: boolean;
+}
+
+/** Every followed agent's tool work inside one root turn, keyed by agent and item id. */
+interface ChildWork {
+  readonly rootTurnId: string;
+  readonly open: Map<string, OpenItem>;
+  readonly settled: Map<string, NativeCodexTuiRelayRootItemEnvelope["itemType"]>;
+}
+
+/** The root scope an observation is delivered under, whoever ran the tool. */
+type ObservationOwner = Pick<NativeCodexRootToolEvidenceObservation, "sessionId" | "turnId" | "toolId">;
+
+function attributed(event: NativeCodexProjectedToolEvidence, child: string | undefined): NativeCodexProjectedToolEvidence {
+  return child === undefined ? event : { ...event, childAgentId: child };
+}
+
+/** #857: a clone request is private from its start through its paired completion. */
+function isPrivateSpawn(payload: NativeCodexTuiRelayRootItemPayload): boolean {
+  return (payload.itemType === "mcpToolCall" || payload.itemType === "dynamicToolCall")
+    && isSessionSpawnToolName(payload.tool) && hasWithheldSessionSpawnCreation(payload.arguments);
 }
 
 /**
@@ -574,9 +625,9 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
   /** Items whose start was published and whose result has not arrived. */
   readonly #open = new Map<string, OpenItem>();
   /**
-   * Turn-scoped item ids whose RESULT was already delivered (bounded). Only a
-   * settled id can prove a replay, and scoping it to the turn is what keeps a
-   * settled id in one turn from suppressing a same-named id in a later one.
+   * Turn-scoped item ids whose RESULT was already delivered. These exact ids
+   * live for the whole capture scope: evicting one could make its replay look
+   * like new work. Scoping by turn still permits legitimate id reuse later.
    */
   readonly #settled = new Map<string, NativeCodexTuiRelayRootItemEnvelope["itemType"]>();
   /** Turns retired by their own real terminal (bounded). Never a Stop. */
@@ -600,6 +651,11 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
    */
   #terminalFenced = false;
   #provisional: ProvisionalTurn | undefined;
+  /** Each proven native agent thread, and the root turn it is followed for. */
+  readonly #children = new Map<string, string>();
+  /** Agent turns that reached their own terminal (bounded). */
+  readonly #endedChildTurns = new Set<string>();
+  #childWork: ChildWork | undefined;
 
   #published = 0;
   #flushed = 0;
@@ -623,7 +679,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       withheld: this.#withheld,
       retiredTurns: this.#retired.size,
       heldNow: this.#provisional?.stages.length ?? 0,
-      openNow: this.#open.size,
+      openNow: this.#open.size + (this.#childWork?.open.size ?? 0),
       discards: Object.freeze(discards) as Readonly<
         Partial<Record<NativeCodexRootEvidenceDiscardReason, number>>
       >,
@@ -653,7 +709,10 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
         scope,
       );
     }
-    if (event.kind === "turn-terminal") this.#retireTurn(event.threadId, event.turnId);
+    if (event.kind === "turn-terminal") {
+      this.#retireTurn(event.threadId, event.turnId);
+      this.#endChildTurn(event.threadId, event.turnId);
+    }
     // Selection, binding, withdrawal, and generation end are all facts the
     // binder already published; this capture follows only what it can read back.
     this.#followAuthority();
@@ -725,6 +784,9 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     if (notice.kind === "terminal-unproven") {
       const authority = this.#authority();
       if (notice.threadId !== null && authority.kind !== "none" && notice.threadId !== authority.threadId) {
+        // It cannot end the root turn. A followed agent may have ended, though,
+        // so stop following it.
+        this.#children.delete(notice.threadId);
         return;
       }
       this.#terminalFenced = true;
@@ -734,6 +796,8 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       const lostOpen = [...this.#open.values()].filter((item) =>
         this.#matchesVerifiedTurn(authority, item.threadId, item.turnId)).length;
       this.#open.clear();
+      const lostChild = this.#releaseChildWork();
+      if (lostChild > 0) this.#discard("terminal-unproven", lostChild, authority);
       if (lostOpen > 0) this.#discard("terminal-unproven", lostOpen, authority);
       if (open > lostOpen || (open === 0 && held === undefined)) {
         this.#discard("terminal-unproven", Math.max(1, open - lostOpen), { kind: "none" });
@@ -749,7 +813,9 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       // Only independently readable identities can establish which turn lost
       // coverage, either now or when this request's own reply confirms it.
       const { threadId, turnId, reason, pendingTurnStartToken } = notice;
-      if (reason !== "foreign-source" && threadId !== undefined && turnId !== undefined
+      if (reason !== "foreign-source" && threadId !== undefined && this.#followsChild(authority, threadId)) {
+        this.#discardItem(reason, authority.threadId, authority.turnId, undefined);
+      } else if (reason !== "foreign-source" && threadId !== undefined && turnId !== undefined
         && !this.#isRetired(threadId, turnId)) {
         this.#discardItem(reason, threadId, turnId, pendingTurnStartToken);
       } else {
@@ -772,7 +838,11 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     /* --- scope first, always: nothing below has read a payload field. --- */
 
     if (envelope.threadId !== authority.threadId) {
-      // A child, helper, sibling, or foreign thread is never this row's root.
+      if (this.#followsChild(authority, envelope.threadId)) {
+        this.#observeChild(authority, notice.item);
+        return;
+      }
+      // An unproven child, helper, sibling, or foreign thread is never this row's.
       this.#discard("not-root-thread", 1, { kind: "none" });
       return;
     }
@@ -836,7 +906,9 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     }
 
     if (isNativeCodexIdentityOnlyItem(envelope.itemType)) {
-      this.#observeIdentityOnly(notice.item, token, discardItem);
+      // An unconfirmed turn holds payload stages only. Disclose, never read.
+      if (token !== undefined) discardItem("authority-unproven");
+      else this.#observeSpecial(notice.item, { sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId });
       return;
     }
 
@@ -883,22 +955,183 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
   }
 
   /**
-   * #1222: a root tool whose payload this lane never reads. Its completion names
-   * the tool and outcome, as for an unsupported Claude Code tool. Its start is
-   * not synthesized. It takes no open or settled slot, so it can never exhaust
-   * the fences that protect captured payloads; the owning lane already admits
-   * one result per exact turn and item id.
+   * #1222, #1260: a collaboration, image, or sleep call. The shared executor
+   * projection chooses its safe fields, and this lane redacts and bounds them. A
+   * completion that projection kept nothing of still names the tool and outcome.
+   * Neither phase takes an open or settled slot, so these calls can never exhaust
+   * the fences that protect other payloads; the owning lane already admits one
+   * call and one result per exact turn, agent, and item id.
+   *
+   * None of these tools writes a workspace file, so whatever its name or fields
+   * resemble, no path is kept and none counts as a write.
    */
-  #observeIdentityOnly(
-    item: NativeCodexTuiRelayRootItemNotice,
-    token: number | undefined,
-    discard: (reason: NativeCodexRootEvidenceDiscardReason) => void,
-  ): void {
-    if (item.envelope.phase !== "completed") return;
-    // An unconfirmed turn holds payload stages only. Disclose, never publish.
-    if (token !== undefined) { discard("authority-unproven"); return; }
-    const { toolName, outcome } = item.readIdentity();
-    this.#deliverIdentity(item.envelope, toolName, codexIdentityIsError(outcome));
+  #observeSpecial(item: NativeCodexTuiRelayRootItemNotice, owner: ObservationOwner, child?: string): void {
+    const completed = item.envelope.phase === "completed";
+    let special: NativeCodexTuiRelaySpecialItem = {};
+    try {
+      special = item.readSpecial?.() ?? {};
+    } catch {
+      this.#discard("projector-error");
+    }
+    if (special.agents !== undefined) this.#followAgents(special.agents, owner);
+    const observed = special.observation;
+    if (observed === undefined || observed.identityOnly === true) {
+      if (!completed) return;
+      const { toolName, outcome } = item.readIdentity();
+      this.#deliverIdentity(owner, toolName, codexIdentityIsError(outcome), child);
+      return;
+    }
+    let projection: ReturnType<NativeCodexProjectToolEvidence>;
+    try {
+      projection = this.#project({
+        stage: completed ? "end" : "start",
+        toolName: observed.toolName,
+        adapter: NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER,
+        observationId: owner.toolId,
+        ...(observed.toolInput === undefined ? {} : { toolInput: observed.toolInput }),
+        ...(completed ? { result: observed.result, isError: observed.isError } : {}),
+      });
+    } catch {
+      this.#discard("projector-error");
+      return;
+    }
+    let event: NativeCodexProjectedToolEvidence = { ...projection.event, candidatePaths: [] };
+    // Added, never substituted: a signal such as a declined approval still counts.
+    if (observed.extensionTool === true || isWriteObservation(event)) {
+      event = { ...event, riskSignals: [...event.riskSignals, UNCLASSIFIED_EFFECTS] };
+    }
+    event = attributed(event, child);
+    this.#deliver({
+      ...owner, ...(completed ? { result: event } : { call: event }), ...(projection.incomplete ? { incomplete: true } : {}),
+    });
+  }
+
+  /* -------------------------------------------------------- native agents */
+
+  #followsChild(authority: Authority, threadId: string): authority is Extract<Authority, { kind: "bound" }> {
+    return authority.kind === "bound" && this.#children.get(threadId) === authority.turnId
+      && this.#matchesVerifiedTurn(authority, authority.threadId, authority.turnId)
+      && !this.#isRetired(authority.threadId, authority.turnId);
+  }
+
+  /** Only a completed spawn proves a new agent. Any accepted call carries a proven one into its turn. */
+  #followAgents(agents: NonNullable<NativeCodexTuiRelaySpecialItem["agents"]>, owner: ObservationOwner): void {
+    for (const id of agents.threadIds) {
+      if (id === owner.sessionId || (!agents.spawned && !this.#children.has(id))) continue;
+      if (!isNativeObservationId(id) || id.length > MAX_CHILD_ID_CHARS) this.#discard("item-shape");
+      else if (!this.#children.has(id) && this.#children.size >= NATIVE_CODEX_ROOT_EVIDENCE_MAX_CHILDREN) this.#discard("history-full");
+      else this.#children.set(id, owner.turnId);
+    }
+  }
+
+  /** One item of a followed agent, under the same identity-before-payload rules as the root's. */
+  #observeChild(authority: Extract<Authority, { kind: "bound" }>, item: NativeCodexTuiRelayRootItemNotice): void {
+    const { envelope } = item;
+    const { threadId: child, itemType } = envelope;
+    const completed = envelope.phase === "completed";
+    const discard = (reason: NativeCodexRootEvidenceDiscardReason): void =>
+      this.#discardItem(reason, authority.threadId, authority.turnId, undefined);
+    if (this.#endedChildTurns.has(scopeKey(child, envelope.turnId))) {
+      this.#discard("retired-turn", 1, { kind: "none" });
+      return;
+    }
+    if (this.#historyFull) { discard("history-full"); return; }
+    if (this.#terminalFenced) { discard("terminal-unproven"); return; }
+    const owner: ObservationOwner = { sessionId: authority.threadId, turnId: authority.turnId, toolId: envelope.itemId };
+    if (isNativeCodexIdentityOnlyItem(itemType)) {
+      this.#observeSpecial(item, owner, child);
+      return;
+    }
+
+    if (this.#childWork?.rootTurnId !== authority.turnId) {
+      this.#childWork = { rootTurnId: authority.turnId, open: new Map(), settled: new Map() };
+    }
+    const work = this.#childWork;
+    const key = `${child}\u0000${envelope.itemId}`;
+    const open = work.open.get(key);
+    const settledType = work.settled.get(key);
+    if (settledType !== undefined) {
+      discard(settledType === itemType ? "duplicate-item" : "pairing-mismatch");
+      return;
+    }
+    if (open !== undefined && (open.turnId !== envelope.turnId || open.itemType !== itemType)) {
+      discard("pairing-mismatch");
+      return;
+    }
+    if (itemType === "commandExecution" && envelope.sourceScope !== "agent" && open?.agentAttested !== true) {
+      discard("source-unproven");
+      return;
+    }
+    if (completed && open === undefined) { discard("unmatched-completion"); return; }
+    if (!completed && open !== undefined) {
+      if (envelope.sourceScope === "agent") open.agentAttested = true;
+      return;
+    }
+    if (!completed && work.open.size >= NATIVE_CODEX_ROOT_EVIDENCE_MAX_OPEN_ITEMS) { discard("open-items-overflow"); return; }
+
+    let payload: NativeCodexTuiRelayRootItemPayload | null = null;
+    try {
+      payload = item.readPayload();
+    } catch {
+      payload = null;
+    }
+    const settle = (): void => {
+      work.open.delete(key);
+      work.settled.set(key, itemType);
+    };
+    if (payload === null) {
+      discard("item-shape");
+      if (open === undefined) return;
+      const { outcome } = item.readIdentity();
+      if (outcome === "declined") return;
+      settle();
+      this.#deliverIdentity(owner, open.toolName, codexIdentityIsError(outcome), child);
+      return;
+    }
+    const privateSpawn = open?.privateSpawn === true || isPrivateSpawn(payload);
+    const projection = this.#projectStage(envelope, payload, privateSpawn);
+    if (projection === undefined) return;
+    let event = attributed(projection.event, child);
+    if (isWriteObservation(event)) {
+      // Recorded in full, but never a review trigger of its own.
+      event = { ...event, candidatePaths: [], riskSignals: [...event.riskSignals, UNCLASSIFIED_EFFECTS] };
+    }
+    const incomplete = projection.incomplete || payload.truncated || privateSpawn || open?.disclosed === true;
+    if (completed) {
+      settle();
+      this.#deliver({ ...owner, result: event, ...(incomplete ? { incomplete } : {}) });
+      return;
+    }
+    work.open.set(key, {
+      threadId: child, turnId: envelope.turnId, itemType, toolName: toolNameOf(payload), privateSpawn,
+      agentAttested: envelope.sourceScope === "agent", disclosed: false,
+    });
+    this.#deliver({ ...owner, call: event, ...(incomplete ? { incomplete } : {}) });
+  }
+
+  /** An agent's own terminal ends that agent turn only, never the root's. */
+  #endChildTurn(threadId: string, turnId: string): void {
+    if (!this.#children.has(threadId)) return;
+    // Forgetting an ended turn would re-admit its late frames, so stop following instead.
+    if (this.#endedChildTurns.size >= NATIVE_CODEX_ROOT_EVIDENCE_MAX_ENDED_CHILD_TURNS) this.#children.delete(threadId);
+    else this.#endedChildTurns.add(scopeKey(threadId, turnId));
+    const work = this.#childWork;
+    const authority = this.#authority();
+    if (work === undefined || authority.kind === "none") return;
+    let lost = 0;
+    for (const [key, item] of [...work.open]) {
+      if (item.threadId !== threadId || item.turnId !== turnId) continue;
+      work.open.delete(key);
+      if (!item.disclosed) lost += 1;
+    }
+    if (lost > 0) this.#discardItem("terminal-without-cutoff", authority.threadId, work.rootTurnId, undefined, lost);
+  }
+
+  /** Drop every agent's window. Returns the open items whose loss was not disclosed yet. */
+  #releaseChildWork(): number {
+    const lost = [...this.#childWork?.open.values() ?? []].filter((item) => !item.disclosed).length;
+    this.#childWork = undefined;
+    return lost;
   }
 
   /** A paired call completed, but its result shape was unreadable: keep its name and outcome. */
@@ -911,13 +1144,15 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     if (outcome === "declined") return;
     this.#open.delete(envelope.itemId);
     this.#noteSettled(itemKey, envelope.itemType);
-    this.#deliverIdentity(envelope, open.toolName, codexIdentityIsError(outcome));
+    this.#deliverIdentity({ sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId },
+      open.toolName, codexIdentityIsError(outcome));
   }
 
-  #deliverIdentity(envelope: NativeCodexTuiRelayRootItemEnvelope, toolName: string, isError: boolean | undefined): void {
+  #deliverIdentity(owner: ObservationOwner, toolName: string, isError: boolean | undefined, child?: string): void {
     this.#deliver({
-      sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, incomplete: true,
-      result: uncapturedToolResultEvidence(toolName, NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER, envelope.itemId, isError),
+      ...owner, incomplete: true,
+      result: attributed(uncapturedToolResultEvidence(
+        toolName, NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER, owner.toolId, isError), child),
     });
   }
 
@@ -934,18 +1169,6 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     discard: (reason: NativeCodexRootEvidenceDiscardReason) => void,
   ): "accept" | "refresh" | "reject" {
     const open = this.#open.get(envelope.itemId);
-
-    // A result that could not be RECORDED is refused here, ahead of every
-    // pairing short-circuit, so an unrecordable paired completion never has its
-    // payload extracted either. An open id is a replay fence the moment its call
-    // was published, so the lane stops rather than over-counting.
-    if (envelope.phase === "completed"
-      && !this.#settled.has(itemKey)
-      && this.#settled.size >= NATIVE_CODEX_ROOT_EVIDENCE_MAX_SETTLED_ITEMS) {
-      this.#historyFull = true;
-      discard("history-full");
-      return "reject";
-    }
 
     // A stage whose partner is already in the HELD batch is matched, not
     // orphaned: the provider may emit both phases before the binder confirms the
@@ -1115,7 +1338,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     if (authority.kind === "bound"
       && previousVerifiedTurn !== undefined
       && authority.turnId !== previousVerifiedTurn) {
-      const released = this.#open.size;
+      const released = this.#open.size + this.#releaseChildWork();
       this.#open.clear();
       // The coverage gap belongs to the turn that lost its items, not the one
       // that just began.
@@ -1233,6 +1456,13 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       openAtCutoff += 1;
       this.#deliver({ sessionId: threadId, turnId, toolId, incomplete: true });
     }
+    // An observation with neither side cannot name its agent, so an agent's open
+    // item is disclosed by the gap alone.
+    for (const open of this.#childWork?.open.values() ?? []) {
+      if (open.disclosed) continue;
+      open.disclosed = true;
+      openAtCutoff += 1;
+    }
     if (openAtCutoff > 0) this.#discard("open-at-cutoff", openAtCutoff);
     this.#cutoffs += 1;
   }
@@ -1263,6 +1493,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       open += 1;
       this.#deliver({ sessionId: threadId, turnId, toolId, incomplete: true });
     }
+    if (this.#childWork?.rootTurnId === turnId) open += this.#releaseChildWork();
     if (open > 0) this.#discard("terminal-without-cutoff", open, { kind: "bound", threadId, turnId });
 
     const provisional = this.#provisional;
@@ -1365,16 +1596,6 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       }
     }
 
-    // A result paired with an open item still has to be RECORDED, or its replay
-    // can never be proved again. If the window cannot hold it, refuse the result
-    // and stop this selection rather than delivering evidence with no fence.
-    if (isResult && !this.#settled.has(itemKey)
-      && this.#settled.size >= NATIVE_CODEX_ROOT_EVIDENCE_MAX_SETTLED_ITEMS) {
-      this.#historyFull = true;
-      this.#discard("history-full");
-      return;
-    }
-
     // Re-checked here because a flushed batch can hold several starts competing
     // for the slots that remain: admitting them all at precheck time, when the
     // window still had room for each one seen alone, would still overfill it.
@@ -1383,11 +1604,9 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       return;
     }
 
-    // #857: a clone request is private from its start through its paired
-    // completion, whose arguments are optional and whose text is provider data.
-    const privateSpawn = open?.privateSpawn === true
-      || ((payload.itemType === "mcpToolCall" || payload.itemType === "dynamicToolCall")
-        && isSessionSpawnToolName(payload.tool) && hasWithheldSessionSpawnCreation(payload.arguments));
+    // A completion's arguments are optional and its text is provider data, so the
+    // start's own privacy carries over.
+    const privateSpawn = open?.privateSpawn === true || isPrivateSpawn(payload);
     const projection = this.#projectStage(envelope, payload, privateSpawn);
     if (projection === undefined) return;
 
@@ -1459,17 +1678,23 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       this.#discard("projector-error");
       return undefined;
     }
-    const event = projection.event;
+    const projectedEvent = projection.event;
+    // Collection omission markers are display diagnostics, never filesystem
+    // identities. Keep them in detail without letting them become write targets.
+    const candidatePaths = projectedEvent.candidatePaths.filter((path) => !/\[\.\.\. truncated/.test(path));
+    const event = candidatePaths.length === projectedEvent.candidatePaths.length
+      ? projectedEvent : { ...projectedEvent, candidatePaths };
     // #754: an untrusted extension tool's effects are unclassified. Preserve the
     // projected name and content for display, but carry NO positive finding: no
-    // candidate path and no signal but the unclassified marker, which the shared
+    // candidate path or write signal. Keep the reported approval outcome and
+    // the unclassified marker, which the shared
     // eligibility check ignores even when the label collides with a known
     // direct tool such as `write`. This neither asserts nor denies a mutation;
     // a real workspace delta still qualifies a snapshot on its own.
     const extensionTool = isExtensionTool(payload, this.#sink.managedServerName);
     return {
       event: extensionTool
-        ? { ...event, candidatePaths: [], riskSignals: ["codex_extension_tool_effects_unclassified"] }
+        ? { ...event, candidatePaths: [], riskSignals: [...event.riskSignals.filter(signal => signal === "approval_declined"), UNCLASSIFIED_EFFECTS] }
         : event,
       incomplete: projection.incomplete === true,
     };
@@ -1486,17 +1711,9 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     }
   }
 
-  /** Remember a settled item id, bounded, and FAIL CLOSED on exhaustion. */
+  /** Remember an exact settled id for the rest of this capture scope. */
   #noteSettled(key: string, itemType: NativeCodexTuiRelayRootItemEnvelope["itemType"]): void {
     if (this.#settled.has(key)) return;
-    if (this.#settled.size >= NATIVE_CODEX_ROOT_EVIDENCE_MAX_SETTLED_ITEMS) {
-      // Counting an eviction does not stop the evicted identity coming back as
-      // "new" work, so a fence is never deleted out from under a replay check:
-      // this selection stops admitting payloads instead.
-      this.#historyFull = true;
-      this.#discard("history-full");
-      return;
-    }
     this.#settled.set(key, itemType);
   }
 
@@ -1516,8 +1733,10 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
   }
 
   #dropHeld(reason: NativeCodexRootEvidenceDiscardReason): void {
-    const held = this.#heldCount();
+    const held = this.#heldCount() + this.#releaseChildWork();
     if (held > 0) this.#discard(reason, held);
+    this.#children.clear();
+    this.#endedChildTurns.clear();
     this.#provisional = undefined;
     this.#open.clear();
     // The whole scope is gone, so its fences and their exhaustion go with it: a

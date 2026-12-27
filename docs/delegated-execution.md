@@ -316,11 +316,12 @@ current-work tool evidence. The
 contract and the warning-bearing fallback, including allowed first-baseline
 fallback for InPlace before work.
 
-For Codex workers, completed collaboration, image viewing, image generation,
-and sleep calls show the tool name and outcome with “payload not captured”.
-If Codex gives no outcome, the reviewer sees “not reported”, not success.
-These observations omit collaboration prompts, agent data, image paths, and
-image content. They do not count as writes or trigger review on their own.
+Pi, Claude Code and Codex workers use the same [reviewer tool history](review-workflow.md#inspecting-tool-history)
+as primary sessions. An earlier failure stays inspectable after a correction,
+without sending the whole log to every reviewer. A native child’s observations
+are separate from the parent’s assignment and the result returned to it.
+Collaboration, image and sleep calls do not count as writes or trigger review
+on their own. A missing outcome means “not reported”, not success.
 
 Tool-only review never replaces the isolated input capture needed to construct a
 worker workspace, nor its verified candidate checkpoint or landing inputs. Even

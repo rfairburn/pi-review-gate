@@ -22,9 +22,13 @@ import { BoundedTextAccumulator, MEBIBYTE } from "../../jsonl";
 import { parseClaudeUsage } from "../../usage";
 import { ClaudeStreamJsonParser, ClaudeStreamActivityExtractor } from "../progress";
 import { writeExecutorArtifacts } from "../artifacts";
-import type { ExecutorAdapter, ExecutorInteractionAcknowledgement, ExecutorRequest, ExecutorTurn } from "../types";
+import type { ExecutorAdapter, ExecutorInteractionAcknowledgement, ExecutorRequest, ExecutorToolObservation, ExecutorTurn } from "../types";
 import { createExecutorToolCatalog, rejectPreCutoverRequestFields } from "../tool-catalog";
 import { isRecord } from "../../record-guard";
+import { redactSensitiveText } from "../../redaction";
+import { retainedPositions } from "../../evidence";
+import { hasWithheldSessionSpawnCreation, isSessionSpawnToolName, SESSION_SPAWN_WITHHELD_CLONE } from "../../session-host/spawn-evidence";
+import { SAFE_CLONE_NOTICES } from "../../session-host/workspace-creation";
 import { currentWatchObserver, type WatchObserver } from "../watch-events";
 
 const dynamicImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<typeof import("@anthropic-ai/claude-agent-sdk")>;
@@ -82,6 +86,19 @@ const CLAUDE_NATIVE_BACKGROUND_INSPECTION_PROMPT = [
   "Inspect the completed task results and the workspace before finishing: read the task output and check the files or commands it affected, address any failure, and report only what you actually observed.",
   "Do not start new background work unless the original task still requires it, and then finish the original task with your final response.",
 ].join(" ");
+
+/** One provider tool call. IDs are local to the root or child launch. */
+interface ClaudeToolUseRecord {
+  toolName: string;
+  toolInput: Record<string, unknown>;
+}
+
+interface ClaudeChildToolActivity {
+  /** Parent launch tool-use id -> provider-reported native subagent id. */
+  agentIds: Map<string, string>;
+  /** Child observations waiting for that structured launch result. */
+  pending: Map<string, ExecutorToolObservation[]>;
+}
 
 /**
  * Live native background state for one Claude run. `tasks` mirrors the SDK
@@ -293,7 +310,8 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
     query = sdk.query({ prompt: input, options });
     const activeQuery = query;
     const unmatchedResults = new Map<string, SDKResultMessage>();
-    const toolUses = new Map<string, { toolName: string; toolInput: Record<string, unknown> }>();
+    const toolUses = new Map<string, ClaudeToolUseRecord>();
+    const childToolActivity: ClaudeChildToolActivity = { agentIds: new Map(), pending: new Map() };
     let settleNow: (() => void) | undefined;
     // #218: while the SDK level signal reports live background tasks, a
     // matching success result is not final. When that level drains, one
@@ -404,7 +422,7 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
             stdout.append(line);
             parser.push(line);
             activity.push(line);
-            observeClaudeToolActivity(message, request.onToolObservation, toolUses, nativeBackground);
+            observeClaudeToolActivity(message, request.onToolObservation, toolUses, childToolActivity, nativeBackground);
             observeClaudeWatchEvent(message, observe);
             if (typeof message.session_id === "string") effectiveSessionId = message.session_id;
             if (message.type === "system" && message.subtype === "background_tasks_changed") {
@@ -454,6 +472,11 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
           if (!finished && !timedOut && !aborted && !interruptedByControl
             && nativeBackgroundObligationOutstanding(nativeBackground)) {
             protocolFailure ??= describeOutstandingNativeBackground(nativeBackground);
+          }
+          try {
+            flushClaudeChildToolObservations(request.onToolObservation, childToolActivity);
+          } catch (error) {
+            protocolFailure ??= messageOf(error);
           }
           resolveSettlement();
         }
@@ -902,13 +925,168 @@ async function consumeMessages(
   }
 }
 
+const CLAUDE_MEDIA_OMISSION = "[media payload omitted]";
+const CLAUDE_MEDIA_BYTE_KEYS: ReadonlySet<string> = new Set([
+  "base64", "blob", "bytes", "buffer", "imagebytes", "contentbytes",
+]);
+
+function claudeEncodedMedia(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  return /^data:.*;base64,/iu.test(value)
+    || (value.length >= 32 && /^[A-Za-z0-9+/_-]+={0,2}$/u.test(value));
+}
+
+function claudeMediaMime(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const mime = value.toLowerCase();
+  return /^(image|audio|video)(?:\/|$)/u.test(mime)
+    || /^(application\/(pdf|octet-stream)|pdf)(?:;|$)/u.test(mime);
+}
+
+function claudeMediaRecord(value: Record<string, unknown>): boolean {
+  const type = Object.getOwnPropertyDescriptor(value, "type")?.value;
+  if (typeof type === "string" && /^(image|audio|video|document|pdf)$/iu.test(type)) return true;
+  if (["mimeType", "mediaType", "media_type"].some((key) =>
+    claudeMediaMime(Object.getOwnPropertyDescriptor(value, key)?.value))) return true;
+  if (["base64", "blob", "bytes", "buffer", "imageBytes", "contentBytes"].some((key) => Object.hasOwn(value, key))) {
+    return true;
+  }
+  if (["data", "content"].some((key) => Object.hasOwn(value, key) && claudeEncodedMedia(value[key]))) return true;
+  return false;
+}
+
+function claudeMediaMetadata(value: Record<string, unknown>, depth = 0): Record<string, unknown> {
+  if (depth >= 4 || !isRecord(value) || Array.isArray(value)) return {};
+  const metadata: Record<string, unknown> = {};
+  for (const key of ["type", "caption", "path", "filePath", "uri", "mimeType", "mediaType", "media_type", "name"]) {
+    const child = value[key];
+    if (typeof child === "string" || typeof child === "number" || typeof child === "boolean" || child === null) {
+      metadata[key] = child;
+    }
+  }
+  for (const key of ["file", "source", "resource"]) {
+    const child = value[key];
+    if (isRecord(child) && !Array.isArray(child)) {
+      const nested = claudeMediaMetadata(child, depth + 1);
+      if (Object.keys(nested).length > 0) metadata[key] = nested;
+    }
+  }
+  return metadata;
+}
+
+function projectClaudeContentValue(value: unknown, depth = 0): unknown {
+  if (depth >= 6) return CLAUDE_MEDIA_OMISSION;
+  if (Array.isArray(value)) {
+    return Array.from(retainedPositions(value.length, 20), position => typeof position === "string"
+      ? position : projectClaudeContentValue(value[position], depth + 1));
+  }
+  if (ArrayBuffer.isView(value)) return CLAUDE_MEDIA_OMISSION;
+  if (!isRecord(value)) return value;
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  if (prototype !== Object.prototype && prototype !== null) return CLAUDE_MEDIA_OMISSION;
+  if (claudeMediaRecord(value)) return { ...claudeMediaMetadata(value), payload: CLAUDE_MEDIA_OMISSION };
+  const entries = Object.entries(value);
+  const projected: Record<string, unknown> = {};
+  for (const position of retainedPositions(entries.length, 30)) {
+    if (typeof position === "string") {
+      projected[position] = true;
+      continue;
+    }
+    const [key, child] = entries[position]!;
+    const normalized = key.toLowerCase();
+    if (CLAUDE_MEDIA_BYTE_KEYS.has(normalized) || normalized === "blob"
+      || ((normalized === "data" || normalized === "content") && claudeEncodedMedia(child))) {
+      projected[key] = CLAUDE_MEDIA_OMISSION;
+      continue;
+    }
+    projected[key] = projectClaudeContentValue(child, depth + 1);
+  }
+  return projected;
+}
+
+function projectClaudeToolResultContent(content: unknown, call?: ClaudeToolUseRecord): unknown {
+  try {
+    if (call && isSessionSpawnToolName(call.toolName) && hasWithheldSessionSpawnCreation(call.toolInput)) {
+      const notice = Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : content;
+      return typeof notice === "string" && SAFE_CLONE_NOTICES.has(notice) ? notice : SESSION_SPAWN_WITHHELD_CLONE;
+    }
+    return projectClaudeContentValue(content);
+  } catch {
+    return CLAUDE_MEDIA_OMISSION;
+  }
+}
+
+function isClaudeChildScopeId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 200 && /^[A-Za-z0-9_-]+$/u.test(value)
+    && redactSensitiveText(value) === value;
+}
+
+function claudeMessageParentToolUseId(value: Record<string, unknown>): string | null | undefined {
+  const parent = value.parent_tool_use_id;
+  if (parent === null || parent === undefined) return undefined;
+  return isClaudeChildScopeId(parent) ? parent : null;
+}
+
+function emitClaudeToolObservation(
+  onObservation: ExecutorRequest["onToolObservation"],
+  activity: ClaudeChildToolActivity,
+  parentToolUseId: string | undefined,
+  observation: ExecutorToolObservation,
+): void {
+  if (!onObservation) return;
+  if (parentToolUseId === undefined) {
+    onObservation(observation);
+    return;
+  }
+  const childAgentId = activity.agentIds.get(parentToolUseId);
+  if (childAgentId !== undefined) {
+    onObservation({ ...observation, childAgentId });
+    return;
+  }
+  const pending = activity.pending.get(parentToolUseId) ?? [];
+  pending.push(observation);
+  activity.pending.set(parentToolUseId, pending);
+}
+
+function resolveClaudeChildAgent(
+  onObservation: ExecutorRequest["onToolObservation"],
+  activity: ClaudeChildToolActivity,
+  parentToolUseId: string,
+  agentId: unknown,
+): void {
+  if (!isClaudeChildScopeId(agentId)) return;
+  activity.agentIds.set(parentToolUseId, agentId);
+  const pending = activity.pending.get(parentToolUseId);
+  if (!pending) return;
+  activity.pending.delete(parentToolUseId);
+  for (const observation of pending) onObservation?.({ ...observation, childAgentId: agentId });
+}
+
+function flushClaudeChildToolObservations(
+  onObservation: ExecutorRequest["onToolObservation"],
+  activity: ClaudeChildToolActivity,
+): void {
+  const pending = [...activity.pending.entries()];
+  activity.pending.clear();
+  for (const [parentToolUseId, observations] of pending) {
+    // The parent call is a stable launch scope when the provider never
+    // supplies its structured agentId. It is never treated as root evidence.
+    const childAgentId = activity.agentIds.get(parentToolUseId) ?? parentToolUseId;
+    for (const observation of observations) onObservation?.({ ...observation, childAgentId });
+  }
+}
+
 function observeClaudeToolActivity(
   message: SDKMessage,
   onObservation: ExecutorRequest["onToolObservation"],
-  toolUses: Map<string, { toolName: string; toolInput: Record<string, unknown> }>,
+  toolUses: Map<string, ClaudeToolUseRecord>,
+  childActivity: ClaudeChildToolActivity,
   nativeBackground: ClaudeNativeBackgroundState,
 ): void {
   const value = message as unknown as Record<string, unknown>;
+  const parentToolUseId = claudeMessageParentToolUseId(value);
+  if (parentToolUseId === null) return;
+  const scopedId = (id: string) => JSON.stringify([parentToolUseId, id]);
   const payload = isRecord(value.message) ? value.message : undefined;
   const content = payload?.content;
   if (!Array.isArray(content)) return;
@@ -917,13 +1095,13 @@ function observeClaudeToolActivity(
       if (!isRecord(block) || block.type !== "tool_use" || typeof block.name !== "string") continue;
       const toolInput = isRecord(block.input) ? block.input : {};
       const id = typeof block.id === "string" ? block.id : undefined;
-      if (id) toolUses.set(id, { toolName: block.name, toolInput });
+      if (id) toolUses.set(scopedId(id), { toolName: block.name, toolInput });
       // Record the level-evidence generation the launch was observed at: only
       // membership evidence at or after a launch can verify it (#218).
       if (id && isNativeBackgroundLaunch(block.name, toolInput)) {
-        nativeBackground.pendingLaunches.set(id, nativeBackground.levelGeneration);
+        nativeBackground.pendingLaunches.set(scopedId(id), nativeBackground.levelGeneration);
       }
-      onObservation?.({
+      emitClaudeToolObservation(onObservation, childActivity, parentToolUseId, {
         stage: "start",
         toolName: block.name,
         toolInput,
@@ -936,28 +1114,34 @@ function observeClaudeToolActivity(
     for (const block of content) {
       if (!isRecord(block) || block.type !== "tool_result") continue;
       const id = typeof block.tool_use_id === "string" ? block.tool_use_id : undefined;
-      const prior = id ? toolUses.get(id) : undefined;
+      const key = id ? scopedId(id) : undefined;
+      const prior = key ? toolUses.get(key) : undefined;
       // A rejected launch is not in flight: only a non-error tool result
       // records a native background launch (#218). A successful launch always
       // owes an inspection turn, even when membership later reports it already
       // drained: empty membership proves drainage, not inspection.
-      if (id && nativeBackground.pendingLaunches.has(id)) {
-        const launchGeneration = nativeBackground.pendingLaunches.get(id)!;
-        nativeBackground.pendingLaunches.delete(id);
+      if (key && nativeBackground.pendingLaunches.has(key)) {
+        const launchGeneration = nativeBackground.pendingLaunches.get(key)!;
+        nativeBackground.pendingLaunches.delete(key);
         if (block.is_error !== true) {
           nativeBackground.completedLaunches.push(launchGeneration);
           nativeBackground.observedInTurn = true;
         }
       }
-      onObservation?.({
+      if (id && prior && (prior.toolName === "Agent" || prior.toolName === "Task") && block.is_error !== true) {
+        const structured = isRecord(value.tool_use_result) ? value.tool_use_result
+          : isRecord(block.tool_use_result) ? block.tool_use_result : undefined;
+        resolveClaudeChildAgent(onObservation, childActivity, id, structured?.agentId ?? structured?.agent_id);
+      }
+      emitClaudeToolObservation(onObservation, childActivity, parentToolUseId, {
         stage: "end",
         toolName: prior?.toolName ?? "tool_result",
         ...(prior ? { toolInput: prior.toolInput } : {}),
-        result: block.content,
-        isError: block.is_error === true,
+        result: projectClaudeToolResultContent(block.content, prior),
+        ...(typeof block.is_error === "boolean" ? { isError: block.is_error } : {}),
         ...(id ? { observationId: id } : {}),
       });
-      if (id) toolUses.delete(id);
+      if (key) toolUses.delete(key);
     }
   }
 }

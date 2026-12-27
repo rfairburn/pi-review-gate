@@ -115,7 +115,7 @@ export function* unansweredMutations(events: readonly EvidenceEvent[]): Generato
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i]!;
     // Native result events carry the call identity, not the input paths.
-    const key = JSON.stringify([event.exchangeSequence, event.adapter, event.toolName, event.observationId ?? event.candidatePaths]);
+    const key = JSON.stringify([event.exchangeSequence, event.adapter, event.childAgentId, event.toolName, event.observationId ?? event.candidatePaths]);
     const remaining = results.get(key) ?? 0;
     if (event.phase === "tool_result") results.set(key, remaining + 1);
     else if (remaining && !event.riskSignals.includes("interrupted_before_result")) results.set(key, remaining - 1);

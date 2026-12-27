@@ -100,6 +100,7 @@ import {
   MAX_OBSERVED_PATH_LENGTH,
   MAX_OBSERVED_PATHS_PER_EVENT,
   isBoundedEvidenceText,
+  hasSafeRenderedKeys,
   projectObservedToolEvidence,
   uncapturedToolResultEvidence,
   uncapturedToolResultSummary,
@@ -253,6 +254,23 @@ export function hasClaudeReviewToolPayloadEvidence(toolName: string): boolean {
 }
 
 /**
+ * Native delegation and third-party MCP calls have provider-defined payloads.
+ * They use an explicit bounded projection rather than the closed built-in or
+ * Review Gate managed schemas above. Keep the original predicate for the
+ * original closed set; this predicate is used by the wire decoder for the
+ * extended projection family.
+ */
+export function isClaudeReviewDelegatedToolName(toolName: string): boolean {
+  return isClaudeReviewToolName(toolName) && redactSensitiveText(toolName) === toolName
+    && (toolName === "Agent" || toolName === "Task"
+      || (toolName.startsWith("mcp__") && parseClaudeReviewManagedToolName(toolName) === undefined));
+}
+
+export function hasClaudeReviewExtendedToolPayloadEvidence(toolName: string): boolean {
+  return hasClaudeReviewToolPayloadEvidence(toolName) || isClaudeReviewDelegatedToolName(toolName);
+}
+
+/**
  * #961: the fixed summary of an identity-only result. A root call whose result
  * is not captured (any tool outside the payload set, or a payload this lane
  * could not retain) is still named in the evidence by its exact tool name, call
@@ -265,17 +283,27 @@ export function hasClaudeReviewToolPayloadEvidence(toolName: string): boolean {
  */
 export const claudeReviewUncapturedResultSummary = uncapturedToolResultSummary;
 
-/** The canonical identity-only result edge for one root call. */
-export function claudeReviewIdentityEvidence(toolName: string, toolId: string, isError: boolean | undefined): NativeReviewToolEvidenceEvent {
+/** The canonical identity-only result edge for one call. */
+export function claudeReviewIdentityEvidence(
+  toolName: string,
+  toolId: string,
+  isError: boolean | undefined,
+  childAgentId?: string,
+): NativeReviewToolEvidenceEvent {
   // The wire decoder compares these exact values, so neither is a display projection.
-  return { ...uncapturedToolResultEvidence(toolName, CLAUDE_REVIEW_EVIDENCE_ADAPTER, toolId, isError), toolName, observationId: toolId };
+  return {
+    ...uncapturedToolResultEvidence(toolName, CLAUDE_REVIEW_EVIDENCE_ADAPTER, toolId, isError),
+    toolName, observationId: toolId,
+    ...(childAgentId === undefined ? {} : { childAgentId }),
+  };
 }
 
 /** True only for an edge exactly equal to {@link claudeReviewIdentityEvidence}'s shape for its own fields. */
 export function isClaudeReviewIdentityEvidence(value: unknown): boolean {
   if (!isRecord(value) || Array.isArray(value) || typeof value.toolName !== "string" || typeof value.observationId !== "string"
-    || value.phase !== "tool_result" || (value.isError !== undefined && typeof value.isError !== "boolean")) return false;
-  const expected = claudeReviewIdentityEvidence(value.toolName, value.observationId, value.isError);
+    || value.phase !== "tool_result" || (value.isError !== undefined && typeof value.isError !== "boolean")
+    || (value.childAgentId !== undefined && !isClaudeReviewChildAgentId(value.childAgentId))) return false;
+  const expected = claudeReviewIdentityEvidence(value.toolName, value.observationId, value.isError, value.childAgentId);
   return JSON.stringify(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
     === JSON.stringify(Object.entries(expected).sort(([a], [b]) => a.localeCompare(b)));
 }
@@ -402,13 +430,18 @@ export interface NativeReviewRequest {
 /** The same request before a backend is attached by the authenticated frame. */
 export type NativeReviewProviderSelection = Omit<NativeReviewRequest, "backend">;
 
-export type NativeReviewToolEvidenceEvent = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
+export type NativeReviewToolEvidenceEvent = Omit<EvidenceEvent, "sequence" | "exchangeSequence"> & {
+  /** Native subagent scope; absent only for root tool activity. */
+  childAgentId?: string;
+};
 
-/** Private ingress only. The registration binds the launch; turnId here is Claude prompt_id. */
+/** Private ingress only. The registration binds the launch; root turnId is Claude prompt_id. */
 export interface NativeReviewToolObservation {
   sessionId: string;
   turnId: string;
   toolId: string;
+  /** The exact provider tool id remains observationId on each fragment. */
+  childAgentId?: string;
   call?: NativeReviewToolEvidenceEvent;
   result?: NativeReviewToolEvidenceEvent;
   incomplete?: boolean;
@@ -502,16 +535,21 @@ const BOOTSTRAP_KEYS: ReadonlySet<string> = new Set([
 ]);
 const TOOL_OBSERVATION_KEYS: ReadonlySet<string> = new Set([
   "version", "type", "instanceId", "generation", "backend", "token",
-  "sessionId", "turnId", "toolId", "call", "result", "incomplete",
+  "sessionId", "turnId", "toolId", "childAgentId", "call", "result", "incomplete",
 ]);
 const TOOL_EVIDENCE_KEYS: ReadonlySet<string> = new Set([
-  "phase", "toolName", "adapter", "observationId", "summary", "detail", "candidatePaths", "riskSignals", "isError",
+  "phase", "toolName", "adapter", "observationId", "childAgentId", "summary", "detail", "candidatePaths", "riskSignals", "isError",
 ]);
 
 /** Opaque Claude identity, never trimmed, normalized, or constructed from a fallback. */
 export function isClaudeReviewToolIdentity(value: unknown, maxLength = MAX_NATIVE_REVIEW_ID_BYTES): value is string {
   return typeof value === "string" && value.length <= maxLength && /^[A-Za-z0-9_-]+$/u.test(value)
     && redactSensitiveText(value) === value;
+}
+
+/** A bounded native-subagent correlation id, never a transcript path or label. */
+export function isClaudeReviewChildAgentId(value: unknown): value is string {
+  return isClaudeReviewToolIdentity(value, 200);
 }
 
 /** An own child marker excludes root capture; `agent_type` alone also labels root `--agent` sessions. */
@@ -889,17 +927,10 @@ function parseNativeReviewRequest(parsed: Record<string, unknown>): DecodedNativ
   return { frame, request };
 }
 
-/** Preserve the wire redactor's key checks without flattening or re-redacting structured values. */
-function hasSafeRenderedKeys(value: unknown): boolean {
-  if (Array.isArray(value)) return value.every(hasSafeRenderedKeys);
-  return !isRecord(value) || Object.entries(value).every(([key, child]) => {
-    // Pi does not redact keys themselves. The wire redactor can also match
-    // suffixes that Pi's exact structured-key check does not (e.g. myToken).
-    const assignment = `${JSON.stringify(key)}: null`;
-    return redactSensitiveText(key) === key
-      && (child === "[REDACTED]" || redactSensitiveText(assignment) === assignment)
-      && hasSafeRenderedKeys(child);
-  });
+/** Explicit range markers emitted by the shared bounded-text projectors. */
+function hasClippedDetail(detail: string): boolean {
+  return /\[\.\.\. truncated: (?:characters|entries|items) \d+-\d+ of \d+ omitted \.\.\.\]/u.test(detail)
+    || /fields \d+-\d+ of \d+ omitted/u.test(detail);
 }
 
 /** Validate canonical event shape, not provider envelopes. */
@@ -910,19 +941,20 @@ function parseToolEvidence(
   token: string,
   redact: boolean,
   incomplete: boolean,
+  childAgentId?: string,
 ): NativeReviewToolEvidenceEvent | undefined {
   if (!isRecord(value) || !hasOnlyKeys(value, TOOL_EVIDENCE_KEYS) || value.phase !== phase
     || value.adapter !== CLAUDE_REVIEW_EVIDENCE_ADAPTER || value.observationId !== toolId
-    || typeof value.toolName !== "string") return undefined;
+    || typeof value.toolName !== "string" || value.childAgentId !== childAgentId) return undefined;
   if (isClaudeReviewIdentityEvidence(value)) {
     // #961: an identity-only edge names a call whose payload was not captured.
     // It never implies completeness, carries no text but its fixed summary, and
     // its name must itself be a bounded, redaction-stable identity.
     if (!incomplete || !isClaudeReviewToolName(value.toolName) || redactSensitiveText(value.toolName) !== value.toolName
       || value.toolName.toLowerCase().includes(token)) return undefined;
-    return claudeReviewIdentityEvidence(value.toolName, toolId, value.isError as boolean | undefined);
+    return claudeReviewIdentityEvidence(value.toolName, toolId, value.isError as boolean | undefined, childAgentId);
   }
-  if (!hasClaudeReviewToolPayloadEvidence(value.toolName)) return undefined;
+  if (!hasClaudeReviewExtendedToolPayloadEvidence(value.toolName)) return undefined;
   // #961: the launch credential authenticates the row, not the relay's
   // projection, so the managed invariants hold at ingress too: a managed
   // summary never forms a complete observation, and a managed failure crosses
@@ -957,8 +989,6 @@ function parseToolEvidence(
     && detail !== omissionMarker ? detail : undefined;
   const plainText = isNativeHookShellLaunchTool(value.toolName) || (phase === "tool_result" && value.isError === true);
   const omitted = phase === "tool_call" && detail === omissionMarker && summary === omissionMarker;
-  // A clipped JSON display cannot be reprojected. The encoder can fall back
-  // to the other edge or an identity-only observation marked incomplete.
   if (!plainText && completeDetail === undefined && !(incomplete && omitted)) return undefined;
 
   if (redact) { // Only the authenticated broker path can verify a rendering.
@@ -973,7 +1003,7 @@ function parseToolEvidence(
         if (isRecord(decoded) && !Array.isArray(decoded)) {
           const { event, incomplete: projectionIncomplete } = phase === "tool_call"
             ? projectObservedToolEvidence({ ...identity, stage: "start", toolInput: decoded })
-            : projectObservedToolEvidence({ ...identity, stage: "end", result: decoded, isError: false });
+            : projectObservedToolEvidence({ ...identity, stage: "end", result: decoded, isError: value.isError === true });
           verified = event.detail === detail && event.summary === summary && hasSafeRenderedKeys(decoded);
           if (verified && projectionIncomplete && !incomplete) return undefined;
         }
@@ -1001,26 +1031,40 @@ function parseToolEvidence(
   if (summary === undefined || (value.detail !== undefined && detail === undefined)
     || !candidatePaths || !riskSignals || (value.isError !== undefined && typeof value.isError !== "boolean")
     || (phase === "tool_call" && value.isError === true)) return undefined;
+  // Only an actually clipped shell command is diagnostic-only. Marker text in
+  // otherwise complete content must not suppress a valid write candidate.
+  const clippedCommand = phase === "tool_call" && detail !== undefined
+    && (completeDetail === undefined
+      || (isNativeHookShellLaunchTool(value.toolName) && hasClippedDetail(detail)
+        && detail.length > MAX_OBSERVED_CONTENT_CHARS - 200));
+  if (incomplete && clippedCommand && (candidatePaths.length > 0 || riskSignals.length > 0)) {
+    return undefined;
+  }
   return {
     phase, toolName: value.toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId, summary,
     ...(detail === undefined ? {} : { detail }),
     candidatePaths, riskSignals,
+    ...(childAgentId === undefined ? {} : { childAgentId }),
     ...(value.isError === undefined ? {} : { isError: value.isError }),
   };
 }
 
 function parseToolObservation(value: Record<string, unknown>, token: string, redact: boolean): NativeReviewToolObservation | undefined {
-  const { sessionId, turnId, toolId, incomplete } = value;
+  const { sessionId, turnId, toolId, incomplete, childAgentId } = value;
   if (!isClaudeReviewToolIdentity(sessionId) || !isClaudeReviewToolIdentity(turnId)
     || !isClaudeReviewToolIdentity(toolId, 200)
+    || (childAgentId !== undefined && (!isClaudeReviewChildAgentId(childAgentId) || childAgentId.toLowerCase().includes(token)))
     || [sessionId, turnId, toolId].some((id) => id.toLowerCase().includes(token))
     || (incomplete !== undefined && typeof incomplete !== "boolean")) return undefined;
-  const call = value.call === undefined ? undefined : parseToolEvidence(value.call, "tool_call", toolId, token, redact, incomplete === true);
-  const result = value.result === undefined ? undefined : parseToolEvidence(value.result, "tool_result", toolId, token, redact, incomplete === true);
+  const call = value.call === undefined ? undefined
+    : parseToolEvidence(value.call, "tool_call", toolId, token, redact, incomplete === true, childAgentId);
+  const result = value.result === undefined ? undefined
+    : parseToolEvidence(value.result, "tool_result", toolId, token, redact, incomplete === true, childAgentId);
   if ((value.call !== undefined && !call) || (value.result !== undefined && !result)
     || (call && result && call.toolName !== result.toolName) || ((!call || !result) && incomplete !== true)) return undefined;
   return {
     sessionId, turnId, toolId,
+    ...(childAgentId === undefined ? {} : { childAgentId }),
     ...(call === undefined ? {} : { call }),
     ...(result === undefined ? {} : { result }),
     ...(incomplete === undefined ? {} : { incomplete }),
@@ -1099,7 +1143,11 @@ export function restrictClaudeReviewManagedEvidence(
   const { call: _call, result, ...identity } = observation;
   return {
     ...identity,
-    ...(result === undefined ? {} : { result: claudeReviewIdentityEvidence(result.toolName, observation.toolId, result.isError) }),
+    ...(result === undefined ? {} : {
+      result: claudeReviewIdentityEvidence(
+        result.toolName, observation.toolId, result.isError, observation.childAgentId ?? result.childAgentId,
+      ),
+    }),
     incomplete: true,
   };
 }

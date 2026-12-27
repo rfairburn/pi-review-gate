@@ -3206,6 +3206,7 @@ jobs:
         timeout-minutes: 5
         run: >-
           node --test
+          --test-name-pattern="^failure drains late artifact and exchange writes before removing the root$"
           --test-name-pattern="^symlink: cleanup refuses unsafe ownership without masking initialization failure$"
           --test-name-pattern="^directory substitution at the rename boundary is preserved in quarantine, never deleted$"
           --test-name-pattern="^symlink substitution at the rename boundary is preserved in quarantine, never deleted$"
@@ -3215,7 +3216,6 @@ jobs:
           --test-name-pattern="^a native no-review exchange publishes only new content and stages nothing for a completed one$"
           --test-name-pattern="^an interrupted or damaged content write is never referenced by a later pass$"
           dist-test/tests/bundle-initialization.test.js
-          dist-test/tests/change-identity.test.js
       - name: InPlace foreground child writes after a pass
         run: >-
           node --test
@@ -3226,6 +3226,7 @@ jobs:
       - name: Reviewer tool history and payload retrieval
         run: >-
           node --test
+          dist-test/tests/change-identity.test.js
           dist-test/tests/tool-history.test.js
           dist-test/tests/observed-evidence.test.js
           dist-test/tests/session-host-native-review-intake-journal.test.js

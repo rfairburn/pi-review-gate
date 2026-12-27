@@ -223,7 +223,7 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
     ? { selectedCwd: input.cwd, workspaceRoot: input.workspaceRoot }
     : undefined;
   const prior = await priorToolHistory(publishedDir);
-  const exchanges = input.dir ? (input.exchanges ?? []).slice(-1) : input.exchanges ?? [];
+  const exchanges = await unsealedExchanges(publishedDir, input.dir ? (input.exchanges ?? []).slice(-1) : input.exchanges ?? [], work);
   const invocationPath = `${question ? "questions" : "reviews"}/${sequencePath(reviewSequence)}`;
   const { history, standalone, byExchange, unreviewed } = planToolHistory(prior, exchanges, input.evidence?.events ?? [], invocationPath);
   const guide = toolHistoryGuide(history);
@@ -281,7 +281,7 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
     work.writeFile(join(invocationDir, "evidence.md"), overview, "utf8"),
     work.run(() => writeReviewArtifacts(invocationDir, input.submittedChanges, input.sideEffectChanges ?? [], input.evidence, store, work)),
     work.run(() => writeCurrentChangeIdentity(dir, input.changeIdentity, work)),
-    work.run(() => writeExchangeArtifacts(dir, exchanges, pathRoots, store, work, publishedDir, byExchange)),
+    work.run(() => writeExchangeArtifacts(dir, exchanges, pathRoots, store, work, byExchange)),
   ];
   if (question) {
     writes.push(work.writeFile(join(invocationDir, "question.md"), input.question, "utf8"));
@@ -339,11 +339,11 @@ export async function syncNativeReviewWindowArtifacts(
 
 async function writeWindowArtifacts(input: ReviewWindowArtifactInput, dir: string, work = new BundleInitialization()): Promise<void> {
   const prior = await priorToolHistory(input.dir);
-  const exchanges = input.exchanges.slice(-1);
+  const exchanges = await unsealedExchanges(input.dir, input.exchanges.slice(-1), work);
   const { history, byExchange } = planToolHistory(prior, exchanges, []);
   await writeExchangeArtifacts(dir, exchanges, input.workspaceRoot
     ? { selectedCwd: input.cwd, workspaceRoot: input.workspaceRoot }
-    : undefined, new BundleContentStore(dir, input.dir, work), work, input.dir, byExchange);
+    : undefined, new BundleContentStore(dir, input.dir, work), work, byExchange);
   await writeReviewIndex(dir, input.workspaceRoot ?? input.cwd, input.cwd, input.currentReviewSequence, input.exchanges,
     false, work, input.dir, history, toolHistoryGuide(history));
 }
@@ -367,18 +367,32 @@ async function writeCurrentChangeIdentity(
   }
 }
 
+/** Cancellation after a no-review sync can restore a sealed exchange as
+ * active. Plan and write the same set: later events belong in the next
+ * invocation's index, never in the immutable exchange or a sync-only claim. */
+async function unsealedExchanges(
+  publishedDir: string, exchanges: ReviewExchangeContext[], work: BundleInitialization,
+): Promise<ReviewExchangeContext[]> {
+  const open: ReviewExchangeContext[] = [];
+  for (const exchange of exchanges) {
+    try {
+      await work.access(join(publishedDir, "exchanges", sequencePath(exchange.sequence), ".complete"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      open.push(exchange);
+    }
+  }
+  return open;
+}
+
 async function writeExchangeArtifacts(
   dir: string, exchanges: ReviewExchangeContext[], pathRoots: EvidencePathRoots | undefined,
-  store: BundleContentStore, work: BundleInitialization, publishedDir: string, byExchange: Map<number, EvidenceEvent[]>,
+  store: BundleContentStore, work: BundleInitialization, byExchange: Map<number, EvidenceEvent[]>,
 ): Promise<void> {
   for (const exchange of exchanges) {
     const exchangeDir = join(dir, "exchanges", sequencePath(exchange.sequence));
     const metadataPath = join(exchangeDir, "metadata.json");
     const completionPath = join(exchangeDir, ".complete");
-    // Completed exchanges are immutable; do not stage a copy publication would discard.
-    if (await work.access(join(publishedDir, "exchanges", sequencePath(exchange.sequence), ".complete")).then(() => true, () => false)) {
-      continue;
-    }
     await work.mkdir(exchangeDir, { recursive: true });
     const events = normalizeEvidenceEventPaths(byExchange.get(exchange.sequence) ?? [], pathRoots);
     const index = await toolIndex(events, store, dir, exchange.evidenceEvents);

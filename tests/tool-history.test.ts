@@ -135,6 +135,37 @@ test("#1260 a mid-exchange landing leaves earlier events retrievable after sync 
   }
 });
 
+test("#1260 a restored exchange indexes late operations without changing the sealed exchange", async t => {
+  for (const initiallyEmpty of [false, true]) for (const resync of [false, true]) {
+    const state = createEvidenceState();
+    const { dir } = await createReviewBundle({ ...input, evidence: buildEvidenceBundle(state, []) });
+    t.after(() => removeReviewBundle(dir));
+    if (!initiallyEmpty) state.events.push(...command(1, "early", "original result", false));
+    const exchange = { sequence: 1, startedAt: "start", endedAt: "end", workspaceChanges: [], sideEffectChanges: [],
+      workspacePatch: "", sideEffectPatch: "", evidenceEvents: state.events, assistantSummaries: [], userRequests: [] };
+    const sync = () => syncReviewWindowArtifacts({ dir, cwd: input.cwd, currentReviewSequence: 1, exchanges: [exchange] });
+    await sync();
+    const index = join(dir, "exchanges/0001/tool-events.json");
+    const original = await readFile(index);
+    const sealed = (await currentHistory(dir)).segments;
+
+    // Cancellation after the sync restores the same active exchange sequence.
+    const failure = "diagnostics ".repeat(250) + "final assertion failed";
+    state.events.push(...command(state.events.length + 1, "late", failure, true));
+    if (resync) {
+      await sync();
+      assert.deepEqual((await currentHistory(dir)).segments, sealed, "a no-review sync must not claim unwritten rows");
+    }
+    const retry = await createReviewBundle({ ...input, dir, reviewSequence: 2, exchanges: [exchange],
+      evidence: buildEvidenceBundle(state, []) });
+    const { history, rows } = await readPass(dir, retry.invocationDir);
+    assert.deepEqual(rows.map(row => row.sequence), state.events.map(event => event.sequence));
+    assert.equal(history.segments.at(-1)?.index, "reviews/0002/tool-events.json");
+    assert.equal(await readFile(join(dir, rows.at(-1)!.detailPath!), "utf8"), failure);
+    assert.deepEqual(await readFile(index), original);
+  }
+});
+
 test("#1260 a canceled standalone pass does not hide its work or leave a broken index on retry", async t => {
   const state = createEvidenceState();
   state.events.push(...command(1, "before-cancel", "retry this failure", true));

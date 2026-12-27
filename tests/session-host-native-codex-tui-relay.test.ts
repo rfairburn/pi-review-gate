@@ -1639,22 +1639,31 @@ test("a reset while a forwarded write is still buffered marks the close forwardi
   // Stalled TUI: the backend's bytes are scanned and handed to write(), but
   // still buffered when the TUI resets.
   const stalled = await startHarness();
+  const originalWrite = net.Socket.prototype.write;
   try {
     const { tui } = await connectTui(stalled, 0);
+    const readiness = await stalled.ready();
     const connection = await stalled.upstream.waitForConnection(0);
     // The relay's teardown with unread backend bytes resets the fake backend.
     connection.socket.on("error", () => undefined);
     tui.socket.on("error", () => undefined);
-    tui.socket.pause();
-    connection.socket.write(queuedTailPayload());
-    await sleep(120);
-    tui.socket.resetAndDestroy();
+    // Cork only the relay-side client socket so its forwarded write cannot
+    // drain before the reset. The hook is restored in finally.
+    net.Socket.prototype.write = function patchedWrite(this: net.Socket, chunk: unknown, ...rest: unknown[]) {
+      const relayClient = this.localPort === readiness.port && this.remotePort === tui.socket.localPort;
+      if (relayClient) this.cork();
+      const result = (originalWrite as (...args: unknown[]) => boolean).call(this, chunk, ...rest);
+      if (relayClient) tui.socket.resetAndDestroy();
+      return result;
+    } as typeof originalWrite;
+    connection.socket.write(buildFrame(0x02, Buffer.from("buffered reset", "utf8")));
     await until(() => closeEvent(stalled.events) !== undefined, "generation closed after the reset");
     const closed = closeEvent(stalled.events);
     assert.ok(closed?.kind === "generation-closed");
     assert.equal(closed.forwardingIncomplete, true, "an undrained write may never arrive");
     assert.equal(Object.hasOwn(closed, "clientMetadataComplete"), false);
   } finally {
+    net.Socket.prototype.write = originalWrite;
     await stalled.teardown();
   }
 

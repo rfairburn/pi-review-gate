@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { syncDirectoryBestEffort } from "./file-publication";
 import { redactSensitiveText } from "./redaction";
+import { replaceFile } from "./replace-file";
 import type { ReviewFinding, ReviewResult } from "./schema";
 import { evidenceMethodNotice, type ReviewEvidenceMethod } from "./review-evidence";
 
@@ -174,7 +175,7 @@ async function writeReviewDeliveryReceiptAtomically(path: string, content: strin
     await handle.close();
     handle = undefined;
     await reviewDeliveryReceiptTestHooks?.beforeRename?.(temporaryPath, path);
-    await rename(temporaryPath, path);
+    await replaceFile(temporaryPath, path);
 
     // Directory fsync is not portable across all supported platforms/filesystems,
     // and a failure here must never fail a receipt whose rename already committed.

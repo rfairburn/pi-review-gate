@@ -44,6 +44,7 @@ import { deliverAutomaticTransmission, queueAutomaticTransmission, releaseQueued
 import { automaticReviewFailureNotice, reviewerFailureNotice } from "../review-failure";
 import { createReviewAbortController, type ReviewAbortHandle } from "./review-abort";
 import { AutomaticReviewInput } from "../review-user-input";
+import { reviewStateSaveNotice } from "../replace-file";
 import { beginOwnedReviewActivity, endOwnedReviewActivity, registerReviewActivitySource } from "./review-activity";
 import { describeCapture, observeReviewPhase, type ReviewObservation, type ReviewPhaseResult } from "../review-observation";
 import { logApplicationEvent } from "../session-host/application-events";
@@ -1620,9 +1621,8 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       if (ownsReviewActivity()) deps.state.reviewInProgress = false;
       try {
         if (isCurrentSession()) await deps.persist();
-      } catch {
-        if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget,
-          "review gate: automatic review state could not be saved; recovery is not confirmed");
+      } catch (error) {
+        if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget, reviewStateSaveNotice(error));
       } finally {
         // Reset/rebind or a queued-input release cannot substitute for this
         // asynchronous review's settlement, including failure/inactive exits.

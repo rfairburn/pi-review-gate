@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalStableJson as stableJson } from "./canonical-json";
-import { link, open, readFile, realpath, rename, unlink, type FileHandle } from "node:fs/promises";
+import { link, open, readFile, realpath, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { syncDirectoryBestEffort } from "./file-publication";
+import { replaceFile } from "./replace-file";
 import {
   duplicateReviewerSelectionsFor,
   resolveReviewers,
@@ -1116,7 +1117,7 @@ async function atomicWrite(path: string, body: string): Promise<void> {
       await file.close();
       file = undefined;
     }
-    await rename(temporary, path);
+    await replaceFile(temporary, path);
     ownsTemp = false;
   } catch (error) {
     if (file) await file.close().catch(() => undefined);

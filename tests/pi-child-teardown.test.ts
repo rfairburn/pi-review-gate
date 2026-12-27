@@ -570,6 +570,11 @@ async function waitForRootExit(pid: number): Promise<void> {
   await waitFor(() => !pidIsAlive(pid), `owned process root ${pid} to exit`);
 }
 
+/** Node reports a process's exit a little after the system ends it. */
+async function waitForReportedExit(proc: { readonly exitCode: number | null }): Promise<void> {
+  await waitFor(() => proc.exitCode !== null, "Node to report the owned root's exit");
+}
+
 interface TeardownAttributionRunResult {
   failure?: { message?: string };
 }
@@ -1150,6 +1155,7 @@ test("PiRpc teardown bounds close after a dead root without inventing descendant
     const workerPid = await waitForFixtureReady(fixture);
     assert.ok(proc.pid);
     await waitForRootExit(proc.pid);
+    await waitForReportedExit(proc);
     assert.equal(pidIsAlive(workerPid), true);
     assert.equal(ordinaryCloseObserved, false, "the direct root exit must not be confused with inherited-pipe close");
     rpc.terminate();
@@ -1182,6 +1188,7 @@ test("concurrent PiRpc close waiters preserve uncertainty after local stdio dest
     const workerPid = await waitForFixtureReady(fixture);
     assert.ok(proc.pid);
     await waitForRootExit(proc.pid);
+    await waitForReportedExit(proc);
     const firstWaiter = rpc.waitForCloseBounded(25);
     const secondWaiter = rpc.waitForCloseBounded(2_000);
     const first = await firstWaiter;

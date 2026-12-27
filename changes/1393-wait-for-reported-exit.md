@@ -1,0 +1,1 @@
+- Stop process teardown tests failing when Node reports an exit late.

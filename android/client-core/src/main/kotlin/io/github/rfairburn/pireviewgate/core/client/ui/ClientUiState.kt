@@ -23,6 +23,9 @@ public sealed interface ClientRoute {
     /** One owner's Saved catalog browser. */
     public data class Saved(public val hostId: HostId) : ClientRoute
 
+    /** Host OS, architecture, and resource facts for one local or remote host. */
+    public data class HostResources(public val hostId: HostId) : ClientRoute
+
     /** The fullscreen terminal. */
     public data class Terminal(public val terminal: TerminalUiState) : ClientRoute
 }
@@ -40,6 +43,7 @@ public fun ClientRoute.destination(): NavigationDestination? = when (this) {
     is ClientRoute.Hosts -> NavigationDestination.HOSTS
     is ClientRoute.Settings -> NavigationDestination.SETTINGS
     is ClientRoute.Saved -> NavigationDestination.SESSIONS
+    is ClientRoute.HostResources -> NavigationDestination.HOSTS
     is ClientRoute.Terminal -> null
 }
 
@@ -167,6 +171,9 @@ public enum class BackAction {
     /** Show the session list again. */
     SHOW_SESSIONS,
 
+    /** Restore the view that opened host resources. */
+    DISMISS_HOST_RESOURCES,
+
     /** Nothing to unwind here; let the system handle it. */
     SYSTEM_DEFAULT,
 }
@@ -183,5 +190,6 @@ public fun ClientUiState.backAction(): BackAction = when (route) {
     is ClientRoute.Hosts -> BackAction.SHOW_SESSIONS
     is ClientRoute.Settings -> BackAction.SHOW_SESSIONS
     is ClientRoute.Saved -> BackAction.SHOW_SESSIONS
+    is ClientRoute.HostResources -> BackAction.DISMISS_HOST_RESOURCES
     is ClientRoute.Terminal -> BackAction.SYSTEM_DEFAULT
 }

@@ -2093,8 +2093,25 @@
     "tests/session-host-main.test.ts": {
       "triage": "a",
       "reason": "Submit a local clone with a native Windows path and route a remote clone using Main’s keyboard and frame writer harness. The keybindings-notice case is also selected natively: because a Windows regular-file parent makes a child keybindings.json path read ENOENT — an honestly absent optional file, never POSIX ENOTDIR — its unavailable fixture plants a real directory at the keybindings.json leaf, which the bounded regular-file preflight rejects as unavailable, while the POSIX file-parent shape, the genuine absent and unsupported fixtures, the real-defaults behavior, and teardown stay unchanged. The remote-create case also runs natively: Main's one real peer coordinator answers a loopback-TLS requester under the genuine Windows peer-protection policy, and its real manager checks the workspace — refusing a missing one before any directory, child, or owner row — while the created synthetic-PTY children settle their natural exits through the real manager's registered actual-exit listeners inside the shutdown grace window, with no forced termination. That title's apostrophe is matched with the literal \\x27 regex escape so the selection survives the manifest contract's quote-stripping tokenizer while staying exactly anchored.",
-      "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost", "absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen", "remote New checks the workspace in Main's real owner before publishing any row", "legacy toggle conflicts open the shortcut editor with safe defaults"],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$", "^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$", "^remote New checks the workspace in Main\\x27s real owner before publishing any row$", "^legacy toggle conflicts open the shortcut editor with safe defaults$"] }]
+      "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost", "absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen", "remote New checks the workspace in Main's real owner before publishing any row", "legacy toggle conflicts open the shortcut editor with safe defaults", "Main local Host resources requests fresh samples on open and Refresh", "Main remote Host resources refreshes through the negotiated owner resync"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$", "^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$", "^remote New checks the workspace in Main\\x27s real owner before publishing any row$", "^legacy toggle conflicts open the shortcut editor with safe defaults$", "Host resources"] }]
+    },
+    "tests/session-host-sidebar.test.ts": {
+      "triage": "a",
+      "reason": "Exercise Host resources menu and pane behavior with the sidebar harness, including remote owner selection and missing measurements.",
+      "nativeCases": [
+        "Host resources is reachable without optional settings",
+        "local Host resources opens, refreshes, and dismisses without roster metrics or polling",
+        "Network no longer exposes Host resources actions",
+        "Host resources picker starts on Local and uses logical owner identity",
+        "Host resources picker switches by keyboard and returns to Local with fresh observations",
+        "Host resources picker uses held mouse activation like Review settings",
+        "Host resources Escape backs from the picker to the pane and then Settings",
+        "Host resources omits a host without an exact observed run",
+        "Host resources arrows, wheel, R refresh, and zero values stay distinct from unavailable",
+        "remote Host resources keeps exact refresh fences and returns to Settings"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["Host resources"] }]
     },
     "tests/session-host-native-backend.test.ts": {
       "triage": "c",

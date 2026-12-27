@@ -4604,7 +4604,7 @@ function networkTextsAt(harness: Harness, cols: number, rows = NETWORK_ROWS): st
 
 /** Moves the Network highlight onto the drawn row with this label, using real keys only. */
 function highlightNetworkRow(harness: Harness, label: string): string[] {
-  for (let step = 0; step < 20; step += 1) {
+  for (let step = 0; step < 40; step += 1) {
     const texts = networkTexts(harness);
     if (texts.find((line) => line.startsWith("> "))?.includes(label)) return texts;
     harness.send(DOWN);
@@ -5214,4 +5214,443 @@ test("an identical repaint keeps the opt-in token while a moved highlight mints 
   assert.ok(first !== undefined && second !== undefined && second.renderToken !== first.renderToken);
   highlightNetworkRow(harness, "Add destination");
   assert.equal(harness.controller.capturePeerOptInPresentation(), undefined, "a non-opt-in highlight has no candidate");
+});
+
+function hostResourcesText(controller: SidebarController): string {
+  return controller.renderForm(80, 24).lines.join("\n").replace(SGR_PATTERN, "");
+}
+
+const FIRST_HOST_RESOURCES = {
+  platform: "linux",
+  arch: "x64",
+  resources: {
+    freeMemoryBytes: 8 * 1024 ** 3,
+    volumes: [
+      { mount: "/", freeBytes: 512 * 1024 ** 2 },
+      { mount: "/mnt/data", freeBytes: 1.5 * 1024 ** 3 },
+    ],
+  },
+} as const;
+
+const REFRESHED_HOST_RESOURCES = {
+  platform: "linux",
+  arch: "x64",
+  resources: {
+    freeMemoryBytes: 4 * 1024 ** 3,
+    cpuUsagePercent: 37.5,
+    volumes: [
+      { mount: "/", freeBytes: 256 * 1024 ** 2 },
+      { mount: "/mnt/data", freeBytes: 2 * 1024 ** 3 },
+    ],
+  },
+} as const;
+
+test("Host resources is reachable without optional settings", () => {
+  const harness = makeController({ hostResourcesAvailable: true });
+  void harness.controller.render(60, 20);
+  harness.send(DOWN); // New -> Settings, which now contains only Host resources
+  void harness.controller.render(60, 20);
+  harness.send(ENTER);
+  void harness.controller.renderForm(60, 20);
+  harness.send(ENTER);
+  const opened = harness.actions.find((action) => action.type === "host-resources-refresh");
+  assert.ok(opened !== undefined && opened.type === "host-resources-refresh");
+  assert.deepEqual(opened.target, { kind: "local" });
+  harness.send(ESC);
+});
+
+test("local Host resources opens, refreshes, and dismisses without roster metrics or polling", () => {
+  const harness = makeController({ settingsAvailable: true });
+  void harness.controller.render(60, 20);
+  harness.send(DOWN); // New -> Settings
+  void harness.controller.render(60, 20);
+  harness.send(ENTER);
+  void harness.controller.renderForm(60, 20);
+  harness.send(DOWN); // Theme -> Host shortcuts
+  void harness.controller.renderForm(60, 20);
+  harness.send(DOWN); // Host shortcuts -> Host resources
+  void harness.controller.renderForm(60, 20);
+  harness.baseline = harness.actions.length;
+  harness.send(ENTER);
+
+  const opened = harness.actions.find((action) => action.type === "host-resources-refresh");
+  assert.ok(opened !== undefined && opened.type === "host-resources-refresh");
+  assert.deepEqual(opened.target, { kind: "local" });
+  assert.equal(harness.controller.completeHostResourcesRefresh(opened.requestId, FIRST_HOST_RESOURCES), true);
+  const first = hostResourcesText(harness.controller);
+  assert.match(first, /Host: Local/);
+  assert.match(first, /OS: linux/);
+  assert.match(first, /Native architecture: x64/);
+  assert.match(first, /CPU usage: unavailable/);
+  assert.doesNotMatch(first, /CPU usage: 0%/);
+  assert.match(first, /Free RAM: 8 GiB/);
+  assert.match(first, /\/: 512 MiB free/);
+  assert.match(first, /\/mnt\/data: 1.5 GiB free/);
+
+  harness.send("r");
+  const refreshed = harness.actions.filter((action) => action.type === "host-resources-refresh").at(-1);
+  assert.ok(refreshed !== undefined && refreshed.type === "host-resources-refresh");
+  assert.notEqual(refreshed.requestId, opened.requestId);
+  assert.equal(harness.controller.completeHostResourcesRefresh(refreshed.requestId, REFRESHED_HOST_RESOURCES), true);
+  const second = hostResourcesText(harness.controller);
+  assert.match(second, /CPU usage: 37.5%/);
+  assert.match(second, /Free RAM: 4 GiB/);
+  assert.match(second, /\/: 256 MiB free/);
+  assert.match(second, /\/mnt\/data: 2 GiB free/);
+  const refreshCount = harness.actions.filter((action) => action.type === "host-resources-refresh").length;
+  hostResourcesText(harness.controller);
+  hostResourcesText(harness.controller);
+  assert.equal(harness.actions.filter((action) => action.type === "host-resources-refresh").length, refreshCount,
+    "rendering never polls or requests another observation");
+
+  const unsafeObservations = [
+    {
+      observation: {
+        ...FIRST_HOST_RESOURCES,
+        resources: {
+          ...FIRST_HOST_RESOURCES.resources,
+          volumes: [{ mount: `/${"x".repeat(2100)}`, freeBytes: 1024 }],
+        },
+      },
+      absent: /x{100}/,
+    },
+    {
+      observation: {
+        ...FIRST_HOST_RESOURCES,
+        resources: {
+          ...FIRST_HOST_RESOURCES.resources,
+          volumes: [{ mount: "/safe\x1b[2J", freeBytes: 1024 }],
+        },
+      },
+      absent: /\/safe/,
+    },
+  ];
+  for (const { observation, absent } of unsafeObservations) {
+    harness.send("r");
+    const request = harness.actions.filter((action) => action.type === "host-resources-refresh").at(-1);
+    assert.ok(request !== undefined && request.type === "host-resources-refresh");
+    assert.equal(harness.controller.completeHostResourcesRefresh(request.requestId, observation), true);
+    const text = hostResourcesText(harness.controller);
+    assert.match(text, /Resource row unavailable/);
+    assert.doesNotMatch(text, absent, "unsafe mount text is never rendered as a trustworthy partial path");
+  }
+
+  harness.send(ESC);
+  assert.equal(harness.controller.focus, "form", "dismiss returns to the Settings view that opened it");
+  assert.match(harness.controller.renderForm(60, 20).lines.join(" ").replace(SGR_PATTERN, ""), /Settings/);
+  assert.equal(harness.controller.completeHostResourcesRefresh(refreshed.requestId, FIRST_HOST_RESOURCES), false,
+    "a late completion cannot repaint a dismissed pane");
+  assert.equal(harness.actions.filter((action) => action.type === "host-resources-dismiss").length, 1);
+  harness.send(ESC); // Settings -> roster
+  const roster = harness.controller.render(60, 20).lines.join("\n").replace(SGR_PATTERN, "");
+  assert.doesNotMatch(roster, /CPU usage:|Free RAM:|Volumes:/, "resource metrics never become sidebar roster metrics");
+});
+
+function resourceFormLines(harness: Harness, cols = 80, rows = 24): string[] {
+  const frame = harness.controller.renderForm(cols, rows);
+  const presentation = harness.controller.captureReviewSettingsPresentation();
+  if (presentation !== undefined) harness.controller.settleReviewSettingsRender(presentation.renderToken);
+  return frame.lines.map((line) => line.replace(SGR_PATTERN, ""));
+}
+
+async function flushResourceScreen(): Promise<void> {
+  for (let step = 0; step < 3; step += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+function openResourcePane(harness: Harness): void {
+  let settingsOpened = false;
+  for (let step = 0; step < 30; step += 1) {
+    const lines = harness.controller.render(60, 24).lines.map((line) => line.replace(SGR_PATTERN, ""));
+    if (lines.some((line) => line.includes("> Settings"))) {
+      harness.send(ENTER);
+      settingsOpened = true;
+      break;
+    }
+    harness.send(DOWN);
+  }
+  assert.ok(settingsOpened, "the roster did not draw Settings");
+  for (let step = 0; step < 30; step += 1) {
+    const lines = resourceFormLines(harness, 60, 24);
+    if (lines.some((line) => line.includes("> Host resources"))) {
+      harness.send(ENTER);
+      return;
+    }
+    harness.send(DOWN);
+  }
+  assert.fail("the Settings menu did not draw Host resources");
+}
+
+function latestResourceRequest(harness: Harness): Extract<SidebarAction, { type: "host-resources-refresh" }> {
+  const request = harness.actions.filter((action) => action.type === "host-resources-refresh").at(-1);
+  if (request === undefined || request.type !== "host-resources-refresh") assert.fail("no resource refresh was requested");
+  return request;
+}
+
+async function openResourcePicker(harness: Harness): Promise<void> {
+  resourceFormLines(harness);
+  harness.send(ENTER);
+  await flushResourceScreen();
+  assert.match(resourceFormLines(harness).join("\n"), /Host resources: host/);
+}
+
+async function chooseResourcePickerRow(harness: Harness, label: string): Promise<void> {
+  for (let step = 0; step < 30; step += 1) {
+    const lines = resourceFormLines(harness);
+    if (lines.some((line) => line.trimStart().startsWith(`→ ${label}`))) {
+      harness.send(ENTER);
+      await flushResourceScreen();
+      return;
+    }
+    harness.send(DOWN);
+  }
+  assert.fail(`the resource picker did not draw ${label}`);
+}
+
+test("Network no longer exposes Host resources actions", () => {
+  const host = relayHost({
+    id: "lab-a",
+    label: "Lab Alpha",
+    fingerprint: "fp-a",
+    roster: { state: "current", rows: [], hostRunId: "run-a" },
+  });
+  const harness = makeController();
+  harness.controller.setPeerUiSnapshot({ ...networkSnapshot(networkSettings()), hosts: [host] });
+  harness.controller.openPeerMenu();
+  assert.doesNotMatch(networkTexts(harness).join("\n"), /Host resources/);
+  assert.equal(harness.actions.some((action) => action.type === "host-resources-refresh"), false);
+});
+
+test("Host resources picker starts on Local and uses logical owner identity", async () => {
+  const logical = relayHost({
+    id: "shared",
+    label: "Logical owner",
+    fingerprint: "fp-logical",
+    roster: { state: "current", rows: [], hostRunId: "run-logical" },
+  });
+  const saved = relayHost({
+    id: "shared",
+    label: "Saved destination",
+    fingerprint: "fp-saved",
+    roster: { state: "current", rows: [], hostRunId: "run-saved" },
+  });
+  const harness = makeController({ hostResourcesAvailable: true });
+  harness.controller.setPeerUiSnapshot({
+    ...networkSnapshot(networkSettings()),
+    hosts: [logical],
+    savedHosts: [saved],
+  });
+  openResourcePane(harness);
+  assert.deepEqual(latestResourceRequest(harness).target, { kind: "local" });
+  assert.match(resourceFormLines(harness).join("\n"), /→ Host: Local/);
+  await openResourcePicker(harness);
+  const picker = resourceFormLines(harness).join("\n");
+  assert.match(picker, /Logical owner/);
+  assert.doesNotMatch(picker, /Saved destination/);
+  await chooseResourcePickerRow(harness, "Logical owner");
+  const opened = latestResourceRequest(harness);
+  assert.deepEqual(opened.target, {
+    kind: "remote",
+    hostId: "shared",
+    hostRunId: "run-logical",
+    fingerprint: "fp-logical",
+  });
+  assert.equal(harness.controller.completeHostResourcesRefresh(opened.requestId, FIRST_HOST_RESOURCES), true);
+  assert.match(resourceFormLines(harness).join("\n"), /Host: Logical owner/);
+});
+
+test("Host resources picker switches by keyboard and returns to Local with fresh observations", async () => {
+  const alpha = relayHost({
+    id: "lab-a",
+    label: "Lab Alpha",
+    fingerprint: "fp-a",
+    roster: { state: "current", rows: [], hostRunId: "run-a" },
+    reviewSettings: { supported: false, enabled: false },
+  });
+  const beta = relayHost({
+    id: "lab-b",
+    label: "Lab Beta",
+    fingerprint: "fp-b",
+    roster: { state: "current", rows: [], hostRunId: "run-b" },
+  });
+  const harness = makeController({ hostResourcesAvailable: true });
+  harness.controller.setPeerUiSnapshot({ ...networkSnapshot(networkSettings()), hosts: [alpha, beta] });
+  openResourcePane(harness);
+  const local = latestResourceRequest(harness);
+  await openResourcePicker(harness);
+  await chooseResourcePickerRow(harness, "Lab Beta");
+  const remote = latestResourceRequest(harness);
+  assert.notEqual(remote.requestId, local.requestId);
+  assert.deepEqual(remote.target, {
+    kind: "remote", hostId: "lab-b", hostRunId: "run-b", fingerprint: "fp-b",
+  });
+  assert.equal(harness.controller.completeHostResourcesRefresh(remote.requestId, REFRESHED_HOST_RESOURCES), true);
+  await openResourcePicker(harness);
+  await chooseResourcePickerRow(harness, "Local");
+  const returned = latestResourceRequest(harness);
+  assert.notEqual(returned.requestId, remote.requestId);
+  assert.deepEqual(returned.target, { kind: "local" });
+  assert.equal(harness.controller.completeHostResourcesRefresh(returned.requestId, FIRST_HOST_RESOURCES), true);
+  assert.match(resourceFormLines(harness).join("\n"), /→ Host: Local/);
+});
+
+test("Host resources picker uses held mouse activation like Review settings", async () => {
+  const alpha = relayHost({
+    id: "lab-a",
+    label: "Lab Alpha",
+    fingerprint: "fp-a",
+    roster: { state: "current", rows: [], hostRunId: "run-a" },
+  });
+  const harness = makeController({ hostResourcesAvailable: true });
+  harness.controller.setPeerUiSnapshot({ ...networkSnapshot(networkSettings()), hosts: [alpha] });
+  openResourcePane(harness);
+  const initialRequests = harness.actions.filter((action) => action.type === "host-resources-refresh").length;
+  let lines = resourceFormLines(harness);
+  const hostRow = lines.findIndex((line) => line.includes("Host: Local"));
+  assert.ok(hostRow >= 0);
+  let presentation = harness.controller.captureMousePresentation();
+  assert.equal(presentation.beginReviewPointerAt(2, hostRow, 80, 24), true);
+  assert.equal(harness.actions.filter((action) => action.type === "host-resources-refresh").length, initialRequests);
+  assert.equal(presentation.finishReviewPointerAt(2, hostRow, 80, 24), true);
+  await flushResourceScreen();
+  assert.match(resourceFormLines(harness).join("\n"), /Host resources: host/);
+
+  lines = resourceFormLines(harness);
+  const alphaRow = lines.findIndex((line) => line.includes("Lab Alpha"));
+  assert.ok(alphaRow >= 0);
+  presentation = harness.controller.captureMousePresentation();
+  assert.equal(presentation.beginReviewPointerAt(2, alphaRow, 80, 24), true);
+  assert.equal(presentation.finishReviewPointerAt(2, alphaRow, 80, 24), true);
+  await flushResourceScreen();
+  const opened = latestResourceRequest(harness);
+  assert.deepEqual(opened.target, {
+    kind: "remote", hostId: "lab-a", hostRunId: "run-a", fingerprint: "fp-a",
+  });
+});
+
+test("Host resources Escape backs from the picker to the pane and then Settings", async () => {
+  const harness = makeController({ hostResourcesAvailable: true });
+  openResourcePane(harness);
+  await openResourcePicker(harness);
+  const requests = harness.actions.filter((action) => action.type === "host-resources-refresh").length;
+  harness.send(ESC);
+  await flushResourceScreen();
+  const back = resourceFormLines(harness).join("\n");
+  assert.match(back, /→ Host: Local/);
+  assert.doesNotMatch(back, /Host resources: host/);
+  assert.equal(harness.actions.filter((action) => action.type === "host-resources-refresh").length, requests);
+  harness.send(ESC);
+  assert.match(resourceFormLines(harness).join("\n"), /Settings/);
+});
+
+test("Host resources omits a host without an exact observed run", async () => {
+  const host = relayHost({
+    id: "lab-unobserved",
+    label: "Lab Unobserved",
+    fingerprint: "fp-unobserved",
+    roster: { state: "current", rows: [], hostRunId: null },
+  });
+  const harness = makeController({ hostResourcesAvailable: true });
+  harness.controller.setPeerUiSnapshot({ ...networkSnapshot(networkSettings()), hosts: [host] });
+  openResourcePane(harness);
+  await openResourcePicker(harness);
+  const picker = resourceFormLines(harness).join("\n");
+  assert.match(picker, /→ Local/);
+  assert.doesNotMatch(picker, /Lab Unobserved/);
+  assert.equal(harness.actions.some((action) => action.type === "host-resources-refresh"
+    && action.target.kind === "remote"), false);
+});
+
+test("Host resources arrows, wheel, R refresh, and zero values stay distinct from unavailable", async () => {
+  const harness = makeController({ hostResourcesAvailable: true });
+  openResourcePane(harness);
+  const opened = latestResourceRequest(harness);
+  const observation = {
+    platform: "linux",
+    arch: "x64",
+    resources: {
+      freeMemoryBytes: 0,
+      cpuUsagePercent: 0,
+      volumes: Array.from({ length: 10 }, (_, index) => ({ mount: `/mnt/${index}`, freeBytes: 0 })),
+    },
+  };
+  assert.equal(harness.controller.completeHostResourcesRefresh(opened.requestId, observation), true);
+  const before = resourceFormLines(harness, 50, 12).join("\n");
+  assert.match(before, /CPU usage: 0%/);
+  assert.match(before, /Free RAM: 0 B/);
+  assert.doesNotMatch(before, /CPU usage: unavailable|Free RAM: unavailable/);
+  harness.send(DOWN);
+  const arrowed = resourceFormLines(harness, 50, 12).join("\n");
+  assert.notEqual(arrowed, before);
+  assert.match(arrowed, /\/mnt\/4/);
+  const presentation = harness.controller.captureMousePresentation();
+  assert.equal(presentation.scrollReviewSettingsAt(2, 5, 50, 12, 1), true);
+  const wheeled = resourceFormLines(harness, 50, 12).join("\n");
+  assert.notEqual(wheeled, arrowed);
+  assert.match(wheeled, /\/mnt\/5/);
+  harness.send("r");
+  const refreshed = latestResourceRequest(harness);
+  assert.notEqual(refreshed.requestId, opened.requestId);
+  harness.send(ESC);
+  assert.match(resourceFormLines(harness).join("\n"), /Settings/);
+});
+
+test("remote Host resources keeps exact refresh fences and returns to Settings", async () => {
+  const host = relayHost({
+    id: "lab-a",
+    label: "Lab Alpha",
+    fingerprint: "fp-a",
+    roster: { state: "current", rows: [], hostRunId: "run-a" },
+  });
+  const harness = makeController({ hostResourcesAvailable: true });
+  harness.controller.setPeerUiSnapshot({ ...networkSnapshot(networkSettings()), hosts: [host] });
+  openResourcePane(harness);
+  await openResourcePicker(harness);
+  await chooseResourcePickerRow(harness, "Lab Alpha");
+  const opened = latestResourceRequest(harness);
+  assert.deepEqual(opened.target, { kind: "remote", hostId: "lab-a", hostRunId: "run-a", fingerprint: "fp-a" });
+  assert.equal(harness.controller.completeHostResourcesRefresh(opened.requestId, FIRST_HOST_RESOURCES), true);
+  assert.match(resourceFormLines(harness).join("\n"), /Host: Lab Alpha/);
+
+  harness.send("r");
+  const refreshed = latestResourceRequest(harness);
+  assert.notEqual(refreshed.requestId, opened.requestId);
+  // A resync can temporarily mark the same run stale without changing its
+  // identity. That transient state must not retire the in-flight request.
+  harness.controller.setPeerUiSnapshot({
+    ...networkSnapshot(networkSettings()),
+    hosts: [{
+      ...host,
+      roster: { ...host.roster, state: "stale" as const },
+      discoveryRefreshing: true,
+      hostObservation: null,
+    }],
+  });
+  assert.equal(harness.controller.isHostResourcesRequestCurrent(refreshed.requestId, refreshed.target, true), true);
+  harness.controller.setPeerUiSnapshot({
+    ...networkSnapshot(networkSettings()),
+    hosts: [{ ...host, hostObservation: REFRESHED_HOST_RESOURCES }],
+  });
+  assert.equal(harness.controller.completeHostResourcesRefresh(refreshed.requestId, REFRESHED_HOST_RESOURCES), true);
+  assert.match(resourceFormLines(harness).join("\n"), /CPU usage: 37.5%/);
+
+  // A disconnect/reconnect to identical DTO values is still a new target
+  // lifetime; the old request can never become valid again by returning to A.
+  harness.controller.setPeerUiSnapshot({
+    ...networkSnapshot(networkSettings()),
+    hosts: [{ ...host, state: "disconnected" }],
+  });
+  harness.controller.setPeerUiSnapshot({
+    ...networkSnapshot(networkSettings()),
+    hosts: [{ ...host, hostObservation: FIRST_HOST_RESOURCES }],
+  });
+  assert.equal(harness.controller.completeHostResourcesRefresh(refreshed.requestId, FIRST_HOST_RESOURCES), false);
+  assert.match(resourceFormLines(harness).join("\n"), /reopen Host resources/);
+
+  harness.send(ESC);
+  assert.match(resourceFormLines(harness).join("\n"), /Settings/);
+  assert.equal(harness.controller.completeHostResourcesRefresh(refreshed.requestId, FIRST_HOST_RESOURCES), false);
+  assert.ok(harness.actions.some((action) => action.type === "host-resources-dismiss"
+    && action.requestId === refreshed.requestId));
 });

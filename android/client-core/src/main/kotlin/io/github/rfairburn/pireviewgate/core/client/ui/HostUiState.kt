@@ -7,6 +7,7 @@ import io.github.rfairburn.pireviewgate.core.hosts.HostLabel
 import io.github.rfairburn.pireviewgate.core.client.roster.NativeCatalogScope
 import io.github.rfairburn.pireviewgate.core.permissions.LocalNetworkRequestToken
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
+import io.github.rfairburn.pireviewgate.core.protocol.roster.HostObservation
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWire
 
 /**
@@ -93,6 +94,8 @@ public data class HostCapabilities(
     public val cloneWorkspace: CapabilityStatus = CapabilityStatus.UNKNOWN,
     /** Whether the owner may offer Resume/Retry on a row (#922). Protocol support only. */
     public val recover: CapabilityStatus = CapabilityStatus.UNKNOWN,
+    /** Whether the owner acknowledged fresh host resource observations. */
+    public val hostObservation: CapabilityStatus = CapabilityStatus.UNKNOWN,
 ) {
     /** Support for one identifier, or [CapabilityStatus.UNKNOWN] before negotiation. */
     public fun statusOf(capability: String): CapabilityStatus = when (capability) {
@@ -107,6 +110,7 @@ public data class HostCapabilities(
         RosterWire.CREATE_WORKSPACE_CAPABILITY -> createWorkspace
         RosterWire.CLONE_WORKSPACE_CAPABILITY -> cloneWorkspace
         RosterWire.RECOVER_CAPABILITY -> recover
+        RosterWire.HOST_OBSERVATION_CAPABILITY -> hostObservation
         else -> CapabilityStatus.UNKNOWN
     }
 
@@ -151,6 +155,7 @@ public data class HostCapabilities(
                     CapabilityStatus.UNSUPPORTED
                 },
                 recover = status(capabilities, RosterWire.RECOVER_CAPABILITY),
+                hostObservation = status(capabilities, RosterWire.HOST_OBSERVATION_CAPABILITY),
             )
 
         private fun status(capabilities: List<String>, capability: String): CapabilityStatus =
@@ -374,6 +379,8 @@ public data class RosterSnapshot(
     public val hostRunId: String,
     public val revision: Long,
     public val rows: List<SessionUiState>,
+    /** Last complete host observation, accompanied by this snapshot's freshness. */
+    public val hostObservation: HostObservation? = null,
 ) {
     /** Zero is meaningful here: this snapshot exists and carries no rows. */
     public val rowCount: Int get() = rows.size

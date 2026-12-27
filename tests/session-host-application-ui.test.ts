@@ -83,14 +83,16 @@ function clickField(host: Host, prefix: string, offset: number): boolean {
   return clickAt(host, start + offset, row);
 }
 
-test("Settings lists Logging last, and only when logging settings are supplied", () => {
+test("Settings lists Host resources before Logging, and Logging last only when supplied", () => {
   const host = open({ reviewSettings: { open: async () => {} } });
   host.send(DOWN, ENTER);
   assert.deepEqual(host.pane().filter((line) => /^[> ] \w/.test(line)),
-    ["> Theme", "  Host shortcuts", "  Review settings", "  Logging"]);
+    ["> Theme", "  Host shortcuts", "  Review settings", "  Host resources", "  Logging"]);
 
   const without = open({ logging: undefined });
   without.send(DOWN, ENTER);
+  assert.deepEqual(without.pane().filter((line) => /^[> ] \w/.test(line)),
+    ["> Theme", "  Host shortcuts", "  Host resources"]);
   assert.match(without.text(), /Theme/);
   assert.doesNotMatch(without.text(), /Logging/);
   without.controller.openLoggingSettings("unused");

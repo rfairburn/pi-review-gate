@@ -56,6 +56,7 @@ class ClientApplicationController private constructor(
     // One-shot native-availability refresh of the owner a New form selects (#493):
     // the existing resync plus its matching re-subscribe, fenced to one channel.
     private val createRefresh = CreateOwnerRefresh(runtime, scope)
+    private val hostResourcesRefresh = HostObservationRefresh(runtime, scope)
     private val state = MutableStateFlow(ClientUiState())
     val ui = state.asStateFlow()
     private val notice = MutableStateFlow<String?>(null)
@@ -68,6 +69,7 @@ class ClientApplicationController private constructor(
     private var terminalHostLabel = ""
     private var displayedContent: Pair<HostId, Long>? = null
     private var route: ClientRoute = ClientRoute.Sessions
+    private var hostResourcesReturnRoute: ClientRoute? = null
     private var dialogs = ClientDialogs.NONE
     private var saved = SavedUiState.EMPTY
     private var savedEpoch = 0L
@@ -244,6 +246,7 @@ class ClientApplicationController private constructor(
     private fun consume(event: ClientRuntimeEvent) {
         // Only that helper's own retirements are followed up, on their own channel.
         createRefresh.observe(event)
+        hostResourcesRefresh.observe(event)
         when (event) {
             is ClientRuntimeEvent.Roster -> {
                 when (val rosterEvent = event.event) {
@@ -935,6 +938,44 @@ class ClientApplicationController private constructor(
             navigation.wanted()?.target?.hostId == host || savedDeletion != null
         createRefresh.request(state.value.hostState(host), gen, busy)
     }
+    private fun showHostResources(host: HostId) {
+        if (dialogs.hasModal || state.value.associationState(host) == null) return
+        val current = route as? ClientRoute.HostResources
+        if (current?.hostId == host) {
+            requestHostObservationRefresh(host)
+            return
+        }
+        if (current == null) hostResourcesReturnRoute = route
+        route = ClientRoute.HostResources(host)
+        dialogs = ClientDialogs.NONE
+        terminalRouteActive.set(false)
+        measuredWindow.set(false)
+        window?.retireTerminal()
+        requestHostObservationRefresh(host)
+    }
+
+    private fun dismissHostResources(host: HostId) {
+        if ((route as? ClientRoute.HostResources)?.hostId != host) return
+        val previous = hostResourcesReturnRoute ?: ClientRoute.Hosts
+        hostResourcesReturnRoute = null
+        route = previous
+        terminalRouteActive.set(previous is ClientRoute.Terminal)
+        measuredWindow.set(false)
+        window?.retireTerminal()
+    }
+
+    private fun requestHostObservationRefresh(host: HostId) {
+        val fact = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
+        val gen = fact?.generation?.takeIf {
+            fact.phase == HostConnectionPhase.CONNECTED && hosts.snapshot.value.foreground &&
+                channels[host]?.generation == it
+        }
+        val busy = gen == null || operations.inFlight(host, gen) ||
+            submittedCreate?.hostId == host || createdActivation?.hostId == host ||
+            navigation.wanted()?.target?.hostId == host || savedDeletion != null
+        hostResourcesRefresh.request(state.value.associationState(host), gen, busy)
+    }
+
     private fun currentRun(host: HostId): String? = runtime.hostState(host)?.roster?.projection?.takeIf {
         it.state == RosterProjectionState.CURRENT
     }?.hostRunId
@@ -957,7 +998,8 @@ class ClientApplicationController private constructor(
             is ClientIntent.RequestEditHostAddress, is ClientIntent.SaveHostAddressAndReconnect,
             is ClientIntent.RequestRemoveHost, is ClientIntent.RemoveHost,
             is ClientIntent.ShowDestination, is ClientIntent.LeaveTerminal, is ClientIntent.ShowSaved,
-            is ClientIntent.RequestAddHost, is ClientIntent.RequestSessionCreate -> cancelAddressEdit()
+            is ClientIntent.RequestAddHost, is ClientIntent.RequestSessionCreate,
+            is ClientIntent.ShowHostResources, is ClientIntent.DismissHostResources -> cancelAddressEdit()
             is ClientIntent.DismissDialog -> if (intent.kind == ClientDialogKind.EDIT_HOST_ADDRESS) cancelAddressEdit()
             else -> Unit
         }
@@ -965,6 +1007,13 @@ class ClientApplicationController private constructor(
             is ClientIntent.EnterTerminal -> enter(intent.target, intent.proof, false)
             is ClientIntent.SwitchTerminalTarget -> enter(intent.target, intent.proof, true)
             is ClientIntent.LeaveTerminal -> leave(ClientRoute.Sessions)
+            is ClientIntent.ShowHostResources -> showHostResources(intent.hostId)
+            is ClientIntent.RefreshHostResources -> {
+                if ((route as? ClientRoute.HostResources)?.hostId == intent.hostId) {
+                    requestHostObservationRefresh(intent.hostId)
+                }
+            }
+            is ClientIntent.DismissHostResources -> dismissHostResources(intent.hostId)
             is ClientIntent.ShowDestination -> leave(when (intent.destination) {
                 NavigationDestination.SESSIONS -> ClientRoute.Sessions
                 NavigationDestination.HOSTS -> ClientRoute.Hosts
@@ -1418,6 +1467,7 @@ class ClientApplicationController private constructor(
     }
 
     private fun leave(next: ClientRoute) {
+        hostResourcesReturnRoute = null
         // The outcome was readable on the list being left; one that arrives elsewhere waits there.
         if (route is ClientRoute.Sessions) recoveries.dismissNotice()
         displayedContent = null

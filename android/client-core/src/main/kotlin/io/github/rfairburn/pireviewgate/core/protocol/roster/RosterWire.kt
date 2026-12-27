@@ -19,6 +19,12 @@ object RosterWire {
     /** Additive-change version. Grants no capability and enables no behavior. */
     const val MINOR: Long = 0
 
+    /** Compatibility flags used when a full hello has no room for a named capability. */
+    const val RECOVER_MINOR: Long = 1
+    const val CALLBACK_PAUSE_MINOR: Long = 2
+    const val HOST_OBSERVATION_MINOR: Long = 4
+    const val LEGACY_HELLO_CAPABILITIES: Int = 16
+
     /** Every viewer must offer this; a hello without it is refused. */
     const val REQUIRED_CAPABILITY: String = "roster-v1"
 
@@ -155,6 +161,12 @@ object RosterWire {
     const val RECOVER_CAPABILITY: String = "roster-recover-v1"
 
     /**
+     * Optional owner-reported host observation carried with a complete snapshot.
+     * It is independent of the native lane and descriptive only.
+     */
+    const val HOST_OBSERVATION_CAPABILITY: String = "roster-host-observation-v1"
+
+    /**
      * Optional capabilities this implementation knows. An identifier offered by a
      * peer is recorded only when it appears here and is otherwise ignored; an
      * acknowledgement additionally narrows to what the owner can really honour.
@@ -175,6 +187,10 @@ object RosterWire {
         CALLBACK_PAUSE_CAPABILITY,
         RECOVER_CAPABILITY,
     )
+
+    /** The observation identifier is negotiated separately from the legacy list. */
+    fun isKnownOptionalCapability(capability: String): Boolean =
+        capability in KNOWN_OPTIONAL_CAPABILITIES || capability == HOST_OBSERVATION_CAPABILITY
 
     /**
      * True when [capabilities] respect every optional-capability dependency: the

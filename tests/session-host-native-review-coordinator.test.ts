@@ -1923,10 +1923,8 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
     const send = (request: NativeReviewRequest) =>
       harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
     const noteChild = (observed: NativeReviewToolObservation): void => {
-      // The activity lane is not a parent write observation. No root tool
-      // observation is reported for either child edit.
+      // The root-only activity lane does not report a child's edit.
       harness.coordinator.noteToolObservation({ ...observed, childAgentId });
-      harness.coordinator.noteToolActivity(id, { toolName: observed.call?.toolName ?? "Write" });
     };
     const read = (toolId: string): NativeReviewToolObservation => backend === "claude"
       ? claudeTool(id, toolId, "Read", { file_path: "index.ts" },

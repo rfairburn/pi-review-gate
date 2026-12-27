@@ -383,8 +383,10 @@ function blockSaves(folder: string, files: readonly string[]): void {
 }
 
 /** Run by one worker that executes `script`, then says it is done. */
-const workerConfig = (script: string) => normalizeConfig({
-  externalAgents: { worker: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e",
+const workerConfig = (script: string, reviewed = false) => normalizeConfig({
+  ...(reviewed ? { enabled: true, review: { activeReviewers: [{ source: "external", id: "reviewer" }] } } : {}),
+  externalAgents: { reviewer: { adapter: "generic-cli", command: process.execPath, review: { args: ["-e",
+    "process.stdin.resume().on('end', () => process.stdout.write(JSON.stringify({ verdict: 'pass', summary: 'good', findings: [] })))"] } }, worker: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e",
     `process.stdin.resume().on('end', () => { console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Done.' })); ${script} })`] } } },
   execution: {
     workerResources: { default: { selection: { source: "external", id: "worker" }, maxConcurrent: 1 } },
@@ -392,16 +394,22 @@ const workerConfig = (script: string) => normalizeConfig({
   },
 });
 
-/** A finished one-task wave whose task can be continued; each turn adds a file. */
-async function landedWave(t: TestContext) {
+/** A finished one-task wave whose task can be continued; the continuation changes the file it added. `reviewed` runs a passing reviewer. */
+async function landedWave(t: TestContext, reviewed = false) {
   const { root } = await repository(t);
   const artifactDir = join(root, "..", "artifacts");
   await mkdir(artifactDir);
-  const config = workerConfig("require('fs').writeFileSync('added-' + process.pid + '.txt', 'added')");
+  // The same content every turn, until the continuation changes it, so that a review can settle.
+  const content = join(root, "..", "content");
+  writeFileSync(content, "added");
+  const config = workerConfig(`require('fs').copyFileSync(${JSON.stringify(content)}, 'added.txt')`, reviewed);
   const wave = await executeWave({ cwd: root, artifactDir, maxWorkers: 1, config, tasks: [{ title: "adds", instructions: "add a file", acceptanceCriteria: [] }] });
   assert.equal(wave.landing?.status, "landed");
   const record = await readOperationRecord(wave.taskResults[0]!.operationRecord!);
-  const next = () => continueOperation({ bundle: createReattachmentBundle(record, wave.waveRoot), instructions: "add another file", instructionId: "next", config });
+  const next = () => {
+    writeFileSync(content, "changed");
+    return continueOperation({ bundle: createReattachmentBundle(record, wave.waveRoot), instructions: "change the file", instructionId: "next", config });
+  };
   return { wave, record, next };
 }
 
@@ -483,6 +491,18 @@ for (const { name, words, held, file } of [
   }).then((result) => assert.fail(JSON.stringify(result)), (reason: unknown) => reason);
   assert.ok(isCleanupUnconfirmed(error), String(error));
   if (name === "commit-tree") assert.ok(existsSync(worktree), "the worktree Git may still be using is kept");
+  assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
+  await closed();
+});
+
+test("#1321 a continuation runs no Git beside a child that got stuck after its first turn", async (t) => {
+  const { next } = await landedWave(t, true);
+  const { later, closed } = holdGit(t, /^git update-ref \S*\/workers\//);
+  const { inspection, lifecycle, landing } = await next();
+  assert.equal(lifecycle?.cleanupUnconfirmed, true);
+  assert.match(lifecycle?.error ?? "", /cleanup_unconfirmed/);
+  assert.equal(landing, undefined);
+  assert.ok(inspection.record.checkpoint, "there is a checkpoint that Git would otherwise check");
   assert.deepEqual(later, [], "no Git command starts beside a child that may still be live");
   await closed();
 });

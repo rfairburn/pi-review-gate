@@ -684,7 +684,8 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     await writeOperationRecord(record);
     await publishContinuationManifest(join(waveRoot, "wave-manifest.json"), manifest, lifecycle);
     await releaseContinuationOwner();
-    return { inspection: await inspectOperation(createReattachmentBundle(record, waveRoot)), lifecycle };
+    const liveGit = lifecycle.cleanupUnconfirmed ? lifecycle.error ?? lifecycle.summary : undefined;
+    return { inspection: await inspectOperation(createReattachmentBundle(record, waveRoot), liveGit), lifecycle };
   }
 
   input.onUpdate?.({

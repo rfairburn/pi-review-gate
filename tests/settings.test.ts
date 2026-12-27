@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -651,7 +651,46 @@ test("#673 subtask model selection defaults off and is staged, saved, and applie
   assert.throws(() => normalizeConfig({ execution: { subtaskModelSelection: "yes" } }), /execution\.subtaskModelSelection must be a boolean/);
 });
 
-test("the three subtask controls group under one root Subtasks row with Save, session Escape, and Cancel unchanged", async () => {
+test("#1312 worker messages default on and are staged, persisted, and applied for the session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-review-settings-worker-messages-"));
+  const configPath = join(dir, "review-gate.json");
+  try {
+    await writeFile(configPath, JSON.stringify({ enabled: true, review: { activeReviewers: [] }, execution: {} }), "utf8");
+    const load = async () => normalizeConfig(JSON.parse(await readFile(configPath, "utf8")));
+    const toggle = async (config: Awaited<ReturnType<typeof load>>, from: "On" | "Off", finish: string | undefined) => {
+      const registered = commandHarness();
+      registerReviewSettings({ pi: registered.pi, config, configPath });
+      await registered.handler("", contextWithSelections([
+        rootSubtasksRow("Quiet", "Collapsed", "hidden", "Off", from),
+        subtasksSubmenuRow("Worker messages", from),
+        "Back",
+        finish,
+      ]));
+    };
+
+    const config = await load();
+    assert.equal(config.execution?.workerMessages, true, "no stored key means on");
+    await toggle(config, "On", "Save changes");
+    assert.equal(JSON.parse(await readFile(configPath, "utf8")).execution.workerMessages, false);
+    assert.equal(config.execution?.workerMessages, false, "the live config carries the saved choice");
+
+    const session = await load();
+    const beforeEscape = await readFile(configPath, "utf8");
+    await toggle(session, "Off", undefined);
+    assert.equal(session.execution?.workerMessages, true, "Escape applies the staged choice to the session");
+    assert.equal(await readFile(configPath, "utf8"), beforeEscape, "Escape never writes the settings file");
+
+    const savedOn = await load();
+    await toggle(savedOn, "Off", "Save changes");
+    assert.equal(JSON.parse(await readFile(configPath, "utf8")).execution.workerMessages, true);
+    assert.equal(savedOn.execution?.workerMessages, true);
+    assert.throws(() => normalizeConfig({ execution: { workerMessages: "yes" } }), /execution\.workerMessages must be a boolean/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the subtask controls group under one root Subtasks row with Save, session Escape, and Cancel unchanged", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-settings-subtasks-group-"));
   const configPath = join(dir, "review-gate.json");
   const original = JSON.stringify({
@@ -662,8 +701,8 @@ test("the three subtask controls group under one root Subtasks row with Save, se
   });
   await writeFile(configPath, original, "utf8");
 
-  // Grouping: one root row replaces the three, every other row keeps its
-  // order, and the submenu exposes the same three controls plus Back.
+  // Grouping: one root row replaces the subtask controls, every other row
+  // keeps its order, and the submenu exposes the same controls plus Back.
   const menus: Array<{ title: string; options: string[] }> = [];
   let rootVisits = 0;
   const grouped = normalizeConfig(JSON.parse(original));
@@ -695,8 +734,8 @@ test("the three subtask controls group under one root Subtasks row with Save, se
   const submenu = menus.find((menu) => menu.title === "Subtasks")!;
   assert.deepEqual(
     submenu.options.map((row) => row.split(/\s{2,}/)[0]),
-    ["Subtask notifications", "Subtasks view", "Subtask task IDs", "Subtask model selection", "Back"],
-    "the submenu exposes the same three controls, then model selection",
+    ["Subtask notifications", "Subtasks view", "Subtask task IDs", "Subtask model selection", "Worker messages", "Back"],
+    "the submenu exposes every grouped control, then Back",
   );
   assertAlignedValueColumn(submenu.options.slice(0, SUBTASKS_SUBMENU_LABELS.length), SUBTASKS_SUBMENU_LABELS);
   assert.equal(await readFile(configPath, "utf8"), original, "Back then Cancel writes nothing");
@@ -2247,7 +2286,7 @@ function retentionSubmenuRow(label: typeof RETENTION_SUBMENU_LABELS[number], val
   return alignedTestRow(label, value, RETENTION_SUBMENU_LABELS);
 }
 
-const SUBTASKS_SUBMENU_LABELS = ["Subtask notifications", "Subtasks view", "Subtask task IDs", "Subtask model selection"] as const;
+const SUBTASKS_SUBMENU_LABELS = ["Subtask notifications", "Subtasks view", "Subtask task IDs", "Subtask model selection", "Worker messages"] as const;
 
 function subtasksSubmenuRow(label: typeof SUBTASKS_SUBMENU_LABELS[number], value: string): string {
   return alignedTestRow(label, value, SUBTASKS_SUBMENU_LABELS);
@@ -2259,8 +2298,9 @@ function rootSubtasksRow(
   view: "Expanded" | "Collapsed",
   taskIds: "shown" | "hidden",
   modelSelection: "On" | "Off" = "Off",
+  workerMessages: "On" | "Off" = "On",
 ): string {
-  return rootSettingsRow("Subtasks", `${notifications} · ${view} · IDs ${taskIds} · model selection ${modelSelection}`);
+  return rootSettingsRow("Subtasks", `${notifications} · ${view} · IDs ${taskIds} · model selection ${modelSelection} · worker messages ${workerMessages}`);
 }
 
 function alignedTestRow(label: string, value: string, labels: readonly string[]): string {

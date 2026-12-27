@@ -478,6 +478,11 @@ export const DEFAULT_DEFERRED_PI_TOOLS = true;
 export function deferredPiToolsEnabled(config: Pick<ReviewGateConfig, "execution">): boolean {
   return config.execution?.deferredPiTools ?? DEFAULT_DEFERRED_PI_TOOLS;
 }
+export const DEFAULT_WORKER_MESSAGES = true;
+/** Whether workers may send advisory messages to their parent. Defaults on. */
+export function workerMessagesEnabled(config: Pick<ReviewGateConfig, "execution">): boolean {
+  return config.execution?.workerMessages ?? DEFAULT_WORKER_MESSAGES;
+}
 /** Whether a Subtasks call may choose a task's model (#673). Off unless the user turns it on. */
 export function subtaskModelSelectionEnabled(config: Pick<ReviewGateConfig, "execution">): boolean {
   return config.execution?.subtaskModelSelection === true;
@@ -500,6 +505,8 @@ export interface ExecutionConfig {
   subtaskNotifications?: SubtaskNotificationMode;
   /** Defer Pi-native schemas until tool_search activation. Defaults on. */
   deferredPiTools?: boolean;
+  /** Let workers send advisory plain-text messages to their parent. Defaults on. */
+  workerMessages?: boolean;
   /** Let SubtasksStart and SubtasksAdd choose a task's model (#673). Defaults off. */
   subtaskModelSelection?: boolean;
 }
@@ -1914,6 +1921,9 @@ function normalizeExecution(value: unknown): ExecutionConfig {
   if (value.deferredPiTools !== undefined && typeof value.deferredPiTools !== "boolean") {
     throw new Error("execution.deferredPiTools must be a boolean");
   }
+  if (value.workerMessages !== undefined && typeof value.workerMessages !== "boolean") {
+    throw new Error("execution.workerMessages must be a boolean");
+  }
   if (value.subtaskModelSelection !== undefined && typeof value.subtaskModelSelection !== "boolean") {
     throw new Error("execution.subtaskModelSelection must be a boolean");
   }
@@ -1924,6 +1934,7 @@ function normalizeExecution(value: unknown): ExecutionConfig {
     retryPolicy,
     subtaskNotifications,
     deferredPiTools: value.deferredPiTools ?? DEFAULT_DEFERRED_PI_TOOLS,
+    workerMessages: value.workerMessages ?? DEFAULT_WORKER_MESSAGES,
     ...(value.subtaskModelSelection !== undefined ? { subtaskModelSelection: value.subtaskModelSelection } : {}),
   };
 }

@@ -13,6 +13,7 @@ import {
   externalAgentSupportsReview,
   resolvedWorkerCatalog,
   subtaskModelSelectionEnabled,
+  workerMessagesEnabled,
   type ActiveReviewerSelection,
   type ExternalAgentConfig,
   type OperatingMode,
@@ -541,6 +542,7 @@ async function runSettingsMenu(
       // every record.
       showSubtaskTaskIds: input.config.ui?.showSubtaskTaskIds === true,
       subtaskModelSelection: subtaskModelSelectionEnabled(input.config),
+      workerMessages: workerMessagesEnabled(input.config),
     },
     tools: {
       // Issue #434: the exact-name deny lists staged as one canonical draft.
@@ -673,6 +675,7 @@ async function runSettingsMenu(
     retryPolicy: draft.retry.policy,
     subtaskNotifications: draft.subtasks.subtaskNotifications,
     subtaskModelSelection: draft.subtasks.subtaskModelSelection,
+    workerMessages: draft.subtasks.workerMessages,
     deferredPiTools: draft.tools.deferredPiTools,
     youShouldKnow: draft.tools.youShouldKnow,
     tools: { topLevelDeny: [...draft.tools.topLevelDeny], executorDeny: [...draft.tools.executorDeny] },

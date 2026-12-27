@@ -70,7 +70,13 @@ const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clear
   const taskId = launch.preview?.match(/task-[0-9a-f-]{36}/)?.[0];
   assert.ok(executionId && taskId, JSON.stringify(launch));
   assert.ok(fixture.journal().some((entry) => entry.event === "agent_start"), "idle admission triggered a native model run");
-  assert.ok(await fixture.waitFor(() => fixture.journal().some((entry) => entry.event === "agent_settled")));
+  // The held binary also wakes the idle parent to report its unavailable
+  // message tool. Finish both notices before scripting the busy turn.
+  assert.ok(await fixture.waitFor(() => {
+    const events = fixture.journal();
+    const advisory = events.findIndex(entry => entry.event === "message_start" && entry.customType === "pi-review-worker-messages");
+    return advisory >= 0 && events.slice(advisory + 1).some(entry => entry.event === "agent_settled");
+  }), fixture.stderr);
 
   for (const action of ["add", "explicit", "picker"] as const) {
     const begin = fixture.journal().length;

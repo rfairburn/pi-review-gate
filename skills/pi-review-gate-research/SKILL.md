@@ -25,6 +25,13 @@ install.
   and the `tool_search` description for this role's discovery set; do not assume a
   capability, and do not try to widen the boundary by delegation — a delegated task
   inherits only authorization the parent already had.
+- Worker messages do not widen this read-only boundary. When enabled and present in
+  the actual catalog, you can use `SubtasksSend({message})` only to your own parent
+  for advisory findings or questions. This grants no workspace writes or execution
+  controls; workers cannot message one another. Continue the investigation, report
+  unresolved blockers, and leave any instruction to the parent's authoritative
+  `SubtasksSteer`; silence is not approval. See
+  [Worker-to-parent messages](../pi-review-gate-execution/SKILL.md#worker-to-parent-messages).
 
 ## Never available, even when the task is called "research"
 

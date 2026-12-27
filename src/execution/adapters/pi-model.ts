@@ -17,6 +17,7 @@ import { extractReviewTextFromPiJsonl, PiJsonlReviewExtractor } from "../../usag
 import { writeExecutorArtifacts } from "../artifacts";
 import { PiJsonlActivityExtractor } from "../progress";
 import { currentWatchObserver, type WatchObserver } from "../watch-events";
+import { parseWorkerMessage, WORKER_MESSAGE_TOOL_NAME } from "../worker-message";
 import { ExecutorLifecycleError, type ExecutorAdapter, type ExecutorInteractionAcknowledgement, type ExecutorRequest, type ExecutorTurn } from "../types";
 import type { ThinkingLevel } from "../../config";
 import { BackgroundProcessReadiness } from "../../background-process-readiness";
@@ -138,7 +139,14 @@ export class PiExecutorAdapter implements ExecutorAdapter {
       request.executorToolCatalog.initialActiveTools,
       request.executorToolCatalog.launchToolRule,
     );
-    const toolCatalog = createPiWorkerToolCatalog(durableToolCatalog);
+    const workerCatalog = createPiWorkerToolCatalog(durableToolCatalog);
+    // This is a launch-local capability, not a recursive delegation control or
+    // a persisted grant that can survive a settings change on continuation.
+    const toolCatalog = request.workerMessages ? createExecutorToolCatalog(
+      [...workerCatalog.allowedToolCatalog, WORKER_MESSAGE_TOOL_NAME],
+      [...workerCatalog.initialActiveTools, WORKER_MESSAGE_TOOL_NAME],
+      workerCatalog.launchToolRule,
+    ) : workerCatalog;
     // The native CLI allowlist remains the hard launch boundary (see
     // piWorkerToolArgs); the extension receives the validated initial subset
     // and any launch tool rule through a private child environment bootstrap.
@@ -236,7 +244,7 @@ export class PiExecutorAdapter implements ExecutorAdapter {
     const rpc = new PiRpc(proc, backgroundReadiness, (chunk) => {
       extractor.push(chunk);
       activity.push(chunk);
-    }, (error) => translatePiLaunchSpawnError(error, launch.admitted, isDefaultPiPassThrough), request.onToolObservation, observe, redact);
+    }, (error) => translatePiLaunchSpawnError(error, launch.admitted, isDefaultPiPassThrough), request.onToolObservation, observe, redact, request.workerMessages);
     const rootExit = rpc.rootExited();
     let rootExitObserved = false;
     void rootExit.then(() => { rootExitObserved = true; });
@@ -1422,6 +1430,7 @@ export class PiRpc {
     private readonly onToolObservation?: ExecutorRequest["onToolObservation"],
     private readonly observe?: WatchObserver,
     private readonly redactWatchLine?: (line: string) => string,
+    private readonly workerMessages?: ExecutorRequest["workerMessages"],
   ) {
     // Pipe chunks need not end at UTF-8 character boundaries. Decode once,
     // incrementally, before both retained output and LF-delimited protocol use.
@@ -1817,6 +1826,14 @@ export class PiRpc {
       } else if (event.type === "extension_error" && event.event === "session_shutdown") {
         this.shutdownFailure = "Pi executor terminal session cleanup failed; completion cannot confirm resource cleanup.";
       } else if (event.type === "tool_execution_end" && typeof event.toolName === "string") {
+        if (this.workerMessages && event.toolName === WORKER_MESSAGE_TOOL_NAME && event.isError === false && isRecord(event.result)) {
+          try {
+            this.workerMessages.send(parseWorkerMessage(event.result.details));
+          } catch {
+            // A malformed or modified result isn't a message. Never let it
+            // disrupt the RPC stream or change the worker's outcome.
+          }
+        }
         this.backgroundReadiness.observeToolResult(event.toolName, event.result, event.isError === true);
         this.onToolObservation?.({
           stage: "end",

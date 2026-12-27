@@ -280,6 +280,7 @@ function selectionFor(opening: ReviewGateConfig, staged: ReviewGateConfig): Pers
     retryPolicy: { ...(execution?.retryPolicy ?? DEFAULT_EXECUTION_RETRY_POLICY) },
     subtaskNotifications: execution?.subtaskNotifications ?? DEFAULT_SUBTASK_NOTIFICATION_MODE,
     deferredPiTools: execution?.deferredPiTools ?? DEFAULT_DEFERRED_PI_TOOLS,
+    workerMessages: execution?.workerMessages ?? true,
     subtaskModelSelection: execution?.subtaskModelSelection ?? false,
     subtasksViewExpanded: staged.ui?.subtasksViewExpanded === true,
     showSubtaskTaskIds: staged.ui?.showSubtaskTaskIds === true,

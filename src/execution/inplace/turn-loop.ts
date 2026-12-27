@@ -3,6 +3,7 @@ import { compareFileSnapshots, createPathSnapshot, withoutSnapshotContent, type 
 import { recordObservedToolEventEvidence, isObservablePathAddress, type EvidenceEvent, type EvidenceState } from "../../evidence";
 import { expandHomePath } from "../../apply-patch/paths";
 import { resolve } from "node:path";
+import { workerMessagesForLaunch } from "../worker-message-context";
 import { isReviewableToolObservation } from "../../review-evidence";
 import type { ExecutorAdapter, ExecutorLiveControl, ExecutorSession, ExecutorToolObservation, ExecutorTurn, SubtaskDispatchRecord, SubtaskProgressUpdate } from "../types";
 import type { WaveWorkerTask } from "../wave-worker";
@@ -380,6 +381,7 @@ export async function runInplaceTurnLoop(input: {
       }
       try {
         turn = await input.adapter.run({
+          workerMessages: workerMessagesForLaunch(input.adapter.kind),
           cwd: input.workspaceRoot,
           prompt,
           artifactDir: input.artifactDir,

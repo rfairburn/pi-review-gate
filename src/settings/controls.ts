@@ -55,8 +55,8 @@ function subtaskNotificationLabel(mode: SubtaskNotificationMode): string {
 }
 
 /**
- * The staged slice of the subtask notification, display, and model selection
- * (#673) controls grouped under one root **Subtasks** row (issue #659). These are the root
+ * The staged slice of the subtask notification, display, model selection, and
+ * worker-message controls grouped under one root **Subtasks** row (issue #659). These are the root
  * transaction's own staged fields moved into the submenu: the same canonical
  * staged fields, the same defaults, and the same effects — this record is the
  * shared draft's sub-holder, never a second copy of the settings state.
@@ -66,6 +66,7 @@ export interface SubtaskSettingsState {
   subtasksViewExpanded: boolean;
   showSubtaskTaskIds: boolean;
   subtaskModelSelection: boolean;
+  workerMessages: boolean;
 }
 
 /**
@@ -75,14 +76,15 @@ export interface SubtaskSettingsState {
 export function subtasksRootSummary(state: SubtaskSettingsState): string {
   return `${subtaskNotificationLabel(state.subtaskNotifications)} · ${
     state.subtasksViewExpanded ? "Expanded" : "Collapsed"
-  } · IDs ${state.showSubtaskTaskIds ? "shown" : "hidden"} · model selection ${state.subtaskModelSelection ? "On" : "Off"}`;
+  } · IDs ${state.showSubtaskTaskIds ? "shown" : "hidden"} · model selection ${state.subtaskModelSelection ? "On" : "Off"} · worker messages ${state.workerMessages ? "On" : "Off"}`;
 }
 
 /**
- * The **Subtasks** submenu (issue #659): the three subtask notification and
+ * The **Subtasks** submenu (issue #659): the subtask notification and
  * display controls that previously sat as separate root rows — the
  * notification-mode choice, the expanded/collapsed view toggle, and the
- * task-ID display toggle — followed by the model selection toggle (#673). Each keeps its previous row label, displayed
+ * task-ID display toggle — followed by the model selection toggle (#673) and
+ * worker messages toggle (#1312). Each keeps its previous row label, displayed
  * value, default, and effect; only their grouping moved. Like every other
  * submenu here, it stages into the root menu's single Save/root-Escape/Cancel
  * transaction — directly into the shared `state` sub-holder it is given, so an
@@ -97,11 +99,12 @@ export async function selectSubtaskSettings(
   // Caller-local last selection for this loop only (issue #140).
   let lastKey: string | undefined;
   while (true) {
-    const [notificationsRow, viewRow, taskIdsRow, modelSelectionRow] = alignedSettingsRows([
+    const [notificationsRow, viewRow, taskIdsRow, modelSelectionRow, workerMessagesRow] = alignedSettingsRows([
       ["Subtask notifications", subtaskNotificationLabel(state.subtaskNotifications)],
       ["Subtasks view", state.subtasksViewExpanded ? "Expanded" : "Collapsed"],
       ["Subtask task IDs", state.showSubtaskTaskIds ? "Shown" : "Hidden"],
       ["Subtask model selection", state.subtaskModelSelection ? "On" : "Off"],
+      ["Worker messages", state.workerMessages ? "On" : "Off"],
     ]);
     const choice = await retainedSelect(ui, {
       title: "Subtasks",
@@ -110,6 +113,7 @@ export async function selectSubtaskSettings(
         { key: "subtasksView", label: viewRow },
         { key: "subtaskTaskIds", label: taskIdsRow },
         { key: "subtaskModelSelection", label: modelSelectionRow },
+        { key: "workerMessages", label: workerMessagesRow },
         { key: "back", label: "Back" },
       ],
       initialKey: lastKey,
@@ -129,6 +133,7 @@ export async function selectSubtaskSettings(
       continue;
     }
     if (choice === "subtaskModelSelection") state.subtaskModelSelection = !state.subtaskModelSelection;
+    if (choice === "workerMessages") state.workerMessages = !state.workerMessages;
   }
 }
 

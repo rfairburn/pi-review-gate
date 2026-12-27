@@ -251,6 +251,41 @@ test("subtasks view preference persists globally without replacing unrelated set
   }
 });
 
+test("worker messages persist explicit off and on without replacing unrelated settings", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-review-worker-messages-"));
+  const configPath = join(dir, "config.json");
+  try {
+    await writeFile(configPath, JSON.stringify({
+      enabled: true,
+      customFutureKey: { keep: true },
+      execution: { subtaskModelSelection: true },
+      ui: { showSubtaskTaskIds: true },
+    }), "utf8");
+
+    const off = await persistReviewSettings(configPath, { ...selection, workerMessages: false });
+    const savedOff = JSON.parse(await readFile(configPath, "utf8"));
+    assert.equal(off.execution?.workerMessages, false);
+    assert.equal(savedOff.execution.workerMessages, false);
+    assert.equal(savedOff.execution.subtaskModelSelection, true);
+    assert.equal(savedOff.ui.showSubtaskTaskIds, true);
+    assert.deepEqual(savedOff.customFutureKey, { keep: true });
+
+    // A caller that does not stage this preference preserves an explicit off.
+    await persistReviewSettings(configPath, selection);
+    assert.equal(JSON.parse(await readFile(configPath, "utf8")).execution.workerMessages, false);
+
+    const on = await persistReviewSettings(configPath, { ...selection, workerMessages: true });
+    const savedOn = JSON.parse(await readFile(configPath, "utf8"));
+    assert.equal(on.execution?.workerMessages, true);
+    assert.equal(savedOn.execution.workerMessages, true);
+    assert.equal(savedOn.execution.subtaskModelSelection, true);
+    assert.equal(savedOn.ui.showSubtaskTaskIds, true);
+    assert.deepEqual(savedOn.customFutureKey, { keep: true });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("global config updates serialize without losing unrelated concurrent changes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-config-update-"));
   const configPath = join(dir, "config.json");

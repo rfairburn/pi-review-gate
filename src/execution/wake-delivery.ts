@@ -18,6 +18,8 @@
  * of snapshots.
  */
 import { randomUUID } from "node:crypto";
+import { redactSensitiveText } from "../redaction";
+import type { WorkerMessageChannel } from "./worker-message";
 import { MIN_WAKE_INTERVAL_MS } from "../background-shell/jobs";
 import { compileWatch, type WatchMatch, type WatchRules } from "./watch-pattern";
 import type { WatchSource } from "./watch-events";
@@ -142,6 +144,9 @@ interface ReviewWakeReceipt extends CallbackTrace {
   injected: boolean;
 }
 
+// Leave room for the execution header and native framing under 64 KiB.
+const WORKER_BATCH_MAX_BYTES = 56 * 1024;
+
 /**
  * Wake, watch, and launch-notice delivery. The controller delegates its
  * public watch()/wake() names here after its own admission/fence checks;
@@ -172,6 +177,95 @@ export class WakeDelivery {
   private reviewWakes: ReviewWakeReceipt[] = [];
 
   constructor(private readonly env: WakeDeliveryEnv) {}
+
+  private readonly workerBatches = new Map<BackgroundExecutionGroup, { lines: string[]; bytes: number }>();
+
+  workerChannel(
+    group: BackgroundExecutionGroup, task: BackgroundTaskRecord, adapter: string,
+    active: () => boolean, ownsGroup: () => boolean, deliveryCurrent = true,
+    reportedUnavailable = new Set<string>(),
+  ): WorkerMessageChannel | undefined {
+    const firstUnavailable = () => {
+      if (!active() || reportedUnavailable.has(adapter)) return false;
+      reportedUnavailable.add(adapter);
+      return true;
+    };
+    const sink = this.env.nativeEventSink?.();
+    const pi = this.env.pi();
+    if (!deliveryCurrent || (!sink && (!isRecord(pi) || typeof pi.sendMessage !== "function"))) {
+      if (!firstUnavailable()) return undefined;
+      // No return route. The launch result also warns the caller when the
+      // native host lacks a sender, since it may have no local notifier.
+      void Promise.resolve().then(() => {
+        if (ownsGroup()) return this.env.notify?.(`SubtasksSend unavailable for ${task.taskId}: parent has no active message transport.`);
+      }).catch(() => undefined);
+      return undefined;
+    }
+    const enqueue = (line: string) => {
+      if (!active()) return;
+      const pending = this.workerBatches.get(group);
+      const bytes = Buffer.byteLength(line, "utf8");
+      if (pending && pending.bytes + 1 + bytes <= WORKER_BATCH_MAX_BYTES) {
+        pending.lines.push(line);
+        pending.bytes += 1 + bytes; // newline separator
+        return;
+      }
+      const batch = { lines: [line], bytes };
+      this.workerBatches.set(group, batch);
+      // A worker can finish before the batch flushes. An already submitted
+      // message still belongs to this owner, never to a replacement session.
+      setTimeout(() => {
+        if (this.workerBatches.get(group) === batch) this.workerBatches.delete(group);
+        void this.deliverWorkerBatch(group, task, batch.lines, ownsGroup).catch(() => undefined);
+      }, 25);
+    };
+    const unavailable = (reason: string) => {
+      if (firstUnavailable()) enqueue(`${task.taskId}: SubtasksSend unavailable (${reason}).`);
+    };
+    if (adapter === "run-as-binary") {
+      unavailable(adapter);
+      return undefined;
+    }
+    return {
+      send: message => enqueue(`${task.taskId}: ${JSON.stringify(redactSensitiveText(message))}`),
+      unavailable,
+    };
+  }
+
+  private async deliverWorkerBatch(
+    group: BackgroundExecutionGroup, task: BackgroundTaskRecord, lines: string[],
+    ownsGroup: () => boolean,
+  ): Promise<void> {
+    let pending: Promise<void> | undefined;
+    do {
+      pending = this.launchNoticeGateOf(group);
+      await pending;
+    } while (pending !== this.launchNoticeGateOf(group));
+    if (!ownsGroup()) return;
+    const content = [`Worker messages (advisory) · ${group.executionId}`, ...lines].join("\n");
+    const delivery = deliveryForLane("now");
+    const sink = this.env.nativeEventSink?.();
+    if (sink) {
+      this.deliverNative(sink, {
+        customType: "pi-review-subtask-event", kind: "attention", executionId: group.executionId,
+        taskId: task.taskId, state: task.state, content, diagnostic: undefined, delivery,
+      }, "worker message");
+      return;
+    }
+    const pi = this.env.pi();
+    if (!isRecord(pi) || typeof pi.sendMessage !== "function") {
+      await this.env.notify?.(`Worker message delivery unavailable for ${group.executionId}.`);
+      return;
+    }
+    try {
+      // A batch can contain several senders. It is not the first sender's
+      // lifecycle event, even if that task settled before this flush.
+      await pi.sendMessage({ customType: "pi-review-worker-messages", content, display: true,
+        details: { executionId: group.executionId } }, delivery);
+    } catch (error) {
+      await this.env.notify?.(`review gate: worker message could not be delivered: ${messageOf(error)}`);
+    }
+  }
 
   /**
    * #1214: task ids whose completion or failure was sent to Pi but not yet

@@ -141,6 +141,7 @@ function fixture(): ReviewGateConfig {
       retryPolicy: { maxRetries: 4, baseDelayMs: 500, maxDelayMs: 8_000, jitter: false, maxSameIncidentRepeats: 3 },
       subtaskNotifications: "noisy",
       deferredPiTools: false,
+      workerMessages: false,
       subtaskModelSelection: true,
     },
     review: {
@@ -263,6 +264,7 @@ function selectionFor(
     retryPolicy: { ...(execution?.retryPolicy ?? DEFAULT_EXECUTION_RETRY_POLICY) },
     subtaskNotifications: execution?.subtaskNotifications ?? DEFAULT_SUBTASK_NOTIFICATION_MODE,
     deferredPiTools: execution?.deferredPiTools ?? DEFAULT_DEFERRED_PI_TOOLS,
+    workerMessages: execution?.workerMessages ?? true,
     subtaskModelSelection: execution?.subtaskModelSelection ?? false,
     subtasksViewExpanded: staged.ui?.subtasksViewExpanded === true,
     showSubtaskTaskIds: staged.ui?.showSubtaskTaskIds === true,
@@ -428,6 +430,7 @@ test("projection carries every menu-owned value and no private worker field, raw
   });
   assert.equal(config.execution!.subtaskNotifications, "noisy");
   assert.equal(config.execution!.deferredPiTools, false);
+  assert.equal(config.execution!.workerMessages, false);
   assert.equal(config.execution!.subtaskModelSelection, true);
   // Resource-level Pi thinking is menu-normalized away; route reasoning stays.
   assert.equal(Object.hasOwn(config.execution!.workerResources!.pi.selection, "thinkingLevel"), false);
@@ -1017,6 +1020,8 @@ test("decode rejects malformed categories and keeps forged already-run ids out o
     ["shortcut", (wire) => { wire.modeCycleShortcut = ""; }],
     ["subtask model selection", (wire) => { wire.subtaskModelSelection = "yes"; }],
     ["missing subtask model selection", (wire) => { delete wire.subtaskModelSelection; }],
+    ["worker messages", (wire) => { wire.workerMessages = "yes"; }],
+    ["missing worker messages", (wire) => { delete wire.workerMessages; }],
     ["timeout", (wire) => { wire.reviewerTimeoutMs = -1; }],
     ["max workers", (wire) => { wire.maxWorkers = 0; }],
     ["retry jitter", (wire) => { wire.retryPolicy.jitter = "yes"; }],

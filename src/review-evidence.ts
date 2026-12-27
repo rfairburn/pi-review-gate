@@ -4,7 +4,8 @@ import { stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { compareToolPathSnapshots, redactSnapshotText, isWriteObservation, extractCandidatePaths, isObservablePathAddress, isUsableObservedPathIdentity, recordReviewEvidenceNote, type EvidenceState } from "./evidence";
 import { expandHomePath } from "./apply-patch/paths";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, resolve, sep } from "node:path";
+import { relativeByFullName } from "./short-names";
 import { redactSensitiveText } from "./redaction";
 import { isCleanupUnconfirmed } from "./checkpoint/errors";
 import { ReviewCaptureTimeoutError, withReviewCaptureDeadline } from "./review-capture-deadline";
@@ -132,7 +133,7 @@ export function* unansweredMutations(events: readonly EvidenceEvent[]): Generato
 export function isOutsideObservedPath(path: string, cwd: string, reviewRoot = cwd): boolean {
   const expanded = expandHomePath(path);
   const outside = (candidate: string, root: string): boolean => {
-    const within = relative(resolve(root), resolve(candidate));
+    const within = relativeByFullName(root, candidate);
     return within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within);
   };
   if (!outside(resolve(cwd, expanded), resolve(reviewRoot))) return false;

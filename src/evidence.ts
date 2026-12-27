@@ -1,4 +1,4 @@
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, resolve, sep } from "node:path";
 import { types } from "node:util";
 import { discardOutput, shellWrites } from "./review-invocation";
 import {
@@ -11,6 +11,7 @@ import {
 import { extractEnvelopeCandidatePaths } from "./apply-patch/envelope";
 import { expandHomePath } from "./apply-patch/paths";
 import { redactBrowserToolInput, redactSensitiveText, redactSensitiveValue } from "./redaction";
+import { relativeByFullName } from "./short-names";
 import { isSessionSendToolName, redactSessionPeerToolInput, sessionSendEvidenceOutcome } from "./session-host/session-peer-tools";
 import { redactSessionSpawnToolInput, redactSessionSpawnToolResult } from "./session-host/spawn-evidence";
 
@@ -607,7 +608,7 @@ export function recordObservedToolEventEvidence(input: {
       });
       continue;
     }
-    const rootRelative = relative(root, absolutePath);
+    const rootRelative = relativeByFullName(root, absolutePath);
     const isOutside = !isWithinRoot(rootRelative) || rootRelative === "";
 
     const key = absolutePath;
@@ -1011,7 +1012,7 @@ function evidenceCandidatePath(
 }
 
 function workspaceRelativePath(absolute: string, workspaceRoot: string): string | undefined {
-  const workspaceRelative = relative(resolve(workspaceRoot), absolute);
+  const workspaceRelative = relativeByFullName(workspaceRoot, absolute);
   return isWithinRoot(workspaceRelative) && workspaceRelative !== ""
     ? workspaceRelative.split(sep).join("/")
     : undefined;
@@ -1022,7 +1023,7 @@ function isWithinRoot(path: string): boolean {
 }
 
 function isOutsidePath(path: string, root: string): boolean {
-  const relativePath = relative(root, path);
+  const relativePath = relativeByFullName(root, path);
   return relativePath === "" || !isWithinRoot(relativePath);
 }
 

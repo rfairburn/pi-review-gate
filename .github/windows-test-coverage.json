@@ -3516,6 +3516,31 @@
         }
       ]
     },
+    "tests/session-discovery-filters.test.ts": {
+      "triage": "a",
+      "reason": "Shared discovery filter matching and validation.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-discovery-results.test.ts": {
+      "triage": "a",
+      "reason": "Filtered text and structured results across harnesses.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-observation-network.test.ts": {
+      "triage": "a",
+      "reason": "Negotiated host observations and remote snapshot compatibility.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-observation-pages.test.ts": {
+      "triage": "a",
+      "reason": "Host discovery pagination with resource measurements.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-host-platform.test.ts": {
+      "triage": "a",
+      "reason": "Native host architecture, including emulated processes.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
     "tests/session-host-profiles.test.ts": {
       "triage": "a",
       "reason": "Four fixtures alias a real absolute directory — the nondefault native agent root, a symlinked workspace, the out-of-tree and in-workspace state roots, and a created-workspace link — now created as a real NTFS junction on win32 (a real directory symlink needs a creation privilege the runner account lacks) with the real POSIX directory symlink retained, so canonical resolution, workspace and state containment, and untouched-root checks are proven on a real Windows host. A dedicated step schedules exactly these four exact anchored titles plus the initialization-failure substitution case and the private-profile native ACL case named below. A second scratch-wrapped step schedules the five profile alias-coverage cases, the three portable config-file creation-mode cases, and the same private-profile case. Among the alias cases, the hardlink and directory-alias case always runs because its directory alias is a real junction on win32 verified through lstat and its exact realpath target, while the four file-symlink cases each probe real regular-file symlink creation inside their fresh owned fixture root — known valid target, absent unique link, lstat and realpath verified on success — and skip only when that creation is refused EPERM by an unprivileged Windows account, so POSIX and a privileged Windows host run the original real file-symlink refusals and the post-release reuse. The three mode-request cases keep their exact 0o600 stat assertions on POSIX; on win32 stat reports 0o666 for any writable regular file, so there each case instead proves the genuine exclusive wx create and the 0600 mode request production actually makes — including the open-descriptor fchmod 0600 in native publishing — through a scoped call-through observation of the real fs, binds each recorded descriptor to the resulting regular file by nonzero bigint device and inode even for the retained empty zero-write config, and checks the real host writable mode, exact bytes, original failure diagnostics, and lifecycle, claiming no Windows ACL privacy from a mode request. All three of this file's invocations also schedule the initialization-failure substitution case: its controlled write failure moves the created config away and replaces that pathname with a real regular-file symlink, which an unprivileged local Windows account reproducibly refuses with EPERM before the intended EIO can surface, so the case now settles the shared symlink capability probe on its own freshly allocated owned tree before that mock is installed and defers a skip only for that exact local Windows EPERM creation refusal, while POSIX, a privileged Windows host, and every GitHub Actions run still perform the real rename and link and still assert the truthful EIO diagnostic with no cleanup attempted, the preserved substituted link and its exact readlink target, the untouched unrelated file, and the retained original. That title and the private-profile native ACL case are this entry's declared native cases, and because the coverage contract binds every declared native case to every filtered invocation of a file, each invocation repeats both exact anchored patterns while every earlier selection stays exactly as it was. The private-profile case creates its state root beneath one fresh disposable parent the production exclusive creator makes private at creation (created-protected with an OICI-protected descriptor) inside the case's own root — never pre-creating the state root or any profile target and never repairing an object under test — and because a Windows stat mode can never report a 0700 directory or a 0600 file, the native run proves the real security descriptors of the actual created profile directory and config from each object itself, with its actual owning and granting SIDs and kind, never inferred from the parent alone, and separately proves the real creation mode requests the path makes — the generated profiles directory mkdir 0700, the mkdtemp creation of the unique profile directory, and the exclusive wx 0600 config create bound to the published file by nonzero bigint device and inode — checks the real host writable mode, and after release verifies the continued object identities, exact bytes, and private descriptors, claiming no Windows ACL privacy from any mode request; POSIX keeps the unchanged 0700/0600 stat assertions. The remaining cases stay in the Linux suite, and the backslash-name example still drops only the second spelling on win32.",
@@ -3874,6 +3899,16 @@
       "reason": "Run Git for Windows against a disposable empty repository via the SSH fixture and check direct clone outcomes.",
       "nativeCases": ["an empty repository clones directly via the owner's SSH setup"],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/session-host-resources.test.ts": {
+      "triage": "a",
+      "reason": "Host memory, CPU and local volume sampling.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/session-peer-own-host.test.ts": {
+      "triage": "a",
+      "reason": "Local host identity in peer discovery.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
     "tests/session-state-atomic-write-cleanup.test.ts": {
       "triage": "b",

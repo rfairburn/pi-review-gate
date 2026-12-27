@@ -497,7 +497,10 @@ async function discoveryHarness(
 ): Promise<{ harness: Harness; peer: DiscoveryPeer; manager: FakeManager }> {
   const content = new FakePeerContentPort();
   const peer = new DiscoveryPeer(content);
-  const started = await peerMainHarness(t, undefined, dependencies, peer);
+  const started = await peerMainHarness(t, undefined, {
+    hostObservation: async () => ({ platform: "linux", arch: "x64", resources: { freeMemoryBytes: 1000 } }),
+    ...dependencies,
+  }, peer);
   content.attach(started.peer.options?.onContentChange);
   started.peer.publish({ hosts });
   await nextTurn();
@@ -614,7 +617,9 @@ test("Main keeps launch selectors separate from messaging identities and only re
     assert.equal(listing.ownHostId, ownHostId);
     assert.equal(listing.hosts[0].id, "lab-b");
     assert.equal(listing.hosts[0].hostId, hostId);
-    assert.deepEqual(sessionHostsResult(listing).structuredContent, listing);
+    const { ownHostName, ...publicListing } = listing;
+    assert.ok(ownHostName, "the local label is available for matching");
+    assert.deepEqual(sessionHostsResult(listing).structuredContent, publicListing);
     const spawn = () => routed(manager)(parent, {
       workspace: "/work", host: "lab-b", title: "child", prompt: "review",
     }, () => true);
@@ -637,7 +642,9 @@ test("Main keeps launch selectors separate from messaging identities and only re
 test("SessionHosts reports this host and each probing paired owner with all three kinds, raw ids, and no side effects", async (t) => {
   const exactId = "  Lab B (2) — 日本 ";
   const hosts = [
-    probedHost(exactId, "Lab Beta", "run-b"),
+    { ...probedHost(exactId, "Lab Beta", "run-b"), hostObservation: {
+      platform: "darwin", arch: "arm64", resources: { cpuUsagePercent: 25 },
+    } },
     remotePeerHost({ id: "lab-c", label: "Lab Gamma", hostRunId: null, rows: null, rosterState: "never" }),
   ] as unknown as PeerUiSnapshot["hosts"];
   const { harness, peer, manager } = await discoveryHarness(t, hosts);
@@ -650,8 +657,10 @@ test("SessionHosts reports this host and each probing paired owner with all thre
     const selected = harness.sidebar!.selectedId;
     const snapshot = await inspect(manager, parent);
     assert.deepEqual(snapshot, {
-      ownKinds: ["pi", "claude", "codex"],
-      hosts: [{ id: exactId, label: "Lab Beta", kinds: ["pi", "claude", "codex"] }],
+      ownKinds: ["pi", "claude", "codex"], ownHostName: snapshot.ownHostName,
+      ownPlatform: "linux", ownArch: "x64", ownResources: { freeMemoryBytes: 1000 },
+      hosts: [{ id: exactId, label: "Lab Beta", kinds: ["pi", "claude", "codex"],
+        platform: "darwin", arch: "arm64", resources: { cpuUsagePercent: 25 } }],
     }, "own kinds come from the fresh probe; the paired id is exact, its saved label is carried unchanged, and its kinds come from a fresh owner refresh");
     assert.deepEqual(peer.refreshes, [exactId], "only the addressable probing owner is refreshed, by its exact id");
     assert.equal(manager.createOptions.length, createsBefore, "discovery never spawns");
@@ -660,6 +669,25 @@ test("SessionHosts reports this host and each probing paired owner with all thre
     assert.deepEqual(peer.commands, [], "discovery never connects, pairs, or retries");
     assert.equal(harness.sidebar!.focus, focus);
     assert.equal(harness.sidebar!.selectedId, selected);
+  } finally {
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});
+
+test("SessionHosts refreshes a Pi-only owner's resources without attributing the viewer's platform to it", async (t) => {
+  const remote = {
+    ...remotePeerHost({ id: "lab-b", label: "Lab Beta", hostRunId: "run-b", rows: [] }),
+    createSupported: true, hostObservation: { platform: "win32", arch: "arm64", resources: { cpuUsagePercent: 80 } },
+  } as unknown as PeerUiHost;
+  const { harness, peer, manager } = await discoveryHarness(t, [remote]);
+  try {
+    peer.supported = new Set(["lab-b"]);
+    peer.refreshResults.set("lab-b", { kind: "refreshed", hostRunId: "run-b" });
+    const snapshot = await inspect(manager, await localParent(harness, manager));
+    assert.deepEqual(peer.refreshes, ["lab-b"]);
+    assert.deepEqual(snapshot.hosts, [{ id: "lab-b", label: "Lab Beta", kinds: ["pi"], ...remote.hostObservation }]);
+    assert.equal(snapshot.ownPlatform, "linux");
+    assert.ok(snapshot.ownHostName);
   } finally {
     assert.equal(await closeWithSignal(harness), 0);
   }
@@ -678,11 +706,38 @@ test("SessionHosts keeps the caller's own Pi while viewing B and lists a legacy 
     await activateRemoteRosterRow(harness, "Lab Beta");
     assert.equal(harness.sidebar!.activeMainOwnerKey?.kind, "remote", "the viewer is displaying host B");
     const snapshot = await inspect(manager, parent);
-    assert.deepEqual(snapshot, { ownKinds: ["pi"], hosts: [{ id: "lab-b", label: "Lab Beta", kinds: ["pi"] }] },
+    assert.deepEqual(snapshot, { ownKinds: ["pi"], ownHostName: snapshot.ownHostName,
+      ownPlatform: "linux", ownArch: "x64", ownResources: { freeMemoryBytes: 1000 },
+      hosts: [{ id: "lab-b", label: "Lab Beta", kinds: ["pi"] }] },
       "a host without native launch support owns Pi only; the legacy owner's configuration-only catalog is not availability");
     assert.deepEqual(peer.refreshes, [], "a non-probing owner is never refreshed as though it were probed");
   } finally {
     assert.equal(await closeWithSignal(harness), 0);
+  }
+});
+
+test("SessionHosts joins an in-flight refresh rather than reporting a complete list without its owner", async (t) => {
+  const host = probedHost("lab-b", "Lab Beta", "run-b");
+  const { harness, peer, manager } = await discoveryHarness(t, [host]);
+  try {
+    const parent = await localParent(harness, manager);
+    peer.supported = new Set([host.id]);
+    let release!: (value: PeerNativeTargetsRefreshResult) => void;
+    const waiting = new Promise<PeerNativeTargetsRefreshResult>(resolve => { release = resolve; });
+    peer.refreshResults.set(host.id, () => waiting);
+    const first = inspect(manager, parent);
+    await nextTurn();
+    peer.publish({ hosts: [{ ...host, discoveryRefreshing: true, roster: { ...host.roster, state: "stale" } }] });
+    const second = inspect(manager, parent);
+    await nextTurn();
+    peer.publish({ hosts: [host] });
+    release({ kind: "refreshed", hostRunId: "run-b" });
+    const [a, b] = await Promise.all([first, second]);
+    assert.equal(a.hosts.length, 1);
+    assert.deepEqual(b.hosts, a.hosts);
+    assert.deepEqual(peer.refreshes, ["lab-b", "lab-b"]);
+  } finally {
+    await closeWithSignal(harness);
   }
 });
 

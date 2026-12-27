@@ -1,6 +1,7 @@
 /** Pure display/action contracts for the network sidebar (issue #482). No IO. */
 import type { RemoteSessionMetadata } from "./network/roster-metadata";
 import type { RemoteNativeCliTarget } from "./network/peer-create";
+import type { HostObservation } from "./host-observation";
 
 export interface PeerUiConsent {
 	/** Opaque coordinator-owned request handle, not a display label or fingerprint. */
@@ -182,6 +183,16 @@ export interface PeerUiHost {
 	 * the owner's own provider and final re-proof remain authoritative.
 	 */
 	readonly nativeCli?: PeerUiHostNativeCli;
+	/**
+	 * Optional owner-reported machine observation from the same current complete
+	 * roster snapshot. It is independent of native create support: a Pi-only owner
+	 * may supply platform, architecture, CPU, and mount/free bytes. Null or absent
+	 * means no current negotiated observation is available. Descriptive only; it
+	 * grants no operation and is never a substitute for owner re-proof.
+	 */
+	readonly hostObservation?: HostObservation | null;
+	/** A resync can temporarily make an otherwise reachable roster stale. */
+	readonly discoveryRefreshing?: true;
 	/**
 	 * Optional descriptive support for the separate exact Codex rename lane.
 	 * A particular row needs its own current `nativeNameSelection` as well.

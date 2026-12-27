@@ -351,6 +351,7 @@ import {
 	ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY,
 	ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
 	ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY,
+	ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY,
 	ROSTER_BRIDGE_RECOVER_CAPABILITY,
 	ROSTER_BRIDGE_RENAME_CAPABILITY,
 	ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
@@ -380,8 +381,9 @@ import {
 } from "./roster-bridge-host";
 import type { RemoteSessionMetadata } from "./roster-metadata";
 import type { AcceptedPeerRecord, DirectionalGrantRecord } from "./trust";
+import { parseHostObservation, type HostObservation } from "../host-observation";
 
-function machineLabel(): string {
+export function machineLabel(): string {
 	try {
 		const name = hostname();
 		if (isValidPeerLabel(name)) return name;
@@ -748,6 +750,14 @@ export interface PeerCoordinatorOptions {
 	 */
 	readonly nativeCliAvailability?: boolean;
 	/**
+	 * OWNER side: Main's read-only machine observation reader. It is independent
+	 * of the native create/target pair, so a Pi-only owner can advertise its own
+	 * platform, architecture, CPU, and mount/free bytes when a negotiated viewer
+	 * asks for a roster snapshot. The bridge samples it on subscription and resync;
+	 * it never derives owner facts from a viewer or grants any operation.
+	 */
+	readonly hostObservation?: () => Promise<HostObservation>;
+	/**
 	 * OWNER side (#493): the explicit declaration that EVERY creation provider
 	 * supplied here (blank create, native create, prompted spawn) honors the
 	 * optional `createWorkspace` request field. Only `true` lets the owner bridge
@@ -862,6 +872,8 @@ interface RosterObservation {
 	 * nothing, and the owner re-proves the exact descriptor on every request.
 	 */
 	readonly nativeCliTargets: readonly RemoteNativeCliTarget[] | null;
+	/** Owner-reported facts from the same complete roster observation. */
+	readonly hostObservation?: HostObservation | null;
 	/**
 	 * Whether the channel of the last complete observation negotiated the native
 	 * lane, and so could carry a row's typed backend. It belongs to the observed
@@ -1099,6 +1111,12 @@ function copyRoster(rows: readonly RemoteSessionMetadata[] | null): readonly Rem
 function copyNativeTargets(value: readonly RemoteNativeCliTarget[] | null | undefined): readonly RemoteNativeCliTarget[] | null {
 	if (value === undefined || value === null) return null;
 	return copyRemoteNativeCliTargets(value, Number.MAX_SAFE_INTEGER);
+}
+
+/** Revalidate and copy owner facts before they cross the coordinator/UI boundary. */
+function copyHostObservation(value: HostObservation | null | undefined): HostObservation | null {
+	if (value === undefined || value === null) return null;
+	return parseHostObservation(value) ?? null;
 }
 
 /** A viewport dimension this endpoint can actually ask the owner for. */
@@ -2388,6 +2406,11 @@ class OwnedPeerCoordinator implements
 				...(this.#options.recoverOwnedSession === undefined
 					? {}
 					: { recoverOwnedSession: this.#options.recoverOwnedSession }),
+				// Observation is its own optional owner lane; it does not require a
+				// native create provider or a native target catalog.
+				...(this.#options.hostObservation === undefined
+					? {}
+					: { hostObservation: this.#options.hostObservation }),
 				...(this.#options.spawnOwnedSession === undefined
 					? {} : { spawnOwnedSession: this.#options.spawnOwnedSession }),
 				...(this.#options.createOwnedSession === undefined
@@ -4129,6 +4152,10 @@ class OwnedPeerCoordinator implements
 					// hello's minor instead.
 					ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
 					ROSTER_BRIDGE_RECOVER_CAPABILITY,
+					// Owner machine observations are read-only descriptions, independent
+					// of the native lane. The owner acknowledges this only when Main
+					// supplied its own reader; no viewer-derived value is substituted.
+					ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY,
 					// The Review-settings lane is offered on its own for the same reason Rename
 					// is: this implementation knows that exchange and holds the two coordinator
 					// methods. It is a statement about THIS side only — an owner acknowledges it
@@ -4268,6 +4295,9 @@ class OwnedPeerCoordinator implements
 				// and it is never usable: only a `current` observation is offered or
 				// addressed. Nothing is invented, cached across runs, or defaulted.
 				nativeCliTargets: copyNativeTargets(projection.nativeCliTargets),
+				// Owner-supplied machine facts commit with this same complete snapshot;
+				// no viewer-derived or cached value is substituted for them.
+				hostObservation: copyHostObservation(projection.hostObservation),
 				// Negotiated once per channel, so it commits with the rows this exact
 				// viewer observed and stays true of them after they go stale.
 				backendReported: viewer?.supportsNative === true,
@@ -4781,8 +4811,8 @@ class OwnedPeerCoordinator implements
 	 *
 	 * Admission requires a connected destination whose remembered pin equals the key
 	 * the live metadata channel proved and whose borrowed client still proves this
-	 * side's identity, an owner that negotiated BOTH the native lane and native
-	 * availability on that channel, and no owner request
+	 * side's identity, an owner that negotiated native availability or host
+	 * observation on that channel, and no owner request
 	 * outstanding on the viewer (a create of either lane or a prompted spawn above
 	 * all: the owner answers it only on the subscription it was made under). While a
 	 * refresh runs, every create on this destination is refused `busy`.
@@ -4812,9 +4842,9 @@ class OwnedPeerCoordinator implements
 		let eligible = false;
 		let outstanding: unknown;
 		try {
-			eligible = viewer.supportsNative === true
-				&& viewer.supportsNativeAvailability === true
-				&& typeof viewer.resync === "function";
+			const nativeRefresh = viewer.supportsNative === true && viewer.supportsNativeAvailability === true;
+			const observationRefresh = viewer.supportsHostObservation === true;
+			eligible = (nativeRefresh || observationRefresh) && typeof viewer.resync === "function";
 			outstanding = viewer.ownerRequestInFlight;
 		} catch {
 			return { kind: "not-sent", reason: "not-ready" };
@@ -4840,6 +4870,8 @@ class OwnedPeerCoordinator implements
 		destinationEpoch: number,
 	): Promise<PeerNativeTargetsRefreshResult> {
 		let projection: RosterBridgeProjection | null = null;
+		let nativeSupported = false;
+		let observationSupported = false;
 		try {
 			projection = await viewer.resync();
 		} catch {
@@ -4868,9 +4900,10 @@ class OwnedPeerCoordinator implements
 		// subscription, as already committed here, can be reported.
 		let live: RosterBridgeProjection;
 		try {
-			const supported = viewer.supportsNative === true && viewer.supportsNativeAvailability === true;
+			nativeSupported = viewer.supportsNative === true && viewer.supportsNativeAvailability === true;
+			observationSupported = viewer.supportsHostObservation === true;
 			live = viewer.projection;
-			if (!supported) return { kind: "failed" };
+			if (!nativeSupported && !observationSupported) return { kind: "failed" };
 		} catch {
 			return { kind: "failed" };
 		}
@@ -4882,7 +4915,7 @@ class OwnedPeerCoordinator implements
 			|| roster.state !== "current"
 			|| roster.rows === null
 			|| roster.hostRunId !== live.hostRunId
-			|| roster.nativeCliTargets === null) {
+			|| (nativeSupported && roster.nativeCliTargets === null)) {
 			return { kind: "failed" };
 		}
 		// A complete fresh observation retires an earlier refresh's own unavailability
@@ -7952,6 +7985,7 @@ class OwnedPeerCoordinator implements
 		}
 		const roster: RosterObservation = runtime?.roster
 			?? { state: "never", rows: null, hostRunId: null, nativeCliTargets: null };
+		const hostObservation = this.#hostObservationFacts(runtime);
 		return Object.freeze({
 			id: destination.id,
 			label: destination.label,
@@ -7994,6 +8028,11 @@ class OwnedPeerCoordinator implements
 			// coordinator's own DTO (an absent field would be an older coordinator), and
 			// never authority: the owner re-proves the exact advertised descriptor itself.
 			nativeCli: this.#nativeHostFacts(runtime),
+			// Owner-reported machine facts are available independently of native
+			// create support. Null means negotiated but missing; omit for legacy peers.
+			...(runtime?.viewer?.supportsHostObservation === true ? { hostObservation } : {}),
+			...(runtime?.nativeRefresh && runtime.state === "connected" && roster.state !== "current"
+				? { discoveryRefreshing: true as const } : {}),
 			// Descriptive support for exact Codex rename, read live
 			// from the same viewer. Like every other fact here it states what the owner
 			// acknowledged and nothing more: the owner must prove the exact selection.
@@ -8183,6 +8222,20 @@ class OwnedPeerCoordinator implements
 			? policy.enabled
 			: null;
 		return Object.freeze({ supported: true, enabled });
+	}
+
+	/**
+	 * Owner-supplied machine facts for the current complete roster observation.
+	 * This lane is deliberately independent of `nativeCli`: a Pi-only owner can
+	 * report its own OS, architecture, CPU, and volume free bytes without any
+	 * native target catalog. Only a current observation on a connected destination
+	 * is exposed; stale/disconnected values are not presented as fresh facts.
+	 */
+	#hostObservationFacts(runtime: DestinationRuntime | undefined): HostObservation | null {
+		if (runtime === undefined || this.#closed || this.#tearingDown || runtime.state !== "connected") return null;
+		const roster = runtime.roster;
+		if (roster.state !== "current" || roster.rows === null || roster.hostRunId === null) return null;
+		return copyHostObservation(roster.hostObservation);
 	}
 
 	/**
@@ -8435,6 +8488,9 @@ function assertOptions(options: unknown): PeerCoordinatorOptions {
 		if (options.nativeCliAvailability && nativeCreateProvider === undefined) {
 			throw new TypeError("peer coordinator native availability requires the native create provider and target catalog");
 		}
+	}
+	if (options.hostObservation !== undefined && typeof options.hostObservation !== "function") {
+		throw new TypeError("peer coordinator host observation provider is invalid");
 	}
 	if (options.createWorkspaceSupported !== undefined) {
 		// A real boolean or absent; and creation support describes creation providers,

@@ -229,7 +229,7 @@ describe("SessionPeers handler", () => {
     const capability = messagingCapability();
     const definition = sessionPeersToolDefinition(capability)!;
     for (const params of [{ any: 1 }, [], "x", null]) {
-      assert.match(await rejection(() => definition.execute(params)), /takes no arguments/);
+      assert.match(await rejection(() => definition.execute(params)), /SessionPeers/);
     }
     const controller = new AbortController();
     controller.abort();
@@ -503,7 +503,7 @@ describe("native MCP lane: SessionPeers/SessionSend", () => {
     assert.equal(refused?.isError, true);
     assert.match(JSON.stringify(refused), /SessionSend input is invalid/);
     assert.doesNotMatch(JSON.stringify(refused), /canary/);
-    const peers = await delegate.callTool(target.context, { name: SESSION_PEERS_TOOL_NAME, arguments: { hostId: HOST_ID } });
+    const peers = await delegate.callTool(target.context, { name: SESSION_PEERS_TOOL_NAME, arguments: { hostId: "invalid" } });
     assert.equal(peers?.isError, true);
     assert.equal(capability.record.sends.length + capability.record.listings.length, 0);
   });

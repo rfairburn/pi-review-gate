@@ -423,14 +423,15 @@ describe("SessionHosts tool registration and SessionSpawn guidance", () => {
     assert.match(String(tool.description), /may refresh an existing owner's metadata subscription/);
     assert.doesNotMatch(String(tool.description), /changes nothing/);
     assert.deepEqual(tool.parameters, sessionHostsToolSchema());
-    assert.deepEqual(tool.parameters, { type: "object", additionalProperties: false, properties: {} }, "no dynamic roster or enum");
+    assert.deepEqual(Object.keys((tool.parameters as { properties: object }).properties).sort(),
+      ["arch", "harness", "hostId", "hostName", "id", "own", "platform"]);
     assert.equal(JSON.stringify(tool.parameters).includes("desk"), false);
     const outputSchema = tool.outputSchema as { required: string[]; properties: Record<string, unknown> };
-    assert.deepEqual(outputSchema.required, ["ownKinds", "hosts"]);
+    assert.deepEqual(outputSchema.required, ["hosts"]);
     const hostItem = (outputSchema.properties.hosts as { items: { required: string[]; additionalProperties: boolean; properties: Record<string, unknown> } }).items;
     assert.deepEqual(hostItem.required, ["id", "label", "kinds"], "the label is a required field of every host");
     assert.equal(hostItem.additionalProperties, false);
-    assert.deepEqual(Object.keys(hostItem.properties), ["hostId", "id", "label", "kinds"]);
+    assert.deepEqual(Object.keys(hostItem.properties), ["hostId", "id", "label", "kinds", "platform", "arch", "resources"]);
     assert.match(JSON.stringify(outputSchema.properties.ownHostId), /SessionSend/);
     assert.match(JSON.stringify(hostItem.properties.label), /never pass it as SessionSpawn host/);
     assert.equal(JSON.stringify(outputSchema).includes("ai-inference-machine"), false, "no label is embedded in the static schema");
@@ -454,7 +455,7 @@ describe("SessionHosts tool registration and SessionSpawn guidance", () => {
       "duplicate labels keep their distinct ids");
     assert.deepEqual(signals, [controller.signal]);
     assert.deepEqual(spawnCalls, [], "discovery never spawns");
-    await assert.rejects(execute("call", { host: "desk" }), /takes no arguments/);
+    await assert.rejects(execute("call", { host: "desk" }), /SessionHosts.*host/i);
     assert.deepEqual(parseSessionHostsInput(undefined), {});
 
     const spawnTool = tools.get("SessionSpawn")!;

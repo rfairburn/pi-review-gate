@@ -266,11 +266,11 @@ import {
 import {
   SESSION_PEER_TIMEOUT_MS,
   isSessionPeerEnvelope,
-  isSessionPeerListing,
+  isLocalSessionPeerListing,
   isSessionPeerResult,
   type SessionPeerClient,
   type SessionPeerEnvelope,
-  type SessionPeerListing,
+  type LocalSessionPeerListing,
   type SessionPeerResult,
   type SessionPeerTarget,
 } from "./session-peer";
@@ -4668,15 +4668,15 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     clearTimeout(pending.timer);
     abortQuietly(pending.controller);
     this.#rememberPeerRequest(record, pending.requestId);
-    let reply: SessionPeerListing | SessionPeerResult;
+    let reply: LocalSessionPeerListing | SessionPeerResult;
     if (pending.kind === "list") {
       let valid = false;
       try {
-        valid = isSessionPeerListing(value);
+        valid = isLocalSessionPeerListing(value);
       } catch {
         valid = false;
       }
-      reply = valid ? value as SessionPeerListing : { outcome: "unavailable", peers: [] };
+      reply = valid ? value as LocalSessionPeerListing : { outcome: "unavailable", peers: [] };
     } else {
       // A malformed answer from a client that may have delivered is unknown.
       reply = isSessionPeerResult(value) ? value : "unknown";
@@ -4689,7 +4689,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     connection: ConnectionState,
     requestId: string,
     kind: "list" | "send",
-    reply: SessionPeerListing | SessionPeerResult,
+    reply: LocalSessionPeerListing | SessionPeerResult,
   ): void {
     if (connection.destroyed || connection.superseded || !connection.authed
       || record.released || this.#disposed || record.active !== connection) return;

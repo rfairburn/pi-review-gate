@@ -4905,6 +4905,8 @@ describe("session-host bootstrap preload", () => {
         { relative: "src/pi.js", source: join(__dirname, "..", "src/pi.js") },
         { relative: "src/record-guard.js", source: join(__dirname, "..", "src/record-guard.js") },
         { relative: "src/session-host/protocol.js", source: join(__dirname, "..", "src/session-host/protocol.js") },
+        { relative: "src/session-host/host-observation.js", source: join(__dirname, "..", "src/session-host/host-observation.js") },
+        { relative: "src/session-host/discovery-filters.js", source: join(__dirname, "..", "src/session-host/discovery-filters.js") },
         { relative: "src/session-host/session-backend.js", source: join(__dirname, "..", "src/session-host/session-backend.js") },
         { relative: "src/session-host/peer-destination-id.js", source: join(__dirname, "..", "src/session-host/peer-destination-id.js") },
         { relative: "src/session-host/network/protocol.js", source: join(__dirname, "..", "src/session-host/network/protocol.js") },

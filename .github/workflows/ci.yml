@@ -414,6 +414,16 @@ jobs:
         run: node --test --test-name-pattern="raw-after ignore matching never writes under the live Git directory" dist-test/tests/review-checkpoint-after-capture.test.js
       - name: Windows exact source identity regressions
         run: node --test dist-test/tests/wave-source-identity.test.js
+      - name: Session discovery and host observations
+        run: >-
+          node --test
+          dist-test/tests/session-discovery-filters.test.js
+          dist-test/tests/session-discovery-results.test.js
+          dist-test/tests/session-host-observation-network.test.js
+          dist-test/tests/session-host-observation-pages.test.js
+          dist-test/tests/session-host-platform.test.js
+          dist-test/tests/session-host-resources.test.js
+          dist-test/tests/session-peer-own-host.test.js
       - name: Protected peer state and native ACL storage (not terminal UI readiness)
         timeout-minutes: 8
         run: node --test --test-concurrency=1 --test-timeout=120000 dist-test/tests/session-host-peer-state-permissions-windows-native.test.js dist-test/tests/session-host-network-peer-state-default.test.js dist-test/tests/session-host-storage-protection-windows-native.test.js dist-test/tests/shared-windows-acl-helper.test.js

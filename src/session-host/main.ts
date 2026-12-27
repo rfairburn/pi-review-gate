@@ -51,7 +51,9 @@ import { createInterface } from "node:readline";
 import { configResolutionForEnv, NativeAgentRegistry, nativePiAgentDir, type ProfilePreparer } from "./profiles";
 import { preflightHostStorage } from "./network/peer-storage-remediation";
 import { SessionPeerDirectory, type SessionPeerNetwork } from "./session-peer-directory";
-import { createPeerCoordinator, PEER_REMOTE_REVIEW_SETTINGS_WAIT_MAX_MS, type PeerCoordinatorOptions, type PeerCoordinatorWithRemoteReviewSettingsExchange } from "./network/peer-coordinator";
+import { type HostObservation } from "./host-observation";
+import { createHostObservationSource } from "./host-observation-source";
+import { createPeerCoordinator, machineLabel, PEER_REMOTE_REVIEW_SETTINGS_WAIT_MAX_MS, type PeerCoordinatorOptions, type PeerCoordinatorWithRemoteReviewSettingsExchange } from "./network/peer-coordinator";
 import type {
   PeerContentController,
   PeerContentObservation,
@@ -1066,6 +1068,7 @@ interface HostSnapshot {
 }
 
 interface MainDependencies {
+  readonly hostObservation: () => Promise<HostObservation>;
   readonly checkHostStorage: (env: NodeJS.ProcessEnv) => "ready" | ReturnType<typeof preflightHostStorage>;
   readonly platform: NodeJS.Platform;
   readonly nodeVersion: string;
@@ -1870,6 +1873,7 @@ function productionDependencies(): MainDependencies {
     },
     createOwningHostService: (serviceDependencies) => createLocalOwningHostService(serviceDependencies),
     createSidebar: (options) => new SidebarController(options),
+    hostObservation: createHostObservationSource(),
     createPeerCoordinator,
     listSavedCatalog: listSavedSessions,
     deleteSavedFile: deleteSavedSessionFile,
@@ -2987,6 +2991,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         hostKeyOccupancy: createDestinationHostKeyOccupancy({ agentDir, piExecutable }),
       });
       const coordinator = dependencies.createPeerCoordinator({
+        hostObservation: dependencies.hostObservation,
         agentDir,
         inventory: hostService,
         onSessionMessage: (from, request, signal) => messaging.receive(from, request, signal),
@@ -8746,7 +8751,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const signal = context.signal;
     const stillCurrent = (): boolean => !shutdownRequested && !signal.aborted && proveCurrent(parentStillCurrent);
     if (!stillCurrent()) throw sessionHostsUnavailable();
-    const [ownKinds, observations] = await untilAborted(Promise.all([ownSessionKinds(), pairedSessionHosts()]), signal);
+    const [ownKinds, observations, own] = await untilAborted(Promise.all([
+      ownSessionKinds(), pairedSessionHosts(), dependencies.hostObservation(),
+    ]), signal);
     if (!stillCurrent()) throw sessionHostsUnavailable();
     // The final boundary: every paired observation is re-proved synchronously
     // against the CURRENT coordinator view, after all waiting is over and with no
@@ -8756,7 +8763,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     // projection; a label change alone is display metadata, not a refusal.
     const hosts = confirmPairedObservations(observations);
     const ownHostId = peerCoordinator?.readSessionMessaging?.()?.hostId;
-    return Object.freeze({ ownKinds, hosts, ...(ownHostId ? { ownHostId } : {}) });
+    return Object.freeze({
+      ownKinds, hosts, ownHostName: machineLabel(), ...(ownHostId ? { ownHostId } : {}),
+      ...(own.platform ? { ownPlatform: own.platform } : {}),
+      ...(own.arch ? { ownArch: own.arch } : {}),
+      ...(own.resources ? { ownResources: own.resources } : {}),
+    });
   }
 
   /**
@@ -8793,6 +8805,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const confirmed: SessionHostsEntry[] = [];
     for (const observation of observations) {
       const host = (current.hosts ?? []).find((candidate) => candidate.id === observation.entry.id);
+      if (host?.discoveryRefreshing && host.roster.state !== "current") throw sessionHostsUnavailable();
       if (host === undefined || !sessionSpawnHostAddressable(controller, host)) continue;
       if (host.roster.hostRunId !== observation.hostRunId
         || pairedNativeIdentity(host) !== observation.nativeIdentity) throw sessionHostsUnavailable();
@@ -8801,6 +8814,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       const hostId = coordinator.readSessionMessaging?.()?.destination(observation.entry.id);
       confirmed.push(Object.freeze({
         id: observation.entry.id, label: host.label, kinds: observation.entry.kinds, ...(hostId ? { hostId } : {}),
+        ...(host.hostObservation?.platform ? { platform: host.hostObservation.platform } : {}),
+        ...(host.hostObservation?.arch ? { arch: host.hostObservation.arch } : {}),
+        ...(host.hostObservation?.resources ? { resources: host.hostObservation.resources } : {}),
       }));
     }
     return Object.freeze(confirmed);
@@ -8850,7 +8866,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     }
     const current = readPeerSnapshotForDiscovery(coordinator);
     if (current.status === "loading") throw sessionHostsUnavailable();
-    const addressable = (current.hosts ?? []).filter((host) => sessionSpawnHostAddressable(controller, host));
+    const addressable = (current.hosts ?? []).filter((host) => sessionSpawnHostAddressable(controller, host)
+      || (host.state === "connected" && host.discoveryRefreshing && host.roster.state !== "current"));
     const entries = await Promise.all(addressable.map((host) => pairedHostKinds(coordinator, controller, host.id)));
     return Object.freeze(entries.filter((entry): entry is PairedHostObservation => entry !== undefined));
   }
@@ -8868,14 +8885,18 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const findHost = (): PeerUiHost | undefined =>
       (readPeerSnapshotForDiscovery(coordinator).hosts ?? []).find((candidate) => candidate.id === hostId);
     const before = findHost();
-    if (!sessionSpawnHostAddressable(controller, before)) return undefined;
+    // A concurrent inspection may have retired the old subscription. Join its
+    // resync rather than treating this temporary stale state as a gone host.
+    const joining = before?.discoveryRefreshing && before.roster.state !== "current";
+    if (!joining && !sessionSpawnHostAddressable(controller, before)) return undefined;
     const kinds = new Set<SessionBackend>(["pi"]);
     let observed: PeerUiHost | undefined = before;
     const native = before?.nativeCli;
     // Only an owner that negotiated native AVAILABILITY can describe launchable
     // native kinds; a configuration-only (legacy) catalog stays unverified and is
     // never listed as available.
-    if (native?.supported === true && native.availability === "probed") {
+    const probesNative = native?.supported === true && native.availability === "probed";
+    if (joining || probesNative || before?.hostObservation !== undefined) {
       if (typeof controller.refreshNativeTargets !== "function") throw sessionHostsUnavailable();
       let refreshed: Awaited<ReturnType<NonNullable<PeerCreateController["refreshNativeTargets"]>>>;
       try {
@@ -8886,11 +8907,14 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       if (refreshed.kind === "not-sent" && refreshed.reason === "target-unavailable") return undefined;
       if (refreshed.kind !== "refreshed") throw sessionHostsUnavailable();
       const after = findHost();
+      if (after?.discoveryRefreshing && after.roster.state !== "current") throw sessionHostsUnavailable();
       if (!sessionSpawnHostAddressable(controller, after)) return undefined;
       if (after?.roster.hostRunId !== refreshed.hostRunId) throw sessionHostsUnavailable();
       const fresh = after.nativeCli;
-      if (fresh?.supported !== true || fresh.availability !== "probed") throw sessionHostsUnavailable();
-      for (const target of projectNativeCliNewSessionTargets(fresh.targets)) kinds.add(target.backend);
+      if (probesNative && (fresh?.supported !== true || fresh.availability !== "probed")) throw sessionHostsUnavailable();
+      if (fresh?.supported && fresh.availability === "probed") {
+        for (const target of projectNativeCliNewSessionTargets(fresh.targets)) kinds.add(target.backend);
+      }
       observed = after;
     }
     const hostRunId = observed?.roster.hostRunId;

@@ -261,7 +261,7 @@ for (const saveFails of [false, true]) {
 /** A landed one-task wave whose task can be continued; each turn adds a file. */
 async function landedWave(t: TestContext) {
   const { source: cwd, artifacts: artifactDir } = await fixture(t);
-  const script = "const fs = require('fs'); process.stdin.resume().on('end', () => { fs.writeFileSync('added-' + process.pid + '.txt', 'added'); console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Added.' })) })";
+  const script = "const fs = require('fs'); process.stdin.resume().on('end', () => { fs.writeFileSync('added-' + require('crypto').randomUUID() + '.txt', 'added'); console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Added.' })) })";
   const config = normalizeConfig({
     enabled: false,
     externalAgents: { write: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", script] } } },

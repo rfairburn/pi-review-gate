@@ -4139,6 +4139,18 @@ test("#1260 focused hosted projections retain bounded child and MCP evidence", a
     assert.equal(JSON.stringify(multiLongAgent).includes("fixture-secret"), false);
     assert.match(multiLongAgent.result.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
 
+    await post({
+      tool_use_id: "toolu_mcp_size", tool_name: "mcp__probe_echo__Echo",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2", tool_input: { path: "file.txt" },
+      tool_response: { structuredContent: {
+        bytes: 4096, content: "useful text", status: "checked", nested: { data: "not media" },
+        picture: { mime_type: "image/jxl", content: "OPAQUE_IMAGE_BYTES" },
+      } },
+    });
+    const sizedDetail = observations.at(-1)!.result?.detail ?? "";
+    for (const field of ["4096", "useful text", "checked", "not media"]) assert.ok(sizedDetail.includes(field), field);
+    assert.doesNotMatch(sizedDetail, /OPAQUE_IMAGE_BYTES/);
+
     const wideInput = Object.fromEntries(Array.from({ length: 35 }, (_, index) => [
       `key_${String(index).padStart(2, "0")}`,
       index === 0 ? "password=mcp-wide-secret" : index >= 15 && index < 20

@@ -1738,6 +1738,31 @@ function redactLargeValues(value: unknown, onClip?: () => void): unknown {
 }
 
 const OBSERVED_PATH_KEYS = ["path", "file_path", "filePath", "target", "dest", "destination", "notebook_path"] as const;
+const CLAUDE_MEDIA_BYTE_KEYS = ["base64", "blob", "bytes", "buffer", "imageBytes", "contentBytes"];
+
+/** Claude SDK and hosted MCP use byte-named fields for both payloads and
+ * numeric sizes. A size must not suppress this record's text or descendants. */
+export function claudeBytePayload(key: string, value: unknown): boolean {
+  const normalized = key.toLowerCase();
+  return (typeof value === "string" || isRecord(value))
+    && CLAUDE_MEDIA_BYTE_KEYS.some(name => name.toLowerCase() === normalized);
+}
+
+function claudeMediaMime(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const mime = value.toLowerCase();
+  return /^(image|audio|video)(?:\/|$)/u.test(mime)
+    || /^(application\/(pdf|octet-stream)|pdf)(?:;|$)/u.test(mime);
+}
+
+export function claudeMediaRecord(value: Record<string, unknown>): boolean {
+  const type = Object.getOwnPropertyDescriptor(value, "type")?.value;
+  if (typeof type === "string" && /^(image|audio|video|document|pdf)$/iu.test(type)) return true;
+  if (["mimeType", "mime_type", "mediaType", "media_type"].some((key) =>
+    claudeMediaMime(Object.getOwnPropertyDescriptor(value, key)?.value))) return true;
+  return CLAUDE_MEDIA_BYTE_KEYS.some(key => claudeBytePayload(key, Object.getOwnPropertyDescriptor(value, key)?.value));
+}
+
 const OMITTED_MEDIA_BYTES = "[media bytes omitted]";
 const MEDIA_TYPE = /^(?:(?:(?:input|output)_?)?(?:image|audio|video)\b|base64$|Buffer$)/i;
 const MEDIA_BYTE_KEYS = new Set(["data", "blob", "base64", "bytes", "buffer"]);

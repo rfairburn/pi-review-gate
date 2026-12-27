@@ -26,7 +26,7 @@ import type { ExecutorAdapter, ExecutorInteractionAcknowledgement, ExecutorReque
 import { createExecutorToolCatalog, rejectPreCutoverRequestFields } from "../tool-catalog";
 import { isRecord } from "../../record-guard";
 import { redactSensitiveText } from "../../redaction";
-import { retainedPositions } from "../../evidence";
+import { claudeBytePayload, claudeMediaRecord, retainedPositions } from "../../evidence";
 import { hasWithheldSessionSpawnCreation, isSessionSpawnToolName, SESSION_SPAWN_WITHHELD_CLONE } from "../../session-host/spawn-evidence";
 import { SAFE_CLONE_NOTICES } from "../../session-host/workspace-creation";
 import { currentWatchObserver, type WatchObserver } from "../watch-events";
@@ -926,10 +926,6 @@ async function consumeMessages(
 }
 
 const CLAUDE_MEDIA_OMISSION = "[media payload omitted]";
-const CLAUDE_MEDIA_BYTE_KEYS: ReadonlySet<string> = new Set([
-  "base64", "blob", "bytes", "buffer", "imagebytes", "contentbytes",
-]);
-
 const CLAUDE_MEDIA_SIGNATURES = [
   { offset: 0, bytes: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] }, // PNG
   { offset: 0, bytes: [0xff, 0xd8, 0xff] }, // JPEG
@@ -974,27 +970,6 @@ function claudeEncodedMedia(value: unknown): boolean {
   return /^data:.*;base64,/iu.test(value) || claudeKnownMediaSignature(value);
 }
 
-function claudeMediaMime(value: unknown): boolean {
-  if (typeof value !== "string") return false;
-  const mime = value.toLowerCase();
-  return /^(image|audio|video)(?:\/|$)/u.test(mime)
-    || /^(application\/(pdf|octet-stream)|pdf)(?:;|$)/u.test(mime);
-}
-
-function claudeMediaRecord(value: Record<string, unknown>): boolean {
-  const type = Object.getOwnPropertyDescriptor(value, "type")?.value;
-  if (typeof type === "string" && /^(image|audio|video|document|pdf)$/iu.test(type)) return true;
-  if (["mimeType", "mime_type", "mediaType", "media_type"].some((key) =>
-    claudeMediaMime(Object.getOwnPropertyDescriptor(value, key)?.value))) return true;
-  if (["base64", "blob", "bytes", "buffer", "imageBytes", "contentBytes"].some((key) => Object.hasOwn(value, key))) {
-    return true;
-  }
-  // Encoded data/content fields are projected individually below so their
-  // non-media siblings survive. Explicit media records still fail closed as
-  // a whole record through the checks above.
-  return false;
-}
-
 function claudeMediaMetadata(value: Record<string, unknown>, depth = 0): Record<string, unknown> {
   if (depth >= 4 || !isRecord(value) || Array.isArray(value)) return {};
   const metadata: Record<string, unknown> = {};
@@ -1034,7 +1009,7 @@ function projectClaudeContentValue(value: unknown, depth = 0): unknown {
     }
     const [key, child] = entries[position]!;
     const normalized = key.toLowerCase();
-    if (CLAUDE_MEDIA_BYTE_KEYS.has(normalized) || normalized === "blob"
+    if (claudeBytePayload(key, child)
       || ((normalized === "data" || normalized === "content") && claudeEncodedMedia(child))) {
       projected[key] = CLAUDE_MEDIA_OMISSION;
       continue;

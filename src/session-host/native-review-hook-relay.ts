@@ -95,6 +95,8 @@ import {
   MAX_OBSERVED_CONTENT_CHARS,
   OMITTED_DIFF_EVIDENCE,
   boundedStructuredDetail,
+  claudeBytePayload,
+  claudeMediaRecord,
   clipMiddle,
   projectObservedToolEvidence,
   retainedPositions,
@@ -931,20 +933,6 @@ function isPlainJsonRecord(value: unknown): value is Record<string, unknown> {
   }
 }
 
-function isMediaMime(value: unknown): boolean {
-  if (typeof value !== "string") return false;
-  const mime = value.toLowerCase();
-  return /^(image|audio|video)(?:\/|$)/u.test(mime)
-    || /^(application\/(pdf|octet-stream)|pdf)(?:;|$)/u.test(mime);
-}
-
-function isMediaJson(value: Record<string, unknown>): boolean {
-  const type = Object.getOwnPropertyDescriptor(value, "type")?.value;
-  return (typeof type === "string" && /^(image|audio|video|document|pdf)$/iu.test(type.toLowerCase()))
-    || ["mimeType", "mediaType", "media_type"].some((key) => isMediaMime(Object.getOwnPropertyDescriptor(value, key)?.value))
-    || ["base64", "blob", "bytes", "buffer", "imageBytes", "contentBytes"].some((key) => Object.hasOwn(value, key));
-}
-
 function sensitiveJsonKey(key: string): boolean {
   const assignment = `${JSON.stringify(key)}: null`;
   return redactSensitiveText(assignment) !== assignment;
@@ -953,7 +941,7 @@ function sensitiveJsonKey(key: string): boolean {
 function omitJsonKey(key: string, media: boolean, value: unknown): boolean {
   const normalized = key.toLowerCase();
   if (normalized === "transcript_path" || normalized === "agent_transcript_path" || normalized === "transcriptpath") return true;
-  if (["base64", "blob", "bytes", "buffer", "imagebytes", "contentbytes"].includes(normalized)) return true;
+  if (claudeBytePayload(key, value)) return true;
   if (media && ["data", "content"].includes(normalized)) return true;
   return normalized === "data" && typeof value === "string" && /^data:.*;base64,/iu.test(value);
 }
@@ -1003,7 +991,7 @@ function projectJsonValue(
   }
   let mediaHere = media;
   try {
-    mediaHere = media || isMediaJson(input);
+    mediaHere = media || claudeMediaRecord(input);
   } catch {
     lost();
     return JSON_OMIT;
@@ -1106,7 +1094,7 @@ function projectMcpResult(response: unknown, lost: () => void): unknown {
       return projected === JSON_OMIT ? undefined
         : { payload: boundMcpProjectedJson(projected, lost) };
     }
-    if (isMediaJson(response)) {
+    if (claudeMediaRecord(response)) {
       const projected = projectJsonValue(response, lost);
       if (projected === JSON_OMIT) return undefined;
       const bounded = boundMcpProjectedJson(projected, lost);

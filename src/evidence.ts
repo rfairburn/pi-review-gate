@@ -1777,7 +1777,7 @@ export function clipMiddle(text: string, limit: number, onClip?: () => void): st
  * left out. Every value first gets a short share, then long text grows into the
  * remaining room, so one long log cannot push out an exit code or another file.
  */
-function boundedStructuredDetail(redacted: unknown, limit: number, onClip?: () => void): unknown {
+export function boundedStructuredDetail(redacted: unknown, limit: number, onClip?: () => void): unknown {
   const encode = (value: unknown) => JSON.stringify(value, null, 2) ?? "";
   if (encode(redacted).length <= limit) return redacted;
   onClip?.();

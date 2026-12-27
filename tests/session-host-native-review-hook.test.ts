@@ -2814,22 +2814,47 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   assert.equal(observations.at(-1)!.incomplete, true, "the bound that decides a reviewable pair is unchanged");
   assert.equal(Object.hasOwn(JSON.parse(observations.at(-1)!.result!.detail!), "diffOmitted"), false);
   assert.equal(JSON.parse(observations.at(-1)!.result!.detail!).diff, ["@@ -1,30 +1,30 @@", ...hunkLines].join("\n"));
-  // Too large together: the actual diff outlives the whole file text beside it.
+  // The returned file can differ from the requested input. Keep both its
+  // bounded text and the actual diff when they fit together.
   await post("PostToolUse", { ...write, tool_use_id: "write-large-file",
     tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "z y ".repeat(14_000), originalFile: null, structuredPatch: longPatch } });
   assert.equal(observations.at(-1)!.incomplete, true);
   const compact = JSON.parse(observations.at(-1)!.result!.detail!);
   assert.equal(compact.diff.includes("+new 29"), true);
-  assert.equal(Object.hasOwn(compact, "content"), false);
+  assert.match(compact.content, /^z y [\s\S]*characters \d+-\d+ of \d+ omitted[\s\S]*z y $/);
   // Edits that were observed whole before still are, and a lost part is named.
   const hunk = (start: number, lines: string[]) => ({ oldStart: start, oldLines: 1, newStart: start, newLines: 1, lines });
+  const largeText = `FILE_HEAD\npassword=file-private\nvisible after secret\n${"x\"".repeat(36_000)}\nFILE_TAIL`;
+  await post("PostToolUse", { ...write, tool_use_id: "large-create",
+    tool_input: { ...write.tool_input, content: largeText },
+    tool_response: { type: "create", filePath: "/workspace/notes.txt", content: largeText } });
+  const largeCreate = observations.at(-1)!;
+  assert.equal(largeCreate.toolId, "large-create");
+  assert.equal(largeCreate.incomplete, true);
+  assert.deepEqual(largeCreate.call?.candidatePaths, ["/workspace/notes.txt"]);
+  for (const edge of [largeCreate.call, largeCreate.result]) {
+    const { content } = JSON.parse(edge!.detail!);
+    assert.match(content, /^FILE_HEAD\npassword=\[REDACTED\]\nvisible after secret/);
+    assert.match(content, /characters \d+-\d+ of \d+ omitted[\s\S]*FILE_TAIL$/);
+  }
+  assert.doesNotMatch(JSON.stringify(largeCreate), /file-private/);
+  await post("PostToolUse", { ...write, tool_use_id: "large-single-hunk",
+    tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes",
+      structuredPatch: [hunk(1, ["-old", "+password=diff-private", `+LINE_HEAD${"x".repeat(70_000)}LINE_TAIL`])] } });
+  const patched = observations.at(-1)!;
+  assert.equal(patched.toolId, "large-single-hunk");
+  assert.equal(patched.incomplete, true);
+  assert.doesNotMatch(JSON.stringify(patched), /diff-private/);
+  const largeDiff = JSON.parse(patched.result!.detail!).diff;
+  assert.match(largeDiff, /^@@ -1,1 \+1,1 @@\n-old\n\+password=\[REDACTED\]\n\+LINE_HEAD/);
+  assert.match(largeDiff, /characters \d+-\d+ of \d+ omitted[\s\S]*LINE_TAIL$/);
   for (const [id, structuredPatch, incomplete, omitted] of [
     ["long-lines", [hunk(1, [`-${"a ".repeat(5_500)}`, `+${"b ".repeat(5_500)}`])], undefined, undefined],
     ["many-hunks", Array.from({ length: 18 }, (_, index) => hunk(index * 10 + 1, Array.from({ length: 8 }, () => `+${"c ".repeat(75)}`))), undefined, undefined],
-    ["huge", Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 1, [`+${"d ".repeat(7_000)}`])), true, /^later hunks not captured/],
-    ["control", [hunk(1, ["-a", "+b\fc", "+kept"])], true, /^some lines not captured: unreadable or over the size limit$/],
+    ["huge", Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 1, [`+${"d ".repeat(7_000)}`])), true, undefined],
+    ["control", [hunk(1, ["-a", "+b\fc", "+kept"])], true, /^some lines not captured: unreadable$/],
     ["huge-control", [hunk(1, ["+b\fc"]), ...Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 11, [`+${"d ".repeat(7_000)}`]))], true,
-      /^some lines not captured: [^;]+; later hunks not captured: over the size limit$/],
+      /^some lines not captured: unreadable$/],
   ] as const) {
     await post("PostToolUse", { ...write, tool_use_id: `write-${id}`,
       tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes", originalFile: null, structuredPatch } });
@@ -2839,8 +2864,11 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     const detail = JSON.parse(observed.result!.detail!);
     assert.match(detail.diff, /^@@ -1,1 \+1,1 @@\n/, id);
     if (omitted) assert.match(detail.diffOmitted, omitted, id);
-    else {
-      assert.equal(Object.hasOwn(detail, "diffOmitted"), false, id);
+    else assert.equal(Object.hasOwn(detail, "diffOmitted"), false, id);
+    if (id.startsWith("huge")) {
+      assert.match(detail.diff, /characters \d+-\d+ of \d+ omitted/);
+      assert.ok(detail.diff.includes(`@@ -${structuredPatch.at(-1)!.oldStart},1`), "the final hunk survives");
+    } else if (!omitted) {
       assert.equal(detail.diff, structuredPatch.map((entry) => [`@@ -${entry.oldStart},1 +${entry.newStart},1 @@`, ...entry.lines].join("\n")).join("\n"));
     }
     if (id === "control") assert.match(detail.diff, /\n-a\n\+\[line not captured\]\n\+kept$/);
@@ -3324,6 +3352,15 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
         const toolId = `toolu_${label}`;
         await hook({ ...failure, ...cut, tool_use_id: toolId, tool_input: { command: `touch CLAUDE-${label}` } });
         await activity(cut, toolId);
+        if (point === "configured") {
+          const content = `CREATE_HEAD\npassword=private-file-value\n${"z".repeat(30_000)}\nCREATE_TAIL`;
+          await hook({ ...cut, hook_event_name: "PostToolUse", tool_use_id: "large-create", tool_name: "Write",
+            tool_input: { file_path: "report.txt", content }, tool_response: { type: "create", filePath: "report.txt", content } });
+          await hook({ ...cut, hook_event_name: "PostToolUse", tool_use_id: "large-patch", tool_name: "Edit",
+            tool_input: { file_path: "report.txt", old_string: "old", new_string: "new" },
+            tool_response: { filePath: "report.txt", structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1,
+              lines: ["-old", `+PATCH_HEAD${"z".repeat(70_000)}PATCH_TAIL`] }] } });
+        }
         const output = await stopOutput(cut, `Finished ${label}.`);
         if (!fallback) {
           assert.equal(output.decision, undefined);
@@ -3337,7 +3374,16 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
         assert.equal(metadata.evidenceMethod, point === "configured" ? "tool-only" : "tool-only-fallback");
         assert.equal(metadata.exactSnapshotReviewed, false);
         assert.deepEqual(changes, []);
-        assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]), [[toolId, "tool_call"], [toolId, "tool_result"]]);
+        const ids = point === "configured" ? [toolId, "large-create", "large-patch"] : [toolId];
+        assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]),
+          ids.flatMap(id => [[id, "tool_call"], [id, "tool_result"]]));
+        if (point === "configured") {
+          for (const edge of evidence.events.slice(2, 4)) {
+            assert.match(edge.detail ?? "", /CREATE_HEAD[\s\S]*characters \d+-\d+ of \d+ omitted[\s\S]*CREATE_TAIL/);
+          }
+          assert.doesNotMatch(JSON.stringify(evidence.events), /private-file-value/);
+          assert.match(evidence.events.at(-1)?.detail ?? "", /PATCH_HEAD[\s\S]*characters \d+-\d+ of \d+ omitted[\s\S]*PATCH_TAIL/);
+        }
         assert.match(JSON.stringify(evidence.events), new RegExp(`CLAUDE-${label}`));
         assert.doesNotMatch(JSON.stringify(evidence.events), /local-failure-secret/);
         assert.match(output.systemMessage ?? "", /Tools only/);

@@ -94,6 +94,7 @@ import {
   EVIDENCE_TEXT_TRUNCATION_MARKER,
   MAX_OBSERVED_CONTENT_CHARS,
   OMITTED_DIFF_EVIDENCE,
+  boundedStructuredDetail,
   clipMiddle,
   projectObservedToolEvidence,
   retainedPositions,
@@ -672,9 +673,17 @@ function selectText(max: number, clipOversized = false): FieldSelector {
 }
 
 const fieldText = selectText(MAX_OBSERVED_CONTENT_CHARS);
-// Only the diagnostic lanes below retain oversized text. Other SDK fields
-// keep their existing drop/omission behavior and review classification.
 const clippedFieldText = selectText(MAX_OBSERVED_CONTENT_CHARS, true);
+// The provider frame is already bounded. Validate file text before clipping,
+// leaving room for the full path and JSON framing in the call. A missing
+// part of the body does not make the independently retained path untrusted.
+const frameText = selectText(MAX_NATIVE_REVIEW_STDIN_BYTES);
+const fileText: FieldSelector = (value, lost) => {
+  const text = frameText(value, lost);
+  if (typeof text !== "string" || text.length <= MAX_OBSERVED_CONTENT_CHARS) return text;
+  lost();
+  return boundedStructuredDetail(redactSensitiveText(text), MAX_OBSERVED_CONTENT_CHARS - 1_000);
+};
 const fieldNumber: FieldSelector = (value, lost) => {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   lost();
@@ -714,7 +723,7 @@ const fieldList = (item: FieldSelector): FieldSelector => (value, lost, onClip) 
   });
 };
 
-const editFields = { old_string: fieldText, new_string: fieldText, replace_all: fieldBoolean };
+const editFields = { old_string: fileText, new_string: fileText, replace_all: fieldBoolean };
 /** Decides only whether the call was observed whole, by the generic list and text bounds. */
 const patchList = fieldList(fieldObject({
   oldStart: fieldNumber, oldLines: fieldNumber, newStart: fieldNumber, newLines: fieldNumber, lines: fieldList(fieldText),
@@ -724,36 +733,21 @@ const MAX_PATCH_DETAIL_CHARS = 48_000;
 
 /**
  * #1222: Claude's structured hunks as one unified diff text, since the generic
- * list cap keeps only 20 lines of a hunk. Whatever this leaves out is named in
- * `diffOmitted` and never changes whether the call counts as observed whole. An
- * over-limit diff is redacted whole first, then keeps its leading whole hunks.
+ * list cap keeps only 20 lines of a hunk. Redact the complete diff before
+ * bounding it, so even a single oversized line has a useful head and tail.
  */
-function unifiedPatch(patch: readonly unknown[]): { diff?: string; diffOmitted?: string } {
+function unifiedPatch(patch: readonly unknown[], lost: () => void): { diff?: string; diffOmitted?: string } {
   const hunks: string[] = [];
   let unreadable = false;
   for (const hunk of patch) {
     if (!isRecord(hunk) || ![hunk.oldStart, hunk.oldLines, hunk.newStart, hunk.newLines].every(Number.isSafeInteger)
       || !Array.isArray(hunk.lines) || !hunk.lines.every((line) => typeof line === "string")) return { diffOmitted: OMITTED_DIFF_EVIDENCE };
     const lines = (hunk.lines as string[]).map((line) =>
-      fieldText(line, () => { unreadable = true; }) ?? `${line.slice(0, 1)}[line not captured]`);
+      frameText(line, () => { unreadable = true; }) ?? `${line.slice(0, 1)}[line not captured]`);
     hunks.push([`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`, ...lines].join("\n"));
   }
-  const notes = unreadable ? ["some lines not captured: unreadable or over the size limit"] : [];
-  const retained = (text: string) => ({ diff: text, ...(notes.length ? { diffOmitted: notes.join("; ") } : {}) });
-  const diff = hunks.join("\n");
-  if (JSON.stringify(diff).length <= MAX_PATCH_DETAIL_CHARS) return retained(diff);
-  const kept: string[] = [];
-  let used = 0;
-  for (const hunk of redactSensitiveText(diff).split(/\n(?=@@ -)/u)) {
-    used += JSON.stringify(hunk).length;
-    if (used > MAX_PATCH_DETAIL_CHARS) {
-      // Redaction alone can make every hunk fit, so only a real stop is named.
-      notes.push("later hunks not captured: over the size limit");
-      break;
-    }
-    kept.push(hunk);
-  }
-  return kept.length ? retained(kept.join("\n")) : { diffOmitted: OMITTED_DIFF_EVIDENCE };
+  const diff = boundedStructuredDetail(redactSensitiveText(hunks.join("\n")), MAX_PATCH_DETAIL_CHARS, lost);
+  return { diff: diff as string, ...(unreadable ? { diffOmitted: "some lines not captured: unreadable" } : {}) };
 }
 const searchFields = { pattern: fieldText, path: fieldText };
 const matches = { filenames: fieldList(fieldText), numFiles: fieldNumber, truncated: fieldBoolean };
@@ -765,29 +759,29 @@ const toolFields: Record<ClaudeReviewEvidenceTool, { input: ToolFields; output?:
   PowerShell: { input: shellInput },
   Read: { input: { file_path: fieldText, offset: fieldNumber, limit: fieldNumber, pages: fieldText } },
   Write: {
-    input: { file_path: fieldText, content: fieldText },
-    output: { type: fieldText, filePath: fieldText, content: fieldText, structuredPatch: patchList, userModified: fieldBoolean },
+    input: { file_path: fieldText, content: fileText },
+    output: { type: fieldText, filePath: fieldText, content: fileText, structuredPatch: patchList, userModified: fieldBoolean },
   },
   Edit: {
     input: { file_path: fieldText, ...editFields },
-    output: { filePath: fieldText, oldString: fieldText, newString: fieldText, structuredPatch: patchList, replaceAll: fieldBoolean, userModified: fieldBoolean },
+    output: { filePath: fieldText, oldString: fileText, newString: fileText, structuredPatch: patchList, replaceAll: fieldBoolean, userModified: fieldBoolean },
   },
   MultiEdit: {
     input: { file_path: fieldText, edits: fieldList(fieldObject(editFields)) },
     output: { filePath: fieldText, structuredPatch: patchList, userModified: fieldBoolean },
   },
   NotebookEdit: {
-    input: { notebook_path: fieldText, cell_id: fieldText, new_source: fieldText, cell_type: fieldText, edit_mode: fieldText },
-    output: { cell_id: fieldText, old_source: fieldText, new_source: fieldText, cell_type: fieldText, language: fieldText, edit_mode: fieldText, error: fieldText },
+    input: { notebook_path: fieldText, cell_id: fieldText, new_source: fileText, cell_type: fieldText, edit_mode: fieldText },
+    output: { cell_id: fieldText, old_source: fileText, new_source: fileText, cell_type: fieldText, language: fieldText, edit_mode: fieldText, error: clippedFieldText },
   },
   Glob: { input: searchFields, output: { ...matches, totalMatches: fieldNumber, countIsComplete: fieldBoolean } },
   Grep: {
     input: { ...searchFields, glob: fieldText, type: fieldText, output_mode: fieldText, head_limit: fieldNumber, offset: fieldNumber },
-    output: { ...matches, mode: fieldText, content: fieldText, numLines: fieldNumber, numMatches: fieldNumber },
+    output: { ...matches, mode: fieldText, content: fileText, numLines: fieldNumber, numMatches: fieldNumber },
   },
   WebFetch: {
     input: { url: fieldText, prompt: fieldText },
-    output: { url: fieldText, code: fieldNumber, codeText: fieldText, result: fieldText },
+    output: { url: fieldText, code: fieldNumber, codeText: fieldText, result: clippedFieldText },
   },
   WebSearch: {
     input: { query: fieldText, allowed_domains: fieldList(fieldText), blocked_domains: fieldList(fieldText) },
@@ -1299,11 +1293,11 @@ function projectClaudeToolObservation(
   const project = projectEnd;
   let result: unknown;
   if (shell) result = selectBashResult(response, value.error, isError, lost);
-  else if (isError) result = fieldText(value.error, lost);
+  else if (isError) result = clippedFieldText(value.error, lost);
   else if (toolName === "Read") {
     if (isRecord(response) && response.type === "text") {
       const file = selectFields({
-        filePath: fieldText, content: fieldText, numLines: fieldNumber, startLine: fieldNumber, totalLines: fieldNumber,
+        filePath: fieldText, content: fileText, numLines: fieldNumber, startLine: fieldNumber, totalLines: fieldNumber,
       }, response.file, lost);
       if (file) result = { type: "text", file };
       if (typeof file?.content !== "string" || (isRecord(response.file) && response.file.truncatedByTokenCap === true)) lost();
@@ -1317,7 +1311,7 @@ function projectClaudeToolObservation(
     // An empty patch can also mean the provider omitted the diff. Compare
     // returned text before redaction, without forwarding the old file.
     if (toolName === "Write" && selected?.type === "update" && typeof selected.content === "string"
-      && isRecord(response) && typeof response.originalFile === "string") {
+      && isRecord(response) && response.content === selected.content && typeof response.originalFile === "string") {
       selected.contentUnchanged = response.originalFile === selected.content;
     }
     // The same fields the Codex lane uses for a provider's unified diff. An
@@ -1327,7 +1321,7 @@ function projectClaudeToolObservation(
       // shorter or trimmed diff text cannot make an oversized result look whole.
       if (JSON.stringify(selected, null, 2).length > MAX_PATCH_DETAIL_CHARS - 8_000 && project(selected).incomplete) lost();
       delete selected.structuredPatch;
-      Object.assign(selected, unifiedPatch(response.structuredPatch));
+      Object.assign(selected, unifiedPatch(response.structuredPatch, lost));
     }
     result = selected;
     if (isRecord(response) && (response.truncated === true || response.countIsComplete === false)) lost();

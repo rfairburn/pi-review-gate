@@ -5,11 +5,12 @@
 // the runtime wiring.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { access, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach } from "node:test";
 import { activate } from "../src/index";
+import { hasContent } from "./helpers/written-file";
 
 export const executionToolNames = [
   "SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue",
@@ -342,14 +343,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export async function waitForFile(path: string): Promise<void> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    try {
-      await access(path);
-      return;
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    if (hasContent(path)) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  await access(path);
+  throw new Error(`Timed out waiting for ${path}`);
 }
 
 export async function waitForCondition(condition: () => boolean): Promise<void> {

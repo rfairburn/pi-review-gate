@@ -25,7 +25,7 @@
  */
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
@@ -47,6 +47,7 @@ import { setNativeEditorHost, __resetActiveNativeEditorFieldForTest } from "../s
 import { loadRealBridgeHost, REAL_IDENTITY_THEME, skipOrFail } from "./bridge-fakes";
 import { findInstalledAgentDirs, loadRealMenuTuiHost } from "./menu-tui-fakes";
 import { fakeNeedsChangesConfig } from "./helpers";
+import { hasContent } from "./helpers/written-file";
 
 const KEY_DOWN = "\x1b[B";
 const KEY_ENTER = "\r";
@@ -66,7 +67,6 @@ async function bounded(promise: Promise<unknown> | undefined, ms = 2000): Promis
   if (!promise) return;
   await Promise.race([promise.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, ms))]);
 }
-async function exists(path: string): Promise<boolean> { try { await access(path); return true; } catch { return false; } }
 function alive(pid: number): boolean { try { process.kill(pid, 0); return true; } catch { return false; } }
 
 /** The live Pi 1.12.0 interactive host plus the registered review-gate surface. */
@@ -288,7 +288,7 @@ async function createReviewHarness(input: {
   };
   const launch = async () => {
     const pending = start();
-    await until("reviewer child pid file", () => exists(pidPath));
+    await until("reviewer child pid file", () => hasContent(pidPath));
     const pid = Number(await readFile(pidPath, "utf8"));
     assert.equal(alive(pid), true, "the controlled reviewer child really launched");
     return { pid, pending };

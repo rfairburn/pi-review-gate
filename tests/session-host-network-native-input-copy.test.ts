@@ -95,6 +95,7 @@ import {
   type Deferred,
   type HostFixture,
 } from "./session-host-network-helpers";
+import { hasContent } from "./helpers/written-file";
 
 /**
  * ONE lazily created production compile shared by the TWO pinned native cases in
@@ -2574,7 +2575,7 @@ module.exports=()=>{};
       assert.equal(localDispatchCount(), 0, "no owner-local user input reached the child, so remote stdin answered");
 
       leg = "native startup continues to the public session_start and a fresh conversation tuple";
-      await signal.waitFor(() => existsSync(sessionStartFile)
+      await signal.waitFor(() => hasContent(sessionStartFile)
         && (rowView()?.nativeSession?.epoch ?? 0) >= 1
         && !text(pane).includes(TRUST_TITLE), 20_000,
       "the declined selector closed and native startup reached session_start with a conversation tuple");

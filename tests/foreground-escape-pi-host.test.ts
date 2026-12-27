@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { mkdir, mkdtemp, readFile, rm, writeFile, access } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
@@ -26,6 +26,7 @@ import { setNativeEditorHost, __resetActiveNativeEditorFieldForTest } from "../s
 import { loadRealBridgeHost, REAL_IDENTITY_THEME, skipOrFail } from "./bridge-fakes";
 import { findInstalledAgentDirs } from "./menu-tui-fakes";
 import { fakeNeedsChangesConfig } from "./helpers";
+import { hasContent } from "./helpers/written-file";
 
 async function until(probe: () => boolean | Promise<boolean>): Promise<void> {
   const deadline = Date.now() + 5000;
@@ -34,7 +35,6 @@ async function until(probe: () => boolean | Promise<boolean>): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
-async function exists(path: string): Promise<boolean> { try { await access(path); return true; } catch { return false; } }
 function alive(pid: number): boolean { try { process.kill(pid, 0); return true; } catch { return false; } }
 
 // Runtime objects are intentionally structural: this test loads the exact host
@@ -244,7 +244,7 @@ for (const kind of ["question", "notice"] as const) {
               await until(() => f.screen.hasOverlay());
             }
             pendingReview = startReview();
-            await until(() => exists(pidPath)).catch((error) => { throw new Error(`${error.message}; notices=${f.notices.join(" | ")}`); });
+            await until(() => hasContent(pidPath)).catch((error) => { throw new Error(`${error.message}; notices=${f.notices.join(" | ")}`); });
             const pid = Number(await readFile(pidPath, "utf8"));
             assert.equal(alive(pid), true);
             const activeReview = cancellation.current();

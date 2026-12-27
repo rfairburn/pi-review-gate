@@ -12,6 +12,7 @@ import { createPiSettlementBootstrap, piSettlementEnvironment } from "../src/exe
 import { EXECUTOR_TOOL_CATALOG_ENV } from "../src/execution/tool-catalog";
 import { resolvePiChildSpawn } from "../src/pi-invocation";
 import { findInstalledAgentDirs } from "./menu-tui-fakes";
+import { hasContent } from "./helpers/written-file";
 
 /**
  * Issue #204: Pi child launches (reviewer, delegated Pi RPC executor,
@@ -1105,10 +1106,10 @@ test("RPC cleanup awaits the Pi child and kills the cmd-rooted tree on Windows",
   const response = await exchange.request("get_state");
   assert.equal(response.success, true);
   const pidDeadline = Date.now() + 5_000;
-  while (!existsSync(pidPath) && Date.now() < pidDeadline) {
+  while (!hasContent(pidPath) && Date.now() < pidDeadline) {
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
   }
-  assert.ok(existsSync(pidPath), "the child Pi process must publish its actual PID");
+  assert.ok(hasContent(pidPath), "the child Pi process must publish its actual PID");
   piPid = Number((await readFile(pidPath, "utf8")).trim());
   assert.ok(Number.isSafeInteger(piPid) && piPid > 0);
   if (process.platform === "win32") {
@@ -1213,10 +1214,10 @@ test("real Pi RPC registers the candidate extension alongside a third-party exte
     assert.equal(promptResponse.success, true, startupFailure ?? "probe command prompt was rejected");
 
     const deadline = Date.now() + 15_000;
-    while (!existsSync(probeResult) && Date.now() < deadline) {
+    while (!hasContent(probeResult) && Date.now() < deadline) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
     }
-    assert.ok(existsSync(probeResult), `the probe command never ran (no provider call was made): ${startupFailure ?? ""}\n${rpc.lines.slice(-20).join("\n")}`);
+    assert.ok(hasContent(probeResult), `the probe command never ran (no provider call was made): ${startupFailure ?? ""}\n${rpc.lines.slice(-20).join("\n")}`);
     const probe = JSON.parse(await readFile(probeResult, "utf8")) as { processId: number; activeTools: string[]; registeredTools: string[] };
     piPid = probe.processId;
     assert.ok(Number.isSafeInteger(piPid) && piPid > 0, "the live Pi process must report its actual PID");
@@ -1317,10 +1318,10 @@ test("real Pi RPC executor registers this build and authorized discovered third-
     const promptResponse = await rpc.request("prompt", { message: "/prg-probe" });
     assert.equal(promptResponse.success, true, startupFailure ?? "probe command prompt was rejected");
     const deadline = Date.now() + 15_000;
-    while (!existsSync(probeResult) && Date.now() < deadline) {
+    while (!hasContent(probeResult) && Date.now() < deadline) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
     }
-    assert.ok(existsSync(probeResult), `executor probe command never ran: ${startupFailure ?? ""}\n${rpc.lines.slice(-20).join("\n")}`);
+    assert.ok(hasContent(probeResult), `executor probe command never ran: ${startupFailure ?? ""}\n${rpc.lines.slice(-20).join("\n")}`);
     const probe = JSON.parse(await readFile(probeResult, "utf8")) as { processId: number; activeTools: string[]; registeredTools: string[] };
     piPid = probe.processId;
     assert.ok(Number.isSafeInteger(piPid) && piPid > 0, "the executor Pi process must report its actual PID");

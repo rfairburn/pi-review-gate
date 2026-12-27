@@ -1,0 +1,1 @@
+- Tests now wait for another process to write its result file, not just create it, so a busy machine no longer makes them read an empty file.

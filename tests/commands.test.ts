@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,6 +11,7 @@ import { captureReviewCheckpoint, loadReviewCheckpoint } from "../src/review-che
 import { testCheckpointScope } from "./checkpoint-scope-helpers";
 import { createReviewCancellationCoordinator } from "../src/review-cancellation";
 import { fakeNeedsChangesConfig } from "./helpers";
+import { hasContent } from "./helpers/written-file";
 
 test("reviewer command output shows internal model labels instead of encoded reviewer ids", async () => {
   const reviewerId = "pi-b2xsYW1hL2RlZXBzZWVrLXY0LWZsYXNoOjA3MzEtY2xvdWQ";
@@ -1264,12 +1265,8 @@ review: { activeReviewers: [
 
 async function waitForPath(path: string): Promise<void> {
   for (let attempt = 0; attempt < 200; attempt += 1) {
-    try {
-      await access(path);
-      return;
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    if (hasContent(path)) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error(`Timed out waiting for ${path}`);
 }

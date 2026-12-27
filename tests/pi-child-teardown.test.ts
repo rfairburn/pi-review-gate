@@ -10,6 +10,7 @@ import { BackgroundProcessReadiness } from "../src/background-process-readiness"
 import { PiExecutorAdapter, PiRpc } from "../src/execution/adapters/pi-model";
 import type { ExecutorLiveControl } from "../src/execution/types";
 import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
+import { hasContent } from "./helpers/written-file";
 
 // Node's Windows child job ordinarily terminates non-detached children when
 // their spawning Node exits. These fixtures deliberately need a surviving pipe
@@ -492,7 +493,7 @@ async function waitFor(condition: () => boolean, label: string, timeoutMs = 8_00
 }
 
 async function waitForFile(path: string, label: string, timeoutMs = 8_000): Promise<void> {
-  await waitFor(() => existsSync(path), label, timeoutMs);
+  await waitFor(() => hasContent(path), label, timeoutMs);
 }
 
 async function stopOwnedFixture(fixture: OwnedDescendantFixture, removeRoot = true): Promise<void> {

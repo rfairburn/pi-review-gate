@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildEvidenceBundle, renderEvidenceMarkdown, createEvidenceState, isUncapturedToolEvidence, type EvidenceEvent } from "../src/evidence";
+import { buildEvidenceBundle, renderEvidenceMarkdown, createEvidenceState, isUncapturedToolEvidence, projectObservedToolEvidence, type EvidenceEvent } from "../src/evidence";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../src/execution/tool-names";
 import { sharedManagedToolDescriptor } from "../src/execution/tool";
 import { BACKGROUND_TASK_STATES } from "../src/execution/task-state";
@@ -128,18 +128,49 @@ test("#961: managed input projection drops unknown fields and over-cap or unsafe
   }, extra.lost), { executionId: "exec-1", taskId: "task-1", instructions: "go" });
   assert.equal(extra.value, true);
   const oversized = tracked();
-  const projected = projectClaudeManagedToolInput("SubtasksStart", {
-    kind: "execute", tasks: [{ title: "t", instructions: "x".repeat(20_001), acceptanceCriteria: ["a"] }],
+  const projected = projectClaudeManagedToolInput("SubtasksContinue", {
+    taskId: "x".repeat(20_001), instructions: "continue",
   }, oversized.lost);
   assert.equal(oversized.value, true);
-  assert.deepEqual(projected, { kind: "execute", tasks: [{ title: "t", acceptanceCriteria: ["a"] }] });
+  assert.deepEqual(projected, { instructions: "continue" });
   const media = tracked();
   projectClaudeManagedToolInput("SessionSpawn", { workspace: "/w", title: "t", prompt: "see data:image/png;base64,AAAA" }, media.lost);
   assert.equal(media.value, true);
-  const many = tracked();
-  const tasks = Array.from({ length: 21 }, (_, index) => ({ title: `t${index}`, instructions: "i", acceptanceCriteria: ["a"] }));
-  assert.equal((projectClaudeManagedToolInput("SubtasksAdd", { tasks }, many.lost)?.tasks as unknown[]).length, 20);
-  assert.equal(many.value, true);
+});
+
+test("#1260: hosted Claude managed calls retain both ends of long instructions and task lists", () => {
+  const instructions = `first password=private-value\n${"x".repeat(50_000)}\nlast diagnostic`;
+  const tasks = Array.from({ length: 128 }, (_, index) => ({
+    title: `task-${index}`, instructions: index === 0 || index === 127 ? instructions : "run tests", acceptanceCriteria: ["a"],
+  }));
+  for (const [tool, input] of [
+    ["SubtasksStart", { kind: "execute", tasks }], ["SubtasksAdd", { tasks }],
+    ["SubtasksContinue", { instructions }], ["SubtasksSteer", { instructions }],
+    ["SessionSpawn", { prompt: instructions }],
+  ] as const) {
+    const flag = tracked();
+    const toolInput = projectClaudeManagedToolInput(tool, input, flag.lost);
+    assert.equal(flag.value, true, tool);
+    const { event } = projectObservedToolEvidence({ stage: "start", adapter: "claude-cli", toolName: `mcp__${SERVER}__${tool}`, toolInput });
+    assert.doesNotMatch(JSON.stringify(event), /private-value/);
+    const detail = JSON.parse(event.detail!);
+    if ("tasks" in input) {
+      assert.equal(detail.tasks[0].title, "task-0");
+      assert.match(detail.tasks[9], /entries 10-119 of 128 omitted/);
+      assert.equal(detail.tasks.at(-1).title, "task-127");
+    }
+    const retained = detail.tasks?.at(-1).instructions ?? detail.instructions ?? detail.prompt;
+    assert.match(retained, /^first password=\[REDACTED\][\s\S]*characters \d+-\d+ of 500\d+ omitted[\s\S]*last diagnostic$/, tool);
+  }
+
+  // Even with every nested list at its limit the marker names the source list.
+  const wide = tasks.slice(0, 30).map(task => ({ ...task, acceptanceCriteria: Array(20).fill("w".repeat(400)) }));
+  const input = projectClaudeManagedToolInput("SubtasksAdd", { tasks: wide }, tracked().lost);
+  const kept = input?.tasks as { title: string }[];
+  assert.equal(kept[0]?.title, "task-0");
+  assert.equal(kept.at(-1)?.title, "task-29");
+  assert.match(JSON.stringify(kept), /entries \d+-\d+ of 30 omitted/);
+  assert.ok(JSON.stringify(input, null, 2).length <= 20_000);
 });
 
 test("#961: a managed result keeps only its outcome, task states, and gate/group status", () => {

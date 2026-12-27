@@ -45,10 +45,10 @@
  * Third-party MCP tools never reach this module.
  */
 
-import { MAX_OBSERVED_CONTENT_CHARS, clipMiddle } from "../evidence";
+import { MAX_OBSERVED_CONTENT_CHARS, boundedStructuredDetail, clipMiddle, retainedPositions } from "../evidence";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import { isRecord } from "../record-guard";
-import { omitInlineMedia, redactSensitiveText } from "../redaction";
+import { omitInlineMedia, redactSensitiveText, redactSensitiveValue } from "../redaction";
 import { isSessionPeerHostId, isSessionPeerId } from "./session-peer";
 import { SESSION_SPAWN_WITHHELD_CLONE, hasWithheldSessionSpawnCreation, redactSessionSpawnToolInput } from "./spawn-evidence";
 import { SAFE_CLONE_NOTICES } from "./workspace-creation";
@@ -92,13 +92,17 @@ type Lost = () => void;
 type Selector = (value: unknown, lost: Lost) => unknown;
 type Fields = Readonly<Record<string, Selector>>;
 
-/** Whole text under the cap, never clipped, with no controls or encoded media (same rule as the relay). */
-const text: Selector = (value, lost) => {
-  if (typeof value === "string" && value.length <= MAX_OBSERVED_CONTENT_CHARS
+/** Select plain prose before budgeting the whole call. Keep identifiers whole or omit them. */
+const prose: Selector = (value, lost) => {
+  if (typeof value === "string"
     && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f\u2028\u2029]/u.test(value)
     && !/\bdata:[^\s,]*;base64,/iu.test(value)) return value;
   lost();
   return undefined;
+};
+const text: Selector = (value, lost) => {
+  if (typeof value === "string" && value.length > MAX_OBSERVED_CONTENT_CHARS) { lost(); return undefined; }
+  return prose(value, lost);
 };
 const integer: Selector = (value, lost) => {
   if (typeof value === "number" && Number.isSafeInteger(value)) return value;
@@ -119,10 +123,22 @@ const list = (item: Selector): Selector => (value, lost) => {
   });
 };
 
+/** Leave room for the original range marker under the shared projector's 20-entry limit. */
+const inputList = (item: Selector, keep = 20): Selector => (value, lost) => {
+  if (!Array.isArray(value)) { lost(); return undefined; }
+  const retained: unknown[] = [];
+  for (const position of retainedPositions(value.length, value.length > 20 ? Math.min(18, keep) : keep)) {
+    if (typeof position === "string") { lost(); retained.push(position); continue; }
+    const selected = item(value[position], lost);
+    if (selected !== undefined) retained.push(selected);
+  }
+  return retained;
+};
+
 /** A single text value or a bounded list of text values (watch match rules). */
 const textOrList: Selector = (value, lost) => typeof value === "string"
   ? text(value, lost)
-  : list(text)(value, lost);
+  : inputList(text)(value, lost);
 
 /**
  * Exactly the listed fields; any other own field is omitted and marks the
@@ -185,14 +201,14 @@ const workspaceCreation: Selector = (value, lost) => {
   return undefined;
 };
 
-const task = object({ title: text, instructions: text, acceptanceCriteria: list(text), relevantContext: text, model: text });
+const task = object({ title: prose, instructions: prose, acceptanceCriteria: inputList(prose), relevantContext: prose, model: text });
 const ids = { executionId: text, taskId: text };
-const instruction = { instructions: text, instructionId: text };
+const instruction = { instructions: prose, instructionId: text };
 
 /** The canonical parameter fields of each managed tool (../execution/tool `toolSchema`, ./spawn-tool, ./hosts-tool). */
 const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
-  SubtasksStart: { kind: text, workspace: text, tasks: list(task) },
-  SubtasksAdd: { executionId: text, tasks: list(task) },
+  SubtasksStart: { kind: text, workspace: text, tasks: inputList(task) },
+  SubtasksAdd: { executionId: text, tasks: inputList(task) },
   SubtasksInspect: {
     ...ids, offset: integer, lines: integer,
     evidence: object({
@@ -202,7 +218,7 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
   SubtasksWatch: {
     executionId: text,
     after: text,
-    wake_on: object({ match: textOrList, sources: list(text) }),
+    wake_on: object({ match: textOrList, sources: inputList(text) }),
   },
   SubtasksContinue: {
     ...ids, ...instruction, inPlace: boolean,
@@ -210,12 +226,12 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
       version: integer, operationId: text, waveId: text, taskId: text, waveRoot: text, expectedRevision: integer,
     }),
   },
-  SubtasksSteer: { ...ids, taskIds: list(text), all: boolean, ...instruction, interrupt: boolean },
+  SubtasksSteer: { ...ids, taskIds: inputList(text), all: boolean, ...instruction, interrupt: boolean },
   SubtasksInterrupt: { ...ids, interruptMode: text, instructionId: text },
   SubtasksForceMerge: { ...ids, mergeAnyhow: boolean, instructionId: text },
   SubtasksMarkClean: {},
   SubtasksModels: {},
-  SessionSpawn: { workspace: text, title: text, prompt: text, host: text, kind: text, createWorkspace: workspaceCreation },
+  SessionSpawn: { workspace: text, title: prose, prompt: prose, host: text, kind: text, createWorkspace: workspaceCreation },
   SessionHosts: { hostName: text, id: text, hostId: text, own: boolean, harness: text, platform: text, arch: text },
   SessionPeers: {
     hostName: text, hostId: text, own: boolean, harness: text, workspace: text, sessionName: text,
@@ -234,9 +250,34 @@ export function projectClaudeManagedToolInput(tool: string, input: unknown, lost
   // evidence; only the fixed marker is kept and the observation is incomplete.
   if (tool === "SessionSpawn" && hasWithheldSessionSpawnCreation(input)) {
     lost();
-    return select(fields, redactSessionSpawnToolInput(tool, input as Record<string, unknown>), lost);
+    input = redactSessionSpawnToolInput(tool, input as Record<string, unknown>);
   }
-  return select(fields, input, lost);
+  const selected = select(fields, input, lost);
+  if (!selected || JSON.stringify(selected, null, 2).length <= MAX_OBSERVED_CONTENT_CHARS) return selected;
+
+  // Share the display budget before a single long instruction can exhaust
+  // ingress. Keep top-level identities and clone markers out of prose clipping.
+  const identity = { ...selected };
+  const body: Record<string, unknown> = {};
+  for (const key of ["tasks", "instructions", "title", "prompt"]) {
+    if (!Object.hasOwn(selected, key)) continue;
+    body[key] = selected[key];
+    delete identity[key];
+  }
+  const room = Math.max(1_000, MAX_OBSERVED_CONTENT_CHARS - JSON.stringify(identity, null, 2).length);
+  const bound = () => boundedStructuredDetail(redactSensitiveValue(body), room, lost);
+  let bounded = bound();
+  if (Array.isArray(body.tasks) && isRecord(input) && Array.isArray(input.tasks)) {
+    // Nested acceptance criteria can exceed the budget even with short strings.
+    // Reselect from the source so the gap always names the original range.
+    for (const keep of [12, 8, 4, 2]) {
+      if (isRecord(bounded)) break;
+      if (input.tasks.length <= keep) continue;
+      body.tasks = inputList(task, keep)(input.tasks, lost);
+      bounded = bound();
+    }
+  }
+  return isRecord(bounded) ? { ...identity, ...bounded } : identity;
 }
 
 /** Longest retained outcome or status line, after redaction. */

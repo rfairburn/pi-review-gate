@@ -19,7 +19,7 @@ import { scanNativeArgPositions } from "../src/session-host/native-cli-launch";
 import { openHostState, rosterStorePath, type StoredRoster } from "../src/session-host/roster-store";
 import { SidebarController, type SidebarAction } from "../src/session-host/sidebar";
 import {
-  closeWithSignal, createHarness, fillForm, makeMainTestDirectory, nextTurn, ready, type Harness, type MainTestDependencies,
+  ENTER, ESC, closeWithSignal, createHarness, fillForm, makeMainTestDirectory, nextTurn, plain, ready, type Harness, type MainTestDependencies,
 } from "./helpers/session-host-main-harness";
 import {
   createdSeed, nextGeneration, ownedRoot, production, protectedDirectory, routeInput, storage,
@@ -277,6 +277,88 @@ test("a settings file that stays open reports one failure and keeps the old sett
     assertNoTemporaryFiles(path);
   } finally {
     assert.equal(await closeWithSignal(main.harness), 0);
+  }
+});
+
+/** Move the drawn highlight to `label` and press Enter. */
+async function choose(harness: Harness, label: string): Promise<void> {
+  const drawn = () => plain(harness.writer.frames.at(-1)?.frame).split("\n").some((line) => line.includes(`> ${label}`));
+  for (let step = 0; step <= 8 && !drawn(); step += 1) {
+    harness.terminal.emitInput("\x1b[B");
+    await nextTurn();
+  }
+  assert.ok(drawn(), `${label} is highlighted`);
+  harness.terminal.emitInput(ENTER);
+  await nextTurn();
+}
+
+test("a theme saved after its pane was closed still applies, and a late failure is still shown", { skip: windowsOnly }, async (t) => {
+  const agentDir = agentDirectory(t);
+  writeAppearanceConfig(agentDir, { theme: "dark" });
+  const path = appearancePath(agentDir);
+  const theme = () => (JSON.parse(readFileSync(path, "utf8")) as { theme: string }).theme;
+  const main = mainOver(agentDir);
+  try {
+    await ready(main.harness);
+    const errors = t.mock.method(main.sidebar(), "showError");
+    await choose(main.harness, "Settings");
+    await choose(main.harness, "Theme");
+    let fd = openSync(path, "r");
+    await choose(main.harness, "Light");
+    main.harness.terminal.emitInput(ESC);
+    await nextTurn();
+    assert.equal(theme(), "dark", "the pane closed while the save was waiting");
+    closeSync(fd);
+    await until(() => theme() === "light", "the theme is saved");
+    assert.equal(main.sidebar().currentTheme, "light", "the saved theme is the one shown");
+    assert.equal(errors.mock.callCount(), 0);
+
+    fd = openSync(path, "r");
+    main.act({ type: "theme-save", requestId: 900, theme: "dark" }); // no pane is waiting for this one
+    await delay(PAST_ALL_ATTEMPTS_MS);
+    closeSync(fd);
+    assert.equal(errors.mock.callCount(), 1);
+    assert.equal(main.sidebar().currentTheme, "light");
+    assert.equal(theme(), "light");
+  } finally {
+    assert.equal(await closeWithSignal(main.harness), 0);
+  }
+});
+
+test("shortcuts saved after their editor was closed still apply", { skip: windowsOnly }, async (t) => {
+  const agentDir = agentDirectory(t);
+  writeHostLoggingConfig(agentDir, { level: "info", fileMiB: 10, files: 5 });
+  const main = mainOver(agentDir);
+  try {
+    await ready(main.harness);
+    const applied = t.mock.method(main.sidebar(), "completeHostShortcutSave");
+    const held = hold(hostShortcutsPath(agentDir), 80);
+    main.act({ type: "host-shortcuts-save", requestId: 900, bindings: { toggle: "ctrl+alt+t", returnToMain: "ctrl+alt+m" } });
+    await held;
+    await until(() => applied.mock.callCount() === 1, "the shortcuts are applied");
+    assert.equal(applied.mock.calls[0]!.result, false, "no editor was open");
+    const before = main.sidebar().visible;
+    main.harness.terminal.emitInput("\x1b[116;7u"); // the new toggle key
+    await nextTurn();
+    assert.equal(main.sidebar().visible, !before, "the saved toggle key works at once");
+  } finally {
+    assert.equal(await closeWithSignal(main.harness), 0);
+  }
+});
+
+test("shutdown finishes a waiting settings save, or reports the one it could not make", { skip: windowsOnly }, async (t) => {
+  for (const [holdMs, saved] of [[60, "light"], [PAST_ALL_ATTEMPTS_MS + 1_000, "dark"]] as const) {
+    const agentDir = agentDirectory(t);
+    writeAppearanceConfig(agentDir, { theme: "dark" });
+    const main = mainOver(agentDir);
+    await ready(main.harness);
+    const held = hold(appearancePath(agentDir), holdMs);
+    main.act({ type: "theme-save", requestId: 1, theme: "light" });
+    assert.equal(await closeWithSignal(main.harness), 0);
+    assert.equal((JSON.parse(readFileSync(appearancePath(agentDir), "utf8")) as { theme: string }).theme, saved);
+    assert.equal(main.harness.reports.some((report) => /last settings change could not be saved/.test(report)), saved === "dark");
+    await held;
+    assertNoTemporaryFiles(appearancePath(agentDir));
   }
 });
 

@@ -2102,6 +2102,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let refusedRosterSave: { readonly roster: StoredRoster; readonly serialized: string; attempts: number } | undefined;
   /** The newest save of each settings pane; a later one replaces a waiting retry. */
   const settingsSaves = new Map<string, number>();
+  let settingsLostAtExit = false;
   /** What the last roster save left out at the size limits (#1292); undefined when everything fits. */
   let rosterOmissions: RosterOmissions | undefined;
   /** Since when each paired host's CURRENT run has been continuously current here (#1292). */
@@ -4835,23 +4836,36 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   /**
    * Run one settings save, and run it again shortly while Windows refuses to
    * replace a file another process has open. The pane stays pending meanwhile.
-   * Each attempt reads and checks the stored file afresh.
+   * Each attempt reads and checks the stored file afresh. `fail` shows the
+   * message in the pane; one whose pane has closed is shown in the sidebar.
+   * After shutdown begins only the file matters, and nothing is drawn.
    */
-  function saveSettings(pane: string, requestId: number, save: () => void, fail: (error: unknown) => void): void {
+  function saveSettings<T>(pane: string, requestId: number, steps: {
+    write(): T;
+    apply(saved: T): void;
+    message(error: unknown): string;
+    fail(message: string): boolean | undefined;
+  }): void {
     settingsSaves.set(pane, requestId);
     const attempt = (attempts: number): void => {
       try {
-        save();
+        const saved = steps.write();
+        if (!shutdownRequested) steps.apply(saved);
       } catch (error) {
         if (attempts < REPLACE_ATTEMPTS && isRefusedReplace(error)) {
           setTimeout(() => {
-            if (!shutdownRequested && settingsSaves.get(pane) === requestId) attempt(attempts + 1);
+            if (settingsSaves.get(pane) === requestId) attempt(attempts + 1);
           }, REPLACE_RETRY_MS);
           return;
         }
-        fail(error);
+        if (shutdownRequested) settingsLostAtExit = true;
+        else {
+          const message = steps.message(error);
+          if (steps.fail(message) === false) sidebar?.showError(message);
+        }
       }
-      scheduleRedraw();
+      settingsSaves.delete(pane);
+      if (!shutdownRequested) scheduleRedraw();
     };
     attempt(1);
   }
@@ -11297,8 +11311,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           return;
         }
         const agentDir = hostShortcutAgentDir;
-        saveSettings("logging", action.requestId, () => {
+        saveSettings("logging", action.requestId, { write: () => {
           dependencies.writeHostLoggingConfig(agentDir, action.logging);
+        }, apply: () => {
           configuredLogging = action.logging;
           const correcting = loggingWarning !== undefined;
           loggingWarning = undefined;
@@ -11306,8 +11321,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           if (sidebar?.completeLoggingSave(action.requestId, configuredLogging) && correcting && shortcutWarning) {
             sidebar.openShortcutSettings(shortcutWarning);
           }
-        }, () => {
-          sidebar?.failLoggingSave(action.requestId, "Logging settings could not be saved; previous settings remain active");
+        }, message: () => "Logging settings could not be saved; previous settings remain active",
+          fail: (message) => sidebar?.failLoggingSave(action.requestId, message),
         });
         return;
       }
@@ -11319,7 +11334,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           return;
         }
         const agentDir = hostShortcutAgentDir;
-        saveSettings("shortcuts", action.requestId, () => {
+        saveSettings("shortcuts", action.requestId, { write: () => {
           const proposed = normalizeHostShortcutBindings(action.bindings);
           const effectiveToggle = legacyToggleOverride ? effectiveHostShortcuts.toggle : proposed.toggle;
           assertHostShortcutsDistinct(effectiveToggle, proposed.returnToMain);
@@ -11328,6 +11343,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
             proposed,
             legacyToggleOverride ? effectiveToggle : undefined,
           );
+          return { saved, effectiveToggle };
+        }, apply: ({ saved, effectiveToggle }) => {
           const effective = {
             toggle: legacyToggleOverride ? effectiveToggle : saved.toggle,
             returnToMain: saved.returnToMain,
@@ -11338,10 +11355,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           effectiveHostShortcuts = effective;
           sidebar?.completeHostShortcutSave(action.requestId, saved);
           reconcileLayout(true);
-        }, (error) => {
-          sidebar?.failHostShortcutSave(action.requestId, error instanceof Error
-            ? error.message
-            : "Host shortcut settings could not be saved; previous bindings remain active");
+        }, message: (error) => error instanceof Error
+          ? error.message
+          : "Host shortcut settings could not be saved; previous bindings remain active",
+          fail: (message) => sidebar?.failHostShortcutSave(action.requestId, message),
         });
         return;
       }
@@ -11354,20 +11371,20 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           return;
         }
         const agentDir = hostShortcutAgentDir;
-        saveSettings("theme", action.requestId, () => {
-          const saved = dependencies.writeAppearanceConfig(agentDir, { theme: action.theme });
+        saveSettings("theme", action.requestId, { write: () =>
+          dependencies.writeAppearanceConfig(agentDir, { theme: action.theme }), apply: (saved) => {
           configuredAppearance = saved;
           appearanceNotice = undefined;
           // Persistence succeeded, so the new palette goes live immediately in
           // this host's own panes: no restart, and nothing is written to a
           // child, to a native Pi theme, or to Pi's configuration.
           sidebar?.completeThemeSave(action.requestId, saved.theme);
-        }, (error) => {
+        }, message: (error) => error instanceof Error
           // A refused write keeps the previously saved appearance active and
           // leaves the existing settings file exactly as it was.
-          sidebar?.failThemeSave(action.requestId, error instanceof Error
-            ? error.message
-            : "Appearance settings could not be saved; the previous appearance remains active");
+          ? error.message
+          : "Appearance settings could not be saved; the previous appearance remains active",
+          fail: (message) => sidebar?.failThemeSave(action.requestId, message),
         });
         return;
       }
@@ -11668,9 +11685,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // owned process still unconfirmed. Unknown or absent child state (every
       // query unavailable) keeps ownership held (fail closed) so a later host
       // refuses instead of racing children that may still be running.
-      // A roster save still waiting to be tried again finishes, within its bound,
-      // before another host can take ownership.
-      while (refusedRosterSave !== undefined) await new Promise((resolve) => setTimeout(resolve, REPLACE_RETRY_MS));
+      // Saves still waiting to be tried again finish, within their bound, before
+      // another host can take ownership.
+      while (refusedRosterSave !== undefined || settingsSaves.size > 0) {
+        await new Promise((resolve) => setTimeout(resolve, REPLACE_RETRY_MS));
+      }
+      if (settingsLostAtExit) safeReport(dependencies, "Session host: the last settings change could not be saved; the previous settings remain");
       if (applicationLog) {
         // The last observable boundary precedes the writer flush and ownership release.
         logApplicationEvent({ event: "host.stop", outcome: failed ? "failed" : "started",

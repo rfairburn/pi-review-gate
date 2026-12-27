@@ -3991,6 +3991,9 @@
         "an outdated review hook file is replaced once a brief hold ends",
         "host settings saves wait out a brief hold, and the newest choice wins",
         "a settings file that stays open reports one failure and keeps the old setting",
+        "a theme saved after its pane was closed still applies, and a late failure is still shown",
+        "shortcuts saved after their editor was closed still apply",
+        "shutdown finishes a waiting settings save, or reports the one it could not make",
         "the roster store reports a refused save as one that can be tried again"
       ]
     },

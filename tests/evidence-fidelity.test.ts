@@ -615,7 +615,18 @@ test("serialized generic detail overflow is explicitly incomplete even within fi
     assert.equal(state.toolObservationsTruncated, true);
     assert.equal(state.externalObservationRevision, 0);
     assert.equal(state.candidates.size, 0);
-    assert.match(state.events[0]!.detail!, /\[\.\.\. truncated: characters \d+-\d+ of \d+ omitted \.\.\.\][^]+"field29": "v+"\n  \}\n\}$/);
+    const detail = JSON.parse(state.events[0]!.detail!);
+    for (const part of [detail.first, detail.second]) {
+      assert.deepEqual(Object.keys(part), Object.keys(record), "no fields disappear into a serialized text gap");
+      for (const value of Object.values<string>(part)) {
+        if (value === record.field0) continue;
+        const match = /^(v+)\n\[\.\.\. truncated: characters (\d+)-(\d+) of 500 omitted \.\.\.\]\n(v+)$/.exec(value);
+        assert.ok(match);
+        assert.equal(Number(match[2]), match[1]!.length + 1);
+        assert.equal(Number(match[3]), 500 - match[4]!.length);
+      }
+    }
+    assert.match(detail.second.field29, /truncated: characters/);
     assert.ok(state.events[0]!.detail!.length <= 20_000);
     assert.ok(state.toolObservabilityNotes?.some(note => /tool input evidence is incomplete/i.test(note)));
   });
@@ -828,6 +839,7 @@ test("worker detail preserves original wide collection ranges when escaped edits
     ];
     const { events } = await savedWorkerEvidence(root, workspace,
       inputs.map(toolInput => ({ stage: "start", toolName: "mcp__example__request", toolInput })));
+    assert.equal(events.length, inputs.length);
     for (const [index, event] of events.entries()) {
       const detail = event.detail!;
       assert.ok(detail.length <= 20_000);

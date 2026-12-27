@@ -4281,8 +4281,19 @@ test("#1260 focused hosted projections retain bounded child and MCP evidence", a
       for (const label of ["OLD_00", `OLD_${count - 1}`, "NEW_00", `NEW_${count - 1}`]) {
         assert.ok(detail.includes(label), `${label} survives for ${size}-character code`);
       }
-      assert.equal(detail.match(new RegExp(`of ${count} omitted`, "g"))?.length, 1, `one original-range marker for ${size}-character code`);
-      assert.equal(detail.includes("OLD_10"), false, "the omitted middle is not retained");
+      if (count === 20) {
+        const retained = JSON.parse(detail).edits;
+        assert.equal(retained.length, count, "shortening each edit keeps all twenty entries");
+        for (let index = 0; index < count; index++) {
+          const label = String(index).padStart(2, "0");
+          assert.ok(retained[index].old_string.includes(`OLD_${label}`));
+          assert.ok(retained[index].new_string.includes(`NEW_${label}`));
+        }
+        assert.doesNotMatch(detail, /truncated: entries/);
+      } else {
+        assert.equal(detail.match(new RegExp(`of ${count} omitted`, "g"))?.length, 1, `one original-range marker for ${size}-character code`);
+        assert.equal(detail.includes("OLD_10"), false, "the omitted middle is not retained");
+      }
       assert.deepEqual(call.candidatePaths, ["notes.txt"]);
     }
 

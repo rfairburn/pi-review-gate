@@ -24,13 +24,15 @@
  * its exposure, pool, policy, and owner-scope checks and immediately before
  * entering the handler. Withholding a result afterwards is NOT cancellation,
  * so an action is offered on the lane only when the lane is re-proved before
- * each effect: Watch, Steer, and Models finish synchronously after admission, and
- * Start, Add, Inspect, Continue, Interrupt, ForceMerge, and MarkClean carry
+ * each effect: Watch and Models finish synchronously after admission, and
+ * Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, and MarkClean carry
  * the lane's own `isCurrent`/`signal` into the controller as the canonical
  * effect guard, which re-checks it before each effect that follows an await
  * (Add: on entry and immediately before its tasks attach to the existing
  * group; Continue: on entry, at each continuation admission recheck, and
- * before its first recovery update; Interrupt: on entry, its command and
+ * before its first recovery update; Steer: on entry, its commands being
+ * recorded synchronously, and for selected tasks again after an archive
+ * lookup that precedes them; Interrupt: on entry, its command and
  * abort being committed synchronously, and for interrupt_with_merge again
  * before the separate merge; ForceMerge: on entry, before its backfill
  * update, before recording its command, before each source preparation, and
@@ -95,7 +97,7 @@ export type NativeManagedToolManager = Pick<ExecutionToolManager, "sharedManaged
 /**
  * Shared actions the native lane may offer under the scope contract on
  * {@linkcode NativeManagedToolScope}. Start, Add, Inspect, Continue,
- * Interrupt, ForceMerge, and MarkClean receive the lane as their canonical
+ * Steer, Interrupt, ForceMerge, and MarkClean receive the lane as their canonical
  * effect guard (`EFFECT_GUARDED_ACTIONS`).
  * Watch validates and arms its
  * subscription synchronously after admission, with no await, but the
@@ -105,10 +107,11 @@ export type NativeManagedToolManager = Pick<ExecutionToolManager, "sharedManaged
  * travels through the owner manager's notification delivery, which the owner
  * composes and must route to the correct owner.
  *
- * Steer resolves its task in the owner's own manager and records its command
- * synchronously after admission, with no await and no owner callback in
- * between; its durable save and any live delivery follow that commit and
- * finish even if the lane falls (withholding the result is not cancellation).
+ * Steer resolves its tasks in the owner's own manager and records its commands
+ * synchronously after admission, with no owner callback in between. The one
+ * await that can precede them (#1371: looking up a selected task that is no
+ * longer held in memory) is followed by the guard. Its durable save and any
+ * live delivery follow that commit and finish even if the lane falls (withholding the result is not cancellation).
  * Continue admits only a task the owner's manager already holds: an explicit
  * reattachment bundle stays refused by the canonical boundary before the
  * controller, and an admitted continuation is saved and pumped as on Pi.

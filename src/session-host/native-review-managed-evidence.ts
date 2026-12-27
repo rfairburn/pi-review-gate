@@ -200,7 +200,7 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
       version: integer, operationId: text, waveId: text, taskId: text, waveRoot: text, expectedRevision: integer,
     }),
   },
-  SubtasksSteer: { ...ids, ...instruction, interrupt: boolean },
+  SubtasksSteer: { ...ids, taskIds: list(text), all: boolean, ...instruction, interrupt: boolean },
   SubtasksInterrupt: { ...ids, interruptMode: text, instructionId: text },
   SubtasksForceMerge: { ...ids, mergeAnyhow: boolean, instructionId: text },
   SubtasksMarkClean: {},

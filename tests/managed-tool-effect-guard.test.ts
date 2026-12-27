@@ -577,8 +577,7 @@ test("a guard on a non-guarded action, or a malformed guard, refuses before the 
     // its tasks); Watch remains the non-guarded example.
     const cases: Array<[SharedManagedToolAction, string, unknown, unknown]> = [
       ["watch", "SubtasksWatch", { executionId, afterMs: 60_000 }, current],
-      // Steer commits synchronously after admission and takes no guard.
-      ["steer", "SubtasksSteer", { executionId, taskId: "task-x", instructions: "go" }, current],
+      ["steer", "SubtasksSteer", { executionId, taskId: "task-x", instructions: "go" }, { isCurrent: "yes" }],
       ["add", "SubtasksAdd", { executionId, tasks: [queuedTask("extra")] }, { isCurrent: "yes" }],
       ["start", "SubtasksStart", startParams, { isCurrent: true }],
       ["inspect", "SubtasksInspect", { executionId }, null],

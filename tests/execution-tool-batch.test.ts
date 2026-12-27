@@ -179,7 +179,7 @@ test("operation-specific execution tools expose exact durable schemas", () => {
     SubtasksInspect: ["executionId", "taskId", "offset", "lines", "evidence"],
     SubtasksWatch: ["executionId", "after"],
     SubtasksContinue: ["executionId", "taskId", "bundle", "instructions", "instructionId", "inPlace"],
-    SubtasksSteer: ["executionId", "taskId", "instructions", "instructionId", "interrupt"],
+    SubtasksSteer: ["executionId", "taskId", "taskIds", "all", "instructions", "instructionId", "interrupt"],
     SubtasksInterrupt: ["executionId", "taskId", "interruptMode", "instructionId"],
     SubtasksForceMerge: ["executionId", "taskId", "mergeAnyhow", "instructionId"],
     SubtasksMarkClean: [],

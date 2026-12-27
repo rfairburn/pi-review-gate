@@ -50,6 +50,7 @@ Use `SubtasksSteer` while the task is queued, starting, running, or reviewing. A
 
 After steering:
 
+- After steering several tasks at once (`taskIds` or `all: true`), read each task's own status. Do not resend to tasks that took the instruction; apply the steps below to each `failed` or `skipped` task that still needs it.
 - Do not assume delivery merely because the request was accepted. Check the returned latest-command status or the next event for acknowledgement or explicit failure.
 - If the task reaches a terminal state without accepting the steer, inspect it. Continue from the verified checkpoint with the authoritative instruction when safe.
 - If there is no live/startup target and no recoverable checkpoint, report steering failure and create a replacement task only if the outcome remains necessary.

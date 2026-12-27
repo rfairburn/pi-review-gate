@@ -374,6 +374,9 @@ test("a hung optional observation is omitted before the viewer start deadline", 
     // The harness gives this exact bounds object to both owner and viewer.
     bounds: { snapshotStartTimeoutMs: 120 },
   });
+  // Unlike a real socket, Loopback doesn't keep Node alive while the bridge's
+  // unref'ed observation and snapshot timers are the only pending work.
+  const keepAlive = setTimeout(() => {}, 2_000);
   try {
     await h.viewer.hello;
     const projection = await h.viewer.subscribe();
@@ -381,6 +384,7 @@ test("a hung optional observation is omitted before the viewer start deadline", 
     assert.deepEqual(projection.rows.map((row) => row.id), ["row-1"]);
     assert.equal(projection.hostObservation, null);
   } finally {
+    clearTimeout(keepAlive);
     await h.stop();
   }
 });

@@ -533,6 +533,15 @@ export function recordToolEventObservability(
   }
 }
 
+/** Do not turn an unattributed provider operation into a worker action. */
+export function recordToolScopeGap(state: EvidenceState, adapter: string): void {
+  state.toolObservationsTruncated = true;
+  recordToolEventObservability(state, adapter, {
+    mode: "structured",
+    description: "Tool activity was withheld because the thread could not be attributed to this worker.",
+  });
+}
+
 /** Redact copies only. Tool handlers still receive the original arguments. */
 function redactSessionEvidence<T extends { toolName: string; toolInput?: Record<string, unknown>; result?: unknown }>(input: T): T {
   const args = redactSessionPeerToolInput(input.toolName, input.toolInput);
@@ -569,7 +578,9 @@ export function recordObservedToolEventEvidence(input: {
 }): { event: EvidenceEvent; observedPaths: string[]; incompleteTargets?: true } {
   const identityOnly = input.identityOnly === true && input.stage === "end";
   if (!identityOnly) input = redactSessionEvidence(input);
-  // As in recordToolResultEvidence: only the closed outcome of a peer message.
+  // Preserve the provider's approval status before closing a peer result to
+  // the only detail allowed in evidence: its recognized delivery outcome.
+  const signals = input.stage === "end" ? resultSignals(input.adapter, input.result, input.isError) : [];
   if (!identityOnly && input.stage === "end" && isSessionSendToolName(input.toolName)) {
     input = { ...input, result: sessionSendEvidenceOutcome(input.result, input.isError) };
   }
@@ -641,7 +652,7 @@ export function recordObservedToolEventEvidence(input: {
           ? inputDetail
           : detailedToolResult(redactedResult),
         candidatePaths,
-        riskSignals: unique([...extracted.riskSignals, ...(input.stage === "end" ? resultSignals(input.adapter, input.result, input.isError) : [])]),
+        riskSignals: unique([...extracted.riskSignals, ...signals]),
         ...(input.stage === "end" ? { isError: input.isError } : {}),
       };
   if (isWriteObservation(event)) {

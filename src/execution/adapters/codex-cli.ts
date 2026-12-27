@@ -9,6 +9,7 @@ import type {
   ExecutorAdapter,
   ExecutorInteractionAcknowledgement,
   ExecutorRequest,
+  ExecutorSession,
   ExecutorTurn,
 } from "../types";
 import { createExecutorToolCatalog, rejectPreCutoverRequestFields } from "../tool-catalog";
@@ -38,6 +39,11 @@ const CODEX_RESEARCH_CONFIG_KEYS = new Set([
   "model_verbosity",
   "service_tier",
 ]);
+
+// The lifecycle may create a new adapter for each correction. Bind proof to
+// the actual returned session, never to a globally reusable thread spelling.
+// No child identifiers are serialized into reviewer or operation metadata.
+const childScopes = new WeakMap<ExecutorSession, { root: string; children: string[] }>();
 
 /** Codex executor backed by the official long-lived app-server protocol. */
 export class CodexExecutorAdapter implements ExecutorAdapter {
@@ -89,7 +95,7 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
     // only after the await below.
     const agentTexts: string[] = [];
     let threadId = request.session?.id;
-    const operationProjector = new CodexAppServerOperationProjector();
+    const operationProjector = new CodexAppServerOperationProjector(request.onToolScopeGap);
     const rpc = new AppServerRpc(proc, (method, params) => {
       request.onUpdate?.(summarizeNotification(method, params));
       observeCodexWatchEvent(method, params, observe);
@@ -177,10 +183,12 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
               selectedCapabilityRoots: [],
             } : {}),
           });
-      threadId = stringAt(threadResponse, "thread", "id") ?? threadId;
+      const returnedThread = stringAt(threadResponse, "thread", "id");
+      threadId = returnedThread ?? threadId;
       if (!threadId) throw new Error("Codex app-server did not return a thread id.");
       const rootThreadId = threadId;
-      operationProjector.bindRootThread(rootThreadId);
+      const prior = request.session && childScopes.get(request.session);
+      operationProjector.bindRootThread(rootThreadId, prior && prior.root === returnedThread ? prior.children : []);
 
       // One canonical turn-start path so steered replacement turns preserve
       // the launch turn's model, approval policy, and research configuration
@@ -388,9 +396,11 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
       adapter: this.kind,
     });
     request.onUpdate?.(`codex turn finished in ${Math.max(0, Date.now() - startedAt)}ms`);
+    const session = { adapter: this.kind, id: threadId ?? request.session?.id ?? "missing" };
+    if (threadId) childScopes.set(session, { root: threadId, children: [...operationProjector.provenChildren()] });
     return {
       text,
-      session: { adapter: this.kind, id: threadId ?? request.session?.id ?? "missing" },
+      session,
       ...artifacts,
       code,
       timedOut,

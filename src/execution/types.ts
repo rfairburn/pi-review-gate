@@ -81,6 +81,8 @@ export interface ExecutorRequest {
   onAttention?: (text: string) => void;
   /** Optional structured adapter event stream; observational only, not a pre-write acknowledgement. A return value is ignored, but a caller that needs an observation-boundary action to finish may await the call. */
   onToolObservation?: (event: ExecutorToolObservation) => void;
+  /** A provider operation was withheld because its worker scope was not proven. */
+  onToolScopeGap?: () => void;
   onProcessStart?: (process: { pid: number; processGroupId?: number }) => void | Promise<void>;
   onProcessExit?: (process: { pid: number; processGroupId?: number; code: number | null; signal: NodeJS.Signals | null }) => void | Promise<void>;
   /**

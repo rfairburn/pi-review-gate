@@ -933,17 +933,19 @@
     },
     "tests/inplace-snapshot-noop.test.ts": {
       "triage": "a",
-      "reason": "The foreground Claude child fixtures use an injected SDK and an owned Node reviewer to test both InPlace evidence methods.",
+      "reason": "An injected Claude SDK, local Codex app-server fixture and owned Node reviewer exercise InPlace child writes after a pass.",
       "nativeCases": [
         "InPlace Tools only reviews a delayed foreground Claude child write after a pass",
-        "InPlace snapshot reviews a delayed foreground Claude child write after a pass"
+        "InPlace snapshot reviews a delayed foreground Claude child write after a pass",
+        "InPlace re-reviews a reused Codex child write across resumed worker turns"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "^InPlace Tools only reviews a delayed foreground Claude child write after a pass$",
-            "^InPlace snapshot reviews a delayed foreground Claude child write after a pass$"
+            "^InPlace snapshot reviews a delayed foreground Claude child write after a pass$",
+            "^InPlace re-reviews a reused Codex child write across resumed worker turns$"
           ]
         }
       ]

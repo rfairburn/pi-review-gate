@@ -27,8 +27,9 @@ import type { ExecutorToolObservation } from "../types";
  * management and evidence storage. A host binds its exact root thread, marks
  * each root turn start, and passes item notifications to `observe`. Confirmed
  * root-turn items are projected as root observations; items on a thread named
- * by a completed root `spawnAgent` are projected with that receiver as
- * `childAgentId`. Other threads and unconfirmed turns are not projected.
+ * by a completed `spawnAgent` from the root or a followed child are
+ * attributed to the receiver. A resumed session must address a previously
+ * proven child again. Other threads and unconfirmed turns are not projected.
  *
  * Notifications can arrive in the same stdout chunk as a `turn/start` reply.
  * While one root turn start is outstanding, `observe` therefore buffers every
@@ -281,7 +282,7 @@ function projectMcpToolCall(context: ProjectionContext): ExecutorToolObservation
     isError = mcpIsError(item);
     result = resultOf({
       status: safeText(item.status),
-      result: sessionSendCodexOutcome(item, "mcpToolCall", isError),
+      details: { result: sessionSendCodexOutcome(item, "mcpToolCall", isError) },
     });
   } else if (stage === "end" && context.privateSpawn && isSessionSpawnToolName(context.toolName)) {
     isError = mcpIsError(item);
@@ -314,7 +315,7 @@ function projectDynamicToolCall(context: ProjectionContext): ExecutorToolObserva
     isError = dynamicIsError(item);
     result = resultOf({
       status: safeText(item.status),
-      result: sessionSendCodexOutcome(item, "dynamicToolCall", isError),
+      details: { result: sessionSendCodexOutcome(item, "dynamicToolCall", isError) },
     });
   } else if (stage === "end" && context.privateSpawn && isSessionSpawnToolName(context.toolName)) {
     isError = dynamicIsError(item);
@@ -573,11 +574,17 @@ export class CodexAppServerOperationProjector {
   readonly #retiredRootTurns = new Set<string>();
   #turnStartPending = false;
   readonly #buffered: BufferedEntry[] = [];
-  readonly #children = new Map<string, { rootThreadId: string; rootTurnId: string }>();
+  // Presence proves a spawn under this root; true means followed in this run.
+  readonly #children = new Map<string, boolean>();
   readonly #itemStates = new Map<string, ItemState>();
+  #reportedGap = false;
+
+  constructor(private readonly onScopeGap?: () => void) {}
+
+  provenChildren(): Iterable<string> { return this.#children.keys(); }
 
   /** Bind the one root thread owned by this executor/host. Rebinding clears all attribution. */
-  bindRootThread(threadId: string): void {
+  bindRootThread(threadId: string, provenChildren: Iterable<string> = []): void {
     const bound = identifier(threadId);
     if (bound === undefined) throw new TypeError("Codex root thread id must be a bounded identifier.");
     if (bound === this.#rootThreadId) return;
@@ -587,6 +594,8 @@ export class CodexAppServerOperationProjector {
     this.#buffered.length = 0;
     this.#turnStartPending = false;
     this.#children.clear();
+    for (const child of provenChildren) if (child !== bound && identifier(child)) this.#children.set(child, false);
+    this.#reportedGap = false;
     this.#itemStates.clear();
   }
 
@@ -666,8 +675,14 @@ export class CodexAppServerOperationProjector {
     if (envelope.threadId === root) {
       if (!this.#rootTurns.has(envelope.turnId)) return [];
     } else {
-      const child = this.#children.get(envelope.threadId);
-      if (child?.rootThreadId !== root) return [];
+      if (!this.#children.get(envelope.threadId)) {
+        const type = normalized(envelope.item.type as string);
+        if (!this.#reportedGap && (isSpecialItem(type) || ["commandexecution", "filechange", "mcptoolcall", "dynamictoolcall", "websearch"].includes(type))) {
+          this.#reportedGap = true;
+          this.onScopeGap?.();
+        }
+        return [];
+      }
       childAgentId = envelope.threadId;
     }
 
@@ -690,13 +705,16 @@ export class CodexAppServerOperationProjector {
     }
     if (key !== undefined) this.#itemStates.set(key, { toolName, privateSpawn, stage: envelope.stage });
 
-    // Only a completed root spawn positively associates its receivers. A
-    // failed or unknown launch never turns an unrelated thread into a child.
-    if (childAgentId === undefined && envelope.stage === "end"
-      && type === "collabagenttoolcall" && normalized(toolName) === "spawnagent"
-      && (envelope.item.senderThreadId ?? envelope.item.sender_thread_id ?? root) === root
-      && envelope.item.status === "completed" && envelope.item.error == null) {
-      this.#associateChildren(envelope);
+    // A followed child may itself launch an agent. A later collaboration
+    // can reactivate a known child, but can never establish new ownership.
+    if (type === "collabagenttoolcall"
+      && (envelope.item.senderThreadId ?? envelope.item.sender_thread_id ?? root) === envelope.threadId
+      && envelope.item.error == null) {
+      const spawn = normalized(toolName) === "spawnagent";
+      const completed = envelope.stage === "end" && envelope.item.status === "completed";
+      if (completed || (!spawn && envelope.stage === "start" && envelope.item.status === "inProgress")) {
+        this.#associateChildren(envelope, spawn);
+      }
     }
 
     const context: ProjectionContext = {
@@ -710,15 +728,14 @@ export class CodexAppServerOperationProjector {
     return projected === undefined ? [] : [projected];
   }
 
-  #associateChildren(envelope: CodexItemEnvelope): void {
+  #associateChildren(envelope: CodexItemEnvelope, spawn: boolean): void {
     const root = this.#rootThreadId;
     if (root === undefined) return;
     const receivers = envelope.item.receiverThreadIds ?? envelope.item.receiver_thread_ids;
     if (!Array.isArray(receivers)) return;
     for (const value of receivers) {
       const child = identifier(value);
-      if (child === undefined || child === root || this.#children.has(child)) continue;
-      this.#children.set(child, { rootThreadId: root, rootTurnId: envelope.turnId });
+      if (child !== undefined && child !== root && (spawn || this.#children.has(child))) this.#children.set(child, true);
     }
   }
 }

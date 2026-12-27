@@ -14,7 +14,7 @@ import { PiExecutorAdapter, PiRpc, type PiExecutorOptions } from "../src/executi
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import { piWorkerToolArgs } from "../src/execution/tool-catalog";
 import type { ExecutorLiveControl, ExecutorRequest, ExecutorToolObservation } from "../src/execution/types";
-import { buildEvidenceBundle, createEvidenceState, recordObservedToolEventEvidence } from "../src/evidence";
+import { buildEvidenceBundle, createEvidenceState, recordObservedToolEventEvidence, reportedToolOutcome } from "../src/evidence";
 import { isReviewableToolObservation } from "../src/review-evidence";
 import { RENAME_INTO_PLACE_SOURCE } from "./helpers/rename-into-place";
 
@@ -2113,7 +2113,8 @@ test("Codex projector retains every sequential operation, collection entry, and 
 });
 
 test("Codex projector attributes only positively associated native children", () => {
-  const projector = new CodexAppServerOperationProjector();
+  let gaps = 0;
+  const projector = new CodexAppServerOperationProjector(() => { gaps++; });
   projector.bindRootThread("root");
   projector.confirmRootTurn("root", "turn");
   const emit = (method: "item/started" | "item/completed", threadId: string, turnId: string, item: Record<string, unknown>) =>
@@ -2140,6 +2141,13 @@ test("Codex projector attributes only positively associated native children", ()
     });
     assert.deepEqual(emit("item/completed", id, "child-turn", childItem), [], `${status} launch must not authorize attribution`);
   }
+  assert.equal(gaps, 1, "unproven activity yields one bounded gap, never a worker action");
+  const spawn = { type: "collabAgentToolCall", id: "nested", tool: "spawnAgent", status: "completed",
+    senderThreadId: "child-0", receiverThreadIds: ["grandchild"] };
+  emit("item/completed", "child-0", "child-turn", spawn);
+  assert.equal(emit("item/completed", "grandchild", "grand-turn", childItem)[0]?.childAgentId, "grandchild");
+  emit("item/completed", "child-0", "child-turn", { ...spawn, id: "wrong-sender", senderThreadId: "root", receiverThreadIds: ["untrusted"] });
+  assert.deepEqual(emit("item/completed", "untrusted", "grand-turn", childItem), []);
   projector.retireRootTurn("root", "turn");
   assert.deepEqual(emit("item/completed", "root", "turn", { ...childItem, id: "late-root" }), [], "retired root turns reject late items");
   assert.equal(emit("item/completed", "child-0", "child-turn", { ...childItem, id: "late-child" })[0]?.childAgentId, "child-0", "positive child association survives root retirement");
@@ -2160,9 +2168,17 @@ test("Codex projector keeps SessionSend and SessionSpawn payloads withheld", () 
     ...emit("item/completed", { type: "dynamicToolCall", id: "send-dynamic", tool: "SessionSend", status: "completed", success: true, contentItems: [{ type: "inputText", text: "accepted" }] }),
   ];
   assert.equal(observations[0]?.toolInput?.message, "[peer message body withheld]");
-  assert.equal((observations[1]?.result as Record<string, unknown>).result, "[peer send diagnostic withheld]", "raw text is not a closed outcome");
-  assert.equal((observations[2]?.result as Record<string, unknown>).result, "accepted");
-  assert.equal((observations[3]?.result as Record<string, unknown>).result, "accepted");
+  const state = createEvidenceState();
+  const record = (event: ExecutorToolObservation) => recordObservedToolEventEvidence({
+    ...event, state, cwd: process.cwd(), selectedRoot: process.cwd(), adapter: "codex-cli",
+  }).event;
+  assert.equal(record(observations[1]!).detail, "[peer send diagnostic withheld]", "raw text is not a closed outcome");
+  assert.equal(record(observations[2]!).detail, "accepted");
+  assert.equal(record(observations[3]!).detail, "accepted");
+  const declined = emit("item/completed", { type: "mcpToolCall", id: "declined", tool: "SessionSend",
+    arguments: sendInput, status: "declined", result: { content: [{ type: "text", text: peerBody }] } });
+  assert.equal(reportedToolOutcome(record(declined[0]!)), "declined");
+  assert.doesNotMatch(JSON.stringify(state.events), /PRIVATE_PEER_BODY/);
 
   const cloneSecret = "CLONE_SECRET";
   const cloneInput = { workspace: cloneSecret, createWorkspace: { repository: cloneSecret } };

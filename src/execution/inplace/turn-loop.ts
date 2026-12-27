@@ -1,6 +1,6 @@
 import { DEFAULT_EXECUTION_RETRY_POLICY, executorAgentFingerprint, type ReviewGateConfig } from "../../config";
 import { compareFileSnapshots, createPathSnapshot, withoutSnapshotContent, type FileSnapshot, type SnapshotOptions } from "../../capture";
-import { recordObservedToolEventEvidence, isObservablePathAddress, type EvidenceEvent, type EvidenceState } from "../../evidence";
+import { recordObservedToolEventEvidence, recordToolScopeGap, isObservablePathAddress, type EvidenceEvent, type EvidenceState } from "../../evidence";
 import { expandHomePath } from "../../apply-patch/paths";
 import { resolve } from "node:path";
 import { isReviewableToolObservation } from "../../review-evidence";
@@ -411,6 +411,7 @@ export async function runInplaceTurnLoop(input: {
             attention: true,
           }),
           onLiveControl: input.onLiveControl,
+          onToolScopeGap: () => recordToolScopeGap(input.evidence, input.adapter.kind),
           onToolObservation: (event) => {
             const { event: observation, observedPaths, incompleteTargets } = recordObservedToolEventEvidence({
               state: input.evidence,
@@ -445,9 +446,11 @@ export async function runInplaceTurnLoop(input: {
             // boundary (or at settlement when the result never arrives).
             const key = observationKey(event);
             if (event.stage === "start") {
-              // A start held for child or turn attribution may arrive after the
-              // edit. Two post-edit snapshots cannot prove a no-op.
-              const pre = boundaryObservations(incompleteTargets || event.delayed ? [] : observableIdentities(observedPaths));
+              // A buffered start or an independently running native child's
+              // notification can arrive after the edit. The child does not
+              // wait for this process to finish taking its prestate.
+              const canCaptureBefore = !incompleteTargets && !event.delayed && event.childAgentId === undefined;
+              const pre = boundaryObservations(canCaptureBefore ? observableIdentities(observedPaths) : []);
               const starts = observationStarts.get(key) ?? [];
               starts.push({ event: observation, paths: observedPaths, reviewable, pre });
               observationStarts.set(key, starts);

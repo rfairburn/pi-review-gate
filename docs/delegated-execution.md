@@ -320,9 +320,13 @@ Pi, Claude Code and Codex workers use the same [reviewer tool history](review-wo
 as primary sessions. An earlier failure stays inspectable after a correction,
 without sending the whole log to every reviewer. A native child’s observations
 are separate from the parent’s assignment and the result returned to it.
-If a worker buffers a write while confirming the child or turn, InPlace cannot
+For an independently running native child or a buffered start, InPlace cannot
 use the file's state at delivery to prove the write changed nothing. A known
 write without that proof still requires review after a pass.
+Codex workers follow agents launched by the root or by an already attributed
+agent. A resumed worker can follow a previously confirmed child when addressed
+again in that session. If the worker cannot prove the relationship (for example
+after a restart), the reviewer sees a coverage gap, not a guessed attribution.
 Collaboration, image and sleep calls do not count as writes or trigger review
 on their own. A missing outcome means “not reported”, not success.
 

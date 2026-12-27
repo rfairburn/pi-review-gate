@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import * as capture from "../src/capture";
+import { CodexExecutorAdapter } from "../src/execution/adapters/codex-cli";
 import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import { normalizeConfig, resolvedExecutorPool } from "../src/config";
 import { readReviewerEvidence } from "./reviewer-evidence";
@@ -216,6 +217,59 @@ for (const mode of ["tool", "fallback"] as const) {
     }
   });
 }
+
+test("InPlace re-reviews a reused Codex child write across resumed worker turns", async t => {
+  const f = await fixture(t, "tool");
+  const server = join(f.input.artifactDir, "child.cjs");
+  // Each turn gets a new app-server process and adapter. Only the actual
+  // session returned by the preceding run carries the child's launch proof.
+  await mkdir(f.input.artifactDir, { recursive: true });
+  await writeFile(server, `
+    const fs = require("node:fs");
+    const root = "root-thread", child = "known-child";
+    const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
+    require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+      const { id, method, params } = JSON.parse(line);
+      if (!id) return;
+      if (method === "initialize") return send({ id, result: { userAgent: "fixture" } });
+      if (method === "thread/start" || method === "thread/resume") {
+        return send({ id, result: { thread: { id: root } } });
+      }
+      if (method !== "turn/start") throw Error(method);
+      const n = +process.argv[2], turnId = "turn-" + n;
+      const emit = (threadId, item) => send({ method: "item/completed", params: { threadId, turnId, item } });
+      send({ id, result: { turn: { id: turnId } } });
+      if (n === 2) emit("unknown", { type: "fileChange", id: "not-ours", status: "completed",
+        changes: [{ path: "UNRELATED", kind: { type: "add" }, diff: "foreign payload" }] });
+      if (n < 3) {
+        emit(root, { type: "collabAgentToolCall", id: "assignment-" + n, status: "completed",
+          tool: n === 1 ? "spawnAgent" : "resumeAgent", senderThreadId: root, receiverThreadIds: [child] });
+        const owner = n === 1 ? root : child;
+        const edit = { type: "fileChange", id: "edit-" + n,
+          changes: [{ path: "SCRIPT", kind: { type: "update" }, diff: "+version " + n }] };
+        send({ method: "item/started", params: { threadId: owner, turnId, item: { ...edit, status: "inProgress" } } });
+        fs.writeFileSync("SCRIPT", "version " + n);
+        emit(owner, { ...edit, status: "completed" });
+      }
+      emit(root, { type: "agentMessage", text: "turn " + n });
+      send({ method: "turn/completed", params: { threadId: root, turn: { id: turnId, status: "completed" } } });
+    });
+  `);
+  let turns = 0;
+  const result = await runInplaceLifecycle({ ...f.input, adapterFactory: () => new CodexExecutorAdapter({
+    id: "codex", adapter: "codex-cli", command: process.execPath, args: [server, String(++turns)], model: "fixture", timeoutMs: 10_000,
+  }) });
+  assert.equal(result.status, "reviewed", result.error ?? result.status);
+  assert.equal(await readFile(join(f.workspaceRoot, "SCRIPT"), "utf8"), "version 2");
+  assert.equal(result.reviewCycles.length, 2);
+  const second = readReviewerEvidence(result.reviewCycles[1]!.reviewOutput.invocationDir!);
+  const child = second.events.filter(event => event.childAgentId === "known-child");
+  assert.deepEqual(child.map(event => event.phase), ["tool_call", "tool_result"]);
+  assert.match(child[1]!.detail!, /version 2/);
+  assert.match(second.toolObservabilityNotes.join(" "), /could not be attributed/);
+  assert.doesNotMatch(JSON.stringify(second.events), /UNRELATED|foreign payload|not-ours/);
+  assert.equal(turns, 3);
+});
 
 async function delayedClaudeChildWrite(t: TestContext, mode: "tool" | "snapshot") {
   const f = await fixture(t, mode);

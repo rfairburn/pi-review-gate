@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import { atomicWrite } from "./durable-write";
 import { createExecutorAdapter } from "./adapters/factory";
 import type { WorkerReviewEvidencePolicy } from "./review-evidence-policy";
-import { recordObservedToolEventEvidence, recordToolEventObservability, type EvidenceState } from "../evidence";
+import { recordObservedToolEventEvidence, recordToolEventObservability, recordToolScopeGap, type EvidenceState } from "../evidence";
 import { normalizeCandidate, researchWorkspaceChanges, type CandidateCommit } from "./wave-commits";
 import type { WorkerWorktree } from "./wave-worktrees";
 import type { WaveCaptureResult } from "./wave-repository";
@@ -875,6 +875,9 @@ async function runWithPoolFailover(input: {
           attention: true,
         }),
         onLiveControl: input.worker.onLiveControl,
+        onToolScopeGap: () => {
+          if (input.worker.evidence) recordToolScopeGap(input.worker.evidence, adapter!.kind);
+        },
         onToolObservation: input.worker.evidence
           ? (event) => { recordObservedToolEventEvidence({
             state: input.worker.evidence!,

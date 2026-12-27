@@ -582,6 +582,9 @@ function applyObservationDelta(saved: Record<string, any>, delta: NativeReviewOb
       } else {
         if (delta.exactGap) opening.exactGap = true;
         if (delta.ambiguousGap) opening.ambiguousGap = true;
+        // As in snapshot(), a restart ends the pending prompt before it can
+        // bind the gap to an interval. Carry the disclosure to the next cut.
+        if (delta.exactGap || delta.ambiguousGap) saved.gap = true;
       }
       return;
     }

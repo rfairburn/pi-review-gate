@@ -11056,7 +11056,7 @@ for (const backend of ["claude", "codex"] as const) {
       const store = liveStore;
       assert.ok(store);
       await store.drain();
-      const workspace = first.workspace;
+      const workspace = await fs.promises.realpath(first.workspace);
       const identity = store.identity;
       const scope = { agentDir: dirname(identity.sessionFile), sessionId };
       await first.dispose();

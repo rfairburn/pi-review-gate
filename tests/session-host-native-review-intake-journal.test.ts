@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { DEFAULT_CONFIG } from "../src/config";
 import { createState, beginAgentRun, setReviewWindowCheckpointBaseline, type ReviewWindow } from "../src/state";
 import {
   SessionStateIntegrityError,
@@ -261,6 +262,40 @@ async function verifyAppendGap(mode: "permission" | "short"): Promise<void> {
 test("#1260: a failed append blocks later deltas until the full current snapshot", async () => {
   await verifyAppendGap("permission");
   await verifyAppendGap("short");
+});
+
+test("#1260: opening gap deltas disclose the same loss as a full snapshot after restart", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-review-opening-gap-"));
+  try {
+    for (const turnId of ["turn", undefined]) {
+      const sessionId = turnId ? "exact" : "ambiguous";
+      const sessionFile = join(cwd, `${sessionId}.jsonl`);
+      await writeFile(sessionFile, "");
+      const identity = { sessionId, sessionFile, cwd };
+      const store = new SessionStateStore(identity, undefined, applyNativeReviewIntakeDeltas);
+      const state = createState();
+      beginAgentRun(state);
+      setReviewWindowCheckpointBaseline(state, { kind: "tool", cwd, capturedAt: "2026-01-01T00:00:00.000Z" });
+      const window = state.reviewWindow!;
+      const live = new NativeReviewObservations(cwd);
+      live.cut("UserPromptSubmit", "turn");
+      await store.save(state, EMPTY_EXECUTION, DEFAULT_CONFIG, makeIntake(0, live.snapshot(window)));
+      const delta = live.noteGap(window, turnId);
+      assert.ok(delta?.kind === "opening");
+      assert.equal(await store.saveNativeDelta(makeDelta(1, delta)), true);
+      await store.drain();
+
+      // Restart before openPrompt can bind this loss to an interval.
+      const recovered = await new SessionStateStore(identity, undefined, applyNativeReviewIntakeDeltas).restore(cwd);
+      assert.ok(recovered?.state.reviewWindow);
+      const restored = new NativeReviewObservations(cwd);
+      restored.restore(recovered.state.reviewWindow, (recovered.primaryIntake as TestIntake).observations);
+      assert.deepEqual(restored.snapshot(recovered.state.reviewWindow), live.snapshot(window), sessionId);
+      assert.equal(restored.cut("UserPromptSubmit", "next").gap, true, sessionId);
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
 });
 
 test("#1260: observation deltas reconstruct pending evidence without mutating their base", () => {

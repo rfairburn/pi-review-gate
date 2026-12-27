@@ -1038,9 +1038,27 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
         // Both versions reach the owner; a continuation here would drop the second one.
         assert.equal(landed.tasks[0]!.state, "conflicted");
         assert.match(await readFile(join(root, "base.txt"), "utf8"), /<<<<<<< current workspace\nfirst\n[\s\S]*=======\nsecond\n>>>>>>>/);
-        await writeFile(join(root, "base.txt"), "second\n");
-        assert.equal((await second.markClean()).cleared, true);
-        assert.equal(second.inspect(executionId).tasks[0]!.state, "landed");
+        // Another follow-up starts before the conflict is cleared, edits, and is lost with its host.
+        const gated = second.associations();
+        await second.detach();
+        const group = (await readGroup(groupRoot)).group;
+        group.tasks[0]!.state = "running";
+        await writeGroupSnapshot(groupRoot, serializeGroupSnapshot(group, new Map()));
+        const retained = join(saved.waveRoot!, "workers", saved.taskId);
+        await writeFile(join(retained, "base.txt"), "third\n");
+        const third = owner();
+        await third.restore(gated);
+        const before = messages.length;
+        await third.deliverRestoreNotices();
+        assert.equal(messages.length, before + 1);
+        const notice = messages.at(-1)!;
+        assert.match(notice.content, /copy any newer edits you need from .* Then resolve the conflict markers, verify the workspace and call SubtasksMarkClean/);
+        assert.ok(notice.content.includes(JSON.stringify(retained).slice(1, -1)), "the notice names the folder");
+        assertOnlyCheckedStep(notice);
+        await writeFile(join(root, "base.txt"), await readFile(join(retained, "base.txt"), "utf8"));
+        assert.equal((await third.markClean()).cleared, true);
+        assert.equal(third.inspect(executionId).tasks[0]!.state, "landed", "clearing the conflict settles the task, so its folder may go");
+        assert.equal(await readFile(join(root, "base.txt"), "utf8"), "third\n");
         return;
       }
       assert.equal(landed.tasks[0]!.state, "landed");

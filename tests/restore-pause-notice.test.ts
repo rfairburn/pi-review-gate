@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { activate } from "../src/index";
+import { restorePauseNotice } from "../src/execution/subtask-notifications";
 import { BackgroundExecutionController, type BackgroundExecutionGroup } from "../src/execution/background-controller";
 import { GROUP_VERSION, readGroup, serializeGroupSnapshot, writeGroupSnapshot } from "../src/execution/background-group-store";
 import { newTask, transitionTaskState, type BackgroundTaskKind, type BackgroundTaskRecord } from "../src/execution/task-state";
@@ -69,7 +70,7 @@ function owner(t: TestContext, workspace: string) {
 const savedNotice = async (group: BackgroundExecutionGroup): Promise<string | undefined> =>
   (await readGroup(group.root)).group.tasks[0]!.restorePauseNotice?.message;
 
-const cases: { name: string; kind: BackgroundTaskKind; task: () => BackgroundTaskRecord; expected: RegExp[]; absent?: RegExp }[] = [
+const cases: { name: string; kind: BackgroundTaskKind; task: () => BackgroundTaskRecord; expected: RegExp[]; absent?: RegExp; gated?: boolean }[] = [
   {
     name: "an accepted checkpoint", kind: "execute", task: () => taskIn("stopped_for_application_exit", accept),
     expected: [/its accepted checkpoint has not landed/, /SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge/],
@@ -102,13 +103,25 @@ const cases: { name: string; kind: BackgroundTaskKind; task: () => BackgroundTas
     expected: [/saved recovery state could not be verified/, /SubtasksContinue, which verifies recovery again/, /Problem: Recovery task has no durable wave ownership anchor/],
     absent: /SubtasksForceMerge/,
   },
+  {
+    name: "a follow-up lost while an earlier conflict was unresolved", kind: "execute", gated: true,
+    task: () => taskIn("running", (task) => { task.waveRoot = join(tmpdir(), "wave-not-present"); }),
+    expected: [/still has unresolved conflicts\. First use SubtasksInspect .* and copy any newer edits you need from .*workers.*: clearing the conflict marks this task landed/, /Then resolve the conflict markers, verify the workspace and call SubtasksMarkClean/],
+    absent: /SubtasksContinue|SubtasksForceMerge/,
+  },
 ];
 
-for (const { name, kind, task: makeTask, expected, absent } of cases) {
+for (const { name, kind, task: makeTask, expected, absent, gated } of cases) {
   test(`restore reports ${name} once, with its reason and next step`, async (t) => {
     const workspace = await workspaceFor(t);
     const task = makeTask();
     const { group, associations } = await saveGroup(t, workspace, kind, task);
+    if (gated) {
+      associations.conflictGates = [{
+        executionId: group.executionId, taskId: task.taskId, sourceRoot: workspace, paths: ["base.txt"],
+        activatedAt: "2026-01-01T00:00:00.000Z", manifestPath: join(workspace, "conflict-manifest.json"), reason: "conflict",
+      }];
+    }
     const first = owner(t, workspace);
     await first.controller.restore(associations);
     assert.equal(first.controller.inspect(group.executionId).tasks[0]!.state, "paused_recoverable");
@@ -132,6 +145,13 @@ for (const { name, kind, task: makeTask, expected, absent } of cases) {
     assert.deepEqual(second.messages, [], "a task that is still paused is not reported again");
   });
 }
+
+test("an accepted follow-up that has not landed is never sent to Continue, even with damaged records", () => {
+  const task = taskIn("queued", (queued) => { accept(queued); queued.pendingContinuation = { instructions: "More", instructionId: "more-2" }; });
+  const { message, step } = restorePauseNotice({ kind: "execute" }, task, { kind: "stopped", route: "accepted_after_landing", unverified: "task.json is not valid JSON" });
+  assert.match(message, /fix the problem below, then use SubtasksForceMerge, not SubtasksContinue, to land the accepted checkpoint .* Then repeat the queued follow-up\. Problem: task\.json is not valid JSON$/);
+  assert.match(step, /^Use SubtasksInspect and fix the problem/);
+});
 
 test("restore reports nothing for a task that was already paused or is queued again", async (t) => {
   const workspace = await workspaceFor(t);

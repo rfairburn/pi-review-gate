@@ -648,7 +648,7 @@ export function buildWakeFailureDiagnostic(input: WakeFailureDiagnosticInput): W
   const captureRejection = rejected ? boundedCaptureRejection(rejected) : undefined;
   const suggestedActions = rejected
     ? captureRejectionRecoveryActions(rejected)
-    : recoveryStep !== undefined && !conflictGate
+    : recoveryStep !== undefined
       ? [recoveryStep]
       : workerRecoveryActions(group, task, live, conflictManifestPath);
   // Recovery handles are serialized first so any final JSON truncation hits
@@ -719,7 +719,8 @@ function acceptedResultIsCurrent(task: BackgroundTaskRecord): boolean {
 
 /**
  * #1337: why a restore paused a task, and what its owner can do next. `route`
- * is the recovery its saved operation was found to accept. The variable detail
+ * is the recovery its saved operation was found to accept, or `conflict` while
+ * a landing conflict of this task is still unresolved. The variable detail
  * comes last, so bounding the notice never cuts the step.
  */
 export function restorePauseNotice(
@@ -727,7 +728,7 @@ export function restorePauseNotice(
   task: BackgroundTaskRecord,
   cause: {
     kind: "stopped" | "lost" | "adopted";
-    route?: RestoreRecoveryRoute;
+    route?: RestoreRecoveryRoute | "conflict";
     inPlaceContinuation?: boolean;
     unverified?: string;
   },
@@ -750,7 +751,12 @@ export function restorePauseNotice(
     ? " Repeat the interrupted follow-up in its instructions." : "";
   const retained = join(task.waveRoot ?? "", "workers", task.taskId);
   let step: string;
-  if (cause.route === "live_writer") {
+  if (cause.route === "conflict") {
+    // Clearing the conflict marks the task landed, so cleanup may then remove
+    // the worker folder with any edits newer than the conflict.
+    const copy = task.waveRoot !== undefined ? ` and copy any newer edits you need from ${retained}` : "";
+    step = `an earlier landing of this task still has unresolved conflicts. First use SubtasksInspect to confirm that no worker is still writing${copy}: clearing the conflict marks this task landed, and its files may then be removed. Then resolve the conflict markers, verify the workspace and call SubtasksMarkClean. Start a replacement with SubtasksAdd for anything left.`;
+  } else if (cause.route === "live_writer") {
     // It may still change the saved state, so no later command is certain to be
     // accepted. Its files stay in the same folder either way.
     step = `a worker may still be writing. Wait until SubtasksInspect shows that it has stopped, then use SubtasksForceMerge, not SubtasksContinue, to salvage its files unreviewed. If that is refused, copy what you need from ${retained}. Start a replacement with SubtasksAdd for anything left.`;
@@ -768,8 +774,10 @@ export function restorePauseNotice(
       : "this task saved nothing that can be resumed, so start a replacement with SubtasksAdd if you still need it.";
   } else if (cause.route === "in_place") {
     step = `no saved checkpoint can be used, but the worker's files remain. Use SubtasksInspect to review them, then SubtasksContinue with inPlace: true to resume there, or SubtasksForceMerge to salvage them unreviewed.${followUp}`;
-  } else if (accepted && cause.unverified === undefined) {
-    step = "use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again."
+  } else if (accepted && (cause.unverified === undefined || cause.route === "accepted_after_landing")) {
+    step = (cause.unverified === undefined
+      ? "use SubtasksInspect to check the accepted checkpoint, then SubtasksForceMerge to land it without running the worker again."
+      : "use SubtasksInspect and fix the problem below, then use SubtasksForceMerge, not SubtasksContinue, to land the accepted checkpoint without running the worker again.")
       + (task.pendingContinuation !== undefined ? " Then repeat the queued follow-up." : "");
   } else if (cause.route === "salvage") {
     step = "the worker cannot be resumed safely, but its files remain. Use SubtasksInspect to review them, then SubtasksForceMerge to salvage them unreviewed, or start a replacement with SubtasksAdd.";

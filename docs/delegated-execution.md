@@ -1310,12 +1310,14 @@ shutdown does not send a cancellation wake.
 When a restore pauses a task as `paused_recoverable`, the orchestrator receives
 one failure notification with the reason and the next step for that task. For
 example, a task whose accepted checkpoint has not landed says to inspect it and
-use `SubtasksForceMerge`. If a crash interrupted a worker's first turn, it
-says whether the worker can continue, its files can only be salvaged with
-`SubtasksForceMerge`, or it must be replaced. The notification is sent once the
-session can receive it and its subtask tools are ready. If the session closes
-first, the next restore sends it. Later restores of the paused task do not repeat
-it, and a task that restore queues again sends nothing.
+use `SubtasksForceMerge`. If a crash interrupted a worker's first turn, it says
+whether the worker can continue, its files can only be salvaged with
+`SubtasksForceMerge`, or it must be replaced. If the task still has an
+unresolved conflict, it says to copy newer edits out before clearing that
+conflict. The notification is sent once the session can receive it and its
+subtask tools are ready. If the session closes first, the next restore sends it.
+Later restores of the paused task do not repeat it, and a task that restore
+queues again sends nothing.
 
 An attention notice also wakes the orchestrator in both modes. It reports a
 task that is still running but cannot settle for a verified reason. Today, the

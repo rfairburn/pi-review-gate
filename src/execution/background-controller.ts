@@ -2846,7 +2846,7 @@ export class BackgroundExecutionController {
           // one notice. The group save below records that together with the pause.
           if (task.state === "paused_recoverable" && savedState !== "paused_recoverable") {
             task.restorePauseNotice = restorePauseNotice(group, task, {
-              route: gatedTaskIds.has(task.taskId) ? undefined : await this.restoredTaskRoute(group, task),
+              route: gatedTaskIds.has(task.taskId) ? "conflict" : await this.restoredTaskRoute(group, task),
               kind: savedState === "stopped_for_application_exit" || savedState === "queued" ? "stopped" : "lost",
               inPlaceContinuation: hasQueuedInPlaceContinuation(task),
               ...(task.restoreRecoveryUnverified === true

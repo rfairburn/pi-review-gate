@@ -1069,7 +1069,7 @@ jobs:
       # every kill() call, so a Windows run can never claim a POSIX
       # SIGTERM/SIGKILL sequence it did not send; those POSIX sequences stay
       # asserted by the Linux full suite. The filter selects exactly the
-      # nineteen titles declared for this file in
+      # twenty titles declared for this file in
       # .github/windows-test-coverage.json; the rest of the file stays
       # in the Linux full suite. The scratch wrapper owns the run's temporary
       # roots.
@@ -1086,6 +1086,7 @@ jobs:
           --test-name-pattern="^a native PTY read error is contained to its owner until that child confirms exit$"
           --test-name-pattern="^a hosted Pi row still fails and stops its owned child on a genuine protocol PTY write error$"
           --test-name-pattern="^an unresolved stop closes the raw Pi input seam for both write sources while ownership stays retained$"
+          --test-name-pattern="^every viewer write is fenced on the manager.s current facts and refuses before any byte$"
           --test-name-pattern="^a throwing resume after successful pause fails only its owner and retains admission until exit$"
           --test-name-pattern="^a throwing pause is a fatal owned PTY I/O error$"
           --test-name-pattern="^resize updates hidden and visible live children while containing per-instance failures$"

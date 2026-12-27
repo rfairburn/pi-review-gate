@@ -220,6 +220,11 @@ provenance-labelled claims/context. Absence of observations is not proof of
 clean work or no effects. A checkpoint failure alone never starts a review or
 restarts a review-response loop.
 
+When Continue recovers an interrupted worker turn, the reviewer sees a note
+that observations from that turn may be missing. Earlier saved observations
+remain available. Retained edits alone do not identify who made them. An
+interruption during review of an already completed turn does not add this note.
+
 The following remain governed by their ordinary fail-closed rules, not fallback:
 
 - proven cancellation, active or unverified writers, and reviewer execution errors;

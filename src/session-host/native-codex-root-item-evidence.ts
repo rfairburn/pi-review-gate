@@ -460,7 +460,7 @@ function toolInputOf(payload: NativeCodexTuiRelayRootItemPayload): Record<string
     case "commandExecution":
       return payload.command === null ? undefined : { command: payload.command };
     case "fileChange":
-      return payload.changes.length === 0 ? undefined : { files: payload.changes.map((change) => change.path) };
+      return payload.changes.length === 0 ? undefined : { files: payload.changes.map(change => typeof change === "string" ? change : change.path) };
     case "mcpToolCall":
     case "dynamicToolCall": {
       const args = payload.arguments;
@@ -1634,8 +1634,9 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       // with explicit per-file omissions. The relay has already bounded and
       // clipped each diff once; if the call is incomplete even without diffs,
       // keep the diffs it has.
-      if (isResult && projection?.incomplete && payload.itemType === "fileChange" && payload.changes.some(({ diff }) => diff !== undefined)) {
-        const bare = projectResult({ status: payload.status, changes: payload.changes.map(({ path, kind }) => nativeCodexFileChangeResult({ path, kind }, true)) });
+      if (isResult && projection?.incomplete && payload.itemType === "fileChange" && payload.changes.some(change => typeof change !== "string" && change.diff !== undefined)) {
+        const bare = projectResult({ status: payload.status, changes: payload.changes.map(change =>
+          typeof change === "string" ? change : nativeCodexFileChangeResult({ path: change.path, kind: change.kind }, true)) });
         if (bare?.incomplete === false) projection = bare;
       }
     } catch {

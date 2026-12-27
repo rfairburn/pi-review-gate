@@ -3233,6 +3233,23 @@ test("#1260 real relay: oversized hosted file edits keep both diagnostic ends an
   };
   try {
     await bindRoot(tui, h);
+    const wide = await run("wide-file-change", Array.from({ length: 150 }, (_, index) => ({
+      path: `path-${index + 1}.txt`, kind: update, diff: `+edit-${index + 1}`,
+    })));
+    for (const edge of [wide.call, wide.result]) {
+      assert.equal(edge.incomplete, true);
+      const event = (edge.call ?? edge.result)!;
+      const detail = event.detail ?? "";
+      assert.match(detail, /path-1\.txt/);
+      assert.match(detail, /path-150\.txt/);
+      assert.equal(detail.match(/truncated: entries/g)?.length, 1);
+      assert.match(detail, /entries 10-141 of 150 omitted/);
+      assert.doesNotMatch(detail, /path-64\.txt/);
+      assert.ok(event.candidatePaths.every(path => /^path-\d+\.txt$/.test(path)));
+    }
+    assert.ok(isReviewableToolObservation(wide.call.call!));
+    assert.match(wide.result.result!.detail!, /\+edit-150/);
+
     const head = "FILE-HEAD-1260";
     const ending = "FILE-ENDING-DIAGNOSTIC-1260";
     const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";

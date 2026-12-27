@@ -1627,8 +1627,9 @@ export type NativeCodexTuiRelayRootItemPayload =
       readonly action: NativeCodexTuiRelayWebSearchAction | null;
     };
 
-/** One file of a completed or proposed file change. */
-export interface NativeCodexTuiRelayFileChange {
+/** One file of a completed or proposed file change, or an explicit omitted
+ * range. A range has no path or diff and is never a filesystem identity. */
+export type NativeCodexTuiRelayFileChange = string | {
   readonly path: string;
   readonly kind: string | null;
   /**
@@ -1639,7 +1640,7 @@ export interface NativeCodexTuiRelayFileChange {
    * item budget requires it.
    */
   readonly diff?: string;
-}
+};
 
 function fileChangeField(kind: string | null): "diff" | "newContent" | "oldContent" | undefined {
   return kind === "update" ? "diff" : kind === "add" ? "newContent" : kind === "delete" ? "oldContent" : undefined;
@@ -1651,9 +1652,11 @@ function fileChangeField(kind: string | null): "diff" | "newContent" | "oldConte
  * check; no second diff representation is retained.
  */
 export function nativeCodexFileChangeResult(
-  { path, kind, diff }: NativeCodexTuiRelayFileChange,
+  change: NativeCodexTuiRelayFileChange,
   applied: boolean,
-): Record<string, unknown> {
+): Record<string, unknown> | string {
+  if (typeof change === "string") return change;
+  const { path, kind, diff } = change;
   const field = fileChangeField(kind);
   if (diff === undefined || field === undefined) {
     return { path, kind, diffOmitted: OMITTED_DIFF_EVIDENCE };
@@ -2215,10 +2218,18 @@ function readRootItemPayload(
     const changes: NativeCodexTuiRelayFileChange[] = [];
     if (Array.isArray(rawItem.changes)) {
       const entries = rawItem.changes as readonly unknown[];
-      if (entries.length > NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS) reader.truncated = true;
-      const retainedEntries = entries.slice(0, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS);
+      // Let the shared projector handle complete lists. When the relay
+      // itself has to omit entries, fit both ends and one original-range
+      // marker inside the projector's 20 slots so it cannot recount them.
+      const limit = entries.length > NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS ? 18 : NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS;
       const readable: NativeCodexTuiRelayFileChange[] = [];
-      for (const entry of retainedEntries) {
+      for (const position of retainedPositions(entries.length, limit)) {
+        if (typeof position === "string") {
+          reader.truncated = true;
+          readable.push(position);
+          continue;
+        }
+        const entry = entries[position];
         if (!isRecord(entry)) {
           reader.malformed += 1;
           reader.truncated = true;
@@ -2248,7 +2259,7 @@ function readRootItemPayload(
       }
       if (phase === "completed") {
         const render = (limit: number): NativeCodexTuiRelayFileChange[] => readable.map((change) => {
-          if (change.diff === undefined) return change;
+          if (typeof change === "string" || change.diff === undefined) return change;
           return {
             ...change,
             diff: change.diff.length <= limit ? change.diff : clipMiddle(change.diff, limit),
@@ -2277,7 +2288,7 @@ function readRootItemPayload(
         if (!fits(bounded)) {
           // If even the smallest markers cannot fit, preserve paths and kinds
           // with explicit omissions rather than exceeding the item bound.
-          bounded = readable.map(({ path, kind }) => ({ path, kind }));
+          bounded = readable.map(change => typeof change === "string" ? change : { path: change.path, kind: change.kind });
         }
         changes.push(...bounded);
       } else {

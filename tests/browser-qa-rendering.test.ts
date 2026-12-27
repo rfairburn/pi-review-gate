@@ -43,8 +43,12 @@ for (const kind of ["dedicated", "shared"] as const) {
       }
       assert.equal(forbiddenDials, 0);
     } finally {
-      await manager.shutdown(); origin.closeAllConnections();
-      await new Promise<void>(resolve => origin.close(() => resolve()));
+      try {
+        await manager.shutdown();
+      } finally {
+        origin.closeAllConnections();
+        await new Promise<void>(resolve => origin.close(() => resolve()));
+      }
     }
   });
 }
@@ -194,9 +198,12 @@ test("real QA renders network pixels/font/media, workers, SSE beyond 32MiB, and 
     await manager.close(opened.session);
     assert.equal(manager.activeSessionCount(), 0);
   } finally {
-    await manager.shutdown();
-    for (const response of streams) response.destroy();
-    origin.closeAllConnections();
-    await new Promise<void>(resolve => origin.close(() => resolve()));
+    try {
+      await manager.shutdown();
+    } finally {
+      for (const response of streams) response.destroy();
+      origin.closeAllConnections();
+      await new Promise<void>(resolve => origin.close(() => resolve()));
+    }
   }
 });

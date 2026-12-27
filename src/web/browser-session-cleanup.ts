@@ -15,7 +15,7 @@ import type {
   Request,
 } from "playwright";
 import { chromiumEgressArgs } from "./browser";
-import { browserCleanupDeadline, ownedBrowserQuiescent } from "./browser-owned-process";
+import { browserCleanupDeadline, OWNED_BROWSER_CLOSE_MS, ownedBrowserQuiescent } from "./browser-owned-process";
 import { boundedCleanup } from "./browser-operations.js";
 import type { EgressBroker, EgressSummary } from "./egress-broker";
 import { interactiveRouteDecision } from "./browser-url-policy.js";
@@ -179,7 +179,7 @@ export async function cleanupPartial(
     boundedCleanup(browser?.close() ?? Promise.resolve(), browserCleanupDeadline(browser, deadlineMs), "partial browser process close"),
     boundedCleanup(broker.close(), deadlineMs, "partial egress broker close"),
     boundedCleanup(lateContextCleanup ?? Promise.resolve(), deadlineMs, "late browser context containment"),
-    boundedCleanup(lateBrowserCleanup ?? Promise.resolve(), Math.max(deadlineMs, 10_100), "late browser process containment"),
+    boundedCleanup(lateBrowserCleanup ?? Promise.resolve(), Math.max(deadlineMs, OWNED_BROWSER_CLOSE_MS), "late browser process containment"),
   ]);
   const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
   if (browser && !ownedBrowserQuiescent(browser)) failures.push({ status: "rejected", reason: new Error("partial browser process disappearance is unconfirmed") });

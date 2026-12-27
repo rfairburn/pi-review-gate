@@ -6,7 +6,7 @@ import net, { type AddressInfo } from "node:net";
 import test from "node:test";
 import { chromium, type Browser } from "playwright";
 import { renderWithChromium } from "../src/web/browser";
-import { BrowserOwnershipError, installOwnedBrowserClose, ownedBrowserQuiescent, prepareOwnedBrowser } from "../src/web/browser-owned-process";
+import { BROWSER_GRACEFUL_CLOSE_MS, BrowserOwnershipError, installOwnedBrowserClose, OWNED_BROWSER_CLOSE_MS, ownedBrowserQuiescent, prepareOwnedBrowser } from "../src/web/browser-owned-process";
 import {
   describeWindowsProcessTreeObservation,
   observeWindowsProcessTree,
@@ -50,6 +50,23 @@ test("a failed owned force operation reports unconfirmed closure and retains the
     assert.equal(ownedBrowserQuiescent(browser), false);
     process.kill(processOwner.process.pid, 0);
   } finally { await kill(); await close(); }
+});
+
+test("a forced Chromium stop that needs over five seconds is still confirmed", { timeout: 60_000 }, async () => {
+  const browser = await chromium.launch();
+  const local = browser as unknown as { _connection: { toImpl(value: unknown): any } };
+  const processOwner = local._connection.toImpl(browser).options.browserProcess;
+  const kill = processOwner.kill.bind(processOwner);
+  try {
+    browser.close = () => new Promise(() => {});
+    processOwner.kill = async () => {
+      await new Promise(resolve => setTimeout(resolve, 5_500));
+      await kill();
+    };
+    installOwnedBrowserClose(browser);
+    await browser.close();
+    assert.equal(ownedBrowserQuiescent(browser), true);
+  } finally { await kill(); }
 });
 
 /** One OS process this fixture owns, with the identity that survives a reused PID. */
@@ -151,7 +168,7 @@ async function settlesWithin(step: () => Promise<unknown>, ms: number): Promise<
   } finally { clearTimeout(timer); }
 }
 
-test("real local Chromium hung graceful close forces owned process tree after five seconds with owner alive", { timeout: 20000 }, async (t) => {
+test("real local Chromium hung graceful close forces owned process tree after five seconds with owner alive", { timeout: 45_000 }, async (t) => {
   const owner = process.pid;
   const browser = await chromium.launch();
   const local = browser as unknown as { _connection: { toImpl(value: unknown): any } };
@@ -177,7 +194,7 @@ test("real local Chromium hung graceful close forces owned process tree after fi
     const start = Date.now();
     await browser.close();
     const elapsed = Date.now() - start;
-    assert.ok(elapsed >= 4900 && elapsed < 10100, `elapsed=${elapsed}ms`);
+    assert.ok(elapsed >= BROWSER_GRACEFUL_CLOSE_MS - 100 && elapsed < OWNED_BROWSER_CLOSE_MS, `elapsed=${elapsed}ms`);
     assert.equal(ownedBrowserQuiescent(browser), true);
     const deadline = Date.now() + 3000;
     let proven = false;

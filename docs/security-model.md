@@ -1062,7 +1062,7 @@ finite action deadlines but no elapsed browser-lifetime limit. Close, expiry,
 shutdown and genuine security refusals still drain owned resources. Fresh
 connections revalidate DNS; actions are never replayed automatically. Local
 Chromium gets five seconds for graceful teardown before verified-owned forced
-termination, followed by up to five seconds of verification. The pinned local
+termination, followed by up to fifteen seconds of verification. The pinned local
 Playwright ownership bridge preserves isolated selectors and fails closed if
 unsupported; no arbitrary PID kill is permitted. For `BrowserExtract`, a budget
 that destroys an in-flight transfer is nonfatal only when the main document

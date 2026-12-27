@@ -1,0 +1,1 @@
+- The interactive browser no longer stops working until Pi restarts when Chromium takes more than five seconds to end after a forced stop, which can happen on a busy computer. It now allows 15 seconds and still fails if Chromium has not ended by then.

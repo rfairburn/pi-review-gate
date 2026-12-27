@@ -401,6 +401,7 @@
       "reason": "A real Chromium tree must disappear after the owned force-close path while the test owner remains alive.",
       "nativeCases": [
         "real local Chromium hung graceful close forces owned process tree after five seconds with owner alive",
+        "a forced Chromium stop that needs over five seconds is still confirmed",
         "a recorded descendant whose intermediate parent exited first is still verified, and a failed probe proves nothing"
       ],
       "invocations": [{

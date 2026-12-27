@@ -7,6 +7,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import { canonicalStableJson } from "../canonical-json";
+import { retryRefusedReplace } from "../replace-file";
 import type { ExecutionAssociationsSnapshot, PersistedConflictGate } from "../session-state";
 import type { ReattachmentBundle } from "../execution/operation-record";
 import { isNativeConversationId } from "./native-conversation";
@@ -370,16 +371,20 @@ async function writeSerialized(
     const stagingVersion = await checkedStaging(temporary, staged, body);
     const targetVersion = await checkedTarget(path, existing);
     await hooks.afterCommitReads?.(temporary);
-    // No await from here to the rename: the entries the byte comparisons
-    // examined must still be exactly what both paths name right now.
-    if (stagingVersion === undefined || targetVersion === undefined
-      || !inOriginalDirectories()
-      || !sameFileAtCommit(temporary, stagingVersion)
-      || !sameFileAtCommit(path, targetVersion)) {
+    // No await between these checks and the rename, on any attempt: the entries
+    // the byte comparisons examined must still be exactly what both paths name.
+    const committed = await retryRefusedReplace(() => {
+      if (stagingVersion === undefined || targetVersion === undefined
+        || !inOriginalDirectories()
+        || !sameFileAtCommit(temporary, stagingVersion)
+        || !sameFileAtCommit(path, targetVersion)) return false;
+      renameSync(temporary, path);
+      return true;
+    });
+    if (!committed) {
       removeOwnStaging();
       return { status: "refused", reason: "unsafe-path" };
     }
-    renameSync(temporary, path);
   } catch {
     if (file !== undefined) await closeStaging(file).catch(() => undefined);
     removeOwnStaging();

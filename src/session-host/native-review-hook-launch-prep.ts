@@ -62,6 +62,7 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, lstatSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { retryRefusedReplace } from "../replace-file";
 import type { NativeArgPositionScan } from "./native-cli-launch";
 import {
   rejectAndStripInheritedHostCapabilities,
@@ -594,11 +595,11 @@ const STABLE_SHIM_LEASE: NativeReviewHookArtifactLease = Object.freeze({
  * marker is the only per-launch value, and it travels in the backend child's
  * environment, never in the hook definition Codex hashes for trust.
  */
-function prepareCodexReviewHook(
+async function prepareCodexReviewHook(
   input: NativeReviewHookLaunchPreparationInput,
   entrypoints: NativeReviewHookEntrypoints,
   environment: Readonly<Record<string, string>>,
-): NativeReviewHookLaunchOutcome {
+): Promise<NativeReviewHookLaunchOutcome> {
   const { backend, platform } = input;
   const directory = input.codexHookDirectory;
   if (typeof directory !== "string" || directory.length === 0 || !isAbsolute(directory)
@@ -610,7 +611,8 @@ function prepareCodexReviewHook(
   const args = codexReviewHookConfigArgs(shimPath, platform, input.windowsCommandQuoter);
   if (contents === null || args === null) return unavailable(backend, "hook-entry-unavailable");
   try {
-    writeStableShim(directory, shimPath, contents, platform);
+    // Every attempt looks again first: another launch may have written the same shim.
+    await retryRefusedReplace(() => writeStableShim(directory, shimPath, contents, platform));
   } catch {
     return unavailable(backend, "artifact-staging-failed");
   }

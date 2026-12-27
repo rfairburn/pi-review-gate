@@ -296,6 +296,7 @@ import {
 } from "./session-backend";
 import { loadConfig, type ReviewGateConfig } from "../config";
 import { createDestinationHostKeyOccupancy } from "../host-keybindings";
+import { REPLACE_ATTEMPTS, REPLACE_RETRY_MS, isRefusedReplace } from "../replace-file";
 import { managedConfigOverrideWarning, resolveManagedConfigOverride, type ManagedConfigOverrideRelativeResolution } from "./startup-config-override";
 import {
   HostClipboardDiagnosticCollector,
@@ -2097,6 +2098,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let rosterPruneGeneration = 0;
   let lastPrunedSlotMembership: string | undefined;
   let rosterSaveFailureNoted = false;
+  /** The newest roster Windows refused to save, tried again on a timer. */
+  let refusedRosterSave: { readonly roster: StoredRoster; readonly serialized: string; attempts: number } | undefined;
+  /** The newest save of each settings pane; a later one replaces a waiting retry. */
+  const settingsSaves = new Map<string, number>();
   /** What the last roster save left out at the size limits (#1292); undefined when everything fits. */
   let rosterOmissions: RosterOmissions | undefined;
   /** Since when each paired host's CURRENT run has been continuously current here (#1292). */
@@ -4792,22 +4797,63 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const serialized = JSON.stringify(projection);
     // The durable document already holds exactly this state.
     if (serialized === lastPersistedRoster) {
+      refusedRosterSave = undefined;
       // A removed slot that the size limits had left out changes no document (#1292).
       // Without an earlier prune, no read or commit has authorized one yet.
       if (lastPrunedSlotMembership !== undefined) pruneCommittedRosterAssociations();
       return "unchanged";
     }
-    if (!handle.persist(projection)) {
-      if (!rosterSaveFailureNoted && sidebar) {
-        rosterSaveFailureNoted = true;
-        sidebar.showError(ROSTER_SAVE_FAILURE_MESSAGE);
-        scheduleRedraw();
-      }
-      return "failed";
+    return saveRoster(handle, { roster: projection, serialized, attempts: 0 }) ? "persisted" : "failed";
+  }
+
+  /**
+   * One attempt to save `save`, which replaces any older roster still waiting.
+   * A refusal because another process has the file open is tried again shortly,
+   * without blocking the interface, and is reported only when it lasts.
+   */
+  function saveRoster(handle: HostStateHandle, save: NonNullable<typeof refusedRosterSave>): boolean {
+    refusedRosterSave = undefined;
+    if (handle.persist(save.roster)) {
+      lastPersistedRoster = save.serialized;
+      pruneCommittedRosterAssociations();
+      return true;
     }
-    lastPersistedRoster = serialized;
-    pruneCommittedRosterAssociations();
-    return "persisted";
+    save.attempts += 1;
+    if (handle.saveRefused === true && save.attempts < REPLACE_ATTEMPTS) {
+      refusedRosterSave = save;
+      setTimeout(() => {
+        if (refusedRosterSave === save) saveRoster(handle, save);
+      }, REPLACE_RETRY_MS);
+    } else if (!rosterSaveFailureNoted && sidebar && !shutdownRequested) {
+      rosterSaveFailureNoted = true;
+      sidebar.showError(ROSTER_SAVE_FAILURE_MESSAGE);
+      scheduleRedraw();
+    }
+    return false;
+  }
+
+  /**
+   * Run one settings save, and run it again shortly while Windows refuses to
+   * replace a file another process has open. The pane stays pending meanwhile.
+   * Each attempt reads and checks the stored file afresh.
+   */
+  function saveSettings(pane: string, requestId: number, save: () => void, fail: (error: unknown) => void): void {
+    settingsSaves.set(pane, requestId);
+    const attempt = (attempts: number): void => {
+      try {
+        save();
+      } catch (error) {
+        if (attempts < REPLACE_ATTEMPTS && isRefusedReplace(error)) {
+          setTimeout(() => {
+            if (!shutdownRequested && settingsSaves.get(pane) === requestId) attempt(attempts + 1);
+          }, REPLACE_RETRY_MS);
+          return;
+        }
+        fail(error);
+      }
+      scheduleRedraw();
+    };
+    attempt(1);
   }
 
   /**
@@ -11250,19 +11296,19 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           scheduleRedraw();
           return;
         }
-        try {
-          dependencies.writeHostLoggingConfig(hostShortcutAgentDir, action.logging);
+        const agentDir = hostShortcutAgentDir;
+        saveSettings("logging", action.requestId, () => {
+          dependencies.writeHostLoggingConfig(agentDir, action.logging);
           configuredLogging = action.logging;
           const correcting = loggingWarning !== undefined;
           loggingWarning = undefined;
           applicationLog?.configure({ ...configuredLogging, ...logOverrides });
-          if (sidebar.completeLoggingSave(action.requestId, configuredLogging) && correcting && shortcutWarning) {
+          if (sidebar?.completeLoggingSave(action.requestId, configuredLogging) && correcting && shortcutWarning) {
             sidebar.openShortcutSettings(shortcutWarning);
           }
-        } catch {
-          sidebar.failLoggingSave(action.requestId, "Logging settings could not be saved; previous settings remain active");
-        }
-        scheduleRedraw();
+        }, () => {
+          sidebar?.failLoggingSave(action.requestId, "Logging settings could not be saved; previous settings remain active");
+        });
         return;
       }
       case "host-shortcuts-save": {
@@ -11272,12 +11318,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           scheduleRedraw();
           return;
         }
-        try {
+        const agentDir = hostShortcutAgentDir;
+        saveSettings("shortcuts", action.requestId, () => {
           const proposed = normalizeHostShortcutBindings(action.bindings);
           const effectiveToggle = legacyToggleOverride ? effectiveHostShortcuts.toggle : proposed.toggle;
           assertHostShortcutsDistinct(effectiveToggle, proposed.returnToMain);
           const saved = dependencies.writeHostShortcutConfig(
-            hostShortcutAgentDir,
+            agentDir,
             proposed,
             legacyToggleOverride ? effectiveToggle : undefined,
           );
@@ -11289,15 +11336,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           configuredHostShortcuts = saved;
           shortcutWarning = undefined;
           effectiveHostShortcuts = effective;
-          sidebar.completeHostShortcutSave(action.requestId, saved);
+          sidebar?.completeHostShortcutSave(action.requestId, saved);
           reconcileLayout(true);
-          scheduleRedraw();
-        } catch (error) {
-          sidebar.failHostShortcutSave(action.requestId, error instanceof Error
+        }, (error) => {
+          sidebar?.failHostShortcutSave(action.requestId, error instanceof Error
             ? error.message
             : "Host shortcut settings could not be saved; previous bindings remain active");
-          scheduleRedraw();
-        }
+        });
         return;
       }
       case "theme-save": {
@@ -11308,23 +11353,22 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           scheduleRedraw();
           return;
         }
-        try {
-          const saved = dependencies.writeAppearanceConfig(hostShortcutAgentDir, { theme: action.theme });
+        const agentDir = hostShortcutAgentDir;
+        saveSettings("theme", action.requestId, () => {
+          const saved = dependencies.writeAppearanceConfig(agentDir, { theme: action.theme });
           configuredAppearance = saved;
           appearanceNotice = undefined;
           // Persistence succeeded, so the new palette goes live immediately in
           // this host's own panes: no restart, and nothing is written to a
           // child, to a native Pi theme, or to Pi's configuration.
-          sidebar.completeThemeSave(action.requestId, saved.theme);
-          scheduleRedraw();
-        } catch (error) {
+          sidebar?.completeThemeSave(action.requestId, saved.theme);
+        }, (error) => {
           // A refused write keeps the previously saved appearance active and
           // leaves the existing settings file exactly as it was.
-          sidebar.failThemeSave(action.requestId, error instanceof Error
+          sidebar?.failThemeSave(action.requestId, error instanceof Error
             ? error.message
             : "Appearance settings could not be saved; the previous appearance remains active");
-          scheduleRedraw();
-        }
+        });
         return;
       }
       case "saved-open": {
@@ -11624,6 +11668,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // owned process still unconfirmed. Unknown or absent child state (every
       // query unavailable) keeps ownership held (fail closed) so a later host
       // refuses instead of racing children that may still be running.
+      // A roster save still waiting to be tried again finishes, within its bound,
+      // before another host can take ownership.
+      while (refusedRosterSave !== undefined) await new Promise((resolve) => setTimeout(resolve, REPLACE_RETRY_MS));
       if (applicationLog) {
         // The last observable boundary precedes the writer flush and ownership release.
         logApplicationEvent({ event: "host.stop", outcome: failed ? "failed" : "started",

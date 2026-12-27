@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import { canonicalStableJson } from "../canonical-json";
+import { retryRefusedReplace } from "../replace-file";
 import { isValidClaudeInboxHookToken, isValidClaudeInboxSocketPath } from "./native-claude-inbox-delivery";
 import { isNativeConversationId } from "./native-conversation";
 import type { PeerStatePermissionPolicy } from "./network/peer-state-permission-policy";
@@ -1362,9 +1363,9 @@ async function writeSerialized(
     trace.step = "commit-target-revalidation";
     const targetStamp = existing.status === "absent" ? null
       : await sameEntry(path, existing.value, win, trace, "commit-target-revalidation");
-    // No await from here to the rename: the entries the comparisons examined
-    // must still be exactly what every one of these paths names right now, and
-    // the staging entry must still be the inode this call created.
+    // No await between these checks and the rename, on any attempt: the entries
+    // the comparisons examined must still be exactly what every one of these
+    // paths names, and the staging entry must still be the inode this call created.
     // The same comparisons in the same short-circuit order; the first that
     // fails is named, removes only this call's own staging entry, and refuses.
     const refuseCommit = (step: NativeClaudeAttachPublicationStep): SerializedWriteResult => {
@@ -1374,12 +1375,16 @@ async function writeSerialized(
     };
     if (seedStamp === undefined) return refuseCommit(seedStep);
     if (targetStamp === undefined) return refuseCommit(trace.step);
-    if (!inOriginalDirectories()) return refuseCommit("commit-recheck-directories");
-    if (!sameFileAtCommit(staged.path, staged.stamp)) return refuseCommit("commit-staging-identity");
-    if (!sameFileAtCommit(seedPath, seedStamp)) return refuseCommit("commit-seed-identity");
-    if (!sameFileAtCommit(path, targetStamp)) return refuseCommit("commit-target-identity");
-    trace.step = "commit-rename";
-    renameSync(staged.path, path);
+    const refused = await retryRefusedReplace(() => {
+      if (!inOriginalDirectories()) return refuseCommit("commit-recheck-directories");
+      if (!sameFileAtCommit(staged.path, staged.stamp)) return refuseCommit("commit-staging-identity");
+      if (!sameFileAtCommit(seedPath, seedStamp)) return refuseCommit("commit-seed-identity");
+      if (!sameFileAtCommit(path, targetStamp)) return refuseCommit("commit-target-identity");
+      trace.step = "commit-rename";
+      renameSync(staged.path, path);
+      return undefined;
+    });
+    if (refused !== undefined) return refused;
   } catch {
     staged.remove();
     return { status: "failed", reason: "publication-failed" };

@@ -23,6 +23,7 @@ import { execFileSync } from "node:child_process";
 import { isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 
+import { isRefusedReplace } from "../replace-file";
 import { logApplicationEvent, type ApplicationEvent } from "./application-events";
 import { MAX_NATIVE_SESSION_NAME_LENGTH, isValidNativeSessionId, isValidRenameName } from "./protocol";
 import { isNativeConversationId } from "./native-conversation";
@@ -979,6 +980,8 @@ export interface HostStateHandle {
   readonly problem: string | undefined;
   /** Persist the roster; false on any failure (never throws). */
   persist(roster: StoredRoster): boolean;
+  /** The last {@link persist} failed only because Windows refused to replace a roster in use; it can be tried again. */
+  readonly saveRefused?: boolean;
   /**
    * Remove this host's own ownership record. Returns true only when it was
    * positively removed (or already released by this handle); a foreign or
@@ -1494,13 +1497,16 @@ export function openHostState(options: { agentDir: string; hostId: string }): Ho
 
   const read = readRosterStore(canonicalAgentDir);
   let released = false;
+  let saveRefused = false;
   const state: HostStateHandle = {
     agentDir: canonicalAgentDir,
     hostId,
     ownershipPath,
     roster: read.status === "loaded" ? read.roster : undefined,
     problem: read.status === "unavailable" ? read.reason : undefined,
+    get saveRefused(): boolean { return saveRefused; },
     persist(roster: StoredRoster): boolean {
+      saveRefused = false;
       const startedAt = performance.now();
       const settle = (result: Omit<ApplicationEvent, "event">): void => logApplicationEvent({
         event: "roster.save", ownerId: hostId, durationMs: performance.now() - startedAt, ...result,
@@ -1522,6 +1528,7 @@ export function openHostState(options: { agentDir: string; hostId: string }): Ho
         encoded = encodeRoster(parsed);
         publishRoster(stateDir, encoded);
       } catch (error) {
+        saveRefused = isRefusedReplace(error);
         const size = encoded && { bytes: encoded.bytes, limitBytes: encoded.limitBytes };
         if (encoded && encoded.bytes > encoded.limitBytes) {
           settle({ level: "error", outcome: "rejected", reason: "byte-limit", entries, ...size });

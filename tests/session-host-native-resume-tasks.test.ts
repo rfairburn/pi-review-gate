@@ -698,6 +698,8 @@ test("real native Main restores a saved conversation with known-zero current act
       },
     },
     execution: {
+      // Count only completion wakes, not the binary worker's capability notice.
+      workerMessages: false,
       maxWorkers: 1,
       workerResources: {
         "resume-task-resource": {

@@ -286,7 +286,7 @@ export async function identifyWorkBeyondCheckpoint(
 
   const worktreeStat = await stat(record.worktreeRoot).catch(() => undefined);
   if (!worktreeStat?.isDirectory() || record.incompleteWorktree) return { kind: "none" };
-  const snapshot = await captureWorktreeSnapshot(capture, record.worktreeRoot);
+  const snapshot = await captureWorktreeSnapshot(capture, record.worktreeRoot, checkpointTree);
   if (snapshot.finalTree === checkpointTree) return { kind: "none" };
   const candidateTree = await buildAttributedCandidateTree(capture, snapshot.finalTree, snapshot.classification);
   const supersession = await evaluateCandidateAgainstCheckpoint(

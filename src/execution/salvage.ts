@@ -464,6 +464,7 @@ export interface WorktreeSalvageSnapshot {
 export async function captureWorktreeSnapshot(
   capture: WaveCaptureResult,
   worktreeRoot: string,
+  checkpointTree?: string,
 ): Promise<WorktreeSalvageSnapshot> {
   const resolvedRoot = resolve(worktreeRoot);
   // The worktree must belong to this capture's private repository (the same
@@ -485,15 +486,22 @@ export async function captureWorktreeSnapshot(
   const tempDir = await mkdtemp(join(tmpdir(), "pi-review-salvage-"));
   try {
     const indexEnv = { GIT_INDEX_FILE: join(tempDir, "index") };
-    // Seed the temporary index from the captured base before staging. An empty
-    // index makes every worktree path "untracked", so `git add` would apply
-    // ignore rules to base-tracked paths that happen to match them (tracked and
-    // indexed files are always part of the captured base) and silently drop
-    // them; the resulting tree then reports a worker deletion for a path no
-    // worker touched and the landing deletes the target's copy. Ordinary
-    // normalization starts from the real, base-populated index and never has
-    // this gap.
-    await gitOut(resolvedRoot, ["read-tree", capture.baseCommit], indexEnv);
+    // Track both captured and checkpoint files before staging. Otherwise a new
+    // ignore rule can hide a still-present file and manufacture a deletion.
+    await gitOut(resolvedRoot, ["read-tree", checkpointTree ?? capture.baseCommit], indexEnv);
+    if (checkpointTree) {
+      // Restore base-only entries to the temporary index, not to disk. The
+      // subsequent add still records genuine deletions. An unrepresentable
+      // file/directory overlap must fail rather than displace a tracked path.
+      const removed = await gitOut(resolvedRoot, ["diff", "--raw", "--no-abbrev", "--no-renames", "--diff-filter=D", "-z",
+        capture.baseCommit, checkpointTree]);
+      const fields = removed.split("\0");
+      for (let i = 0; i < fields.length - 1; i += 2) {
+        const [mode, , oid] = fields[i]!.slice(1).split(" ");
+        const path = fields[i + 1]!;
+        await gitOut(resolvedRoot, ["update-index", "--add", "--cacheinfo", `${mode},${oid},${path}`], indexEnv);
+      }
+    }
     // Stage the on-disk content into the temporary index only. `git add -A .`
     // captures modifications, deletions of tracked files, and new non-ignored
     // files; untracked ignored paths are still excluded exactly as in ordinary

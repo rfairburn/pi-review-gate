@@ -1475,6 +1475,8 @@ jobs:
           --test-name-pattern="^ForceMerge after a crash before landing applies a deletion and a revert to captured content$"
           --test-name-pattern="^ForceMerge after a mid-turn crash applies a deletion and a revert to captured content$"
           --test-name-pattern="^ForceMerge after a mid-turn crash does not skip a deletion alone$"
+          --test-name-pattern="^ForceMerge keeps a checkpoint file ignored during an interrupted follow-up$"
+          --test-name-pattern="^ForceMerge lands a force-added ignored file from an accepted follow-up$"
           --test-name-pattern="^Continue respects an owner edit after ForceMerge lands an accepted follow-up$"
           --test-name-pattern="^Continue respects the conflict resolution after MarkClean settles a follow-up$"
           --test-name-pattern="^Continue waiting for MarkClean respects the resolution made after dispatch$"

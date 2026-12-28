@@ -2,30 +2,8 @@
 
 import { visibleLineWidth, wrapAnsiAwareRows } from "./presentation-hints";
 
-/**
- * Code-point width count kept for {@link wrapPreserving}, whose ApplyPatch and
- * tool-discovery callers keep their existing behaviour unchanged.
- */
-function displayWidth(value: string): number {
-  let width = 0;
-  for (const character of value) {
-    const code = character.codePointAt(0) ?? 0;
-    if (code === 0x200b || code === 0x200c || code === 0x200d || code === 0xfeff) continue;
-    if (code >= 0x300 && code <= 0x36f) continue;
-    if ((code >= 0x1100 && code <= 0x115f)
-      || (code >= 0x2e80 && code <= 0xa4cf)
-      || (code >= 0xac00 && code <= 0xd7a3)
-      || (code >= 0xf900 && code <= 0xfaff)
-      || (code >= 0xff00 && code <= 0xffef)
-      || (code >= 0x1f000 && code <= 0x1faff)
-      || (code >= 0x20000 && code <= 0x3fffd)) {
-      width += 2;
-    } else {
-      width += 1;
-    }
-  }
-  return width;
-}
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 
 /**
  * Word-boundary wrapping for one already-encoded display line (no ANSI).
@@ -50,8 +28,8 @@ function displayWidth(value: string): number {
  * can never emit a row wider than the card and trip the host's width guard.
  * No second width algorithm is introduced.
  *
- * Only the tool-protection display rows use this. The ApplyPatch and
- * tool-discovery result views keep {@link wrapPreserving} unchanged.
+ * The ApplyPatch and tool-discovery result views use {@link wrapPreserving}
+ * instead, which keeps the whitespace at a break.
  */
 export function wrapAtWordBoundaries(value: string, width: number): string[] {
   if (value.length === 0) return [""];
@@ -99,23 +77,50 @@ export function wrapAtWordBoundaries(value: string, width: number): string[] {
   return rows.length > 0 ? rows : [""];
 }
 
-/** Wraps without clipping: every code point remains in the returned rows. */
+/**
+ * Cells one grapheme cluster can take. The host counts a joined emoji sequence
+ * as one emoji, but some terminals draw each part, so the wider count is used.
+ */
+function clusterWidth(cluster: string): number {
+  const joined = visibleLineWidth(cluster);
+  if (cluster.length === 1) return joined;
+  let parts = 0;
+  for (const character of cluster) parts += visibleLineWidth(character);
+  return Math.max(joined, parts);
+}
+
+/**
+ * Wraps without clipping: every character remains in the returned rows, and
+ * whitespace at a break is kept. Rows are measured in terminal cells with the
+ * shared host-aware {@link visibleLineWidth}. A grapheme cluster is split only
+ * when it is wider than a whole row; a single character that is wider than
+ * `width` still gets a row of its own.
+ */
 export function wrapPreserving(value: string, width: number): string[] {
   if (value.length === 0) return [""];
   if (width <= 0) return [value];
   const rows: string[] = [];
+  // Printable ASCII is one cell per character: no measuring needed.
+  if (PRINTABLE_ASCII.test(value)) {
+    for (let start = 0; start < value.length; start += width) rows.push(value.slice(start, start + width));
+    return rows;
+  }
   let current = "";
   let currentWidth = 0;
-  for (const character of value) {
-    const characterWidth = displayWidth(character);
-    if (current.length > 0 && characterWidth > 0 && currentWidth + characterWidth > width) {
+  const append = (text: string, cells: number): void => {
+    if (current.length > 0 && cells > 0 && currentWidth + cells > width) {
       rows.push(current);
       current = "";
       currentWidth = 0;
     }
-    current += character;
-    currentWidth += characterWidth;
+    current += text;
+    currentWidth += cells;
+  };
+  for (const { segment } of graphemes.segment(value)) {
+    const cells = clusterWidth(segment);
+    if (cells <= width) append(segment, cells);
+    else for (const character of segment) append(character, visibleLineWidth(character));
   }
-  if (current.length > 0) rows.push(current);
-  return rows.length > 0 ? rows : [""];
+  rows.push(current);
+  return rows;
 }

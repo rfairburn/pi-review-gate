@@ -561,3 +561,57 @@ test("the coordinator exposes and refreshes owner observations without native su
   }, "the refreshed coordinator observation");
   assert.equal(coordinatorHost(refreshed, hostId).hostObservation?.resources?.freeMemoryBytes, 2_000);
 });
+
+test("Host resources keeps both direct links stable during refresh in a bidirectional relay chain", async (t) => {
+  async function machine(base: number) {
+    let sample = base;
+    const side = await startCoordinator(t, async () => observation(1, ++sample));
+    await side.coordinator.perform({ type: "peer-listener", enabled: true, host: "127.0.0.1", port: "0" });
+    return { ...side, port: side.coordinator.read().listener.port!, sample: () => sample };
+  }
+  const mac = await machine(1000);
+  const linux = await machine(2000);
+  const windows = await machine(3000);
+  const links = [];
+  for (const [client, owner, name] of [
+    [mac, linux, "Linux"], [linux, mac, "Mac"], [windows, linux, "Linux"], [linux, windows, "Windows"],
+  ] as const) {
+    const id = await addCoordinatorDestination(client, name, owner.port);
+    await connectCoordinators(client, owner, id);
+    links.push({ client, owner, id });
+  }
+  for (const side of [mac, linux, windows]) {
+    await side.coordinator.perform({ type: "peer-bidirectional-sync", enabled: true });
+    await side.coordinator.perform({ type: "peer-allow-host-relay", enabled: true });
+  }
+  await linux.coordinator.perform({ type: "peer-relay-hosts", enabled: true });
+  for (const [client, owner] of [[mac, windows], [windows, mac]] as const) {
+    const fingerprint = owner.coordinator.read().identityFingerprint;
+    const current = await client.log.waitFor(snapshot => snapshot.hosts?.some(host =>
+      host.fingerprint === fingerprint && host.relayLabel === "Linux" && host.roster.state === "current"
+    ) === true, "the other endpoint through Linux");
+    const remote = current.hosts!.find(host => host.fingerprint === fingerprint)!;
+    links.push({ client, owner, id: remote.id });
+  }
+  for (const { client, owner, id } of links) {
+    const before = coordinatorHost(client.coordinator.read(), id);
+    assert.ok(before.roster.hostRunId);
+    for (const action of ["open", "Refresh"]) {
+      const start = client.log.snapshots.length;
+      const previous = owner.sample();
+      const result = await client.coordinator.ownerCreate.refreshNativeTargets!(id);
+      assert.equal(result.kind, "refreshed");
+      assert.ok(owner.sample() > previous, action + " must sample the selected owner");
+      const after = coordinatorHost(client.coordinator.read(), id);
+      assert.deepEqual(after.hostObservation, observation(1, owner.sample()));
+      // The pane checks every published snapshot, not just the final result.
+      for (const snapshot of client.log.snapshots.slice(start)) {
+        const host = coordinatorHost(snapshot, id);
+        assert.equal(host.state, "connected");
+        assert.equal(host.fingerprint, before.fingerprint);
+        assert.equal(host.roster.hostRunId, before.roster.hostRunId, action + " changed " + before.label);
+        assert.equal(host.relayLabel, before.relayLabel);
+      }
+    }
+  }
+});

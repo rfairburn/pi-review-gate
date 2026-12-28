@@ -36,7 +36,7 @@ export function hostResourceDisplayRows(observation: HostObservation | null | un
   const resources = observation?.resources;
   const volumes = resources?.volumes;
   const rows = [
-    `OS: ${observation?.platform ?? "unavailable"}`,
+    `OS family: ${observation?.platform ?? "unavailable"}`,
     `Native architecture: ${observation?.arch ?? "unavailable"}`,
     `CPU usage: ${formatHostResourceCpu(resources?.cpuUsagePercent)}`,
     `Free RAM: ${formatHostResourceBytes(resources?.freeMemoryBytes)}`,

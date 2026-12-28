@@ -3310,7 +3310,10 @@ class OwnedPeerCoordinator implements
 			if (!key) continue;
 			if (!saved.has(key)) saved.set(key, destination.id);
 			const direct = this.#runtime.get(destination.id);
-			if (direct?.state === "connected" && direct.roster.state === "current") candidates.delete(key);
+			// A direct resync can briefly expose a stale/never projection. Keep that
+			// projection instead of switching to a relay route and changing the host identity.
+			if (direct?.state === "connected"
+				&& (direct.roster.state === "current" || direct.nativeRefresh !== null)) candidates.delete(key);
 		}
 		const openViewer = (route: PeerRoute, runtime: DestinationRuntime, localKey: PeerKey): boolean => {
 			const id = runtime.id;

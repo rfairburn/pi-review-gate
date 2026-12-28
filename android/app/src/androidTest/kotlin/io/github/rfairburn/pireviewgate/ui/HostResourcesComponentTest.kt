@@ -37,6 +37,7 @@ class HostResourcesComponentTest {
             fixture.state = fixture.state.copy(route = ClientRoute.HostResources(NativeUiFixtures.hostA))
         }
 
+        compose.onNodeWithText("OS family").assertIsDisplayed()
         compose.onNodeWithText("linux").assertIsDisplayed()
         compose.onNodeWithText("x64").assertIsDisplayed()
         compose.onNodeWithText("2.0 KiB").assertIsDisplayed()

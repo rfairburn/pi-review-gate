@@ -2487,6 +2487,48 @@ const CLAUDE_BASH_POST = {
   },
 };
 
+test("#1405 hosted Claude command output strips formatting and names omitted streams", async () => {
+  const broker = await makeBroker();
+  const observations: NativeReviewToolObservation[] = [];
+  const recorded = recordingReview();
+  const registration = broker.registerNativeReviewSource(INSTANCE_REVIEW, "claude", {
+    ...recorded.handlers,
+    onToolObservation: (observation) => { observations.push(observation); },
+  });
+  async function post(stdout: string, stderr: string, tool_name = "Bash", error?: string) {
+    const event = error === undefined ? "PostToolUse" : "PostToolUseFailure";
+    const before = observations.length;
+    const input = { ...CLAUDE_BASH_POST, hook_event_name: event, tool_name, tool_use_id: "toolu_" + before,
+      tool_response: { stdout, stderr }, error };
+    const receipt = await runRelay(registration.bootstrap, event, relayStdin(input));
+    assert.deepEqual(receipt.outcome, { status: "observation-acknowledged" });
+    assert.equal(receipt.stdout.text, "");
+    assert.equal(observations.length, before + 1);
+    const observation = observations.at(-1)!;
+    assert.equal(observation.result?.isError, error !== undefined);
+    return observation;
+  }
+
+  const ansi = await post("pass 16971\n\u001b[34mdir\u001b[0m", "");
+  assert.equal(ansi.result?.detail, "stdout:\npass 16971\ndir\nstderr:\n");
+  assert.notEqual(ansi.incomplete, true);
+  const coloured = await post("pass\u001b[31mword=\u001b[32mlocal-colour-secret\u001b[0m", "", "PowerShell");
+  assert.equal(coloured.result?.detail, "stdout:\npassword=[REDACTED]\nstderr:\n");
+  assert.doesNotMatch(JSON.stringify(coloured), /local-colour-secret|\\u001b/);
+  assert.notEqual(coloured.incomplete, true);
+
+  const missingOut = await post("binary\u0000stdout", "visible stderr");
+  assert.equal(missingOut.result?.detail, "stdout:\n[stdout omitted: 13 characters]\nstderr:\nvisible stderr");
+  const missingErr = await post("visible stdout", "binary\u0000stderr");
+  assert.equal(missingErr.result?.detail, "stdout:\nvisible stdout\nstderr:\n[stderr omitted: 13 characters]");
+  const failure = await post("visible stdout", "visible stderr", "Bash", "error\u0000text");
+  assert.equal(failure.result?.detail,
+    "stdout:\nvisible stdout\nstderr:\nvisible stderr\nerror:\n[error omitted: 10 characters]");
+  for (const item of [missingOut, missingErr, failure]) assert.equal(item.incomplete, true);
+  assert.equal(recorded.requests.length, 0);
+  registration.release();
+});
+
 test("staged Claude post-tool exec hooks deliver only canonical root evidence to the live private broker", async (t) => {
   const broker = await makeBroker(); // real Unix socket, or a real named pipe on Windows
   const recorded = recordingReview();

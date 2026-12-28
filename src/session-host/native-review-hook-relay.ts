@@ -101,6 +101,7 @@ import {
   projectObservedToolEvidence,
   retainedPositions,
 } from "../evidence";
+import { commandEvidenceText, omittedCommandStream } from "../command-evidence";
 import { redactSensitiveText, redactSensitiveValue } from "../redaction";
 import { isRecord } from "../record-guard";
 import type {
@@ -813,6 +814,18 @@ const toolFields: Record<ClaudeReviewEvidenceTool, { input: ToolFields; output?:
   },
 };
 
+function selectCommandStream(raw: unknown, stream: string, lost: () => void): string | undefined {
+  if (typeof raw !== "string") {
+    lost();
+    return undefined;
+  }
+  // Strip terminal formatting before the existing media, redaction and
+  // clipping selector. If that selector still has to drop a string, retain an
+  // explicit stream marker rather than silently losing it beside another stream.
+  const selected = clippedFieldText(commandEvidenceText(raw, stream, lost), lost);
+  return typeof selected === "string" ? selected : omittedCommandStream(raw, stream);
+}
+
 function selectBashResult(value: unknown, error: unknown, isError: boolean, lost: () => void): string | undefined {
   const output: string[] = [];
   if (isRecord(value) && !Array.isArray(value)) {
@@ -822,8 +835,8 @@ function selectBashResult(value: unknown, error: unknown, isError: boolean, lost
     } else {
       for (const key of ["stdout", "stderr"]) {
         if (!Object.hasOwn(value, key)) continue;
-        const selected = clippedFieldText(value[key], lost);
-        if (typeof selected === "string") output.push(`${key}:\n${selected}`);
+        const selected = selectCommandStream(value[key], key, lost);
+        if (selected !== undefined) output.push(`${key}:\n${selected}`);
       }
     }
     if (value.interrupted === true || Object.hasOwn(value, "backgroundTaskId")
@@ -831,8 +844,8 @@ function selectBashResult(value: unknown, error: unknown, isError: boolean, lost
     if (!output.length) lost();
   } else if (!isError || value !== undefined) lost();
   if (isError) {
-    const selected = clippedFieldText(error, lost);
-    if (typeof selected === "string") output.push(`error:\n${selected}`);
+    const selected = selectCommandStream(error, "error", lost);
+    if (selected !== undefined) output.push(`error:\n${selected}`);
   }
   // Preserve both streams with explicit boundaries as canonical textual tool
   // output. The shared projector performs the actual evidence redaction/caps.

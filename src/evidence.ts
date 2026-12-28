@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, resolve, sep } from "node:path";
 import { types } from "node:util";
+import { commandEvidenceText, readableCommandText } from "./command-evidence";
 import { discardOutput, shellWrites } from "./review-invocation";
 import {
   compareFileSnapshots,
@@ -245,6 +246,8 @@ const APPLY_PATCH_TOOL = "applypatch";
  * the extension's own background shell tool name.
  */
 const SHELL_TOOLS = new Set(["bash", "powershell", "shellstart"]);
+// ShellLog returns command output but does not itself launch a command.
+const COMMAND_OUTPUT_TOOLS = new Set([...SHELL_TOOLS, "shelllog"]);
 
 export function isDiscoveryTool(toolName: string): boolean {
   return DISCOVERY_TOOLS.has(normalizedToolName(toolName));
@@ -642,7 +645,7 @@ export function recordObservedToolEventEvidence(input: {
     if (revision < MAX_TOOL_OBSERVATION_REVISION) input.state.toolObservationRevision = revision + 1;
     else input.state.toolObservationsTruncated = true;
   }
-  const redactedResult = identityOnly ? undefined : redactSensitiveValue(omitEvidenceMedia(input.result));
+  const redactedResult = identityOnly ? undefined : redactSensitiveValue(toolResultForDisplay(input.toolName, input.result));
   const compactResult = redactLargeValues(redactedResult);
   const observedPaths = extracted.paths.slice(0, MAX_OBSERVED_PATHS_PER_EVENT);
   const usableObservedPaths = observedPaths.filter(({ path }) => path.length <= MAX_OBSERVED_PATH_LENGTH);
@@ -883,7 +886,7 @@ export function recordToolResultEvidence(input: {
   if (isSessionSendToolName(input.toolName)) {
     input = { ...input, result: sessionSendEvidenceOutcome(input.result, input.isError) };
   }
-  const result = omitEvidenceMedia(input.result);
+  const result = toolResultForDisplay(input.toolName, input.result);
   const extracted = extractCandidatePaths(input.toolName, input.toolInput);
   input.state.events.push({
     sequence: input.state.nextSequence++,
@@ -948,7 +951,8 @@ export function projectObservedToolEvidence(input: {
   const payload = isStart ? input.toolInput : input.result;
   const [selected, includeAllFields] = payload === undefined ? [undefined, false] as const
     : isStart ? inputToolName === undefined ? [omitNativeEvidence(budget), false] as const : selectNativeToolInput(payload, budget, inputToolName)
-    : [selectNativeToolResult(payload, budget), false] as const;
+    : [selectNativeToolResult(payload, budget, typeof rawToolName === "string" && rawToolName.length <= 500
+      && COMMAND_OUTPUT_TOOLS.has(normalizedToolName(rawToolName))), false] as const;
   const value = omitEvidenceMedia(selected);
   const isError = !isStart && input.isError === true;
   const args = isRecord(value) && !Array.isArray(value) ? value : undefined;
@@ -1450,8 +1454,10 @@ export function* retainedPositions(length: number, limit: number): Generator<num
   }
 }
 
-function selectNativeToolResult(value: unknown, budget: NativeEvidenceBudget): unknown {
-  if (!isRecord(value)) return boundNativeEvidenceValue(value, budget, 0);
+function selectNativeToolResult(value: unknown, budget: NativeEvidenceBudget, command: boolean): unknown {
+  const output = (text: string) => command
+    ? commandEvidenceText(text, "output", () => { budget.incomplete = true; }) : text;
+  if (!isRecord(value)) return boundNativeEvidenceValue(typeof value === "string" ? output(value) : value, budget, 0);
   if (types.isProxy(value)) return omitNativeEvidence(budget);
   if (Array.isArray(value)) {
     // A decoded JSON array cannot supply Pi's named content field.
@@ -1460,7 +1466,7 @@ function selectNativeToolResult(value: unknown, budget: NativeEvidenceBudget): u
   if (!isNativeJsonRecord(value)) return omitNativeEvidence(budget);
   const content = observedOwnData(value, "content");
   if (content.unavailable || types.isProxy(content.value)) return omitNativeEvidence(budget);
-  if (!Array.isArray(content.value)) return boundNativeEvidenceValue(value, budget, 0);
+  if (!Array.isArray(content.value)) return boundNativeEvidenceValue(value, budget, 0, command);
   if (Object.getPrototypeOf(content.value) !== Array.prototype || Object.hasOwn(content.value, "map")) return omitNativeEvidence(budget);
   const blocks: Array<{ text: string }> = [];
   for (const index of retainedPositions(content.value.length, 20)) {
@@ -1479,8 +1485,9 @@ function selectNativeToolResult(value: unknown, budget: NativeEvidenceBudget): u
     const field = observedOwnData(item.value, "text");
     if (field.unavailable) return omitNativeEvidence(budget);
     if (typeof field.value !== "string" || !field.value) continue;
-    if (!isNativeEvidenceText(field.value)) return omitNativeEvidence(budget);
-    blocks.push({ text: field.value });
+    const text = output(field.value);
+    if (!isNativeEvidenceText(text)) return omitNativeEvidence(budget);
+    blocks.push({ text });
   }
   // The shared formatters join these exact, whole strings. They would never
   // read result siblings or non-text block fields on this branch.
@@ -1494,7 +1501,7 @@ function selectNativeToolResult(value: unknown, budget: NativeEvidenceBudget): u
 /** Copy bounded plain JSON without invoking getters, proxies or toJSON.
  * Object key enumeration itself is not streamable in JavaScript.
  */
-function boundNativeEvidenceValue(value: unknown, budget: NativeEvidenceBudget, depth: number): unknown {
+function boundNativeEvidenceValue(value: unknown, budget: NativeEvidenceBudget, depth: number, command = false): unknown {
   if (budget.nodes-- <= 0) return omitNativeEvidence(budget);
   if (typeof value === "string") {
     if (!isNativeEvidenceText(value)) return omitNativeEvidence(budget);
@@ -1540,8 +1547,13 @@ function boundNativeEvidenceValue(value: unknown, budget: NativeEvidenceBudget, 
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor?.enumerable) continue;
     budget.chars -= key.length;
-    retained[key] = "value" in descriptor
-      ? boundNativeEvidenceValue(descriptor.value, budget, depth + 1) : omitNativeEvidence(budget);
+    if (!("value" in descriptor)) {
+      retained[key] = omitNativeEvidence(budget);
+      continue;
+    }
+    const child = command && commandStream(key) && typeof descriptor.value === "string"
+      ? commandEvidenceText(descriptor.value, key, () => { budget.incomplete = true; }) : descriptor.value;
+    retained[key] = boundNativeEvidenceValue(child, budget, depth + 1);
   }
   return retained;
 }
@@ -1790,6 +1802,14 @@ export function claudeMediaRecord(value: Record<string, unknown>): boolean {
   return CLAUDE_MEDIA_BYTE_KEYS.some(key => claudeBytePayload(key, Object.getOwnPropertyDescriptor(value, key)?.value));
 }
 
+function commandStream(key: string): boolean {
+  return key === "stdout" || key === "stderr" || key === "output";
+}
+
+function toolResultForDisplay(toolName: string, result: unknown): unknown {
+  return omitEvidenceMedia(result, false, 0, COMMAND_OUTPUT_TOOLS.has(normalizedToolName(toolName)) ? "output" : undefined);
+}
+
 const MEDIA_TYPE = /^(?:(?:(?:input|output)_?)?(?:image|audio|video)\b|base64$|Buffer$)/i;
 const MEDIA_BYTE_KEYS = new Set(["data", "blob", "base64", "bytes", "buffer"]);
 
@@ -1798,8 +1818,8 @@ const MEDIA_BYTE_KEYS = new Set(["data", "blob", "base64", "bytes", "buffer"]);
  * recorder. Paths, URLs, media types, text, and failure details stay. Accessors
  * are never read.
  */
-export function omitEvidenceMedia(value: unknown, insideMedia = false, depth = 0): unknown {
-  if (typeof value === "string") return omitInlineMedia(value);
+export function omitEvidenceMedia(value: unknown, insideMedia = false, depth = 0, stream?: string): unknown {
+  if (typeof value === "string") return omitInlineMedia(stream ? readableCommandText(value, stream) : value);
   if (!isRecord(value)) return value;
   if (depth >= 32 || types.isProxy(value)) return EVIDENCE_VALUE_OMISSION_MARKER;
   if (ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value)) return OMITTED_MEDIA_BYTES;
@@ -1807,7 +1827,7 @@ export function omitEvidenceMedia(value: unknown, insideMedia = false, depth = 0
     const field = observedOwnData(value, key);
     return field.unavailable ? EVIDENCE_VALUE_OMISSION_MARKER : field.value;
   };
-  if (Array.isArray(value)) return Array.from({ length: value.length }, (_, index) => omitEvidenceMedia(read(String(index)), insideMedia, depth + 1));
+  if (Array.isArray(value)) return Array.from({ length: value.length }, (_, index) => omitEvidenceMedia(read(String(index)), insideMedia, depth + 1, stream));
   const media = insideMedia || ["type", "mimeType", "mime_type", "mediaType", "media_type"].some((key) => {
     const type = read(key);
     return typeof type === "string" && MEDIA_TYPE.test(type);
@@ -1815,7 +1835,10 @@ export function omitEvidenceMedia(value: unknown, insideMedia = false, depth = 0
   return Object.fromEntries(Object.keys(value).map((key) => {
     const field = read(key);
     const bytes = (media && MEDIA_BYTE_KEYS.has(key)) || /^(?:b64_json|image_?(?:bytes|base64))$/i.test(key);
-    return [key, bytes && field != null ? OMITTED_MEDIA_BYTES : omitEvidenceMedia(field, media, depth + 1)];
+    // Only follow known result streams and content[].text, not arbitrary metadata.
+    const childStream = !stream ? undefined : depth === 0 && commandStream(key) ? key
+      : key === "text" || key === "content" ? "output" : undefined;
+    return [key, bytes && field != null ? OMITTED_MEDIA_BYTES : omitEvidenceMedia(field, media, depth + 1, childStream)];
   }));
 }
 

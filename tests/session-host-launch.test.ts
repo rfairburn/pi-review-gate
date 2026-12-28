@@ -3795,6 +3795,7 @@ test("the startup options helper resolves only the own compiled package scripts 
       "record-guard.js",
       "jsonl.js",
       "evidence.js",
+      "command-evidence.js",
       "capture.js",
       "checkpoint/errors.js",
       "exact-file-stat.js",

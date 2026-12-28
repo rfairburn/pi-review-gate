@@ -3474,7 +3474,7 @@ test("small panes degrade to a graceful bounded message, never a broken layout",
 });
 
 test("module purity: no process, fs, network, or TerminalSurface coupling", () => {
-  for (const name of ["sidebar", "sidebar-logging-pane", "sidebar-theme-pane", "sidebar-pane-support"]) {
+  for (const name of ["sidebar", "sidebar-logging-pane", "sidebar-shortcut-pane", "sidebar-theme-pane", "sidebar-pane-support"]) {
     const sourcePath = join(dirname(__filename), `../../src/session-host/${name}.ts`);
     assert.ok(existsSync(sourcePath), `${name} source must be readable for the purity check`);
     const source = readFileSync(sourcePath, "utf8");

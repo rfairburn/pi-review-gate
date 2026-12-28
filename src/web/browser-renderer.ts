@@ -24,6 +24,7 @@
 import { expandableResult, type ToolResultRenderCallback } from "../tool-result-expansion";
 import { readToolProtectionRefusal } from "../tool-protection/display";
 import { visibleTerminalText } from "../tool-result-text";
+import { isInteractiveBrowserToolName, type InteractiveBrowserToolName } from "./tool-names";
 
 /**
  * Kept as compatibility exports for callers that imported the old renderer
@@ -35,29 +36,7 @@ export const BROWSER_RENDER_MAX_LINES = 96;
 export const BROWSER_RENDER_MAX_CHARS = 16_000;
 
 /** Every interactive browser tool owned by this renderer; acquisition tools are intentionally absent. */
-export const INTERACTIVE_BROWSER_TOOL_NAMES = [
-  "BrowserOpen",
-  "BrowserNavigate",
-  "BrowserSnapshot",
-  "BrowserConsole",
-  "BrowserNetwork",
-  "BrowserInspect",
-  "BrowserScreenshot",
-  "BrowserScroll",
-  "BrowserHover",
-  "BrowserClick",
-  "BrowserFill",
-  "BrowserType",
-  "BrowserSelect",
-  "BrowserPress",
-  "BrowserUpload",
-  "BrowserDownloadSave",
-  "BrowserClipboard",
-  "BrowserWait",
-  "BrowserHistory",
-  "BrowserTabs",
-  "BrowserClose",
-] as const;
+export { INTERACTIVE_BROWSER_TOOL_NAMES } from "./tool-names";
 
 export type BrowserRendererTone =
   | "accent"
@@ -265,7 +244,7 @@ export const renderBrowserExpandedResult: BrowserResultRenderer = (rawResult, op
   return createComponent(lines, theme);
 };
 
-/** The one shared registration wrapper installed on all 18 interactive tools. */
+/** The one shared registration wrapper installed on every tool in INTERACTIVE_BROWSER_TOOL_NAMES. */
 export const browserRenderResult = expandableResult(
   renderBrowserCollapsedResult,
   renderBrowserExpandedResult,
@@ -274,6 +253,35 @@ export const browserRenderResult = expandableResult(
 // ---------------------------------------------------------------------------
 // View selection and headers
 // ---------------------------------------------------------------------------
+
+/** The compiler requires a view for every interactive tool. */
+const VIEW_BY_TOOL_NAME: Record<InteractiveBrowserToolName, Exclude<BrowserView, "unknown">> = {
+  BrowserOpen: "open",
+  BrowserNavigate: "navigate",
+  BrowserSnapshot: "snapshot",
+  BrowserConsole: "console",
+  BrowserNetwork: "network",
+  BrowserInspect: "inspect",
+  BrowserScreenshot: "screenshot",
+  BrowserScroll: "scroll",
+  BrowserHover: "hover",
+  BrowserClick: "click",
+  BrowserFill: "fill",
+  BrowserType: "type",
+  BrowserSelect: "select",
+  BrowserPress: "press",
+  BrowserUpload: "upload",
+  BrowserDownloadSave: "downloads",
+  BrowserClipboard: "clipboard",
+  BrowserWait: "wait",
+  BrowserHistory: "history",
+  BrowserTabs: "tabs",
+  BrowserClose: "close",
+};
+
+const TOOL_NAME_BY_VIEW: ReadonlyMap<BrowserView, string> = new Map(
+  Object.entries(VIEW_BY_TOOL_NAME).map(([name, view]) => [view, name]),
+);
 
 /**
  * Family headers carry NO expansion hint of their own. The shared wrapper
@@ -296,30 +304,7 @@ function browserHeader(
 function browserToolName(view: BrowserView, context: unknown): string {
   const explicit = toolNameFromContext(context);
   if (explicit) return explicit;
-  switch (view) {
-    case "open": return "BrowserOpen";
-    case "navigate": return "BrowserNavigate";
-    case "snapshot": return "BrowserSnapshot";
-    case "console": return "BrowserConsole";
-    case "network": return "BrowserNetwork";
-    case "inspect": return "BrowserInspect";
-    case "screenshot": return "BrowserScreenshot";
-    case "scroll": return "BrowserScroll";
-    case "hover": return "BrowserHover";
-    case "click": return "BrowserClick";
-    case "fill": return "BrowserFill";
-    case "type": return "BrowserType";
-    case "select": return "BrowserSelect";
-    case "press": return "BrowserPress";
-    case "upload": return "BrowserUpload";
-    case "downloads": return "BrowserDownloadSave";
-    case "clipboard": return "BrowserClipboard";
-    case "wait": return "BrowserWait";
-    case "history": return "BrowserHistory";
-    case "tabs": return "BrowserTabs";
-    case "close": return "BrowserClose";
-    default: return "Browser";
-  }
+  return TOOL_NAME_BY_VIEW.get(view) ?? "Browser";
 }
 
 function toolNameFromContext(context: unknown): string | undefined {
@@ -328,9 +313,7 @@ function toolNameFromContext(context: unknown): string | undefined {
   const tool = context.tool;
   if (isRecord(tool)) candidates.push(tool.name);
   for (const candidate of candidates) {
-    if (typeof candidate === "string" && INTERACTIVE_BROWSER_TOOL_NAMES.includes(candidate as typeof INTERACTIVE_BROWSER_TOOL_NAMES[number])) {
-      return candidate;
-    }
+    if (isInteractiveBrowserToolName(candidate)) return candidate;
   }
   return undefined;
 }
@@ -378,8 +361,8 @@ function browserView(response: RecordValue | undefined, result: BrowserToolResul
  */
 function toolNameFromErrorResult(result: BrowserToolResult): string | undefined {
   const first = firstContentLine(result);
-  const match = /^(Browser(?:Open|Navigate|Snapshot|Console|Network|Inspect|Screenshot|Scroll|Hover|Click|Fill|Type|Select|Press|Upload|DownloadSave|Clipboard|Wait|History|Tabs|Close)) failed:/u.exec(first);
-  return match?.[1];
+  const name = /^(Browser[A-Za-z]+) failed:/u.exec(first)?.[1];
+  return isInteractiveBrowserToolName(name) ? name : undefined;
 }
 
 /** Best-effort classification for incomplete/error packets with no response.
@@ -413,31 +396,7 @@ function viewFromArgs(args: RecordValue | undefined): BrowserView | undefined {
 }
 
 function viewFromToolName(name: string | undefined): BrowserView | undefined {
-  if (!name) return undefined;
-  const mapping: Record<string, BrowserView> = {
-    BrowserOpen: "open",
-    BrowserNavigate: "navigate",
-    BrowserSnapshot: "snapshot",
-    BrowserConsole: "console",
-    BrowserNetwork: "network",
-    BrowserInspect: "inspect",
-    BrowserScreenshot: "screenshot",
-    BrowserScroll: "scroll",
-    BrowserHover: "hover",
-    BrowserClick: "click",
-    BrowserFill: "fill",
-    BrowserType: "type",
-    BrowserSelect: "select",
-    BrowserPress: "press",
-    BrowserUpload: "upload",
-    BrowserDownloadSave: "downloads",
-    BrowserClipboard: "clipboard",
-    BrowserWait: "wait",
-    BrowserHistory: "history",
-    BrowserTabs: "tabs",
-    BrowserClose: "close",
-  };
-  return mapping[name];
+  return isInteractiveBrowserToolName(name) ? VIEW_BY_TOOL_NAME[name] : undefined;
 }
 
 function viewFromOperation(operation: string): BrowserView {

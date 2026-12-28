@@ -16,6 +16,7 @@ import {
   browserRenderResult,
   INTERACTIVE_BROWSER_TOOL_NAMES,
 } from "../src/web/browser-renderer";
+import { WEB_TOOL_NAMES } from "../src/web/tool-names";
 import { normalizeConfig } from "../src/config";
 import { isExpandableResult } from "../src/tool-result-expansion";
 import { setNativeExpansionHost, type NativeExpansionHost } from "../src/tool-result-hints";
@@ -178,10 +179,11 @@ function diagnosticsResult(): Record<string, unknown> {
 
 test("the real registration installs one shared wrapper on the whole interactive family", () => {
   const tools = webHarness();
-  const interactive = tools.filter((tool) => (INTERACTIVE_BROWSER_TOOL_NAMES as readonly string[]).includes(tool.name));
-  assert.equal(interactive.length, INTERACTIVE_BROWSER_TOOL_NAMES.length);
-  const renderers = new Set(interactive.map((tool) => tool.renderResult));
-  assert.equal(renderers.size, 1, "the family must share one registration wrapper");
+  // Select by the installed wrapper, not by the inventory, so a tool missing
+  // from either side fails here.
+  const interactive = tools.filter((tool) => tool.renderResult === browserRenderResult);
+  assert.deepEqual(interactive.map((tool) => tool.name), [...INTERACTIVE_BROWSER_TOOL_NAMES]);
+  assert.deepEqual(tools.map((tool) => tool.name), Object.values(WEB_TOOL_NAMES));
   const nonBrowser = ["WebSearch", "WebFetch", "BrowserExtract"];
   for (const name of nonBrowser) {
     const tool = tools.find((candidate) => candidate.name === name);
@@ -340,8 +342,13 @@ test("every registered Browser view exposes canonical requests and results", () 
   // Every registered tool needs at least one canonical case; a tool with
   // multiple result shapes (BrowserClipboard read/write) may have several.
   const covered = new Set(cases.map((fixture) => fixture.name));
-  for (const registered of INTERACTIVE_BROWSER_TOOL_NAMES) {
+  const registeredNames = webHarness().filter((tool) => tool.renderResult === browserRenderResult).map((tool) => tool.name as string);
+  for (const registered of registeredNames) {
     assert.ok(covered.has(registered), `${registered} must have a canonical rendering case`);
+    // With no tool name in the context, the error prefix alone must select the
+    // tool's own view and label.
+    const failed = renderThrough(registeredTool(registered), textResult(`${registered} failed: fixture`, undefined, true));
+    assert.match(stripAnsi(failed[0] ?? ""), new RegExp(`^${registered} · failed`), `${registered} failure label`);
   }
   for (const fixture of cases) {
     const tool = registeredTool(fixture.name);

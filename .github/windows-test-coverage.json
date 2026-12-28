@@ -4877,6 +4877,16 @@
           "filter": "full"
         }
       ]
+    },
+    "tests/tool-result-wide-text.test.ts": {
+      "triage": "a",
+      "reason": "Renders CJK and emoji tool_search and ApplyPatch results in narrow panes and checks every row against the pinned pi-tui width and a real xterm buffer.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ]
     }
   }
 }

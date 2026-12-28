@@ -11,6 +11,7 @@
  * never emits its own and never hard-codes a key binding.
  */
 
+import { visibleLineWidth } from "./presentation-hints";
 import { expandableResult, type ToolResultRenderCallback } from "./tool-result-expansion";
 import { wrapPreserving } from "./tool-result-wrap";
 
@@ -345,8 +346,12 @@ function compactWhitespace(value: string): string {
 
 function compactLine(value: string, width: number): string {
   const compact = value.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "").replace(/\s+/g, " ").trim();
-  if (compact.length <= width) return compact;
-  return `${compact.slice(0, Math.max(1, width - 1))}…`;
+  if (wrapPreserving(compact, width).length === 1) return compact;
+  // One cell is reserved for the ellipsis. A first character too wide for the
+  // rest leaves the ellipsis alone rather than an over-wide row.
+  const available = Math.max(1, width - 1);
+  const head = wrapPreserving(compact, available)[0]!;
+  return visibleLineWidth(head) <= available ? `${head}…` : "…";
 }
 
 function isRecord(value: unknown): value is RecordValue {

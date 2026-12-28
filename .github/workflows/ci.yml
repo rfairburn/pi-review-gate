@@ -3188,6 +3188,11 @@ jobs:
           --test-name-pattern="^requested patch previews keep 4000 characters and clip longer patches on success and failure$"
           --test-name-pattern="^per-operation update previews keep 4000 characters and clip longer diffs$"
           dist-test/tests/apply-patch.test.js
+      # #1443: CJK and emoji rows of the tool_search and ApplyPatch result cards
+      # are measured in terminal cells and written to a real xterm buffer.
+      - name: Tool result cards fit wide text in narrow panes (native)
+        timeout-minutes: 3
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/tool-result-wide-text.test.js
       # #1207: real files replaced or swapped on NTFS while every file id is
       # substituted by one that rounds to the same JavaScript number.
       - name: Windows file identity beyond 2^53 (native)

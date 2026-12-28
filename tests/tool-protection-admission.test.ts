@@ -3454,6 +3454,136 @@ test("a session reset drops the retained user inputs with the rest of the ring",
   assert.ok(!calls[1]!.prompt.includes(TASK), "a retained user input survived its session reset");
 });
 
+test("session_tree seeds the same bounded active-branch evidence as session_start", async () => {
+  const branchEntry = (index: number, prefix: string): Record<string, unknown> => {
+    const role = index % 4 === 1 ? "assistant" : index % 4 === 2 ? "toolResult" : "user";
+    return {
+      type: "message",
+      timestamp: index + 1,
+      message: {
+        role,
+        ...(role === "toolResult"
+          ? {
+              toolName: "read",
+              toolCallId: `restored-${prefix}-${index}`,
+              content: [{ type: "text", text: `${prefix}-MESSAGE-${index}` }],
+            }
+          : { content: `${prefix}-MESSAGE-${index}` }),
+      },
+    };
+  };
+
+  // The long history exceeds the branch evidence bound. Its oldest constraint
+  // stays outside that bound, while the newest messages retain their roles and
+  // chronology. The short history keeps its older constraint as well.
+  const longBranch = Array.from({ length: 20 }, (_, index) => branchEntry(index, "LONG"));
+  longBranch[0] = {
+    type: "message",
+    timestamp: 1,
+    message: { role: "user", content: "OLDER-CONSTRAINT: outside the retained long-branch window" },
+  };
+  longBranch[19] = {
+    type: "message",
+    timestamp: 20,
+    message: { role: "user", content: "Approved to use, try again: restored historical approval" },
+  };
+  const shortBranch: Record<string, unknown>[] = [
+    {
+      type: "message",
+      timestamp: 101,
+      message: { role: "user", content: "SHORT-OLDER-CONSTRAINT: retained in the short history" },
+    },
+    {
+      type: "message",
+      timestamp: 102,
+      message: { role: "assistant", content: "SHORT-ASSISTANT-MESSAGE" },
+    },
+    {
+      type: "message",
+      timestamp: 103,
+      message: { role: "user", content: "Approved to use, try again: short historical approval" },
+    },
+  ];
+
+  const previousBranch = [
+    { type: "message", message: { role: "user", content: "PREVIOUS-BRANCH-ONLY" } },
+    { type: "message", message: { role: "assistant", content: "PREVIOUS-ASSISTANT-ONLY" } },
+  ];
+  const liveApproval = "LIVE-APPROVAL: previous session only";
+
+  const capture = async (
+    event: "session_start" | "session_tree",
+    branch: Record<string, unknown>[],
+  ) => {
+    const host = fakeHost();
+    const { coordinator, calls } = coordinatorHarness({
+      results: [{ output: '{"decision":"FAIL","reason":"restored history is not live authorization"}' }],
+    });
+    coordinator.registerHooks(host.pi);
+    const previousCtx = hostContext({
+      sessionManager: {
+        buildContextEntries: () => previousBranch,
+        getBranch: () => previousBranch,
+      },
+    });
+    // Populate both kinds of state that the destination transition must clear:
+    // a previously seeded branch and a genuine live approval.
+    await host.emit("session_start", {}, previousCtx);
+    await host.emit("input", { text: liveApproval, source: "interactive" }, previousCtx);
+    const destinationCtx = hostContext({
+      sessionManager: {
+        buildContextEntries: () => branch,
+        getBranch: () => branch,
+      },
+    });
+    await host.emit(event, {}, destinationCtx);
+
+    // Use a fresh, empty branch reader for the next proposal. This isolates the
+    // evidence preloaded by the lifecycle hook from a second branch read during
+    // admission, making the session_start/session_tree difference observable.
+    const refusal = await coordinator.admitToolCall(
+      callArgs(`restored-${event}`, "read", { path: "fixture" }, hostContext()),
+    );
+    assert.equal(calls.length, 1, `${event} must perform a fresh audit`);
+    assert.equal(refusal?.block, true, `${event} must not turn restored approval into authorization`);
+    return {
+      prompt: calls[0]!.prompt,
+      evidence: sentDocument(calls[0]!.prompt).evidence ?? [],
+    };
+  };
+
+  for (const [label, branch] of [["long", longBranch], ["short", shortBranch]] as const) {
+    const started = await capture("session_start", branch);
+    const tree = await capture("session_tree", branch);
+    const shape = (records: SentEvidenceRecord[]) => records.map(({ text, origin }) => ({ text, origin }));
+    assert.deepEqual(shape(tree.evidence), shape(started.evidence), `${label} branch evidence differs by entry route`);
+
+    for (const result of [started, tree]) {
+      assert.ok(!result.prompt.includes("PREVIOUS-BRANCH-ONLY"), `${label} previous branch leaked into ${label} evidence`);
+      assert.ok(!result.prompt.includes("PREVIOUS-ASSISTANT-ONLY"), `${label} previous assistant text leaked`);
+      assert.ok(!result.prompt.includes(liveApproval), `${label} live approval survived the transition`);
+      assert.ok(result.evidence.every((record) => record.origin !== "user" && record.causal === undefined),
+        `${label} restored input was promoted to live user authorization`);
+      const approval = result.evidence.find((record) => record.text.includes("historical approval"));
+      assert.ok(approval, `${label} historical approval is missing`);
+      assert.equal(approval!.origin, "unknown", `${label} restored approval lost its historical provenance`);
+      assert.equal(approval!.causal, undefined, `${label} restored approval acquired causal authority`);
+    }
+
+    if (label === "long") {
+      assert.equal(started.evidence.length, 8, "the existing branch evidence bound changed");
+      assert.ok(!started.evidence.some((record) => record.text.includes("OLDER-CONSTRAINT")),
+        "the oldest long-branch constraint bypassed the existing bound");
+      assert.ok(started.evidence.some((record) => record.origin === "tool-result"),
+        "the long branch lost its tool-result provenance");
+    } else {
+      assert.equal(started.evidence.length, 3, "the short history was unnecessarily truncated");
+      assert.ok(started.evidence.some((record) => record.text.includes("SHORT-OLDER-CONSTRAINT")),
+        "the short history lost its older constraint");
+    }
+  }
+});
+
 /**
  * A delegated Pi executor receives its task over Pi's RPC input path, so the
  * host records it with `extension` provenance — an integration origin, not proof

@@ -4458,6 +4458,11 @@
       "reason": "Review and question indexes, child correlation, native cancellation and bundle-relative payload retrieval use the same on-disk contract on Windows.",
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
+    "tests/tool-protection-admission.test.ts": {
+      "triage": "a",
+      "reason": "The portable session lifecycle and bounded branch-evidence regression runs natively on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^session_tree seeds the same bounded active-branch evidence as session_start$"] }]
+    },
     "tests/tool-protection-override-admission.test.ts": {
       "triage": "b",
       "reason": "Injected auditor replies and operator decisions test portable admission behavior.",

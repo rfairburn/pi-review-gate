@@ -724,6 +724,8 @@ jobs:
           npm ci --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
+      - name: Tool protection tree evidence parity (native Windows)
+        run: node --test --test-name-pattern="^session_tree seeds the same bounded active-branch evidence as session_start$" dist-test/tests/tool-protection-admission.test.js
       - name: Tool protection override queue and nested Pi calls (Windows)
         timeout-minutes: 3
         env:

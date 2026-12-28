@@ -67,7 +67,7 @@ const shellLogRenderer = { renderResult: expandableResult(shellLogCollapsedView,
 const shellStopRenderer = { renderResult: expandableResult(shellStopCollapsedView, renderShellStopResult) };
 const webSearchRenderer = { renderResult: expandableResult(renderWebSearchResult, renderExpandedWebSearchResult) };
 const applyPatchRenderer = { renderResult: expandableResult(renderApplyPatchResult, renderExpandedApplyPatchResult) };
-/** The one shared wrapper all 18 interactive browser tools register. The host
+/** The one shared wrapper every interactive browser tool registers. The host
  *  render context these tests build carries no tool-name field at all, so only
  *  the recorded refusal provenance can identify which tool was refused. */
 const browserToolRenderer = { renderResult: browserRenderResult };

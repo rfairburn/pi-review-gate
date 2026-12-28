@@ -48,11 +48,11 @@ import {
   type WebBrowserPermissions,
   type YouShouldKnowConfig,
 } from "../config";
-import { compactToolPurpose, DEFERRED_TOOL_SEARCH_NAME } from "../tool-inventory";
+import { DEFERRED_TOOL_SEARCH_NAME } from "../tool-inventory";
 import { alignedSettingsRows, formatByteSize, type UiContext } from "./ui";
 import { draftSlot, type DraftSlot } from "./draft";
 import { retainedSelect } from "./menu";
-import { retainedDenySelect, type DenyPickerRow } from "./deny-picker";
+import { selectRetainedToolNames } from "./tool-picker";
 import { selectWebSettings } from "./web";
 import {
   selectToolProtection,
@@ -238,63 +238,14 @@ async function selectDeniedTools(
   choices: readonly ToolChoice[],
   retained: readonly string[],
 ): Promise<void> {
-  // Caller-local last selection for this loop only (issue #140).
-  let lastKey: string | undefined;
-  // The transient search query for THIS picker only (issue #463). It is
-  // retained across the toggle redraws so a narrowed view survives a
-  // toggle, and it is never shared with the other picker.
-  let query = "";
-  while (true) {
-    const current = denied.get();
-    const available = new Set(choices.map((choice) => choice.name));
-    // The transaction-opening names and any staged denial stay configured rows
-    // while the inventory does not offer them — rendered in their CURRENT
-    // checked/unchecked state rather than derived from the deny list, so
-    // unchecking an unavailable name never makes its row disappear.
-    const absent: string[] = [];
-    const seenAbsent = new Set<string>();
-    for (const name of [...deniableToolNames(retained), ...current]) {
-      if (available.has(name) || seenAbsent.has(name)) continue;
-      seenAbsent.add(name);
-      absent.push(name);
-    }
-    const rows: DenyPickerRow[] = [
-      ...choices.map((choice) => ({
-        key: `tool:${choice.name}`,
-        label: `${choice.name}${choice.description ? ` (${compactToolPurpose(choice.description)})` : ""}  ${current.includes(choice.name) ? "✓ denied" : "✗ allowed"}`,
-        searchText: choice.name,
-      })),
-      ...absent.map((name) => ({
-        key: `tool:${name}`,
-        label: `${name} [not currently available]  ${current.includes(name) ? "✓ denied" : "✗ allowed"}`,
-        searchText: name,
-      })),
-      // The Back row is never filtered away: the nested navigation out of the
-      // picker stays available under any query.
-      { key: "back", label: "Back", searchText: "back", alwaysVisible: true },
-    ];
-    const result = await retainedDenySelect(ui, {
-      title: `${title} — Enter toggles — ${current.length} denied`,
-      rows,
-      query,
-      initialKey: lastKey,
-    });
-    // The query is view state only: it is carried into the next presentation
-    // of THIS picker and never staged into the settings draft.
-    query = result.query;
-    if (result.key === undefined) return;
-    const choice = result.key;
-    if (choice === "back") return;
-    lastKey = choice;
-    if (!choice.startsWith("tool:")) continue;
-    const name = choice.slice("tool:".length);
-    if (!isDeniableToolName(name)) continue;
-    // One write path: the accepted toggle replaces the staged list on the
-    // shared draft holder, so it is staged while this picker is still drawn.
-    denied.set(current.includes(name)
-      ? current.filter((candidate) => candidate !== name)
-      : [...current, name]);
-  }
+  await selectRetainedToolNames(ui, denied, choices, retained, {
+    title: (current) => `${title} — Enter toggles — ${current.length} denied`,
+    marker: (_name, checked) => checked ? "✓ denied" : "✗ allowed",
+    // Denial has its own loader exemption: the discovery loader is neither a
+    // candidate nor a retained unavailable row, and cannot be toggled.
+    isNameVisible: isDeniableToolName,
+    canToggle: isDeniableToolName,
+  });
 }
 
 /**

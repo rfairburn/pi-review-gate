@@ -186,6 +186,11 @@ import { basename, dirname, isAbsolute, join, resolve as resolvePath, win32 } fr
 import type { Readable, Writable } from "node:stream";
 import { EXECUTOR_TOOL_CATALOG_ENV, RUNTIME_ROLE_ENV } from "./launch";
 import { resolveNativeClaudeAttachRouteCarrier } from "./native-claude-attach-route-carrier";
+import {
+  CLAUDE_ATTACH_ROUTE_ARG,
+  CLAUDE_ATTACH_ROUTE_ENV,
+  CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS,
+} from "./native-claude-attach-route-relay";
 import { readNativeClaudeAttachRoute, type NativeClaudeAttachRoute } from "./native-claude-attach-routing-store";
 import type { PeerStatePermissionPolicy } from "./network/peer-state-permission-policy";
 import { createPeerStatePermissionPolicy } from "./network/peer-state-permissions";
@@ -237,11 +242,9 @@ export const NATIVE_MCP_RELAY_BOOTSTRAP_FLAG = "--bootstrap-file";
  * #912: the argv locator of a launch whose credentials live only in its private
  * durable route. A hosted Windows provider fork does not hand this child the
  * host's per-launch environment, so the pointer arrives in the argv the provider
- * reproduces verbatim. Restated here for the same reason the flag above is: this
- * one-shot child declares its own argv contract (a focused test pins the two
- * spellings together).
+ * reproduces verbatim. The spelling is the one every Claude relay shares.
  */
-export const CLAUDE_ATTACH_ROUTE_ARG = "--claude-attach-route";
+export { CLAUDE_ATTACH_ROUTE_ARG };
 
 /** The credential channel one relay invocation selects, or the closed refusal. */
 export type NativeMcpRelayCredentialArgv =
@@ -362,11 +365,11 @@ export const NATIVE_MCP_RELAY_FLUSH_TIMEOUT_MS = 5000;
  * (./native-claude-attach-route-windows-local-read). This
  * lane's own connect/ready ceilings ({@link NATIVE_MCP_RELAY_CONNECT_TIMEOUT_MS},
  * {@link NATIVE_MCP_RELAY_READY_TIMEOUT_MS}) are unchanged. The observer,
- * review, and MCP relays each restate this value; a focused test pins the three.
+ * review, and MCP relays share this one value.
  * Such reads are also single-flight: while one is in flight, a further startup,
  * recovery, or discovery read shares it instead of starting another read.
  */
-export const NATIVE_MCP_RELAY_WINDOWS_ARGV_ROUTE_READ_MS = 2_200;
+export const NATIVE_MCP_RELAY_WINDOWS_ARGV_ROUTE_READ_MS = CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS;
 
 /** Fixed MCP serverInfo; it carries no host, row, or launch identity. */
 export const NATIVE_MCP_RELAY_SERVER_INFO = Object.freeze({ name: "pi-review-gate", version: "1" });
@@ -2137,7 +2140,7 @@ export async function runNativeMcpRelay(options: NativeMcpRelayOptions = {}): Pr
     if (credential.kind === "usage") return { status: "usage" };
     const bootstrapFileArgument = credential.kind === "bootstrap" ? credential.bootstrapFile : undefined;
     const routeArgument = credential.kind === "route" ? credential.seedPath : undefined;
-    const environmentRoutePath = env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE;
+    const environmentRoutePath = env[CLAUDE_ATTACH_ROUTE_ENV];
     if (routeArgument !== undefined) {
       // Two pointers for one launch is a conflict, never a precedence or a merge.
       if (environmentRoutePath !== undefined) return { status: "usage" };

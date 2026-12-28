@@ -23,6 +23,7 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as net from "node:net";
 import { PassThrough, Readable, Writable } from "node:stream";
 import test, { afterEach } from "node:test";
@@ -138,6 +139,24 @@ test("the Windows argv route read budget is one value in all three relays", () =
   // The POSIX / environment-marker budgets are unchanged.
   assert.equal(CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS, 250);
   assert.equal(REVIEW_ROUTE_READ_TIMEOUT_MS, 1_000);
+});
+
+test("loading a hook relay loads neither the route carrier, the route store, nor the local reader", () => {
+  const lazy = [
+    require.resolve("../src/session-host/native-claude-attach-route-carrier"),
+    require.resolve("../src/session-host/native-claude-attach-routing-store"),
+    require.resolve("../src/session-host/native-claude-attach-route-windows-local-read"),
+  ];
+  for (const relay of [
+    require.resolve("../src/session-host/native-hook-relay"),
+    require.resolve("../src/session-host/native-review-hook-relay"),
+  ]) {
+    execFileSync(process.execPath, ["-e", `
+      const [relay, ...lazy] = process.argv.slice(1);
+      require(relay);
+      require("node:assert/strict").deepEqual(lazy.filter((path) => require.cache[path] !== undefined), []);
+    `, relay, ...lazy], { timeout: 15_000, windowsHide: true });
+  }
 });
 
 test("the observer hook's one Windows argv deadline sits inside the unchanged provider ceiling", () => {

@@ -248,6 +248,34 @@ test("a __proto__-keyed entry stays an own data key through the transaction and 
   }
 });
 
+test("rewriting a pasted image keeps __proto__ and constructor task ids as ordinary own entries", async () => {
+  const { dir, configPath, root } = await prepareFixture();
+  const temp = await writeTempImage();
+  try {
+    const ids = ["task-first", "__proto__", "constructor"];
+    const catalog: ScheduledTaskCatalog = Object.fromEntries(
+      ids.map((id) => [id, entryOf({ name: id, instructions: `Analyze ${temp}` })]),
+    );
+    const prepared = await prepareScheduledImageAssets(configPath, catalog, new Map(ids.map((id) => [id, [temp]])));
+
+    assert.deepEqual(Object.keys(prepared.catalog), ids, "every id stays, in catalog order");
+    assert.equal(Object.getPrototypeOf(prepared.catalog), Object.prototype, "no id replaced the prototype");
+    const saved = JSON.parse(JSON.stringify(prepared.catalog)) as ScheduledTaskCatalog;
+    assert.deepEqual(Object.keys(saved), ids, "every id serializes");
+    for (const id of ids) {
+      const { value, ...flags } = Object.getOwnPropertyDescriptor(prepared.catalog, id)!;
+      assert.deepEqual(flags, { writable: true, enumerable: true, configurable: true }, `${id} is ordinary data`);
+      assert.equal(value.name, id);
+      assert.equal(value.instructions.includes(temp), false, `${id} no longer names the temp image`);
+      assert.equal(value.instructions.startsWith(`Analyze ${root}`), true, `${id} names its managed copy`);
+      assert.equal(catalog[id]!.instructions, `Analyze ${temp}`, `${id} is unchanged in the caller's catalog`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(temp, { force: true });
+  }
+});
+
 test("rollback keeps created copies the persisted config references, removes the rest", async () => {
   const { dir, configPath, root } = await prepareFixture();
   const temp = await writeTempImage();

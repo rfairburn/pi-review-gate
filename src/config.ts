@@ -8,6 +8,7 @@ import { parseCronExpression } from "./scheduling/cron";
 import { isNativeReasoningEffort, nativeReasoningArgs, supportsPersistentReasoning, type NativeReasoningEffort } from "./external-agent-reasoning";
 import { DEFERRED_TOOL_SEARCH_NAME } from "./tool-inventory";
 import { isRecord } from "./record-guard";
+import { setCatalogKey } from "./settings/catalog-key";
 import {
   normalizeToolProtectionConfig,
   type ToolProtectionConfig,
@@ -798,7 +799,7 @@ export function recoverConfig(value: unknown): Pick<LoadedConfig, "config" | "wa
   const recover = (parent: Record<string, unknown>, key: string, input: unknown, path: string): void => {
     const attempt = (replacement: unknown): boolean => {
       const previous = Object.getOwnPropertyDescriptor(parent, key);
-      Object.defineProperty(parent, key, { value: replacement, configurable: true, enumerable: true, writable: true });
+      setCatalogKey(parent, key, replacement);
       try {
         normalizeConfig(candidate);
         return true;
@@ -853,7 +854,7 @@ export function recoverConfig(value: unknown): Pick<LoadedConfig, "config" | "wa
       if (previous) Object.defineProperty(candidate, key, previous);
       else delete candidate[key];
     };
-    Object.defineProperty(candidate, key, { value: input, configurable: true, enumerable: true, writable: true });
+    setCatalogKey(candidate, key, input);
     let detail = "invalid value";
     try {
       normalizeConfig(candidate);
@@ -1057,7 +1058,7 @@ function normalizeScheduledTasks(value: unknown): ScheduledTaskCatalog {
     if (entry.alreadyRun !== undefined && typeof entry.alreadyRun !== "boolean") {
       throw new Error(`scheduledTasks.${id}.alreadyRun must be a boolean`);
     }
-    defineOwnKey(catalog, id, {
+    setCatalogKey(catalog, id, {
       name,
       cron,
       enabled: entry.enabled ?? true,
@@ -1428,7 +1429,7 @@ export function frozenReviewerSelection(
   const externalAgents: ExternalAgentCatalog = {};
   for (const id of needed) {
     if (!Object.prototype.hasOwnProperty.call(catalog, id)) continue;
-    defineOwnKey(externalAgents, id, cloneExternalAgentValue(catalog[id]!));
+    setCatalogKey(externalAgents, id, cloneExternalAgentValue(catalog[id]!));
   }
   return { activeReviewers, externalAgents };
 }
@@ -1818,7 +1819,7 @@ function normalizeExternalAgents(value: unknown): ExternalAgentCatalog {
   const catalog: ExternalAgentCatalog = {};
   for (const [id, entry] of Object.entries(value)) {
     validateConfiguredId(id, "external agent");
-    defineOwnKey(catalog, id, normalizeExternalAgent(entry, id));
+    setCatalogKey(catalog, id, normalizeExternalAgent(entry, id));
   }
   return catalog;
 }
@@ -1958,7 +1959,7 @@ function normalizeWorkerResources(value: unknown): WorkerResourceCatalog {
     const key = executorSelectionKey(selection);
     if (selections.has(key)) throw new Error(`duplicate worker resource selection: ${key}`);
     selections.add(key);
-    defineOwnKey(catalog, resourceId, {
+    setCatalogKey(catalog, resourceId, {
       selection,
       maxConcurrent: normalizeRequiredWorkerCount(entry.maxConcurrent, `execution.workerResources.${resourceId}.maxConcurrent`),
     });
@@ -2156,7 +2157,7 @@ function cloneExternalAgentValue(value: ExternalAgentValue): ExternalAgentValue 
 export function cloneExternalAgentCatalog(catalog: ExternalAgentCatalog): ExternalAgentCatalog {
   const out: ExternalAgentCatalog = {};
   for (const [id, value] of Object.entries(catalog)) {
-    defineOwnKey(out, id, cloneExternalAgentValue(value));
+    setCatalogKey(out, id, cloneExternalAgentValue(value));
   }
   return out;
 }
@@ -2164,7 +2165,7 @@ export function cloneExternalAgentCatalog(catalog: ExternalAgentCatalog): Extern
 export function cloneWorkerCatalog(catalog: WorkerResourceCatalog): WorkerResourceCatalog {
   const out: WorkerResourceCatalog = {};
   for (const [resourceId, value] of Object.entries(catalog)) {
-    defineOwnKey(out, resourceId, {
+    setCatalogKey(out, resourceId, {
       selection: cloneExecutorSelection(value.selection),
       maxConcurrent: value.maxConcurrent,
     });
@@ -2176,7 +2177,7 @@ export function cloneWorkerCatalog(catalog: WorkerResourceCatalog): WorkerResour
 export function cloneScheduledTaskCatalog(catalog: ScheduledTaskCatalog): ScheduledTaskCatalog {
   const out: ScheduledTaskCatalog = {};
   for (const [id, entry] of Object.entries(catalog)) {
-    defineOwnKey(out, id, {
+    setCatalogKey(out, id, {
       ...entry,
       ...(entry.review !== undefined ? { review: cloneScheduledTaskReviewOverride(entry.review) } : {}),
     });
@@ -2188,11 +2189,6 @@ function cloneScheduledTaskReviewOverride(override: ScheduledTaskReviewOverride)
   return override.mode === "off"
     ? { mode: "off" }
     : { mode: "selected", reviewers: override.reviewers.map((reviewer) => ({ ...reviewer })) };
-}
-
-/** Define an own data property even for keys like "__proto__" or "constructor". */
-function defineOwnKey<K extends string>(target: Record<K, unknown>, key: K, value: unknown): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 function normalizeStringRecord(value: unknown, field: string): Record<string, string> | undefined {

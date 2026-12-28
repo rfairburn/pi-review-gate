@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { cloneExternalAgentCatalog, effectiveReviewSettings, normalizeConfig, resolvedExternalAgent, resolvedWorkerCatalog, type ExternalAgentValue, type ReviewGateConfig } from "../config";
 import { isRecord } from "../record-guard";
+import { setCatalogKey } from "./catalog-key";
 import { selectExternalAgentCreation, selectExternalAgentEdit, type ExternalAgentFormBranch } from "./external-agents";
 import { retainedSelect } from "./menu";
 import type { UiContext } from "./ui";
@@ -61,7 +62,7 @@ export function changeExternalAgent(config: ReviewGateConfig, id: string, nextId
   const next = structuredClone(config);
   next.externalAgents = cloneExternalAgentCatalog(next.externalAgents ?? {});
   delete next.externalAgents[id];
-  if (nextId !== undefined) Object.defineProperty(next.externalAgents, nextId, { value: structuredClone(definition), enumerable: true, writable: true, configurable: true });
+  if (nextId !== undefined) setCatalogKey(next.externalAgents, nextId, structuredClone(definition));
   const notices = [`Staged ${nextId === undefined ? "deletion" : "edit"} of external worker ${id}${nextId && nextId !== id ? ` → ${nextId}` : ""}. Save applies; Cancel discards.`];
   const resources = resolvedWorkerCatalog(next);
   const removed = new Set<string>();

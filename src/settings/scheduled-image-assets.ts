@@ -63,6 +63,7 @@ import { open, chmod, lstat, mkdir, readFile, rename, rmdir, stat, unlink } from
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { cloneScheduledTaskCatalog, type ScheduledTaskCatalog } from "../config";
+import { setCatalogKey } from "./catalog-key";
 
 /** Hard upper bound for one managed scheduled-image asset. */
 export const MAX_SCHEDULED_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -327,7 +328,7 @@ export async function prepareScheduledImageAssets(
         // verbatim-substring replacement is exact.
         instructions = instructions.split(source).join(managedPath);
       }
-      setCatalogEntry(prepared.catalog, id, { ...entry, instructions });
+      setCatalogKey(prepared.catalog, id, { ...entry, instructions });
     }
     return prepared;
   } catch (error) {
@@ -645,18 +646,6 @@ async function fsyncDirectory(dir: string): Promise<void> {
   if (!handle) return;
   await handle.sync().catch(() => undefined);
   await handle.close().catch(() => undefined);
-}
-
-/**
- * Define a rewritten entry as an own enumerable, writable, configurable data
- * property — prototype-safe exactly like `defineOwnKey` (src/config.ts) and
- * `setCatalogKey` (src/settings/catalog-key.ts): a scheduled-task id of
- * `__proto__` (accepted by the config id grammar and created as an own JSON
- * key) must stay data, never become a prototype assignment that silently
- * drops the entry from the catalog Save persists.
- */
-function setCatalogEntry(catalog: ScheduledTaskCatalog, id: string, entry: ScheduledTaskCatalog[string]): void {
-  Object.defineProperty(catalog, id, { value: entry, enumerable: true, writable: true, configurable: true });
 }
 
 function messageOf(error: unknown): string {

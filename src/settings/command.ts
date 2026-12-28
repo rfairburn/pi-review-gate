@@ -27,6 +27,7 @@ import { registerHook, sendNotice } from "../pi";
 import { TOOLS_ONLY_LABEL, WORKSPACE_CHANGES_LABEL } from "../review-evidence";
 import { publishForegroundEscape } from "../foreground-escape";
 import { abortActiveNativeEditorField } from "../native-editor-bridge";
+import { setCatalogKey } from "./catalog-key";
 import { createMenuActionFence, retainedSelect, type MenuCustomFactory, type SettingsSaveControl } from "./menu";
 import { captureExternalAgentReferenceBaseline, changeExternalAgent, manageExternalAgents, stageExternalAgentOperation, type ExternalAgentOperation } from "./external-agent-catalog";
 import { projectExternalAgentValue, type ExternalAgentFormBranch, type ExternalAgentFormBranchSnapshot } from "./external-agents";
@@ -1146,7 +1147,7 @@ async function runSettingsMenu(
     if (choice === "externalAgents") {
       await manageExternalAgents(input.ui, draftConfig, async (id, nextId, definition) => {
         if (!Object.hasOwn(draftConfig.externalAgents ?? {}, id)) {
-          Object.defineProperty(draftConfig.externalAgents!, id, { value: definition, enumerable: true, writable: true, configurable: true });
+          setCatalogKey(draftConfig.externalAgents!, id, definition);
           // A creation has no on-disk original: never capture an opening
           // baseline for it (issue #294), or a later reopen would invent one.
           stageExternalAgentOperation(externalAgentOperations, externalAgentOpening, id, nextId, definition, true);

@@ -42,6 +42,7 @@ import {
 } from "../src/session-host/native-callback-delivery-state";
 import type { OwnedCodexBackendLease, OwnedCodexBackendReady } from "../src/session-host/native-codex-backend";
 import { createRelayedOwnedCodexBackendFactory } from "../src/session-host/native-codex-owned-composite";
+import type { NativeCodexTuiRootCallbackFactsReader } from "../src/session-host/native-codex-tui-root-facts";
 import { NATIVE_CODEX_TUI_RELAY_HELPER_REQUEST_ID_PREFIXES } from "../src/session-host/native-codex-tui-relay";
 import { createNativeManagedHostLane, type NativeManagedHostLane } from "../src/session-host/native-managed-host-lane";
 import { createNativeStatusObserverFactory } from "../src/session-host/native-observer-factory";
@@ -309,7 +310,10 @@ class FakePty implements InstancePty {
 }
 
 /** One Codex row whose TUI is played by the test, with a working callback sender. */
-async function codexFixture(t: Hooks) {
+async function codexFixture(
+  t: Hooks,
+  wrapReader?: (reader: NativeCodexTuiRootCallbackFactsReader) => NativeCodexTuiRootCallbackFactsReader,
+) {
   const disposers: Array<() => unknown> = [];
   const raw = mkdtempSync(join(tmpdir(), "prg-callback-pause-"));
   t.after(async () => {
@@ -526,7 +530,17 @@ async function codexFixture(t: Hooks) {
     },
     nativeStatusObserverFactory: createNativeStatusObserverFactory({ ownedCodexBackend: true }),
     nativeMcpLane: { ...armed.host.lane, codexContinuity: true },
-    ownedCodexBackendFactory: (request) => (lease = relayed(request)),
+    ownedCodexBackendFactory: (request) => {
+      const real = relayed(request);
+      lease = real;
+      return wrapReader === undefined ? real : {
+        identity: real.identity,
+        settlement: real.settlement,
+        status: () => real.status(),
+        requestStop: () => real.requestStop(),
+        readiness: real.readiness.then((ready) => ({ ...ready, tuiRootCallbackFacts: wrapReader(ready.tuiRootCallbackFacts!) })),
+      };
+    },
     nativeCodexCallback: true,
     ptyFactory: (descriptor) => {
       const pty = new FakePty(descriptor);
@@ -726,4 +740,77 @@ test("#1060 Codex fixture: Esc while a callback is connecting is the same pause 
   await codex.startTurn();
   await waitFor(() => codex.card() === undefined, 4000);
   assert.deepEqual(codex.writes(), [], "never replayed");
+});
+
+test("#796 Codex fixture: a sender and its loss label name the same first failing callback proof, read in one order from the lease's own reader", async (t) => {
+  type Reader = NativeCodexTuiRootCallbackFactsReader;
+  const reads: string[] = [];
+  let answers: Partial<Pick<Reader, "callbackFacts" | "callbackServerInput" | "callbackUserInterrupt">> = {};
+  const codex = await codexFixture(t, (real) => {
+    const reader: Reader = {
+      ...real,
+      callbackFacts() {
+        assert.equal(this, reader, "read on the lease's own reader");
+        reads.push("facts");
+        return (answers.callbackFacts ?? real.callbackFacts)();
+      },
+      callbackServerInput() {
+        assert.equal(this, reader, "read on the lease's own reader");
+        reads.push("input");
+        return (answers.callbackServerInput ?? real.callbackServerInput!)();
+      },
+      callbackUserInterrupt() {
+        assert.equal(this, reader, "read on the lease's own reader");
+        reads.push("interrupt");
+        return (answers.callbackUserInterrupt ?? real.callbackUserInterrupt!)();
+      },
+    };
+    return reader;
+  });
+  const sender = codex.manager.nativeCodexCallbackSender(codex.id)!;
+  const root = codex.facts()!;
+  const { threadId, runId } = root;
+  const fail = (): never => { throw new Error("unreadable"); };
+  const input = (serverInput: "none" | "pending" | "unknown", over = {}) => () => ({ threadId, runId, serverInput, ...over });
+  const facts = (over: object) => () => ({ ...root, ...over });
+  const stopped = facts({ userStop: "stopped" });
+
+  const gate = ["facts", "input"];
+  const cases: readonly (readonly [string, typeof answers, string | undefined, readonly string[]])[] = [
+    ["current", {}, undefined, gate],
+    ["facts throw", { callbackFacts: fail }, "facts-unavailable", ["facts"]],
+    ["no facts", { callbackFacts: () => null }, "facts-unavailable", ["facts"]],
+    ["another root", { callbackFacts: facts({ threadId: "another" }), callbackServerInput: fail }, "facts-thread-mismatch", ["facts"]],
+    ["input throws", { callbackServerInput: fail }, "server-input-pending", gate],
+    ["no input proof", { callbackServerInput: () => null }, "server-input-pending", gate],
+    ["input of another root", { callbackServerInput: input("none", { threadId: "another" }) }, "server-input-pending", gate],
+    ["input of another generation", { callbackServerInput: input("none", { runId: "another" }) }, "server-input-pending", gate],
+    ["input unknown", { callbackServerInput: input("unknown") }, "server-input-pending", gate],
+    ["input before a stop", { callbackFacts: stopped, callbackServerInput: input("pending") }, "server-input-pending", gate],
+    ["another generation before activity", {
+      callbackFacts: facts({ runId: "another", activity: { state: "unknown" } }), callbackServerInput: input("none", { runId: "another" }),
+    }, "connection-changed", gate],
+    ["activity before a stop", { callbackFacts: facts({ activity: { state: "unknown" }, userStop: "stopped" }) }, "activity-unknown", gate],
+    ["stop unknown", { callbackFacts: facts({ userStop: "unknown" }) }, "stop-unknown", gate],
+    ["stop unproved", { callbackFacts: stopped, callbackUserInterrupt: () => null }, "turn-interrupted", [...gate, "interrupt"]],
+    ["interrupt throws", { callbackFacts: stopped, callbackUserInterrupt: fail }, "turn-interrupted", [...gate, "interrupt"]],
+    ["interrupt of another generation", { callbackFacts: stopped, callbackUserInterrupt: () => ({ threadId, runId: "another" }) },
+      "turn-interrupted", [...gate, "interrupt"]],
+    ["interrupt of this root", { callbackFacts: stopped, callbackUserInterrupt: () => ({ threadId, runId }) },
+      NATIVE_CALLBACK_USER_INTERRUPTED, [...gate, "interrupt"]],
+    ["current again", {}, undefined, gate],
+  ];
+  for (const [name, next, reason, order] of cases) {
+    answers = next;
+    reads.length = 0;
+    assert.equal(sender.isCurrent(), reason === undefined, name);
+    assert.deepEqual(reads, order, `${name}: one fresh read per proof, in order`);
+    reads.length = 0;
+    assert.equal(codex.loss(), reason, name);
+    // The label stops at a shared root proof; past those it asks the sender's own gates afresh.
+    const past = reason !== "facts-unavailable" && reason !== "facts-thread-mismatch" && reason !== "server-input-pending";
+    assert.deepEqual(reads, past ? [...gate, ...order] : order, `${name}: the label's reads`);
+    assert.equal(codex.manager.nativeCodexCallbackSender(codex.id), reason === undefined ? sender : undefined, name);
+  }
+  assert.deepEqual(codex.writes(), []);
 });

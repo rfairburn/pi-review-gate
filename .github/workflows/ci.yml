@@ -2300,6 +2300,9 @@ jobs:
           --test-name-pattern="^routine saves write only the manifest and changed archives, reusing settled archives$"
           --test-name-pattern="^\x23780 wave-root cleanup treats only positive absence as settled, never an existing or unreadable entry$"
           dist-test/tests/background-controller-persistence.test.js
+      - name: Controller shutdown and interrupt save failures (native)
+        timeout-minutes: 5
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/background-controller-shutdown-save-failures.test.js
       - name: Fresh execute dispatch after cloning into the workspace (native)
         # Use real Git for Windows, whose top-level spelling differs from Node's.
         # #833: the retargeted-ancestor control plants its workspace alias with

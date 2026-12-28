@@ -191,6 +191,16 @@
         }
       ]
     },
+    "tests/background-controller-shutdown-save-failures.test.ts": {
+      "triage": "a",
+      "reason": "The rejected-save shutdown and interrupt cases use controlled in-process workers and durable temporary manifests, so all three lifecycle failure cases run natively on Windows without a platform-specific process wrapper.",
+      "nativeCases": [
+        "#1415 shutdown attempts every group save and still settles workers after a rejected save",
+        "#1415 interrupt still stops and reports a rejected prerequisite save after verified settlement",
+        "#1415 interrupt keeps merge blocked and never acknowledges an unverified writer after a save rejection"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/background-controller-recovery-effect-guard.test.ts": {
       "triage": "b",
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."

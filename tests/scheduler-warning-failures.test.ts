@@ -302,7 +302,11 @@ for (const step of ["save", "display", "report"] as const) {
           // Also after a failed check, so that teardown never waits for these saves.
           others.resolve();
         }
-        await stopping;
+        if (step === "save" && stop === "shutdown") {
+          await assert.rejects(stopping, { message: "injected save failure" });
+        } else {
+          await stopping;
+        }
         await fixture.idle();
         assert.deepEqual(fixture.launches, []);
         assert.deepEqual([fixture.leases(), fixture.reservations()], [0, 0]);
@@ -330,6 +334,106 @@ test("#1442 a task detached while its warning is shown is not started afterwards
     assert.deepEqual([fixture.leases(), fixture.reservations()], [0, 0]);
   });
 });
+
+test("#1442 a next-owner request survives a completed detach while an old warning is shown", async () => {
+  await withFixture(async (fixture) => {
+    await queueBehindBlocker(fixture);
+    const reached = deferred();
+    const held = deferred();
+    fixture.hooks.notify = async (message) => {
+      if (!SETTINGS_WARNING.test(message)) return;
+      reached.resolve();
+      await held.promise;
+    };
+    fixture.settle("blocker");
+    await reached.promise;
+    try {
+      await fixture.controller.detach();
+      await fixture.start("C");
+      assert.deepEqual(fixture.launches, [], "C cannot launch while the old pass still holds pumping");
+      held.resolve();
+      await waitFor(() => fixture.launches.includes("C"), 5_000);
+      assert.deepEqual(fixture.launches, ["C"]);
+      assert.deepEqual([fixture.leases(), fixture.reservations()], [1, 0]);
+      fixture.settle("C");
+      await waitFor(() => fixture.leases() === 0);
+    } finally {
+      held.resolve();
+    }
+  });
+});
+
+for (const step of ["save", "display"] as const) {
+  test(`#1442 a successful warning ${step} while detach drains another save starts nothing`, async () => {
+    await withFixture(async (fixture) => {
+      const { a, b } = await queueBehindBlocker(fixture);
+      const otherSaveReached = deferred();
+      const releaseOtherSave = deferred();
+      const warningSaveReached = deferred();
+      const releaseWarningSave = deferred();
+      const displayReached = deferred();
+      const releaseDisplay = deferred();
+      let holdOtherSave = true;
+      let holdWarningSave = step === "save";
+      fixture.hooks.save = (executionId) => {
+        if (executionId === b && holdOtherSave) {
+          holdOtherSave = false;
+          otherSaveReached.resolve();
+          return releaseOtherSave.promise;
+        }
+        if (executionId === a && holdWarningSave) {
+          holdWarningSave = false;
+          warningSaveReached.resolve();
+          return releaseWarningSave.promise;
+        }
+        return undefined;
+      };
+      if (step === "display") {
+        fixture.hooks.notify = (message) => {
+          if (!SETTINGS_WARNING.test(message)) return undefined;
+          displayReached.resolve();
+          return releaseDisplay.promise;
+        };
+      }
+
+      // Keep a separate save tail registered. Detach must still be draining
+      // this operation when the warning save/display completes successfully.
+      const otherSave = controllerInternals(fixture.controller).save(fixture.group(b));
+      void otherSave.catch(() => undefined);
+      let detaching: Promise<void> | undefined;
+      let detachFinished = false;
+      try {
+        await otherSaveReached.promise;
+        fixture.settle("blocker");
+        if (step === "save") await warningSaveReached.promise;
+        else await displayReached.promise;
+        detaching = fixture.controller.detach().then(() => { detachFinished = true; });
+        void detaching.catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(detachFinished, false, "detach is still draining the other save");
+        if (step === "save") releaseWarningSave.resolve();
+        else releaseDisplay.resolve();
+        await fixture.idle();
+        assert.equal(detachFinished, false, "the other save is still draining");
+        assert.deepEqual(fixture.launches, []);
+        assert.deepEqual([fixture.leases(), fixture.reservations()], [0, 0]);
+        if (step === "save") {
+          assert.equal(fixture.notices.some((message) => SETTINGS_WARNING.test(message)), false,
+            "a stale warning is not shown after the owner changes");
+        }
+      } finally {
+        releaseWarningSave.resolve();
+        releaseDisplay.resolve();
+        releaseOtherSave.resolve();
+        await otherSave.catch(() => undefined);
+        if (detaching) await detaching.catch(() => undefined);
+      }
+      await fixture.idle();
+      assert.deepEqual(fixture.launches, []);
+      assert.deepEqual([fixture.leases(), fixture.reservations()], [0, 0]);
+    });
+  });
+}
 
 for (const failures of ["every", "first"] as const) {
   test(`#1442 a scheduled task whose worker was removed still fails, and the queue moves on, when ${failures} save fails`, async () => {

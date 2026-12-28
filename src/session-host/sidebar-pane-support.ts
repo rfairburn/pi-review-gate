@@ -1,0 +1,137 @@
+/**
+ * Pure row drawing, hit geometry, and menu-row helpers shared by the session-host
+ * sidebar and the panes it hosts. No state, no I/O, and no import of the sidebar.
+ */
+import { matchesKey, truncateToWidth, visibleWidth } from "pi-session-host-tui";
+
+import type { SessionHostFieldRender } from "./field-editor";
+import { asHostKeyId } from "./host-shortcuts";
+
+/**
+ * One row of the Settings submenu, the Theme pane, or the Logging pane. All are host-owned
+ * menus: every label is fixed, bounded text its pane owns, and a row names
+ * an existing capability rather than a new one.
+ */
+export interface SettingsPaneRow {
+  readonly key: string;
+  readonly text: string;
+  /** True for the row marking the current value (the active appearance). */
+  readonly current?: boolean;
+}
+
+/** One settings menu row paired with the pane row it was actually drawn on. */
+export interface DisplayedSettingsRow {
+  readonly paneRow: number;
+  readonly row: SettingsPaneRow;
+}
+
+/** Row identity and drawn wording: a changed label never reuses an old map. */
+export function sameSettingsPaneRow(a: SettingsPaneRow, b: SettingsPaneRow): boolean {
+  return a.key === b.key && a.text === b.text;
+}
+
+/**
+ * Standard Shift+Tab, as the pinned matcher identifies it. The canonical xterm
+ * back-tab packet is accepted as the same gesture because that legacy encoding
+ * carries no modifier bits, exactly like the sidebar's ordinary F-key packets.
+ */
+export function matchesShiftTab(data: string): boolean {
+  return matchesKey(data, asHostKeyId("shift+tab")) || data === "\x1b[Z";
+}
+
+/** Wraps one padded pane row with explicit SGR reset boundaries. */
+export function wrapRow(text: string, cols: number, sgr?: string): string {
+  const padded = truncateToWidth(text, cols, "...", true);
+  return sgr === undefined
+    ? `\x1b[0m${padded}\x1b[0m`
+    : `\x1b[0m${sgr}${padded}\x1b[0m`;
+}
+
+/**
+ * Word-wraps generated hint segments into lines of at most `cols` visible
+ * width, separated by " | ". Hints are never ellipsized: a segment that does
+ * not fit moves whole to the next line, and only a segment wider than the
+ * pane is word-wrapped. Returns undefined when even one word cannot fit, so
+ * callers fall back to the truthful too-small pane instead of half-hints.
+ */
+export function wrapHintLines(segments: readonly string[], cols: number, separator = " | "): string[] | undefined {
+  const lines: string[] = [];
+  let current = "";
+  for (const segment of segments) {
+    if (visibleWidth(segment) > cols) {
+      // Wider than the pane as a unit: it starts its own line and word-wraps,
+      // so hint separators are never lost or merged.
+      if (current !== "") {
+        lines.push(current);
+        current = "";
+      }
+      for (const word of segment.split(" ")) {
+        if (word.length === 0) continue;
+        if (visibleWidth(word) > cols) return undefined;
+        const candidate = current === "" ? word : `${current} ${word}`;
+        if (visibleWidth(candidate) <= cols) {
+          current = candidate;
+        } else {
+          lines.push(current);
+          current = word;
+        }
+      }
+      continue;
+    }
+    const candidate = current === "" ? segment : `${current}${separator}${segment}`;
+    if (visibleWidth(candidate) <= cols) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = segment;
+    }
+  }
+  if (current !== "") lines.push(current);
+  return lines.length > 0 ? lines : [""];
+}
+
+export function blankLines(count: number): string[] {
+  return Array.from({ length: count }, () => "");
+}
+
+/**
+ * The rows one labeled native field occupies, in pane order.
+ *
+ * The label belongs beside the field's editable body row, which the field
+ * adapter reports from the pinned Editor's own layout contract: the public
+ * Editor renders its top border first and its editable rows after it, so the
+ * body row is structural and never the caret. The label therefore stays put
+ * while the caret moves within the field or a value wraps over several rows.
+ * Every other row keeps the same-width gutter, so the value column, the native
+ * cursor geometry, the Editor's clipping, and its tiny-pane refusal stay exactly
+ * as the field rendered them. All session-host field panes (New/Edit, Host
+ * shortcuts, and the Network listen/Add-destination editors) place their label
+ * through this one seam instead of assuming row 0.
+ *
+ * A frame whose row budget never reaches the Editor's body row returns
+ * undefined: callers keep their existing truthful too-small refusal rather than
+ * labelling a border row or forcing out-of-range native geometry into range.
+ */
+export function labeledFieldRows(
+  frame: SessionHostFieldRender,
+  rowCount: number,
+  prefix: string,
+  prefixWidth: number,
+  cols: number,
+): string[] | undefined {
+  const bodyRow = frame.contentRow;
+  if (!Number.isSafeInteger(bodyRow) || bodyRow < 0 || bodyRow >= rowCount) return undefined;
+  const gutter = " ".repeat(prefixWidth);
+  const rows: string[] = [];
+  for (let index = 0; index < rowCount; index += 1) {
+    const source = frame.lines[index] ?? "";
+    rows.push(wrapRow(index === bodyRow ? `${prefix}${source}` : `${gutter}${source}`, cols));
+  }
+  return rows;
+}
+
+export function validHitGeometry(column: number, row: number, cols: number, rows: number): boolean {
+  return Number.isSafeInteger(column) && column >= 0 && Number.isSafeInteger(row) && row >= 0
+    && Number.isSafeInteger(cols) && cols > 0 && column < cols
+    && Number.isSafeInteger(rows) && rows > 0 && row < rows;
+}

@@ -10,3 +10,6 @@
     result cannot be saved. The notice now says so, and the queue moves on.
   - A subtask whose session was closed while its warning was being shown is no
     longer started afterwards.
+  - Reopening a session defers queued dispatch and scheduled-route invalidation
+    until the saved conflict gates are installed; the restore's final pump still
+    performs the normal dispatch or invalidation.

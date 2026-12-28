@@ -471,3 +471,100 @@ for (const failures of ["every", "first"] as const) {
     });
   });
 }
+
+test("#1442 restore defers queued dispatch until its final pump after the owner handoff", async () => {
+  await withFixture(async (fixture) => {
+    const { controller, config } = fixture;
+    config.execution!.maxWorkers = 0;
+    const executionId = await fixture.start("restored");
+    const group = fixture.group(executionId);
+    const savedGateRoot = join(fixture.root, "saved-gate-root");
+    const snapshot = {
+      waveRoots: [],
+      bundles: [],
+      groupRoots: [group.root],
+      conflictGates: [{
+        executionId: "saved-gate-execution",
+        taskId: "saved-gate-task",
+        sourceRoot: savedGateRoot,
+        paths: ["saved.txt"],
+        activatedAt: new Date().toISOString(),
+        manifestPath: join(savedGateRoot, "manifest.json"),
+        reason: "saved gate awaiting the owner handoff",
+      }],
+    };
+    await controller.detach();
+    config.execution!.maxWorkers = 1;
+    fixture.launches.length = 0;
+
+    const held = deferred();
+    let restoreSaveReached = false;
+    fixture.hooks.save = (savedExecutionId) => {
+      if (savedExecutionId !== executionId || restoreSaveReached) return;
+      restoreSaveReached = true;
+      return held.promise;
+    };
+    const restoring = controller.restore(snapshot);
+    try {
+      await waitFor(() => restoreSaveReached, 5_000);
+      assert.equal(controller.inspect(executionId).tasks[0]!.state, "queued");
+      assert.equal(controller.associations().conflictGates?.length ?? 0, 0,
+        "the saved gate is not installed while the restore walk is paused");
+
+      controller.refreshPool();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(fixture.launches, [], "refreshPool must not dispatch during the restore walk");
+    } finally {
+      held.resolve();
+      await restoring;
+    }
+
+    await waitFor(() => fixture.launches.length === 1, 5_000);
+    assert.deepEqual(fixture.launches, ["restored"], "the existing final pump dispatches normally");
+    assert.equal(controller.associations().conflictGates?.[0]?.executionId, "saved-gate-execution");
+    fixture.settle("restored");
+    await waitFor(() => fixture.leases() === 0, 5_000);
+  });
+});
+
+test("#1442 restore defers scheduled-route invalidation until its final pump", async () => {
+  await withFixture(async (fixture) => {
+    const { controller, config } = fixture;
+    config.execution!.maxWorkers = 0;
+    const executionId = await fixture.start("invalid", { pinned: true });
+    const group = fixture.group(executionId);
+    delete config.execution!.workerResources!.pinned;
+    await controller.detach();
+    config.execution!.maxWorkers = 1;
+    fixture.launches.length = 0;
+    fixture.notices.length = 0;
+
+    const held = deferred();
+    let restoreSaveReached = false;
+    fixture.hooks.save = (savedExecutionId) => {
+      if (savedExecutionId !== executionId || restoreSaveReached) return;
+      restoreSaveReached = true;
+      return held.promise;
+    };
+    const restoring = controller.restore({ waveRoots: [], bundles: [], groupRoots: [group.root] });
+    try {
+      await waitFor(() => restoreSaveReached, 5_000);
+      assert.equal(controller.inspect(executionId).tasks[0]!.state, "queued");
+      controller.refreshPool();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(controller.inspect(executionId).tasks[0]!.state, "queued",
+        "refreshPool must not invalidate a scheduled route during the restore walk");
+      assert.equal(fixture.notices.some((message) => message.includes("Scheduled task nightly cannot run")), false);
+    } finally {
+      held.resolve();
+      await restoring;
+    }
+
+    await waitFor(() => controller.inspect(executionId).tasks[0]!.state === "failed", 5_000);
+    await fixture.idle();
+    assert.deepEqual(fixture.launches, []);
+    assert.equal(fixture.notices.filter((message) => message.includes("Scheduled task nightly cannot run")).length, 1,
+      "the final pump performs the normal scheduled-route invalidation once");
+    assert.deepEqual([fixture.leases(), fixture.reservations()], [0, 0]);
+  });
+});

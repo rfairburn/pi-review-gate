@@ -1182,6 +1182,8 @@ export class BackgroundExecutionController {
   private readonly restoreOmittedSiblingGates = new Map<string, BackgroundConflictGate>();
   private pumping = false;
   private pumpRequested = false;
+  /** Exact restore whose final pump may be requested behind an active pass. */
+  private pumpRequestedRestore?: symbol;
   private scopedModels: string[] = [];
   /** #682: the validated, nonpersisted host-admitted Pi executable, or undefined. */
   private readonly admittedPiCommand: string | undefined;
@@ -3120,7 +3122,9 @@ export class BackgroundExecutionController {
       if (!restoreIsCurrent()) return;
     }
     this.signalActivityReadiness();
-    void this.pump();
+    // The final pump is the sole exception to the restore fence. Passing the
+    // exact owner token prevents a superseding restore from inheriting it.
+    void this.pump(ownerRestore);
     if (durabilityNoticeFailed) throw durabilityNoticeError;
   }
 
@@ -6575,6 +6579,7 @@ export class BackgroundExecutionController {
         this.reservedLaunches.clear();
         this.shuttingDown = false;
         this.pumpRequested = false;
+        this.pumpRequestedRestore = undefined;
         // #25 multi-target: release every outstanding root's block; the
         // persisted snapshot re-blocks each gate on restore.
         this.conflictGates.clear();
@@ -6719,10 +6724,11 @@ export class BackgroundExecutionController {
       .filter((run) => run.tasks.length > 0);
   }
 
-  private async pump(): Promise<void> {
+  private async pump(restoreFinalOwner?: symbol): Promise<void> {
     if (this.shuttingDown || this.detaching > 0) return;
     if (this.pumping) {
       this.pumpRequested = true;
+      if (restoreFinalOwner !== undefined) this.pumpRequestedRestore = restoreFinalOwner;
       return;
     }
     this.pumping = true;
@@ -6730,12 +6736,11 @@ export class BackgroundExecutionController {
     // A later pass considers them again; nothing schedules one for them.
     const passedOver = new Set<BackgroundTaskRecord>();
     const epoch = this.detachEpoch;
-    // A failure during shutdown or detach ends the pass, so that carrying on
-    // after it never starts work for an owner that is going away. Restore's
-    // final pump runs before its outer finally clears activeOwnerRestore, so
-    // fence the detach epoch directly rather than treating that final pump as
-    // a stale owner.
-    const stopping = () => this.shuttingDown || this.detaching > 0 || this.detachEpoch !== epoch;
+    // A failure during shutdown, detach, or a restore owner handoff ends the
+    // pass. The final restore pump carries its exact owner token: it may run
+    // after the gates are installed, but a superseding restore remains fenced.
+    const stopping = () => this.shuttingDown || this.detaching > 0 || this.detachEpoch !== epoch
+      || (this.activeOwnerRestore !== undefined && this.activeOwnerRestore !== restoreFinalOwner);
     const dispatchable = (
       queued: QueuedTask,
       pendingContinuation: BackgroundTaskRecord["pendingContinuation"],
@@ -6871,8 +6876,10 @@ export class BackgroundExecutionController {
       // A request that survives a completed detach belongs to the current
       // owner: detach clears earlier ones. The new pass captures its own epoch.
       if (this.pumpRequested && !this.shuttingDown && this.detaching === 0) {
+        const requestedRestore = this.pumpRequestedRestore ?? restoreFinalOwner;
         this.pumpRequested = false;
-        void this.pump();
+        this.pumpRequestedRestore = undefined;
+        void this.pump(requestedRestore);
       }
     }
   }

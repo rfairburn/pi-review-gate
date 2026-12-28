@@ -180,6 +180,107 @@ test("extractReviewTextFromPiJsonl reads assistant text and pi usage", () => {
   assert.equal(extracted.usage?.totalTokens, 1150);
 });
 
+// Event shapes of Pi 1.12.0 `--mode json` and RPC: updates carry the open response's cumulative
+// usage, `message_end` its final usage, and `turn_end` repeats the finished message.
+const piUsage = (input: number, output: number, cacheRead = 0) => ({
+  input, output, cacheRead, cacheWrite: 0, totalTokens: input + output + cacheRead, cost: { total: (input + output) / 1000 },
+});
+type PiUsage = ReturnType<typeof piUsage>;
+const piAssistant = (text: string, usage?: PiUsage, errorMessage?: string) => ({
+  role: "assistant", content: text ? [{ type: "text", text }] : [], usage, errorMessage,
+});
+const piUpdate = (usage: PiUsage) => ({
+  type: "message_update", usage, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "x" },
+});
+const piStart = (usage = piUsage(0, 0)) => ({ type: "message_start", message: piAssistant("", usage) });
+const piEnd = (text: string, usage?: PiUsage) => ({ type: "message_end", message: piAssistant(text, usage) });
+const piTurnEnd = (text: string, usage: PiUsage) => ({ type: "turn_end", message: piAssistant(text, usage), toolResults: [] });
+const piTurn = (text: string, usage: PiUsage, ...afterMessage: object[]) => [
+  { type: "turn_start" },
+  piStart(),
+  piUpdate({ ...usage, output: 1 }),
+  piUpdate(usage),
+  piEnd(text, usage),
+  ...afterMessage,
+  piTurnEnd(text, usage),
+];
+const extractPi = (events: object[]) => extractReviewTextFromPiJsonl(events.map((event) => JSON.stringify(event)).join("\n"));
+
+test("Pi extraction totals a reviewer that reads a file and then answers, once per response", () => {
+  const read = piUsage(1000, 50);
+  const answer = piUsage(200, 150, 1000);
+  const toolResult = { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "file" }] };
+  const { usage, text } = extractPi([
+    { type: "agent_start" },
+    ...piTurn("reading", read,
+      { type: "tool_execution_start", toolCallId: "call_1", toolName: "read", args: {} },
+      { type: "message_start", message: toolResult },
+      { type: "message_end", message: toolResult }),
+    ...piTurn("final answer", answer),
+    { type: "agent_end", messages: [piAssistant("reading", read), toolResult, piAssistant("final answer", answer)] },
+  ]);
+
+  assert.equal(text, "final answer");
+  assert.equal(usage?.inputTokens, 1200);
+  assert.equal(usage?.cachedInputTokens, 1000);
+  assert.equal(usage?.totalInputTokens, 2200);
+  assert.equal(usage?.outputTokens, 200);
+  assert.equal(usage?.totalTokens, 2400);
+  assert.equal(
+    formatTokenUsage(usage),
+    "review tokens (this pass): input 2.2k (uncached 1.2k, cached 1.0k, cache-write 0), out 200, total 2.4k, cost $1.4000",
+  );
+});
+
+test("Pi extraction keeps a single response's usage and raw record unchanged", () => {
+  const only = piUsage(800, 125, 200);
+  const { usage } = extractPi(piTurn("answer", only));
+  assert.equal(usage?.totalTokens, 1125);
+  assert.deepEqual(usage?.raw, only);
+});
+
+test("Pi extraction counts the latest snapshot of a response cut off mid-stream", () => {
+  const open = [{ type: "turn_start" }, piStart(), piUpdate(piUsage(300, 1)), piUpdate(piUsage(300, 40))];
+  const alone = extractPi(open);
+  assert.equal(alone.usage?.totalTokens, 340);
+  assert.deepEqual(alone.usage?.raw, piUsage(300, 40));
+  assert.equal(extractPi([...piTurn("reading", piUsage(100, 10)), ...open]).usage?.totalTokens, 450);
+
+  // Pi reports a mid-stream exception as a new zero-usage message; the open one never ends.
+  const failed = piAssistant("", piUsage(0, 0), "socket closed");
+  assert.equal(extractPi([
+    ...open,
+    { type: "message_start", message: failed },
+    { type: "message_end", message: failed },
+    { type: "turn_end", message: failed, toolResults: [] },
+  ]).usage?.totalTokens, 340);
+});
+
+test("Pi extraction counts retried responses and usage a tool reports", () => {
+  const nested = { role: "toolResult", toolCallId: "call_1", content: [], usage: piUsage(20, 5) };
+  const { usage } = extractPi([
+    ...piTurn("", piUsage(100, 0)),
+    { type: "auto_retry_start", attempt: 1, maxAttempts: 3, errorMessage: "overloaded" },
+    ...piTurn("reading", piUsage(100, 10), { type: "message_start", message: nested }, { type: "message_end", message: nested }),
+    ...piTurn("answer", piUsage(200, 30)),
+  ]);
+  assert.equal(usage?.totalTokens, 100 + 110 + 25 + 230);
+});
+
+test("Pi extraction uses turn_end only for a response whose message_end never arrived", () => {
+  const { usage } = extractPi([
+    { type: "turn_start" }, piStart(), piUpdate(piUsage(100, 5)), piTurnEnd("reading", piUsage(100, 10)),
+    ...piTurn("answer", piUsage(200, 30)),
+  ]);
+  assert.equal(usage?.totalTokens, 340);
+});
+
+test("Pi extraction does not add up usage records it cannot tie to a response", () => {
+  const record = (usage: PiUsage) => ({ type: "message", message: piAssistant("answer", usage) });
+  assert.equal(extractPi([record(piUsage(100, 10)), record(piUsage(200, 30))]).usage?.totalTokens, 230);
+  assert.equal(extractPi([...piTurn("answer", piUsage(200, 30)), record(piUsage(200, 30))]).usage?.totalTokens, 230);
+});
+
 test("extractReviewTextFromPiJsonl preserves a terminal provider error after retries", () => {
   const output = [
     JSON.stringify({ type: "message_end", message: { role: "assistant", content: [], errorMessage: "provider overloaded" } }),

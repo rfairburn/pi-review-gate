@@ -1172,6 +1172,10 @@ reviewer CLI, user-facing notices include a compact reviewer token summary, for 
 review gate: passed (review tokens (this pass): input 1.2k (uncached 400, cached 800), out 340, total 1.6k)
 ```
 
+For a Pi reviewer the summary adds up every model response in the pass, including
+those before tool calls and retries. Tokens Pi spends on compaction summaries are not
+included.
+
 The Pi model adapter stores the extracted final review in `raw-output.txt` and
 the capped JSONL stream separately as `raw-stream.jsonl`.
 

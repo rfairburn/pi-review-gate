@@ -4500,6 +4500,11 @@
       "triage": "c",
       "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
     },
+    "tests/usage.test.ts": {
+      "triage": "a",
+      "reason": "Reviewer output parsing and token totals are platform-neutral; the whole file runs beside the Windows reviewer adapter fixtures that report them (#1434).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/wave-git-child-settlement.test.ts": {
       "triage": "a",
       "reason": "Aborts real Git for Windows children as they start and requires each to have exited before its caller settles, because a killed child holds its working directory on Windows until then.",

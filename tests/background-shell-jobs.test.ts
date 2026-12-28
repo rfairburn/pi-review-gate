@@ -10,7 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ownershipAcknowledgement, ownershipVerdict, readOwnershipRecord } from "../src/background-shell/ownership";
 import {
+  findWindowsExecutable,
   findWindowsExecutableMatches,
+  findWindowsExecutableMatchesAsync,
   findWindowsPowerShell,
   isWindowsAppsPackagePath,
   selectWindowsPowerShellForJobs,
@@ -1131,6 +1133,75 @@ describe("Windows background-job shell selection (#800, injected fixtures)", () 
       pathExists: () => true,
     })).toEqual([]);
     expect(timeouts.length, "exactly one retry").toBe(2);
+  });
+
+  it("reads every where outcome the same way through the sync and async runners (#1450)", async () => {
+    const PWSH_A = "D:\\a\\pwsh.exe";
+    const PWSH_B = "D:\\b\\pwsh.exe";
+    const failure = (code: string) => Object.assign(new Error(code), { code });
+    const found = (stdout: string): WindowsWhereProbe => ({ status: 0, stdout });
+    const timedOut: WindowsWhereProbe = { error: failure("ETIMEDOUT"), status: 0, stdout: `${PWSH_A}\r\n` };
+    const both = `\r\n${PWSH_A}\r\n${PWSH_B}\n${PWSH_A.toUpperCase()}\r\n`;
+    const cases: Array<{
+      name: string;
+      /** Successive answers; an Error is thrown by the runner. */
+      answers: Array<WindowsWhereProbe | Error>;
+      existing?: string[];
+      first: string | null;
+      all: string[];
+      bounds: number[];
+    }> = [
+      { name: "several matches", answers: [found(both)], first: PWSH_A, all: [PWSH_A, PWSH_B], bounds: [5000] },
+      { name: "stale first line", answers: [found(both)], existing: [PWSH_B], first: null, all: [PWSH_B], bounds: [5000] },
+      { name: "timeout, then an answer", answers: [timedOut, found(both)], first: PWSH_A, all: [PWSH_A, PWSH_B], bounds: [5000, 15000] },
+      { name: "timeout, then not found", answers: [timedOut, { status: 1, stdout: "" }], first: null, all: [], bounds: [5000, 15000] },
+      { name: "two timeouts carrying output", answers: [timedOut, timedOut], first: null, all: [], bounds: [5000, 15000] },
+      { name: "timeout, then a throw", answers: [timedOut, failure("ETIMEDOUT")], first: null, all: [], bounds: [5000, 15000] },
+      { name: "a throw, even one coded ETIMEDOUT", answers: [failure("ETIMEDOUT")], first: null, all: [], bounds: [5000] },
+      { name: "spawn error", answers: [{ error: failure("ENOENT"), status: null, stdout: "" }], first: null, all: [], bounds: [5000] },
+      { name: "failed exit with output", answers: [{ status: 1, stdout: both }], first: null, all: [], bounds: [5000] },
+      { name: "empty output", answers: [found("")], first: null, all: [], bounds: [5000] },
+      { name: "blank output", answers: [found("\r\n")], first: null, all: [], bounds: [5000] },
+    ];
+    for (const { name, answers, existing = [PWSH_A, PWSH_B], first, all, bounds } of cases) {
+      const runner = () => {
+        const used: number[] = [];
+        const run = (_executable: string, timeoutMs: number): WindowsWhereProbe => {
+          const answer = answers[used.length];
+          used.push(timeoutMs);
+          if (!answer) throw new Error(`unexpected lookup ${used.length}`);
+          if (answer instanceof Error) throw answer;
+          return answer;
+        };
+        return { used, run };
+      };
+      const pathExists = (path: string) => existing.includes(path);
+
+      const syncFirst = runner();
+      expect(findWindowsExecutable("pwsh.exe", { runWhere: syncFirst.run, pathExists }), `${name}: first, sync`).toBe(first);
+      expect(syncFirst.used, `${name}: first, sync bounds`).toEqual(bounds);
+      const syncAll = runner();
+      expect(findWindowsExecutableMatches("pwsh.exe", { runWhere: syncAll.run, pathExists }), `${name}: all, sync`).toEqual(all);
+      expect(syncAll.used, `${name}: all, sync bounds`).toEqual(bounds);
+      const asyncAll = runner();
+      expect(await findWindowsExecutableMatchesAsync("pwsh.exe", {
+        runWhereAsync: async (executable, timeoutMs) => asyncAll.run(executable, timeoutMs),
+        pathExists,
+      }), `${name}: all, async`).toEqual(all);
+      expect(asyncAll.used, `${name}: all, async bounds`).toEqual(bounds);
+
+      // The async first-line finder is internal: reach it through the
+      // powershell.exe step, whose only other candidate is SYSTEM32_PS51.
+      const asyncFirst = runner();
+      const selected = await selectWindowsPowerShellForJobsAsync({
+        runWhereAsync: async (executable, timeoutMs) =>
+          executable === "powershell.exe" ? asyncFirst.run(executable, timeoutMs) : { status: 1, stdout: "" },
+        pathExists: (path) => path === SYSTEM32_PS51 || pathExists(path),
+        env: { SystemRoot: "C:\\Windows" },
+      });
+      expect(selected.executable, `${name}: first, async`).toBe(first ?? SYSTEM32_PS51);
+      expect(asyncFirst.used, `${name}: first, async bounds`).toEqual(bounds);
+    }
   });
 });
 

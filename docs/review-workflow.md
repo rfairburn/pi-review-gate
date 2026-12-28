@@ -643,8 +643,10 @@ in the retry overview. In a `tool-events.json` index:
 - When `summaryFrom` replaces `summary`, the retained detail alone is enough
   to reproduce the preview. Use it verbatim for `detail`, collapse whitespace
   runs to one space and trim for `text`, or parse and compact the JSON with
-  `JSON.stringify(JSON.parse(detail))` for `json`. Read the original detail
-  for exact spacing and line breaks. Distinct previews stay in `summary`.
+  `JSON.stringify(JSON.parse(detail))` for `json`. A prefixed mode such as
+  `error:text` adds `error: ` to the resulting preview. For the actual status
+  use `outcome`, not the preview. The original detail keeps exact spacing and
+  line breaks. Distinct previews stay in `summary`.
 - If a question captured a call before it finished, search the newer indexes for
   its number in `relatedSequence`; the earlier index does not change.
 - For example, find the failed check in the earlier pass, inspect the end of

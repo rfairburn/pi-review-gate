@@ -1,9 +1,10 @@
 import type { EvidenceBundle, EvidenceEvent } from "../src/evidence";
 import type { ToolHistory } from "../src/tool-history";
 
+type Preview = "detail" | "text" | "json";
 export type IndexRow = Omit<EvidenceEvent, "summary"> & {
   summary?: string;
-  summaryFrom?: "detail" | "text" | "json";
+  summaryFrom?: Preview | `error:${Preview}`;
   detailPath?: string;
   detailIsSummary?: true;
   relatedSequence?: number;
@@ -31,8 +32,10 @@ export function readReviewerEvidence(invocation: string): EvidenceBundle & { mar
       let { summary } = event;
       if (event.summaryFrom) {
         if (event.detail === undefined || summary !== undefined) throw new Error("Invalid derived preview");
-        summary = event.summaryFrom === "json" ? JSON.stringify(JSON.parse(event.detail))
-          : event.summaryFrom === "text" ? event.detail.replace(/\s+/g, " ").trim() : event.detail;
+        const mode = event.summaryFrom.replace(/^error:/, "");
+        const preview = mode === "json" ? JSON.stringify(JSON.parse(event.detail))
+          : mode === "text" ? event.detail.replace(/\s+/g, " ").trim() : event.detail;
+        summary = mode === event.summaryFrom ? preview : "error: " + preview;
       }
       if (summary === undefined) throw new Error("Missing tool preview");
       if (event.outcome && event.outcome !== "not reported") event.isError = event.outcome === "failure";

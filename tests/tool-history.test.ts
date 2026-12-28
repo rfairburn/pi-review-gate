@@ -29,7 +29,8 @@ async function auditPublishedToolHistory(dir: string, rows: readonly IndexRow[])
     const copies = [detail, detail.replace(/\s+/g, " ").trim()];
     try { copies.push(JSON.stringify(JSON.parse(detail))); }
     catch { /* Ordinary diagnostic text need not be JSON. */ }
-    assert.ok(!copies.includes(row.summary), "redundant summary for " + row.toolName + " #" + row.sequence);
+    assert.ok(!copies.some(copy => row.summary === copy || row.summary === "error: " + copy),
+      "redundant summary for " + row.toolName + " #" + row.sequence);
   }
 }
 
@@ -277,16 +278,16 @@ test("#1400 published rows do not duplicate previews derivable from retained det
     { name: "worker-claude", adapter: "claude-cli", kind: "worker" },
     { name: "worker-codex", adapter: "codex-cli", kind: "worker" },
   ] as const;
-  const record = async (lane: (typeof lanes)[number], scenario: "json" | "whitespace") => {
+  const record = async (lane: (typeof lanes)[number], scenario: "json" | "whitespace", isError: boolean) => {
     const toolName = scenario === "json" ? "custom" : "bash";
     const toolInput = scenario === "json"
       ? { label: lane.name, nested: { value: 2 } }
       : { command: "printf 'first line\nsecond line'" };
+    const reported = isError ? 1234 : 12345;
     const result = scenario === "json"
-      ? { label: lane.name, output: "first\nsecond", exitCode: 0 }
-      : `${lane.name}\n${"x\n".repeat(400)}final diagnostic`;
-    const isError = false;
-    const observationId = `${lane.name}-${scenario}`;
+      ? { label: lane.name, requested: 12345, reported }
+      : `requested 12345\nreported ${reported}`;
+    const observationId = `${lane.name}-${scenario}-${isError ? "failure" : "success"}`;
     const common = { state, cwd: input.cwd, toolName, toolInput, observationId };
     if (lane.kind === "pi") {
       await recordToolCallEvidence({ ...common, snapshotOptions: { maxFileBytes: 1024, maxSnapshotBytes: 1024 } });
@@ -303,9 +304,9 @@ test("#1400 published rows do not duplicate previews derivable from retained det
     recordObservedToolEventEvidence({ ...common, selectedRoot: input.cwd, adapter: lane.adapter, stage: "start" });
     recordObservedToolEventEvidence({ ...common, selectedRoot: input.cwd, adapter: lane.adapter, stage: "end", result, isError });
   };
-  for (const lane of lanes) {
-    await record(lane, "json");
-    await record(lane, "whitespace");
+  for (const lane of lanes) for (const scenario of ["json", "whitespace"] as const) {
+    await record(lane, scenario, true);
+    await record(lane, scenario, false);
   }
   const evidence = buildEvidenceBundle(state, []);
   const expected = state.events.map(({ summary, detail }) => [summary, detail]);
@@ -313,13 +314,14 @@ test("#1400 published rows do not duplicate previews derivable from retained det
     const pass = await createReviewBundle({ ...input, evidenceMethod, evidence });
     t.after(() => removeReviewBundle(pass.dir));
     const { rows } = await readPass(pass.dir, pass.invocationDir);
-    assert.equal(rows.length, lanes.length * 4);
+    assert.equal(rows.length, lanes.length * 8);
     const recovered = readReviewerEvidence(pass.invocationDir);
     assert.deepEqual(recovered.events.map(({ summary, detail }) => [summary, detail]), expected);
-    for (const lane of lanes) {
-      const pair = (scenario: string) => rows.filter(row => row.observationId === lane.name + "-" + scenario);
-      assert.ok(pair("json").some(row => row.summaryFrom === "json"), lane.name);
-      assert.ok(pair("whitespace").some(row => row.summaryFrom === "text"), lane.name);
+    for (const lane of lanes) for (const scenario of ["json", "whitespace"] as const) {
+      const pair = rows.filter(row => row.phase === "tool_result" && row.observationId?.startsWith(lane.name + "-" + scenario + "-"));
+      assert.deepEqual(pair.map(row => row.outcome), ["failure", "success"], lane.name);
+      const mode = scenario === "json" ? "json" : "text";
+      assert.deepEqual(pair.map(row => row.summaryFrom), ["error:" + mode, mode], lane.name);
     }
   }
 });
@@ -330,6 +332,7 @@ test("#1400 previews round-trip exactly without normalizing retained input or lo
     { summary: external, detail: external },
     { summary: "one two", detail: "one" + "\t".repeat(800) + "two\n" },
     { summary: '{"msg":"two  spaces"}', detail: '{\n  "msg": "two  spaces"\n}' },
+    { summary: "error: " + external, detail: external },
     { summary: "error: build mismatch", detail: "requested 12345\nreported 1234\n" },
     { summary: "first", detail: "first\nlast diagnostic" },
     { summary: "[partial]", detail: "[partial\n" },
@@ -345,8 +348,8 @@ test("#1400 previews round-trip exactly without normalizing retained input or lo
   t.after(() => removeReviewBundle(pass.dir));
   const { rows } = await readPass(pass.dir, pass.invocationDir);
   assert.ok(rows[0]!.detailPath && rows[1]!.detailPath);
-  assert.deepEqual(rows.map(row => row.summaryFrom), ["detail", "text", "json", ...cases.slice(3).map(() => undefined)]);
-  assert.deepEqual(rows.slice(3).map(row => row.summary), cases.slice(3).map(row => row.summary));
+  assert.deepEqual(rows.slice(0, 4).map(row => row.summaryFrom), ["detail", "text", "json", "error:detail"]);
+  assert.deepEqual(rows.slice(4).map(row => row.summary), cases.slice(4).map(row => row.summary));
   const recovered = readReviewerEvidence(pass.invocationDir);
   assert.deepEqual(recovered.events.map(({ summary, detail }) => [summary, detail]), cases.map(c => [c.summary, c.detail]));
 });

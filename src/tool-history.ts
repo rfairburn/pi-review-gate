@@ -164,11 +164,19 @@ function indexedText(summary: string, detail: string | undefined, detailPath?: s
   // UTF-8 files replace lone surrogates. Never reconstruct a preview from
   // text that cannot round-trip through the external content store.
   if (detailPath && /\p{Cs}/u.test(detail)) return { ...retained, summary };
-  if (detail === summary) return { ...retained, summaryFrom: "detail" };
-  if (compactEvidenceText(detail) === summary) return { ...retained, summaryFrom: "text" };
-  if (summary.startsWith("{") || summary.startsWith("[")) {
+  // The error label is part of the display recipe, not an outcome signal.
+  // A successful command can itself print a line starting with "error: ".
+  const match = (preview: string, mode: string) => {
+    if (summary === preview) return mode;
+    if (summary === "error: " + preview) return "error:" + mode;
+    return undefined;
+  };
+  const summaryFrom = match(detail, "detail") ?? match(compactEvidenceText(detail), "text");
+  if (summaryFrom) return { ...retained, summaryFrom };
+  if (/^(?:error: )?[{\[]/.test(summary)) {
     try {
-      if (JSON.stringify(JSON.parse(detail)) === summary) return { ...retained, summaryFrom: "json" };
+      const json = match(JSON.stringify(JSON.parse(detail)), "json");
+      if (json) return { ...retained, summaryFrom: json };
     } catch {
       // A command, diagnostic or clipped excerpt can look like JSON.
     }
@@ -215,6 +223,6 @@ export function toolHistoryGuide(history: ToolHistory): string {
     "In `manifest.json` → `toolHistory.segments`, use only the first `toolSegmentCount` entries specified by this invocation's `evidence.json`. Paths are bundle-relative.",
     "Search only those tool-events.json files by toolName, childAgentId, observationId, outcome, path or text. Read a page by line range (one event per line from line 2). Look up an exact event with e.g. `\"sequence\":42,`; follow relatedSequence to its other phase and detailPath for the full retained input or output. Search within that file for diagnostics.",
     "If a result arrived after its call was indexed, search newer indexes for the call's number in relatedSequence.",
-    "Calls and child launches do not prove success. detailIsSummary means summary holds the detail. For summaryFrom use detail or detailPath: detail=verbatim, json=compact JSON, text=fold whitespace and trim. Missing or truncated payloads are incomplete.",
+    "Calls and child launches do not prove success. detailIsSummary: summary holds detail. summaryFrom uses detail or detailPath: detail=verbatim, json=compact JSON, text=fold whitespace and trim; error: modes prepend 'error: '. Missing or truncated payloads are incomplete.",
   ].join("\n");
 }

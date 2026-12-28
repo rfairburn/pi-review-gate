@@ -296,7 +296,7 @@ import {
 } from "./session-backend";
 import { loadConfig, type ReviewGateConfig } from "../config";
 import { createDestinationHostKeyOccupancy } from "../host-keybindings";
-import { REPLACE_ATTEMPTS, REPLACE_RETRY_MS, isRefusedReplace } from "../replace-file";
+import { REPLACE_ATTEMPTS, REPLACE_RETRY_MS, fileErrorCode, isRefusedReplace } from "../replace-file";
 import { managedConfigOverrideWarning, resolveManagedConfigOverride, type ManagedConfigOverrideRelativeResolution } from "./startup-config-override";
 import {
   HostClipboardDiagnosticCollector,
@@ -4831,6 +4831,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       scheduleRedraw();
     }
     return false;
+  }
+
+  /** Keep a message written for the operator; a system error names private paths, so `plain` replaces it. */
+  function settingsSaveMessage(error: unknown, plain: string): string {
+    return error instanceof Error && fileErrorCode(error) === undefined ? error.message : plain;
   }
 
   /**
@@ -11355,9 +11360,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           effectiveHostShortcuts = effective;
           sidebar?.completeHostShortcutSave(action.requestId, saved);
           reconcileLayout(true);
-        }, message: (error) => error instanceof Error
-          ? error.message
-          : "Host shortcut settings could not be saved; previous bindings remain active",
+        }, message: (error) => settingsSaveMessage(error,
+          "Host shortcut settings could not be saved; previous bindings remain active"),
           fail: (message) => sidebar?.failHostShortcutSave(action.requestId, message),
         });
         return;
@@ -11379,11 +11383,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           // this host's own panes: no restart, and nothing is written to a
           // child, to a native Pi theme, or to Pi's configuration.
           sidebar?.completeThemeSave(action.requestId, saved.theme);
-        }, message: (error) => error instanceof Error
-          // A refused write keeps the previously saved appearance active and
-          // leaves the existing settings file exactly as it was.
-          ? error.message
-          : "Appearance settings could not be saved; the previous appearance remains active",
+        },
+        // A refused write keeps the previously saved appearance active and
+        // leaves the existing settings file exactly as it was.
+        message: (error) => settingsSaveMessage(error,
+          "Appearance settings could not be saved; the previous appearance remains active"),
           fail: (message) => sidebar?.failThemeSave(action.requestId, message),
         });
         return;

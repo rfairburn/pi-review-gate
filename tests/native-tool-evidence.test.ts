@@ -114,6 +114,8 @@ test("#1405 command evidence keeps readable output and redacts after stripping t
   const result = { content: [{ type: "text", text: log }] };
   recordToolResultEvidence({ state, toolName: "ShellLog", result });
   assert.equal(state.events[0]!.detail, "pass 16971\npassword=[REDACTED]");
+  assert.equal(piResult("\u001b]8;;https://example.org\u001b\\log\u001b]8;;\u001b\\").detail, "log");
+  assert.match(piResult("\u001b]0;unclosed\npass 16971\n\u0007").detail!, /pass 16971/);
   const progress = "pass 16971\n\u001b[32mdone\u0007\npass\bword=fixture-hidden";
   assert.equal(piResult(progress).detail, "pass 16971\ndone\npassword=[REDACTED]");
   const worker = recordObservedToolEventEvidence({ state, cwd: ".", selectedRoot: ".", adapter: "claude-cli",

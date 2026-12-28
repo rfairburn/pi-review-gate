@@ -8,7 +8,7 @@ const { API_VERSION, BASELINE_SHA, HEX40, REPOSITORY, RELEASE_BRANCH_PLAN_SCHEMA
   ReleaseError, assertReleaseEventContext, createApi, git, isHexSha, releaseBranchName } = require("./common.cjs");
 const { assertTargetOnMainFirstParent, firstParentDistance } = require("./numbering.cjs");
 const { readCommitChangelog } = require("./eligibility.cjs");
-const { renderBranchReleaseNotes } = require("./publish.cjs");
+const { renderBranchReleaseNotes } = require("./records.cjs");
 const { verifyPublishedFold } = require("./published-fold.cjs");
 const { BOT_IDENTITY } = require("./backport-pr.cjs");
 

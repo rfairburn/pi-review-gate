@@ -5,7 +5,7 @@
 const { BASE_VERSION, HEX40, ReleaseError, git, releaseBranchName, sha256Buffer } = require("./common.cjs");
 const { readCommitChangelog } = require("./eligibility.cjs");
 const { BRANCH_PROVENANCE_SCHEMA, LEGACY_BRANCH_PROVENANCE_SCHEMA } = require("./packaging.cjs");
-const { branchProvenanceProblems, branchReleaseBody, expectedAssetNames, renderBranchReleaseNotes, tarballFilenameFor } = require("./publish.cjs");
+const { branchProvenanceProblems, branchReleaseBody, expectedAssetNames, renderBranchReleaseNotes, tarballFilenameFor } = require("./records.cjs");
 
 const MAX_MANIFEST = 64 * 1024;
 

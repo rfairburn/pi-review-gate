@@ -164,7 +164,8 @@ export class TestPty {
       }
       return met || failure !== undefined || this.exited !== undefined;
     };
-    await this.changed.waitForRecheck(done, Math.min(timeoutMs, left), "terminal", undefined, RECHECK_MS).catch(() => undefined);
+    // Node truncates fractional timer delays; do not lose another millisecond at the session limit.
+    await this.changed.waitForRecheck(done, Math.min(timeoutMs, Math.ceil(left)), "terminal", undefined, RECHECK_MS).catch(() => undefined);
     if (failure !== undefined) throw failure;
     return met;
   }

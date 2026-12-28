@@ -12,6 +12,7 @@ import io.github.rfairburn.pireviewgate.core.client.ui.NativeRenameTarget
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
 import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
+import io.github.rfairburn.pireviewgate.ui.WorkspaceObservedState as ObservedState
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -26,6 +27,9 @@ import java.util.concurrent.CopyOnWriteArrayList
  */
 @RunWith(AndroidJUnit4::class)
 class NativeRenameControllerComponentTest : WorkspaceControllerHarness() {
+    override fun registryObservation() = ObservedState.registry()
+    override fun runtimeObservation() = ObservedState.runtime()
+
     private val owners = CopyOnWriteArrayList<ScriptedOwner>()
 
     @After fun closeOwners() {

@@ -1,1 +1,0 @@
-- Stop Windows terminal tests failing when the exit code arrives after the exit event.

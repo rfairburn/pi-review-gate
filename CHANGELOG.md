@@ -15,6 +15,57 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.406]
+
+- Keep tool history across review passes in Pi, Claude Code and Codex. Reviewers
+  can follow calls to results, distinguish native child activity, and inspect
+  earlier logs and file versions without loading the whole session. Oversized
+  text keeps both ends and marks the omitted range. Recognized writes by
+  native Claude Code and Codex children count toward the parent’s review
+  without attributing those writes to the parent. Reviewers can compare
+  outgoing and incoming `SessionSend` messages and inspect outgoing
+  `SubtasksSend` messages, with best-effort secret redaction.
+
+- Workers can use `SubtasksSend` to tell their own parent about findings or
+  questions before they finish. The parent decides what to relay with
+  `SubtasksSteer`. Turn off **Worker messages** in `/review-settings` →
+  **Subtasks** to disable it for new launches.
+
+- Check a host's resources before starting work. The **Host resources** menu
+  action opens a fresh snapshot in the desktop right pane or on a dedicated
+  Android screen. Refresh it on demand without adding metrics to the sidebar.
+
+- Keep interrupted follow-up edits when continuing a subtask after a crash,
+  including during review or before landing. If required tool observations
+  are missing, Continue now refuses before queuing work and explains how to
+  salvage the files.
+
+- Stop Windows terminal tests failing when the exit code arrives after the exit event.
+
+- The session host no longer loses a save on Windows because another program,
+  such as a virus scanner, briefly has the file open.
+
+  Saving the session list, appearance, shortcut and logging settings, managed
+  subtask links, Claude attach routes and the Codex review hook now tries up to
+  five times, 50 ms apart, without freezing the interface. A save that still
+  fails leaves the previous file in place and is reported as before.
+
+- Review evidence now names a file one way when a Windows folder is opened
+  through its short name, such as `SHORTN~1`.
+
+  Before, a workspace file could be sent to the reviewer twice under two names,
+  or be treated as a write outside the workspace. Links are still not followed
+  when deciding whether a file is inside the workspace.
+
+- Reviewers are no longer told that a Windows temporary file is a high-risk
+  permanent change when the temporary folder is spelled with its short name.
+
+- Stop the wave worktree tests failing on Windows when a process id is reused.
+
+- Stop a viewer input test racing the Windows stop grace period.
+
+- Stop process teardown tests failing when Node reports an exit late.
+
 ## [0.1.0-dev.405]
 
 - `SubtasksWatch` can now wake once on a matching new worker tool call, recorded result, or message. Filter by source or set a deadline to wake on whichever happens first.

@@ -1394,6 +1394,9 @@ jobs:
           dist-test/tests/review-checkpoint-capture-deadline.test.js
       - name: Windows worker review evidence, exact patches and review expiry
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/wave-worker-evidence.test.js
+      - name: Windows parent snapshot checkpoints after landings, and wave semantics
+        timeout-minutes: 5
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/wave-semantics.test.js
       - name: Windows exact source identity regressions (Node 24)
         run: node --test dist-test/tests/wave-source-identity.test.js
       # Wave ownership live-reader and wrong-owner regressions: both cases

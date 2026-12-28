@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { WaveCaptureResult } from "./wave-repository";
 import { boundKilledChild, settleReadOnlyChild, settleWritingChild } from "../capture";
-import { isCleanupUnconfirmed, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed, unlessUnconfirmed } from "../checkpoint/errors";
+import { isCleanupUnconfirmed, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed, trackKilledChild, unlessUnconfirmed } from "../checkpoint/errors";
 import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
@@ -1161,6 +1161,7 @@ export async function collectGitDiffBounded(
     let settled = false;
     let bound: NodeJS.Timeout | undefined;
     const kill = () => {
+      trackKilledChild(child);
       bound ??= setTimeout(() => fail(killedChildUnconfirmed("close", child)), KILLED_CHILD_SETTLE_MS);
       child.kill("SIGKILL");
     };

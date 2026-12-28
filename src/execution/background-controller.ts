@@ -151,7 +151,7 @@ import {
 } from "./subtask-notifications";
 import { notifyDispatchCards } from "./dispatch-cards";
 import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
-import { GitCheckpointError, isCleanupUnconfirmed, unconfirmedChildMayRun } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed, killedChildrenClosed } from "../checkpoint/errors";
 import { isWaveChildCloseUnconfirmedError, readWaveCaptureRecord, waveCaptureEntryRejectionOf } from "./wave-repository";
 import { MAX_CLEANUP_REFUSALS } from "./native-session-refs";
 import { executeWaveLanding, planWaveLanding } from "./wave-landing";
@@ -6269,6 +6269,7 @@ export class BackgroundExecutionController {
     const nativeSessionRefusals: string[] = [];
     // #1363: folders a Git child may still be using are left where they are.
     const kept = new Set<string>();
+    await killedChildrenClosed();
     // Tasks may share one, and a run that was cut short leaves only its operation record.
     const inUse = new Set<string>();
     for (const task of [...this.groups.values()].flatMap((group) => group.tasks)) {
@@ -6277,8 +6278,8 @@ export class BackgroundExecutionController {
     const removeWaveRoot = async (task: BackgroundTaskRecord, waveRoot: string): Promise<void> => {
       const operation = await readOperationRecord(join(waveRoot, "artifacts", task.taskId, "operation.json")).catch(() => undefined);
       if (mayHoldLiveGit(task) || operation?.incidents.some((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt)) inUse.add(waveRoot);
-      // A child this process gave up on may use any of them until it closes, even if no task recorded it.
-      if (inUse.has(waveRoot) || unconfirmedChildMayRun()) {
+      // A killed child may use any of them until it closes, even if no task recorded it.
+      if (inUse.has(waveRoot) || !(await killedChildrenClosed(0))) {
         const owned = await ownedWaveRoot(waveRoot);
         if (owned !== undefined) kept.add(owned);
       }
@@ -6373,11 +6374,9 @@ export class BackgroundExecutionController {
       }
     }
     if (kept.size > 0) {
-      const shown = [...kept].slice(0, MAX_CLEANUP_REFUSALS).join("; ");
-      const more = kept.size > MAX_CLEANUP_REFUSALS ? ` (+${kept.size - MAX_CLEANUP_REFUSALS} more)` : "";
-      // Best-effort, like the notice below.
+      // Best-effort, like the notice below. It names all of them: no record of them is left.
       await Promise.resolve().then(() => this.input.notify?.(
-        `review gate: ${kept.size} finished subtask folder(s) were kept because a Git process may still be using them; delete them once none does: ${shown}${more}`,
+        `review gate: ${kept.size} finished subtask folder(s) were kept because a Git process may still be using them; delete them once none does: ${[...kept].join("; ")}`,
       )).catch(() => undefined);
     }
     // A session this cleanup could not verify stays in Pi's store along with

@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import { settleReadOnlyChild } from "../src/capture";
-import { isCleanupUnconfirmed, killedChildUnconfirmed, unconfirmedChildMayRun } from "../src/checkpoint/errors";
+import { isCleanupUnconfirmed, killedChildrenClosed, trackKilledChild } from "../src/checkpoint/errors";
 import { normalizeConfig } from "../src/config";
 import { BackgroundExecutionController } from "../src/execution/background-controller";
 import { materializeLandingConflicts } from "../src/execution/conflict-materialization";
@@ -28,8 +28,8 @@ import { classifySalvagePaths, evaluateCandidateAgainstCheckpoint, listSalvageRe
 import { normalizeCandidate, pinReviewCycleCandidate, verifyReviewCycleIdentity } from "../src/execution/wave-commits";
 import { executeWave } from "../src/execution/wave-controller";
 import { planWaveLanding } from "../src/execution/wave-landing";
-import { captureWaveBase, readWaveCaptureRecord } from "../src/execution/wave-repository";
-import { createWorkerWorktree, pinCommit } from "../src/execution/wave-worktrees";
+import { captureWaveBase, pruneCompletedWaveRoots, readWaveCaptureRecord } from "../src/execution/wave-repository";
+import { createWorkerWorktree, pinCommit, removeTaskWorktree } from "../src/execution/wave-worktrees";
 import {
   captureReviewAfterCheckpoint, captureReviewCheckpoint, freshRawCheckpointGuard, loadReviewCheckpoint, releaseReviewCheckpoint,
   type ReviewCheckpointDescriptor, type ReviewCheckpointScope,
@@ -571,25 +571,67 @@ test("#1363 closing the session during a stuck last checkpoint check leaves a re
   await closed();
 });
 
-test("#1363 closing the session keeps every settled folder while a Git process it gave up on still runs", async (t) => {
-  const { root, controller, messages, pass, executionId, taskId, taskOf, idle } = await pausedTask(t);
+/** A real Git process that runs until `end()`. */
+function runningGit(t: TestContext) {
+  const child = spawn("git", ["hash-object", "--stdin"], { cwd: tmpdir(), stdio: ["pipe", "ignore", "ignore"] });
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  const end = () => { child.stdin.end(); return closed; };
+  t.after(end);
+  return { child, end };
+}
+
+test("#1363 a worktree is kept while a killed Git process still runs, whichever task it worked for", async (t) => {
+  const { capture, worktreeRoot, gitIn } = await worktree(t);
+  gitIn(worktreeRoot, "checkout", "-q", "--", "file.txt");
+  const { child, end } = runningGit(t);
+  trackKilledChild(child, true);
+  const task = { worktreeRoot, artifactDir: join(capture.waveRoot, "artifacts", "task-0") };
+  await removeTaskWorktree(task, capture.repositoryPath); // the other task's child is not this one's failure
+  assert.ok(existsSync(join(worktreeRoot, "file.txt")));
+  await end();
+  await removeTaskWorktree(task, capture.repositoryPath);
+  assert.equal(existsSync(worktreeRoot), false);
+});
+
+test("#1363 a task that lands while another task's killed Git process still runs is not blamed for it", async (t) => {
+  const { base, root } = await repository(t);
+  const artifactDir = join(base, "artifacts");
+  await mkdir(artifactDir);
+  const { child, end } = runningGit(t);
+  trackKilledChild(child, true);
+  const result = await executeWave({ cwd: root, artifactDir, maxWorkers: 1, config: workerConfig(ADDS), tasks: TASKS });
+  assert.equal(result.landing?.status, "landed");
+  assert.deepEqual([result.cleanupUnconfirmed, result.infrastructureWarnings, result.taskResults[0]!.cleanupUnconfirmed], [undefined, undefined, undefined]);
+  assert.ok(existsSync(join(result.waveRoot, "workers", result.taskResults[0]!.taskId)), "its worktree stays until that process closes");
+  await end();
+});
+
+test("#1363 old folders are not pruned while a killed Git process still runs", async (t) => {
+  const { capture } = await worktree(t);
+  const parent = dirname(capture.waveRoot);
+  await writeFile(join(capture.waveRoot, "wave-manifest.json"), JSON.stringify({ version: 1, repositoryPath: capture.repositoryPath, phase: "completed", landingStatus: "landed" }));
+  const { child, end } = runningGit(t);
+  trackKilledChild(child);
+  const later = Date.now() + 1_000_000;
+  assert.deepEqual(await pruneCompletedWaveRoots(parent, 1_000, later), []);
+  await end();
+  assert.deepEqual(await pruneCompletedWaveRoots(parent, 1_000, later), [capture.waveRoot]);
+});
+
+for (const gaveUp of [true, false]) test(`#1363 closing the session keeps every settled folder while a killed Git process ${gaveUp ? "nobody waits for" : "someone still waits for"} runs`, async (t) => {
+  const { controller, messages, pass, executionId, taskId, taskOf, idle } = await pausedTask(t);
   const { waveRoot } = taskOf(controller);
   t.after(() => rm(waveRoot!, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   await pass();
   await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user" });
   await waitFor(() => idle() && taskOf(controller).state === "landed");
   assert.equal(taskOf(controller).gitMayBeLive, undefined, "no task has recorded a child");
-  const git = spawn("git", ["hash-object", "--stdin"], { cwd: root, stdio: ["pipe", "ignore", "ignore"] }); // waits for its input
-  const closed = new Promise((resolve) => git.once("close", resolve));
-  t.after(() => { git.stdin.end(); return closed; });
-  killedChildUnconfirmed("exit", git);
-  assert.equal(unconfirmedChildMayRun(), true);
+  const { child, end } = runningGit(t);
+  trackKilledChild(child, gaveUp);
   await controller.shutdown();
   assert.ok(existsSync(waveRoot!));
   assert.ok(messages.some((message) => message.includes("may still be using them") && message.includes(waveRoot!)), messages.join("\n"));
-  git.stdin.end();
-  await closed;
-  assert.equal(unconfirmedChildMayRun(), false, "its close ends that");
+  await end();
 });
 
 test("#1363 closing the session removes a landed folder when every Git process closed", async (t) => {
@@ -605,11 +647,11 @@ test("#1363 closing the session removes a landed folder when every Git process c
 
 test("#1363 a Git child its caller gave up on is known to be running until it closes", async (t) => {
   const { closed } = holdGit(t, /^git --version$/);
-  let during = false;
-  await settleReadOnlyChild(promisify(execFile)("git", ["--version"])).catch(() => { during = unconfirmedChildMayRun(); });
-  assert.equal(during, true);
+  let during: Promise<boolean> | undefined;
+  await settleReadOnlyChild(promisify(execFile)("git", ["--version"])).catch(() => { during = killedChildrenClosed(); });
+  assert.equal(await during, false);
   await closed();
-  assert.equal(unconfirmedChildMayRun(), false);
+  assert.equal(await killedChildrenClosed(0), true);
 });
 
 test("#1363 a queued continuation starts no checkpoint check of its own before the worker's", async (t) => {

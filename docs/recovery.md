@@ -417,13 +417,14 @@ uses the folder, delete that file and continue again.
 Subtasks and review checkpoints also wait up to 60 seconds for any Git process
 they had to stop, for example because it ran too long. If that process may still
 be running, the step fails with `cleanup_unconfirmed` and nothing is retried. A
-worktree that Git may still be using is kept. So is a temporary folder it may
+worktree that Git may still be using is kept, and while such a process runs, so are
+the worktrees of other subtasks that finish. So is a temporary folder it may
 still be using, and the message names it; delete it once no Git process uses it.
-These folders hold line-ending conversions, conflict merges, salvage indexes
-(`pi-review-salvage-*`), index checks (`pi-review-gate-index-*`) and ignore
+These folders hold line-ending conversions, conflict merges, comparisons, salvage
+indexes (`pi-review-salvage-*`), index checks (`pi-review-gate-index-*`) and ignore
 matching (`pi-review-gate-ignore-*`).
 
-Four cases differ:
+Five cases differ:
 
 - `SubtasksInspect` still answers. Its note on changed files says that a Git
   process may still be running, instead of listing the edits in the worktree.
@@ -431,8 +432,10 @@ Four cases differ:
   of its worktree get stuck, it stays landed and shows a warning. Closing the
   session then keeps the subtask's folder and names it.
 - If you steer a subtask while its review is running, the subtask continues with
-  your instruction. It shows a `cleanup_unconfirmed` warning. When it lands, its
-  worktree is removed as usual.
+  your instruction. It shows a `cleanup_unconfirmed` warning.
+- Listing the files of a folder that is not a Git repository gives up as soon as
+  its time limit ends, and removes its temporary folder. That folder holds only an
+  empty repository, so nothing is lost.
 - One check that Git is really gone, made just before a review commits its
   result, cannot stop waiting. It kills Git after 10 seconds, but the application
   is blocked until Git exits.

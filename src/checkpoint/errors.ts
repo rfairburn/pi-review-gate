@@ -160,24 +160,40 @@ export function throwIfAborted(signal: AbortSignal | undefined): void {
  * cleanup is reported as unconfirmed instead of as the original interruption. */
 export const KILLED_CHILD_SETTLE_MS = 60_000;
 
-/** Killed Git children this process stopped waiting for and has not seen close. */
-const unconfirmedChildren = new Set<ChildProcess>();
+/** Killed Git children that have not closed, and whether their caller has stopped waiting. */
+const killedChildren = new Map<ChildProcess, { gaveUp: boolean }>();
 
-/** Remember such a child until it closes, however its caller reports it. */
-export function trackUnconfirmedChild(child: ChildProcess): void {
-  unconfirmedChildren.add(child);
-  child.once("close", () => unconfirmedChildren.delete(child));
+/** Remember a killed child until it closes, however its caller reports it. */
+export function trackKilledChild(child: ChildProcess, gaveUp = false): void {
+  const known = killedChildren.get(child);
+  if (known) known.gaveUp ||= gaveUp;
+  // Without a pid nothing started. One that has exited may already have closed.
+  else if (child.pid !== undefined && (gaveUp || (child.exitCode === null && child.signalCode === null))) {
+    killedChildren.set(child, { gaveUp });
+    child.once("close", () => killedChildren.delete(child));
+  }
 }
 
-/** Whether any of them may still be running. */
-export function unconfirmedChildMayRun(): boolean {
-  return unconfirmedChildren.size > 0;
+/**
+ * Whether no killed Git child can still be using a folder that is about to be
+ * deleted. Just after a kill its close is awaited for up to `waitMs`.
+ */
+export async function killedChildrenClosed(waitMs = 5_000): Promise<boolean> {
+  if (waitMs > 0 && killedChildren.size > 0 && ![...killedChildren.values()].some(({ gaveUp }) => gaveUp)) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.all([...killedChildren.keys()].map((child) => new Promise((resolve) => child.once("close", resolve)))),
+      new Promise((resolve) => { timer = setTimeout(resolve, waitMs); }),
+    ]);
+    clearTimeout(timer);
+  }
+  return killedChildren.size === 0;
 }
 
 /** The outcome of a killed Git child whose expected event never arrived. The
  * message names the reason because worker results carry only the message. */
 export function killedChildUnconfirmed(event: "exit" | "close", child?: ChildProcess): GitCheckpointError {
-  if (child) trackUnconfirmedChild(child);
+  if (child) trackKilledChild(child, true);
   return new GitCheckpointError(
     `cleanup_unconfirmed: git was killed but its ${event} event was not observed; the owned process may still be live`,
     "cleanup_unconfirmed",

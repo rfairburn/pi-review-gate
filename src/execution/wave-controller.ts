@@ -11,7 +11,7 @@ import {
   type ReviewGateConfig,
 } from "../config";
 import type { WaveCaptureHooks, WaveCaptureResult } from "./wave-repository";
-import { GitCheckpointError, isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed, killedChildrenClosed } from "../checkpoint/errors";
 import { captureWaveBase, discoverWaveSource, isWaveChildCloseUnconfirmedError, WaveCaptureError } from "./wave-repository";
 import {
   createWorkerWorktree,
@@ -638,6 +638,8 @@ async function cleanupWorktree(
   repoPath: string,
   artifactDir?: string,
 ): Promise<Error | undefined> {
+  // As in removeTaskWorktree, before any Git runs in the folder.
+  if (!(await killedChildrenClosed())) return undefined;
   try {
     const clean = await isWorktreeClean(worktreeRoot);
     if (clean) {

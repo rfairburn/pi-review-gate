@@ -5,7 +5,7 @@ import { open, readlink, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { handleStatExact, lstatExact, type ExactFileStat, type FileId } from "./exact-file-stat";
-import { KILLED_CHILD_SETTLE_MS, isCleanupUnconfirmed, killedChildUnconfirmed } from "./checkpoint/errors";
+import { KILLED_CHILD_SETTLE_MS, isCleanupUnconfirmed, killedChildUnconfirmed, trackKilledChild } from "./checkpoint/errors";
 import { checkReviewCaptureSignal } from "./review-capture-deadline";
 import { relativeByFullName } from "./short-names";
 
@@ -41,6 +41,7 @@ export function boundKilledChild(child: ChildProcess, giveUp: (error: Error) => 
   let bound: NodeJS.Timeout | undefined;
   const kill = child.kill;
   child.kill = (signal) => {
+    trackKilledChild(child);
     bound ??= setTimeout(() => giveUp(killedChildUnconfirmed(
       child.exitCode === null && child.signalCode === null ? "exit" : "close", child)), KILLED_CHILD_SETTLE_MS);
     return kill.call(child, signal);

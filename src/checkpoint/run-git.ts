@@ -8,7 +8,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 
-import { GitCheckpointError, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed, messageOf, trackUnconfirmedChild, type GitCheckpointFailureReason } from "./errors";
+import { GitCheckpointError, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed, messageOf, trackKilledChild, type GitCheckpointFailureReason } from "./errors";
 
 // ── Hardened Git execution ───────────────────────────────────────────────────
 
@@ -227,6 +227,7 @@ function runOwnedChild(
     const stop = (cause: GitCheckpointError): void => {
       if (settled || stopped) return;
       stopped = cause;
+      trackKilledChild(child);
       // A cancellation keeps the operation deadline as its bound. Any other
       // kill replaces that deadline with its own wait.
       if (cause.reason !== "aborted") {
@@ -242,7 +243,7 @@ function runOwnedChild(
         // The cancellation kill is already in flight; the operation deadline
         // (never extended here) is up without the child's close event. That is
         // real settlement uncertainty, not the expected cancellation.
-        trackUnconfirmedChild(child);
+        trackKilledChild(child, true);
         finish(cleanupUnconfirmedError(args, spec.timeoutMs));
         return;
       }

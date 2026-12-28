@@ -8,7 +8,7 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, SettledGitRefusal, isCleanupUnconfirmed, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, SettledGitRefusal, isCleanupUnconfirmed, messageOf, resultFromError, throwIfAborted, truncateDetail, withKeptFolder, type GitCheckpointResult } from "./errors";
 import { SCRATCH_SUBDIR, isCanonicalBase64, isSafeRelativePath, oidMatchesFormat, type GitCheckpointDescriptor, type GitCheckpointObjectFormat, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, runGit, runGitWithInput, type GitRunSpec } from "./run-git";
 import { resolveRepo } from "./audit";
@@ -313,7 +313,7 @@ export async function compareGitCheckpoints(
     };
   } catch (error) {
     refused = error instanceof SettledGitRefusal;
-    result = resultFromError(error);
+    result = resultFromError(scratchDir !== undefined && isCleanupUnconfirmed(error) ? withKeptFolder(error, scratchDir) : error);
   } finally {
     // A child that may still be live keeps the files it may be using.
     if (scratchDir !== undefined && !(result?.status === "failed" && result.reason === "cleanup_unconfirmed")) {

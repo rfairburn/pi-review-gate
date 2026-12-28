@@ -15,6 +15,8 @@ public enum class UiProofScreen {
     HOST_FIRST_CONTACT_CONSENT,
     SESSION_CREATE,
     SESSION_RENAME,
+    /** Exact Codex rename; never shares the Pi rename proof lane. */
+    NATIVE_SESSION_RENAME,
     SESSION_CLOSE,
     SAVED_DELETE,
 }

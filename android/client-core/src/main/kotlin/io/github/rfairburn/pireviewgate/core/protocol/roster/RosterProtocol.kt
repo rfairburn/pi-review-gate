@@ -2,8 +2,9 @@ package io.github.rfairburn.pireviewgate.core.protocol.roster
 
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
+import io.github.rfairburn.pireviewgate.core.protocol.native.isCodexRenameName
 import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeCliTargetId
-import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeDisplayName
+import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeNameSelection
 import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeTargetLabel
 import io.github.rfairburn.pireviewgate.core.protocol.roster.internal.RosterJson
 import io.github.rfairburn.pireviewgate.core.protocol.roster.internal.RosterText
@@ -82,7 +83,10 @@ object RosterProtocol {
             capability != RosterWire.REQUIRED_CAPABILITY &&
                 RosterWire.isKnownOptionalCapability(capability)
         }
-        // A dependent capability is never negotiated without the lane it depends on.
+        // Offering is not acknowledgement. The pure hello decision may retain a
+        // known exact-Codex-name offer even without the native lane; the owner's
+        // actual acknowledgement applies its native-lane dependency and this
+        // viewer refuses a half pair instead of inventing a capability filter.
         val negotiated = known.filter { capability ->
             when (capability) {
                 RosterWire.NATIVE_AVAILABILITY_CAPABILITY -> RosterWire.nativeAvailabilityDependencyHolds(known)
@@ -271,15 +275,24 @@ object RosterProtocol {
                 "requestId" to q(encIdentifier(frame.requestId, bounds)),
                 "outcome" to encodeCreateOutcome(frame.outcome, bounds),
             )
-            is RosterFrame.NativeRenameRequest -> obj(
-                "type" to q("rename_native_request"),
-                "requestId" to q(encIdentifier(frame.requestId, bounds)),
-                "hostRunId" to q(encIdentifier(frame.hostRunId, bounds)),
-                "rowId" to q(encIdentifier(frame.rowId, bounds)),
-                "backend" to q(frame.backend.wireName),
-                "name" to q(encNativeDisplayName(frame.name)),
-                "sequence" to n(encRange(frame.sequence, 1L, MAX_SAFE_INTEGER)),
-            )
+            is RosterFrame.NativeRenameRequest -> {
+                val selection = frame.nativeNameSelection
+                if (frame.backend != NativeCliBackend.CODEX ||
+                    selection == null || !isNativeNameSelection(selection)
+                ) {
+                    fail(RosterFailureCode.INVALID_FRAME)
+                }
+                obj(
+                    "type" to q("rename_native_request"),
+                    "requestId" to q(encIdentifier(frame.requestId, bounds)),
+                    "hostRunId" to q(encIdentifier(frame.hostRunId, bounds)),
+                    "rowId" to q(encIdentifier(frame.rowId, bounds)),
+                    "backend" to q(frame.backend.wireName),
+                    "nativeNameSelection" to q(selection),
+                    "name" to q(encCodexRenameName(frame.name)),
+                    "sequence" to n(encRange(frame.sequence, 1L, MAX_SAFE_INTEGER)),
+                )
+            }
             is RosterFrame.NativeRenameResult -> obj(
                 "type" to q("rename_native_result"),
                 "requestId" to q(encIdentifier(frame.requestId, bounds)),
@@ -469,8 +482,8 @@ object RosterProtocol {
         if (!isNativeTargetLabel(it)) fail(RosterFailureCode.INVALID_FRAME)
     }
 
-    private fun encNativeDisplayName(value: String): String = value.also {
-        if (!isNativeDisplayName(it)) fail(RosterFailureCode.INVALID_FRAME)
+    private fun encCodexRenameName(value: String): String = value.also {
+        if (!isCodexRenameName(it)) fail(RosterFailureCode.INVALID_FRAME)
     }
 
     private fun encodeRows(rows: List<RemoteSessionMetadata>, bounds: RosterBounds): String {
@@ -717,8 +730,8 @@ object RosterProtocol {
         put("create_native_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
         put(
             "rename_native_request",
-            listOf("type", "requestId", "hostRunId", "rowId", "backend", "name", "sequence"),
-            listOf("requestId", "hostRunId", "rowId", "backend", "name", "sequence"),
+            listOf("type", "requestId", "hostRunId", "rowId", "backend", "nativeNameSelection", "name", "sequence"),
+            listOf("requestId", "hostRunId", "rowId", "backend", "nativeNameSelection", "name", "sequence"),
         )
         put("rename_native_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
         put(
@@ -897,14 +910,7 @@ object RosterProtocol {
                 id("requestId"),
                 readCreateOutcome(record["outcome"], bounds),
             )
-            "rename_native_request" -> RosterFrame.NativeRenameRequest(
-                requestId = id("requestId"),
-                hostRunId = id("hostRunId"),
-                rowId = id("rowId"),
-                backend = readNativeCliBackend(record["backend"]),
-                name = readNativeDisplayName(record["name"]),
-                sequence = readInteger(record["sequence"], 1L, MAX_SAFE_INTEGER),
-            )
+            "rename_native_request" -> readNativeRenameRequest(record, bounds)
             "rename_native_result" -> RosterFrame.NativeRenameResult(
                 id("requestId"),
                 readNativeRenameOutcome(record["outcome"]),
@@ -1123,14 +1129,37 @@ object RosterProtocol {
         return value
     }
 
-    /** One native host caption: the owner's shared display-name rule, never trimmed. */
-    private fun readNativeDisplayName(element: JsonElement?): String {
+    /** The current exact Codex provider name: bounded, single-line, never rewritten. */
+    private fun readCodexRenameName(element: JsonElement?): String {
         val value = stringOf(element) ?: fail(RosterFailureCode.BAD_FRAME)
-        if (!isNativeDisplayName(value)) fail(RosterFailureCode.BAD_FRAME)
+        if (!isCodexRenameName(value)) fail(RosterFailureCode.BAD_FRAME)
         return value
     }
 
-    /** The closed native host-name fact set: exactly one fixed kind, nothing else. */
+    private fun readNativeNameSelection(element: JsonElement?): String {
+        val value = stringOf(element) ?: fail(RosterFailureCode.BAD_FRAME)
+        if (!isNativeNameSelection(value)) fail(RosterFailureCode.BAD_FRAME)
+        return value
+    }
+
+    /** Decode the complete closed exact-Codex request, including its selection fence. */
+    private fun readNativeRenameRequest(record: JsonObject, bounds: RosterBounds): RosterFrame.NativeRenameRequest {
+        val backend = readNativeCliBackend(record["backend"])
+        val selection = readNativeNameSelection(record["nativeNameSelection"])
+        val name = readCodexRenameName(record["name"])
+        if (backend != NativeCliBackend.CODEX) fail(RosterFailureCode.BAD_FRAME)
+        return RosterFrame.NativeRenameRequest(
+            requestId = readIdentifier(record["requestId"], bounds),
+            hostRunId = readIdentifier(record["hostRunId"], bounds),
+            rowId = readIdentifier(record["rowId"], bounds),
+            backend = backend,
+            name = name,
+            sequence = readInteger(record["sequence"], 1L, MAX_SAFE_INTEGER),
+            nativeNameSelection = selection,
+        )
+    }
+
+    /** The closed exact Codex rename fact set: exactly one fixed kind, nothing else. */
     private fun readNativeRenameOutcome(element: JsonElement?): OwnerNativeRenameFacts {
         val record = element as? JsonObject ?: fail(RosterFailureCode.BAD_FRAME)
         if (record.keys != setOf("kind")) fail(RosterFailureCode.BAD_FRAME)

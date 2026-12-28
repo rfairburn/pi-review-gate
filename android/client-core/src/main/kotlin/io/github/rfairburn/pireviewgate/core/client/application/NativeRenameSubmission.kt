@@ -12,11 +12,14 @@ import io.github.rfairburn.pireviewgate.core.client.ui.NativeRenameTarget
 import io.github.rfairburn.pireviewgate.core.client.ui.RosterFreshness
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.UiActionProof
+import io.github.rfairburn.pireviewgate.core.client.ui.UiProofScreen
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
-import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerNativeRenameFacts
+import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
+import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeNameSelection
+import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerCodexRenameFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWire
 
-/** Why one native host-caption target is not admissible against the current owner view. */
+/** Why one exact Codex rename target is not admissible against the current owner view. */
 enum class NativeRenameRowRefusal {
     HOST_ABSENT,
     DISCONNECTED,
@@ -27,22 +30,25 @@ enum class NativeRenameRowRefusal {
     STALE,
     NO_NATIVE_BACKEND,
     NATIVE_BACKEND_CHANGED,
+    NON_CODEX_BACKEND,
+    NO_NATIVE_NAME_SELECTION,
+    NATIVE_NAME_SELECTION_CHANGED,
 }
 
-/** Native-caption admission of one exact owner row and the backend it reported. */
+/** Exact Codex rename admission of one owner row and its pinned selection. */
 sealed interface NativeRenameRowAdmission {
     data class Admitted(val row: SessionUiState) : NativeRenameRowAdmission
     data class Refused(val reason: NativeRenameRowRefusal) : NativeRenameRowAdmission
 }
 
 /**
- * Native HOST ROW NAME admission.
+ * Exact Codex rename admission.
  *
- * The fence is the stable owner triple plus the native backend the owner itself
- * reported on that row. It requires the SEPARATE native-name capability, a CURRENT
- * snapshot of the exact owner run, and the same backend on the same row. A Pi native
- * conversation tuple is never consulted, and a backend is never inferred from a
- * caption, a label, or a missing status.
+ * The fence is the stable owner triple, the owner-reported Codex backend, and the
+ * exact owner-minted selection pinned by the written form. It requires both the
+ * native lane and the separate Codex rename capability, a CURRENT snapshot of the
+ * exact owner run, and the same row/backend/selection. A Pi native conversation
+ * tuple is never consulted, and a newer selection is never substituted.
  */
 object NativeRenameRowFence {
     fun current(host: HostUiState?, target: NativeRenameTarget): NativeRenameRowAdmission {
@@ -51,7 +57,9 @@ object NativeRenameRowFence {
         if (host.connection != HostConnectionState.CONNECTED) {
             return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.DISCONNECTED)
         }
-        if (!host.capabilities.supports(RosterWire.NATIVE_NAME_CAPABILITY)) {
+        if (!host.capabilities.supports(RosterWire.NATIVE_NAME_CAPABILITY) ||
+            !host.capabilities.supports(RosterWire.NATIVE_CAPABILITY)
+        ) {
             return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.CAPABILITY_UNSUPPORTED)
         }
         val roster = host.roster
@@ -63,9 +71,23 @@ object NativeRenameRowFence {
             it.hostId == base.hostId && it.hostRunId == base.hostRunId && it.rowId == base.rowId
         } ?: return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.ROW_MISSING)
         if (row.stale) return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.STALE)
-        val observed = row.nativeBackend ?: return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NO_NATIVE_BACKEND)
+        if (!row.backendReported) {
+            return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NO_NATIVE_BACKEND)
+        }
+        val observed = row.nativeBackend
+            ?: return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NO_NATIVE_BACKEND)
+        if (target.backend != NativeCliBackend.CODEX || observed != NativeCliBackend.CODEX) {
+            return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NON_CODEX_BACKEND)
+        }
         if (observed != target.backend) {
             return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NATIVE_BACKEND_CHANGED)
+        }
+        val targetSelection = target.nativeNameSelection?.takeIf(::isNativeNameSelection)
+            ?: return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NO_NATIVE_NAME_SELECTION)
+        val observedSelection = row.nativeNameSelection?.takeIf(::isNativeNameSelection)
+            ?: return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NO_NATIVE_NAME_SELECTION)
+        if (observedSelection != targetSelection) {
+            return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NATIVE_NAME_SELECTION_CHANGED)
         }
         return NativeRenameRowAdmission.Admitted(row)
     }
@@ -75,11 +97,11 @@ object NativeRenameRowFence {
 }
 
 /**
- * One deliberate native caption, from the committed click to the settlement that may
- * close it. It builds the one wire command, and only the owner's own two success
- * truths (`renamed-durable`, `renamed-in-memory`) close that exact form. A refusal,
- * an unknown outcome, a never-sent request, a replacement form, or a foreign result
- * leaves every row and form untouched; nothing is renamed locally or retried.
+ * One deliberate exact Codex rename, from the committed click to the settlement
+ * that may close it. Only the owner's confirmed `renamed` fact closes that exact
+ * form. A refusal, an unknown owner or transport outcome, a never-sent request, a
+ * replacement form, or a foreign result leaves every row and form untouched;
+ * nothing is renamed locally or retried.
  */
 class NativeRenameSubmission private constructor(
     val host: HostId,
@@ -98,18 +120,19 @@ class NativeRenameSubmission private constructor(
         if (current.nativeRenameSession != form) return current
         val target = form.target.base
         if (form.proof !== proof || target.hostId != host || target.hostRunId != eventHostRunId) return current
+        if (form.target.nativeNameSelection == null) return current
         val token = proof.target
-        if (token.hostId != target.hostId || token.hostRunId != target.hostRunId || token.rowId != target.rowId) {
+        if (token.screen != UiProofScreen.NATIVE_SESSION_RENAME ||
+            token.hostId != target.hostId || token.hostRunId != target.hostRunId || token.rowId != target.rowId
+        ) {
             return current
         }
         val outcome = (result as? RosterRequestResult.OwnerResult)?.outcome as? RosterOwnerOutcome.NativeRename
             ?: return current
         return when (outcome.facts) {
-            OwnerNativeRenameFacts.RENAMED_DURABLE,
-            OwnerNativeRenameFacts.RENAMED_IN_MEMORY,
-            -> current.copy(nativeRenameSession = null)
-            OwnerNativeRenameFacts.REFUSED,
-            OwnerNativeRenameFacts.UNKNOWN,
+            OwnerCodexRenameFacts.RENAMED -> current.copy(nativeRenameSession = null)
+            OwnerCodexRenameFacts.REFUSED,
+            OwnerCodexRenameFacts.UNKNOWN,
             -> current
         }
     }
@@ -121,14 +144,14 @@ class NativeRenameSubmission private constructor(
             form: NativeRenameSessionDialog,
             proof: UiActionProof,
         ): NativeRenameSubmission? {
-            if (form.proof !== proof) return null
+            if (form.proof !== proof || proof.target.screen != UiProofScreen.NATIVE_SESSION_RENAME) return null
             val target = form.target
-            val row = NativeRenameRowFence.row(host, target) ?: return null
+            NativeRenameRowFence.row(host, target) ?: return null
             val frozen = FrozenAction.capture(proof) ?: return null
             val command = RosterNativeRenameCommand(
                 hostRunId = target.base.hostRunId,
                 rowId = target.base.rowId,
-                backend = row.nativeBackend ?: return null,
+                backend = target.backend,
                 name = form.nameDraft,
                 proof = RosterSendProof.NativeRowAction(
                     channelGeneration = generation,
@@ -136,7 +159,9 @@ class NativeRenameSubmission private constructor(
                     rowId = target.base.rowId,
                     backend = target.backend,
                     ui = frozen,
+                    nativeNameSelection = target.nativeNameSelection,
                 ),
+                nativeNameSelection = target.nativeNameSelection,
             )
             return NativeRenameSubmission(target.base.hostId, generation, command, proof, form)
         }

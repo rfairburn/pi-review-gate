@@ -138,7 +138,11 @@ public data class HostCapabilities(
                 rename = status(capabilities, RosterWire.RENAME_CAPABILITY),
                 rosterSlot = status(capabilities, RosterWire.ROSTER_SLOT_CAPABILITY),
                 native = status(capabilities, RosterWire.NATIVE_CAPABILITY),
-                nativeName = status(capabilities, RosterWire.NATIVE_NAME_CAPABILITY),
+                nativeName = if (RosterWire.nativeNameDependencyHolds(capabilities)) {
+                    status(capabilities, RosterWire.NATIVE_NAME_CAPABILITY)
+                } else {
+                    CapabilityStatus.UNSUPPORTED
+                },
                 nativeAvailability = if (RosterWire.nativeAvailabilityDependencyHolds(capabilities)) {
                     status(capabilities, RosterWire.NATIVE_AVAILABILITY_CAPABILITY)
                 } else {

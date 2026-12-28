@@ -22,7 +22,7 @@ import org.junit.runner.RunWith
 
 /**
  * Synthetic component rendering for the two additive native surfaces: the
- * Host -> Provider create choice and the separate native host-caption dialog.
+ * Host -> Provider create choice and the separate exact Codex rename dialog.
  * Nothing here contacts an owner or proves a controller behavior.
  */
 @RunWith(AndroidJUnit4::class)
@@ -34,13 +34,16 @@ class NativeProviderComponentTest {
     private val claude = NativeCliTarget("claude", NativeCliBackend.CLAUDE, "Claude default")
     private val codex = NativeCliTarget("codex", NativeCliBackend.CODEX, "Codex review")
     private val scope = NativeCatalogScope(run, 1L, 1L)
+    private val selection = "3afd7626-5ca2-48b6-80cd-7dccc0fb6f34"
 
     private fun nativeRow() = SessionUiState(
         hostId = hostId, hostLabel = "Owner A", hostRunId = run, stale = false, rosterRevision = 7,
         metadata = RemoteSessionMetadata(
             id = "native-row", label = "My native caption", workspace = "/synthetic/native",
             lifecycle = RosterLifecycle.ALIVE, hasLiveProcess = true, inputSurface = false,
-            backend = SessionBackend.CLAUDE,
+            backend = SessionBackend.CODEX,
+            nativeSession = null,
+            nativeNameSelection = selection,
         ),
     )
 
@@ -345,20 +348,20 @@ class NativeProviderComponentTest {
         compose.runOnIdle { assertTrue(fixture.intents.none { it.intent is ClientIntent.SubmitSessionCreate }) }
     }
 
-    @Test fun nativeRenameDialogNamesTheObservedProviderAndSubmitsNoPiTuple() {
+    @Test fun exactCodexRenameDialogNamesTheObservedProviderAndSubmitsNoPiTuple() {
         val target = requireNotNull(NativeRenameTarget.of(nativeRow()))
-        val formProof = proof(UiProofScreen.SESSION_RENAME, row = target.base.rowId)
+        val formProof = proof(UiProofScreen.NATIVE_SESSION_RENAME, row = target.base.rowId)
         val state = ClientUiState(
             hostStates = listOf(host()),
-            dialogs = ClientDialogs(nativeRenameSession = NativeRenameSessionDialog(target, "Renamed caption", formProof)),
+            dialogs = ClientDialogs(nativeRenameSession = NativeRenameSessionDialog(target, "Renamed session", formProof)),
         )
         val fixture = NativeUiFixture(state)
         show(fixture)
         waitProof(formProof)
-        dialogHeading("Rename").assertIsDisplayed()
+        dialogHeading("Rename Codex session").assertIsDisplayed()
         dialogControl("Provider").assertIsDisplayed()
-        dialogControl("Claude").assertExists()
-        dialogControl("Current caption").assertExists()
+        dialogControl("Codex").assertExists()
+        dialogControl("Current title").assertExists()
         compose.runOnIdle {
             assertTrue(fixture.intents.none { it.intent is ClientIntent.SubmitNativeSessionRename })
         }
@@ -367,7 +370,8 @@ class NativeProviderComponentTest {
             val request = fixture.intents.single { it.intent is ClientIntent.SubmitNativeSessionRename }.intent
                 as ClientIntent.SubmitNativeSessionRename
             assertEquals(target, request.target)
-            assertEquals("Renamed caption", request.name)
+            assertEquals("Renamed session", request.name)
+            assertEquals(selection, request.target.nativeNameSelection)
             assertSame(formProof, request.proof)
             assertTrue(!request.toString().contains("expectedSession"))
         }

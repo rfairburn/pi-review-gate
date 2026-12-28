@@ -2,8 +2,10 @@ package io.github.rfairburn.pireviewgate.core.client.roster
 
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
+import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
+import io.github.rfairburn.pireviewgate.core.protocol.native.isCodexRenameName
 import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeCliTargetId
-import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeDisplayName
+import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeNameSelection
 import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneWorkspaceRequest
 import io.github.rfairburn.pireviewgate.core.protocol.roster.MAX_SAFE_INTEGER
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerCloseFacts
@@ -60,7 +62,7 @@ import java.util.Base64
  *    or a stop keeps the rows and marks them not current; it never manufactures an
  *    empty, idle, or zero-count roster.
  *  - Every remote operation the lane carries — Close, Recover, Pi Create, native Create,
- *    Pi Rename, the separate native host-caption Rename, and the full Saved
+ *    Pi Rename, the separate exact Codex Rename, and the full Saved
  *    list/search/window/resume/delete exchange — with one pending slot per
  *    operation family, per-channel monotonic attempt numbers that are never
  *    rewound or reused, and results that are only ever the owner's own facts, a
@@ -557,7 +559,13 @@ public class RosterClientEndpoint(
                 val pending = pendingNativeRename ?: return RosterSendRefusal.NOT_READY
                 if (pending.requestId != id) return RosterSendRefusal.NOT_READY
                 if (clock() >= pending.deadlineAt) return RosterSendRefusal.NOT_READY
-                if (!nativeRenameTargetCurrent(pending.hostRunId, pending.rowId, pending.backend)) {
+                if (!nativeRenameTargetCurrent(
+                        pending.hostRunId,
+                        pending.rowId,
+                        pending.backend,
+                        pending.nativeNameSelection,
+                    )
+                ) {
                     return RosterSendRefusal.PROOF_UNAVAILABLE
                 }
                 null
@@ -1064,12 +1072,12 @@ public class RosterClientEndpoint(
     }
 
     /**
-     * Ask this owner to caption exactly one of its native rows.
+     * Ask this owner to rename the exact Codex thread selected by the written form.
      *
      * It owns its OWN in-flight slot and monotonic attempt number, separate from the
-     * Pi conversation rename, so a host caption never queues behind or reuses a Pi
-     * rename attempt. The fence is the exact current run/row and the native backend
-     * this side observed on it; no Pi tuple is consulted or invented.
+     * Pi conversation rename. The fence is the exact current run/row, Codex backend,
+     * and owner-minted selection; no Pi tuple, provider thread id, or newer selection
+     * is consulted or substituted.
      */
     @Synchronized
     public fun renameNativeSession(command: RosterNativeRenameCommand): RosterClientStep {
@@ -1086,11 +1094,16 @@ public class RosterClientEndpoint(
             proof.channelGeneration != generation ||
             proof.hostRunId != command.hostRunId ||
             proof.rowId != command.rowId ||
-            proof.backend != command.backend
+            proof.backend != command.backend ||
+            proof.nativeNameSelection != command.nativeNameSelection
         ) {
             return refuse(RosterOperationKind.NATIVE_RENAME, RosterNotSentReason.INVALID_REQUEST)
         }
-        if (!isNativeDisplayName(command.name)) {
+        if (command.backend != NativeCliBackend.CODEX ||
+            command.nativeNameSelection == null ||
+            !isNativeNameSelection(command.nativeNameSelection) ||
+            !isCodexRenameName(command.name)
+        ) {
             return refuse(RosterOperationKind.NATIVE_RENAME, RosterNotSentReason.INVALID_REQUEST)
         }
         val sequence = nativeRenameSequence + 1L
@@ -1102,13 +1115,20 @@ public class RosterClientEndpoint(
             backend = command.backend,
             name = command.name,
             sequence = sequence,
+            nativeNameSelection = command.nativeNameSelection,
         )
         try {
             RosterProtocol.encode(frame, bounds)
         } catch (ignored: Exception) {
             return refuse(RosterOperationKind.NATIVE_RENAME, RosterNotSentReason.INVALID_REQUEST)
         }
-        if (!nativeRenameTargetCurrent(command.hostRunId, command.rowId, command.backend)) {
+        if (!nativeRenameTargetCurrent(
+                command.hostRunId,
+                command.rowId,
+                command.backend,
+                command.nativeNameSelection,
+            )
+        ) {
             return refuse(RosterOperationKind.NATIVE_RENAME, RosterNotSentReason.TARGET_UNAVAILABLE)
         }
         if (!proofHolds(proof.ui)) {
@@ -1120,6 +1140,7 @@ public class RosterClientEndpoint(
             hostRunId = command.hostRunId,
             rowId = command.rowId,
             backend = command.backend,
+            nativeNameSelection = command.nativeNameSelection,
             nativeSequence = sequence,
             deadlineAt = clock() + bounds.renameResultTimeoutMs,
         )
@@ -1398,6 +1419,14 @@ public class RosterClientEndpoint(
             // an extension this side did not agree to, not a fact to silently drop:
             // the whole page fails closed before ANY row is staged, so an
             // unnegotiated owner cannot widen the legacy row shape.
+            protocolFailure()
+            return
+        }
+        if (!capabilities.contains(RosterWire.NATIVE_NAME_CAPABILITY) &&
+            frame.rows.any { it.nativeNameSelection != null }
+        ) {
+            // An exact Codex selection is an extension of the native-name lane. An
+            // unnegotiated row extension fails the whole page, never a silent drop.
             protocolFailure()
             return
         }
@@ -1842,7 +1871,12 @@ public class RosterClientEndpoint(
         val pending = pendingNativeRename ?: return
         if (pending.requestId != frame.requestId) return
         val stillCurrent = clock() < pending.deadlineAt &&
-            nativeRenameTargetCurrent(pending.hostRunId, pending.rowId, pending.backend)
+            nativeRenameTargetCurrent(
+                pending.hostRunId,
+                pending.rowId,
+                pending.backend,
+                pending.nativeNameSelection,
+            )
         val result = if (stillCurrent) {
             RosterRequestResult.OwnerResult(RosterOwnerOutcome.NativeRename(frame.outcome))
         } else {
@@ -1869,19 +1903,24 @@ public class RosterClientEndpoint(
 
     /**
      * True only while the CURRENT snapshot for the exact run still carries that row
-     * with the SAME owner-reported native backend. No Pi native conversation is
-     * consulted, and a backend move, row replacement, or stale view is a refusal.
+     * with the SAME Codex backend and the SAME owner-minted selection. A missing or
+     * rotated selection, backend move, row replacement, or stale view is a refusal;
+     * a newer selection is never substituted for the one the request named.
      */
     private fun nativeRenameTargetCurrent(
         hostRunId: String,
         rowId: String,
         backend: NativeCliBackend,
+        nativeNameSelection: String?,
     ): Boolean {
         if (stopRequested || phase != RosterClientPhase.SUBSCRIBED) return false
         if (projection.state != RosterProjectionState.CURRENT) return false
         if (projection.hostRunId != hostRunId) return false
+        if (backend != NativeCliBackend.CODEX ||
+            nativeNameSelection == null || !isNativeNameSelection(nativeNameSelection)
+        ) return false
         val row = projection.rows.firstOrNull { it.id == rowId } ?: return false
-        return row.backend?.nativeCliOrNull() == backend
+        return row.backend == SessionBackend.CODEX && row.nativeNameSelection == nativeNameSelection
     }
 
     // ----------------------------------------------------- saved submission
@@ -3020,6 +3059,7 @@ public class RosterClientEndpoint(
         val hostRunId: String,
         val rowId: String,
         val backend: NativeCliBackend,
+        val nativeNameSelection: String?,
         val nativeSequence: Long,
         val deadlineAt: Long,
     )

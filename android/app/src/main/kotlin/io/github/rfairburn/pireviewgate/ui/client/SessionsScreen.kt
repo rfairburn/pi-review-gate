@@ -643,8 +643,13 @@ private fun SessionCard(
     var menuOpen by remember(row.hostId, row.rowId) { mutableStateOf(false) }
     val capabilities: HostCapabilities = host?.capabilities ?: HostCapabilities.UNKNOWN
     val live = isLiveHost(host)
-    val renameTarget = RenameTarget.of(row)
-    val nativeRenameTarget = NativeRenameTarget.of(row)
+    // A typed native row never falls back to the Pi rename lane. Only Codex with
+    // its exact current selection can use the native Rename action; Claude and
+    // selection-less Codex rows keep a disabled action rather than a Pi fallback.
+    val nativeRow = row.metadata.backend?.let { it != SessionBackend.PI } == true
+    val codexRow = row.metadata.backend == SessionBackend.CODEX
+    val renameTarget = if (nativeRow) null else RenameTarget.of(row)
+    val nativeRenameTarget = if (codexRow) NativeRenameTarget.of(row) else null
     val rowKey = SessionRowKey.of(row)
     // Opening the terminal selects a row for the controller to write, so it is
     // attributed to that row's own commit proof. The semantic key keeps the drawn
@@ -782,22 +787,24 @@ private fun SessionCard(
                     DropdownMenuItem(
                         text = {
                             Text(stringResource(
-                                if (nativeRenameTarget != null) {
+                                if (nativeRow) {
                                     R.string.action_rename_native
                                 } else {
                                     R.string.action_rename
                                 },
                             ))
                         },
-                        enabled = live && if (nativeRenameTarget != null) {
-                            capabilities.supports(RosterWire.NATIVE_NAME_CAPABILITY)
+                        enabled = live && if (nativeRow) {
+                            nativeRenameTarget != null &&
+                                capabilities.supports(RosterWire.NATIVE_NAME_CAPABILITY) &&
+                                capabilities.supports(RosterWire.NATIVE_CAPABILITY)
                         } else {
                             capabilities.supports(RosterWire.RENAME_CAPABILITY) && renameTarget != null
                         },
                         onClick = {
                             act {
-                                if (nativeRenameTarget != null) {
-                                    onIntent(ClientIntent.RequestNativeSessionRename(nativeRenameTarget))
+                                if (nativeRow) {
+                                    nativeRenameTarget?.let { onIntent(ClientIntent.RequestNativeSessionRename(it)) }
                                 } else {
                                     renameTarget?.let { onIntent(ClientIntent.RequestSessionRename(it)) }
                                 }

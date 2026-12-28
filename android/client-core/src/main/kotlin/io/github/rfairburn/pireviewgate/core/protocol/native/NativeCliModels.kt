@@ -5,7 +5,7 @@ package io.github.rfairburn.pireviewgate.core.protocol.native
  *
  * This is the ONE shared native identity this client uses. The roster lane decodes
  * the owner's typed row backend and advertised target catalog with it, native
- * create and native host-caption requests address targets with it, and the CONTENT
+ * create and exact Codex rename requests address rows with it, and the CONTENT
  * hosted provider input and text copy carry the same [NativeCliBackend] rather than
  * declaring a second backend vocabulary.
  *
@@ -46,9 +46,10 @@ enum class SessionBackend(val wireName: String) {
 /**
  * The closed native CLI backend identity: Claude or Codex and nothing else.
  *
- * This type is the CONTENT hosted provider identity as well as the roster, create,
- * and host-caption identity. It is never inferred from a label, a row
- * status, a native conversation, an executable name, or the absence of Pi telemetry.
+ * This type is the CONTENT hosted provider identity as well as the roster and
+ * create identity. Codex rename is additionally fenced to its owner-minted
+ * selection. It is never inferred from a label, a row status, a native
+ * conversation, an executable name, or the absence of Pi telemetry.
  */
 enum class NativeCliBackend(val wireName: String) {
     CLAUDE("claude"),
@@ -121,6 +122,20 @@ const val MAX_NATIVE_TARGET_LABEL_BYTES: Int = MAX_NATIVE_TARGET_LABEL_CHARS * 4
 /** The owner's shared native row display-name/caption bound, in UTF-16 units. */
 const val MAX_NATIVE_DISPLAY_NAME_CHARS: Int = 80
 
+/** A canonical owner-minted UUIDv4 selection for one exact Codex proof/visit. */
+const val NATIVE_NAME_SELECTION_LENGTH: Int = 36
+
+private val NATIVE_NAME_SELECTION_RE = Regex(
+    "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+)
+
+/**
+ * True only for the owner's canonical lowercase UUIDv4 opaque selection.
+ * This is proof/visit state, never a provider thread id, path, or previous name.
+ */
+fun isNativeNameSelection(value: String): Boolean =
+    value.length == NATIVE_NAME_SELECTION_LENGTH && NATIVE_NAME_SELECTION_RE.matches(value)
+
 private val TARGET_ID_UNSAFE_RE = Regex("[\\u0000-\\u001F\\u007F-\\u009F]")
 private val UNSAFE_DISPLAY_RE = Regex("[\\u0000-\\u001F\\u007F-\\u009F\\u2028\\u2029]")
 
@@ -141,9 +156,9 @@ fun isNativeTargetLabel(value: String): Boolean {
 }
 
 /**
- * The host's one native row display-name/caption rule. It is deliberately NOT a
- * conversation name: the value is never sent to a provider, typed into a child, or
- * stored as a Pi native session identity.
+ * The bounded single-line display/request name rule shared by the current wire
+ * contract. The Codex request forwards the accepted value verbatim to its exact
+ * provider; it does not create a host-row caption or a Pi conversation identity.
  */
 fun isNativeDisplayName(value: String): Boolean =
     value.isNotEmpty() &&
@@ -151,6 +166,9 @@ fun isNativeDisplayName(value: String): Boolean =
         !hasTrimmedEdge(value) &&
         value.length <= MAX_NATIVE_DISPLAY_NAME_CHARS &&
         !UNSAFE_DISPLAY_RE.containsMatchIn(value)
+
+/** The current Codex rename request's verbatim, bounded provider-name rule. */
+fun isCodexRenameName(value: String): Boolean = isNativeDisplayName(value)
 
 /**
  * The canonical native card caption: the owner label under the host's JS-trim

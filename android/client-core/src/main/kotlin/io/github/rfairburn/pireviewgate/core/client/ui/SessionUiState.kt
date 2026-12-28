@@ -4,6 +4,7 @@ import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationIdentity
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
 import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
+import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeNameSelection
 import io.github.rfairburn.pireviewgate.core.protocol.native.nativeDisplayCaption
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
@@ -57,8 +58,9 @@ public enum class InputObservation {
  * [metadata] is the owner's row unchanged — the same [RemoteSessionMetadata] the
  * roster lane decoded, so every current field (label, workspace, lifecycle, live
  * process, busy, pending input, input surface, activity lines, native identity and
- * its persistence, ownership counts, activity-intent counts, exit code, error, and
- * roster slot) stays accessible to the native details expansion. This type adds no
+ * its persistence, ownership counts, activity-intent counts, exit code, error,
+ * roster slot, and exact Codex selection) stays accessible to the native details
+ * expansion. This type adds no
  * field of its own and rewrites nothing.
  *
  * [hostId] and [hostRunId] qualify the row: two owners may report the same
@@ -107,6 +109,9 @@ public data class SessionUiState(
      */
     public val nativeBackend: NativeCliBackend? get() = metadata.backend?.nativeCliOrNull()
 
+    /** The owner-minted exact Codex proof/visit selection, or honest absence. */
+    public val nativeNameSelection: String? get() = metadata.nativeNameSelection
+
     /**
      * The harness running this row, or `null` when it is genuinely unknown.
      *
@@ -136,9 +141,9 @@ public data class SessionUiState(
     public val providerLabel: String? get() = metadata.backend?.displayLabel
 
     /**
-     * The exact native host caption this row owns, with the provider fallback and
-     * the host's JS-trim rule, but WITHOUT the display-only "(unavailable)" suffix.
-     * It is the value a native caption form edits and never carries display grammar.
+     * The owner-reported native row title, with the provider fallback and the
+     * host's JS-trim rule, but WITHOUT the display-only "(unavailable)" suffix.
+     * It is display context for the Codex form and never carries display grammar.
      */
     public val nativeCaption: String?
         get() = nativeBackend?.let { nativeDisplayCaption(metadata.label, it.displayLabel) }
@@ -151,8 +156,8 @@ public data class SessionUiState(
      * is titled by its harness name, exactly as an untitled native CLI row already is.
      * A row whose harness is unknown keeps the owner's text. A native CLI row
      * has no Pi conversation name to show: its title is the
-     * host-side caption this owner holds for it ([metadata.label]) and nothing else,
-     * falling back to the stable provider label when the caption is blank. A row the
+     * owner-reported provider title ([metadata.label]) and nothing else, falling
+     * back to the stable provider label when that title is blank. A row the
      * owner reports as errored says it is unavailable with the desktop card's exact
      * grammar, so an unavailable native row can never look like a working session.
      */
@@ -166,7 +171,7 @@ public data class SessionUiState(
             return if (startingLabel || title == "(no messages)" || unavailable) SessionBackend.PI.displayLabel else title
         }
 
-    /** The terminal header keeps the owner's caption, independently of card placeholders. */
+    /** The terminal header keeps the owner-reported title, independently of card placeholders. */
     public val terminalTitle: String
         get() {
             val native = nativeBackend ?: return metadata.nativeSession?.name ?: metadata.label
@@ -344,30 +349,35 @@ public data class RenameTarget(
 }
 
 /**
- * One frozen HOST ROW NAME target: the exact drawn owner row plus the native
- * backend the owner reported on it. It carries NO Pi native conversation tuple,
- * because a native row has no conversation identity to fence a caption to.
+ * One frozen exact Codex rename target: the drawn owner row, its observed Codex
+ * backend, and the owner-minted selection pinned when the edit form opened. It
+ * carries NO Pi native conversation tuple, provider thread id, or path.
  *
- * [currentCaption] is the caption the card drew; it is display context only. No
- * caption is applied locally and no backend is inferred from it.
+ * [currentCaption] is the owner-reported title the card drew; it is display
+ * context only. No title is applied locally and no backend is inferred from it.
  */
 public data class NativeRenameTarget(
     public val base: SessionActionTarget,
     public val backend: NativeCliBackend,
     public val currentCaption: String,
+    public val nativeNameSelection: String? = null,
 ) {
     public companion object {
         /**
-         * Freeze a native caption target, or `null` when this row does not report a
-         * native CLI backend. A Pi row is never converted into a native target, and a
-         * row with no reported backend is not guessed into one.
+         * Freeze an exact Codex target, or `null` unless this row reports Codex and
+         * carries a valid current owner-minted selection. A Pi/Claude row, a row
+         * without a backend, and a missing/invalid selection are never retargeted.
          */
         public fun of(row: SessionUiState): NativeRenameTarget? {
+            if (!row.backendReported) return null
             val native = row.nativeBackend ?: return null
+            if (native != NativeCliBackend.CODEX) return null
+            val selection = row.nativeNameSelection?.takeIf(::isNativeNameSelection) ?: return null
             return NativeRenameTarget(
                 base = SessionActionTarget.of(row),
                 backend = native,
                 currentCaption = row.nativeCaption ?: row.displayTitle,
+                nativeNameSelection = selection,
             )
         }
     }

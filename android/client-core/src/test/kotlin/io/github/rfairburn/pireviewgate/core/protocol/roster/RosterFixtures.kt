@@ -1,5 +1,7 @@
 package io.github.rfairburn.pireviewgate.core.protocol.roster
 
+import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
+import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -17,6 +19,9 @@ internal object RosterFixtures {
     const val SUBSCRIPTION_ID = "sub-1"
     const val TRANSFER_ID = "t-1"
     const val REQUEST_ID = "req-1"
+    /** Exact owner-minted UUIDv4 vectors used by the current Codex host contract. */
+    const val NATIVE_NAME_SELECTION = "3afd7626-5ca2-48b6-80cd-7dccc0fb6f34"
+    const val NEXT_NATIVE_NAME_SELECTION = "8e210010-559e-46bb-88ee-e09380ad8a20"
     const val CATALOG_ID = "cat-1"
     const val RESULT_ID = "res-1"
     const val ENTRY_ID = "entry-0"
@@ -68,6 +73,18 @@ internal object RosterFixtures {
             """"hasLiveProcess":true,"inputSurface":false,"activity":["Running tests"],""" +
             """"nativeSession":{"sessionId":"conversation-$id","epoch":2,"name":"Conversation $id"}}"""
 
+    /** A Codex row with no Pi tuple and the exact opaque selection vector. */
+    fun codexRowJson(id: String = "row-1", selection: String = NATIVE_NAME_SELECTION): String =
+        rowJson(id)
+            .replace(
+                "\"label\":\"Row $id\",",
+                "\"label\":\"Row $id\",\"backend\":\"codex\",\"nativeNameSelection\":\"$selection\",",
+            )
+            .replace(
+                "\"nativeSession\":{\"sessionId\":\"conversation-$id\",\"epoch\":2,\"name\":\"Conversation $id\"}",
+                "\"nativeSession\":null",
+            )
+
     /** The same row as this side models it. */
     fun row(id: String = "row-1"): RemoteSessionMetadata = RemoteSessionMetadata(
         id = id,
@@ -89,6 +106,14 @@ internal object RosterFixtures {
         activeTasks = null,
         activeShells = null,
     )
+
+    /** The same Codex row as this side models it, with no Pi native conversation. */
+    fun codexRow(id: String = "row-1", selection: String = NATIVE_NAME_SELECTION): RemoteSessionMetadata =
+        row(id).copy(
+            backend = SessionBackend.CODEX,
+            nativeSession = null,
+            nativeNameSelection = selection,
+        )
 
     /** A row where the owner observed everything, including a slot and an exit code. */
     fun observedRowJson(id: String = "row-3"): String {
@@ -198,6 +223,11 @@ internal object RosterFixtures {
         RosterFrame.CreateResult(REQUEST_ID, OwnerCreateFacts.Started(HOST_RUN_ID, "row-9")),
         RosterFrame.RenameRequest(REQUEST_ID, HOST_RUN_ID, "row-1", "native-session-1", 4L, "Renamed", 1L),
         RosterFrame.RenameResult(REQUEST_ID, OwnerRenameFacts.RENAMED),
+        RosterFrame.NativeRenameRequest(
+            REQUEST_ID, HOST_RUN_ID, "row-1", NativeCliBackend.CODEX, "Codex title", 1L,
+            nativeNameSelection = NATIVE_NAME_SELECTION,
+        ),
+        RosterFrame.NativeRenameResult(REQUEST_ID, OwnerNativeRenameFacts.RENAMED),
         RosterFrame.SavedListRequest(REQUEST_ID, HOST_RUN_ID, "recent", 0L, 25L, 1L),
         RosterFrame.SavedSearchRequest(REQUEST_ID, HOST_RUN_ID, CATALOG_ID, "deploy", 0L, 25L, 1L),
         RosterFrame.SavedWindowRequest(REQUEST_ID, HOST_RUN_ID, CATALOG_ID, RESULT_ID, 0L, 25L, 1L),

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { WakeDelivery, type ManagedNativeEvent, type WakeDeliveryEnv } from "../src/execution/wake-delivery";
 import { compileWatch } from "../src/execution/watch-pattern";
 import { currentWatchObserver, withWatchObserver } from "../src/execution/watch-events";
@@ -89,6 +89,133 @@ test("replacement, cancellation, deadline and rate-limited matches share one sub
   t.mock.timers.tick(25);
   assert.match(events[3]!.content, /build.*message/);
   wakes.clearWatches();
+});
+
+/** Reach a deadline, then the delivery batching window it opens. */
+function elapse(t: TestContext, ms: number): void {
+  t.mock.timers.tick(ms);
+  t.mock.timers.tick(25);
+}
+
+/** One group holding tasks `a` and `b`, with states the test can change. */
+function siblings() {
+  const events: Extract<ManagedNativeEvent, { customType: "pi-review-subtask-watch" }>[] = [];
+  const states: Record<string, string> = { a: "running", b: "running" };
+  const tasks = () => Object.entries(states).map(([taskId, state]) => ({
+    taskId, state, definition: { title: `title-${taskId}` }, updatedAt: "2026-01-01T00:00:00.000Z",
+    activity: [{ sequence: 1, at: "2026-01-01T00:00:00.000Z", phase: "work", message: `activity-${taskId}` }], timing: { totalMs: 0 },
+  }));
+  const group = () => ({ executionId: "g", kind: "execute", tasks: tasks() });
+  const wakes = new WakeDelivery({
+    config: () => ({}),
+    groupOf: () => group(),
+    inspect: () => ({ ...group(), revision: 1, activeCount: Object.values(states).filter(state => state === "running").length, conflictGate: { taskId: "b", paths: ["gate-b"] } }),
+    nativeEventSink: () => (event: ManagedNativeEvent) => { if (event.customType === "pi-review-subtask-watch") events.push(event); },
+  } as unknown as WakeDeliveryEnv);
+  const finish = (taskId: string) => {
+    states[taskId] = "landed";
+    wakes.retireWakeWatch({ taskId } as Parameters<WakeDelivery["retireWakeWatch"]>[0], "completion");
+  };
+  return { wakes, events, states, finish };
+}
+
+test("#867 a task watch matches and reports only its own task, once, without sibling details", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { wakes, events } = siblings();
+  wakes.armWatch("g", 1000, { match: ["build"] }, "a");
+  assert.equal(wakes.watchesEvents("g", "a"), true);
+  assert.equal(wakes.watchesEvents("g", "b"), false, "a sibling's events are not even extracted");
+  wakes.observeWatch("g", "b", "message", "build");
+  elapse(t, 100);
+  assert.equal(events.length, 0);
+  wakes.observeWatch("g", "a", "message", "build");
+  wakes.observeWatch("g", "a", "message", "build");
+  elapse(t, 2000);
+  assert.equal(events.length, 1);
+  assert.match(events[0]!.content, /checkpoint for task a is due/);
+  assert.match(events[0]!.content, /watching task a only; 1 other active task\(s\)/);
+  assert.match(events[0]!.content, /Pattern "build" matched message for a/);
+  assert.deepEqual(events[0]!.executions[0]!.tasks.map(task => task.taskId), ["a"]);
+
+  // The deadline form carries the task's activity, still with nothing of `b`.
+  wakes.armWatch("g", 1000, undefined, "a");
+  elapse(t, 1000);
+  assert.equal(events.length, 2);
+  assert.match(events[1]!.content, /activity-a/);
+  assert.doesNotMatch(JSON.stringify(events), /title-b|activity-b|gate-b/);
+  const card = renderSubtaskWatchCollapsed({ details: { executions: events[1]!.executions } }, {}, {}).render(120).join("\n");
+  assert.match(card, /g: task a only/);
+});
+
+test("#867 group and task watches are replaced, cancelled, and fired independently", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { wakes, events, finish } = siblings();
+  const arm = (taskId?: string) => wakes.armWatch("g", 1000, undefined, taskId).replaced;
+  assert.deepEqual([arm(), arm("a"), arm("b")], [false, false, false]);
+  assert.deepEqual([arm(), arm("a")], [true, true]);
+  assert.equal(wakes.watches.size, 3);
+  // A sibling's completion retires the group watch, as before, and its own.
+  finish("b");
+  assert.deepEqual([...wakes.watches.values()].map(({ subscription }) => subscription.taskId), ["a"]);
+  elapse(t, 1000);
+  assert.equal(events.length, 1);
+  assert.match(events[0]!.content, /watching task a only; 0 other active/);
+  // Both scopes due together share one message but stay separate checkpoints.
+  arm();
+  arm("a");
+  elapse(t, 1000);
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[1]!.executions.map(item => (item as { watchTask?: { taskId: string } }).watchTask?.taskId), [undefined, "a"]);
+  // The watched task's own terminal event cancels its watch, armed or queued.
+  arm("a");
+  finish("a");
+  elapse(t, 2000);
+  assert.equal(events.length, 2);
+  assert.equal(wakes.watches.size, 0);
+});
+
+test("#867 a due task checkpoint is dropped by its own terminal event but survives a sibling's", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { wakes, events, states, finish } = siblings();
+  wakes.armWatch("g", 1000, undefined, "a");
+  wakes.armWatch("g", 1000, undefined, "b");
+  t.mock.timers.tick(1000);
+  assert.equal(wakes.pendingWatchInspections.length, 2);
+  finish("b");
+  t.mock.timers.tick(25);
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0]!.executions.flatMap(item => item.tasks.map(task => task.taskId)), ["a"]);
+  // Inactive at the deadline without a wake: silent even while a sibling runs.
+  states.b = "running";
+  states.a = "failed";
+  wakes.armWatch("g", 1000, undefined, "a");
+  elapse(t, 1000);
+  assert.equal(events.length, 1);
+  // Session teardown clears every scope.
+  wakes.armWatch("g", 1000, undefined, "b");
+  wakes.armWatch("g", 1000);
+  wakes.clearWatches();
+  elapse(t, 2000);
+  assert.equal(wakes.watches.size, 0);
+  assert.equal(events.length, 1);
+});
+
+test("#867 one scope's pattern cooldown never delays another scope", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { wakes, events } = siblings();
+  const hit = (watched: string | undefined, source: string) => {
+    wakes.armWatch("g", undefined, { match: ["build"] }, watched);
+    wakes.observeWatch("g", source, "message", "build");
+    t.mock.timers.tick(25);
+  };
+  hit("a", "a");
+  hit("b", "b");
+  hit(undefined, "a");
+  assert.equal(events.length, 3);
+  hit("a", "a");
+  assert.equal(events.length, 3, "the same scope is still rate limited");
+  elapse(t, MIN_WAKE_INTERVAL_MS);
+  assert.equal(events.length, 4);
 });
 
 test("default sources include tool names, arguments, results and worker messages; redact before matching", () => {

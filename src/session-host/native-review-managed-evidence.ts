@@ -216,7 +216,7 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
     }),
   },
   SubtasksWatch: {
-    executionId: text,
+    ...ids,
     after: text,
     wake_on: object({ match: textOrList, sources: inputList(text) }),
   },

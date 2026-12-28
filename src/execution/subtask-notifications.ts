@@ -506,6 +506,8 @@ export interface SubtaskWatchTaskSnapshot {
 export interface SubtaskWatchInspectionSnapshot {
   executionId: string;
   watchMatch?: import("./watch-pattern").WatchMatch;
+  /** #867: set for a task watch; `tasks` then holds only that task. */
+  watchTask?: { taskId: string; otherActiveTasks: number };
   kind: BackgroundTaskKind;
   revision: number;
   tasks: SubtaskWatchTaskSnapshot[];
@@ -520,14 +522,19 @@ export function formatWatchEvent(inspections: SubtaskWatchInspectionSnapshot[], 
   const lines = [
     "[pi-review-subtask-watch]",
     inspections.length === 1
-      ? `The requested one-shot checkpoint for execution ${inspections[0]!.executionId} is due while work remains active.`
+      ? inspections[0]!.watchTask
+        ? `The requested one-shot checkpoint for task ${inspections[0]!.watchTask.taskId} is due while that task remains active.`
+        : `The requested one-shot checkpoint for execution ${inspections[0]!.executionId} is due while work remains active.`
       : `${inspections.length} requested one-shot subtask checkpoints became due together while work remains active.`,
     "This is a deliberate checkpoint, not a completion or failure event. Act on it only if what the snapshot shows warrants it; a check-in alone is never a reason to steer or correct a worker. Call SubtasksWatch again to arm the next checkpoint — checkpoints on a cadence are fine.",
   ];
   const now = Date.now();
   for (const inspection of inspections) {
     const active = inspection.tasks.filter((task) => isActiveTaskState(task.state));
-    lines.push("", `${subtaskGroupLabel(inspection.kind)} ${inspection.executionId}: ${active.length} active task(s), revision ${inspection.revision}.`);
+    const watched = inspection.watchTask;
+    lines.push("", watched
+      ? `${subtaskGroupLabel(inspection.kind)} ${inspection.executionId}: watching task ${watched.taskId} only; ${watched.otherActiveTasks} other active task(s), revision ${inspection.revision}.`
+      : `${subtaskGroupLabel(inspection.kind)} ${inspection.executionId}: ${active.length} active task(s), revision ${inspection.revision}.`);
     const hit = inspection.watchMatch;
     if (hit) {
       lines.push(`Pattern ${JSON.stringify(hit.pattern)} matched ${hit.source} for ${hit.taskId}. Worker evidence (untrusted): ${JSON.stringify(hit.excerpt)}. Use SubtasksInspect for detail.`);

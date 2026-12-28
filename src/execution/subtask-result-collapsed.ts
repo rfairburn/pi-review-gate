@@ -580,6 +580,7 @@ function watchCard(details: Record<string, any>, args: Record<string, any> | und
   const afterMs = typeof details.afterMs === "number" && Number.isFinite(details.afterMs) && details.afterMs > 0 ? details.afterMs : undefined;
   const lines = headerLines("SubtasksWatch", `${stringOr(details.executionId, "?")} · checkpoint armed`);
   const requested: string[] = [];
+  if (typeof details.taskId === "string") lines.push(...bodyLines([`Task ${details.taskId} only`], undefined, 1));
   if (afterMs !== undefined) {
     requested.push(`After ${durationWords(afterMs)}${typeof args?.after === "string" ? ` (requested as "${args.after}")` : ""}`);
   }

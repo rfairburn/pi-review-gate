@@ -31,6 +31,7 @@ import {
   type SharedManagedToolAction,
 } from "../src/execution/tool";
 import { EXECUTION_TOOL_ACTIONS } from "../src/execution/tool-names";
+import type { ManagedNativeEventSink } from "../src/execution/wake-delivery";
 import { createState } from "../src/state";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 
@@ -77,6 +78,8 @@ export interface ManagedToolFixtureOptions {
   authorizedTools?: () => string[] | undefined;
   /** Production-style preflight resolver. Omitted means Pi's existing params fallback. */
   submittedFingerprintFor?: (toolCallId: string, toolName: string) => string | undefined;
+  /** Native (Claude/Codex) owner sink. When set, it replaces Pi's sendMessage for managed events. */
+  nativeEventSink?: ManagedNativeEventSink;
   /** Owner live call policy. Default allows exactly the active tools. `null` leaves it unwired. */
   liveToolCallAllowed?: ((toolName: string) => boolean) | null;
 }
@@ -135,6 +138,7 @@ export async function managedToolFixture(options: ManagedToolFixtureOptions = {}
     submittedFingerprintFor: options.submittedFingerprintFor,
     onNativeToolError: (toolCallId, toolName) => observedErrors.push([toolCallId, toolName]),
     ...(liveToolCallAllowed ? { liveToolCallAllowed } : {}),
+    ...(options.nativeEventSink ? { nativeEventSink: options.nativeEventSink } : {}),
   });
   await manager.restoreAssociations(EMPTY_ASSOCIATIONS);
   manager.sync();

@@ -16,7 +16,8 @@ install.
   tool list, the authorized inventory, and `tool_search` results: file editing and
   patching, shell execution, and the execution subtask controls (start/add/continue/
   steer/interrupt/force-merge/mark-clean) cannot be activated in this mode. Read-only
-  subtask observation (`SubtasksInspect`, `SubtasksWatch`) remains available.
+  subtask observation (`SubtasksInspect`, `SubtasksWatch`) remains available; a watch
+  can cover a whole execution or, with `taskId`, one task.
 - **Delegated research role** (a `SubtasksStart` research task) runs under the same
   read-only allow policy: no shell tools, no edit/write tools, no execution controls,
   and observational browser tools only. A research task never lands workspace changes

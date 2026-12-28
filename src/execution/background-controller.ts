@@ -814,6 +814,8 @@ export interface SubtaskCardDispatchView {
 
 export interface BackgroundWatchSubscription {
   executionId: string;
+  /** #867: set only when the watch covers this one task instead of the group. */
+  taskId?: string;
   afterMs?: number;
   armedAt: string;
   dueAt?: string;
@@ -4026,16 +4028,35 @@ export class BackgroundExecutionController {
     return group.tasks.every((task) => isArchivableTaskState(task.state));
   }
 
-  watch(executionId: string | undefined, afterMs: number | undefined, rules?: WatchRules): BackgroundWatchSubscription {
-    const group = this.resolveGroup(executionId);
+  watch(executionId: string | undefined, afterMs: number | undefined, rules?: WatchRules, taskId?: string): BackgroundWatchSubscription {
+    const group = taskId === undefined ? this.resolveGroup(executionId) : this.resolveWatchedTaskGroup(executionId, taskId);
     // #25: session identity only; the selected target may differ from it.
     if (resolve(this.sessionCwdOf(group)) !== resolve(this.input.cwd())) throw new Error("Execution group belongs to a different workspace.");
-    if (!group.tasks.some((task) => isActiveTaskState(task.state))) {
+    if (taskId !== undefined) {
+      const state = group.tasks.find((task) => task.taskId === taskId)?.state;
+      if (state === undefined || !isActiveTaskState(state)) {
+        throw new Error(`Task ${taskId} is not active (${state ?? "settled and archived"}), so there is nothing to watch.`);
+      }
+    } else if (!group.tasks.some((task) => isActiveTaskState(task.state))) {
       throw new Error(`Execution ${group.executionId} has no active tasks to watch.`);
     }
     // The armed subscription, its timer, and queued checkpoint inspections
     // live in ./wake-delivery (Issue #222 sequencing owned there).
-    return this.wakes.armWatch(group.executionId, afterMs, rules);
+    return this.wakes.armWatch(group.executionId, afterMs, rules, taskId);
+  }
+
+  /** #867: the one group holding a watched task, live or settled into its
+   * archive. A named execution must be that group; nothing is guessed. */
+  private resolveWatchedTaskGroup(executionId: string | undefined, taskId: string): BackgroundExecutionGroup {
+    const named = executionId === undefined ? undefined : this.resolveGroup(executionId);
+    const owners = (named ? [named] : [...this.groups.values()]).filter((group) =>
+      group.tasks.some((task) => task.taskId === taskId)
+      || this.archivedTasks.has(this.archiveHandleKey(group.executionId, taskId)));
+    if (owners.length === 1) return owners[0]!;
+    if (named) throw new Error(`Task ${taskId} does not belong to execution ${named.executionId}.`);
+    throw new Error(owners.length === 0
+      ? `Unknown task ${taskId}.`
+      : `Task ${taskId} belongs to ${owners.length} executions; supply executionId as well.`);
   }
 
   /** Pair the Pi readiness rows with the same generation used by the host
@@ -6700,7 +6721,7 @@ export class BackgroundExecutionController {
           this.input.workerMessageDeliveryCurrent?.(), reportedUnavailable);
       }, run),
       () => !settled && !abort.signal.aborted && this.groups.get(group.executionId) === group
-        && !!this.wakes.watches.get(group.executionId)?.match,
+        && this.wakes.watchesEvents(group.executionId, task.taskId),
     );
     const promise = lifecycle
       .catch((error) => this.handleLaunchRejection(group, task, error))

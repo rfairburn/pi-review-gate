@@ -1438,7 +1438,9 @@ function renderForceMerge(lines: LineBuilder, details: Record<string, any>, args
 function renderWatch(lines: LineBuilder, details: Record<string, any>, args: Record<string, any> | undefined): void {
   const afterMs = typeof details.afterMs === "number" && Number.isFinite(details.afterMs) && details.afterMs > 0 ? details.afterMs : undefined;
   const wake = isRecord(args?.wake_on) ? args.wake_on : undefined;
+  const taskId = typeof details.taskId === "string" ? details.taskId : undefined;
   lines.heading(`SubtasksWatch · ${stringOr(details.executionId, "?")}`);
+  if (taskId) lines.add(`Watched task: ${taskId} only`);
   if (afterMs !== undefined) {
     lines.add(`Requested checkpoint: after ${durationWords(afterMs)}${typeof args?.after === "string" ? ` (requested as "${args.after}")` : ""}`);
   }
@@ -1449,7 +1451,7 @@ function renderWatch(lines: LineBuilder, details: Record<string, any>, args: Rec
   lines.add("Task completion/failure notifications: independent of this watch", "muted");
   if (typeof details.armedAt === "string") lines.add(`Armed at: ${details.armedAt}`, "muted");
   if (typeof details.dueAt === "string") lines.add(`Due at: ${details.dueAt}`, "muted");
-  lines.add(`Replaced the prior watch for this execution: ${details.replaced === true ? "yes" : "no"}`);
+  lines.add(`Replaced the prior watch for this ${taskId ? "task" : "execution"}: ${details.replaced === true ? "yes" : "no"}`);
 }
 
 function renderWatchRules(lines: LineBuilder, wake: Record<string, any>): void {
@@ -1551,7 +1553,7 @@ const REFUSED_CALL_FIELDS: Record<string, readonly string[]> = {
   SubtasksStart: ["kind", "workspace", "tasks"],
   SubtasksAdd: ["executionId", "tasks"],
   SubtasksInspect: ["executionId", "taskId", "offset", "lines", "evidence"],
-  SubtasksWatch: ["executionId", "after", "wake_on"],
+  SubtasksWatch: ["executionId", "taskId", "after", "wake_on"],
   SubtasksContinue: ["executionId", "taskId", "bundle", "instructions", "instructionId", "inPlace"],
   SubtasksSteer: ["executionId", "taskId", "taskIds", "all", "instructions", "instructionId", "interrupt"],
   SubtasksInterrupt: ["executionId", "taskId", "interruptMode", "instructionId"],

@@ -175,7 +175,8 @@ per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch
   completion, failure, conflict, or recovery notification cancels the watch, and
   it fires at most once, so rearm it whenever another check would be useful.
   Arming watch after watch on a cadence is ordinary supervision of long-running
-  work, not something the guidance discourages.
+  work, not something the guidance discourages. Add a `taskId` to
+  [watch one task](#watch-one-task) instead of the whole execution.
 
 ### Worker-to-parent messages
 
@@ -207,6 +208,29 @@ worker-message inbox or inbox polling. Each send is one best-effort attempt with
 truthful transport status; no retry is made. If a worker or host lacks
 support, the task still starts normally and the parent is informed which lack the
 capability.
+
+### Watch one task
+
+Name a `taskId` to check on one task without its siblings:
+
+```js
+SubtasksWatch({ taskId, after: "15m" })
+SubtasksWatch({ taskId, wake_on: { match: "ENOSPC" } })
+```
+
+The execution is found from the task handle. If you also supply `executionId`,
+the task must belong to that execution. An unknown, mismatched, or inactive task
+is refused and arms nothing. With neither handle, the call is refused.
+
+- Only that task's events can match, and the checkpoint reports only that task,
+  plus a count of the other active tasks.
+- The task's own completion, failure, conflict, or recovery notification cancels
+  the watch. A sibling's does not.
+- Rearming replaces only that task's watch. Watches on other tasks and on the
+  whole execution stay armed.
+
+A watch on the whole execution still covers every task in it, so any task's
+completion or failure cancels it.
 
 ### Live pattern watches
 
@@ -245,10 +269,11 @@ messages. A match inside a command's result can only wake you when that
 result arrives, not while the command is still producing output. Provider
 truncation still applies. Reasoning and transport progress aren't messages.
 
-Each execution has one watch. A new watch replaces it, including a pending
-notification. Pattern wakes are at least 15 seconds apart per execution:
-if you rearm immediately, the first match still wins but its notification
-waits out the interval. An actionable lifecycle notification cancels even
+Each execution has one watch, and so does each task you
+[watch on its own](#watch-one-task). A new watch replaces only the one with the
+same target, including a pending notification. Pattern wakes are at least 15
+seconds apart per target: if you rearm immediately, the first match still wins
+but its notification waits out the interval. An actionable lifecycle notification cancels even
 a waiting match. Time-only checkpoints keep their usual timing.
 
 ### Subtask commands
@@ -1628,8 +1653,8 @@ landed, failed, conflicted, or recovery-required), aggregate progress when
 available, and a separate full, usable report-reference line, plus immediate
 actionable failure, conflict, and recovery detail; the background-shell wake
 leads with the job identity, wake reason, and exit status where reported; the
-watch notification leads with execution-level active work, explicitly a
-checkpoint rather than a completion or failure. Every notification renders in
+watch notification leads with the watched execution's active work or the one
+watched task, explicitly a checkpoint rather than a completion or failure. Every notification renders in
 the host's native custom-message card theme — the themed `customMessageBg`
 background with its one-cell padding boundary and the
 `customMessageText`/`customMessageLabel` token styling (resolved at render time,

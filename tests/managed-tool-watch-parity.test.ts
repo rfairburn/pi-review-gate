@@ -28,6 +28,7 @@ import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 import type { BackgroundExecutionController, BackgroundWatchSubscription } from "../src/execution/background-controller";
 import type { ManagedToolAdmission } from "../src/execution/tool";
+import type { ManagedNativeEvent } from "../src/execution/wake-delivery";
 import {
   SUBTASK_TOOL_NAMES,
   assertEnvelopeParity,
@@ -128,7 +129,7 @@ test("shared SubtasksWatch has Pi's schema and description and reaches the same 
     assert.equal(definition.action, "watch");
     assert.deepEqual(definition.parameters, tool.parameters);
     assert.equal(definition.description, tool.description);
-    assert.deepEqual(Object.keys(tool.parameters.properties), ["executionId", "after", "wake_on"]);
+    assert.deepEqual(Object.keys(tool.parameters.properties), ["executionId", "taskId", "after", "wake_on"]);
 
     const ctx = { marker: "pi-ctx" };
     const params = { executionId: "exec-missing-682", after: "30s" };
@@ -190,7 +191,7 @@ test("shared Watch validation, lookup, and inactive-execution errors match Pi", 
       { executionId: "exec-x", after: 30 },
       { executionId: "exec-x", after: "0s" },
       { executionId: "exec-x", after: "169h" },
-      { executionId: "exec-x", after: "30s", taskId: "task-x" },
+      { executionId: "exec-x", after: "30s", taskId: "" },
       { executionId: "exec-x", wake_on: { match: "" } },
       { executionId: "exec-x", wake_on: { match: [] } },
       { executionId: "exec-x", wake_on: { match: ["ok", " "] } },
@@ -474,3 +475,106 @@ test("Watch is refused when not exposed at launch or when its owner scope is sta
     await fixture.dispose();
   }
 });
+
+/** Two queued tasks in one group, plus one task in another group. */
+async function startSiblings(fixture: ManagedToolFixture): Promise<{ executionId: string; a: string; b: string; other: { executionId: string; taskId: string } }> {
+  fixture.admission.admit("start-siblings", "SubtasksStart", { tasks: [queuedTask("SIBLING-A-867"), queuedTask("SIBLING-B-867")] });
+  const started = await fixture.shared("start").invoke(call("start-siblings"));
+  assertManagedEnvelope(started, false, "start siblings");
+  const [a, b] = (started.details.tasks as Array<{ taskId: string }>).map((task) => task.taskId);
+  return { executionId: started.details.executionId, a: a!, b: b!, other: await startQueued(fixture, "OTHER-GROUP-867") };
+}
+
+test("#867 Pi and shared Watch resolve a task's group and refuse unknown, mismatched, or settled tasks alike", async () => {
+  const fixture = await managedToolFixture();
+  try {
+    const { executionId, a, b, other } = await startSiblings(fixture);
+    const refusals: Array<[Record<string, unknown>, RegExp]> = [
+      [{ taskId: "task-unknown-867" }, /Unknown task task-unknown-867\./],
+      [{ executionId, taskId: "task-unknown-867" }, /does not belong to execution/],
+      [{ executionId, taskId: other.taskId }, /does not belong to execution/],
+      [{ executionId: "exec-unknown-867", taskId: a }, /Unknown execution group exec-unknown-867/],
+    ];
+    const refuse = async (label: string, target: Record<string, unknown>, expected: RegExp) => {
+      const params = { ...target, after: "30s" };
+      const viaShared = await sharedWatch(fixture, label, params);
+      const viaPi = await piWatch(fixture, label, params);
+      assertManagedEnvelope(viaShared, true, label);
+      assert.match(viaShared.content[0].text, expected);
+      assertEnvelopeParity(viaShared, viaPi, label);
+      assert.doesNotMatch(JSON.stringify(viaShared), /OTHER-GROUP-867/, "another group is never replayed");
+    };
+    for (const [index, [target, expected]] of refusals.entries()) await refuse(`refused-${index}`, target, expected);
+    assert.equal(armedWatches(fixture).size, 0, "no refused request armed anything");
+
+    await withMockTimers(async () => {
+      const byTask = await sharedWatch(fixture, "by-task", { taskId: a, after: "10s" });
+      assertManagedEnvelope(byTask, false, "resolved from the task alone");
+      assert.deepEqual([byTask.details.executionId, byTask.details.taskId, byTask.details.replaced], [executionId, a, false]);
+      assert.ok(byTask.content[0].text.startsWith(`SubtasksWatch armed for task ${a} in ${executionId}; `));
+      assert.match(byTask.content[0].text, /for this task cancels it; other tasks do not affect it\./);
+      const viaPi = await piWatch(fixture, "by-both", { executionId, taskId: a, after: "10s" });
+      assert.equal(viaPi.details.replaced, true, "naming the group too addresses the same task watch");
+      assert.match(viaPi.content[0].text, /It replaced the prior watch for this task\./);
+      assert.equal(armedWatches(fixture).size, 1);
+    });
+
+    // The first task settles while its sibling keeps the group active.
+    const settled = await settleOldestUnsettled(controllerOf(fixture), executionId, "settled");
+    assert.equal(settled.taskId, a);
+    await refuse("settled", { taskId: a }, /is not active \(/);
+    assert.equal((await piWatch(fixture, "still-active", { taskId: b, after: "10s" })).isError, false);
+    assert.equal((await piWatch(fixture, "group-active", { executionId, after: "10s" })).isError, false);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+for (const path of ["Pi", "native Claude/Codex sink"] as const) {
+  test(`#867 a task watch stays independent of siblings and the group watch through ${path}`, async () => {
+    const native: ManagedNativeEvent[] = [];
+    const fixture = await managedToolFixture(path === "Pi" ? {} : { nativeEventSink: (event) => { native.push(event); } });
+    const deliveries = recordDeliveries(fixture);
+    const checkpoints = (): Array<{ content: string; executions: Array<Record<string, any>> }> => path === "Pi"
+      ? deliveries.checkpoints().map(({ message }) => ({ content: message.content, executions: message.details!.executions }))
+      : native.flatMap((event) => event.customType === "pi-review-subtask-watch" ? [{ content: event.content, executions: [...event.executions] }] : []);
+    const arm = (id: string, params: unknown) => path === "Pi" ? piWatch(fixture, id, params) : sharedWatch(fixture, id, params);
+    try {
+      const { executionId, a, b } = await startSiblings(fixture);
+      const controller = controllerOf(fixture);
+      const { wakes } = controller as unknown as { wakes: import("../src/execution/wake-delivery").WakeDelivery };
+      const taskB = controllerInternals(controller).groups.get(executionId)!.tasks.find((task) => task.taskId === b)!;
+      const taskA = controllerInternals(controller).groups.get(executionId)!.tasks.find((task) => task.taskId === a)!;
+      await withMockTimers(async () => {
+        for (const [id, params] of [["group", { executionId }], ["a", { taskId: a }], ["b", { taskId: b }]] as const) {
+          const armed = await arm(id, { ...params, after: "10s", wake_on: { match: "ENOSPC" } });
+          assert.deepEqual([armed.isError, armed.details.replaced], [false, false], id);
+        }
+        // The sibling's failure cancels the group watch and its own, not A's.
+        await controllerInternals(controller).wake(taskB, "failure", "sibling failed");
+        assert.deepEqual([...armedWatches(fixture).values()].map(({ subscription }) => subscription.taskId), [a]);
+        wakes.observeWatch(executionId, b, "tool_result", "ENOSPC");
+        elapse(1_000);
+        assert.equal(checkpoints().length, 0, "a sibling's event does not match A's watch");
+        wakes.observeWatch(executionId, a, "tool_result", "ENOSPC");
+        elapse(20_000);
+        assert.equal(checkpoints().length, 1, "the match wins once; the deadline never fires again");
+        const [checkpoint] = checkpoints();
+        assert.match(checkpoint!.content, new RegExp(`watching task ${a} only; 1 other active task\\(s\\)`));
+        assert.deepEqual(checkpoint!.executions.map((entry) => entry.tasks.map((task: { taskId: string }) => task.taskId)), [[a]]);
+        assert.ok(!JSON.stringify(checkpoint).includes(b), "no sibling handle leaves the checkpoint");
+        assert.doesNotMatch(JSON.stringify(checkpoint), /SIBLING-B-867/);
+
+        // The watched task's own terminal event cancels its watch.
+        await arm("again", { taskId: a, after: "10s" });
+        await controllerInternals(controller).wake(taskA, "completion", "watched task completed");
+        assert.equal(armedWatches(fixture).size, 0);
+        elapse(20_000);
+        assert.equal(checkpoints().length, 1);
+      });
+      if (path !== "Pi") assert.equal(deliveries.sent.length, 0, "the native sink is the only transport");
+    } finally {
+      await fixture.dispose();
+    }
+  });
+}

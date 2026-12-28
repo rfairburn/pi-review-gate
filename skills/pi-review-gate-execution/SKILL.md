@@ -96,7 +96,8 @@ Decide per piece of work; both use existing semantics, no new tools.
   from isolation, duration, or parallelism — not to escape a tool you lack: a worker's
   authority is fixed from the parent's authorization, so delegation cannot unlock
   capabilities the primary does not have. Periodic inspection and explicitly rearming
-  a one-shot watch are ordinary supervision. Steer or correct a worker based on what
+  a one-shot watch, for a whole execution or one task (`taskId`), are ordinary
+  supervision. Steer or correct a worker based on what
   you observe, not merely because you checked in.
 
 ## The delegated execution workspace contract

@@ -395,6 +395,10 @@ test("SubtasksWatch cards show pattern-only and combined triggers from recorded 
   assert.match(combinedText, /After 15 minutes/);
   assert.match(combinedText, /Wake rules: match EBUSY/);
   assert.match(combinedText, /sources tool_call, message/);
+  assert.doesNotMatch(combinedText, /Task .* only/);
+
+  const oneTask = envelope("SubtasksWatch armed", { action: "watch", executionId: "exec-live-card", taskId: "task-one", afterMs: 30_000, replaced: true });
+  assert.match(joined(oneTask, { expanded: false }, { args: { taskId: "task-one", after: "30s" } }), /exec-live-card · checkpoint armed[\s\S]*Task task-one only[\s\S]*After 30 seconds/);
 });
 
 test("SubtasksSteer shows the actual instruction and interrupt flag without re-redacting", async () => {

@@ -419,6 +419,7 @@ export async function runWaveTaskContinuation(
     const liveGit = cleanupUnconfirmed ? checkError : undefined;
     const runtime = deps.live.runtime(task.taskId);
     if (runtime) runtime.captureCloseUnconfirmed ??= liveGit;
+    if (task.result && liveGit) task.result.cleanupUnconfirmed = liveGit;
     const warnings = [...(result.landingWarnings ?? []), ...(result.worktreeWarning ? [result.worktreeWarning] : [])];
     if (task.result && warnings.length) task.result.infrastructureWarnings = warnings;
     const undeliveredSteering = deps.steering.failUndelivered(task, "The continuation ended before the queued steering instruction reached a verified transport.");
@@ -426,6 +427,7 @@ export async function runWaveTaskContinuation(
     command.acknowledgedAt = new Date().toISOString();
     if (isStoppedForExit(task) && result.landing?.status !== "landed") {
       task.summary = "Continued executor stopped for application shutdown; inspect its checkpoint after restore.";
+      if (liveGit) task.error = liveGit;
       return;
     }
     if (result.landing?.status === "landed") {

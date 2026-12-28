@@ -420,10 +420,13 @@ These folders hold line-ending conversions, conflict merges, salvage indexes
 (`pi-review-salvage-*`), index checks (`pi-review-gate-index-*`) and ignore
 matching (`pi-review-gate-ignore-*`).
 
-Three cases differ:
+Four cases differ:
 
 - `SubtasksInspect` still answers. Its note on changed files says that a Git
   process may still be running, instead of listing the edits in the worktree.
+- If a subtask's changes have already landed when its last checks or the removal
+  of its worktree get stuck, it stays landed and shows a warning. Closing the
+  session then keeps the subtask's folder and names it.
 - If you steer a subtask while its review is running, the subtask continues with
   your instruction. It shows a `cleanup_unconfirmed` warning.
 - One check that Git is really gone, made just before a review commits its

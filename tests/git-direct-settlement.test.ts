@@ -22,7 +22,7 @@ import { buildSubtaskEvidenceContext } from "../src/execution/evidence/context";
 import { continueOperation, inspectOperation, restoreRecoveryRoute, verifyInPlaceContinuation } from "../src/execution/operation-actions";
 import { createReattachmentBundle, readOperationRecord, writeOperationRecord, type OperationRecord } from "../src/execution/operation-record";
 import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
-import { listSalvageRefCandidates, salvageWorktreeCandidate } from "../src/execution/salvage";
+import { evaluateCandidateAgainstCheckpoint, listSalvageRefCandidates, salvageWorktreeCandidate } from "../src/execution/salvage";
 import { normalizeCandidate, pinReviewCycleCandidate, verifyReviewCycleIdentity } from "../src/execution/wave-commits";
 import { executeWave } from "../src/execution/wave-controller";
 import { planWaveLanding } from "../src/execution/wave-landing";
@@ -330,6 +330,22 @@ test("#1363 a salvage that cannot check commits against the source in time attri
   assert.deepEqual(candidate.ambiguousPaths.sort(), ["other.txt", "session.txt"]);
 });
 
+test("#1363 a salvage compares a file whose name Git could read as a pattern", async (t) => {
+  const { capture } = await worktree(t);
+  const { repositoryPath, baseCommit } = capture;
+  const git = (input: string, ...args: string[]) => execFileSync("git", args, { cwd: repositoryPath, encoding: "utf8", input }).trim();
+  // Built as trees: Windows cannot have such a file on disk.
+  const tree = (text: string) => {
+    const oid = git(text, "hash-object", "-w", "--stdin");
+    return git([":!todo", ":file.txt"].map((path) => `100644 blob ${oid}\t${path}\n`).join(""), "mktree");
+  };
+  const candidate = tree("new\n");
+  const attributedPaths = [":!todo", ":file.txt"];
+  const result = await evaluateCandidateAgainstCheckpoint(capture, tree("old\n"), candidate,
+    { attributedPaths, baselineOnlyPaths: [], ambiguousPaths: [] }, baseCommit, candidate);
+  assert.deepEqual(result.beyondPaths, attributedPaths);
+});
+
 test("#1363 a conflict merge that reaches its time limit says so and changes nothing", async (t) => {
   const { root, capture, plan } = await conflict(t);
   const reached = limitGit(t, /^git merge-file /, 300_000);
@@ -452,14 +468,17 @@ for (const { name, words } of [
   await closed();
 });
 
-/** A controller whose task failed after its edit. Each worker turn adds a line to `turns`. */
+/** A controller whose task failed after its edit. Each worker turn adds a line to `turns`, and passes once `pass()` was called. */
 async function pausedTask(t: TestContext) {
   const { base, root } = await repository(t);
-  const turns = join(base, "turns");
-  const config = workerConfig(`${ADDS} require('fs').appendFileSync(${JSON.stringify(turns)}, 'turn\\n'); process.exitCode = 1;`);
-  const messages: string[] = [];
+  const turns = join(base, "turns"), passes = join(base, "passes");
+  const config = workerConfig(`${ADDS} require('fs').appendFileSync(${JSON.stringify(turns)}, 'turn\\n'); process.exitCode = require('fs').existsSync(${JSON.stringify(passes)}) ? 0 : 1;`);
+  const messages: string[] = [], events: string[] = [];
   const make = () => {
-    const made = new BackgroundExecutionController({ pi: {}, config, state: createState(), cwd: () => root, notify: (message) => { messages.push(message); } });
+    const made = new BackgroundExecutionController({
+      pi: { sendMessage: (event: { content: string }) => { events.push(event.content); } },
+      config, state: createState(), cwd: () => root, notify: (message) => { messages.push(message); },
+    });
     t.after(async () => {
       await made.shutdown().catch(() => undefined);
       await made.detach().catch(() => undefined);
@@ -473,7 +492,7 @@ async function pausedTask(t: TestContext) {
   const idle = () => !(controller as unknown as { runtimes: Map<string, unknown> }).runtimes.has(taskId);
   await waitFor(idle);
   const turnCount = () => readFileSync(turns, "utf8").split("\n").length - 1;
-  return { root, config, controller, make, messages, executionId, taskId, taskOf, idle, turnCount };
+  return { root, config, controller, make, messages, events, pass: () => writeFile(passes, ""), executionId, taskId, taskOf, idle, turnCount };
 }
 
 test("#1363 an interrupt does not merge a continuation whose last checkpoint check got stuck", async (t) => {
@@ -494,6 +513,43 @@ test("#1363 an interrupt does not merge a continuation whose last checkpoint che
   assert.equal(command?.status, "failed", JSON.stringify(command));
   assert.match(command?.error ?? "", /Writer quiescence was not verified: .*cleanup_unconfirmed/);
   assert.equal(existsSync(join(root, "added.txt")), false, "nothing was merged");
+  assert.deepEqual(later, [], NOTHING_LATER);
+  await closed();
+});
+
+test("#1363 a landed continuation whose last checkpoint check got stuck says so, and closing the session keeps its folder", async (t) => {
+  const { root, controller, messages, events, pass, executionId, taskId, taskOf, idle } = await pausedTask(t);
+  const { waveRoot } = taskOf(controller);
+  t.after(() => rm(waveRoot!, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  await pass();
+  const { closed } = holdGit(t, { test: (command) => /^git cat-file -t /.test(command) && existsSync(join(root, "added.txt")) });
+  await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user" });
+  await waitFor(idle);
+  const { state, summary } = taskOf(controller);
+  assert.equal(state, "landed", summary);
+  const warning = /WARNING: The last checkpoint check stopped because a Git command may still be running: cleanup_unconfirmed/;
+  assert.match(summary ?? "", warning);
+  assert.match(events.at(-1) ?? "", warning, "the completion notice says so too");
+  await controller.shutdown();
+  assert.ok(existsSync(waveRoot!), "the folder Git may still use is kept");
+  assert.ok(messages.some((message) => message.includes("may still be using them") && message.includes(waveRoot!)), messages.join("\n"));
+  await closed();
+});
+
+test("#1363 closing the session during a stuck last checkpoint check leaves a record of it", async (t) => {
+  const { controller, executionId, taskId, taskOf, idle, turnCount } = await pausedTask(t);
+  const before = turnCount();
+  let stopping: Promise<unknown> | undefined;
+  const { later, closed } = holdGit(t, { test: (command) => {
+    if (!/^git cat-file -t /.test(command) || turnCount() === before) return false;
+    stopping = controller.shutdown();
+    return true;
+  } });
+  await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user" });
+  await waitFor(() => stopping !== undefined && idle());
+  await stopping;
+  assert.equal(taskOf(controller).state, "stopped_for_application_exit");
+  assert.match(taskOf(controller).error ?? "", /cleanup_unconfirmed/);
   assert.deepEqual(later, [], NOTHING_LATER);
   await closed();
 });

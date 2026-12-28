@@ -866,8 +866,8 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   await releaseContinuationOwner().catch(error => saveFailure("wave owner release", error));
   const inspection = await inspectOperation(createReattachmentBundle(record, waveRoot), worktreeWarning);
   const { cleanupUnconfirmed, error: checkError } = inspection.checkpointVerification;
-  // The work has landed, so a child left by this last check is only a warning.
-  if (cleanupUnconfirmed && !worktreeWarning) landingWarnings.push(`Checking the landed checkpoint: ${checkError}`);
+  // The landing is already decided, so a child left by this last check is only a warning.
+  if (cleanupUnconfirmed && !worktreeWarning) landingWarnings.push(`WARNING: The last checkpoint check stopped because a Git command may still be running: ${checkError}`);
   return {
     ...(landingWarnings.length ? { landingWarnings } : {}),
     inspection,

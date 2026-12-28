@@ -462,6 +462,13 @@ export function salvageEvidenceRequiresRetention(task: BackgroundTaskRecord): bo
     && (command.salvage?.ambiguousPaths.length ?? 0) > 0);
 }
 
+/** Whether a Git child that never confirmed its exit may still be using the task's wave root. */
+export function mayHoldLiveGit(task: BackgroundTaskRecord): boolean {
+  return task.result?.cleanupUnconfirmed !== undefined
+    || (task.result?.taskResults ?? []).some((worker) => worker.cleanupUnconfirmed === true
+      || worker.incidents?.some((incident) => incident.cleanupUnconfirmed !== undefined && !incident.resolvedAt) === true);
+}
+
 export function isArchivableTaskState(state: BackgroundTaskState): state is "landed" | "reported" {
   return state === "landed" || state === "reported";
 }

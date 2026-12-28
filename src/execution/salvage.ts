@@ -424,7 +424,8 @@ async function isDescendantOfCheckpointTree(repoPath: string, headSha: string, c
  * as proof that the worker deleted the file.
  */
 async function treeEntry(repoPath: string, treeSha: string, path: string): Promise<{ mode: string; oid: string } | undefined> {
-  const out = await gitOut(repoPath, ["ls-tree", treeSha, "--", path]);
+  // Literally: Git would read a name such as `:!todo` as a pattern.
+  const out = await gitOut(repoPath, ["ls-tree", treeSha, "--", path], { GIT_LITERAL_PATHSPECS: "1" });
   const line = out.split("\n").find((l) => l.trim().length > 0);
   if (!line) return undefined;
   const [meta] = line.split("\t");

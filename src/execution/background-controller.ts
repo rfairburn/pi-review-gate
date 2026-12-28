@@ -87,6 +87,7 @@ import {
   isInPlaceKind,
   MAX_ACTIVITY,
   newTask,
+  mayHoldLiveGit,
   salvageEvidenceRequiresRetention,
   taskTiming,
   workerRouteKeyForKind,
@@ -6264,6 +6265,12 @@ export class BackgroundExecutionController {
     // passed its existing ownership guard (a refused root deletes nothing).
     const deleteNativeSessions = this.input.config.deleteSpawnedPiSessionsOnCleanup === true;
     const nativeSessionRefusals: string[] = [];
+    // #1363: folders a Git child may still be using are left where they are.
+    const inUse = new Set<string>();
+    const removeWaveRoot = async (task: BackgroundTaskRecord, waveRoot: string): Promise<void> => {
+      if (mayHoldLiveGit(task)) inUse.add(waveRoot);
+      else nativeSessionRefusals.push(...(await removeOwnedWaveRoot(waveRoot, deleteNativeSessions)).refused);
+    };
     for (const [executionId, group] of [...this.groups]) {
       // #682: a task still referenced by a conflict gate is not settled for
       // cleanup even if its record reads landed (a clearance can save landed
@@ -6279,9 +6286,7 @@ export class BackgroundExecutionController {
         // path names — survive cleanup and restart. Truly resolved work is
         // cleaned exactly as before.
         const retain = salvageEvidenceRequiresRetention(task);
-        if (task.waveRoot && !retain) {
-          nativeSessionRefusals.push(...(await removeOwnedWaveRoot(task.waveRoot, deleteNativeSessions)).refused);
-        }
+        if (task.waveRoot && !retain) await removeWaveRoot(task, task.waveRoot);
         if (!retain) task.waveRoot = undefined;
         task.bundle = undefined;
         task.updatedAt = new Date().toISOString();
@@ -6317,7 +6322,7 @@ export class BackgroundExecutionController {
           if (archived.waveRoot) {
             // An authenticated archive owns a reference just like an inline
             // task. Propagate cleanup refusal before retiring the group.
-            nativeSessionRefusals.push(...(await removeOwnedWaveRoot(archived.waveRoot, deleteNativeSessions)).refused);
+            await removeWaveRoot(archived, archived.waveRoot);
           }
         }
       }
@@ -6353,6 +6358,14 @@ export class BackgroundExecutionController {
       } else if (settled.length > 0) {
         await this.save(group);
       }
+    }
+    if (inUse.size > 0) {
+      const shown = [...inUse].slice(0, MAX_CLEANUP_REFUSALS).join("; ");
+      const more = inUse.size > MAX_CLEANUP_REFUSALS ? ` (+${inUse.size - MAX_CLEANUP_REFUSALS} more)` : "";
+      // Best-effort, like the notice below.
+      await Promise.resolve().then(() => this.input.notify?.(
+        `review gate: ${inUse.size} finished subtask folder(s) were kept because a Git process may still be using them; delete them once none does: ${shown}${more}`,
+      )).catch(() => undefined);
     }
     // A session this cleanup could not verify stays in Pi's store along with
     // the reason. Never a shutdown failure and never silent: the owning

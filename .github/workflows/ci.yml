@@ -3301,6 +3301,8 @@ jobs:
           dist-test/tests/inplace-snapshot-noop.test.js
       - name: Shared review transmission (command and worker paths)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/review-transmission-pass.test.js
+      - name: Pending question controller
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/user-question-controller.test.js
       - name: Reviewer tool history and payload retrieval
         run: >-
           node --test

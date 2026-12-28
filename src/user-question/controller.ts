@@ -178,13 +178,13 @@ export class UserQuestionController {
   // Session lifecycle
   // ------------------------------------------------------------------
 
-  /** Begin (or re-begin after switch/new/fork/reload) a session. Returns false when the identity is unusable. */
+  /**
+   * Begin (or re-begin after switch/new/fork/reload) a session. The previous
+   * session's state is always dropped. With an unusable identity no session is
+   * bound, state listeners are not notified, and the result is false.
+   */
   beginSession(identity: unknown): boolean {
     this.sessionEpoch += 1;
-    if (!isObjectIdentity(identity)) {
-      this.currentIdentity = undefined;
-      return false;
-    }
     // A new session never inherits another session's questions or waiters.
     for (const waiter of this.waiters.values()) {
       settleWaiter(waiter, { outcome: "settled" });
@@ -194,6 +194,10 @@ export class UserQuestionController {
     this.noticeDetailsInFlight.clear();
     this.nextId = 1;
     this.nextNoticeId = 1;
+    if (!isObjectIdentity(identity)) {
+      this.currentIdentity = undefined;
+      return false;
+    }
     this.currentIdentity = identity;
     this.notifyState();
     return true;
@@ -500,19 +504,18 @@ export class UserQuestionController {
     if (!record || isPendingNotice(record) || record.mode !== "sync" || !this.belongsToCurrentSession(record)) {
       return Promise.resolve({ outcome: "settled" });
     }
+    if (signal?.aborted) {
+      // The model already gets the interrupted result; drop the record so
+      // the list and panel cannot present a dead [waiting] row whose
+      // answer could never reach the model. No waiter is registered.
+      this.remove(id);
+      this.logInterrupted(record);
+      return Promise.resolve({ outcome: "interrupted" });
+    }
     return new Promise<SyncWaitResult>((resolvePromise) => {
       const waiter: Waiter = { resolve: resolvePromise };
       this.waiters.set(id, waiter);
       if (signal) {
-        if (signal.aborted) {
-          // The model already gets the interrupted result; drop the record so
-          // the list and panel cannot present a dead [waiting] row whose
-          // answer could never reach the model.
-          this.remove(id);
-          this.logInterrupted(record);
-          settleWaiter(waiter, { outcome: "interrupted" });
-          return;
-        }
         waiter.signal = signal;
         waiter.onAbort = () => {
           this.waiters.delete(id);

@@ -217,6 +217,85 @@ test("an already-aborted signal settles interrupted and removes the record", asy
   assert.equal(controller.listPending().length, 0);
 });
 
+/** Waiters the controller still holds; a leaked one has no public symptom of its own. */
+function heldWaiters(controller: UserQuestionController): number {
+  return (controller as unknown as { waiters: Map<string, unknown> }).waiters.size;
+}
+
+/** The settled result, or "pending" when the wait is still open after a full event-loop turn. */
+function settledNow<T>(waiting: Promise<T>): Promise<T | "pending"> {
+  return Promise.race([
+    waiting,
+    new Promise<"pending">((resolvePromise) => setImmediate(() => resolvePromise("pending"))),
+  ]);
+}
+
+test("an already-aborted wait leaves no waiter behind for a later session (#1429)", async () => {
+  const { controller, changes } = makeController(fakeHost());
+  controller.beginSession(SESSION_A);
+  const first = controller.register({ toolCallId: "t1", question: "Old?", mode: "sync" }, SESSION_A);
+  assert.ok(first.ok);
+  if (!first.ok) return;
+  const waiting = controller.waitForAnswer(first.question.id, AbortSignal.abort());
+  assert.equal(controller.listPending().length, 0);
+  assert.equal(heldWaiters(controller), 0, "the interrupted wait is not retained");
+  assert.deepEqual(await settledNow(waiting), { outcome: "interrupted" });
+  assert.deepEqual(changes, [0, 1, 0], "the removal notifies exactly once");
+
+  controller.beginSession(SESSION_B);
+  const second = controller.register({ toolCallId: "t2", question: "New?", mode: "sync" }, SESSION_B);
+  assert.ok(second.ok);
+  if (!second.ok) return;
+  assert.equal(second.question.id, first.question.id, "the later session reuses the ID");
+  const next = controller.waitForAnswer(second.question.id);
+  assert.deepEqual(controller.submitAnswer(second.question.id, "yes"), { status: "delivered", empty: true });
+  assert.deepEqual(await settledNow(next), { outcome: "answered", answer: "yes", wasChoice: false });
+  assert.equal(heldWaiters(controller), 0);
+});
+
+test("a session start without a usable identity silently drops the old session's state (#1429)", async () => {
+  for (const identity of [undefined, null, "session"]) {
+    const host = fakeHost();
+    const { controller, changes } = makeController(host);
+    controller.beginSession(SESSION_A);
+    const first = controller.register({ toolCallId: "t1", question: "Old?", mode: "sync" }, SESSION_A);
+    const other = controller.register({ toolCallId: "t2", question: "Old async?", mode: "async" }, SESSION_A);
+    const notice = controller.registerNotice({ toolCallId: "t3", title: "Old", body: "Old notice" }, SESSION_A);
+    assert.ok(first.ok && other.ok && notice.ok);
+    if (!first.ok || !other.ok || !notice.ok) return;
+    const oldRun = new AbortController();
+    const waiting = controller.waitForAnswer(first.question.id, oldRun.signal);
+    let notified = 0;
+    controller.addStateListener(() => { notified += 1; });
+    const changesBefore = changes.length;
+
+    assert.equal(controller.beginSession(identity), false);
+    assert.deepEqual(await settledNow(waiting), { outcome: "settled" }, "the old wait cannot hang");
+    assert.deepEqual(controller.listPending(), []);
+    assert.equal(heldWaiters(controller), 0);
+    assert.equal(controller.currentSessionIdentity(), undefined);
+    assert.equal(notified, 0, "an unusable start stays silent");
+    assert.equal(changes.length, changesBefore, "an unusable start stays silent");
+    const refused = controller.register({ toolCallId: "t4", question: "Unbound?", mode: "sync" }, SESSION_A);
+    assert.equal(refused.ok, false, "nothing is admitted while no session is bound");
+
+    // The host may bind the same SessionManager again, so both the ID and the
+    // identity repeat. The old run's abort must not reach the new question.
+    assert.equal(controller.beginSession(SESSION_A), true);
+    const second = controller.register({ toolCallId: "t5", question: "New?", mode: "sync" }, SESSION_A);
+    assert.ok(second.ok);
+    if (!second.ok) return;
+    assert.equal(second.question.id, first.question.id, "the later session reuses the ID");
+    const next = controller.waitForAnswer(second.question.id);
+    oldRun.abort();
+    assert.equal(await settledNow(next), "pending");
+    assert.deepEqual(controller.listPending(), [second.question]);
+    assert.deepEqual(controller.submitAnswer(second.question.id, "yes"), { status: "delivered", empty: true });
+    assert.deepEqual(await settledNow(next), { outcome: "answered", answer: "yes", wasChoice: false });
+    assert.equal(host.sent.length, 0, "dropping the old state sends no message");
+  }
+});
+
 test("a session switch clears pending state and rejects stale submissions", async () => {
   const host = fakeHost();
   const { controller } = makeController(host);

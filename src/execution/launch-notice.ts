@@ -22,6 +22,7 @@
 import type { BackgroundTaskKind } from "./task-state";
 import { capNotificationText } from "./subtask-notifications";
 import { redactSensitiveText } from "../redaction";
+import { dueTimeLabel } from "../scheduling/events";
 
 /** Origins that share this mechanism; recorded as notice metadata. */
 export type SubtaskLaunchOrigin = "human-command" | "scheduled";
@@ -109,7 +110,7 @@ export function formatSubtaskLaunchNotice(notice: SubtaskLaunchNotice): { conten
   const lines: string[] = scheduled
     ? [
       `Scheduled task ${notice.scheduled!.entryId} (${clipRedacted(notice.scheduled!.entryName, 160)}) was admitted as execution ${notice.executionId} (${notice.kind}).`,
-      `Due occurrence: ${formatLaunchDueLabel(notice.scheduled!.dueAt)} for cron "${notice.scheduled!.cron}".`,
+      `Due occurrence: ${dueTimeLabel(notice.scheduled!.dueAt)} for cron "${notice.scheduled!.cron}".`,
     ]
     : [
       `A new background ${notice.kind} execution ${notice.executionId} was admitted from a human /subtask-add command.`,
@@ -149,16 +150,6 @@ export function formatSubtaskLaunchNotice(notice: SubtaskLaunchNotice): { conten
       : {}),
   };
   return { content, details };
-}
-
-/** Local-time label of the exact sampled due minute (shared with scheduler events). */
-function formatLaunchDueLabel(dueAt: Date): string {
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  const offsetMinutes = -dueAt.getTimezoneOffset();
-  const sign = offsetMinutes < 0 ? "-" : "+";
-  const offset = `${sign}${pad(Math.floor(Math.abs(offsetMinutes) / 60))}:${pad(Math.abs(offsetMinutes) % 60)}`;
-  return `${dueAt.getFullYear()}-${pad(dueAt.getMonth() + 1)}-${pad(dueAt.getDate())} `
-    + `${pad(dueAt.getHours())}:${pad(dueAt.getMinutes())} ${offset} (local)`;
 }
 
 /** The delivered message shape asserted by tests and produced by both call sites. */

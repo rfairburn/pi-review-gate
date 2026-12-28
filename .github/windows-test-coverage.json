@@ -1565,7 +1565,8 @@
         {
           "job": "ci.yml#windows-shell",
           "filter": [
-            "^tarball verification rejects unexpected and secret-shaped contents$"
+            "^tarball verification rejects unexpected and secret-shaped contents$",
+            "^tarball verification requires the completion skill$"
           ]
         }
       ]

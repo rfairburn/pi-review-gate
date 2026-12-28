@@ -1242,6 +1242,7 @@ jobs:
         run: >-
           node --test
           --test-name-pattern="^tarball verification rejects unexpected and secret-shaped contents$"
+          --test-name-pattern="^tarball verification requires the completion skill$"
           dist-test/tests/release-package.test.js
       # #1283: these cases failed in the full native suite.
       - name: Windows release artifact build (Node 24)

@@ -2451,6 +2451,22 @@ test("a first-save protection failure leaves no document and creates no trust", 
 	assert.equal(existsSync(fixture.preferencesPath), false);
 	assert.deepEqual(readdirSync(fixture.preferencesDir), [], "no unverified partial document or temporary is left");
 	assert.equal(existsSync(fixture.peersDir), false);
+
+	// Trying again after a transient failure saves and reports no second problem
+	// (#1409). The first refusal stays listed for this lifecycle.
+	const refusal = [{ store: "settings", reason: "protection-unsupported", object: "preferences-document" }];
+	assert.deepEqual(side.coordinator.read().storage?.problems, refusal);
+	policy.fail = null;
+	await side.coordinator.perform({ type: "peer-bell", enabled: false });
+	assert.equal(side.coordinator.read().settings?.bellEnabled, false);
+	assert.equal(side.coordinator.read().notice, null);
+	assert.deepEqual(side.coordinator.read().storage?.problems, refusal);
+	assert.equal(readPreferencesJson(fixture).bellEnabled, false);
+	// The Network opt-ins are not locked out by the recovered save.
+	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
+	assert.equal(side.coordinator.readRemoteReviewSettingsEnabled(), true);
+	assert.equal(readPreferencesJson(fixture).remoteReviewSettingsEnabled, true);
+	assert.equal(existsSync(fixture.peersDir), false);
 });
 
 test("a held human approval is not cut by the receiving server's request timeout", async (t) => {

@@ -531,12 +531,12 @@ jobs:
           --test-name-pattern="^a direct roster that goes stale on an open connection recovers unless access was refused$"
           --test-name-pattern="^a callback pause reads as paused on a remote card and on a relayed card, and an outage as down$"
           dist-test/tests/session-host-peer-routing.test.js
-      # Issue #833: these twenty preference store cases run natively. The
+      # Issue #833: these twenty-two preference store cases run natively. The
       # absent-document, first-byte, dedicated-directory, failed-first-write,
-      # failed-replacement, symlinked-document and inter-session opt-in cases run
-      # the genuine Windows platform policy for every protection operation. The
-      # others are about the document's contents and check only object types there
-      # (issue 1182). The first-byte case also proves the saved file and
+      # no-longer-private retry, failed-replacement, symlinked-document and
+      # inter-session opt-in cases run the genuine Windows platform policy for
+      # every protection operation. The others are about the document's contents
+      # and check only object types there (issue 1182). The first-byte case also proves the saved file and
       # directory from their real security descriptors. The dedicated-directory
       # case proves its Windows refusals natively: a real protected store
       # missing only its document refuses with the document as the sole gap
@@ -558,7 +558,7 @@ jobs:
       # exact and \( \) escapes the literal parentheses. The list matches this
       # file's entry in .github/windows-test-coverage.json; its other cases keep
       # the POSIX test policy and stay in the Linux full suite.
-      - name: Peer preference store native protection policy (twenty exact cases)
+      - name: Peer preference store native protection policy (twenty-two exact cases)
         timeout-minutes: 8
         run: >-
           node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=360000
@@ -567,6 +567,8 @@ jobs:
           --test-name-pattern="^saving settings is independent of identity and the key/trust directory$"
           --test-name-pattern="^a dedicated directory without its document, or a non-private one, is unavailable$"
           --test-name-pattern="^a failed first write leaves no document and no protected temporary$"
+          --test-name-pattern="^a retried first save never adopts a directory or document it did not create \(#1409\)$"
+          --test-name-pattern="^a retried first save refuses its own directory once it is no longer private \(#1409\)$"
           --test-name-pattern="^a failed replacement keeps the committed document and the handle usable$"
           --test-name-pattern="^caller-built values are validated and bounded before any publication$"
           --test-name-pattern="^an otherwise valid legacy document without the optional flags reads them as their defaults, untouched$"

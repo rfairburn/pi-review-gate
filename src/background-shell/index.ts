@@ -912,11 +912,11 @@ function resendUnobservedExitWakes(pi: BackgroundShellHost): void {
  *  instead of waiting for the natural stop (settlement). Delivery is therefore
  *  never held by this code merely because an agent run is already active. */
 function deliverWake(pi: BackgroundShellHost, job: Job, event: WakeEvent, now: number): boolean {
-  // A Store/MSIX job reaped by a session change stays observed until its job
-  // object is verified empty (#800), and its pipe can stay open meanwhile; no
-  // match, silence, or exit wake from it — and none of its command or output —
-  // may reach the replacement session.
-  if (job.shellRoute === "msix" && jobs.get(job.id) !== job) return false;
+  // A job removed by reapAll belongs to the earlier session. Its streams and
+  // ownership watchers may remain until settlement, but no match, silence, or
+  // exit wake from it — and none of its command or output — may reach the
+  // replacement session, regardless of shell route.
+  if (jobs.get(job.id) !== job) return false;
   return sendWake(pi, job, event, now);
 }
 

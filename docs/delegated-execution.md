@@ -1879,8 +1879,8 @@ naming it for an execute task fails closed at subset validation. Codex uses its
 read-only sandbox and rejects configuration that could weaken the research
 profile; it may run native Git reads under that sandbox but does not receive
 this structured tool. Claude maps the same authorized capability names onto its
-native `Grep`/`Glob` inside an explicit read-only tool allowlist and permission
-callback while disabling user settings, skills, plugins, and MCP; it has no
+native `Grep`/`Glob` inside the read-only profile described in
+[Security model](security-model.md#read-only-enforcement); it has no
 equivalent structured Git-history tool. Every adapter also receives a private
 worktree check that quarantines any detected write. Generic binary adapters are
 ineligible for research because their protocol does not acknowledge the

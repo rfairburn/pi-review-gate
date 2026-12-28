@@ -695,7 +695,7 @@ review: { activeReviewers: [
     assert.notEqual(reviewerConfigFingerprint(resolveReviewers(configB).reviewers[0]), ranResult.reviewerConfigFingerprint);
     assert.equal(reconcileWindowReviewerSelection(state.reviewWindow!, configB), true);
 
-    // Record the completed pass in history (as transmitReviewPass does) and
+    // Record the completed pass in history (as recordReviewTransmissionPass does) and
     // add a superseded-format entry that never carried any identity metadata.
     recordReviewerFeedback(state, {
       result: output.result!,

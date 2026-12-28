@@ -13,7 +13,6 @@ import {
   getReviewerQuestionWindow,
   keepsForwardOnlyRawBasis,
   recordAcceptedReviewerQuestion,
-  recordReviewerFeedbackAndArmExchange,
   type ReviewGateState,
   type ReviewBaseline,
 } from "./state";
@@ -25,7 +24,8 @@ import { extractSignal, isEscapeTerminalInput, onTerminalInput, sendNotice, send
 import { reviewCancellationMessage, type ActiveReviewCancellation, type ReviewCancellationCoordinator } from "./review-cancellation";
 import { formatTokenUsage } from "./usage";
 import type { ReviewFinding, ReviewResult } from "./schema";
-import { createReviewTransmissionMessage, deliverReviewTransmission, type ReviewTransmissionAction } from "./transmission";
+import { recordReviewTransmissionPass, renderReviewTransmissionMessage, type ReviewTransmissionPass } from "./review-transmission-pass";
+import { deliverReviewTransmission, type ReviewTransmissionAction } from "./transmission";
 import { dispatchModelDelivery, isNotificationDeliveryKind, queueModelDelivery } from "./durable-delivery";
 import { editNativeTextField, type NativeTextFieldUi } from "./native-text-field";
 import { routeForegroundEscape } from "./foreground-escape";
@@ -343,7 +343,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
       // #758: the window object cannot make this verdict current on its own. This
       // run may commit its Git-loss gap, then await a reviewer, a transmission, or
       // its own persistence — and another run can arm a newer exchange on the SAME
-      // window in that interval. `recordReviewerFeedbackAndArmExchange` would then
+      // window in that interval. `recordReviewTransmissionPass` would then
       // relabel that newer exchange as a response to feedback that never reviewed
       // it. So the verdict is bound to the exchange generation this run started
       // from and the exchange its settlement completed.
@@ -464,7 +464,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
         try { return await createCommandTransmission(output, action); }
         catch (error) { await output.releaseReviewedBaseline?.(); throw error; }
       };
-      const recordFeedback = async (details: Parameters<typeof recordReviewerFeedbackAndArmExchange>[1]): Promise<boolean> => {
+      const recordFeedback = async (disposition: ReviewTransmissionPass["disposition"]): Promise<boolean> => {
         // Recording arms a review exchange on the SESSION's current window, so it
         // is only ever this run's window that receives it.
         if (!ownsWindow()) { await reportDetachedWindow(); return false; }
@@ -472,14 +472,14 @@ export function registerCommands(input: RegisterCommandsInput): void {
         // though the window object itself is still current.
         if (!ownsSettledExchange()) { await reportStaleExchange(); return false; }
         try {
-          recordReviewerFeedbackAndArmExchange(input.state, details);
+          recordReviewTransmissionPass({ state: input.state, output, source: "manual", disposition });
           trace.disposition("succeeded", "completion");
           // #758: the correction budget and the capped continuation belong to the
           // verdict that actually recorded. A stale verdict rejected above never
           // reaches this line, so it can neither erase a newer exchange's
           // `/review-continue` authorization nor reset its cycle count. Both
           // mutations stay synchronous with the recording: no await opens here.
-          if (details.disposition === "sent_for_correction") {
+          if (disposition === "sent_for_correction") {
             window.correctionCycles = 0;
           }
           baselineHandedOff = window.activeExchange?.baseline === output.reviewedBaseline;
@@ -503,16 +503,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
       };
       if (output.result?.verdict === "pass") {
         const transmission = await prepareTransmission("passed");
-        if (!await recordFeedback({
-          result: output.result,
-          reviewerResults: output.reviewerResults,
-          reviewSequence: output.reviewSequence,
-          source: "manual",
-          disposition: "sent_for_observation",
-          reviewedBaseline: output.reviewedBaseline!,
-          snapshotCompared: output.evidenceMethod === "snapshot",
-          displayLabels: output.reviewerDisplayLabels,
-        })) return;
+        if (!await recordFeedback("sent_for_observation")) return;
         await sendCommandNotice(
           ctx,
           `review gate: ${output.result.error === "partial_reviewer_error" ? "passed with reviewer warnings" : "passed"} (${formatTokenUsage(output.result.usage)})${output.evidenceMethod && output.evidenceMethod !== "snapshot" ? ` — ${evidenceMethodNotice(output.evidenceMethod)}` : ""}`,
@@ -520,30 +511,14 @@ export function registerCommands(input: RegisterCommandsInput): void {
         await deliver("passed", transmission);
       } else if (output.result?.verdict === "needs_changes") {
         const transmission = await prepareTransmission("correction_required");
-        if (!await recordFeedback({
-          result: output.result,
-          reviewerResults: output.reviewerResults,
-          reviewSequence: output.reviewSequence,
-          source: "manual",
-          disposition: "sent_for_correction",
-          reviewedBaseline: output.reviewedBaseline!,
-          displayLabels: output.reviewerDisplayLabels,
-        })) return;
+        if (!await recordFeedback("sent_for_correction")) return;
         await sendCommandNotice(ctx, `review gate: changes requested (${formatTokenUsage(output.result.usage)})`);
         await deliver("correction_required", transmission);
       } else {
         const failed = `review gate: reviewer failed (${formatTokenUsage(output.result?.usage)})`;
         if (output.result) {
           const transmission = await prepareTransmission("review_error");
-          if (!await recordFeedback({
-            result: output.result,
-            reviewerResults: output.reviewerResults,
-            reviewSequence: output.reviewSequence,
-            source: "manual",
-            disposition: "sent_review_error",
-            reviewedBaseline: output.reviewedBaseline!,
-            displayLabels: output.reviewerDisplayLabels,
-          })) return;
+          if (!await recordFeedback("sent_review_error")) return;
           await deliver("review_error", transmission);
         }
         if (!ownsWindow()) { await reportDetachedWindow(); return; }
@@ -861,16 +836,7 @@ async function createCommandTransmission(
   if (!output.result || !output.reviewerResults || !output.bundleDir || !output.invocationDir || output.reviewSequence === undefined) {
     throw new Error("review gate: cannot transmit an incomplete review pass");
   }
-  return createReviewTransmissionMessage({
-    evidenceMethod: output.evidenceMethod,
-    evidenceCoverageNotice: output.evidenceCoverageNotice,
-    invocationDir: output.invocationDir,
-    reviewSequence: output.reviewSequence,
-    gateVerdict: output.result.verdict,
-    reviewerResults: output.reviewerResults,
-    bundleDir: output.bundleDir,
-    action,
-  });
+  return renderReviewTransmissionMessage({ output, action });
 }
 
 async function deliverCommandTransmission(

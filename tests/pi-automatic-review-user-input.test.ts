@@ -88,7 +88,6 @@ function fixture(t: TestContext) {
   t.mock.method(review, "runReview", async (input: ReviewRunInput) => { runs.push(input); return await during(input); });
   let rendering = () => {};
   t.mock.method(transmissionPass, "renderReviewTransmissionMessage", async () => { rendering(); return "review result"; });
-  t.mock.method(transmission, "createReviewTransmissionMessage", async () => "review result");
   t.mock.method(transmission, "deliverReviewTransmission", async (input: { deliver: () => Promise<boolean> }) => await input.deliver());
 
   /** What the index `input` hook does for held, confirmed user input. */

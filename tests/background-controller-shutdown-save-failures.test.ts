@@ -261,3 +261,89 @@ test("#1415 interrupt keeps merge blocked and never acknowledges an unverified w
     await fixture.cleanup();
   }
 });
+
+test("#1415 shutdown reports a synchronous save rejection during launch settlement", async () => {
+  const fixture = await controlledFixture();
+  const internals = fixture.controller as unknown as {
+    syncActiveTasks: (group: BackgroundExecutionGroup) => void;
+  };
+  const originalSyncActiveTasks = internals.syncActiveTasks;
+  const syncActiveTasks = originalSyncActiveTasks.bind(fixture.controller);
+  let injected = false;
+  try {
+    const started = await fixture.start("synchronous shutdown save failure");
+    const taskId = started.tasks[0]!.taskId;
+    await waitFor(() => fixture.workers.has(taskId));
+    internals.syncActiveTasks = (group) => {
+      // The initial stopped-state save must succeed. The launch rejection then
+      // changes the task error before its save, which is the synchronous prefix
+      // that previously bypassed shutdown failure recording.
+      if (!injected && group.tasks.some((task) =>
+        task.taskId === taskId && task.error?.includes("controlled worker aborted"))) {
+        injected = true;
+        throw new Error("injected #1415 synchronous launch-settlement save failure");
+      }
+      syncActiveTasks(group);
+    };
+
+    await assert.rejects(
+      () => fixture.controller.shutdown(),
+      /injected #1415 synchronous launch-settlement save failure/,
+    );
+    assert.equal(injected, true);
+    const worker = fixture.workers.get(taskId)!;
+    assert.equal(worker.abortCount, 1);
+    assert.equal(worker.settled, true);
+    assert.equal((fixture.controller as unknown as { runtimes: Map<string, unknown> }).runtimes.size, 0);
+    assert.equal((fixture.controller as unknown as { saveTails: Map<string, unknown> }).saveTails.size, 0);
+  } finally {
+    internals.syncActiveTasks = originalSyncActiveTasks;
+    await fixture.cleanup();
+  }
+});
+
+test("#1415 shutdown does not publish partial associations after an unrelated cleanup failure", async () => {
+  const fixture = await controlledFixture();
+  const internals = fixture.controller as unknown as {
+    cleanupSettledArtifacts: (onSaveError?: (error: unknown) => void) => Promise<void>;
+  };
+  const originalCleanup = internals.cleanupSettledArtifacts;
+  let rejected = false;
+  const publications: unknown[] = [];
+  try {
+    const started = await fixture.start("partial cleanup must remain unpublished");
+    const group = controllerInternals(fixture.controller).groups.get(started.executionId)!;
+    const task = group.tasks[0]!;
+    task.waveRoot = join(fixture.workspace, "partially-cleaned-wave");
+    internals.cleanupSettledArtifacts = async () => {
+      // Model a non-save cleanup refusal after the current references have
+      // been cleared. An earlier save error must not make shutdown publish
+      // this partially cleaned snapshot as a fallback.
+      task.waveRoot = undefined;
+      task.bundle = undefined;
+      throw new Error("injected #1415 non-save cleanup failure");
+    };
+    fixture.controller.setFaultHooks({
+      save(context) {
+        if (!rejected && context.executionId === started.executionId
+          && context.taskStates?.includes("stopped_for_application_exit")) {
+          rejected = true;
+          throw new Error("injected #1415 earlier save failure");
+        }
+      },
+      publishAssociations() {
+        publications.push(fixture.controller.associations());
+      },
+    });
+
+    await assert.rejects(
+      () => fixture.controller.shutdown(),
+      /injected #1415 non-save cleanup failure/,
+    );
+    assert.equal(rejected, true);
+    assert.equal(publications.length, 0, "an unrelated cleanup refusal must not trigger fallback publication");
+  } finally {
+    internals.cleanupSettledArtifacts = originalCleanup;
+    await fixture.cleanup();
+  }
+});

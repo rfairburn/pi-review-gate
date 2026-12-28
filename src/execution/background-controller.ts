@@ -1127,7 +1127,6 @@ export class BackgroundExecutionController {
    * them, so shutdown can finish cleanup and still report the failure. */
   private shutdownFailureState?: {
     errors: unknown[];
-    saveErrors: Set<unknown>;
   };
   /** Depth of in-flight detach() calls; > 0 fences group attachment. */
   private detaching = 0;
@@ -6237,15 +6236,13 @@ export class BackgroundExecutionController {
   }
 
   async shutdown(): Promise<void> {
-    const state = { errors: [] as unknown[], saveErrors: new Set<unknown>() };
+    const state = { errors: [] as unknown[] };
     this.shutdownFailureState = state;
-    const attempt = async (operation: () => Promise<unknown>, save = false): Promise<boolean> => {
+    const attempt = async (operation: () => Promise<unknown>): Promise<void> => {
       try {
         await operation();
-        return true;
       } catch (error) {
-        this.recordShutdownFailure(error, save);
-        return false;
+        this.recordShutdownFailure(error);
       }
     };
     try {
@@ -6275,7 +6272,7 @@ export class BackgroundExecutionController {
         }
         // A rejected save is a durability failure, not a reason to skip the
         // remaining groups or the abort/settlement phase below.
-        await attempt(() => this.save(group), true);
+        await attempt(() => this.save(group));
       }
       for (const runtime of [...this.runtimes.values()]) {
         try {
@@ -6292,19 +6289,13 @@ export class BackgroundExecutionController {
       // New and post-validation markClean calls are refused while shutting down.
       await attempt(() => this.drainOwnerCommits());
       await attempt(() => this.quiesceSaveTails());
-      const cleanupCompleted = await attempt(() => this.cleanupSettledArtifacts((error) => {
-        this.recordShutdownFailure(error, true);
+      await attempt(() => this.cleanupSettledArtifacts((error) => {
+        this.recordShutdownFailure(error);
       }));
       // cleanupSettledArtifacts may itself save; quiesce again so shutdown alone
       // guarantees no save-tail entries remain (settled tails prune themselves,
       // but the prune callback can still be queued when cleanup returns).
       await attempt(() => this.quiesceSaveTails());
-      // If cleanup stopped before its own association publication after a save
-      // failure, make one final best-effort publication. Non-save cleanup
-      // refusals retain their existing fail-fast behavior.
-      if (!cleanupCompleted && state.saveErrors.size > 0) {
-        await attempt(() => this.publishAssociations());
-      }
       try {
         this.updateIndicator();
       } catch (error) {
@@ -7447,14 +7438,22 @@ export class BackgroundExecutionController {
       .slice(-RECENT_ACTIVITY_LIMIT);
   }
 
-  private recordShutdownFailure(error: unknown, save = false): void {
+  private recordShutdownFailure(error: unknown): void {
     const state = this.shutdownFailureState;
     if (!state) return;
     if (!state.errors.includes(error)) state.errors.push(error);
-    if (save) state.saveErrors.add(error);
   }
 
   private async save(group: BackgroundExecutionGroup): Promise<PersistedGroupRevision> {
+    try {
+      return await this.saveGroup(group);
+    } catch (error) {
+      this.recordShutdownFailure(error);
+      throw error;
+    }
+  }
+
+  private async saveGroup(group: BackgroundExecutionGroup): Promise<PersistedGroupRevision> {
     if (this.groups.get(group.executionId) !== group) {
       throw new Error(`Execution ${group.executionId} was detached before it could be saved.`);
     }
@@ -7584,12 +7583,7 @@ export class BackgroundExecutionController {
       if (this.saveTails.get(group.executionId) === tail) this.saveTails.delete(group.executionId);
       this.signalActivityReadiness();
     });
-    try {
-      await next;
-    } catch (error) {
-      this.recordShutdownFailure(error, true);
-      throw error;
-    }
+    await next;
     return {
       // Review pass 3: reflects the snapshot actually durably written when the
       // tail had to re-serialize (a serialized eviction target was reactivated).

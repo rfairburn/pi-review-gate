@@ -193,11 +193,13 @@
     },
     "tests/background-controller-shutdown-save-failures.test.ts": {
       "triage": "a",
-      "reason": "The rejected-save shutdown and interrupt cases use controlled in-process workers and durable temporary manifests, so all three lifecycle failure cases run natively on Windows without a platform-specific process wrapper.",
+      "reason": "The rejected-save shutdown and interrupt cases use controlled in-process workers and durable temporary manifests, so all lifecycle failure cases run natively on Windows without a platform-specific process wrapper.",
       "nativeCases": [
         "#1415 shutdown attempts every group save and still settles workers after a rejected save",
         "#1415 interrupt still stops and reports a rejected prerequisite save after verified settlement",
-        "#1415 interrupt keeps merge blocked and never acknowledges an unverified writer after a save rejection"
+        "#1415 interrupt keeps merge blocked and never acknowledges an unverified writer after a save rejection",
+        "#1415 shutdown reports a synchronous save rejection during launch settlement",
+        "#1415 shutdown does not publish partial associations after an unrelated cleanup failure"
       ],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
@@ -687,6 +689,14 @@
     "tests/entrypoint-restore.test.ts": {
       "triage": "c",
       "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
+    },
+    "tests/entrypoint-shutdown-save-failures.test.ts": {
+      "triage": "a",
+      "reason": "The session shutdown lifecycle fixture uses portable temporary files and in-process fakes; the rejected execution shutdown still persists, drains, and detaches on Windows.",
+      "nativeCases": [
+        "#1415 session_shutdown persists and detaches after execution shutdown fails"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/entrypoint-review-lifecycle.test.ts": {
       "triage": "a",

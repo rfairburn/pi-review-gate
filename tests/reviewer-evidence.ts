@@ -14,13 +14,23 @@ export function readReviewerEvidence(invocation: string): EvidenceBundle & { mar
   const events: EvidenceEvent[] = [];
   const { toolHistory } = JSON.parse(text(join(root, "manifest.json"))) as { toolHistory: ToolHistory };
   for (const segment of toolHistory.segments.slice(0, snapshot.toolSegmentCount)) {
-    const rows = JSON.parse(text(join(root, segment.index))) as (EvidenceEvent & { detailPath?: string; detailIsSummary?: true; outcome?: string })[];
+    const rows = JSON.parse(text(join(root, segment.index))) as (Omit<EvidenceEvent, "summary"> & {
+      summary?: string; summaryFrom?: "detail" | "text" | "json";
+      detailPath?: string; detailIsSummary?: true; outcome?: string;
+    })[];
     for (const event of rows) {
       if (!snapshot.focus.some(([first, last]) => event.sequence >= first && event.sequence <= last)) continue;
       if (event.detailPath) event.detail = text(join(root, event.detailPath));
       if (event.detailIsSummary) event.detail = event.summary;
+      let { summary } = event;
+      if (event.summaryFrom) {
+        if (event.detail === undefined || summary !== undefined) throw new Error("Invalid derived preview");
+        summary = event.summaryFrom === "json" ? JSON.stringify(JSON.parse(event.detail))
+          : event.summaryFrom === "text" ? event.detail.replace(/\s+/g, " ").trim() : event.detail;
+      }
+      if (summary === undefined) throw new Error("Missing tool preview");
       if (event.outcome && event.outcome !== "not reported") event.isError = event.outcome === "failure";
-      events.push(event);
+      events.push({ ...event, summary });
     }
   }
   const artifacts = JSON.parse(text(join(invocation, "artifacts", "index.json"))) as { path: string; kind: string; artifactPath?: string }[];

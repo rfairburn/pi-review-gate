@@ -1,7 +1,7 @@
 import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BundleContentStore } from "./bundle-content-store";
-import { reportedToolOutcome, type EvidenceBundle, type EvidenceEvent } from "./evidence";
+import { compactEvidenceText, reportedToolOutcome, type EvidenceBundle, type EvidenceEvent } from "./evidence";
 import type { ReviewExchangeContext } from "./state";
 
 /** Paths here are relative to the bundle, never to the process cwd. A segment
@@ -154,6 +154,28 @@ function linkedSequences(events: readonly EvidenceEvent[]): Map<number, number> 
   return links;
 }
 
+/** Compare against the final redacted detail, never the raw tool payload.
+ * Only a byte-for-byte reproducible preview may be dropped. In particular,
+ * matching the prefix of a log or normalizing both strings is not enough. */
+function indexedText(summary: string, detail: string | undefined, detailPath?: string) {
+  if (detail === undefined) return { summary };
+  if (!detailPath && detail === summary) return { summary, detailIsSummary: true };
+  const retained = detailPath ? { detailPath } : { detail };
+  // UTF-8 files replace lone surrogates. Never reconstruct a preview from
+  // text that cannot round-trip through the external content store.
+  if (detailPath && /\p{Cs}/u.test(detail)) return { ...retained, summary };
+  if (detail === summary) return { ...retained, summaryFrom: "detail" };
+  if (compactEvidenceText(detail) === summary) return { ...retained, summaryFrom: "text" };
+  if (summary.startsWith("{") || summary.startsWith("[")) {
+    try {
+      if (JSON.stringify(JSON.parse(detail)) === summary) return { ...retained, summaryFrom: "json" };
+    } catch {
+      // A command, diagnostic or clipped excerpt can look like JSON.
+    }
+  }
+  return { ...retained, summary };
+}
+
 /** Valid JSON, with one event per line for read-only search and paging. Short
  * detail stays in the row; large outputs get their own directly readable
  * content path. Limit concurrent writes independently of the event count. */
@@ -175,8 +197,7 @@ export async function toolIndex(
         ...metadata,
         relatedSequence,
         outcome: reportedToolOutcome(event),
-        summary,
-        ...(payload ? { detailPath: payload.path } : detail === summary ? { detailIsSummary: true } : { detail }),
+        ...indexedText(summary, detail, payload?.path),
       }));
     }
     await Promise.all(writes);
@@ -194,6 +215,6 @@ export function toolHistoryGuide(history: ToolHistory): string {
     "In `manifest.json` → `toolHistory.segments`, use only the first `toolSegmentCount` entries specified by this invocation's `evidence.json`. Paths are bundle-relative.",
     "Search only those tool-events.json files by toolName, childAgentId, observationId, outcome, path or text. Read a page by line range (one event per line from line 2). Look up an exact event with e.g. `\"sequence\":42,`; follow relatedSequence to its other phase and detailPath for the full retained input or output. Search within that file for diagnostics.",
     "If a result arrived after its call was indexed, search newer indexes for the call's number in relatedSequence.",
-    "A call without a linked result does not prove success. A child launch is not the outcome of its assignment. When detailIsSummary is true the summary is the full detail. Otherwise a missing detail and detailPath or a truncation marker means the full payload was not captured.",
+    "Calls and child launches do not prove success. detailIsSummary means summary holds the detail. For summaryFrom use detail or detailPath: detail=verbatim, json=compact JSON, text=fold whitespace and trim. Missing or truncated payloads are incomplete.",
   ].join("\n");
 }

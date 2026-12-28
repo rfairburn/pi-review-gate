@@ -1,5 +1,5 @@
-- Run the native MCP terminal test without Python. It now uses a shared typed
-  test helper on the pinned terminal library, which confirms that the program
+- Run the native MCP, settings, message expansion and image terminal tests
+  without Python. They share a typed terminal helper that confirms the program
   it started has exited before the test ends.
 
   `tests/test-pty.test.ts` covers the helper on Linux and Windows:

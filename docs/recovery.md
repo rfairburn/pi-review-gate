@@ -425,7 +425,7 @@ Three cases differ:
 - `SubtasksInspect` still answers. Its note on changed files says that a Git
   process may still be running, instead of listing the edits in the worktree.
 - If you steer a subtask while its review is running, the subtask continues with
-  your instruction. It shows a warning that names the unconfirmed Git process.
+  your instruction. It shows a `cleanup_unconfirmed` warning.
 - One check that Git is really gone, made just before a review commits its
   result, cannot stop waiting. It kills Git after 10 seconds, but the application
   is blocked until Git exits.

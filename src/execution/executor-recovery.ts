@@ -1,5 +1,5 @@
 import type { ExecutionRetryPolicy } from "../config";
-import { settleReadOnlyChild } from "../capture";
+import { buildRecoveryCheckpoint } from "./recovery-checkpoint";
 import { normalizeCandidate, type PriorCandidate } from "./wave-commits";
 import type { WaveCaptureResult } from "./wave-repository";
 import { workerMessagesForLaunch } from "./worker-message-context";
@@ -410,31 +410,17 @@ async function createVerifiedCheckpoint(
     treeSha: candidate.treeSha,
     ref: candidate.candidateRef,
   };
+  const createdAt = new Date().toISOString();
   return {
     candidateIdentity,
-    checkpoint: {
+    checkpoint: await buildRecoveryCheckpoint({
       checkpointId: `${input.operation.operationId}:${attemptRecord.attempt}`,
-      commitSha: candidate.commitSha,
-      treeSha: candidate.treeSha,
-      // New checkpoints pin the immutable, content-addressed candidate
-      // snapshot ref. Mutable legacy recovery refs are never written again.
-      ref: candidate.candidateRef,
-      differsFromBase: candidate.differsFromBase,
-      createdAt: new Date().toISOString(),
-      verified: true,
-      changedPaths: await changedPaths(input.capture.repositoryPath, input.capture.baseCommit, candidate.commitSha),
-    },
+      candidate,
+      repositoryPath: input.capture.repositoryPath,
+      baseCommit: input.capture.baseCommit,
+      createdAt,
+    }),
   };
-}
-
-async function changedPaths(repositoryPath: string, base: string, candidate: string): Promise<string[]> {
-  const { execFile } = await import("node:child_process");
-  const { promisify } = await import("node:util");
-  const result = await settleReadOnlyChild(promisify(execFile)("git", ["diff", "--name-only", "-z", base, candidate], {
-    cwd: repositoryPath,
-    timeout: 30_000,
-  }));
-  return result.stdout.split("\0").filter(Boolean);
 }
 
 function classifyFailure(

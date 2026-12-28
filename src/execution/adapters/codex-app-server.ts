@@ -4,6 +4,7 @@ import {
   omitEvidenceMedia,
   OMITTED_DIFF_EVIDENCE,
 } from "../../evidence";
+import { commandEvidenceText } from "../../command-evidence";
 import { redactSensitiveText, redactSensitiveValue } from "../../redaction";
 import {
   SESSION_SEND_WITHHELD_DIAGNOSTIC,
@@ -234,8 +235,9 @@ function projectCommand(context: ProjectionContext): ExecutorToolObservation {
   const { item, stage } = context.envelope;
   const command = typeof item.command === "string" ? item.command : undefined;
   const input = command !== undefined ? { command } : undefined;
+  const output = stage === "end" ? item.aggregated_output ?? item.aggregatedOutput : undefined;
   const result = stage === "end" ? resultOf({
-    output: safeJson(item.aggregated_output ?? item.aggregatedOutput),
+    output: safeJson(typeof output === "string" ? commandEvidenceText(output, "output") : output),
     exitCode: safeJson(item.exit_code ?? item.exitCode),
     status: safeText(item.status),
     durationMs: safeJson(item.duration_ms ?? item.durationMs),

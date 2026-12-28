@@ -863,7 +863,8 @@ test("worker detail preserves original wide collection ranges when escaped edits
 test("worker detail limits keep result metadata and redact before clipping oversized inputs and results", async () => {
   await fixture(async (root, workspace) => {
     const secret = "sk-abcdefghijklmnopqrstuvwxyz012345";
-    const escaped = `HEAD${"\u001b[31mred\u001b[0m\n".repeat(5_000)}TAIL`;
+    // Stay over budget even after stripping terminal formatting.
+    const escaped = `HEAD${"\u001b[31mred\u001b[0m\n".repeat(15_000)}TAIL`;
     const rows = Array.from({ length: 700 }, (_, index) => ({ id: index, text: "r".repeat(60) }));
     const fields = Object.fromEntries(Array.from({ length: 900 }, (_, index) => [`field${index}`, "f".repeat(60)]));
     const long = `HEAD ${"x".repeat(24_500)} ${secret} ${"x".repeat(40_000)} ${secret} TAIL`;
@@ -887,6 +888,8 @@ test("worker detail limits keep result metadata and redact before clipping overs
     const command = JSON.parse(details[0]!);
     assert.match(command.output, cut);
     assert.ok(command.output.length > 25_000);
+    assert.doesNotMatch(command.output, /\u001b/);
+    assert.match(command.output, /of 60008 omitted/);
     assert.deepEqual([command.exitCode, command.status], [7, "failed"]);
     const { changes, status } = JSON.parse(details[1]!);
     assert.match(changes[0].diff, cut);

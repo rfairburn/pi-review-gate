@@ -272,6 +272,7 @@ import {
   retainedPositions,
   type CodexRootItemIdentity,
 } from "../evidence";
+import { commandEvidenceText } from "../command-evidence";
 import { projectCodexSpecialItem } from "../execution/adapters/codex-app-server";
 import type { ExecutorToolObservation } from "../execution/types";
 import { isRecord } from "../record-guard";
@@ -2207,8 +2208,13 @@ function readRootItemPayload(
       command: reqText(rawItem.command, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS, true, true),
       status: reqStatus(rawItem.status),
       exitCode: resultSide(() => reader.integer(rawItem.exitCode)),
-      output: resultSide(() =>
-        reader.text(rawItem.aggregatedOutput, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS, true)),
+      output: resultSide(() => {
+        const rawOutput = rawItem.aggregatedOutput;
+        const output = typeof rawOutput === "string"
+          ? commandEvidenceText(rawOutput, "output", () => { reader.truncated = true; })
+          : rawOutput;
+        return reader.text(output, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS, true);
+      }),
     });
   }
 

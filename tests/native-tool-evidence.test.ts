@@ -5,9 +5,11 @@ import {
   createEvidenceState,
   EVIDENCE_TEXT_TRUNCATION_MARKER,
   projectObservedToolEvidence,
+  recordObservedToolEventEvidence,
   recordToolCallEvidence,
   recordToolResultEvidence,
 } from "../src/evidence";
+import { CodexAppServerOperationProjector } from "../src/execution/adapters/codex-app-server";
 import { BoundedJsonlDecoder } from "../src/jsonl";
 
 const base = { toolName: "bash", adapter: "test-adapter", observationId: "call-1" };
@@ -87,6 +89,51 @@ function piResult(result: unknown, isError?: boolean) {
 function display(event: { summary: string; detail?: string }) {
   return { summary: event.summary, detail: event.detail };
 }
+
+test("#1405 command evidence keeps readable output and redacts after stripping terminal formatting", () => {
+  const raw = "pass 16971\n\u001b[01;34mdir\u001b[0m\npass\u001b[32mword=fixture-hidden\u001b[0m";
+  const plain = "pass 16971\ndir\npassword=[REDACTED]";
+  for (const result of [raw, { content: [{ type: "text", text: raw }] }]) {
+    assert.equal(piResult(result).detail, plain);
+    for (const adapter of ["pi-model", "claude-cli", "codex-cli"]) {
+      const projected = projectObservedToolEvidence({ ...base, adapter, stage: "end", result, isError: false });
+      assert.equal(projected.incomplete, false);
+      assert.equal(projected.event.detail, plain);
+      assert.doesNotMatch(projected.event.summary, /fixture-hidden|\u001b/);
+      const state = createEvidenceState();
+      const { event } = recordObservedToolEventEvidence({ state, cwd: ".", selectedRoot: ".", adapter,
+        toolName: "bash", stage: "end", result, isError: true });
+      assert.equal(event.detail, plain);
+      assert.equal(event.isError, true);
+      assert.doesNotMatch(event.summary, /fixture-hidden|\u001b/);
+    }
+  }
+  assert.equal(piResult("a\u001b[0m  b\tc\n").detail, "a  b\tc\n");
+  const onlyColour = { content: [{ text: "\u001b[0m" }], details: "ignored sibling" };
+  assert.equal(piResult(onlyColour).detail, "[output omitted: 4 characters]");
+  const media = piResult("data:image/png;base64,ABC\u001b[32mDEF\u001b[0m");
+  assert.equal(media.detail, "data:image/png;base64,[media bytes omitted]");
+  const bad = "private\u0000bytes";
+  const lost = projectObservedToolEvidence({ ...base, stage: "end", result: bad, isError: false });
+  assert.equal(lost.incomplete, true);
+  assert.equal(lost.event.detail, "[output omitted: 13 characters]");
+  assert.equal(lost.event.isError, false);
+  assert.equal(piResult({ content: [{ text: bad }, { text: "still visible" }] }).detail,
+    "[output omitted: 13 characters]\nstill visible");
+});
+
+test("#1405 delegated Codex command output is plain text before adapter redaction", () => {
+  const projector = new CodexAppServerOperationProjector();
+  projector.bindRootThread("root");
+  projector.beginRootTurn();
+  const item = { type: "commandExecution", id: "cmd", command: "check", status: "completed", exitCode: 0,
+    aggregatedOutput: "pass 16971\n\u001b[34mdir\u001b[0m\npassword=hidden\u001b[31msuffix\u001b[0m" };
+  projector.observe("item/completed", { threadId: "root", turnId: "turn", item });
+  const results = projector.confirmRootTurn("root", "turn");
+  const result = results.find(event => event.stage === "end");
+  assert.equal(result?.isError, false);
+  assert.equal((result?.result as { output: string }).output, "pass 16971\ndir\npassword=[REDACTED]");
+});
 
 test("Pi invocation evidence agrees with hosted commands on calls and results", async () => {
   const { invocationCases } = await import("./invocation-cases");

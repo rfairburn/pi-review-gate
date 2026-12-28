@@ -1936,6 +1936,43 @@ test("real relay: model exec_command produces one observation per confirmed stag
   }
 });
 
+test("#1405 real relay: hosted command output is readable, redacted, or explicitly omitted", async () => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  const residual = "hosted\u0001output";
+  const omitted = `[output omitted: ${residual.length} characters]`;
+  const cases = [
+    ["colour", "pass 16971\n\u001b[34mdir\u001b[0m", "pass 16971\ndir", 0],
+    ["split", "pass\u001b[31mword\u001b[0m=hosted-colour-secret", "password=[REDACTED]", 0],
+    ["residual-success", residual, omitted, 0],
+    ["residual-failure", residual, omitted, 1],
+  ] as const;
+  try {
+    await bindRoot(tui, h);
+    for (const [id, aggregatedOutput, expected, exitCode] of cases) {
+      const item = { id, type: "commandExecution", command: "check", source: "unifiedExecStartup" };
+      const status = exitCode ? "failed" : "completed";
+      const before = h.observations.length;
+      h.backend.send({ jsonrpc: "2.0", method: "item/started", params: {
+        threadId: ROOT, turnId: TURN, item: { ...item, status: "inProgress" },
+      } });
+      h.backend.send({ jsonrpc: "2.0", method: "item/completed", params: {
+        threadId: ROOT, turnId: TURN, item: { ...item, status, exitCode, aggregatedOutput },
+      } });
+      await until(() => h.observations.length >= before + 2, id);
+      const observation = h.observations[before + 1]!;
+      assert.equal(observation.toolId, id);
+      assert.deepEqual(JSON.parse(observation.result!.detail!), { output: expected, status, exitCode });
+      assert.equal(observation.result!.isError, exitCode !== 0);
+      assert.equal(observation.incomplete, expected === omitted ? true : undefined);
+    }
+    assert.doesNotMatch(JSON.stringify(h.observations), /hosted-colour-secret|\\u001b/);
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
 test("real relay: silent exec_command success and failure pair without inventing output or changing the wire", async () => {
   const h = await startRelayHarness();
   const tui = await connectFakeTui(h.readiness.endpoint);

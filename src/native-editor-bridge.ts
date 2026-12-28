@@ -275,9 +275,8 @@ export async function observeChatSubmissions(
 // ---------------------------------------------------------------------------
 
 /**
- * The public pi-tui Editor surface the bridge drives on the captured
- * instance. Mirrors the host-editor adapter contract plus the two methods
- * the bridge observes/wraps.
+ * The public pi-tui Editor surface the bridge drives, observes, or wraps on
+ * the captured instance.
  */
 export interface NativeEditorBaseInstance {
   focused: boolean;

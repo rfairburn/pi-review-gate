@@ -5,8 +5,12 @@
 const CSI = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
 const OSC = /(?:\x1b\]|\x9d)[^\r\n\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)/g;
 
+// A reset can also designate a character set (e.g. xterm's ESC ( B
+// followed by ESC [ m), shift sets, or restore cursor and keypad modes.
+const TERMINAL_MODE = /\x1b(?:[ -/]+[0-~]|[78=>DEHMNOc])|[\x0e\x0f]/g;
+
 function stripCommandFormatting(raw: string): string {
-  return raw.replace(OSC, "").replace(CSI, "");
+  return raw.replace(OSC, "").replace(CSI, "").replace(TERMINAL_MODE, "");
 }
 
 export function omittedCommandStream(raw: string, stream: string): string {

@@ -91,8 +91,10 @@ function display(event: { summary: string; detail?: string }) {
 }
 
 test("#1405 command evidence keeps readable output and redacts after stripping terminal formatting", () => {
-  const raw = "pass 16971\n\u001b[01;34mdir\u001b[0m\npass\u001b[32mword=fixture-hidden\u001b[0m";
-  const plain = "pass 16971\ndir\npassword=[REDACTED]";
+  const reset = "\u001b(B\u001b[m"; // tput sgr0 on xterm-256color
+  const raw = "pass 16971\n\u001b[01;34mdir\u001b[0m\npass\u001b[32mword=fixture-hidden\u001b[0m"
+    + "\nPassword:" + reset + " fixture-hidden\npassword" + reset + "=fixture-hidden";
+  const plain = "pass 16971\ndir\npassword=[REDACTED]\nPassword: [REDACTED]\npassword=[REDACTED]";
   for (const result of [raw, { content: [{ type: "text", text: raw }] }]) {
     assert.equal(piResult(result).detail, plain);
     for (const adapter of ["pi-model", "claude-cli", "codex-cli"]) {

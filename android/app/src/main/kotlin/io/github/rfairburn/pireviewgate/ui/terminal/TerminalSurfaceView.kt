@@ -1361,11 +1361,14 @@ class TerminalSurfaceView @JvmOverloads constructor(
 	private fun prepareImages(frame: TerminalFrame) {
 		clearImages()
 		val decoder = imageDecoder ?: return
+		// Advance on every replacement, including a graphics-free frame: a decode still
+		// in flight belongs to the old frame, and the decoder must discard its result
+		// before it can reserve the surface's bitmap budget.
+		imageGeneration = decoder.nextGeneration()
+		val generation = imageGeneration
 		val graphics = frame.graphics ?: return
 		val cellGeometry = geometry ?: return
 		if (graphics.placements.isEmpty()) return
-		imageGeneration = decoder.nextGeneration()
-		val generation = imageGeneration
 		val byImageId = HashMap<String, TerminalGraphicsImage>()
 		for (image in graphics.images) byImageId[image.id] = image
 		// One decode per image id, sized to the largest visible placement that uses

@@ -54,17 +54,35 @@ import {
 	type NativeStatusSupportMap,
 } from "./native-status";
 import {
-	mintNativeViewerScopeToken,
-	mintNativeViewerStartupScopeToken,
-	mintNativeViewerNativeCliScopeToken,
 	verifyNativeViewerScopeToken,
 	verifyNativeViewerStartupScopeToken,
 	verifyNativeViewerNativeCliScopeToken,
-	NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES,
 	type NativeViewerScopeFacts,
 	type NativeViewerStartupScopeFacts,
 	type NativeViewerNativeCliScopeFacts,
 } from "./native-input-origin";
+import {
+	ViewerInputOwner,
+	invalidViewerInputRequest,
+	isNativeViewerNativeCliClipboardReceipt,
+	isNativeViewerNativeCliInputSource,
+	isNativeViewerStartupInputSource,
+	isViewerInputModes,
+	sameAnyViewerInputSource,
+	sameViewerInputModes,
+	type HostCopyController,
+	type HostCopyViewerController,
+	type ViewerInputOwnerRecord,
+	type ViewerInputScopeResult,
+} from "./viewer-input-owner";
+
+export {
+	isNativeViewerNativeCliClipboardReceipt,
+	isNativeViewerNativeCliInputSource,
+	isNativeViewerStartupInputSource,
+};
+
+type ManagedViewer = ViewerInputOwnerRecord;
 import {
 	hasCompleteSessionIdle,
 	MAX_SESSION_SPAWN_TITLE_BYTES,
@@ -647,9 +665,6 @@ export interface NativeViewerNativeCliInputSource {
 	readonly sourceToken: string;
 }
 
-/** The closed phase marker of a native CLI input source. */
-const NATIVE_CLI_INPUT_PHASE = "native-cli" as const;
-
 /**
  * The input-path union: an unchanged Pi conversation source, a Pi startup source,
  * or a hosted native CLI process source.
@@ -658,20 +673,6 @@ export type NativeViewerAnyInputSource =
 	| NativeViewerInputSource
 	| NativeViewerStartupInputSource
 	| NativeViewerNativeCliInputSource;
-
-/** True for the startup variant of an input-path source. */
-export function isNativeViewerStartupInputSource(
-	source: NativeViewerAnyInputSource,
-): source is NativeViewerStartupInputSource {
-	return (source as { readonly phase?: unknown }).phase === "startup";
-}
-
-/** True for the hosted native CLI variant of an input-path source. */
-export function isNativeViewerNativeCliInputSource(
-	source: NativeViewerAnyInputSource,
-): source is NativeViewerNativeCliInputSource {
-	return (source as { readonly phase?: unknown }).phase === NATIVE_CLI_INPUT_PHASE;
-}
 
 /**
  * Why one viewer input was refused. Every refusal happens strictly BEFORE any PTY
@@ -783,13 +784,6 @@ export interface NativeViewerNativeCliClipboardReceipt {
 	readonly source: NativeViewerNativeCliInputSource;
 	readonly event: NativeCliClipboardEvent;
 	readonly dispatchId: number;
-}
-
-/** True only for the hosted provider variant of a viewer copy receipt. */
-export function isNativeViewerNativeCliClipboardReceipt(
-	receipt: NativeViewerClipboardReceipt | NativeViewerNativeCliClipboardReceipt,
-): receipt is NativeViewerNativeCliClipboardReceipt {
-	return (receipt.source as { readonly phase?: unknown }).phase === NATIVE_CLI_INPUT_PHASE;
 }
 
 /**
@@ -4181,30 +4175,6 @@ function validateShutdownMs(value: number, label: string): void {
 }
 
 /**
- * Owner-private record of the most recent actual accepted input on one hosted
- * child incarnation, of ANY backend. `viewer` carries that viewer's id and the exact
- * scope token its input was verified under, so a later copy re-proves the CURRENT
- * viewer facts instead of trusting a cached destination. `scope` names which
- * host-side scope family that token belongs to, because the family decides which
- * copy route a later capture may use: a hosted provider `nvcli1` token selects the
- * provider copy lane, a Pi conversation `nvs1` token selects the Pi conversation
- * lane, and a Pi `nvst1` STARTUP token names no conversation at all and therefore
- * never receives a copy.
- */
-type HostCopyController =
-	| { readonly kind: "local"; readonly ordinal: number }
-	| {
-		readonly kind: "viewer";
-		readonly viewerId: string;
-		readonly sourceToken: string;
-		readonly ordinal: number;
-		readonly scope: "native-cli" | "conversation" | "startup";
-	};
-
-/** The viewer branch of {@linkcode HostCopyController}, named for reuse. */
-type HostCopyViewerController = Extract<HostCopyController, { readonly kind: "viewer" }>;
-
-/**
  * The owner-private capture/submit seam of ONE live hosted provider run (issue 277
  * native text-copy slice), handed to host code that already owns the manager.
  *
@@ -4273,37 +4243,6 @@ export interface NativeStatusCapture {
 	 * manager, and the row itself stays live throughout.
 	 */
 	invalidate(): NativeStatusSubmitResult;
-}
-
-/** Internal viewer record: one surface's facts, its host run identity, and its own sink. */
-interface ManagedViewer {
-	id: string;
-	sessionId: string | undefined;
-	cols: number | undefined;
-	rows: number | undefined;
-	revision: number;
-	/**
-	 * Immutable identity of the host run that registered this surface, supplied by
-	 * that host at registration. Local-only: never published, never chosen by a
-	 * caller of a write, and absent for a surface that took part in no input scope.
-	 */
-	hostRunId?: string;
-	/**
-	 * Immutable copy destination for copies this surface's own input caused. Required
-	 * before the viewer may take input, because this path has no intentional
-	 * permanent copy drop. Retired with the record by closeViewer or disposal.
-	 */
-	nativeClipboardSink?: NativeViewerClipboardSink;
-}
-
-function viewerState(viewer: ManagedViewer): SessionViewerState {
-	return {
-		viewerId: viewer.id,
-		sessionId: viewer.sessionId,
-		cols: viewer.cols,
-		rows: viewer.rows,
-		revision: viewer.revision,
-	};
 }
 
 /** True only for a row a viewer may display: present, launched or launching, and not finished. */
@@ -4396,237 +4335,8 @@ function missingStatusFact(view: NativeInstanceView): ApplicationReason {
  */
 const NATIVE_CLI_INCARNATION_BYTES = 32;
 
-/** Printable-ASCII bounded identity field shared by every viewer input source fact. */
-const VIEWER_FACT_FIELD = /^[\x21-\x7e]{1,128}$/;
-const VIEWER_MOUSE_TRACKING_MODES = new Set<string>(["none", "x10", "vt200", "drag", "any"]);
-const VIEWER_MOUSE_ENCODINGS = new Set<string>(["default", "sgr", "sgr-pixels"]);
-const VIEWER_INPUT_MODE_KEYS = ["kittyFlags", "applicationCursorKeys", "applicationKeypad",
-  "bracketedPaste", "mouseTracking", "modifyOtherKeys", "mouseEncoding"] as const;
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-	const own = Object.keys(value);
-	return own.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-}
-
-function isOrdinal(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-/** Bounded printable-ASCII fact field of an unknown value (never a regex on unknown). */
-function isBoundedFactField(value: unknown): boolean {
-	return typeof value === "string" && VIEWER_FACT_FIELD.test(value);
-}
-
-/** The closed modifyOtherKeys level set, checked without assuming a type. */
-function isModifyOtherKeysLevel(value: unknown): boolean {
-	return typeof value === "number" && (value === 0 || value === 1 || value === 2);
-}
-
-/**
- * Shape check for an expected source handed back by a caller. It validates the
- * closed fact shape only — the manager still compares every field against the
- * current record, so a well-formed forged source is simply stale.
- */
-function isViewerInputSource(value: unknown): value is NativeViewerInputSource {
-	if (!isPlainRecord(value)
-		|| !hasExactKeys(value, [
-			"hostRunId", "viewerId", "viewerRevision", "rowId", "nativeSession", "geometry",
-			"registrationIdentity", "registrationGeneration", "sourceToken",
-		])) {
-		return false;
-	}
-	if (!isBoundedFactField(value.hostRunId)
-		|| !isBoundedFactField(value.sourceToken)
-		|| !isBoundedFactField(value.rowId)
-		|| !isBoundedFactField(value.registrationIdentity)
-		|| !isBoundedFactField(value.registrationGeneration)
-		|| !isOrdinal(value.viewerRevision)) {
-		return false;
-	}
-	const native = value.nativeSession;
-	const geometry = value.geometry;
-	if (!isPlainRecord(native) || !hasExactKeys(native, ["sessionId", "epoch"])
-		// The conversation identity keeps the protocol's own domain (opaque, bounded in
-		// UTF-8 bytes, path-free, control-free, possibly non-ASCII), so a valid
-		// conversation is never refused an input source by an extra ASCII-only rule.
-		|| !isValidNativeSessionId(native.sessionId)
-		|| typeof native.epoch !== "number" || !Number.isSafeInteger(native.epoch) || native.epoch < 1) {
-		return false;
-	}
-	return isViewerInputGeometry(geometry);
-}
-
-function isViewerInputGeometry(geometry: unknown): boolean {
-	return isPlainRecord(geometry) && hasExactKeys(geometry, ["cols", "rows", "revision"])
-		&& typeof geometry.cols === "number" && Number.isSafeInteger(geometry.cols)
-		&& geometry.cols >= 1 && geometry.cols <= 1000
-		&& typeof geometry.rows === "number" && Number.isSafeInteger(geometry.rows)
-		&& geometry.rows >= 1 && geometry.rows <= 1000
-		&& isOrdinal(geometry.revision);
-}
-
-/**
- * Closed shape check for a startup source: exactly its own keys, an explicit
- * `phase: "startup"`, and no `nativeSession` key at all (a null or fake one fails).
- */
-function isViewerStartupInputSource(value: unknown): value is NativeViewerStartupInputSource {
-	if (!isPlainRecord(value)
-		|| !hasExactKeys(value, [
-			"hostRunId", "viewerId", "viewerRevision", "rowId", "phase", "geometry",
-			"registrationIdentity", "registrationGeneration", "sourceToken",
-		])) {
-		return false;
-	}
-	return value.phase === "startup"
-		&& isBoundedFactField(value.hostRunId)
-		&& isBoundedFactField(value.sourceToken)
-		&& isBoundedFactField(value.rowId)
-		&& isBoundedFactField(value.registrationIdentity)
-		&& isBoundedFactField(value.registrationGeneration)
-		&& isOrdinal(value.viewerRevision)
-		&& isViewerInputGeometry(value.geometry);
-}
-
-/** Variant-aware shape check for an expected input source handed back by a caller. */
-function isAnyViewerInputSource(value: unknown): value is NativeViewerAnyInputSource {
-	if (isPlainRecord(value) && Object.hasOwn(value, "phase")) {
-		return value.phase === NATIVE_CLI_INPUT_PHASE
-			? isViewerNativeCliInputSource(value)
-			: isViewerStartupInputSource(value);
-	}
-	return isViewerInputSource(value);
-}
-
-/**
- * Closed shape check for a hosted native CLI source: exactly its own keys, an
- * explicit `phase: "native-cli"`, one of the two closed backends, and no
- * `nativeSession`, `registrationIdentity`, or `registrationGeneration` key at all
- * (a null or fabricated one fails).
- */
-function isViewerNativeCliInputSource(value: unknown): value is NativeViewerNativeCliInputSource {
-	if (!isPlainRecord(value)
-		|| !hasExactKeys(value, [
-			"hostRunId", "viewerId", "viewerRevision", "rowId", "phase", "backend", "geometry", "sourceToken",
-		])) {
-		return false;
-	}
-	return value.phase === NATIVE_CLI_INPUT_PHASE
-		&& isNativeCliBackend(value.backend)
-		&& isBoundedFactField(value.hostRunId)
-		&& isBoundedFactField(value.sourceToken)
-		&& isBoundedFactField(value.rowId)
-		&& isOrdinal(value.viewerRevision)
-		&& isViewerInputGeometry(value.geometry);
-}
-
-/** The closed variant of one input-path source, for the variant-aware comparisons. */
-type InputSourceVariant = "startup" | "native-cli" | "conversation";
-
-function sourceVariant(source: NativeViewerAnyInputSource): InputSourceVariant {
-	if (isNativeViewerStartupInputSource(source)) return "startup";
-	return isNativeViewerNativeCliInputSource(source) ? "native-cli" : "conversation";
-}
-
-/**
- * Variant-aware exact equality of two input-path sources. A startup source never
- * equals a conversation source or a hosted native CLI source, and a native CLI
- * source never equals either of the others whatever its other facts say.
- */
-function sameAnyViewerInputSource(left: NativeViewerAnyInputSource, right: NativeViewerAnyInputSource): boolean {
-	const variant = sourceVariant(left);
-	if (variant !== sourceVariant(right)) return false;
-	if (variant === "native-cli") {
-		const a = left as NativeViewerNativeCliInputSource;
-		const b = right as NativeViewerNativeCliInputSource;
-		return a.hostRunId === b.hostRunId
-			&& a.viewerId === b.viewerId
-			&& a.viewerRevision === b.viewerRevision
-			&& a.rowId === b.rowId
-			&& a.backend === b.backend
-			&& a.geometry.cols === b.geometry.cols
-			&& a.geometry.rows === b.geometry.rows
-			&& a.geometry.revision === b.geometry.revision
-			// The token commits to the current process incarnation as well as every
-			// fact above, so a source rebuilt from older facts is caught here too.
-			&& a.sourceToken === b.sourceToken;
-	}
-	if (variant === "startup") {
-		const a = left as NativeViewerStartupInputSource;
-		const b = right as NativeViewerStartupInputSource;
-		return a.hostRunId === b.hostRunId
-			&& a.viewerId === b.viewerId
-			&& a.viewerRevision === b.viewerRevision
-			&& a.rowId === b.rowId
-			&& a.geometry.cols === b.geometry.cols
-			&& a.geometry.rows === b.geometry.rows
-			&& a.geometry.revision === b.geometry.revision
-			&& a.registrationIdentity === b.registrationIdentity
-			&& a.registrationGeneration === b.registrationGeneration
-			&& a.sourceToken === b.sourceToken;
-	}
-	return sameViewerInputSource(left as NativeViewerInputSource, right as NativeViewerInputSource);
-}
-
-function sameViewerInputSource(left: NativeViewerInputSource, right: NativeViewerInputSource): boolean {
-	return left.hostRunId === right.hostRunId
-		&& left.viewerId === right.viewerId
-		&& left.viewerRevision === right.viewerRevision
-		&& left.rowId === right.rowId
-		&& left.nativeSession.sessionId === right.nativeSession.sessionId
-		&& left.nativeSession.epoch === right.nativeSession.epoch
-		&& left.geometry.cols === right.geometry.cols
-		&& left.geometry.rows === right.geometry.rows
-		&& left.geometry.revision === right.geometry.revision
-		&& left.registrationIdentity === right.registrationIdentity
-		&& left.registrationGeneration === right.registrationGeneration
-		// The token commits to every fact above; comparing it catches a source that
-		// was rebuilt from older facts the individual fields no longer describe.
-		&& left.sourceToken === right.sourceToken;
-}
-
-/** Shape check for the input modes a caller observed (an observation, never authority). */
-function isViewerInputModes(value: unknown): value is TerminalInputModes {
-	if (!isPlainRecord(value) || !hasExactKeys(value, VIEWER_INPUT_MODE_KEYS)) return false;
-	if (!isOrdinal(value.kittyFlags) || value.kittyFlags > 7) return false;
-	for (const key of ["applicationCursorKeys", "applicationKeypad", "bracketedPaste"] as const) {
-		if (typeof value[key] !== "boolean") return false;
-	}
-	if (typeof value.mouseTracking !== "string" || !VIEWER_MOUSE_TRACKING_MODES.has(value.mouseTracking)) return false;
-	if (!isModifyOtherKeysLevel(value.modifyOtherKeys)) return false;
-	return typeof value.mouseEncoding === "string" && VIEWER_MOUSE_ENCODINGS.has(value.mouseEncoding);
-}
-
-function sameViewerInputModes(left: TerminalInputModes, right: TerminalInputModes): boolean {
-	return left.kittyFlags === right.kittyFlags
-		&& left.applicationCursorKeys === right.applicationCursorKeys
-		&& left.applicationKeypad === right.applicationKeypad
-		&& left.bracketedPaste === right.bracketedPaste
-		&& left.mouseTracking === right.mouseTracking
-		&& left.modifyOtherKeys === right.modifyOtherKeys
-		&& left.mouseEncoding === right.mouseEncoding;
-}
-
-/** One strict viewer input request; anything else is refused before any state is read. */
-function invalidViewerInputRequest(request: NativeViewerInputRequest): boolean {
-	if (!isPlainRecord(request)
-		|| !hasExactKeys(request, ["expectedSource", "expectedInputModes", "data"])) return true;
-	if (!isAnyViewerInputSource(request.expectedSource)) return true;
-	if (!isViewerInputModes(request.expectedInputModes)) return true;
-	if ((typeof request.data !== "string" && !Buffer.isBuffer(request.data)) || request.data.length === 0) return true;
-	// The child assembles ONE viewer dispatch whole before any native input listener
-	// sees it, so this seam admits it against the same technical assembly bound the
-	// child enforces, counted in raw native bytes exactly as they will be written.
-	// This is a refusal before the PTY (the existing `invalid-input` reason, no new
-	// wire error), never a paste policy: the 1 MiB wire body bound, the per-fragment
-	// transport bound, and every local or protocol-reply write stay unchanged.
-	const bytes = typeof request.data === "string"
-		? Buffer.byteLength(request.data, "utf8")
-		: request.data.length;
-	return bytes > NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES;
 }
 
 function publicInstanceError(code: InstanceErrorCode): string {
@@ -5026,9 +4736,8 @@ export class InstanceManager {
 	 * row can never make an unconfirmed required release disappear.
 	 */
 	readonly #ownedConptyReaders = new Set<OwnedConptyReaderSettlement>();
-	/** Registered viewing surfaces (#474): the only store of viewer facts. */
-	readonly #viewers = new Map<string, ManagedViewer>();
-	#nextViewerId = 1;
+	/** The single store and decision owner for registered viewing surfaces. */
+	readonly #viewerOwner: ViewerInputOwner;
 	readonly #inflightCreates = new Set<Promise<void>>();
 	#stopping = false;
 	#disposed = false;
@@ -5247,6 +4956,12 @@ export class InstanceManager {
 		}
 		this.#nativeCodexCallbackHandshakeVersion = codexHandshakeVersion === true;
 		this.#shutdownPlatform = shutdownPlatformForTests ?? process.platform;
+		this.#viewerOwner = new ViewerInputOwner({
+			canOpen: () => !this.#disposed && !this.#stopping,
+			isDisposed: () => this.#disposed,
+			isViewableRow: (sessionId) => isViewableRow(this.#records.get(sessionId)),
+			recomputeGeometry: (sessionId) => this.#recomputeViewerGeometry(sessionId),
+		});
 		// #682: subscribed last, so a constructor that refused its options never
 		// leaves a live subscription behind. A transition only redraws the exact
 		// row whose CURRENT run it names; the value is re-read by list().
@@ -6319,55 +6034,17 @@ export class InstanceManager {
 	 * callback is never an input authority.
 	 */
 	openViewer(options?: ViewerOpenOptions): SessionViewerState | undefined {
-		if (this.#disposed || this.#stopping) {
-			return undefined;
-		}
-		const viewer: ManagedViewer = {
-			id: `viewer-${this.#nextViewerId++}`,
-			sessionId: undefined,
-			cols: undefined,
-			rows: undefined,
-			revision: 1,
-		};
-		if (options !== undefined) {
-			// A closed, optional options object: only these two facts exist, and both are
-			// immutable for the life of this viewer record.
-			if (!isPlainRecord(options)
-				|| !Object.keys(options).every((key) => key === "hostRunId" || key === "nativeClipboardSink")) {
-				throw new Error("session-host: viewer registration options must be an absent or closed options object");
-			}
-			const hostRunId = options.hostRunId;
-			if (hostRunId !== undefined) {
-				if (typeof hostRunId !== "string" || !VIEWER_FACT_FIELD.test(hostRunId)) {
-					throw new Error("session-host: viewer host run identity must be bounded printable text");
-				}
-				viewer.hostRunId = hostRunId;
-			}
-			const sink = options.nativeClipboardSink;
-			if (sink !== undefined) {
-				if (typeof sink !== "function") {
-					throw new Error("session-host: viewer native clipboard sink must be a function");
-				}
-				viewer.nativeClipboardSink = (receipt) => { sink(receipt); };
-			}
-		}
-		this.#viewers.set(viewer.id, viewer);
-		return viewerState(viewer);
+		return this.#viewerOwner.open(options);
 	}
 
 	/** Current facts of one registered surface, or undefined once it is gone. */
 	viewerState(viewerId: string): SessionViewerState | undefined {
-		const viewer = this.#viewers.get(viewerId);
-		return viewer === undefined ? undefined : viewerState(viewer);
+		return this.#viewerOwner.state(viewerId);
 	}
 
 	/** Every registered surface currently displaying one row (copied facts). */
 	sessionViewers(sessionId: string): SessionViewerState[] {
-		const states: SessionViewerState[] = [];
-		for (const viewer of this.#viewers.values()) {
-			if (viewer.sessionId === sessionId) states.push(viewerState(viewer));
-		}
-		return states;
+		return this.#viewerOwner.sessionStates(sessionId);
 	}
 
 	/**
@@ -6379,54 +6056,12 @@ export class InstanceManager {
 	 * ever resized, and no viewer gets exclusive control of anything.
 	 */
 	updateViewer(viewerId: string, update: SessionViewerUpdate = {}): SessionViewerUpdateResult {
-		if (this.#disposed) {
-			return { applied: false, reason: "disposed" };
-		}
-		const viewer = this.#viewers.get(viewerId);
-		if (viewer === undefined) {
-			return { applied: false, reason: "unknown-viewer" };
-		}
-		if (update.expectedRevision !== undefined && update.expectedRevision !== viewer.revision) {
-			return { applied: false, reason: "stale" };
-		}
-		const target = update.sessionId === null ? undefined : update.sessionId ?? viewer.sessionId;
-		const cols = update.cols === undefined ? viewer.cols : update.cols;
-		const rows = update.rows === undefined ? viewer.rows : update.rows;
-		if ((cols === undefined) !== (rows === undefined)) {
-			return { applied: false, reason: "invalid-geometry" };
-		}
-		if (cols !== undefined) {
-			try {
-				validateDimension(cols, "cols");
-				validateDimension(rows as number, "rows");
-			} catch {
-				return { applied: false, reason: "invalid-geometry" };
-			}
-		}
-		if (target !== undefined && !isViewableRow(this.#records.get(target))) {
-			// An unknown, exited, or errored row is never a content target, so a
-			// late completion cannot resurrect a finished view or hold geometry for it.
-			return { applied: false, reason: "unknown-session" };
-		}
-		const previous = viewer.sessionId;
-		viewer.sessionId = target;
-		viewer.cols = cols;
-		viewer.rows = rows;
-		viewer.revision += 1;
-		if (previous !== undefined) this.#recomputeViewerGeometry(previous);
-		if (target !== undefined && target !== previous) this.#recomputeViewerGeometry(target);
-		return { applied: true, state: viewerState(viewer) };
+		return this.#viewerOwner.update(viewerId, update);
 	}
 
 	/** Retire one surface. Its previous session keeps its last size for any viewer left. */
 	closeViewer(viewerId: string): boolean {
-		const viewer = this.#viewers.get(viewerId);
-		if (viewer === undefined) {
-			return false;
-		}
-		this.#viewers.delete(viewerId);
-		if (viewer.sessionId !== undefined) this.#recomputeViewerGeometry(viewer.sessionId);
-		return true;
+		return this.#viewerOwner.close(viewerId);
 	}
 
 	/**
@@ -6552,129 +6187,12 @@ export class InstanceManager {
 	 * exact registration this row holds. Every unresolvable case is a truthful
 	 * refusal reason; nothing here mutates a row, a viewer, a surface, or a queue.
 	 */
-	#viewerInputScope(viewerId: string):
-		| { readonly ok: true; readonly viewer: ManagedViewer; readonly record: ManagedInstance; readonly source: NativeViewerAnyInputSource }
-		| { readonly ok: false; readonly reason: NativeViewerInputRefusal } {
-		if (this.#disposed || this.#stopping) {
-			return { ok: false, reason: "disposed" };
-		}
-		const viewer = this.#viewers.get(viewerId);
-		if (viewer === undefined) {
-			return { ok: false, reason: "unknown-viewer" };
-		}
-		// The row is read first only to learn whether this is a hosted provider row:
-		// a hosted child has no copy producer, so requiring a copy destination of it
-		// would be a rule about a thing that cannot exist. For every Pi row the
-		// verifiable-scope requirement below is exactly what it always was.
-		const rowId = viewer.sessionId;
-		const record = rowId === undefined ? undefined : this.#records.get(rowId);
-		const hostedCli = record !== undefined && isNativeCliBackend(record.backend);
-		if (viewer.hostRunId === undefined || (!hostedCli && viewer.nativeClipboardSink === undefined)) {
-			// Without this host's own run identity (and, for a Pi row, its own copy
-			// destination) there is no verifiable scope at all.
-			return { ok: false, reason: "no-input-source" };
-		}
-		if (rowId === undefined) {
-			return { ok: false, reason: "row-unavailable" };
-		}
-		if (record === undefined) {
-			return { ok: false, reason: "row-unavailable" };
-		}
-		if (hostedCli) {
-			// A hosted provider child has no Pi registration, no bootstrap, no input
-			// framing, and no copy producer, so every registration-based check below is
-			// meaningless for it. Its scope is proven against this manager's own
-			// ownership of the live PTY and the private key of that process incarnation.
-			return this.#nativeCliViewerScope(viewer, record);
-		}
-		const registration = record.registration;
-		if (registration === undefined || record.registrationReleased) {
-			return { ok: false, reason: "row-unavailable" };
-		}
-		if (record.pty === undefined || record.ptyExited || record.lifecycle !== "alive" || record.stopAdmissionClosed) {
-			return { ok: false, reason: "row-unavailable" };
-		}
-		if (record.nativeSession === null) {
-			// The ONLY tuple-less source: this exact live, unreleased registration is
-			// still in its sticky startup phase (before its first accepted status) and
-			// the manager has never observed a conversation for this row. A missing,
-			// cleared, or lost tuple is never reinterpreted as startup.
-			if (!record.startupInputOpen
-				|| record.knownNativeSessionId !== undefined
-				|| record.lastNativeSession !== undefined) {
-				return { ok: false, reason: "unknown-native-tuple" };
-			}
-			const startup = this.#viewerStartupInputSource(viewer, record, registration);
-			if (startup === undefined) {
-				return { ok: false, reason: "no-input-source" };
-			}
-			return { ok: true, viewer, record, source: startup };
-		}
-		const source = this.#viewerInputSource(viewer, record, registration);
-		if (source === undefined) {
-			// The current facts could not be described at all (for example a viewer
-			// identity outside the bounded scope shape): no scope, no input.
-			return { ok: false, reason: "no-input-source" };
-		}
-		return { ok: true, viewer, record, source };
-	}
-
-	/**
-	 * Resolve one viewer's current input scope on a hosted provider CLI row and mint
-	 * its `nvcli1` scope token (issue 277 native remote-input slice).
-	 *
-	 * A source exists only while every one of these is true of THIS record: the row's
-	 * own recorded backend is a native CLI backend (never inferred from output or
-	 * from a missing Pi tuple), the manager still holds its live, unexited PTY, the
-	 * row has a surface whose modes can be read, the row is running and not inside a
-	 * stop, the viewer has this host's run identity, and this incarnation's private
-	 * scope key exists. A replacement child, an exit, a stop, a removed row, or a
-	 * retired viewer yields no source. Nothing here writes, resizes, queues, spawns,
-	 * or changes any state, and the returned token describes these facts instead of
-	 * granting anything.
-	 */
-	#nativeCliViewerScope(
-		viewer: ManagedViewer,
-		record: ManagedInstance,
-	):
-		| { readonly ok: true; readonly viewer: ManagedViewer; readonly record: ManagedInstance; readonly source: NativeViewerNativeCliInputSource }
-		| { readonly ok: false; readonly reason: NativeViewerInputRefusal } {
-		if (this.#disposed || this.#stopping) {
-			return { ok: false, reason: "disposed" };
-		}
-		if (record.pty === undefined || record.ptyExited || record.lifecycle !== "alive"
-			|| record.stopAdmissionClosed || record.surface === undefined) {
-			return { ok: false, reason: "row-unavailable" };
-		}
-		const incarnation = record.nativeCliIncarnation;
-		if (incarnation === undefined) {
-			// No private key for the current process incarnation means no describable
-			// scope: this is a refusal, never a source with a placeholder identity.
-			return { ok: false, reason: "row-unavailable" };
-		}
-		const facts = this.#viewerNativeCliScopeFacts(viewer, record);
-		if (facts === undefined) {
-			return { ok: false, reason: "no-input-source" };
-		}
-		const sourceToken = mintNativeViewerNativeCliScopeToken(incarnation, facts);
-		if (sourceToken === undefined) {
-			return { ok: false, reason: "no-input-source" };
-		}
-		const source: NativeViewerNativeCliInputSource = Object.freeze({
-			hostRunId: facts.hostRunId,
-			viewerId: facts.viewerId,
-			viewerRevision: facts.viewerRevision,
-			rowId: facts.rowId,
-			phase: NATIVE_CLI_INPUT_PHASE,
-			backend: facts.backend,
-			geometry: Object.freeze({
-				cols: facts.cols,
-				rows: facts.rows,
-				revision: facts.geometryRevision,
-			}),
-			sourceToken,
+	#viewerInputScope(viewerId: string): ViewerInputScopeResult<ManagedInstance> {
+		return this.#viewerOwner.resolveInput(viewerId, {
+			getRow: (sessionId) => this.#records.get(sessionId),
+			isDisposed: () => this.#disposed,
+			isStopping: () => this.#stopping,
 		});
-		return { ok: true, viewer, record, source };
 	}
 
 	/**
@@ -6690,21 +6208,7 @@ export class InstanceManager {
 		viewer: ManagedViewer,
 		record: ManagedInstance,
 	): NativeViewerNativeCliScopeFacts | undefined {
-		const hostRunId = viewer.hostRunId;
-		const backend = record.backend;
-		if (hostRunId === undefined || !isNativeCliBackend(backend)) {
-			return undefined;
-		}
-		return Object.freeze({
-			hostRunId,
-			viewerId: viewer.id,
-			viewerRevision: viewer.revision,
-			rowId: record.id,
-			backend,
-			cols: record.cols,
-			rows: record.rows,
-			geometryRevision: record.geometryRevision,
-		});
+		return this.#viewerOwner.nativeCliScopeFacts(viewer, record);
 	}
 
 	/**
@@ -13806,48 +13310,13 @@ async #ensureNativeReviewDirectoryAsync(
 	 */
 	#forwardNativeCliViewerCopy(
 		record: ManagedInstance,
-		controller: {
-			readonly kind: "viewer";
-			readonly viewerId: string;
-			readonly sourceToken: string;
-			readonly ordinal: number;
-		},
+		controller: HostCopyViewerController,
 		event: NativeCliClipboardEvent,
 	): boolean {
-		const viewer = this.#viewers.get(controller.viewerId);
-		if (viewer === undefined || viewer.sessionId !== record.id) {
-			return false;
-		}
-		const sink = viewer.nativeClipboardSink;
-		if (sink === undefined) {
-			return false;
-		}
-		const incarnation = record.nativeCliIncarnation;
-		const facts = this.#viewerNativeCliScopeFacts(viewer, record);
-		if (incarnation === undefined || facts === undefined
-			|| !verifyNativeViewerNativeCliScopeToken(incarnation, controller.sourceToken, facts)) {
-			return false;
-		}
-		const receipt: NativeViewerNativeCliClipboardReceipt = Object.freeze({
-			source: Object.freeze({
-				hostRunId: facts.hostRunId,
-				viewerId: facts.viewerId,
-				viewerRevision: facts.viewerRevision,
-				rowId: facts.rowId,
-				phase: NATIVE_CLI_INPUT_PHASE,
-				backend: facts.backend,
-				geometry: Object.freeze({
-					cols: facts.cols,
-					rows: facts.rows,
-					revision: facts.geometryRevision,
-				}),
-				sourceToken: controller.sourceToken,
-			}),
-			event,
-			dispatchId: controller.ordinal,
-		});
+		const recipient = this.#viewerOwner.nativeCliClipboardRecipient(controller, record, event);
+		if (recipient === undefined) return false;
 		try {
-			sink(receipt);
+			recipient.sink(recipient.receipt);
 		} catch {
 			// A viewer's own refusal cannot break a row or escape into the parser.
 		}
@@ -13864,104 +13333,7 @@ async #ensureNativeReviewDirectoryAsync(
 		record: ManagedInstance,
 		registration: InstanceStatusRegistration,
 	): NativeViewerScopeFacts | undefined {
-		const hostRunId = viewer.hostRunId;
-		const native = record.nativeSession;
-		if (hostRunId === undefined || viewer.nativeClipboardSink === undefined || native === null) {
-			return undefined;
-		}
-		return Object.freeze({
-			hostRunId,
-			viewerId: viewer.id,
-			viewerRevision: viewer.revision,
-			rowId: record.id,
-			registrationIdentity: registration.bootstrap.instanceId,
-			registrationGeneration: registration.bootstrap.generation,
-			nativeSessionId: native.sessionId,
-			nativeSessionEpoch: native.epoch,
-			cols: record.cols,
-			rows: record.rows,
-			geometryRevision: record.geometryRevision,
-		});
-	}
-
-	/**
-	 * Mint one viewer's current input source with its scope token, or undefined when
-	 * the current facts cannot be described. The token is derived from this
-	 * registration's own existing bootstrap key — no new secret, no new state.
-	 */
-	#viewerInputSource(
-		viewer: ManagedViewer,
-		record: ManagedInstance,
-		registration: InstanceStatusRegistration,
-	): NativeViewerInputSource | undefined {
-		const facts = this.#viewerScopeFacts(viewer, record, registration);
-		if (facts === undefined) {
-			return undefined;
-		}
-		const sourceToken = mintNativeViewerScopeToken(registration.bootstrap, facts);
-		if (sourceToken === undefined) {
-			return undefined;
-		}
-		return this.#viewerInputSourceFromFacts(facts, sourceToken);
-	}
-
-	/** Owned, frozen description of already-verified scope facts. */
-	#viewerInputSourceFromFacts(facts: NativeViewerScopeFacts, sourceToken: string): NativeViewerInputSource {
-		return Object.freeze({
-			hostRunId: facts.hostRunId,
-			viewerId: facts.viewerId,
-			viewerRevision: facts.viewerRevision,
-			rowId: facts.rowId,
-			nativeSession: Object.freeze({
-				sessionId: facts.nativeSessionId,
-				epoch: facts.nativeSessionEpoch,
-			}),
-			geometry: Object.freeze({
-				cols: facts.cols,
-				rows: facts.rows,
-				revision: facts.geometryRevision,
-			}),
-			registrationIdentity: facts.registrationIdentity,
-			registrationGeneration: facts.registrationGeneration,
-			sourceToken,
-		});
-	}
-
-	/**
-	 * Mint one viewer's current STARTUP input source, or undefined when the facts
-	 * cannot be described. Its token is minted in the separate `nvst1` startup
-	 * domain from this registration's own existing bootstrap key and commits to the
-	 * same run, viewer and revision, row, registration and generation, and canonical
-	 * geometry and revision — with no conversation field at all.
-	 */
-	#viewerStartupInputSource(
-		viewer: ManagedViewer,
-		record: ManagedInstance,
-		registration: InstanceStatusRegistration,
-	): NativeViewerStartupInputSource | undefined {
-		const facts = this.#viewerStartupScopeFacts(viewer, record, registration);
-		if (facts === undefined) {
-			return undefined;
-		}
-		const sourceToken = mintNativeViewerStartupScopeToken(registration.bootstrap, facts);
-		if (sourceToken === undefined) {
-			return undefined;
-		}
-		return Object.freeze({
-			hostRunId: facts.hostRunId,
-			viewerId: facts.viewerId,
-			viewerRevision: facts.viewerRevision,
-			rowId: facts.rowId,
-			phase: "startup" as const,
-			geometry: Object.freeze({
-				cols: facts.cols,
-				rows: facts.rows,
-				revision: facts.geometryRevision,
-			}),
-			registrationIdentity: facts.registrationIdentity,
-			registrationGeneration: facts.registrationGeneration,
-			sourceToken,
-		});
+		return this.#viewerOwner.scopeFacts(viewer, record, registration);
 	}
 
 	/**
@@ -13975,21 +13347,7 @@ async #ensureNativeReviewDirectoryAsync(
 		record: ManagedInstance,
 		registration: InstanceStatusRegistration,
 	): NativeViewerStartupScopeFacts | undefined {
-		const hostRunId = viewer.hostRunId;
-		if (hostRunId === undefined || viewer.nativeClipboardSink === undefined) {
-			return undefined;
-		}
-		return Object.freeze({
-			hostRunId,
-			viewerId: viewer.id,
-			viewerRevision: viewer.revision,
-			rowId: record.id,
-			registrationIdentity: registration.bootstrap.instanceId,
-			registrationGeneration: registration.bootstrap.generation,
-			cols: record.cols,
-			rows: record.rows,
-			geometryRevision: record.geometryRevision,
-		});
+		return this.#viewerOwner.startupScopeFacts(viewer, record, registration);
 	}
 
 	/**
@@ -14010,22 +13368,10 @@ async #ensureNativeReviewDirectoryAsync(
 	 */
 	#recomputeViewerGeometry(sessionId: string): void {
 		const record = this.#records.get(sessionId);
-		if (!isViewableRow(record)) {
-			return;
-		}
-		let cols: number | undefined;
-		let rows: number | undefined;
-		for (const viewer of this.#viewers.values()) {
-			if (viewer.sessionId !== sessionId || viewer.cols === undefined || viewer.rows === undefined) {
-				continue;
-			}
-			if (cols === undefined || viewer.cols < cols) cols = viewer.cols;
-			if (rows === undefined || viewer.rows < rows) rows = viewer.rows;
-		}
-		if (cols === undefined || rows === undefined) {
-			return;
-		}
-		this.#applyGeometry(record as ManagedInstance, cols, rows);
+		if (!isViewableRow(record)) return;
+		const geometry = this.#viewerOwner.geometry(sessionId);
+		if (geometry === undefined) return;
+		this.#applyGeometry(record as ManagedInstance, geometry.cols, geometry.rows);
 	}
 
 	/**
@@ -14065,11 +13411,7 @@ async #ensureNativeReviewDirectoryAsync(
 	 * viewer ids are never reused, so nothing can resurrect the finished view.
 	 */
 	#retireViewerTargets(sessionId: string): void {
-		for (const viewer of this.#viewers.values()) {
-			if (viewer.sessionId !== sessionId) continue;
-			viewer.sessionId = undefined;
-			viewer.revision += 1;
-		}
+		this.#viewerOwner.retireTargets(sessionId);
 	}
 
 	/** True when the manager still owns at least one child handle not known exited. */
@@ -14163,7 +13505,7 @@ async #ensureNativeReviewDirectoryAsync(
 		this.#disposed = true;
 		this.#releaseNativeMcpLaneActivity();
 		// No surface survives this host's manager: every viewer fact is dropped.
-		this.#viewers.clear();
+		this.#viewerOwner.clear();
 		for (const record of this.#records.values()) {
 			// Every OPTIONAL native status source this host armed is retired here, live
 			// child or not: no observer, registration, or capture outlives the manager that
@@ -16271,26 +15613,11 @@ async #ensureNativeReviewDirectoryAsync(
 		controller: HostCopyViewerController,
 		event: NativeClipboardEvent,
 	): boolean {
-		if (!this.#clipboardEventLive(record, registration, event)) {
-			return false;
-		}
-		const viewer = this.#viewers.get(controller.viewerId);
-		const sink = viewer?.nativeClipboardSink;
-		if (viewer === undefined || sink === undefined || viewer.sessionId !== record.id) {
-			return false;
-		}
-		const facts = this.#viewerScopeFacts(viewer, record, registration);
-		if (facts === undefined
-			|| !verifyNativeViewerScopeToken(registration.bootstrap, controller.sourceToken, facts)) {
-			return false;
-		}
-		const delivered: NativeViewerClipboardReceipt = Object.freeze({
-			source: this.#viewerInputSourceFromFacts(facts, controller.sourceToken),
-			event,
-			dispatchId: controller.ordinal,
-		});
+		if (!this.#clipboardEventLive(record, registration, event)) return false;
+		const recipient = this.#viewerOwner.piClipboardRecipient(controller, record, registration, event);
+		if (recipient === undefined) return false;
 		try {
-			sink(delivered);
+			recipient.sink(recipient.receipt);
 		} catch {
 			// A viewer's own refusal cannot break a row or escape into the parser.
 		}

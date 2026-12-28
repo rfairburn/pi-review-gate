@@ -9,7 +9,7 @@ const execFileAsync = promisify(execFile);
 
 /** Reset a worktree HEAD to a specific commit. */
 async function gitResetHard(worktreeRoot: string, commitSha: string): Promise<void> {
-  await execFileAsync(
+  await settleWritingChild(execFileAsync(
     "git",
     ["reset", "--hard", commitSha],
     {
@@ -17,7 +17,7 @@ async function gitResetHard(worktreeRoot: string, commitSha: string): Promise<vo
       env: { ...process.env, ...GIT_ENV },
       timeout: 30_000,
     },
-  );
+  ));
 }
 import {
   rewriteTaskPaths,
@@ -90,7 +90,7 @@ import { atomicWriteExclusive } from "./durable-write";
 import { persistObservedToolEvidence, restoreObservedToolEvidence } from "./observed-evidence";
 import { normalizeWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import type { SubtaskProgressUpdate } from "./types";
-import { createWorkspaceSnapshot, type WorkspaceSnapshot } from "../capture";
+import { createWorkspaceSnapshot, settleReadOnlyChild, settleWritingChild, type WorkspaceSnapshot } from "../capture";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import {
@@ -1022,7 +1022,7 @@ function executionMetadata(result: WaveWorkerResult): Pick<
  *
  * The cycle alias and checkpoint are verified again after the failure. Any
  * suspect identity is the ordinary blocking identity failure, never this
- * handled outcome.
+ * handled outcome. A Git child that may still be live is thrown to the caller.
  */
 async function settleReviewEvidenceUnavailable(input: {
   error: IsolatedReviewEvidenceUnavailable;
@@ -1046,11 +1046,12 @@ async function settleReviewEvidenceUnavailable(input: {
     if (!checkpoint?.verified || checkpoint.commitSha !== candidate.commitSha || checkpoint.treeSha !== candidate.treeSha) {
       throw new Error("Recovery checkpoint does not record the verified candidate.");
     }
-    const pinned = (await execFileAsync("git", ["rev-parse", "--verify", checkpoint.ref], {
+    const pinned = (await settleReadOnlyChild(execFileAsync("git", ["rev-parse", "--verify", checkpoint.ref], {
       cwd: capture.repositoryPath, env: { ...process.env, ...GIT_ENV }, timeout: 30_000,
-    })).stdout.trim();
+    }))).stdout.trim();
     if (pinned !== candidate.commitSha) throw new Error(`Recovery checkpoint ${checkpoint.ref} does not pin the verified candidate.`);
   } catch (error) {
+    if (isCleanupUnconfirmed(error)) throw error;
     return {
       status: "review_error",
       taskId,
@@ -1677,15 +1678,20 @@ async function runLifecycle(
         config,
         reviewSignal,
       );
-    } catch (error) {
-      if (error instanceof IsolatedReviewEvidenceUnavailable) {
-        evidenceStop = !reviewSignal.aborted
-          ? { staged: await settleReviewEvidenceUnavailable({
-            error, capture, taskId, title: task.title, reviewAliasRef, candidate: currentCandidate,
-            checkpoint: currentResult.checkpoint, adapter: currentResult.adapter, model: currentResult.model,
-            reviewCycles, artifactDir: resolvedArtifactDir,
-          }) }
-          : {};
+    } catch (thrown) {
+      let error: unknown = thrown;
+      if (thrown instanceof IsolatedReviewEvidenceUnavailable) {
+        try {
+          evidenceStop = !reviewSignal.aborted
+            ? { staged: await settleReviewEvidenceUnavailable({
+              error: thrown, capture, taskId, title: task.title, reviewAliasRef, candidate: currentCandidate,
+              checkpoint: currentResult.checkpoint, adapter: currentResult.adapter, model: currentResult.model,
+              reviewCycles, artifactDir: resolvedArtifactDir,
+            }) }
+            : {};
+        } catch (settleError) {
+          error = settleError;
+        }
       }
       // Only the review signal's own cancellation reason settles as cancelled;
       // unrelated identity/infrastructure errors still fail closed below.
@@ -1870,10 +1876,11 @@ async function runLifecycle(
         adapter: currentResult.adapter,
         model: currentResult.model,
         error: error instanceof Error ? error.message : "review cycle identity verification failed",
+        ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
         reviewCycles,
         artifactDir: resolvedArtifactDir,
       };
-      await writeResult(resolvedArtifactDir, result);
+      await writeFailedResult(resolvedArtifactDir, result, error, "reviewing");
       return result;
     }
 
@@ -2350,10 +2357,11 @@ async function runLifecycle(
           adapter: confirmResult.adapter,
           model: confirmResult.model,
           error: error instanceof Error ? error.message : "pass cycle identity verification failed",
+          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
           reviewCycles,
           artifactDir: resolvedArtifactDir,
         };
-        await writeResult(resolvedArtifactDir, result);
+        await writeFailedResult(resolvedArtifactDir, result, error, "finalizing");
         return result;
       }
       // A tool verdict is never promoted to exact-snapshot approval of a
@@ -2366,9 +2374,9 @@ async function runLifecycle(
           commitSha: acceptedCandidate.commitSha, treeSha: acceptedCandidate.treeSha,
           baseCommit: capture.baseCommit, lineage: waveLineageOf(capture), taskId,
         });
-        const durableSha = (await execFileAsync("git", ["rev-parse", "--verify", acceptedCandidate.candidateRef], {
+        const durableSha = (await settleReadOnlyChild(execFileAsync("git", ["rev-parse", "--verify", acceptedCandidate.candidateRef], {
           cwd: capture.repositoryPath, env: { ...process.env, ...GIT_ENV }, timeout: 30_000,
-        })).stdout.trim();
+        }))).stdout.trim();
         if (durableSha !== acceptedCandidate.commitSha) throw new Error("Confirmation candidate durable ref identity mismatch.");
         signal?.throwIfAborted();
         await gitResetHard(worktree.worktreeRoot, acceptedCandidate.commitSha);

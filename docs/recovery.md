@@ -411,12 +411,25 @@ continuation is refused. The message names the folder and a marker file,
 `worktree-git-running.txt`, in the task's artifact directory. Once no Git process
 uses the folder, delete that file and continue again.
 
-A subtask also waits up to 60 seconds for a Git process it had to stop while
-creating a commit or converting line endings for a landing. If that process may
-still be running, the subtask fails with `cleanup_unconfirmed` and nothing is
-retried. A worktree that Git may still be using is kept. So is the temporary
-line-ending folder, if one was created, and the message names it; delete it once
-no Git process uses it.
+Subtasks and review checkpoints also wait up to 60 seconds for any Git process
+they had to stop, for example because it ran too long. If that process may still
+be running, the step fails with `cleanup_unconfirmed` and nothing is retried. A
+worktree that Git may still be using is kept. So is a temporary folder it may
+still be using, and the message names it; delete it once no Git process uses it.
+These folders hold line-ending conversions, salvage indexes
+(`pi-review-salvage-*`), index checks (`pi-review-gate-index-*`) and ignore
+matching (`pi-review-gate-ignore-*`).
+
+Two steps report it differently:
+
+- `SubtasksInspect` still answers. Its note on changed files names the process
+  instead of listing the edits in the worktree.
+- One check that Git is really gone, made just before a review commits its
+  result, cannot stop waiting. It kills Git after 10 seconds, but the application
+  is blocked until Git exits.
+
+A salvage stops each of its Git commands after 10 minutes, and a conflict merge
+stops after 5 minutes.
 
 After any `cleanup_unconfirmed` result, the locks the subtask held are still
 released, and other subtasks can start. That result alone does not stop the

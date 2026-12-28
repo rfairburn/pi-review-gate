@@ -4,6 +4,7 @@ import { constants } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, open, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { settleReadOnlyChild } from "../capture";
 import type { WaveCaptureResult } from "./wave-repository";
 import type { LandingPath, LandingPlan } from "./wave-landing";
 import type { EolCheckoutInput, EolCheckoutResult } from "./landing-eol-batch";
@@ -14,6 +15,8 @@ import {
 const execFileAsync = promisify(execFile);
 const MAX_CONFLICT_BYTES = 32 * 1024 * 1024;
 const MAX_MERGED_BYTES = MAX_CONFLICT_BYTES * 4;
+/** Longer than other Git calls: one merge can diff three files of the largest size. */
+const MERGE_FILE_TIMEOUT_MS = 5 * 60_000;
 const NEWLINE = Buffer.from("\n", "utf8");
 const EMPTY = Buffer.alloc(0);
 
@@ -555,13 +558,13 @@ async function prepareConflictPath(
   let merged: Buffer;
   let hasConflicts = false;
   try {
-    const output = await execFileAsync("git", [
+    const output = await settleReadOnlyChild(execFileAsync("git", [
       "merge-file", "-p", "--diff3",
       "-L", "current workspace",
       "-L", "subtask base",
       "-L", label,
       currentPath, basePath, resultPath,
-    ], { encoding: "buffer", maxBuffer: MAX_MERGED_BYTES });
+    ], { encoding: "buffer", maxBuffer: MAX_MERGED_BYTES, timeout: MERGE_FILE_TIMEOUT_MS }));
     merged = output.stdout;
   } catch (error) {
     const candidate = error as Error & { code?: number | string; stdout?: Buffer; killed?: boolean; signal?: string | null };

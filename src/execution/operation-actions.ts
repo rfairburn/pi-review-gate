@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolvedExecutorPool, type ReviewGateConfig } from "../config";
-import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed, unlessUnconfirmed } from "../checkpoint/errors";
 import { landingSaveWarning } from "./landing-bookkeeping";
 import { atomicWrite } from "./durable-write";
 import { createEvidenceState, captureObservedToolPathAfterStates, recordReviewEvidenceNote } from "../evidence";
@@ -51,7 +51,7 @@ import type { WaveManifest, WaveManifestTask, WaveTaskResult } from "./wave-cont
 import { ExecutorPoolScheduler, type ExecutorPoolLease } from "./executor-pool";
 import { acquireWaveOwner, heartbeatWaveOwner, inspectWaveOwner, releaseWaveOwner } from "./wave-owner";
 import type { ContinuationProgressUpdate, ExecutorLiveControl } from "./types";
-import { settleWritingChild } from "../capture";
+import { settleReadOnlyChild, settleWritingChild } from "../capture";
 import { sourceMutationCoordinator } from "./source-mutation-lease";
 import { computeRetryDelay, waitForRetry } from "./retry-delay";
 
@@ -106,6 +106,8 @@ export interface OperationInspection {
   checkpointVerification: {
     status: "verified" | "missing" | "invalid";
     error?: string;
+    /** The check left a Git child that may still be live, so it says nothing about the checkpoint. */
+    cleanupUnconfirmed?: true;
   };
   steerable: false;
   safeActions: Array<"continue" | "inspect">;
@@ -140,12 +142,18 @@ export async function inspectOperation(bundle: ReattachmentBundle, liveGit?: str
   const legacyTerminalWave = !waveOwnership.lease && ["completed", "aborted"].includes(manifest.phase);
   const waveProcessAlive = waveOwnership.processAlive && !legacyTerminalWave;
   const activeState = ["running", "compacting", "retrying"].includes(record.state);
-  const checkpointVerification = liveGit ? { status: "invalid" as const, error: liveGit } : record.checkpoint
+  const checkpointVerification: OperationInspection["checkpointVerification"] = liveGit
+    ? { status: "invalid", error: liveGit, cleanupUnconfirmed: true }
+    : record.checkpoint
     ? await verifyRecoveryCheckpoint(waveRoot, record).then(
         () => ({ status: "verified" as const }),
-        (error) => ({ status: "invalid" as const, error: error instanceof Error ? error.message : String(error) }),
+        (error) => ({
+          status: "invalid" as const,
+          error: error instanceof Error ? error.message : String(error),
+          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
+        }),
       )
-    : { status: "missing" as const };
+    : { status: "missing" };
   const canReconcileAbandonedWriter = activeState
     && Boolean(record.owner)
     && (ownership.status === "dead" || ownership.status === "released");
@@ -239,6 +247,14 @@ export async function inspectOperation(bundle: ReattachmentBundle, liveGit?: str
           : stateRefusal ?? `Operation state ${record.state} does not currently permit an automatic continuation.` }] : []),
     ],
   };
+}
+
+/** Inspect for a caller that goes on to use Git: it stops at a child that may still be live. */
+export async function inspectOperationForGit(bundle: ReattachmentBundle): Promise<OperationInspection> {
+  const inspection = await inspectOperation(bundle);
+  const { cleanupUnconfirmed, error } = inspection.checkpointVerification;
+  if (cleanupUnconfirmed) throw new GitCheckpointError(error!, "cleanup_unconfirmed");
+  return inspection;
 }
 
 export async function reattachmentBundlesForWave(inputWaveRoot: string): Promise<ReattachmentBundle[]> {
@@ -506,6 +522,8 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   try {
     await verifyRecoveryCheckpoint(waveRoot, record, capture);
   } catch (error) {
+    // An unfinished check does not make the checkpoint unverifiable.
+    if (isCleanupUnconfirmed(error)) throw error;
     const message = error instanceof Error ? error.message : String(error);
     record.state = "failed_critical";
     record.incidents.push(createIncident({
@@ -1250,19 +1268,19 @@ export async function verifyInPlaceContinuation(input: {
   if (cwdRelative === undefined || isAbsolute(cwdRelative) || cwdRelative === ".." || cwdRelative.startsWith(`..${sep}`)) {
     throw new Error(`${IN_PLACE_REFUSED} the recorded effective directory ${record.effectiveCwd} is missing or outside the retained worktree.`);
   }
-  const topLevel = await gitRead(["rev-parse", "--show-toplevel"], worktreeRoot).catch(() => "");
+  const topLevel = await gitRead(["rev-parse", "--show-toplevel"], worktreeRoot).catch(unlessUnconfirmed(""));
   if (!topLevel || await fs.realpath(resolve(worktreeRoot, topLevel)).catch(() => "") !== realWorktree) {
     throw new Error(`${IN_PLACE_REFUSED} ${worktreeRoot} is not a Git worktree top-level.`);
   }
-  const commonDir = await gitRead(["rev-parse", "--git-common-dir"], worktreeRoot).catch(() => "");
+  const commonDir = await gitRead(["rev-parse", "--git-common-dir"], worktreeRoot).catch(unlessUnconfirmed(""));
   if (!commonDir || await fs.realpath(resolve(worktreeRoot, commonDir)).catch(() => "") !== realRepository) {
     throw new Error(`${IN_PLACE_REFUSED} ${worktreeRoot} does not belong to the wave's private repository ${capture.repositoryPath}.`);
   }
-  const attached = await gitRead(["symbolic-ref", "-q", "HEAD"], worktreeRoot).catch(() => "");
+  const attached = await gitRead(["symbolic-ref", "-q", "HEAD"], worktreeRoot).catch(unlessUnconfirmed(""));
   if (attached !== "") {
     throw new Error(`${IN_PLACE_REFUSED} the retained worktree HEAD is attached to ${attached}; managed worktrees must stay on a detached HEAD. The harness never checks out or detaches a HEAD for you.`);
   }
-  const headCommit = await gitRead(["rev-parse", "--verify", "HEAD^{commit}"], worktreeRoot).catch(() => "");
+  const headCommit = await gitRead(["rev-parse", "--verify", "HEAD^{commit}"], worktreeRoot).catch(unlessUnconfirmed(""));
   if (!headCommit) throw new Error(`${IN_PLACE_REFUSED} the retained worktree HEAD cannot be resolved.`);
   if (headCommit !== capture.baseCommit) {
     const captureLineage = waveLineageOf(capture);
@@ -1274,6 +1292,7 @@ export async function verifyInPlaceContinuation(input: {
         taskId: record.taskId,
       });
     } catch (error) {
+      if (isCleanupUnconfirmed(error)) throw error;
       throw new Error(`${IN_PLACE_REFUSED} the retained worktree HEAD ${headCommit} is neither the captured base ${capture.baseCommit} nor a verified candidate of this task: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
@@ -1285,6 +1304,7 @@ export async function verifyInPlaceContinuation(input: {
       await verifyRecoveryCheckpoint(waveRoot, record, capture);
       checkpointVerified = true;
     } catch (error) {
+      if (isCleanupUnconfirmed(error)) throw error;
       checkpointError = error instanceof Error ? error.message : String(error);
     }
   }
@@ -1339,7 +1359,7 @@ export type RestoreRecoveryRoute =
  */
 export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<RestoreRecoveryRoute | undefined> {
   try {
-    const inspection = await inspectOperation(bundle);
+    const inspection = await inspectOperationForGit(bundle);
     const { record } = inspection;
     if (inspection.live) return "live_writer";
     const verified = inspection.checkpointVerification.status === "verified";
@@ -1354,7 +1374,8 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
       let accepted: Awaited<ReturnType<typeof readVerifiedAcceptedResult>>;
       try {
         accepted = await readVerifiedAcceptedResult(inspection);
-      } catch {
+      } catch (error) {
+        if (isCleanupUnconfirmed(error)) throw error;
         // Both commands refuse inconsistent result identity.
         return "retained";
       }
@@ -1371,7 +1392,7 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
     if (newerThanLanded || !evidenceSaved) return "salvage";
     const capture = await readWaveCaptureRecord(inspection.bundle.waveRoot);
     return await verifyInPlaceContinuation({ waveRoot: inspection.bundle.waveRoot, record, capture, manifest: inspection.manifest })
-      .then(() => "in_place" as const, () => "salvage" as const);
+      .then(() => "in_place" as const, unlessUnconfirmed("salvage" as const));
   } catch {
     return undefined;
   }
@@ -1382,11 +1403,11 @@ async function gitRead(args: string[], cwd: string): Promise<string> {
 }
 
 async function gitReadRaw(args: string[], cwd: string): Promise<string> {
-  const { stdout } = await promisify(execFile)("git", args, {
+  const { stdout } = await settleReadOnlyChild(promisify(execFile)("git", args, {
     cwd,
     env: { ...process.env, ...GIT_ENV },
     timeout: 30_000,
-  });
+  }));
   return stdout;
 }
 
@@ -1451,13 +1472,13 @@ export async function reconcileAbandonedOperation(record: OperationRecord, waveR
       ref: record.checkpoint.ref,
     } : undefined,
   );
-  const changed = await promisify(execFile)("git", [
+  const changed = await settleReadOnlyChild(promisify(execFile)("git", [
     "diff", "--name-only", "-z", capture.baseCommit, candidate.commitSha,
   ], {
     cwd: capture.repositoryPath,
     env: { ...process.env, ...GIT_ENV },
     timeout: 30_000,
-  });
+  }));
   record.checkpoint = {
     checkpointId: `${record.operationId}:restart:${record.revision + 1}`,
     commitSha: candidate.commitSha,

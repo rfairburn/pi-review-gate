@@ -23,7 +23,7 @@
  * remains the only caller of its delegation methods for force-merge/mark-clean
  * transactions; wave lifecycle runners consume the same ledger instance.
  */
-import { GitCheckpointError, isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed, unlessUnconfirmed } from "../checkpoint/errors";
 import { lstat, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -377,7 +377,7 @@ export class ParentCheckpointLedger {
       // probe now: the workspace path and inode say nothing about whether `.git`
       // reappeared underneath the proof.
       if (provenAbsent.size > 0) {
-        const absence = await reviewCheckpointGitAbsence(sourceRoot).catch(() => undefined);
+        const absence = await reviewCheckpointGitAbsence(sourceRoot).catch(unlessUnconfirmed(undefined));
         if (signal?.aborted || absence?.kind !== "absent" || absence.root !== canonicalSource) {
           throw new Error("Parent checkpoint guard refused: Git absence no longer holds at the verified workspace.");
         }
@@ -691,13 +691,21 @@ export class ParentCheckpointLedger {
         if (!referenced.has(identity)) superseded.set(identity, { cwd: old.cwd, descriptor: old.descriptor });
       }
       for (const owner of superseded.values()) {
+        if (cleanup.unconfirmed && owner.descriptor.kind === "git") {
+          await this.reportParentCheckpointRetention(faultContext, "owner release was not attempted: a Git process may still be live");
+          continue;
+        }
         try {
           const released = await releaseReviewCheckpoint(owner.cwd, owner.descriptor, { scope: env.state().checkpointScope });
+          if (released.status !== "ok" && released.reason === "cleanup_unconfirmed") cleanup.unconfirmed = true;
           if (released.status !== "ok") await this.reportParentCheckpointRetention(faultContext, `owner release failed (${released.reason}): ${released.detail}`);
         } catch (error) {
           await this.reportParentCheckpointRetention(faultContext, `owner release failed (${messageOf(error)})`);
         }
       }
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) cleanup.unconfirmed = true;
+      throw error;
     } finally {
       deadline.dispose();
       // Failed or superseded compositions are not reachable from state. Only

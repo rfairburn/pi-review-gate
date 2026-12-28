@@ -1,3 +1,5 @@
+import { unlessUnconfirmed } from "../checkpoint/errors";
+
 /**
  * What one Git process says about a detached worker worktree. Every worker
  * launch and commit checks these facts, and each Git launch is slow on Windows.
@@ -21,7 +23,7 @@ export async function readDetachedWorktreeFacts(
 ): Promise<DetachedWorktreeFacts | undefined> {
   const out = await gitOut([
     "rev-parse", "--show-toplevel", "--git-common-dir", "HEAD", "--symbolic-full-name", "HEAD",
-  ]).catch(() => "");
+  ]).catch(unlessUnconfirmed(""));
   const [topLevel, commonDir, head, headName, ...rest] = out.split(/\r?\n/u);
   if (!topLevel || !commonDir || rest.length > 0 || headName !== "HEAD") return undefined;
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head ?? "")) return undefined;

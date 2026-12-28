@@ -62,7 +62,7 @@ import {
 import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import { inPlaceWorkerCanResume } from "./inplace/coordinator";
-import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, resolveLandingBase, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
+import { inspectOperation, inspectOperationForGit, readOperationTask, readVerifiedAcceptedResult, resolveLandingBase, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
 import { createReattachmentBundle, operationOwnershipStatus, operationRecordPath, readOperationRecord } from "./operation-record";
 import { resolveArtifactRoot } from "./evidence/sources";
@@ -149,7 +149,7 @@ import {
 } from "./subtask-notifications";
 import { notifyDispatchCards } from "./dispatch-cards";
 import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
-import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed } from "../checkpoint/errors";
 import { isWaveChildCloseUnconfirmedError, readWaveCaptureRecord, waveCaptureEntryRejectionOf } from "./wave-repository";
 import { MAX_CLEANUP_REFUSALS } from "./native-session-refs";
 import { executeWaveLanding, planWaveLanding } from "./wave-landing";
@@ -2763,6 +2763,7 @@ export class BackgroundExecutionController {
               || task.pendingContinuation !== undefined
               || recheckRecovery
               || (group.kind === "research" && task.researchResult?.bundle !== undefined));
+          let liveGit = false;
           if (needsWaveRecovery) {
             try {
               if (group.kind === "execute") {
@@ -2808,6 +2809,7 @@ export class BackgroundExecutionController {
               // keeps them required — and the session gets a bounded signal
               // instead of only an activity row.
               const reason = messageOf(error);
+              liveGit = isCleanupUnconfirmed(error);
               task.restoreRecoveryUnverified = true;
               evidence.taskRecoveryFailures.set(task.taskId, reason);
               try {
@@ -2895,7 +2897,8 @@ export class BackgroundExecutionController {
           // one notice. The group save below records that together with the pause.
           if (task.state === "paused_recoverable" && savedState !== "paused_recoverable") {
             task.restorePauseNotice = restorePauseNotice(group, task, {
-              route: gatedTaskIds.has(task.taskId) ? "conflict" : await this.restoredTaskRoute(group, task),
+              // Finding the next step would run Git again beside that child.
+              route: gatedTaskIds.has(task.taskId) ? "conflict" : liveGit ? undefined : await this.restoredTaskRoute(group, task),
               kind: savedState === "stopped_for_application_exit" || savedState === "queued" ? "stopped" : "lost",
               inPlaceContinuation: hasQueuedInPlaceContinuation(task),
               ...(task.restoreRecoveryUnverified === true
@@ -4210,7 +4213,7 @@ export class BackgroundExecutionController {
       // Inspect may already have backfilled the bundle after a retry crash.
       // If the wave itself is unavailable, leave the existing missing-wave
       // handling intact: we have no evidence policy to verify here.
-      const inspection = await inspectOperation(task.bundle).catch((error: NodeJS.ErrnoException) => {
+      const inspection = await inspectOperationForGit(task.bundle).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
         return undefined;
       });
@@ -4453,7 +4456,7 @@ export class BackgroundExecutionController {
       || (task.bundle && (bundle.operationId !== task.bundle.operationId || bundle.waveId !== task.bundle.waveId))) {
       throw new Error("Recovery bundle does not match the task's durable wave/operation ownership.");
     }
-    const inspection = await inspectOperation(bundle);
+    const inspection = await inspectOperationForGit(bundle);
     const capture = await readWaveCaptureRecord(ownedRoot);
     // #25: the first clause is the parent-session identity check (the group's
     // creation-time session directory); the second keeps the target-identity
@@ -4722,7 +4725,7 @@ export class BackgroundExecutionController {
       if (this.shuttingDown || this.detaching > 0) {
         throw new Error("Application shutdown or controller detach is in progress.");
       }
-      const inspection = await inspectOperation(bundle);
+      const inspection = await inspectOperationForGit(bundle);
       const route = restoring ? await restoreRecoveryRoute(bundle) : undefined;
       if (this.shuttingDown || this.detaching > 0 || this.detachEpoch !== adoptionEpoch) {
         throw new Error("Application shutdown or controller detach began while the execution bundle was being adopted.");
@@ -5546,6 +5549,13 @@ export class BackgroundExecutionController {
 
     const inspection = await inspectOperation(bundle);
     requireOriginalOwner();
+    if (inspection.checkpointVerification.cleanupUnconfirmed) {
+      // Not a failed check: salvaging instead would start more Git beside that child.
+      command.status = "failed";
+      command.error = inspection.checkpointVerification.error!;
+      await this.save(group);
+      throw new GitCheckpointError(command.error, "cleanup_unconfirmed");
+    }
     // Real source authority is preserved regardless of salvage: a live or
     // uncertain writer must be interrupted and acknowledged first, and an
     // incomplete landing rollback blocks further mutation.

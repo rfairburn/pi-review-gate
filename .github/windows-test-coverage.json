@@ -873,6 +873,16 @@
       "triage": "c",
       "reason": "The hung-Git acquisitions use POSIX wrappers and skip on win32. The scripted helper cases are platform-neutral and run in the Linux full suite."
     },
+    "tests/git-direct-settlement.test.ts": {
+      "triage": "a",
+      "reason": "Holds back the exit of killed real Git for Windows children started by review checkpoints, salvage, conflict merges and subtask checks, and requires every caller to report them, start no more Git and keep the folders such a child may hold open, which Windows would refuse to delete.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
+    },
     "tests/git-kill-settlement.test.ts": {
       "triage": "a",
       "reason": "Holds back the exit of killed real Git for Windows children and requires every caller to keep the files such a child may hold open, which Windows would refuse to delete.",

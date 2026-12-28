@@ -12,6 +12,8 @@ import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { settleReadOnlyChild } from "../../capture";
+import { isCleanupUnconfirmed } from "../../checkpoint/errors";
 import { redactSensitiveText } from "../../redaction";
 import type { ExecutorSelection } from "../../config";
 import type { OperationRecord } from "../operation-record";
@@ -83,13 +85,14 @@ async function worktreeConfinement(worktreeRoot: string, waveRoot: string | unde
  * candidate) and modified tracked files. The worktree's HEAD is the latest
  * checkpoint/candidate commit, or the captured base before the first one, so
  * modified tracked paths are the live edits not yet in a checkpoint (#766).
+ * A string names a Git child that may still be live.
  */
-async function listWorktreeStatus(worktreeRoot: string): Promise<{ untracked: string[]; modified: string[] } | undefined> {
+async function listWorktreeStatus(worktreeRoot: string): Promise<{ untracked: string[]; modified: string[] } | string | undefined> {
   try {
-    const { stdout } = await execFileAsync("git", ["-C", worktreeRoot, "status", "--porcelain=v1", "-z"], {
+    const { stdout } = await settleReadOnlyChild(execFileAsync("git", ["-C", worktreeRoot, "status", "--porcelain=v1", "-z"], {
       timeout: 5_000,
       maxBuffer: 4 * 1024 * 1024,
-    });
+    }));
     const untracked: string[] = [];
     const modified: string[] = [];
     const entries = stdout.split("\0");
@@ -103,7 +106,8 @@ async function listWorktreeStatus(worktreeRoot: string): Promise<{ untracked: st
       if (code.includes("R") || code.includes("C")) index += 1;
     }
     return { untracked: untracked.slice(0, MAX_PATHS), modified: modified.slice(0, MAX_PATHS) };
-  } catch {
+  } catch (error) {
+    if (isCleanupUnconfirmed(error)) return error.message;
     return undefined; // worktree gone or git unavailable: enumeration is optional
   }
 }
@@ -180,8 +184,12 @@ export async function buildSubtaskEvidenceContext(
     let live: { untracked: string[]; modified: string[] } | undefined;
     if (input.worktreeRoot) {
       const confinement = await worktreeConfinement(input.worktreeRoot, input.waveRoot);
-      if (confinement === "inside") live = await listWorktreeStatus(input.worktreeRoot);
-      else if (confinement === "outside") noteParts.push("Untracked enumeration skipped: the recorded worktree does not resolve inside the task's wave root.");
+      if (confinement === "inside") {
+        const status = await listWorktreeStatus(input.worktreeRoot);
+        // The rest of this read uses no Git, so it still answers.
+        if (typeof status === "string") noteParts.push(`Live worktree edits are not listed: ${status}.`);
+        else live = status;
+      } else if (confinement === "outside") noteParts.push("Untracked enumeration skipped: the recorded worktree does not resolve inside the task's wave root.");
     }
     context.changedFiles = {
       landingStatus,

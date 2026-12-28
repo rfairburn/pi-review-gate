@@ -174,6 +174,19 @@ export function isCleanupUnconfirmed(error: unknown): error is GitCheckpointErro
   return error instanceof GitCheckpointError && error.reason === "cleanup_unconfirmed";
 }
 
+/** For `.catch`: `value` answers an ordinary failure, but never a Git child that may still be live. */
+export function unlessUnconfirmed<T>(value: T): (error: unknown) => T {
+  return (error) => {
+    if (isCleanupUnconfirmed(error)) throw error;
+    return value;
+  };
+}
+
+/** The same outcome, naming a temporary folder kept because the child may still use it. */
+export function withKeptFolder(error: GitCheckpointError, folder: string): GitCheckpointError {
+  return new GitCheckpointError(`${error.message}; the temporary folder ${folder} was kept`, error.reason);
+}
+
 /**
  * `Promise.all` for operations that own Git children: every one settles before
  * a failure is reported, so none is left running behind it. A child that may

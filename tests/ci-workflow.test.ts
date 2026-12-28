@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { loadReleaseModule } from "./helpers/release-scripts";
 
 // Focused contract tests for .github/workflows/ci.yml. The workflow has no
 // YAML parser dependency available, so these tests pin the invariants that CI
@@ -1928,6 +1929,12 @@ function renderedCheckNames(): string[] {
 test("the nine ordinary CI check names stay byte-identical", () => {
   assert.deepEqual(renderedCheckNames().sort(), [...CI_CHECK_NAMES].sort(),
     "no required context may be renamed, added, or dropped by the release reuse");
+  // The release branch's CI proof matches live job names against its own list.
+  // Hold that shipped list to the workflow too, so the two cannot drift apart
+  // and leave every release waiting on a job that no longer exists.
+  const { CI_JOBS } = loadReleaseModule<{ CI_JOBS: string[] }>("branch-plan.cjs");
+  assert.deepEqual([...CI_JOBS].sort(), renderedCheckNames().sort(),
+    "the release CI proof must expect exactly the jobs the workflow emits");
   const callerName = sessionHostCallerBlock().match(/^    name: (.+)$/m);
   assert.ok(callerName, "the caller job must carry an explicit stable name");
   assert.equal(callerName![1], "Session host alpha matrix",

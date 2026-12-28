@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Writable } from "node:stream";
-import { ProcessTerminal, matchesKey } from "pi-session-host-tui";
+import { ProcessTerminal } from "pi-session-host-tui";
 import { CLONE_BRANCH_MAX_BYTES, CLONE_URL_MAX_BYTES, cloneFailureNotice, isWorkspaceClone, parseWorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
 
 import {
@@ -26,7 +26,7 @@ import {
   type SessionHostFrameDisposition,
   type SessionHostFrameWriter,
 } from "./frame-writer";
-import { createSessionHostTextField, type SessionHostFieldKeybindings } from "./field-editor";
+import { createSessionHostTextField, resolveSessionHostFieldBindings } from "./field-editor";
 import { createNativeSavedQueryInput, loadNativeFieldKeybindings, runNativeExternalEditor, withNativeFieldKeybindings } from "./form-support";
 import { openLocalReviewSettings, openLocalReviewSettingsForTarget, type LocalReviewSettingsDependencies, type LocalReviewSettingsInput } from "./review-settings";
 import { createOwnerReviewSettingsHandler } from "./remote-review-settings-owner";
@@ -1613,24 +1613,6 @@ const ROUTED_SPAWN_CREATE_WORKSPACE = true;
 function clampDimension(value: unknown, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.max(1, Math.min(1000, Math.floor(value)));
-}
-
-function nativeKeyHint(
-  manager: SessionHostFieldKeybindings,
-  action: string,
-  fallback: string,
-  excludedActions: readonly string[] = [],
-): string {
-  try {
-    const source = manager as SessionHostFieldKeybindings & { getKeys?: (keybinding: string) => string[] };
-    const keys = source.getKeys?.(action);
-    if (!Array.isArray(keys)) return fallback;
-    const excluded = new Set(excludedActions.flatMap((binding) => source.getKeys?.(binding) ?? []));
-    const effective = keys.filter((key) => !excluded.has(key));
-    return effective.length === 0 ? "unbound" : effective.join("/");
-  } catch {
-    return fallback;
-  }
 }
 
 /**
@@ -12050,33 +12032,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
             : createSessionHostTextField({ ...common, kind: "name" });
       return {
         field,
-        matchesCancel: (data: string) =>
-          !keybindings.manager.matches(data, "app.clear")
-          && !keybindings.manager.matches(data, "app.editor.external")
-          && keybindings.manager.matches(data, "app.interrupt"),
-        // Mirror the field's own effective submit resolution: the configured
-        // `tui.input.submit` binding when it is defined, otherwise Enter. The
-        // submission provenance fence uses this to consume the held key.
-        matchesSubmit: (data: string) => {
-          try {
-            const defined = typeof keybindings.manager.getDefinition === "function"
-              ? keybindings.manager.getDefinition("tui.input.submit") !== undefined
-              : true;
-            return defined
-              ? keybindings.manager.matches(data, "tui.input.submit")
-              : matchesKey(data, "enter");
-          } catch {
-            return matchesKey(data, "enter");
-          }
-        },
+        ...resolveSessionHostFieldBindings(keybindings.manager),
         ...(keybindings.notice ? { notice: keybindings.notice } : {}),
-        hints: {
-          submit: nativeKeyHint(keybindings.manager, "tui.input.submit", "enter", ["app.clear", "app.editor.external", "app.interrupt"]),
-          cancel: nativeKeyHint(keybindings.manager, "app.interrupt", "esc", ["app.clear", "app.editor.external"]),
-          complete: nativeKeyHint(keybindings.manager, "tui.input.tab", "tab", ["app.clear", "app.editor.external", "app.interrupt", "tui.input.submit"]),
-          clear: nativeKeyHint(keybindings.manager, "app.clear", "ctrl+c"),
-          externalEditor: nativeKeyHint(keybindings.manager, "app.editor.external", "ctrl+g", ["app.clear"]),
-        },
       };
     };
     // The shared editor starts on Local on every open. Remote options come only

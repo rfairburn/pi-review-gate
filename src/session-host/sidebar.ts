@@ -194,6 +194,7 @@ import {
 import { resolve } from "node:path";
 import {
 	createSessionHostTextField,
+	resolveSessionHostFieldBindings,
 	type SessionHostFieldOptions,
 	type SessionHostFieldRejection,
 	type SessionHostFieldRender,
@@ -3176,26 +3177,6 @@ const DEFAULT_FORM_HINTS = {
   externalEditor: "ctrl+g",
 };
 
-/** The same effective key hint rules used by Main's native field factory. */
-function loggingKeyHint(
-  manager: SidebarMenuKeybindings["manager"],
-  action: string,
-  fallback: string,
-  excludedActions: readonly string[] = [],
-): string {
-  try {
-    const source = manager as SidebarMenuKeybindings["manager"] & {
-      getKeys?: (keybinding: string) => readonly string[];
-    };
-    const keys = source.getKeys?.(action);
-    if (!Array.isArray(keys)) return fallback;
-    const excluded = new Set(excludedActions.flatMap((binding) => [...(source.getKeys?.(binding) ?? [])]));
-    const effective = keys.filter((key) => !excluded.has(key));
-    return effective.length === 0 ? "unbound" : effective.join("/");
-  } catch {
-    return fallback;
-  }
-}
 /**
  * Fixed, bounded notices for a remote New submission this side refuses BEFORE
  * anything is sent. They describe only what is known locally: the form that was
@@ -16760,25 +16741,10 @@ export class SidebarController {
     try {
       const manager = this.reviewSettingsHost?.loadKeybindings?.().manager;
       if (manager === undefined) return;
-      this.formMatchesCancel = (data) => !manager.matches(data, "app.clear")
-        && !manager.matches(data, "app.editor.external") && manager.matches(data, "app.interrupt");
-      this.formMatchesSubmit = (data) => {
-        try {
-          const defined = typeof manager.getDefinition === "function"
-            ? manager.getDefinition("tui.input.submit") !== undefined
-            : true;
-          return defined ? manager.matches(data, "tui.input.submit") : matchesKey(data, "enter");
-        } catch {
-          return matchesKey(data, "enter");
-        }
-      };
-      this.formHints = {
-        submit: loggingKeyHint(manager, "tui.input.submit", "enter", ["app.clear", "app.editor.external", "app.interrupt"]),
-        cancel: loggingKeyHint(manager, "app.interrupt", "esc", ["app.clear", "app.editor.external"]),
-        complete: loggingKeyHint(manager, "tui.input.tab", "tab", ["app.clear", "app.editor.external", "app.interrupt", "tui.input.submit"]),
-        clear: loggingKeyHint(manager, "app.clear", "ctrl+c"),
-        externalEditor: loggingKeyHint(manager, "app.editor.external", "ctrl+g", ["app.clear"]),
-      };
+      const bindings = resolveSessionHostFieldBindings(manager);
+      this.formMatchesCancel = bindings.matchesCancel;
+      this.formMatchesSubmit = bindings.matchesSubmit;
+      this.formHints = bindings.hints;
     } catch {
       // The defaults above keep Escape/Enter available if native keybindings
       // cannot be read; no settings value is involved in this fallback.

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, resolve, sep } from "node:path";
 import { types } from "node:util";
-import { commandEvidenceText } from "./command-evidence";
+import { commandEvidenceText, readableCommandText } from "./command-evidence";
 import { discardOutput, shellWrites } from "./review-invocation";
 import {
   compareFileSnapshots,
@@ -1819,7 +1819,7 @@ const MEDIA_BYTE_KEYS = new Set(["data", "blob", "base64", "bytes", "buffer"]);
  * are never read.
  */
 export function omitEvidenceMedia(value: unknown, insideMedia = false, depth = 0, stream?: string): unknown {
-  if (typeof value === "string") return omitInlineMedia(stream ? commandEvidenceText(value, stream) : value);
+  if (typeof value === "string") return omitInlineMedia(stream ? readableCommandText(value, stream) : value);
   if (!isRecord(value)) return value;
   if (depth >= 32 || types.isProxy(value)) return EVIDENCE_VALUE_OMISSION_MARKER;
   if (ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value)) return OMITTED_MEDIA_BYTES;

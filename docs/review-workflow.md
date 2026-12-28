@@ -663,10 +663,11 @@ copy of the image.
 
 Command output loses terminal formatting before redaction. For example, a
 coloured directory name no longer hides a test count on another line. If a
-stream still contains unsupported controls, look for a notice such as
-`[stdout omitted: 898 characters]` on the result. A successful exit does
-not mean all output was captured. Redirected output is not part of a tool
-result unless a tool returns it.
+hosted relay still has to reject a stream, look for a notice such as
+`[stdout omitted: 898 characters]` on the result. Pi and worker recorders
+remove stray controls individually and keep the remaining text. A successful
+exit does not mean all output was captured. Redirected output is not part of
+a tool result unless a tool returns it.
 
 For `SessionSend`, compare the outgoing message in the call with any incoming
 `peer_message` entries in the receiving session's history. For example, if a

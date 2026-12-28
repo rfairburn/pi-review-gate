@@ -114,8 +114,11 @@ test("#1405 command evidence keeps readable output and redacts after stripping t
   const result = { content: [{ type: "text", text: log }] };
   recordToolResultEvidence({ state, toolName: "ShellLog", result });
   assert.equal(state.events[0]!.detail, "pass 16971\npassword=[REDACTED]");
-  const bell = "\u001b[32mdone\u0007";
-  assert.equal(piResult(bell).detail, `[output omitted: ${bell.length} characters]`);
+  const progress = "pass 16971\n\u001b[32mdone\u0007\npass\bword=fixture-hidden";
+  assert.equal(piResult(progress).detail, "pass 16971\ndone\npassword=[REDACTED]");
+  const worker = recordObservedToolEventEvidence({ state, cwd: ".", selectedRoot: ".", adapter: "claude-cli",
+    toolName: "Bash", stage: "end", result: progress });
+  assert.equal(worker.event.detail, "pass 16971\ndone\npassword=[REDACTED]");
   const onlyColour = { content: [{ text: "\u001b[0m" }], details: "ignored sibling" };
   assert.equal(piResult(onlyColour).detail, "[output omitted: 4 characters]");
   const media = piResult("data:image/png;base64,ABC\u001b[32mDEF\u001b[0m");
@@ -125,8 +128,8 @@ test("#1405 command evidence keeps readable output and redacts after stripping t
   assert.equal(lost.incomplete, true);
   assert.equal(lost.event.detail, "[output omitted: 13 characters]");
   assert.equal(lost.event.isError, false);
-  assert.equal(piResult({ content: [{ text: bad }, { text: "still visible" }] }).detail,
-    "[output omitted: 13 characters]\nstill visible");
+  assert.equal(piResult({ content: [{ text: "pass 16971\u0000" }, { text: "still visible" }] }).detail,
+    "pass 16971\nstill visible");
 });
 
 test("#1405 delegated Codex command output is plain text before adapter redaction", () => {
@@ -134,7 +137,7 @@ test("#1405 delegated Codex command output is plain text before adapter redactio
   projector.bindRootThread("root");
   projector.beginRootTurn();
   const item = { type: "commandExecution", id: "cmd", command: "check", status: "completed", exitCode: 0,
-    aggregatedOutput: "pass 16971\n\u001b[34mdir\u001b[0m\npassword=hidden\u001b[31msuffix\u001b[0m" };
+    aggregatedOutput: "pass 16971\u0007\n\u001b[34mdir\u001b[0m\npassword=hidden\u001b[31msuffix\u001b[0m" };
   projector.observe("item/completed", { threadId: "root", turnId: "turn", item });
   const results = projector.confirmRootTurn("root", "turn");
   const result = results.find(event => event.stage === "end");

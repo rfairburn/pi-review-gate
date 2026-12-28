@@ -15,6 +15,87 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.407]
+
+- Stop waiting forever for a Git process that does not exit after it is killed.
+  Review checkpoints, worker candidates, salvage, conflict merges and
+  continuation checks now give up after 60 seconds and report
+  `cleanup_unconfirmed`.
+  - The failed step is not retried beside a process that may still be running.
+    Folders it may still use are kept, with a few exceptions listed in the
+    recovery guide.
+  - Until such a process exits, worktrees of finished subtasks are kept, and a
+    session that closes keeps the folders of landed subtasks and names them.
+  - Salvage no longer misreads new files whose names start with `:`.
+  - Salvage commands now stop after 10 minutes and a conflict merge after 5
+    minutes. Neither had a limit before.
+
+- A theme or host shortcut that cannot be saved is now reported in plain words.
+
+  When the system refused the save, for example because another program had the
+  settings file open on Windows, the session host showed the raw system error
+  with private file paths. It now names the setting and says that the previous
+  one is still active. Messages that help you correct a setting are unchanged.
+
+- Fixed Host resources on desktop reporting a host change when refreshing a
+  directly connected host. Desktop and Android now label platform values such
+  as `darwin`, `linux` and `win32` as **OS family**.
+
+- Reviewer tool indexes store the original detail once when a compact JSON
+  or whitespace-folded preview can be derived from it. Distinct summaries
+  remain available alongside the detail across Pi, Claude Code and Codex.
+
+- Share one fixture between the native backend and native question tests.
+
+  `tests/session-host-native-backend.test.ts` and
+  `tests/session-host-native-question.test.ts` each kept their own copy of the
+  prerequisite checks, synthetic environment, candidate staging, PTY
+  observation, and cleanup. Both now use
+  `tests/helpers/session-host-native-pty-fixture.ts`, so a fix there reaches
+  both. The test cases, their assertions and deadlines, and when they skip or
+  fail are unchanged.
+
+- Test the real parent checkpoint code after a subtask lands, instead of a copy
+  of it kept in the wave semantics tests.
+
+  The cases now check which landed changes leave the parent's review and which
+  parent edits stay in it, including when two subtasks land one after the other.
+  They also run on Windows.
+
+- Check the release job list against the CI workflow in tests. The existing
+  `the nine ordinary CI check names stay byte-identical` case now also compares
+  `CI_JOBS` in `scripts/release/branch-plan.cjs` with the job names rendered
+  from the workflow files, so renaming, adding, or dropping a CI job without
+  updating the release check fails the test instead of a later release.
+
+- Correct two outdated statements in the documentation.
+
+  The documentation index no longer says every merge publishes a prerelease;
+  it points to [Releases](https://github.com/rfairburn/pi-review-gate/blob/main/docs/releases.md)
+  for when builds are published. The delegated execution page no longer says
+  Claude research tasks are limited by a permission callback; it points to the
+  [Security model](https://github.com/rfairburn/pi-review-gate/blob/main/docs/security-model.md#read-only-enforcement)
+  for how read-only access is enforced. Nothing about how the software runs
+  has changed.
+
+- Removed the unused standalone chat-editor construction and theme code from
+  `src/host-editor.ts` and corrected comments that still named it as the owner
+  of embedded editors. The native editor bridge already provides the editor for
+  the `/review-settings` text fields and the question free-text row, so editing,
+  question input and keybindings work as before.
+
+- Watch one background task without hearing about its siblings. `SubtasksWatch`
+  now accepts an optional `taskId`, in Pi and in Claude Code and Codex sidebar
+  sessions.
+
+  The checkpoint reports only that task, plus a count of the other active tasks.
+  Only that task's own events match or cancel the watch, so a sibling finishing
+  no longer ends it. Task watches run alongside each other and alongside a watch
+  on the whole execution.
+
+  Steering no longer cancels a watch. Previously, a steer that couldn't be
+  applied cancelled the execution's watch while its tasks kept running.
+
 ## [0.1.0-dev.406]
 
 - Keep tool history across review passes in Pi, Claude Code and Codex. Reviewers

@@ -4101,6 +4101,20 @@
         "the roster store reports a refused save as one that can be tried again"
       ]
     },
+    "tests/test-pty.test.ts": {
+      "triage": "a",
+      "reason": "The shared terminal helper opens a real ConPTY. Windows stops a child by closing its console and reports the exit once nothing uses it.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a child that exits by itself reports its own exit code and gets no signal",
+        "a timeout stops a child and its helper that both ignore hangup and termination"
+      ]
+    },
     "tests/windows-pty-late-exit-code.test.ts": {
       "triage": "a",
       "reason": "Windows reports a terminal's exit and its exit code separately. One case ends a real terminal's console host before its process.",

@@ -22,7 +22,7 @@ import { buildSubtaskEvidenceContext } from "../src/execution/evidence/context";
 import { continueOperation, inspectOperation, restoreRecoveryRoute, verifyInPlaceContinuation } from "../src/execution/operation-actions";
 import { createReattachmentBundle, readOperationRecord, writeOperationRecord, type OperationRecord } from "../src/execution/operation-record";
 import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
-import { evaluateCandidateAgainstCheckpoint, listSalvageRefCandidates, salvageWorktreeCandidate } from "../src/execution/salvage";
+import { classifySalvagePaths, evaluateCandidateAgainstCheckpoint, listSalvageRefCandidates, salvageWorktreeCandidate } from "../src/execution/salvage";
 import { normalizeCandidate, pinReviewCycleCandidate, verifyReviewCycleIdentity } from "../src/execution/wave-commits";
 import { executeWave } from "../src/execution/wave-controller";
 import { planWaveLanding } from "../src/execution/wave-landing";
@@ -344,6 +344,9 @@ test("#1363 a salvage compares a file whose name Git could read as a pattern", a
   const result = await evaluateCandidateAgainstCheckpoint(capture, tree("old\n"), candidate,
     { attributedPaths, baselineOnlyPaths: [], ambiguousPaths: [] }, baseCommit, candidate);
   assert.deepEqual(result.beyondPaths, attributedPaths);
+  const head = git("", "-c", "user.name=T", "-c", "user.email=t@t.invalid", "commit-tree", "-m", "worker", candidate);
+  const classified = await classifySalvagePaths(capture, head, candidate);
+  assert.deepEqual(classified.attributedPaths.sort(), attributedPaths, "the commit that added a file is found by its real name");
 });
 
 test("#1363 a conflict merge that reaches its time limit says so and changes nothing", async (t) => {
@@ -524,7 +527,7 @@ test("#1363 a landed continuation whose last checkpoint check got stuck says so,
   await pass();
   const { closed } = holdGit(t, { test: (command) => /^git cat-file -t /.test(command) && existsSync(join(root, "added.txt")) });
   await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user" });
-  await waitFor(idle);
+  await waitFor(() => idle() && taskOf(controller).state === "landed");
   const { state, summary } = taskOf(controller);
   assert.equal(state, "landed", summary);
   const warning = /WARNING: The last checkpoint check stopped because a Git command may still be running: cleanup_unconfirmed/;
@@ -533,6 +536,18 @@ test("#1363 a landed continuation whose last checkpoint check got stuck says so,
   await controller.shutdown();
   assert.ok(existsSync(waveRoot!), "the folder Git may still use is kept");
   assert.ok(messages.some((message) => message.includes("may still be using them") && message.includes(waveRoot!)), messages.join("\n"));
+  await closed();
+});
+
+test("#1363 a last checkpoint check that gets stuck after a merge conflict is reported after the conflict", async (t) => {
+  const { root, controller, events, pass, executionId, taskId, taskOf, idle } = await pausedTask(t);
+  await pass();
+  const file = join(root, "added.txt");
+  await writeFile(file, "user\n");
+  const { closed } = holdGit(t, { test: (command) => /^git cat-file -t /.test(command) && readFileSync(file, "utf8").includes("<<<<<<<") });
+  await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user" });
+  await waitFor(() => idle() && taskOf(controller).state === "conflicted");
+  assert.match(events.at(-1) ?? "", /still has a merge conflict\. WARNING: The last checkpoint check stopped .*cleanup_unconfirmed/);
   await closed();
 });
 
@@ -569,6 +584,7 @@ test("#1363 a queued continuation starts no checkpoint check of its own before t
   await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "after", actor: "user" });
   await waitFor(settled("after"));
   assert.ok(turnCount() > before, "the task can still be continued");
+  assert.equal(taskOf(controller).gitMayBeLive, true, "the later attempt does not erase the first child");
 });
 
 test("#1363 a restart that cannot verify an in-place continuation runs no more Git to suggest a next step", async (t) => {
@@ -594,7 +610,7 @@ test("#1363 a restart that cannot verify an in-place continuation runs no more G
 });
 
 for (const held of [1, 2]) test(`#1363 a force-merge does not salvage beside a stuck checkpoint check (${held}), and can be asked for again`, async (t) => {
-  const { root, controller, executionId, taskId } = await pausedTask(t);
+  const { root, controller, messages, executionId, taskId, taskOf } = await pausedTask(t);
   const merge = (instructionId: string) => controller.forceMerge({ executionId, taskId, instructionId, mergeAnyhow: false, actor: "user" });
   let checks = 0;
   const { later, closed } = holdGit(t, { test: (command) => /^git cat-file -t /.test(command) && (checks += 1) === held });
@@ -604,6 +620,12 @@ for (const held of [1, 2]) test(`#1363 a force-merge does not salvage beside a s
   assert.equal(existsSync(join(root, "added.txt")), false, "nothing landed");
   await closed();
   await merge("second");
+  // The success replaced the result, but it does not prove that the first child has gone.
+  const { waveRoot } = taskOf(controller);
+  t.after(() => rm(waveRoot!, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  await controller.shutdown();
+  assert.ok(existsSync(waveRoot!), "the folder that child may use is kept");
+  assert.ok(messages.some((message) => message.includes(waveRoot!)), messages.join("\n"));
   assert.equal(await readFile(join(root, "added.txt"), "utf8"), "added\n");
 });
 

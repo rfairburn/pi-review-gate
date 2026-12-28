@@ -118,6 +118,9 @@ export type SalvageSourceSelection =
 
 // ── git helpers (read-only except temporary-index staging) ───────────────────
 
+/** Without this, Git reads a file name such as `:!todo` as a pattern. */
+const LITERAL_PATHS = { GIT_LITERAL_PATHSPECS: "1" };
+
 async function gitOut(repoPath: string, args: readonly string[], env?: Record<string, string>): Promise<string> {
   try {
     // Some callers write: a private index, or objects such as those of `add` and `write-tree`.
@@ -322,7 +325,7 @@ export async function classifySalvagePaths(
     // Committed change between the shared ancestor and the source HEAD.
     let touching: string[] = [];
     try {
-      const out = await gitOut(repoPath, ["rev-list", headSha, `^${baseCommit}`, "--", path]);
+      const out = await gitOut(repoPath, ["rev-list", headSha, `^${baseCommit}`, "--", path], LITERAL_PATHS);
       touching = out.split("\n").filter(Boolean);
     } catch (error) {
       if (isCleanupUnconfirmed(error)) throw error;
@@ -424,8 +427,7 @@ async function isDescendantOfCheckpointTree(repoPath: string, headSha: string, c
  * as proof that the worker deleted the file.
  */
 async function treeEntry(repoPath: string, treeSha: string, path: string): Promise<{ mode: string; oid: string } | undefined> {
-  // Literally: Git would read a name such as `:!todo` as a pattern.
-  const out = await gitOut(repoPath, ["ls-tree", treeSha, "--", path], { GIT_LITERAL_PATHSPECS: "1" });
+  const out = await gitOut(repoPath, ["ls-tree", treeSha, "--", path], LITERAL_PATHS);
   const line = out.split("\n").find((l) => l.trim().length > 0);
   if (!line) return undefined;
   const [meta] = line.split("\t");

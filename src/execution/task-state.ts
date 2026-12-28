@@ -246,6 +246,8 @@ export interface BackgroundTaskRecord {
    */
   dispatch?: SubtaskDispatchRecord;
   result?: WaveResult;
+  /** #1363: some attempt left a Git child that never confirmed its exit. Later attempts replace every other record of it. */
+  gitMayBeLive?: true;
   researchResult?: WaveWorkerResult;
   /**
    * #220 in-place task only: the latest durable executor turn result. Holds
@@ -464,7 +466,9 @@ export function salvageEvidenceRequiresRetention(task: BackgroundTaskRecord): bo
 
 /** Whether a Git child that never confirmed its exit may still be using the task's wave root. */
 export function mayHoldLiveGit(task: BackgroundTaskRecord): boolean {
-  return task.result?.cleanupUnconfirmed !== undefined
+  return task.gitMayBeLive === true
+    || task.result?.cleanupUnconfirmed !== undefined
+    || [task.error, ...(task.commands ?? []).map(({ error }) => error)].some((error) => error?.includes("cleanup_unconfirmed") === true)
     || (task.result?.taskResults ?? []).some((worker) => worker.cleanupUnconfirmed === true
       || worker.incidents?.some((incident) => incident.cleanupUnconfirmed !== undefined && !incident.resolvedAt) === true);
 }
@@ -476,13 +480,14 @@ export function isArchivableTaskState(state: BackgroundTaskState): state is "lan
 /**
  * Repair and re-bound task bookkeeping after a durable read (and before every
  * durable write): defaults missing collections, rebuilds derived sequence
- * counters, restores the timing accumulator from state history, and enforces
- * the bounded activity/history limits.
+ * counters, restores the timing accumulator from state history, enforces the
+ * bounded activity/history limits, and keeps the fact that Git may be live.
  */
 export function normalizeTaskHistory(task: BackgroundTaskRecord): void {
   normalizeExecutorToolCatalog(task.definition);
   task.activity ??= [];
   task.commands ??= [];
+  if (mayHoldLiveGit(task)) task.gitMayBeLive = true;
   if (task.activity.length > MAX_ACTIVITY) task.activity.splice(0, task.activity.length - MAX_ACTIVITY);
   task.nextActivitySequence = Math.max(task.nextActivitySequence ?? 1, (task.activity.at(-1)?.sequence ?? 0) + 1);
   if (!Array.isArray(task.stateHistory) || task.stateHistory.length === 0) {

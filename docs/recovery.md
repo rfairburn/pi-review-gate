@@ -397,8 +397,10 @@ See the shipped orchestrator skill's recovery runbook
 ## What shutdown preserves and removes
 
 The page cache is force-removed on session/application shutdown. Shutdown also removes
-settled subtask wave roots, completed execution manifests, and review bundles. Only
-genuinely unlanded recovery checkpoints are preserved for exact-session restart. Clean
+settled subtask wave roots, completed execution manifests, and review bundles. A
+settled wave root stays if a Git process may still be using it, and a message names
+it. Only genuinely unlanded recovery checkpoints are preserved for exact-session
+restart. Clean
 worktrees are removed after completion; dirty or conflicted worktrees are preserved for
 diagnosis ([Delegated execution](delegated-execution.md#landing-and-source-preservation)).
 

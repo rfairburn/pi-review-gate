@@ -473,6 +473,8 @@ export async function runWaveTaskContinuation(
           ? `Merge conflict requires immediate resolution: ${conflictGate.paths.join(", ")}.`
           : finalRecheckConflictNotice(task, true);
         if (!conflictGate && !deps.live.runtime(task.taskId)?.conflictWakeSent) failureNotice = task.summary;
+        // The conflict notice went out before this check got stuck.
+        else if (liveGit) failureNotice = `Task ${task.taskId} still has a merge conflict. ${warnings.join(" ")}`;
       }
     } else {
       transitionTask(group, task, result.lifecycle?.status === "cancelled" ? "interrupted" : "paused_recoverable", stoppedReason(result.lifecycle?.status, "landing"));

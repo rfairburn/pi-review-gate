@@ -3126,6 +3126,7 @@ export class BackgroundExecutionController {
       return task.pendingContinuation === undefined ? "replace" : undefined;
     } catch (error) {
       if (isCleanupUnconfirmed(error)) {
+        task.gitMayBeLive = true;
         this.addActivity(task, "recovery", `Finding the next step after restart: ${error.message}`);
         await Promise.resolve(this.input.notify?.(`review gate: finding the next step for task ${task.taskId}: ${error.message}`)).catch(() => undefined);
       }
@@ -4220,7 +4221,7 @@ export class BackgroundExecutionController {
       // Inspect may already have backfilled the bundle after a retry crash.
       // If the wave itself is unavailable, leave the existing missing-wave
       // handling intact: we have no evidence policy to verify here.
-      const inspection = await inspectOperationForGit(task.bundle).catch((error: NodeJS.ErrnoException) => {
+      const inspection = await inspectOperationForGit(task.bundle).catch(noteLiveGit(task)).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
         return undefined;
       });
@@ -4463,7 +4464,7 @@ export class BackgroundExecutionController {
       || (task.bundle && (bundle.operationId !== task.bundle.operationId || bundle.waveId !== task.bundle.waveId))) {
       throw new Error("Recovery bundle does not match the task's durable wave/operation ownership.");
     }
-    const inspection = await inspectOperationForGit(bundle);
+    const inspection = await inspectOperationForGit(bundle).catch(noteLiveGit(task));
     const capture = await readWaveCaptureRecord(ownedRoot);
     // #25: the first clause is the parent-session identity check (the group's
     // creation-time session directory); the second keeps the target-identity
@@ -4487,7 +4488,7 @@ export class BackgroundExecutionController {
       // #179: the verified checkpoint is not required, but the retained
       // folder, HEAD, writer, failed_critical cause, and landing gates are
       // (read-only). The dispatch path re-verifies before any executor runs.
-      await verifyInPlaceContinuation({ waveRoot: ownedRoot, record: inspection.record, capture, manifest: inspection.manifest });
+      await verifyInPlaceContinuation({ waveRoot: ownedRoot, record: inspection.record, capture, manifest: inspection.manifest }).catch(noteLiveGit(task));
     } else if ((!task.bundle || explicit
       // #781: durable identity recovery and strict restart eligibility are
       // separate questions. A queued or stopped strict continuation is the shape
@@ -6266,9 +6267,16 @@ export class BackgroundExecutionController {
     const deleteNativeSessions = this.input.config.deleteSpawnedPiSessionsOnCleanup === true;
     const nativeSessionRefusals: string[] = [];
     // #1363: folders a Git child may still be using are left where they are.
+    const kept = new Set<string>();
+    // Tasks may share one, and a run that was cut short leaves only its operation record.
     const inUse = new Set<string>();
+    for (const task of [...this.groups.values()].flatMap((group) => group.tasks)) {
+      if (task.waveRoot && mayHoldLiveGit(task)) inUse.add(task.waveRoot);
+    }
     const removeWaveRoot = async (task: BackgroundTaskRecord, waveRoot: string): Promise<void> => {
-      if (mayHoldLiveGit(task)) inUse.add(waveRoot);
+      const operation = await readOperationRecord(join(waveRoot, "artifacts", task.taskId, "operation.json")).catch(() => undefined);
+      if (mayHoldLiveGit(task) || operation?.incidents.some((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt)) inUse.add(waveRoot);
+      if (inUse.has(waveRoot)) kept.add(waveRoot);
       else nativeSessionRefusals.push(...(await removeOwnedWaveRoot(waveRoot, deleteNativeSessions)).refused);
     };
     for (const [executionId, group] of [...this.groups]) {
@@ -6359,12 +6367,12 @@ export class BackgroundExecutionController {
         await this.save(group);
       }
     }
-    if (inUse.size > 0) {
-      const shown = [...inUse].slice(0, MAX_CLEANUP_REFUSALS).join("; ");
-      const more = inUse.size > MAX_CLEANUP_REFUSALS ? ` (+${inUse.size - MAX_CLEANUP_REFUSALS} more)` : "";
+    if (kept.size > 0) {
+      const shown = [...kept].slice(0, MAX_CLEANUP_REFUSALS).join("; ");
+      const more = kept.size > MAX_CLEANUP_REFUSALS ? ` (+${kept.size - MAX_CLEANUP_REFUSALS} more)` : "";
       // Best-effort, like the notice below.
       await Promise.resolve().then(() => this.input.notify?.(
-        `review gate: ${inUse.size} finished subtask folder(s) were kept because a Git process may still be using them; delete them once none does: ${shown}${more}`,
+        `review gate: ${kept.size} finished subtask folder(s) were kept because a Git process may still be using them; delete them once none does: ${shown}${more}`,
       )).catch(() => undefined);
     }
     // A session this cleanup could not verify stays in Pi's store along with
@@ -7564,6 +7572,14 @@ async function allocateExecutionRoot(prefix: string): Promise<{ root: string; cr
 function isInsideDirectory(directory: string, candidate: string): boolean {
   const rel = relative(resolve(directory), resolve(candidate));
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
+}
+
+/** Remember a Git child that may still be live before any command or result can record it. */
+function noteLiveGit(task: BackgroundTaskRecord): (error: unknown) => never {
+  return (error) => {
+    if (isCleanupUnconfirmed(error)) task.gitMayBeLive = true;
+    throw error;
+  };
 }
 
 async function continuationEntryId(task: BackgroundTaskRecord): Promise<string | undefined> {

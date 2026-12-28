@@ -170,6 +170,32 @@ test("leaving invalid logging unsaved still exposes the pending shortcut correct
   } finally { assert.equal(await closeWithSignal(harness), 0); }
 });
 
+test("a remapped Cancel chord shows and works the same on Logging's Level and both numeric fields", async () => {
+  const harness = createHarness();
+  writeFileSync(join(harness.agentDir, "keybindings.json"), JSON.stringify({ "app.interrupt": "ctrl+x" }));
+  await ready(harness);
+  try {
+    const form = (): string => harness.sidebar!.renderForm(120, 30).lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+    const press = async (key: string): Promise<void> => {
+      harness.terminal.emitInput(key);
+      await nextTurn();
+    };
+    for (const [tabs, row, submit] of [[0, "Level", "open"], [1, "MiB per file", "save"], [2, "Files", "save"]] as const) {
+      harness.sidebar!.openLoggingSettings();
+      await nextTurn();
+      for (let i = 0; i < tabs; i++) await press("\t");
+      assert.match(form(), new RegExp(`> ${row}:`), row);
+      assert.match(form(), new RegExp(`enter ${submit}`), row);
+      assert.match(form(), /ctrl\+x cancel/, row);
+      assert.doesNotMatch(form(), /esc cancel/, row);
+      await press("\x1b");
+      assert.match(form(), new RegExp(`> ${row}:`), `${row}: Escape no longer cancels`);
+      await press("\x18");
+      assert.doesNotMatch(form(), /MiB per file/, `${row}: Ctrl+X cancels`);
+    }
+  } finally { assert.equal(await closeWithSignal(harness), 0); }
+});
+
 test("host stop records shutdown initiation, not a claim of successful flush or release", async () => {
   const dir = makeMainTestDirectory("application-stop");
   try {

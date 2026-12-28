@@ -79,6 +79,65 @@ type ForcedNativeAction = "tui.select.confirm" | "tui.select.cancel" | "tui.edit
 export interface SessionHostFieldKeybindings {
   matches(data: string, keybinding: string): boolean;
   getDefinition?(keybinding: string): unknown;
+  getKeys?(keybinding: string): readonly string[];
+}
+
+/** Effective chords of one form: how its keys match, and how its footer names them. */
+export interface SessionHostFieldBindings {
+  readonly matchesCancel: (data: string) => boolean;
+  readonly matchesSubmit: (data: string) => boolean;
+  readonly hints: {
+    readonly submit: string;
+    readonly cancel: string;
+    readonly complete: string;
+    readonly clear: string;
+    readonly externalEditor: string;
+  };
+}
+
+/**
+ * Resolve the form chords from one keybinding manager, for forms with or
+ * without a native text field. A hint leaves out every key that an earlier
+ * action in the field's own order (Clear, external editor, Cancel, Submit,
+ * Complete) already takes.
+ */
+export function resolveSessionHostFieldBindings(manager: SessionHostFieldKeybindings): SessionHostFieldBindings {
+  const hint = (action: string, fallback: string, excludedActions: readonly string[] = []): string => {
+    try {
+      const keys = manager.getKeys?.(action);
+      if (!Array.isArray(keys)) return fallback;
+      const excluded = new Set(excludedActions.flatMap((binding) => manager.getKeys?.(binding) ?? []));
+      const effective = keys.filter((key) => !excluded.has(key));
+      return effective.length === 0 ? "unbound" : effective.join("/");
+    } catch {
+      return fallback;
+    }
+  };
+  return {
+    matchesCancel: (data) => !manager.matches(data, "app.clear")
+      && !manager.matches(data, "app.editor.external")
+      && manager.matches(data, "app.interrupt"),
+    // Mirror the field's own effective submit resolution: the configured
+    // `tui.input.submit` binding when it is defined, otherwise Enter. The
+    // submission provenance fence uses this to consume the held key.
+    matchesSubmit: (data) => {
+      try {
+        const defined = typeof manager.getDefinition === "function"
+          ? manager.getDefinition("tui.input.submit") !== undefined
+          : true;
+        return defined ? manager.matches(data, "tui.input.submit") : matchesKey(data, "enter");
+      } catch {
+        return matchesKey(data, "enter");
+      }
+    },
+    hints: {
+      submit: hint("tui.input.submit", "enter", ["app.clear", "app.editor.external", "app.interrupt"]),
+      cancel: hint("app.interrupt", "esc", ["app.clear", "app.editor.external"]),
+      complete: hint("tui.input.tab", "tab", ["app.clear", "app.editor.external", "app.interrupt", "tui.input.submit"]),
+      clear: hint("app.clear", "ctrl+c"),
+      externalEditor: hint("app.editor.external", "ctrl+g", ["app.clear"]),
+    },
+  };
 }
 
 export interface SessionHostFieldSubmission {

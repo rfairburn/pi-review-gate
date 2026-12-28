@@ -3474,21 +3474,25 @@ test("small panes degrade to a graceful bounded message, never a broken layout",
 });
 
 test("module purity: no process, fs, network, or TerminalSurface coupling", () => {
-  const sourcePath = join(dirname(__filename), "../../src/session-host/sidebar.ts");
-  assert.ok(existsSync(sourcePath), "sidebar source must be readable for the purity check");
-  const source = readFileSync(sourcePath, "utf8");
-  for (const banned of [
-    "node:fs",
-    "node:os",
-    "node:child_process",
-    "node:net",
-    "node:http",
-    "terminal-surface",
-    "from \"./main\"",
-    "from \"./instances\"",
-    "from \"./terminal-surface\"",
-  ]) {
-    assert.ok(!source.includes(banned), `sidebar must not reference ${banned}`);
+  for (const name of ["sidebar", "sidebar-logging-pane", "sidebar-pane-support"]) {
+    const sourcePath = join(dirname(__filename), `../../src/session-host/${name}.ts`);
+    assert.ok(existsSync(sourcePath), `${name} source must be readable for the purity check`);
+    const source = readFileSync(sourcePath, "utf8");
+    for (const banned of [
+      "node:fs",
+      "node:os",
+      "node:child_process",
+      "node:net",
+      "node:http",
+      "terminal-surface",
+      "from \"./main\"",
+      "from \"./instances\"",
+      "from \"./terminal-surface\"",
+      // A pane reaches its host only through the interface it declares.
+      "from \"./sidebar\"",
+    ]) {
+      assert.ok(!source.includes(banned), `${name} must not reference ${banned}`);
+    }
   }
 });
 // ---------------------------------------------------------------------------

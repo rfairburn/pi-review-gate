@@ -12,6 +12,7 @@ import {
   type BackgroundExecutionGroup,
   type BackgroundInspection,
 } from "../src/execution/background-controller";
+import { inspectOperation } from "../src/execution/operation-actions";
 import { createState } from "../src/state";
 import {
   failureEvents,
@@ -396,6 +397,38 @@ test("continued materialized conflict keeps only its existing gate wake", async 
     await assertMaterializedConflict(scenario);
   });
 });
+
+async function inspectDurableLanding(scenario: RecheckScenario) {
+  const task = scenario.controller.inspect(scenario.started.executionId, scenario.taskId).tasks[0]!;
+  const manifest = JSON.parse(await readFile(join(task.waveRoot!, "wave-manifest.json"), "utf8")) as {
+    landingStatus?: string;
+    landingConflictMaterialized?: boolean;
+  };
+  return { manifest, inspection: await inspectOperation(task.bundle!) };
+}
+
+for (const continued of [false, true]) {
+  const path = continued ? "continued" : "fresh";
+  test(`${path} materialized conflict inspection reports the markers written to the source`, async (t) => {
+    await withRecheckScenario(t, { continued, materialized: true }, async (scenario) => {
+      await assertMaterializedConflict(scenario);
+      const { manifest, inspection } = await inspectDurableLanding(scenario);
+      assert.equal(manifest.landingStatus, "conflicted");
+      assert.match(inspection.manifest.sourceWorkspace.guidance, /Conflicts were materialized into the source workspace/);
+      assert.equal(manifest.landingConflictMaterialized, true);
+    });
+  });
+
+  test(`${path} final-recheck conflict inspection reports an unchanged source`, async (t) => {
+    await withRecheckScenario(t, { continued }, async (scenario) => {
+      await assertRecheckFailure(scenario, continued);
+      const { manifest, inspection } = await inspectDurableLanding(scenario);
+      assert.equal(manifest.landingStatus, "conflicted");
+      assert.match(inspection.manifest.sourceWorkspace.guidance, /source workspace remains unchanged/);
+      assert.equal(manifest.landingConflictMaterialized, undefined);
+    });
+  });
+}
 
 for (const continued of [false, true]) {
   for (const lateFault of ["save", "publishAssociations"] as const) {

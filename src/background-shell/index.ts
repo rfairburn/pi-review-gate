@@ -228,6 +228,10 @@ interface Job {
    *  acknowledgement while its stdio pipe was still held open by a process
    *  outside the job (#800). */
   settledOnAcknowledgement?: OwnershipAcknowledgement;
+  /** Outstanding forced stops, one per stop request. Cleared only when the job
+   *  settles: until then a descendant may still need the forced stop even
+   *  though the shell itself has exited (#1427). */
+  forceTimers?: ReturnType<typeof setTimeout>[];
 }
 
 const jobs = new Map<string, Job>();
@@ -1011,6 +1015,9 @@ function settleJob(pi: BackgroundShellHost, job: Job, code: number, options: { w
     clearTimeout(job.pendingWake);
     job.pendingWake = undefined;
   }
+  // A settled job needs no forced stop; a pending one only holds the host open.
+  for (const timer of job.forceTimers ?? []) clearTimeout(timer);
+  job.forceTimers = undefined;
   setIndicator();
   if (!wake) return;
   const event = evaluateExit(code, job.rules);
@@ -1261,10 +1268,10 @@ function killJob(job: Job): void {
   // proc.killed — which Node sets on dispatch, making the old check unreachable
   // (PR #102). On Windows each retry just re-asserts the synchronous stop-file
   // request; the watchdog acts on it within one poll.
-  scheduleForceKill(
+  (job.forceTimers ??= []).push(scheduleForceKill(
     { kill: (s?: any) => { signalGroup(job, (s ?? "SIGKILL") as NodeJS.Signals); return true; } } as any,
     () => job.exited,
-  );
+  ));
 }
 
 /** Reap everything. A background job may outlive a turn, never the session. */

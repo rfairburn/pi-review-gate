@@ -5,6 +5,7 @@
  */
 import { after, describe, it } from "node:test";
 import { expect } from "./helpers/expect";
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1419,5 +1420,150 @@ describe("ownership records on the Store/MSIX route (#800)", () => {
     expect(ownershipAcknowledgement(write("4242"))).toBeUndefined();
     expect(ownershipAcknowledgement(write(""))).toBeUndefined();
     expect(ownershipAcknowledgement(write("4242 terminat"))).toBeUndefined();
+  });
+});
+
+// #1427: ShellStop schedules a forced stop four seconds out. Each case runs a
+// real host process that starts and stops one real job, because what matters is
+// when that host can exit, and nothing in the host keeps it open after the job.
+const STOP_HOST_SCRIPT = String.raw`
+const { registerBackgroundShell } = require(process.env.PRG_STOP_MODULE);
+const mode = process.env.PRG_STOP_MODE;
+const tools = {};
+const handlers = {};
+const controller = registerBackgroundShell({
+  registerTool(tool) { tools[tool.name] = tool; },
+  on(name, handler) { handlers[name] = handler; },
+  sendMessage() {},
+});
+const report = {};
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const emit = (value) => require('node:fs').writeSync(1, JSON.stringify(value) + '\n');
+process.on('exit', () => emit({ ...report, exitedAt: Date.now() }));
+(async () => {
+  controller.subscribe((event) => { if (event.type === 'settled') report.settledAt = Date.now(); });
+  const started = await tools.ShellStart.execute('start', { command: process.env.PRG_STOP_COMMAND, label: 'stop-host' });
+  if (started.isError) throw new Error(started.content[0].text);
+  const { id, pid } = started.details;
+  emit({ rootPid: pid });
+  for (;;) {
+    const log = await tools.ShellLog.execute('log', { id });
+    const leaf = /LEAF=(\d+)/.exec(log.content[0].text);
+    if (leaf) { emit({ leafPid: Number(leaf[1]) }); break; }
+    await delay(25);
+  }
+  const stop = () => tools.ShellStop.execute('stop', { id });
+  report.stoppedAt = Date.now();
+  if (mode === 'shutdown') { await handlers.session_shutdown(); return; }
+  await stop();
+  // The later stops leave their own forced stops outstanding at settlement.
+  let nextStop = report.stoppedAt + (mode === 'ignore' ? 3000 : 0);
+  while (report.settledAt === undefined) {
+    if (Date.now() >= nextStop) { await stop(); nextStop = Date.now() + (mode === 'ignore' ? 60000 : 500); }
+    if (report.rootGoneAt === undefined && !alive(pid)) report.rootGoneAt = Date.now();
+    await delay(20);
+  }
+})().catch((error) => { console.error(error); process.exit(1); });
+`;
+
+const STOP_LEAF_SCRIPT =
+  "if (process.argv[2] === 'ignore') process.on('SIGTERM', () => {});\n" +
+  "console.log('LEAF=' + process.pid); setInterval(() => {}, 1000);\n";
+
+interface StopHostReport {
+  rootPid: number;
+  leafPid: number;
+  stoppedAt: number;
+  settledAt?: number;
+  rootGoneAt?: number;
+  exitedAt: number;
+}
+
+const stopPidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+async function runStopHost(mode: "prompt" | "ignore" | "shutdown"): Promise<StopHostReport> {
+  const dir = mkdtempSync(join(tmpdir(), "pi-review-stop-host-"));
+  const leaf = join(dir, "leaf.cjs");
+  writeFileSync(leaf, STOP_LEAF_SCRIPT);
+  const quote = (value: string): string =>
+    process.platform === "win32" ? `'${value.replace(/'/g, "''")}'` : `'${value.replace(/'/g, "'\\''")}'`;
+  const command =
+    `${process.platform === "win32" ? "& " : ""}${quote(process.execPath)} ${quote(leaf)} ${mode === "ignore" ? "ignore" : "default"}`;
+  const host = spawn(process.execPath, ["-e", STOP_HOST_SCRIPT], {
+    env: {
+      ...process.env,
+      PRG_STOP_MODULE: require.resolve("../src/background-shell"),
+      PRG_STOP_MODE: mode,
+      PRG_STOP_COMMAND: command,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  host.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+  host.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+  const deadline = setTimeout(() => host.kill("SIGKILL"), 60_000);
+  let report: Partial<StopHostReport> = {};
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      host.once("error", reject);
+      host.once("close", resolve);
+    });
+    for (const line of stdout.split("\n").filter(Boolean)) report = { ...report, ...JSON.parse(line) };
+    expect(code, `stop host failed: ${stdout}${stderr}`).toBe(0);
+    // The job's own process is gone too, not only its record.
+    const gone = Date.now() + 5_000;
+    while (stopPidAlive(report.leafPid!) && Date.now() < gone) await new Promise((r) => setTimeout(r, 25));
+    expect(stopPidAlive(report.leafPid!), "the stopped job's process must be gone").toBe(false);
+    return report as StopHostReport;
+  } finally {
+    clearTimeout(deadline);
+    // Only a failed case leaves the group; Windows jobs end with their host.
+    if (process.platform !== "win32" && report.rootPid && report.leafPid && stopPidAlive(report.leafPid)) {
+      try { process.kill(-report.rootPid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}
+
+describe("a stopped job's forced stop lasts only until the job settles (#1427)", () => {
+  // Below the time the last outstanding forced stop would have left.
+  const RELEASE_MS = 2_000;
+
+  it("lets the host exit once a stopped job settles, however often it was stopped", async () => {
+    const report = await runStopHost("prompt");
+    const held = report.exitedAt - report.settledAt!;
+    expect(held, `host stayed open ${held}ms after the job settled`).toBeLessThan(RELEASE_MS);
+  });
+
+  it("still forces out a process that ignores the stop after the job's shell exits", async () => {
+    const report = await runStopHost("ignore");
+    if (process.platform !== "win32") {
+      // The shell exits at once; its child ignores SIGTERM and holds the pipes.
+      expect(report.rootGoneAt! - report.stoppedAt, "the shell exits first").toBeLessThan(2_500);
+      const settled = report.settledAt! - report.stoppedAt;
+      expect(settled >= 3_900, `settled after ${settled}ms, before the forced stop`).toBe(true);
+      expect(settled, "the second stop must not delay the first one's forced stop").toBeLessThan(6_500);
+    }
+    const held = report.exitedAt - report.settledAt!;
+    expect(held, `host stayed open ${held}ms after the job settled`).toBeLessThan(RELEASE_MS);
+  });
+
+  it("lets a closing session's host exit once its job is gone", async () => {
+    const report = await runStopHost("shutdown");
+    // On Windows the job ends at the watchdog's next poll, and the host waits
+    // for that; runStopHost has already checked that the job's process is gone.
+    if (process.platform !== "win32") {
+      const held = report.exitedAt - report.stoppedAt;
+      expect(held, `host stayed open ${held}ms after the session closed`).toBeLessThan(RELEASE_MS);
+    }
   });
 });

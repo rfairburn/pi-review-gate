@@ -69,7 +69,7 @@ export type ManagedNativeEvent =
   | {
     readonly customType: "pi-review-subtask-watch";
     readonly content: string;
-    readonly executions: readonly BackgroundInspection[];
+    readonly executions: readonly WatchInspection[];
     readonly delivery: SubtaskWakeDelivery;
   };
 
@@ -161,9 +161,12 @@ function watchKey({ executionId, taskId }: WatchScope): string {
   return taskId === undefined ? executionId : `${executionId}\0${taskId}`;
 }
 
+/** Group-wide totals a task watch's snapshot leaves out. */
+type GroupTotals = "peakConcurrency" | "historicalCount" | "archivedCount" | "scheduling";
+
 /** A checkpoint snapshot. `watchTask` is set only for a task watch, whose
  * snapshot carries that task alone plus a count of its active siblings. */
-type WatchInspection = BackgroundInspection & {
+export type WatchInspection = Omit<BackgroundInspection, GroupTotals> & Partial<Pick<BackgroundInspection, GroupTotals>> & {
   watchMatch?: WatchMatch;
   watchTask?: { taskId: string; otherActiveTasks: number };
 };
@@ -178,9 +181,10 @@ function projectWatchedTask(inspection: BackgroundInspection, taskId: string): W
   const active = inspection.tasks.filter((task) => isActiveTaskState(task.state));
   const task = active.find((candidate) => candidate.taskId === taskId);
   if (!task) return undefined;
-  const { conflictGate, ...group } = inspection;
+  const { conflictGate, peakConcurrency: _peak, historicalCount: _historical, archivedCount: _archived, scheduling: _scheduling, ...group } = inspection;
   return {
     ...group,
+    activeCount: 1,
     ...(conflictGate?.taskId === taskId ? { conflictGate } : {}),
     tasks: [task],
     watchTask: { taskId, otherActiveTasks: active.length - 1 },
@@ -211,7 +215,7 @@ export class WakeDelivery {
   }>();
   private readonly nextPatternWake = new Map<string, number>();
   /** Follow one arming through batching without adding metadata to the inspection sent to Pi. */
-  private readonly watchIds = new WeakMap<BackgroundInspection, string>();
+  private readonly watchIds = new WeakMap<WatchInspection, string>();
   pendingWatchInspections: WatchInspection[] = [];
   watchDeliveryTimer?: ReturnType<typeof setTimeout>;
   /** #1214: outstanding Pi completion/failure sends, in send order. */
@@ -519,8 +523,8 @@ export class WakeDelivery {
     this.watches.delete(key);
     let inspection: WatchInspection | undefined;
     try {
-      inspection = this.env.inspect(scope.executionId);
-      if (scope.taskId !== undefined) inspection = projectWatchedTask(inspection, scope.taskId);
+      const group = this.env.inspect(scope.executionId);
+      inspection = scope.taskId === undefined ? group : projectWatchedTask(group, scope.taskId);
     } catch {
       this.logWatch(scope, current.correlationId, "callback.missed", "failed", "missing");
       return;
@@ -586,10 +590,13 @@ export class WakeDelivery {
 
   /**
    * #117 review fix: wake-side watch housekeeping, separated from notification
-   * delivery. An actionable wake kind retires the owning group's one-shot
-   * watch and this task's own (#867), never a sibling task's — both the armed
-   * checkpoint timer and any queued checkpoint inspection — so a stale checkpoint can never fire after the event it was
-   * watching for. Tool-result-suppressed completions (model force-merge /
+   * delivery. When a task stops, its actionable wake retires the owning group's
+   * one-shot watch and the task's own (#867), never a sibling task's — both the
+   * armed checkpoint timer and any queued checkpoint inspection — so a stale
+   * checkpoint can never fire after the event it was watching for. A "failure"
+   * about a task that is still active, such as a steer that could not be
+   * applied, is not that event and leaves every watch armed.
+   * Tool-result-suppressed completions (model force-merge /
    * mark-clean) run this same housekeeping; only the notification itself is
    * folded into the caller's direct result instead of being delivered.
    */
@@ -598,7 +605,7 @@ export class WakeDelivery {
     kind: SubtaskWakeKind,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
   ): void {
-    if (!isActionableWakeKind(kind)) return;
+    if (!isActionableWakeKind(kind) || isActiveTaskState((eventSnapshot?.task ?? task).state)) return;
     const owner = eventSnapshot?.group ?? this.env.groupOf(task.taskId);
     if (!owner) return;
     this.cancelWatch(owner.executionId, "superseded");

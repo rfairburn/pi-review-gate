@@ -109,7 +109,7 @@ function siblings() {
   const wakes = new WakeDelivery({
     config: () => ({}),
     groupOf: () => group(),
-    inspect: () => ({ ...group(), revision: 1, activeCount: Object.values(states).filter(state => state === "running").length, conflictGate: { taskId: "b", paths: ["gate-b"] } }),
+    inspect: () => ({ ...group(), revision: 1, historicalCount: 9, archivedCount: 7, peakConcurrency: 2, scheduling: { dispatchPending: 1 }, activeCount: Object.values(states).filter(state => state === "running").length, conflictGate: { taskId: "b", paths: ["gate-b"] } }),
     nativeEventSink: () => (event: ManagedNativeEvent) => { if (event.customType === "pi-review-subtask-watch") events.push(event); },
   } as unknown as WakeDeliveryEnv);
   const finish = (taskId: string) => {
@@ -143,6 +143,9 @@ test("#867 a task watch matches and reports only its own task, once, without sib
   assert.equal(events.length, 2);
   assert.match(events[1]!.content, /activity-a/);
   assert.doesNotMatch(JSON.stringify(events), /title-b|activity-b|gate-b/);
+  for (const total of ["historicalCount", "archivedCount", "peakConcurrency", "scheduling"]) {
+    assert.equal(total in events[1]!.executions[0]!, false, `${total} describes the whole execution`);
+  }
   const card = renderSubtaskWatchCollapsed({ details: { executions: events[1]!.executions } }, {}, {}).render(120).join("\n");
   assert.match(card, /g: task a only/);
 });

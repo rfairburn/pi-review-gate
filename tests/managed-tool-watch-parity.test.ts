@@ -306,7 +306,10 @@ test("an actionable controller event cancels a shared-armed Watch; a state event
         const armed = await sharedWatch(fixture, `owner-cancel-${kind}`, { executionId, after: "10s" });
         assertManagedEnvelope(armed, false, kind);
         assert.equal(armed.details.replaced, false, "the previous watch was already cancelled or consumed");
+        // The task has stopped by the time its outcome is reported.
+        task.state = kind === "completion" ? "landed" : "failed";
         await controllerInternals(controller).wake(task, kind, `${kind} for ${taskId}`);
+        task.state = "queued";
         assert.equal(armedWatches(fixture).size, 0, `${kind} cancels the armed watch`);
         elapse(10_000);
         assert.equal(deliveries.checkpoints().length, 0, `${kind}: the cancelled checkpoint never fires`);
@@ -560,6 +563,50 @@ test("#867 a stop without a wake ends the task's watch, so it cannot fire on a l
   }
 });
 
+test("#867 steering a running task never cancels its watch or its execution's, whether or not the steer is applied", async () => {
+  const fixture = await managedToolFixture();
+  const deliveries = recordDeliveries(fixture);
+  try {
+    const { executionId, a } = await startSiblings(fixture);
+    const controller = controllerOf(fixture);
+    const { runtimes } = controller as unknown as { runtimes: Map<string, unknown> };
+    const task = controllerInternals(controller).groups.get(executionId)!.tasks.find((candidate) => candidate.taskId === a)!;
+    let answer: () => { status: string; message: string } = () => ({ status: "acknowledged", message: "steered" });
+    task.state = "running";
+    runtimes.set(a, { control: { adapter: "test", generation: 1, capabilities: { steer: true, interrupt: false }, steer: async () => answer() } });
+    await withMockTimers(async () => {
+      for (const [id, params] of [["group", { executionId }], ["task", { taskId: a }]] as const) {
+        assert.equal((await piWatch(fixture, id, { ...params, after: "10m" })).isError, false, id);
+      }
+      const steers: Array<[string, typeof answer, boolean]> = [
+        ["applied", answer, false],
+        ["refused", () => ({ status: "failed", message: "cannot interrupt this turn" }), true],
+        ["threw", () => { throw new Error("transport closed"); }, true],
+      ];
+      for (const [label, next, fails] of steers) {
+        answer = next;
+        const params = { taskId: a, instructions: label, interrupt: true };
+        fixture.admission.admit(`shared-${label}`, "SubtasksSteer", params);
+        const results = [
+          await fixture.piExecute("SubtasksSteer")(`pi-${label}`, params, undefined, undefined, {}),
+          await fixture.shared("steer").invoke(call(`shared-${label}`)),
+        ];
+        for (const steered of results) assert.equal(steered.isError, fails, label);
+        assert.equal(armedWatches(fixture).size, 2, `${label}: both watches stay armed`);
+      }
+      assert.equal(deliveries.sent.filter(({ message }) => /was not applied/.test(JSON.stringify(message))).length, 4,
+        "each failed steer is still reported");
+      elapse(600_000);
+      assert.equal(deliveries.checkpoints().length, 1, "both checkpoints still arrive, batched");
+      assert.equal(deliveries.checkpoints()[0]!.message.details!.executions.length, 2);
+    });
+    runtimes.delete(a);
+    task.state = "queued";
+  } finally {
+    await fixture.dispose();
+  }
+});
+
 for (const path of ["Pi", "native Claude/Codex sink"] as const) {
   test(`#867 a task watch stays independent of siblings and the group watch through ${path}`, async () => {
     const native: ManagedNativeEvent[] = [];
@@ -581,7 +628,9 @@ for (const path of ["Pi", "native Claude/Codex sink"] as const) {
           assert.deepEqual([armed.isError, armed.details.replaced], [false, false], id);
         }
         // The sibling's failure cancels the group watch and its own, not A's.
+        taskB.state = "failed";
         await controllerInternals(controller).wake(taskB, "failure", "sibling failed");
+        taskB.state = "queued";
         assert.deepEqual([...armedWatches(fixture).values()].map(({ subscription }) => subscription.taskId), [a]);
         wakes.observeWatch(executionId, b, "tool_result", "ENOSPC");
         elapse(1_000);
@@ -597,6 +646,7 @@ for (const path of ["Pi", "native Claude/Codex sink"] as const) {
 
         // The watched task's own terminal event cancels its watch.
         await arm("again", { taskId: a, after: "10s" });
+        taskA.state = "landed";
         await controllerInternals(controller).wake(taskA, "completion", "watched task completed");
         assert.equal(armedWatches(fixture).size, 0);
         elapse(20_000);

@@ -172,8 +172,9 @@ per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch
   once with active-task state, timing, recent activity, executor identity, and
   available controls if work is still active at the deadline. You can also
   [watch new worker events](#live-pattern-watches) with or without a deadline. An earlier
-  completion, failure, conflict, or recovery notification cancels the watch, and
-  it fires at most once, so rearm it whenever another check would be useful.
+  completion, failure, conflict, or recovery notification cancels the watch.
+  Steering never does, even when a steer can't be applied. The watch
+  fires at most once, so rearm it whenever another check would be useful.
   Arming watch after watch on a cadence is ordinary supervision of long-running
   work, not something the guidance discourages. Add a `taskId` to
   [watch one task](#watch-one-task) instead of the whole execution.

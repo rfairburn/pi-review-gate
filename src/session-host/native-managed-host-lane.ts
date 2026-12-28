@@ -728,9 +728,11 @@ function callbackEventDetails(event: ManagedNativeEvent): CallbackEventDetails {
         const id = execution?.executionId;
         if (typeof id === "string" && id !== "") ids.add(id);
       }
+      const watchedTask = (executions[0] as { watchTask?: { taskId?: unknown } } | undefined)?.watchTask?.taskId;
       return {
         kind: "watch",
         ...(ids.size === 1 ? { executionId: [...ids][0]! } : {}),
+        ...(executions.length === 1 && typeof watchedTask === "string" && watchedTask !== "" ? { taskId: watchedTask } : {}),
         count: executions.length,
       };
     }

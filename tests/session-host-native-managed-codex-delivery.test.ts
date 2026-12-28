@@ -1733,6 +1733,11 @@ test("end to end: a current Codex run arms one Watch whose checkpoint takes the 
   const rearmed = await endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId, after: "1h" }, threadId: THREAD_A, signal: request().signal });
   assert.equal(rearmed?.isError, false, text(rearmed));
   assert.equal(armedWatches(manager).size, 1);
+  // #867: a task watch is admitted over the same MCP path, beside the group's.
+  const oneTask = await endpoint.callTool({ name: "SubtasksWatch", arguments: { taskId: task.taskId, after: "1h" }, threadId: THREAD_A, signal: request().signal });
+  assert.equal(oneTask?.isError, false, text(oneTask));
+  assert.match(text(oneTask), new RegExp(`^SubtasksWatch armed for task ${task.taskId} in ${executionId}; `));
+  assert.equal(armedWatches(manager).size, 2);
   writeFileSync(scratch.release, "go\n");
   await waitFor(() => task.state === "landed", 20_000);
   // The completion wake retires the armed watch: its timer is cleared, so it never fires.

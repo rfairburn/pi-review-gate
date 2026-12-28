@@ -888,19 +888,30 @@ test("end to end: a current Claude run arms one Watch whose checkpoint reaches o
   assert.ok(content.startsWith(formatManagedPrompt("[pi-review-subtask-watch]")), content);
   assert.notEqual(task.state, "landed");
 
-  // A later watch is retired by the canonical completion and never fires.
+  // #867: a watch on one task takes the same MCP and inbox path.
+  const oneTask = await endpoint.callTool({ name: "SubtasksWatch", arguments: { taskId: task.taskId, after: "1s" }, signal: request().signal });
+  assert.equal(oneTask?.isError, false, text(oneTask));
+  assert.match(text(oneTask), new RegExp(`^SubtasksWatch armed for task ${task.taskId} in ${group.executionId}; `));
+  await waitFor(() => inboxA.connections.length === 2, 8000);
+  await settle();
+  const taskContent = (inboxA.connections[1]![1]?.message as { content: string }).content;
+  assert.match(taskContent, new RegExp(`watching task ${task.taskId} only`));
+
+  // Later watches are retired by the canonical completion and never fire.
+  assert.equal((await endpoint.callTool({ name: "SubtasksWatch", arguments: { taskId: task.taskId, after: "1h" }, signal: request().signal }))?.isError, false);
   assert.equal((await endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId: group.executionId, after: "1h" }, signal: request().signal }))?.isError, false);
   writeFileSync(scratch.release, "go\n");
   await waitFor(() => task.state === "landed");
   // The completion wake retires the armed watch: its timer is cleared, so it never fires.
   await waitFor(() => armedWatches(manager).size === 0, 1500);
-  await waitFor(() => inboxA.connections.length === 2, 8000);
+  await waitFor(() => inboxA.connections.length === 3, 8000);
   await settle(300);
   assert.deepEqual(harness.sinkCalls, [
     { kind: "pi-review-subtask-watch", outcome: "sent_unconfirmed" },
+    { kind: "pi-review-subtask-watch", outcome: "sent_unconfirmed" },
     { kind: "completion", outcome: "sent_unconfirmed" },
   ]);
-  assert.equal(inboxA.opened(), 2, "nothing was sent after the completion");
+  assert.equal(inboxA.opened(), 3, "nothing was sent after the completion");
   assert.equal(inboxB.opened(), 0);
 });
 

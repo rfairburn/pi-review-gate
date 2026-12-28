@@ -177,7 +177,7 @@ test("operation-specific execution tools expose exact durable schemas", () => {
     SubtasksStart: ["kind", "workspace", "tasks"],
     SubtasksAdd: ["executionId", "tasks"],
     SubtasksInspect: ["executionId", "taskId", "offset", "lines", "evidence"],
-    SubtasksWatch: ["executionId", "after", "wake_on"],
+    SubtasksWatch: ["executionId", "taskId", "after", "wake_on"],
     SubtasksContinue: ["executionId", "taskId", "bundle", "instructions", "instructionId", "inPlace"],
     SubtasksSteer: ["executionId", "taskId", "taskIds", "all", "instructions", "instructionId", "interrupt"],
     SubtasksInterrupt: ["executionId", "taskId", "interruptMode", "instructionId"],
@@ -211,7 +211,10 @@ test("operation-specific execution tools expose exact durable schemas", () => {
   assert.match(forceMerge.properties.mergeAnyhow.description, /manual workspace inspection/i);
   assert.match(executionTool(tools, "SubtasksInterrupt").parameters.properties.interruptMode.description, /must always be inspected afterward/i);
   const watch = executionTool(tools, "SubtasksWatch").parameters;
-  assert.deepEqual(watch.required, ["executionId"]);
+  // #867: either handle names the target, so neither is required on its own.
+  assert.equal(watch.required, undefined);
+  assert.match(watch.properties.executionId.description, /Required when taskId is omitted/);
+  assert.match(watch.properties.taskId.description, /Watches only this task/);
   assert.match(watch.properties.after.description, /Optional one-shot delay/i);
   const wakeOn = watch.properties.wake_on;
   assert.equal(wakeOn.additionalProperties, false);
@@ -261,9 +264,9 @@ test("SubtasksWatch validates live rules and forwards pattern, combined, and tim
   const watch = executionTool(tools, "SubtasksWatch").execute as ExecuteTool;
   const controller = (manager as unknown as { controller: { watch: (...args: any[]) => any } }).controller;
   const originalWatch = controller.watch;
-  const calls: Array<{ executionId?: string; afterMs?: number; rules?: unknown }> = [];
-  controller.watch = (executionId?: string, afterMs?: number, rules?: unknown) => {
-    calls.push({ executionId, afterMs, rules });
+  const calls: Array<{ executionId?: string; afterMs?: number; rules?: unknown; taskId?: string }> = [];
+  controller.watch = (executionId?: string, afterMs?: number, rules?: unknown, taskId?: string) => {
+    calls.push({ executionId, afterMs, rules, ...(taskId === undefined ? {} : { taskId }) });
     return {
       executionId,
       afterMs,
@@ -286,10 +289,13 @@ test("SubtasksWatch validates live rules and forwards pattern, combined, and tim
     assert.equal(pattern.isError, false);
     assert.equal(combined.isError, false);
     assert.equal(timeOnly.isError, false);
+    const oneTask = await watch("watch-task", { taskId: "task-one", after: "30s" }, undefined, undefined, {});
+    assert.equal(oneTask.isError, false);
     assert.deepEqual(calls, [
       { executionId: "exec-pattern", afterMs: undefined, rules: { match: ["ENOSPC"] } },
       { executionId: "exec-combined", afterMs: 900_000, rules: { match: ["npm run test:run", "EBUSY"], sources: ["tool_call", "message"] } },
       { executionId: "exec-time", afterMs: 30_000, rules: undefined },
+      { executionId: undefined, afterMs: 30_000, rules: undefined, taskId: "task-one" },
     ]);
     assert.match(pattern.content[0].text, /wake_on patterns/);
     assert.match(combined.content[0].text, /whichever comes first/);
@@ -298,6 +304,9 @@ test("SubtasksWatch validates live rules and forwards pattern, combined, and tim
 
     const invalid: unknown[] = [
       { executionId: "exec-x" },
+      { after: "30s" },
+      { taskId: "task-x" },
+      { taskId: "", after: "30s" },
       { executionId: "exec-x", wake_on: { match: "" } },
       { executionId: "exec-x", wake_on: { match: [] } },
       { executionId: "exec-x", wake_on: { match: ["ok", " "] } },
@@ -313,7 +322,7 @@ test("SubtasksWatch validates live rules and forwards pattern, combined, and tim
       assert.equal(response.isError, true, JSON.stringify(params));
       assert.match(response.content[0].text, /^Invalid SubtasksWatch request: /);
     }
-    assert.equal(calls.length, 3, "invalid requests never reach the controller");
+    assert.equal(calls.length, 4, "invalid requests never reach the controller");
   } finally {
     controller.watch = originalWatch;
     await manager.shutdown();

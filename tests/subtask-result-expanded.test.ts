@@ -637,6 +637,12 @@ test("SubtasksWatch expanded cards show pattern-only and combined triggers", () 
   assert.match(combinedText, /Requested event watch:/);
   assert.match(combinedText, /EBUSY/);
   assert.match(combinedText, /sources: tool_call, message/);
+  assert.match(combinedText, /Replaced the prior watch for this execution: no/);
+
+  const oneTask = envelope("SubtasksWatch armed", { action: "watch", executionId: "exec-live-expanded-card", taskId: "task-one", afterMs: 30_000, replaced: true });
+  const oneTaskText = joined(oneTask, { expanded: true }, 400, { args: { taskId: "task-one", after: "30s" } });
+  assert.match(oneTaskText, /Watched task: task-one only/);
+  assert.match(oneTaskText, /Replaced the prior watch for this task: yes/);
 });
 
 // ---------------------------------------------------------------------------

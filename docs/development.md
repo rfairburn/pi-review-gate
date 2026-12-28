@@ -2282,8 +2282,9 @@ compactly:
   event state and is never presented as a Git landing.
 - `pi-review-bg-shell` — job identity or label, the wake reason, the exit status
   where reported, and immediate actionable failure or match information.
-- `pi-review-subtask-watch` — execution-level active-work summaries, explicitly
-  framed as a checkpoint rather than a completion or failure claim.
+- `pi-review-subtask-watch` — active-work summaries for the watched execution, or
+  the one watched task when the watch names a `taskId`, explicitly framed as a
+  checkpoint rather than a completion or failure claim.
 - `pi-review-scheduled-task-event` — the schedule identity and due occurrence,
   the truthful skipped / not-run / failed / uncertain outcome and the immediate
   action, including retry or duplicate warnings where present.

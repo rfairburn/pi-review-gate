@@ -305,4 +305,9 @@ test("a watch logs arming, replacement, delivery, and every reason it can be mis
     "callback.attempt deferred watch", "callback.missed cancelled shutdown",
   ]);
   assert.equal(sent.length, 1);
+  // #867: a task watch names its task; a group watch names none.
+  wakes.armWatch("exec-1", 60_000);
+  wakes.armWatch("exec-1", 60_000, undefined, "task-2");
+  assert.deepEqual(callbacks(events).map(event => typeof event.taskId), ["undefined", "string"]);
+  wakes.clearWatches("shutdown");
 });

@@ -45,7 +45,7 @@ import {
 } from "./subtask-notifications";
 import type { ConflictGate as BackgroundConflictGate } from "./conflict-gate-store";
 import type { BackgroundExecutionGroup } from "./background-group-store";
-import type { BackgroundTaskRecord, BackgroundTaskState } from "./task-state";
+import { isActiveTaskState, type BackgroundTaskRecord, type BackgroundTaskState } from "./task-state";
 import type { BackgroundInspection, BackgroundFaultHooks, BackgroundSchedulingSnapshot, BackgroundWatchSubscription } from "./background-controller";
 
 /**
@@ -69,7 +69,7 @@ export type ManagedNativeEvent =
   | {
     readonly customType: "pi-review-subtask-watch";
     readonly content: string;
-    readonly executions: readonly BackgroundInspection[];
+    readonly executions: readonly WatchInspection[];
     readonly delivery: SubtaskWakeDelivery;
   };
 
@@ -148,6 +148,50 @@ interface ReviewWakeReceipt extends CallbackTrace {
 const WORKER_BATCH_MAX_BYTES = 56 * 1024;
 
 /**
+ * #867: one watch covers either a whole execution or one task of it. The two
+ * scopes of one execution, and each task's scope, are independent.
+ */
+interface WatchScope {
+  readonly executionId: string;
+  readonly taskId?: string;
+}
+
+/** Map key of one scope. A group watch keeps its plain execution id. */
+function watchKey({ executionId, taskId }: WatchScope): string {
+  return taskId === undefined ? executionId : `${executionId}\0${taskId}`;
+}
+
+/** Group-wide totals a task watch's snapshot leaves out. */
+type GroupTotals = "peakConcurrency" | "historicalCount" | "archivedCount" | "scheduling";
+
+/** A checkpoint snapshot. `watchTask` is set only for a task watch, whose
+ * snapshot carries that task alone plus a count of its active siblings. */
+export type WatchInspection = Omit<BackgroundInspection, GroupTotals> & Partial<Pick<BackgroundInspection, GroupTotals>> & {
+  watchMatch?: WatchMatch;
+  watchTask?: { taskId: string; otherActiveTasks: number };
+};
+
+function scopeOf(inspection: WatchInspection): WatchScope {
+  return { executionId: inspection.executionId, taskId: inspection.watchTask?.taskId };
+}
+
+/** Reduce a group snapshot to one active task, or `undefined` once it is not
+ * active. Sibling records and a sibling's conflict gate never leave here. */
+function projectWatchedTask(inspection: BackgroundInspection, taskId: string): WatchInspection | undefined {
+  const active = inspection.tasks.filter((task) => isActiveTaskState(task.state));
+  const task = active.find((candidate) => candidate.taskId === taskId);
+  if (!task) return undefined;
+  const { conflictGate, peakConcurrency: _peak, historicalCount: _historical, archivedCount: _archived, scheduling: _scheduling, ...group } = inspection;
+  return {
+    ...group,
+    activeCount: 1,
+    ...(conflictGate?.taskId === taskId ? { conflictGate } : {}),
+    tasks: [task],
+    watchTask: { taskId, otherActiveTasks: active.length - 1 },
+  };
+}
+
+/**
  * Wake, watch, and launch-notice delivery. The controller delegates its
  * public watch()/wake() names here after its own admission/fence checks;
  * every timer and pending inspection lives in this module.
@@ -162,6 +206,7 @@ export class WakeDelivery {
    * one.
    */
   readonly launchNoticeGates = new Map<string, Promise<void>>();
+  /** Armed watches by {@link watchKey}. */
   readonly watches = new Map<string, {
     timer?: ReturnType<typeof setTimeout>;
     subscription: BackgroundWatchSubscription;
@@ -170,8 +215,8 @@ export class WakeDelivery {
   }>();
   private readonly nextPatternWake = new Map<string, number>();
   /** Follow one arming through batching without adding metadata to the inspection sent to Pi. */
-  private readonly watchIds = new WeakMap<BackgroundInspection, string>();
-  pendingWatchInspections: BackgroundInspection[] = [];
+  private readonly watchIds = new WeakMap<WatchInspection, string>();
+  pendingWatchInspections: WatchInspection[] = [];
   watchDeliveryTimer?: ReturnType<typeof setTimeout>;
   /** #1214: outstanding Pi completion/failure sends, in send order. */
   private reviewWakes: ReviewWakeReceipt[] = [];
@@ -363,34 +408,48 @@ export class WakeDelivery {
     return this.launchNoticeGates.get(group.executionId);
   }
 
-  /** Arm a one-shot watch checkpoint subscription for an inspected execution.
+  /** Arm a one-shot watch checkpoint subscription for an inspected execution,
+   * or for one of its tasks. It replaces only the same scope's prior watch.
    * The controller has already resolved the admission identity/active checks. */
-  armWatch(executionId: string, afterMs: number | undefined, rules?: WatchRules): BackgroundWatchSubscription {
+  armWatch(executionId: string, afterMs: number | undefined, rules?: WatchRules, taskId?: string): BackgroundWatchSubscription {
     if (afterMs === undefined && !rules) throw new Error("Watch requires after or wake_on.match");
     const match = rules && compileWatch(rules);
-    const replaced = this.cancelWatch(executionId, "replaced");
+    const scope: WatchScope = { executionId, taskId };
+    const replaced = this.cancelWatch(executionId, "replaced", taskId);
     const armedAt = new Date().toISOString();
     const subscription: BackgroundWatchSubscription = {
       executionId,
+      ...(taskId === undefined ? {} : { taskId }),
       armedAt,
       ...(afterMs === undefined ? {} : { afterMs, dueAt: new Date(Date.parse(armedAt) + afterMs).toISOString() }),
       replaced,
     };
-    const timer = afterMs === undefined ? undefined : setTimeout(() => this.queueWatchDelivery(executionId, subscription), afterMs);
+    const timer = afterMs === undefined ? undefined : setTimeout(() => this.queueWatchDelivery(scope, subscription), afterMs);
     timer?.unref?.();
     const correlationId = randomUUID();
-    this.watches.set(executionId, { timer, subscription, correlationId, match });
-    this.logWatch(executionId, correlationId, "callback.attempt", "deferred", "watch");
+    this.watches.set(watchKey(scope), { timer, subscription, correlationId, match });
+    this.logWatch(scope, correlationId, "callback.attempt", "deferred", "watch");
     return subscription;
   }
 
+  /** Whether a new event of this task could still match an armed watch. */
+  watchesEvents(executionId: string, taskId: string): boolean {
+    return !!this.watches.get(executionId)?.match || !!this.watches.get(watchKey({ executionId, taskId }))?.match;
+  }
+
+  /** Offer one worker event to its group's watch and to its own task's watch. */
   observeWatch(executionId: string, taskId: string, source: WatchSource, payload: unknown): void {
-    const current = this.watches.get(executionId);
+    this.observeScope({ executionId }, taskId, source, payload);
+    this.observeScope({ executionId, taskId }, taskId, source, payload);
+  }
+
+  private observeScope(scope: WatchScope, taskId: string, source: WatchSource, payload: unknown): void {
+    const current = this.watches.get(watchKey(scope));
     if (!current?.match) return;
     const { subscription } = current;
     if (subscription.dueAt && Date.now() >= Date.parse(subscription.dueAt)) {
       clearTimeout(current.timer);
-      this.queueWatchDelivery(executionId, subscription);
+      this.queueWatchDelivery(scope, subscription);
       return;
     }
     let hit: WatchMatch | undefined;
@@ -405,45 +464,73 @@ export class WakeDelivery {
     // replacement and lifecycle cancellation still own the deferred timer.
     current.match = undefined;
     clearTimeout(current.timer);
-    const delay = (this.nextPatternWake.get(executionId) ?? 0) - Date.now();
-    if (delay <= 0) return this.queueWatchDelivery(executionId, subscription, hit);
-    current.timer = setTimeout(() => this.queueWatchDelivery(executionId, subscription, hit), delay);
+    const delay = (this.nextPatternWake.get(watchKey(scope)) ?? 0) - Date.now();
+    if (delay <= 0) return this.queueWatchDelivery(scope, subscription, hit);
+    current.timer = setTimeout(() => this.queueWatchDelivery(scope, subscription, hit), delay);
     current.timer.unref?.();
   }
 
-  cancelWatch(executionId: string, reason: ApplicationReason): boolean {
-    const current = this.watches.get(executionId);
-    const pending = this.pendingWatchInspections.find(inspection => inspection.executionId === executionId);
+  /** Cancel one scope's armed or queued watch: the group's, or `taskId`'s. */
+  cancelWatch(executionId: string, reason: ApplicationReason, taskId?: string): boolean {
+    const scope: WatchScope = { executionId, taskId };
+    const key = watchKey(scope);
+    const current = this.watches.get(key);
+    const pending = this.pendingWatchInspections.find(inspection => watchKey(scopeOf(inspection)) === key);
     const correlationId = current?.correlationId ?? (pending && this.watchIds.get(pending));
-    if (correlationId) this.logWatch(executionId, correlationId, "callback.missed", "cancelled", reason);
+    if (correlationId) this.logWatch(scope, correlationId, "callback.missed", "cancelled", reason);
     if (current) clearTimeout(current.timer);
-    this.watches.delete(executionId);
-    this.pendingWatchInspections = this.pendingWatchInspections.filter((inspection) => inspection.executionId !== executionId);
+    this.watches.delete(key);
+    this.pendingWatchInspections = this.pendingWatchInspections.filter((inspection) => watchKey(scopeOf(inspection)) !== key);
     return current !== undefined;
+  }
+
+  /**
+   * #867: a task watch ends with the run it was armed for. Interruption and
+   * other stops can settle a task without an actionable wake, and a wake runs
+   * only after the save, so the controller calls this for every saved
+   * transition. Otherwise an old watch could fire on a later continuation.
+   * Group watches keep their wake-driven retirement.
+   */
+  retireSettledTaskWatches(group: BackgroundExecutionGroup): void {
+    if (this.watches.size === 0 && this.pendingWatchInspections.length === 0) return;
+    for (const task of group.tasks) {
+      if (!isActiveTaskState(task.state)) this.cancelWatch(group.executionId, "superseded", task.taskId);
+    }
+  }
+
+  /** Whether a due task checkpoint still describes an active task. */
+  private stillActive(inspection: WatchInspection): boolean {
+    const taskId = inspection.watchTask?.taskId;
+    if (taskId === undefined) return true;
+    const task = this.env.groupOf(taskId)?.tasks.find((candidate) => candidate.taskId === taskId);
+    if (task && isActiveTaskState(task.state)) return true;
+    this.logWatch(scopeOf(inspection), this.watchIds.get(inspection)!, "callback.missed", "skipped", "superseded");
+    return false;
   }
 
   clearWatches(reason: ApplicationReason = "session-changed"): void {
     this.nextPatternWake.clear();
-    for (const executionId of new Set([...this.watches.keys(), ...this.pendingWatchInspections.map((inspection) => inspection.executionId)])) {
-      this.cancelWatch(executionId, reason);
-    }
+    const scopes = [...[...this.watches.values()].map(({ subscription }): WatchScope => subscription), ...this.pendingWatchInspections.map(scopeOf)];
+    for (const { executionId, taskId } of scopes) this.cancelWatch(executionId, reason, taskId);
     if (this.watchDeliveryTimer) clearTimeout(this.watchDeliveryTimer);
     this.watchDeliveryTimer = undefined;
   }
 
-  private queueWatchDelivery(executionId: string, expected: BackgroundWatchSubscription, hit?: WatchMatch): void {
-    const current = this.watches.get(executionId);
+  private queueWatchDelivery(scope: WatchScope, expected: BackgroundWatchSubscription, hit?: WatchMatch): void {
+    const key = watchKey(scope);
+    const current = this.watches.get(key);
     if (!current || current.subscription !== expected) return;
-    this.watches.delete(executionId);
-    let inspection: BackgroundInspection & { watchMatch?: WatchMatch };
+    this.watches.delete(key);
+    let inspection: WatchInspection | undefined;
     try {
-      inspection = this.env.inspect(executionId);
+      const group = this.env.inspect(scope.executionId);
+      inspection = scope.taskId === undefined ? group : projectWatchedTask(group, scope.taskId);
     } catch {
-      this.logWatch(executionId, current.correlationId, "callback.missed", "failed", "missing");
+      this.logWatch(scope, current.correlationId, "callback.missed", "failed", "missing");
       return;
     }
-    if (inspection.activeCount === 0) {
-      this.logWatch(executionId, current.correlationId, "callback.missed", "skipped", "superseded");
+    if (!inspection || inspection.activeCount === 0) {
+      this.logWatch(scope, current.correlationId, "callback.missed", "skipped", "superseded");
       return;
     }
     if (hit) {
@@ -455,17 +542,18 @@ export class WakeDelivery {
     if (this.watchDeliveryTimer) return;
     this.watchDeliveryTimer = setTimeout(() => {
       this.watchDeliveryTimer = undefined;
-      const pending = this.pendingWatchInspections.splice(0);
+      // A task can settle inside this window before its save or wake runs.
+      const pending = this.pendingWatchInspections.splice(0).filter((inspection) => this.stillActive(inspection));
       if (pending.length > 0) void this.deliverWatchInspections(pending);
     }, 25);
     this.watchDeliveryTimer.unref?.();
   }
 
-  private async deliverWatchInspections(inspections: (BackgroundInspection & { watchMatch?: WatchMatch })[]): Promise<void> {
+  private async deliverWatchInspections(inspections: WatchInspection[]): Promise<void> {
     const now = Date.now();
     for (const [id, until] of this.nextPatternWake) if (until <= now) this.nextPatternWake.delete(id);
     for (const item of inspections) {
-      if (item.watchMatch) this.nextPatternWake.set(item.executionId, now + MIN_WAKE_INTERVAL_MS);
+      if (item.watchMatch) this.nextPatternWake.set(watchKey(scopeOf(item)), now + MIN_WAKE_INTERVAL_MS);
     }
     const content = formatWatchEvent(inspections, this.env.config());
     const sink = this.env.nativeEventSink?.();
@@ -479,7 +567,7 @@ export class WakeDelivery {
       return;
     }
     const pi = this.env.pi();
-    const traces = inspections.map(inspection => this.trace("watch", inspection.executionId, this.watchIds.get(inspection)!));
+    const traces = inspections.map(inspection => this.watchTrace(scopeOf(inspection), this.watchIds.get(inspection)!));
     if (!isRecord(pi) || typeof pi.sendMessage !== "function") {
       for (const trace of traces) this.logCallback(trace, "callback.missed", "unavailable", { reason: "sender-unavailable", level: "warn" });
       await this.env.notify?.(content);
@@ -502,10 +590,12 @@ export class WakeDelivery {
 
   /**
    * #117 review fix: wake-side watch housekeeping, separated from notification
-   * delivery. An actionable wake kind retires the owning group's one-shot
-   * watch — both the armed checkpoint timer and any queued checkpoint
-   * inspection — so a stale checkpoint can never fire after the event it was
-   * watching for. Tool-result-suppressed completions (model force-merge /
+   * delivery. When a task stops, its actionable wake retires the owning group's
+   * one-shot watch and the task's own (#867), never a sibling task's — both the
+   * armed checkpoint timer and any queued checkpoint inspection — so a stale
+   * checkpoint can never fire after the event it was watching for. A failed
+   * steer is not a stop: its wake sets `keepWatches` and never gets here.
+   * Tool-result-suppressed completions (model force-merge /
    * mark-clean) run this same housekeeping; only the notification itself is
    * folded into the caller's direct result instead of being delivered.
    */
@@ -516,7 +606,9 @@ export class WakeDelivery {
   ): void {
     if (!isActionableWakeKind(kind)) return;
     const owner = eventSnapshot?.group ?? this.env.groupOf(task.taskId);
-    if (owner) this.cancelWatch(owner.executionId, "superseded");
+    if (!owner) return;
+    this.cancelWatch(owner.executionId, "superseded");
+    this.cancelWatch(owner.executionId, "superseded", task.taskId);
   }
 
   /** The caller reports this outcome another way: housekeeping, no delivery. */
@@ -548,6 +640,7 @@ export class WakeDelivery {
     content: string,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
     recoveryStep?: string,
+    options: { keepWatches?: boolean } = {},
   ): Promise<void> {
     const trace = this.trace(
       kind,
@@ -556,7 +649,7 @@ export class WakeDelivery {
       eventSnapshot?.task ?? task,
     );
     try {
-      await this.deliverWake(task, kind, content, eventSnapshot, trace, recoveryStep);
+      await this.deliverWake(task, kind, content, eventSnapshot, trace, recoveryStep, options);
     } catch (error) {
       // Failed before any transport was called; a transport logs its own result.
       if (trace.sentAt === undefined && !trace.unavailable) {
@@ -573,6 +666,7 @@ export class WakeDelivery {
     eventSnapshot: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord } | undefined,
     trace: CallbackTrace,
     recoveryStep: string | undefined,
+    { keepWatches }: { keepWatches?: boolean },
   ): Promise<void> {
     const env = this.env;
     const conflictFailure = kind === "failure" && task.state === "conflicted";
@@ -581,7 +675,7 @@ export class WakeDelivery {
     // by ./subtask-notifications; this method only sequences the fault seam,
     // watch housekeeping (retireWakeWatch), persistence-aware snapshots, and
     // delivery.
-    this.retireWakeWatch(task, kind, eventSnapshot);
+    if (!keepWatches) this.retireWakeWatch(task, kind, eventSnapshot);
     const mode = subtaskNotificationMode(env.config());
     if (isQuietSuppressedWake(kind, mode)) {
       this.logCallback(trace, "callback.attempt", "skipped", { reason: "disabled", level: "debug" });
@@ -707,8 +801,12 @@ export class WakeDelivery {
     });
   }
 
-  private logWatch(executionId: string, correlationId: string, event: ApplicationEvent["event"], outcome: ApplicationEvent["outcome"], reason: ApplicationReason): void {
-    this.logCallback(this.trace("watch", executionId, correlationId), event, outcome, { reason });
+  private watchTrace({ executionId, taskId }: WatchScope, correlationId: string): CallbackTrace {
+    return { ...this.trace("watch", executionId, correlationId), taskId };
+  }
+
+  private logWatch(scope: WatchScope, correlationId: string, event: ApplicationEvent["event"], outcome: ApplicationEvent["outcome"], reason: ApplicationReason): void {
+    this.logCallback(this.watchTrace(scope, correlationId), event, outcome, { reason });
   }
 
   private logAttempts(traces: readonly CallbackTrace[]): void {

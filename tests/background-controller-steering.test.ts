@@ -17,6 +17,13 @@ import {
 } from "./helpers/background-controller-fixtures";
 
 
+/** Arms the execution's watch and the task's own, and returns the live registry. */
+function armBothWatches(controller: BackgroundExecutionController, executionId: string, taskId: string): Map<string, unknown> {
+  controller.watch(executionId, 600_000);
+  controller.watch(undefined, 600_000, undefined, taskId);
+  return (controller as unknown as { wakes: { watches: Map<string, unknown> } }).wakes.watches;
+}
+
 test("#823 execution.json contention after live acknowledgement never resends the steer", async (t) => {
   const scenario = await setupInterruptedMergeTask("steer-persistence", undefined, { interruptInSetup: false });
   const { controller, started, taskId } = scenario;
@@ -183,6 +190,7 @@ workerResources: { "default": { selection: { source: "external", id: "slow" }, m
     await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "running");
     const runtime = (controller as unknown as { runtimes: Map<string, { control?: ExecutorLiveControl }> }).runtimes.get(taskId);
     assert.ok(runtime, "a dispatched task registers a runtime before live-control injection");
+    const watches = armBothWatches(controller, started.executionId, taskId);
     const delivered: Array<{ interrupt?: boolean }> = [];
     runtime.control = {
       adapter: "test-binary",
@@ -217,6 +225,8 @@ workerResources: { "default": { selection: { source: "external", id: "slow" }, m
     // The controller forwards the request; the adapter's acknowledgement is
     // the truthful capability signal.
     assert.deepEqual(delivered, [{ interrupt: true }]);
+    assert.equal(task.state, "running");
+    assert.equal(watches.size, 2, "#867: a failed steer cancels no watch");
     await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
   } finally {
     await controller?.shutdown().catch(() => undefined);
@@ -266,6 +276,7 @@ workerResources: { "default": { selection: { source: "external", id: "slow" }, m
     await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "running");
     const runtime = (controller as unknown as { runtimes: Map<string, { control?: ExecutorLiveControl }> }).runtimes.get(taskId);
     assert.ok(runtime, "a dispatched task registers a runtime before live-control injection");
+    const watches = armBothWatches(controller, started.executionId, taskId);
     const delivered: Array<[string, string, { interrupt?: boolean } | undefined]> = [];
     runtime.control = {
       adapter: "test-binary",
@@ -290,7 +301,9 @@ workerResources: { "default": { selection: { source: "external", id: "slow" }, m
     // The canonical flag is preserved on the durable command record.
     assert.equal(command?.interrupt, true);
     assert.deepEqual(delivered, [["interrupt steer", "steer-supported", { interrupt: true }]]);
+    assert.equal(watches.size, 2, "#867: an interrupting steer cancels no watch");
     await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => watches.size === 0);
     // The task completed its own turn normally: no cancellation or landing
     // was forced by the steering flag.
     assert.equal(await readFile(join(root, "work.txt"), "utf8"), "done\n");

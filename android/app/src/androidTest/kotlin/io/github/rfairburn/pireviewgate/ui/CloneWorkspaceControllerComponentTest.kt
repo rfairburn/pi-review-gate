@@ -34,6 +34,7 @@ import io.github.rfairburn.pireviewgate.core.transport.PeerKey
 import io.github.rfairburn.pireviewgate.core.transport.PeerSendGuard
 import io.github.rfairburn.pireviewgate.core.transport.PeerSendReceipt
 import io.github.rfairburn.pireviewgate.ui.client.RootUIScreen
+import io.github.rfairburn.pireviewgate.ui.WorkspaceObservedState as ObservedState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.runBlocking
@@ -59,6 +60,9 @@ import java.util.concurrent.CopyOnWriteArrayList
  */
 @RunWith(AndroidJUnit4::class)
 class CloneWorkspaceControllerComponentTest : WorkspaceControllerHarness() {
+    override fun registryObservation() = ObservedState.registry()
+    override fun runtimeObservation() = ObservedState.runtime()
+
     private val url = "https://git.example.test/team/repo.git"
     private val request = "clone-request-1"
     /** Scripted owner channels this test attached; each is lost before the harness teardown. */

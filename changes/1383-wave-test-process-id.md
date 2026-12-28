@@ -1,1 +1,0 @@
-- Stop the wave worktree tests failing on Windows when a process id is reused.

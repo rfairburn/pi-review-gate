@@ -140,7 +140,7 @@
     <string name="action_create_session">New session</string>
 
     <!-- Host resources -->
-    <string name="host_resources_os">OS</string>
+    <string name="host_resources_os">OS family</string>
     <string name="host_resources_arch">Native architecture</string>
     <string name="host_resources_cpu">CPU usage</string>
     <string name="host_resources_free_ram">Free RAM</string>

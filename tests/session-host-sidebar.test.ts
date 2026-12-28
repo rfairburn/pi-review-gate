@@ -5279,7 +5279,7 @@ test("local Host resources opens, refreshes, and dismisses without roster metric
   assert.equal(harness.controller.completeHostResourcesRefresh(opened.requestId, FIRST_HOST_RESOURCES), true);
   const first = hostResourcesText(harness.controller);
   assert.match(first, /Host: Local/);
-  assert.match(first, /OS: linux/);
+  assert.match(first, /OS family: linux/);
   assert.match(first, /Native architecture: x64/);
   assert.match(first, /CPU usage: unavailable/);
   assert.doesNotMatch(first, /CPU usage: 0%/);

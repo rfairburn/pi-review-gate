@@ -305,8 +305,9 @@ Use the same row to switch again, including back to **Local**. Scroll with
 On Android, open **Hosts** and choose **Actions → Host resources** on the
 host's card. The dedicated screen describes the session host, not the phone.
 
-The host reports its operating system, native architecture, CPU usage, free
-memory and free space for each volume, identified by mount path or drive.
+The host reports its OS family (such as `darwin`, `linux` or `win32`),
+native architecture, CPU usage, free memory and free space for each volume,
+identified by mount path or drive.
 Missing measurements appear as unavailable. For example, if the host reports
 two volumes but no CPU reading, you can still check both volumes.
 

@@ -1,43 +1,19 @@
 package io.github.rfairburn.pireviewgate.ui
 
-import android.os.Build
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import io.github.rfairburn.pireviewgate.client.application.ClientApplicationController
-import io.github.rfairburn.pireviewgate.client.platform.AndroidClientPlatform
-import io.github.rfairburn.pireviewgate.core.client.connection.*
-import io.github.rfairburn.pireviewgate.core.client.platform.CachedLocalNetworkAdmission
-import io.github.rfairburn.pireviewgate.core.client.roster.*
-import io.github.rfairburn.pireviewgate.core.client.runtime.*
+import io.github.rfairburn.pireviewgate.core.client.roster.NativeCatalogScope
+import io.github.rfairburn.pireviewgate.core.client.runtime.ClientRuntime
 import io.github.rfairburn.pireviewgate.core.client.ui.*
-import io.github.rfairburn.pireviewgate.core.hosts.*
-import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationOrderCoordinator
+import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWire
-import io.github.rfairburn.pireviewgate.storage.AndroidClientStorage
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
-import org.junit.After
 import org.junit.Assert.*
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.util.concurrent.atomic.AtomicReference
-
-/**
- * The registry snapshot below reports connection generation 1; the controller observes
- * hosts through the route directory, which publishes that direct generation as this
- * value, so attached lanes carry it.
- */
-private val DIRECT_GENERATION: Long = HostRouteDirectory.directGeneration(1)
 
 /**
  * The production controller's owner-change rule for the additive native provider
@@ -45,22 +21,13 @@ private val DIRECT_GENERATION: Long = HostRouteDirectory.directGeneration(1)
  * operation is installed.
  */
 @RunWith(AndroidJUnit4::class)
-class NativeCreateControllerComponentTest {
-    @get:Rule val compose = createAndroidComposeRule<UiVerificationActivity>()
+class NativeCreateControllerComponentTest : WorkspaceControllerHarness() {
+    override fun registryObservation() = ObservedState.registry()
+    override fun runtimeObservation() = ObservedState.runtime()
 
-    private var controller: ClientApplicationController? = null
-    private var platform: AndroidClientPlatform? = null
-
-    @After fun tearDown() {
-        controller?.let { c ->
-            runCatching {
-                val field = ClientApplicationController::class.java.getDeclaredField("scope")
-                field.isAccessible = true
-                (field.get(c) as CoroutineScope).cancel()
-            }
-            runCatching { runBlocking { c.runtime.close() } }
-        }
-        platform?.let { p -> runCatching { compose.runOnIdle { p.close() } } }
+    override suspend fun closeRuntime(runtime: ClientRuntime) {
+        // Native-create previously awaited runtime close without the other suites' timeout.
+        runtime.close()
     }
 
     @Test fun ownerChangesPreserveSameOwnerAndInvalidateNativeToNoProvider() {
@@ -162,9 +129,7 @@ class NativeCreateControllerComponentTest {
             start.intent(ClientIntent.SubmitSessionCreate(ObservedState.hostE, held.workspaceDraft, held.proof,
                 CreateProviderChoice.Pi))
         }
-        val submitted = ClientApplicationController::class.java.getDeclaredField("submittedCreate")
-        submitted.isAccessible = true
-        assertNull(submitted.get(start))
+        assertNull(submitted(start))
 
         // The operator explicitly chooses one offered native kind.
         compose.runOnIdle { start.intent(ClientIntent.SelectCreateProvider(codex)) }
@@ -181,83 +146,6 @@ class NativeCreateControllerComponentTest {
         assertEquals(CreateProviderChoice.Pi, start.ui.value.dialogs.createSession?.provider)
         assertEquals(CreateProviderChoice.Pi, start.ui.value.dialogs.createSession?.shownProvider)
         assertEquals(CreateProviderChoice.Pi, start.ui.value.dialogs.createSession?.providerOptions?.first())
-    }
-
-    private fun start(): ClientApplicationController {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val settings = AndroidClientStorage.settingsStore(context)
-        val pins = AndroidClientStorage.pinStore(context)
-        val identity = AndroidClientStorage.identityStore(context)
-        val presentation = AndroidClientStorage.presentationOrderStore(context)
-        val registry = HostConnectionRegistry(settings, pins, identity, { false })
-        runBlocking { withContext(Dispatchers.IO) { registry.start() } }
-        val platformCtor = AndroidClientPlatform::class.java.declaredConstructors.single {
-            it.parameterCount == 7 && !it.isSynthetic
-        }
-        platformCtor.isAccessible = true
-        val builtPlatform = platformCtor.newInstance(
-            context.applicationContext, settings, pins, identity, presentation,
-            CachedLocalNetworkAdmission(Build.VERSION.SDK_INT), registry,
-        ) as AndroidClientPlatform
-        val controllerCtor = ClientApplicationController::class.java.declaredConstructors.single {
-            it.parameterCount == 3 && !it.isSynthetic
-        }
-        controllerCtor.isAccessible = true
-        val built = controllerCtor.newInstance(
-            builtPlatform,
-            RemotePresentationOrderCoordinator(),
-            AtomicReference<ClientApplicationController.PromptStanding?>(null),
-        ) as ClientApplicationController
-        installRuntimeObservation(built.runtime, ObservedState.runtime())
-        setRegistrySnapshot(registry, ObservedState.registry())
-        compose.runOnIdle { refresh(built) }
-        controller = built
-        platform = builtPlatform
-        return built
-    }
-
-    private fun setRegistrySnapshot(registry: HostConnectionRegistry, snapshot: ConnectionRegistrySnapshot) {
-        val field = HostConnectionRegistry::class.java.getDeclaredField("_snapshot")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        (field.get(registry) as MutableStateFlow<ConnectionRegistrySnapshot>).value = snapshot
-    }
-
-    private fun refresh(controller: ClientApplicationController) {
-        val method = ClientApplicationController::class.java.getDeclaredMethod("refresh")
-        method.isAccessible = true
-        method.invoke(controller)
-    }
-
-    /**
-     * Publish the synthetic lane observation on the flow the controller reads, and keep it
-     * there for the whole scenario.
-     *
-     * `ClientRuntime.publishState()` rebuilds the published state from the host lanes that
-     * are actually attached, and both [ClientApplicationController.intent] and
-     * `refresh()` report terminal coverage through
-     * [ClientRuntime.setTerminalInputCoverage], which republishes on every call. So one
-     * write to the runtime's own flow is rebuilt away during the very first refresh, and
-     * the next projection honestly sees three hosts with no roster, no acknowledged
-     * capability, and no advertised catalog — the create form then offers only Pi and the
-     * native choice can never be admitted or preserved.
-     *
-     * This scenario installs no lane by contract (no transport and no owner operation),
-     * so the runtime's internal publication target is pointed at a separate flow nothing
-     * reads, and the observation above stays the only thing the controller projects. Only
-     * where the observation comes from changes: the controller still projects, mints and
-     * invalidates proofs, admits, and reconciles the provider choice through production
-     * code, and no owner, catalog, capability, proof, or timing rule is relaxed.
-     */
-    private fun installRuntimeObservation(runtime: ClientRuntime, state: ClientRuntimeState) {
-        val field = ClientRuntime::class.java.getDeclaredField("stateFlow")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val published = field.get(runtime) as MutableStateFlow<ClientRuntimeState>
-        // `ClientRuntime.state` is this same object, and it is what the controller reads.
-        published.value = state
-        // Production republishes land here instead, and nothing reads this one.
-        field.set(runtime, MutableStateFlow(state))
     }
 
     private object ObservedState {
@@ -289,94 +177,36 @@ class NativeCreateControllerComponentTest {
         val legacy = availability - RosterWire.NATIVE_AVAILABILITY_CAPABILITY
         val nativeOnly = availability - RosterWire.CREATE_CAPABILITY
 
-        fun registry() = ConnectionRegistrySnapshot(
-            generation = 1,
-            settingsGeneration = 1,
-            foreground = true,
-            autoReconnectEnabled = false,
-            viewerRemoteInputEnabled = false,
-            identity = DeviceIdentityObservation.NeverInitialized,
-            storage = StorageObservation(StorageHandleState(available = true), StorageHandleState(available = true)),
-            hosts = listOf(hostA, hostB, hostC, hostD, hostE).mapIndexed { index, hostId ->
-                HostConnectionSnapshot(
-                    hostId, Endpoint("native-controller-$index.invalid", 8443), "Native owner $index",
-                    HostConnectionPhase.CONNECTED, HostConnectionReason.NONE,
-                    generation = 1, previouslyConnected = true, reconnectSuppressed = false,
-                    autoEligible = false, peerFingerprint = null,
-                )
-            },
-            pendingConsents = emptyList(),
-            notice = null,
+        fun registry() = ControllerObservations.registry(
+            listOf(hostA, hostB, hostC, hostD, hostE),
+            endpointPrefix = "native-controller", labelPrefix = "Native owner",
         )
 
-        fun runtime() = ClientRuntimeState(
-            hosts = listOf(
-                HostRuntimeState(hostA, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
-                    hostA, runA, scopeA, listOf(target),
-                )),
-                HostRuntimeState(hostB, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
-                    hostB, runB, scopeB, listOf(target),
-                )),
-                // Pi-only: it holds create but advertises no native catalog.
-                HostRuntimeState(hostC, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(hostC, runC, null, emptyList())),
-                HostRuntimeState(hostD, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
-                    hostD, runD, scopeD, listOf(target), capabilities = legacy,
-                )),
-                HostRuntimeState(hostE, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
-                    hostE, runE, scopeE, listOf(target, codex), capabilities = nativeOnly,
-                )),
-            ),
-            selection = null,
-            pendingSelection = null,
-            rememberedTarget = null,
-            restoreArmed = false,
-            visibility = VisibilitySnapshot(appForeground = true, terminalInputCovered = true),
-            viewport = null,
-            inputPolicy = io.github.rfairburn.pireviewgate.core.client.content.ContentInputPolicy(false, 0),
-            terminalInputAdmissionOpen = false,
-            closed = false,
+        val row = RemoteSessionMetadata(
+            id = "native-row",
+            label = "Synthetic native row",
+            workspace = "/synthetic/native",
+            lifecycle = RosterLifecycle.ALIVE,
+            hasLiveProcess = true,
+            inputSurface = false,
         )
 
-        private fun roster(
+        fun runtime() = ControllerObservations.runtime(listOf(
+            owner(hostA, runA, scopeA, listOf(target)),
+            owner(hostB, runB, scopeB, listOf(target)),
+            // Pi-only: it holds create but advertises no native catalog.
+            owner(hostC, runC, null, emptyList()),
+            owner(hostD, runD, scopeD, listOf(target), capabilities = legacy),
+            owner(hostE, runE, scopeE, listOf(target, codex), capabilities = nativeOnly),
+        ))
+
+        private fun owner(
             hostId: HostId,
             run: String,
             scope: NativeCatalogScope?,
             targets: List<NativeCliTarget>,
             capabilities: List<String> = availability,
-        ): RosterClientState = RosterClientState(
-            hostId = hostId.value,
-            generation = 1,
-            phase = RosterClientPhase.SUBSCRIBED,
-            projection = RosterProjection(
-                state = RosterProjectionState.CURRENT,
-                rows = listOf(RemoteSessionMetadata(
-                    id = "native-row",
-                    label = "Synthetic native row",
-                    workspace = "/synthetic/native",
-                    lifecycle = RosterLifecycle.ALIVE,
-                    hasLiveProcess = true,
-                    inputSurface = false,
-                )),
-                hostRunId = run,
-                revision = 1L,
-                subscriptionId = "synthetic-native-$run",
-                reason = null,
-                nativeCliTargets = targets,
-                nativeCatalogScope = scope,
-            ),
-            subscriptionId = "synthetic-native-$run",
-            subscriptionRunId = run,
-            capabilities = capabilities,
-            savedPolicy = null,
-            savedOwnership = null,
-            pending = emptyList(),
-            inFlightTransfer = null,
-            retiringSubscriptionId = null,
-            stopRequested = false,
-            createSequence = 0,
-            renameSequence = 0,
-            savedSequence = 0,
-            armedCloseConfirmationRows = emptyList(),
-        )
+        ) = ControllerObservations.attachedOwner(hostId, run, scope, targets, capabilities, row,
+            subscriptionPrefix = "synthetic-native")
     }
 }

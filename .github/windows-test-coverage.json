@@ -1232,6 +1232,11 @@
         ] }
       ]
     },
+    "tests/message-expansion-compiled-launch.test.ts": {
+      "triage": "a",
+      "reason": "The installed Pi renders expansion hints and handles key bindings in a real ConPTY.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full", "env": { "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1" } }]
+    },
     "tests/multi-target-steer.test.ts": {
       "triage": "a",
       "reason": "Every multi-task steering case runs on Windows against real controller persistence with simulated worker transports.",
@@ -1386,6 +1391,11 @@
         "a positively running Windows job is never announced and settles normally once its record verifies"
       ]
     },
+    "tests/pi-host-image-proof.test.ts": {
+      "triage": "a",
+      "reason": "ConPTY must stop the owned child on timeout or setup failure. The exact kitty byte stream is tested on Linux.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^forced PTY timeout:"], "env": { "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1" } }]
+    },
     "tests/pi-installed-launch.test.ts": {
       "triage": "a",
       "reason": "Installed Pi command shim on Windows: RPC timeout, PATH key, SystemRoot, detached handling (L12-405) against a real installed runtime.",
@@ -1463,6 +1473,11 @@
           }
         }
       ]
+    },
+    "tests/pi-tui-live-settings-smoke.test.ts": {
+      "triage": "a",
+      "reason": "The installed Pi drives the workspace picker and external editor in a real ConPTY.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full", "env": { "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1" } }]
     },
     "tests/pi-tui-live-evidence-settings-smoke.test.ts": {
       "triage": "c",
@@ -4116,6 +4131,20 @@
         "a theme or shortcut save that stays refused is explained without the system error",
         "shutdown finishes a waiting settings save, or reports the one it could not make",
         "the roster store reports a refused save as one that can be tried again"
+      ]
+    },
+    "tests/test-pty.test.ts": {
+      "triage": "a",
+      "reason": "The shared terminal helper opens a real ConPTY. Windows stops a child by closing its console and reports the exit once nothing uses it.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a child that exits by itself reports its own exit code and gets no signal",
+        "a timeout stops a child and its helper that both ignore hangup and termination"
       ]
     },
     "tests/windows-pty-late-exit-code.test.ts": {

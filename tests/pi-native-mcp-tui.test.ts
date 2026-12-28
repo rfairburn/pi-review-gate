@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { existsSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,24 +16,13 @@ import {
 } from "./pi-native-mcp-fixture";
 import type { FixtureEvent, ProbeDump } from "./pi-native-mcp-fixture";
 import { skipOrFail } from "./bridge-fakes";
+import { ptyProblem, withPty, type PtyExit, type TestPty } from "./helpers/test-pty";
 
 const projectRoot = join(dirname(__dirname), "..");
-const DRIVER_OVERALL_TIMEOUT_MS = 7 * 60_000;
+const SESSION_LIMIT_MS = 6 * 60_000;
 const TEST_TIMEOUT_MS = 10 * 60_000;
 let candidatePackageRoot: string | undefined;
 let candidateEntryPromise: Promise<string> | undefined;
-
-type DriverStep = { index: number; type?: string; ok: boolean; detail?: string; screen?: string; error?: string };
-type DriverResult = {
-  ok: boolean;
-  alive: boolean;
-  exitedNormally?: boolean;
-  pid?: number;
-  steps: DriverStep[];
-  counters: Record<string, number>;
-  lastScreen: string;
-  error?: string;
-};
 
 type LifecycleAction =
   | { type: "dump"; name: string }
@@ -41,11 +30,6 @@ type LifecycleAction =
   | { type: "manager_toggle"; server: string; desired: "enable" | "disable" }
   | { type: "manager_exposure"; server: string; desired: "codemode" | "deferred" | "direct" }
   | { type: "command"; command: string; initializeCount: number; toolsListCount: number };
-
-function hasPython3(): boolean {
-  const result = spawnSync("python3", ["-c", "print(1)"], { stdio: "ignore", timeout: 5_000 });
-  return !result.error && result.status === 0;
-}
 
 function fixtureGitEnvironment(home: string, tempDir: string, globalConfig: string): NodeJS.ProcessEnv {
   return {
@@ -288,216 +272,7 @@ function assertSearchMissing(record: FixtureEvent, name: string): void {
   else assert.ok(!content.includes(name), "disabled result content must omit the withdrawn tool name");
 }
 
-async function runDriver(
-  driverPath: string,
-  sandbox: string,
-  resultPath: string,
-  environment: NodeJS.ProcessEnv,
-): Promise<DriverResult> {
-  return await new Promise<DriverResult>((resolve) => {
-    const child = spawn("python3", [driverPath, sandbox, resultPath], {
-      detached: true,
-      stdio: ["ignore", "ignore", "pipe"],
-      env: environment,
-    });
-    let stderr = "";
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = (stderr + chunk.toString("utf8")).slice(-30_000);
-    });
-    let settled = false;
-    let hardKill: NodeJS.Timeout | undefined;
-    const timeout = setTimeout(() => {
-      if (!child.pid) return;
-      try { process.kill(-child.pid, "SIGTERM"); } catch { /* driver already exited */ }
-      hardKill = setTimeout(() => {
-        try { process.kill(-child.pid!, "SIGKILL"); } catch { /* process group is gone */ }
-      }, 4_000);
-    }, DRIVER_OVERALL_TIMEOUT_MS);
-    const finish = (fallback: DriverResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      if (hardKill) clearTimeout(hardKill);
-      try {
-        const result = JSON.parse(readFileSync(resultPath, "utf8")) as DriverResult;
-        if (stderr) result.error = `${result.error ?? ""}\npython driver stderr:\n${stderr}`;
-        resolve(result);
-      } catch {
-        if (stderr) fallback.error = `${fallback.error ?? ""}\npython driver stderr:\n${stderr}`;
-        resolve(fallback);
-      }
-    };
-    child.once("error", (error) => finish({ ok: false, alive: false, steps: [], counters: {}, lastScreen: "", error: `python driver spawn failed: ${String(error)}` }));
-    child.once("exit", (code, signal) => finish({
-      ok: false,
-      alive: false,
-      steps: [],
-      counters: {},
-      lastScreen: "",
-      error: `python driver exited without result.json (code ${String(code)}, signal ${String(signal)})`,
-    }));
-  });
-}
-
-/**
- * Loads only the driver's original top-level `pump` definition via AST (no
- * driver top-level process setup runs) and drives it with a stubbed monotonic
- * clock against the real `select.select` on an idle pipe. Each case reports
- * the select timeouts it observed, how often the child was polled, the final
- * clock, and any exception.
- */
-const PUMP_HARNESS = String.raw`
-import ast, json, os, select, sys, types
-
-driver_path = sys.argv[1]
-with open(driver_path, encoding="utf-8") as handle:
-    tree = ast.parse(handle.read(), driver_path)
-pumps = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "pump"]
-if len(pumps) != 1:
-    raise SystemExit("driver must define exactly one top-level pump()")
-code = compile(ast.fix_missing_locations(ast.Module(body=pumps, type_ignores=[])), driver_path, "exec")
-
-class DriverAbort(Exception):
-    pass
-
-def run(start, seconds, overall_deadline, on_poll=None):
-    clock = {"now": start}
-    timeouts, polls = [], []
-    read_fd, write_fd = os.pipe()
-    def monotonic():
-        return clock["now"]
-    def recording_select(rlist, wlist, xlist, timeout):
-        timeouts.append(timeout)
-        result = select.select(rlist, wlist, xlist, timeout)
-        clock["now"] += timeout
-        return result
-    namespace = {
-        "__builtins__": __builtins__,
-        "time": types.SimpleNamespace(monotonic=monotonic),
-        "select": types.SimpleNamespace(select=recording_select),
-        "os": os,
-        "master": read_fd,
-        "buffer": bytearray(),
-        "alive": True,
-        "OVERALL_SECONDS": 360,
-        "overall_deadline": overall_deadline,
-        "DriverAbort": DriverAbort,
-    }
-    def poll_child():
-        polls.append(clock["now"])
-        if on_poll:
-            on_poll(clock, namespace)
-    namespace["poll_child"] = poll_child
-    exec(code, namespace)
-    error = None
-    try:
-        namespace["pump"](seconds)
-    except Exception as caught:
-        error = f"{type(caught).__name__}: {caught}"
-    finally:
-        os.close(read_fd)
-        os.close(write_fd)
-    return {"error": error, "timeouts": timeouts, "polls": len(polls), "finalClock": clock["now"]}
-
-def cross_deadline(clock, _namespace):
-    # Scheduling delay lands after the loop's deadline check but before the
-    # select timeout is computed.
-    if clock["now"] < 101.0:
-        clock["now"] = 101.25
-
-def child_exits(_clock, namespace):
-    namespace["alive"] = False
-
-print(json.dumps({
-    "crossing": run(100.0, 1.0, 1000.0, cross_deadline),
-    "slices": run(100.0, 0.4, 1000.0),
-    "overallCap": run(100.0, 5.0, 100.2),
-    "overallAbort": run(100.0, 1.0, 100.0),
-    "childExit": run(100.0, 1.0, 1000.0, child_exits),
-}))
-`;
-
-type PumpCase = { error: string | null; timeouts: number[]; polls: number; finalClock: number };
-
-test("PTY driver pump never passes a negative select timeout when its deadline passes mid-iteration", { timeout: 60_000 }, (t) => {
-  if (!hasPython3()) {
-    skipOrFail(t, "native MCP TUI driver regression prerequisite unavailable: python3");
-    return;
-  }
-  const driverPath = join(projectRoot, "tests", "fixtures", "pi-native-mcp-tui-driver.py");
-  const run = spawnSync("python3", ["-I", "-c", PUMP_HARNESS, driverPath], { encoding: "utf8", timeout: 30_000 });
-  assert.equal(run.status, 0, `pump harness failed: ${String(run.error ?? "")}\n${run.stdout}\n${run.stderr}`);
-  const cases = JSON.parse(run.stdout) as Record<string, PumpCase>;
-  const near = (actual: number, expected: number, label: string): void =>
-    assert.ok(Math.abs(actual - expected) < 1e-9, `${label}: expected ${expected}, got ${actual}`);
-
-  const crossing = cases.crossing!;
-  assert.equal(crossing.error, null, "a deadline crossed between monotonic reads must not reach select as a negative timeout");
-  assert.deepEqual(crossing.timeouts, [0], "the crossed deadline clamps to one non-blocking select, never a negative or extended wait");
-  assert.equal(crossing.polls, 1, "the loop terminates on the original deadline after the crossed iteration");
-  near(crossing.finalClock, 101.25, "crossing final clock");
-
-  const slices = cases.slices!;
-  assert.equal(slices.error, null);
-  assert.equal(slices.timeouts.length, 3, "a 0.4s pump still waits in 0.15s slices up to its deadline");
-  for (const timeout of slices.timeouts) assert.ok(timeout > 0 && timeout <= 0.15, `slice timeout out of bounds: ${timeout}`);
-  near(slices.finalClock, 100.4, "the original per-call deadline is not extended");
-
-  const overallCap = cases.overallCap!;
-  assert.equal(overallCap.error, null);
-  near(overallCap.finalClock, 100.2, "the overall elapsed deadline still caps a longer pump");
-
-  const overallAbort = cases.overallAbort!;
-  assert.match(overallAbort.error ?? "", /^DriverAbort: PTY lifecycle exceeded its 360s overall deadline$/,
-    "an exhausted overall deadline still aborts before any select");
-  assert.deepEqual(overallAbort.timeouts, []);
-
-  const childExit = cases.childExit!;
-  assert.equal(childExit.error, null);
-  assert.deepEqual(childExit.timeouts, [], "a reaped child still ends the pump before select");
-  assert.equal(childExit.polls, 1);
-});
-
-/**
- * Prerequisites shared by every candidate TUI session test. Returns the host
- * and compiled-candidate prerequisites, or skips with the real reasons.
- */
-function tuiPrerequisites(t: { skip(message?: string): void }): {
-  host: NonNullable<ReturnType<typeof describeFixturePrerequisites>["host"]>;
-  compiler: string;
-  driverPath: string;
-} | undefined {
-  const prerequisites = describeFixturePrerequisites({ candidateEntry: null });
-  if (!prerequisites.ok || !prerequisites.host) {
-    skipOrFail(t, `native Pi 1.x TUI prerequisites unavailable: ${prerequisites.problems.join("; ")}`);
-    return undefined;
-  }
-  const host = prerequisites.host;
-  if (!hasPython3()) {
-    skipOrFail(t, "native MCP TUI smoke prerequisite unavailable: python3");
-    return undefined;
-  }
-  const compiler = resolveCompiler();
-  if (!compiler || !existsSync(join(projectRoot, "node_modules"))) {
-    skipOrFail(t, "native MCP TUI scratch-build prerequisite unavailable: repository TypeScript/node_modules");
-    return undefined;
-  }
-  const driverPath = join(projectRoot, "tests", "fixtures", "pi-native-mcp-tui-driver.py");
-  assert.ok(existsSync(driverPath), `dedicated PTY driver missing: ${driverPath}`);
-  return { host, compiler, driverPath };
-}
-
-/**
- * One isolated candidate TUI sandbox: synthetic home/agent dir with the
- * zero-model deferred-off gate config, a trusted scratch Git project carrying
- * the fixture MCP server (optional explicit `exposure`), and every file the
- * PTY driver reads or writes. The caller owns the lifecycle actions.
- */
-async function prepareTuiSandbox(
-  t: { after(callback: () => void | Promise<void>): void },
-  compiler: string,
-  options: { serverExposure?: "codemode" | "deferred" | "direct" } = {},
-): Promise<{
+interface TuiSandbox {
   sandbox: string;
   home: string;
   agentDir: string;
@@ -518,7 +293,240 @@ async function prepareTuiSandbox(
   runTag: string;
   echoName: string;
   counterName: string;
-}> {
+}
+
+const DOWN = "\x1b[B";
+const UP = "\x1b[A";
+const ENTER = "\r";
+const ESCAPE = "\x1b";
+const CTRL_C = "\x03";
+
+/** Drives one Pi session's prompt and `/mcp` manager through its terminal. */
+class TuiDriver {
+  readonly counters: Record<string, number> = {};
+
+  constructor(private readonly pty: TestPty, private readonly paths: TuiSandbox) {}
+
+  async run(action: LifecycleAction): Promise<void> {
+    switch (action.type) {
+      case "dump": return await this.dump(action.name);
+      case "turn": return await this.turn(action);
+      case "manager_toggle": return await this.toggleServer(action.server, action.desired);
+      case "manager_exposure": return await this.changeExposure(action.server, action.desired);
+      case "command":
+        await this.chat(action.command);
+        await this.waitForEvents("initialize", action.initializeCount);
+        await this.waitForEvents("tools_list", action.toolsListCount);
+        await this.pty.settle(600);
+    }
+  }
+
+  async waitForEvents(name: string, count: number): Promise<void> {
+    await this.pty.waitFor(`server ${name} count >= ${count}`, () => this.eventCount(name) >= count, 45_000);
+  }
+
+  private eventCount(name: string): number {
+    try {
+      return parseJsonLines(this.paths.eventLog).filter((event) => event.event === name).length;
+    } catch {
+      return 0; // The server is still writing its last line.
+    }
+  }
+
+  private async chat(text: string): Promise<void> {
+    await this.pty.send(text + ENTER, 550);
+  }
+
+  /** The highlighted menu row holds `target`, and was drawn after the last key. */
+  private selected(target: string): boolean {
+    const wanted = target.toLowerCase();
+    return this.pty.fresh().toLowerCase().includes(wanted)
+      && this.pty.screen().some((row) => /^\s*[→›❯➤>]\s/.test(row) && row.toLowerCase().includes(wanted));
+  }
+
+  /** Wait for a menu that lists `target`, then move down to it. */
+  private async select(target: string, timeoutMs: number): Promise<void> {
+    await this.pty.waitFor(`${target} in the native menu`,
+      () => this.pty.fresh().toLowerCase().includes(target.toLowerCase()), timeoutMs);
+    for (let moves = 0; !this.selected(target); moves += 1) {
+      if (moves === 24) throw new Error(`the native menu never selected ${target}`);
+      await this.pty.send(DOWN, 180);
+    }
+  }
+
+  private async openServer(server: string): Promise<void> {
+    await this.chat("/mcp");
+    await this.select(server, 20_000);
+    await this.pty.send(ENTER, 500);
+  }
+
+  private async closeManager(server: string): Promise<void> {
+    // The server's own menu is nested inside the server list. The first Esc
+    // returns to that list, the second to the chat editor.
+    await this.pty.send(ESCAPE, 350);
+    await this.pty.waitFor(`the server list with ${server} selected`, () => this.selected(server), 10_000);
+    await this.pty.send(ESCAPE, 350);
+    // A fresh probe write proves commands reach chat again; the unchanged
+    // startup header is not guaranteed to be redrawn.
+    await this.dump("manager-closed");
+  }
+
+  private async toggleServer(server: string, desired: "enable" | "disable"): Promise<void> {
+    const event = desired === "disable" ? "shutdown" : "initialize";
+    const wanted = this.eventCount(event) + 1;
+    const wantedLists = this.eventCount("tools_list") + 1;
+    await this.openServer(server);
+    if (!await this.pty.until(() => this.eventCount(event) >= wanted, 1_500)) {
+      await this.select(desired === "disable" ? "Disable" : "Enable", 10_000);
+      await this.pty.send(ENTER, 500);
+    }
+    await this.waitForEvents(event, wanted);
+    if (desired === "enable") await this.waitForEvents("tools_list", wantedLists);
+    await this.closeManager(server);
+  }
+
+  private async changeExposure(server: string, desired: string): Promise<void> {
+    await this.openServer(server);
+    await this.select("Exposure", 10_000);
+    await this.pty.send(ENTER, 500);
+    await this.pty.settle(400);
+    // The current value is preselected. Down, down, up, up reaches all three
+    // rows whether or not the menu wraps.
+    for (const key of [DOWN, DOWN, UP, UP]) {
+      if (this.selected(desired)) break;
+      await this.pty.send(key, 180);
+    }
+    if (!this.selected(desired)) throw new Error(`the exposure menu never selected ${desired}`);
+    await this.pty.send(ENTER, 500);
+    await this.pty.settle(600);
+    await this.closeManager(server);
+  }
+
+  private async dump(name: string): Promise<void> {
+    const written = join(this.paths.stateDir, "probe-dump.json");
+    const modified = (): bigint => statSync(written, { bigint: true, throwIfNoEntry: false })?.mtimeNs ?? 0n;
+    const previous = modified();
+    await this.chat("/native-mcp-probe dump");
+    await this.pty.waitFor(`the native probe's ${name} snapshot`, () => {
+      if (modified() <= previous) return false;
+      try {
+        return (JSON.parse(readFileSync(written, "utf8")) as ProbeDump).requested === "dump";
+      } catch {
+        return false; // The probe is still writing.
+      }
+    }, 20_000);
+    copyFileSync(written, join(this.paths.stateDir, `snapshot-${name}.json`));
+  }
+
+  private async turn(action: Extract<LifecycleAction, { type: "turn" }>): Promise<void> {
+    const temporary = `${this.paths.turnScriptPath}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(action.script)}\n`);
+    renameSync(temporary, this.paths.turnScriptPath);
+    await this.chat(action.message);
+    await this.pty.waitFor(action.marker, () => this.pty.fresh().includes(action.marker), 75_000);
+    await this.pty.settle(600);
+    this.counters[action.name] = Number.parseInt(readFileSync(this.paths.counterFile, "utf8"), 10) || 0;
+  }
+}
+
+/** Run every action in one Pi TUI process, then quit it with Ctrl+C twice. */
+async function runLifecycle(
+  cliEntry: string,
+  hostAgentDir: string,
+  paths: TuiSandbox,
+  actions: LifecycleAction[],
+): Promise<{ exit: PtyExit; counters: Record<string, number> }> {
+  return await withPty({
+    file: process.execPath,
+    args: [
+      cliEntry,
+      "--no-extensions",
+      // --no-extensions also disables Pi's native MCP/codemode/tool-search
+      // extensions. Explicitly load those real host resources while keeping
+      // all ambient/user/project extension discovery disabled.
+      "--extension", "builtin:mcp",
+      "--extension", "builtin:codemode",
+      "--extension", "builtin:tool-search",
+      "--extension", paths.candidateEntry,
+      "--extension", paths.probeEntry,
+      "--extension", paths.observerEntry,
+      "--no-session", "--offline", "--no-context-files", "--no-skills",
+      "--no-themes", "--no-prompt-templates", "--approve",
+    ],
+    cwd: paths.workspace,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin",
+      LANG: process.env.LANG ?? "C.UTF-8",
+      LC_ALL: process.env.LC_ALL,
+      TMPDIR: paths.sandbox,
+      HOME: paths.home,
+      USERPROFILE: paths.home,
+      PI_CODING_AGENT_DIR: paths.agentDir,
+      PI_REVIEW_GATE_CODEMODE_DEFAULT: "1",
+      PRG_FIXTURE_AGENT_DIR: hostAgentDir,
+      PRG_FIXTURE_STATE_DIR: paths.stateDir,
+      PRG_FIXTURE_TOOL_OBSERVATIONS: paths.toolObservationPath,
+    },
+    limitMs: SESSION_LIMIT_MS,
+  }, async (pty) => {
+    const driver = new TuiDriver(pty, paths);
+    let step = "startup";
+    try {
+      await pty.waitFor("Pi's prompt", () => pty.fresh().includes("operating mode:"), 45_000);
+      await driver.waitForEvents("initialize", 1);
+      await driver.waitForEvents("tools_list", 1);
+      for (const [index, action] of actions.entries()) {
+        step = `step ${index} (${action.type})`;
+        await driver.run(action);
+      }
+      step = "quit";
+      await pty.send(CTRL_C + CTRL_C, 200);
+      return { exit: await pty.waitForExit(30_000), counters: driver.counters };
+    } catch (error) {
+      throw new Error(`native MCP TUI ${step} failed: ${error instanceof Error ? error.message : String(error)}\n`
+        + `last screen:\n${pty.screen().join("\n")}`, { cause: error });
+    }
+  });
+}
+
+/**
+ * Prerequisites shared by every candidate TUI session test. Returns the host
+ * and compiled-candidate prerequisites, or skips with the real reasons.
+ */
+function tuiPrerequisites(t: { skip(message?: string): void }): {
+  host: NonNullable<ReturnType<typeof describeFixturePrerequisites>["host"]>;
+  compiler: string;
+} | undefined {
+  const prerequisites = describeFixturePrerequisites({ candidateEntry: null });
+  if (!prerequisites.ok || !prerequisites.host) {
+    skipOrFail(t, `native Pi 1.x TUI prerequisites unavailable: ${prerequisites.problems.join("; ")}`);
+    return undefined;
+  }
+  const host = prerequisites.host;
+  const problem = ptyProblem();
+  if (problem) {
+    skipOrFail(t, `native MCP TUI prerequisite unavailable: ${problem}`);
+    return undefined;
+  }
+  const compiler = resolveCompiler();
+  if (!compiler || !existsSync(join(projectRoot, "node_modules"))) {
+    skipOrFail(t, "native MCP TUI scratch-build prerequisite unavailable: repository TypeScript/node_modules");
+    return undefined;
+  }
+  return { host, compiler };
+}
+
+/**
+ * One isolated candidate TUI sandbox: synthetic home/agent dir with the
+ * zero-model deferred-off gate config, a trusted scratch Git project carrying
+ * the fixture MCP server (optional explicit `exposure`), and every file the
+ * session reads or writes. The caller owns the lifecycle actions.
+ */
+async function prepareTuiSandbox(
+  t: { after(callback: () => void | Promise<void>): void },
+  compiler: string,
+  options: { serverExposure?: "codemode" | "deferred" | "direct" } = {},
+): Promise<TuiSandbox> {
   const sandbox = await mkdtemp(join(tmpdir(), "prg-native-mcp-tui-"));
   t.after(() => rm(sandbox, { recursive: true, force: true }));
   const home = join(sandbox, "home");
@@ -605,11 +613,10 @@ async function prepareTuiSandbox(
 test("native MCP disable/enable/reconnect are observed in one candidate Pi TUI session", { timeout: TEST_TIMEOUT_MS }, async (t) => {
   const prerequisites = tuiPrerequisites(t);
   if (!prerequisites) return;
-  const { host, compiler, driverPath } = prerequisites;
+  const { host, compiler } = prerequisites;
 
   const paths = await prepareTuiSandbox(t, compiler);
-  const { sandbox, home, agentDir, workspace, stateDir, candidateEntry, probeEntry, observerEntry,
-    eventLog, counterFile, toolObservationPath, runTag, echoName, counterName } = paths;
+  const { stateDir, eventLog, counterFile, toolObservationPath, runTag, echoName, counterName } = paths;
 
   const phases = {
     initial: {
@@ -690,35 +697,8 @@ test("native MCP disable/enable/reconnect are observed in one candidate Pi TUI s
       ),
     },
   ];
-  await writeFile(join(sandbox, "lifecycle.json"), JSON.stringify(actions, null, 2));
-
-  const resultPath = join(sandbox, "driver-result.json");
-  const driver = await runDriver(driverPath, sandbox, resultPath, {
-    PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin",
-    LANG: process.env.LANG ?? "C.UTF-8",
-    LC_ALL: process.env.LC_ALL,
-    TMPDIR: sandbox,
-    NODE_BIN: process.execPath,
-    PRG_PI_CLI: host.cliEntry,
-    PRG_CANDIDATE: candidateEntry,
-    PRG_PROBE: probeEntry,
-    PRG_OBSERVER: observerEntry,
-    PRG_PROJECT: workspace,
-    PRG_HOME: home,
-    PRG_AGENT_DIR: agentDir,
-    PRG_HOST_AGENT_DIR: host.agentDir,
-    PRG_FIXTURE_STATE_DIR: stateDir,
-    PRG_FIXTURE_TOOL_OBSERVATIONS: toolObservationPath,
-  });
-  const failures = driver.steps.filter((step) => !step.ok);
-  assert.ok(
-    driver.ok,
-    `native MCP TUI lifecycle failed${driver.error ? `: ${driver.error}` : ""}\n`
-      + `${failures.map((step) => `step ${step.index} (${step.type ?? "?"}): ${step.error ?? step.detail ?? "failed"}\n${step.screen ?? ""}`).join("\n---\n")}`
-      + `\nlast screen:\n${driver.lastScreen}`,
-  );
-  assert.equal(driver.alive, false, "PTY cleanup must leave no live Pi TUI process");
-  assert.equal(driver.exitedNormally, true, "the real Pi TUI must exit on the scripted Ctrl+C-twice shutdown, not merely be killed by cleanup");
+  const session = await runLifecycle(host.cliEntry, host.agentDir, paths, actions);
+  assert.deepEqual(session.exit, { exitCode: 0 }, "the real Pi TUI must exit by itself on the scripted Ctrl+C-twice shutdown");
 
   const snapshots = new Map<string, ProbeDump>();
   for (const name of ["initial", "disabled", "enabled", "reconnected"]) {
@@ -770,7 +750,7 @@ test("native MCP disable/enable/reconnect are observed in one candidate Pi TUI s
   );
   assert.equal(Number.parseInt((await readFile(counterFile, "utf8")).trim(), 10), 3,
     "the real server counter must preserve state across disable/enable and reconnect");
-  assert.deepEqual(driver.counters, { initial: 1, disabled: 1, enabled: 2, reconnected: 3 },
+  assert.deepEqual(session.counters, { initial: 1, disabled: 1, enabled: 2, reconnected: 3 },
     "the TUI-side checkpoints must observe no disabled counter effect and continuity through reconnect");
   assert.equal(serverEvents.filter((event) => event.event === "initialize").length, 3,
     "initial connection, UI enable, and same-session native reconnect must each initialize the real server");
@@ -800,20 +780,18 @@ test("native MCP disable/enable/reconnect are observed in one candidate Pi TUI s
   }
   assert.equal(resultIsError(codemodeResults[1]!), true,
     `the disabled native callee must fail inside the active codemode call; observed content: ${resultContent(codemodeResults[1]!)}`);
-  assert.ok(driver.pid && driver.pid > 0, "PTY driver must report the single TUI process it kept through all manager operations");
 });
 
 test("live direct-to-codemode exposure change is not re-declared without a search (#279)", { timeout: TEST_TIMEOUT_MS }, async (t) => {
   const prerequisites = tuiPrerequisites(t);
   if (!prerequisites) return;
-  const { host, compiler, driverPath } = prerequisites;
+  const { host, compiler } = prerequisites;
 
   // The fixture server starts with DIRECT exposure: its tools are ordinary,
   // so the deferred-off candidate declares them in the full active base and
   // Pi declares them natively as well.
   const paths = await prepareTuiSandbox(t, compiler, { serverExposure: "direct" });
-  const { sandbox, home, agentDir, workspace, stateDir, candidateEntry, probeEntry, observerEntry,
-    eventLog, counterFile, toolObservationPath, runTag, echoName, counterName } = paths;
+  const { stateDir, eventLog, counterFile, toolObservationPath, runTag, echoName, counterName } = paths;
 
   const preMessage = `native-mcp-ui-direct-pre-${runTag}`;
   const scriptMessage = `native-mcp-ui-direct-script-${runTag}`;
@@ -876,35 +854,8 @@ test("live direct-to-codemode exposure change is not re-declared without a searc
     },
     { type: "dump", name: "after-search" },
   ];
-  await writeFile(join(sandbox, "lifecycle.json"), JSON.stringify(actions, null, 2));
-
-  const resultPath = join(sandbox, "driver-result.json");
-  const driver = await runDriver(driverPath, sandbox, resultPath, {
-    PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin",
-    LANG: process.env.LANG ?? "C.UTF-8",
-    LC_ALL: process.env.LC_ALL,
-    TMPDIR: sandbox,
-    NODE_BIN: process.execPath,
-    PRG_PI_CLI: host.cliEntry,
-    PRG_CANDIDATE: candidateEntry,
-    PRG_PROBE: probeEntry,
-    PRG_OBSERVER: observerEntry,
-    PRG_PROJECT: workspace,
-    PRG_HOME: home,
-    PRG_AGENT_DIR: agentDir,
-    PRG_HOST_AGENT_DIR: host.agentDir,
-    PRG_FIXTURE_STATE_DIR: stateDir,
-    PRG_FIXTURE_TOOL_OBSERVATIONS: toolObservationPath,
-  });
-  const failures = driver.steps.filter((step) => !step.ok);
-  assert.ok(
-    driver.ok,
-    `direct-exposure TUI lifecycle failed${driver.error ? `: ${driver.error}` : ""}\n`
-      + `${failures.map((step) => `step ${step.index} (${step.type ?? "?"}): ${step.error ?? step.detail ?? "failed"}\n${step.screen ?? ""}`).join("\n---\n")}`
-      + `\nlast screen:\n${driver.lastScreen}`,
-  );
-  assert.equal(driver.alive, false, "PTY cleanup must leave no live Pi TUI process");
-  assert.equal(driver.exitedNormally, true, "the real Pi TUI must exit on the scripted Ctrl+C-twice shutdown");
+  const session = await runLifecycle(host.cliEntry, host.agentDir, paths, actions);
+  assert.deepEqual(session.exit, { exitCode: 0 }, "the real Pi TUI must exit by itself on the scripted Ctrl+C-twice shutdown");
 
   const snapshots = new Map<string, ProbeDump>();
   for (const name of ["initial", "after-exposure-change", "after-search"]) {

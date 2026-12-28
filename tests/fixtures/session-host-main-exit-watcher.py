@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Wait for one exact, already-owned macOS/Linux PID to emit a kernel exit event."""
+"""Wait for one exact, already-owned macOS/Linux PID to emit a kernel exit event.
+
+Node has no built-in kqueue or pidfd exit event for a PID it did not spawn.
+"""
 
 import os
 import select

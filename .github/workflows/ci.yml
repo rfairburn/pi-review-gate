@@ -748,6 +748,27 @@ jobs:
           PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
           PI_REVIEW_GATE_EXPECT_PI_VERSION: "1.12.0"
         run: node --test dist-test/tests/pi-installed-launch.test.js
+      - name: Live settings and expansion in the installed Pi (Windows ConPTY)
+        env:
+          PI_REVIEW_GATE_INSTALLED_AGENT: ${{ runner.temp }}\pi-ui-runtime\node_modules\@earendil-works\pi-coding-agent
+          PI_REVIEW_GATE_INSTALLED_PI_BIN: ${{ runner.temp }}\pi-ui-runtime\node_modules\.bin
+          PI_REVIEW_GATE_CANDIDATE_ENTRY: ${{ github.workspace }}\dist\src\index.js
+          PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
+          PI_REVIEW_GATE_EXPECT_PI_VERSION: "1.12.0"
+        run: |
+          $name = "fd-v10.5.2-x86_64-pc-windows-msvc"
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/sharkdp/fd/releases/download/v10.5.2/$name.zip" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne "7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153b6") {
+            throw "Unexpected fd archive digest"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          $env:PI_REVIEW_GATE_FD = Join-Path $env:RUNNER_TEMP "$name\fd.exe"
+          node --test dist-test/tests/pi-tui-live-settings-smoke.test.js dist-test/tests/message-expansion-compiled-launch.test.js
+      - name: Image fixture forced PTY cleanup (Windows ConPTY)
+        env:
+          PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
+        run: node --test --test-name-pattern="^forced PTY timeout:" dist-test/tests/pi-host-image-proof.test.js
       - name: Saved search parity with the installed Pi (native Windows)
         # The saved-conversation search is compared with the pinned Pi's own
         # matcher over real saved files. A missing runtime fails, never skips.
@@ -2200,6 +2221,7 @@ jobs:
           dist-test/tests/review-state-save-contention.test.js
           dist-test/tests/session-host-save-contention.test.js
           dist-test/tests/windows-pty-late-exit-code.test.js
+          dist-test/tests/test-pty.test.js
           dist-test/tests/short-folder-names.test.js
       - name: Live browser TLS fixtures with native Web Crypto certificates (Node 24)
         # #833: three live cases served real TLS origins with certificates

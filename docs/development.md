@@ -367,9 +367,9 @@ invocation runner does not remove those or ordinary build outputs and caches.
   field, Enter staging the value into the task catalog, the reopen prefill, no
   field text leaking into the chat draft, no accidental chat/command submission,
   and the documented Ctrl+C-twice host exit. Every wait is time-bounded; the
-  driver kills the forked PTY child's process group on exit, and on the overall
-  timeout the driver's group is killed (the PTY child then sees the closed
-  master and hangs up). Locally the smoke skips when a prerequisite is missing;
+  shared TypeScript PTY helper waits for the child it started to exit.
+  On timeout it stops the owned process group on POSIX or closes the console
+  on Windows. Locally the smoke skips when a prerequisite is missing;
   under `PI_REVIEW_GATE_REQUIRE_PI_HOST=1` (CI) a missing prerequisite is a hard
   failure. CI additionally links the checkout's `node_modules` and `scripts`
   into the disposable candidate directory (the compiled entry resolves
@@ -393,6 +393,12 @@ invocation runner does not remove those or ordinary build outputs and caches.
   type `docs/` in the workspace field, press Ctrl+C once, then Enter — the empty
   value is rejected with the unique "Workspace must be a non-empty string."
   notice, and reopening shows no prefill.
+- **Python in tests:** use Python only to test Python code or when Node
+  cannot provide the behavior under test. Explain why in the test. Use
+  `tests/helpers/test-pty.ts` for Pi terminal interaction and screen checks.
+  The Main exit watcher needs kernel events for a process it did not spawn.
+  The POSIX raw editor recorder must run outside Node to prove the bytes
+  reach a non-Node editor without a JavaScript shim.
 - **`python3`** is required by the native macOS Main tests for their kernel
   process-exit observer (see [Native macOS legs](#native-macos-legs-685)). DDGS
   interactions are mocked in the suite. In the runtime, Python is used only by

@@ -2181,7 +2181,8 @@
     },
     "tests/session-host-native-backend.test.ts": {
       "triage": "c",
-      "reason": "\"native session-host backend compatibility is POSIX-only in this alpha\" (L176 / L226)."
+      "reason": "\"native session-host backend compatibility is POSIX-only in this alpha\" (staticPrerequisites in the shared fixture).",
+      "via": "tests/helpers/session-host-native-pty-fixture.ts"
     },
     "tests/session-host-native-background-counts.test.ts": {
       "triage": "a",
@@ -2960,7 +2961,8 @@
     },
     "tests/session-host-native-question.test.ts": {
       "triage": "c",
-      "reason": "\"native session-host backend compatibility is POSIX-only in this alpha\" (L176 / L226)."
+      "reason": "\"native session-host backend compatibility is POSIX-only in this alpha\" (staticPrerequisites in the shared fixture).",
+      "via": "tests/helpers/session-host-native-pty-fixture.ts"
     },
     "tests/session-host-native-raw-editor.test.ts": {
       "triage": "a",

@@ -45,7 +45,6 @@ import io.github.rfairburn.pireviewgate.core.protocol.content.TERMINAL_GRAPHICS_
 import io.github.rfairburn.pireviewgate.core.protocol.content.NativeIoInputKind
 import io.github.rfairburn.pireviewgate.core.protocol.content.NativeIoSource
 import io.github.rfairburn.pireviewgate.core.protocol.content.NativeIoStartupSource
-import io.github.rfairburn.pireviewgate.core.protocol.content.TerminalFrame
 import io.github.rfairburn.pireviewgate.core.protocol.content.TerminalGraphicsClip
 import io.github.rfairburn.pireviewgate.core.protocol.content.TerminalGraphicsCrop
 import io.github.rfairburn.pireviewgate.core.protocol.content.TerminalGraphicsFrame
@@ -794,25 +793,58 @@ class TerminalSurfaceComponentTest {
     }
 
     /**
-     * A held decode from an image frame must be retired when its replacement has
-     * no graphics or no placements. Otherwise the old generation still matches,
+     * A held decode from an image frame must be retired by every image clear,
+     * including binding removal, rejected frames and layouts, zero grids, and
+     * graphics-free replacements. Otherwise the old generation still matches,
      * so its result is retained and reserves the surface's bitmap budget even
-     * though the frame no longer asks for any image.
+     * though the surface no longer asks for that image.
      */
-    @Test fun graphicsFreeReplacementRecyclesStaleHeldDecodeWithoutOccupyingBudget() {
+    @Test fun allImageClearsRecycleStaleHeldDecodeWithoutOccupyingBudget() {
         val png = pngBase64()
-        assertHeldDecodeRecycledAfterReplacement("no graphics", png) { frame ->
-            frame.copy(graphics = null)
+        assertHeldDecodeRecycledAfterClear("no graphics", png) { pane, binding ->
+            pane.setBinding(binding.copy(
+                publishSequence = binding.publishSequence + 1,
+                frame = binding.frame.copy(graphics = null),
+            ))
         }
-        assertHeldDecodeRecycledAfterReplacement("empty placements", png) { frame ->
-            frame.copy(graphics = TerminalGraphicsFrame(emptyList(), emptyList(), emptyList()))
+        assertHeldDecodeRecycledAfterClear("empty placements", png) { pane, binding ->
+            pane.setBinding(binding.copy(
+                publishSequence = binding.publishSequence + 1,
+                frame = binding.frame.copy(
+                    graphics = TerminalGraphicsFrame(emptyList(), emptyList(), emptyList()),
+                ),
+            ))
+        }
+        assertHeldDecodeRecycledAfterClear("binding cleared", png) { pane, _ ->
+            pane.setBinding(null)
+        }
+        assertHeldDecodeRecycledAfterClear("contradictory source", png) { pane, binding ->
+            pane.setBinding(binding.copy(
+                publishSequence = binding.publishSequence + 1,
+                ownerRun = "contradictory-owner-run",
+            ))
+            assertTrue("contradictory source was not rejected", privateField(pane, "frameRejected") as Boolean)
+        }
+        assertHeldDecodeRecycledAfterClear("zero grid", png) { pane, _ ->
+            pane.layout(0, 0, 0, 0)
+        }
+        assertHeldDecodeRecycledAfterClear("rejected layout", png) { pane, binding ->
+            pane.setBinding(binding.copy(
+                publishSequence = binding.publishSequence + 1,
+                // Valid for the binding, but over TerminalCellLayout.MAX_DIMENSION.
+                frame = binding.frame.copy(cols = 1_001),
+            ))
+            assertTrue("invalid frame layout was not rejected", privateField(pane, "frameRejected") as Boolean)
+        }
+        assertHeldDecodeRecycledAfterClear("detachment", png) { pane, _ ->
+            detach(pane)
         }
     }
 
-    private fun assertHeldDecodeRecycledAfterReplacement(
+    private fun assertHeldDecodeRecycledAfterClear(
         label: String,
         pngBase64: String,
-        replacementFrame: (TerminalFrame) -> TerminalFrame,
+        clear: (TerminalSurfaceView, TerminalViewBinding) -> Unit,
     ) {
         val deliveryHeld = CountDownLatch(1)
         val held = AtomicReference<Runnable?>(null)
@@ -850,10 +882,6 @@ class TerminalSurfaceComponentTest {
             ),
         )
         val imageBinding = base.copy(frame = imageFrame)
-        val graphicsFreeBinding = imageBinding.copy(
-            publishSequence = imageBinding.publishSequence + 1,
-            frame = replacementFrame(imageFrame),
-        )
         var surface: TerminalSurfaceView? = null
         var delivered = false
         try {
@@ -880,15 +908,15 @@ class TerminalSurfaceComponentTest {
                 assertEquals("$label: held delivery owns the decoder slot",
                     0, deliverySlots(decoder).freeSlots)
 
-                pane.setBinding(graphicsFreeBinding)
+                clear(pane, imageBinding)
 
-                assertTrue("$label: graphics-free replacement advances image generation",
+                assertTrue("$label: image clear advances image generation",
                     privateLong(pane, "imageGeneration") > oldGeneration)
                 assertTrue("$label: old pending image is cleared",
                     privateCollection(pane, "pendingImageIds").isEmpty())
                 assertTrue("$label: no stale image is retained",
                     privateMap(pane, "decodedImages").isEmpty())
-                assertEquals("$label: replacement leaves budget clean",
+                assertEquals("$label: clear leaves budget clean",
                     0L, bitmapBudget(pane).reservedBytes)
             }
             compose.runOnIdle {
@@ -941,6 +969,14 @@ class TerminalSurfaceComponentTest {
             type = type.superclass
         }
         error("Held decode delivery retains no bitmap")
+    }
+
+    private fun detach(surface: TerminalSurfaceView) {
+        // This pane is deliberately not attached by the fixture, so invoke the
+        // lifecycle callback directly to exercise the real detachment clear path.
+        val method = TerminalSurfaceView::class.java.getDeclaredMethod("onDetachedFromWindow")
+        method.isAccessible = true
+        method.invoke(surface)
     }
 
     private fun privateField(target: Any, name: String): Any? {

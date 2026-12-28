@@ -1,9 +1,9 @@
-- Retire in-flight terminal image decodes when a replacement frame is
-  graphics-free.
+- Retire in-flight terminal image decodes on every image clear.
 
-  `TerminalSurfaceView.prepareImages` now advances the image decoder generation
-  before returning for a frame with no graphics or no placements, so a stale
-  held decode is recycled by the decoder instead of reserving the surface's
-  bitmap budget. The new Android instrumentation regression holds a decode,
-  replaces the frame, and verifies the stale result is recycled without
+  `TerminalSurfaceView.clearImages` now advances the image decoder generation
+  before recycling retained state, including binding removal, contradictory
+  sources, zero grids, rejected layouts, detachment, and graphics-free frames
+  with no placements. `prepareImages` reuses that generation rather than
+  advancing it again. The Android instrumentation regression holds decodes
+  across these clear paths and verifies stale results are recycled without
   occupying the bitmap budget.

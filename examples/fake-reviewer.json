@@ -19,7 +19,13 @@
     }
   },
   "review": {
-    "activeReviewers": [
+    "primaryReviewers": [
+      {
+        "source": "external",
+        "id": "fake-reviewer"
+      }
+    ],
+    "subtaskReviewers": [
       {
         "source": "external",
         "id": "fake-reviewer"

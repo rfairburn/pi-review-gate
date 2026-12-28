@@ -87,7 +87,6 @@ const claudeExternal: SelectionExpectation = { source: "external", id: "claude" 
 const CONTRACTS: Record<string, ExampleContract> = {
   "delegated-execution.json": {
     scopedModels: [],
-    // Legacy review.activeReviewers import: the same set becomes both layers.
     primary: [{ source: "external", id: "codex-sol" }],
     subtask: [{ source: "external", id: "codex-sol" }],
     reviewers: [
@@ -428,6 +427,11 @@ for (const [name, contract] of Object.entries(CONTRACTS)) {
   test(`example ${name} strictly normalizes and resolves its intended reviewers`, async () => {
     const raw = await readFile(join(ROOT, "examples", name), "utf8");
     const config = normalizeConfig(JSON.parse(raw));
+
+    // Shipped examples store the current split fields, not the legacy import.
+    assert.equal(config.review?.activeReviewers, undefined, `${name}: legacy activeReviewers`);
+    assert.ok(config.review?.primaryReviewers, `${name}: stored primaryReviewers`);
+    assert.ok(config.review?.subtaskReviewers, `${name}: stored subtaskReviewers`);
 
     const settings = effectiveReviewSettings(config);
     assert.deepEqual(settings.primaryReviewers, contract.primary, `${name}: primary selection`);

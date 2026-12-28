@@ -7,7 +7,10 @@
   "maxSnapshotBytes": 52428800,
   "retainBundles": "on-failure",
   "review": {
-    "activeReviewers": [
+    "primaryReviewers": [
+      { "source": "pi", "model": "ollama/glm-5.2" }
+    ],
+    "subtaskReviewers": [
       { "source": "pi", "model": "ollama/glm-5.2" }
     ]
   }

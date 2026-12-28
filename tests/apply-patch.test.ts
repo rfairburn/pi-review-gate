@@ -1270,6 +1270,84 @@ test("a failing later operation stops the request and preserves earlier successe
   }
 });
 
+const REQUESTED_DIFF_LIMIT = 4_000;
+const TRUNCATION_MARKER = "\n[... truncated ...]";
+
+test("requested patch previews keep 4000 characters and clip longer patches on success and failure", async () => {
+  const dir = await tempWorkspace();
+  try {
+    const { execute } = harness();
+    for (const length of [REQUESTED_DIFF_LIMIT, REQUESTED_DIFF_LIMIT + 1]) {
+      const previewOf = (patch: string): string => {
+        assert.equal(patch.length, length);
+        return length === REQUESTED_DIFF_LIMIT ? patch : patch.slice(0, REQUESTED_DIFF_LIMIT) + TRUNCATION_MARKER;
+      };
+
+      const added = `added-${length}.txt`;
+      const addBody = "a".repeat(length - envelope(`*** Add File: ${added}`, "+").length);
+      const addPatch = envelope(`*** Add File: ${added}`, `+${addBody}`);
+      const success = await execute({ patch: addPatch }, { cwd: dir });
+      assert.equal(success.details.requestedDiff, previewOf(addPatch));
+      assert.equal(await readFile(join(dir, added), "utf8"), `${addBody}\n`);
+
+      // The delete fails after the add, so the error carries the same preview.
+      const kept = `kept-${length}.txt`;
+      const failing = (body: string): string =>
+        envelope(`*** Add File: ${kept}`, `+${body}`, "*** Delete File: missing.txt");
+      const keptBody = "k".repeat(length - failing("").length);
+      const failingPatch = failing(keptBody);
+      await assert.rejects(
+        execute({ patch: failingPatch }, { cwd: dir }),
+        (error: Error & { details?: Record<string, any> }) => {
+          assert.equal(error.details?.requestedDiff, previewOf(failingPatch));
+          assert.equal(error.details?.failed.path, "missing.txt");
+          assert.equal(error.details?.applied.length, 1);
+          return true;
+        },
+      );
+      assert.equal(await readFile(join(dir, kept), "utf8"), `${keptBody}\n`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("per-operation update previews keep 4000 characters and clip longer diffs", async () => {
+  const dir = await tempWorkspace();
+  try {
+    const { execute } = harness();
+    for (const length of [REQUESTED_DIFF_LIMIT, REQUESTED_DIFF_LIMIT + 1]) {
+      const body = "b".repeat(length - "@@\n-old\n+".length);
+      const changed = `@@\n-old\n+${body}`;
+      const context = "s".repeat(length - "@@\n ".length);
+      const noChange = `@@\n ${context}`;
+      assert.equal(changed.length, length);
+      assert.equal(noChange.length, length);
+      await writeFile(join(dir, "edit.txt"), "old\n", "utf8");
+      await writeFile(join(dir, "move.txt"), "old\n", "utf8");
+      await writeFile(join(dir, "same.txt"), `${context}\n`, "utf8");
+
+      const result = await execute({
+        patch: envelope(
+          "*** Update File: edit.txt", changed,
+          "*** Update File: move.txt", `*** Move to: moved-${length}.txt`, changed,
+          "*** Update File: same.txt", noChange,
+        ),
+      }, { cwd: dir });
+      const preview = (diff: string): string =>
+        length === REQUESTED_DIFF_LIMIT ? diff : diff.slice(0, REQUESTED_DIFF_LIMIT) + TRUNCATION_MARKER;
+      assert.deepEqual(
+        result.details.operations.map((operation: Record<string, any>) => operation.requestedDiff),
+        [preview(changed), preview(changed), preview(noChange)],
+      );
+      assert.equal(await readFile(join(dir, "edit.txt"), "utf8"), `${body}\n`);
+      assert.equal(await readFile(join(dir, `moved-${length}.txt`), "utf8"), `${body}\n`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("sequential same-path operations apply in order like Codex (no duplicate rejection)", async () => {
   const dir = await tempWorkspace();
   try {

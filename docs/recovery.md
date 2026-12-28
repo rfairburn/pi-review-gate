@@ -422,7 +422,8 @@ the worktrees of other subtasks that finish. So is a temporary folder it may
 still be using, and the message names it; delete it once no Git process uses it.
 These folders hold line-ending conversions, conflict merges, comparisons, salvage
 indexes (`pi-review-salvage-*`), index checks (`pi-review-gate-index-*`) and ignore
-matching (`pi-review-gate-ignore-*`).
+matching (`pi-review-gate-ignore-*`). Index files in a review checkpoint's own folder
+are kept there without being named.
 
 Five cases differ:
 

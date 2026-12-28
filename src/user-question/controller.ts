@@ -608,12 +608,12 @@ export class UserQuestionController {
         const idle = source?.isIdle ? source.isIdle() : true;
         if (!idle) {
           // Ordinary non-interrupting steering while busy; never an abort.
-          await send(message, { deliverAs: "steer" });
+          await send.call(host, message, { deliverAs: "steer" });
           sent = true;
           return;
         }
         // Idle: the supported normal delivery path (immediate send, new turn).
-        await send(message);
+        await send.call(host, message);
         sent = true;
       } catch {
         // Delivery failure is reported by the host's own error surface; the

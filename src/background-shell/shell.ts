@@ -158,6 +158,76 @@ function existsOrFalse(exists: (path: string) => boolean, path: string): boolean
   }
 }
 
+/** What a throwing `where` runner counts as: a failed attempt, not a timeout,
+ *  so it is never retried. */
+const FAILED_WHERE_ATTEMPT: Readonly<WindowsWhereProbe> = { status: null, stdout: "" };
+
+function whereTimedOut(probe: WindowsWhereProbe): boolean {
+  return probe.error?.code === "ETIMEDOUT";
+}
+
+/** One `where` lookup, retried exactly once with the longer bound when it
+ *  timed out (#405). Exit 1 is `where` answering "not found", and any other
+ *  outcome is already an answer. */
+function whereWithRetry(executable: string, deps: WindowsPowerShellDiscoveryDeps): WindowsWhereProbe {
+  const runWhere = deps.runWhere ?? runWhereSync;
+  const attempt = (timeoutMs: number): WindowsWhereProbe => {
+    try {
+      return runWhere(executable, timeoutMs);
+    } catch {
+      return FAILED_WHERE_ATTEMPT;
+    }
+  };
+  const first = attempt(WINDOWS_WHERE_TIMEOUT_MS);
+  return whereTimedOut(first) ? attempt(WINDOWS_WHERE_RETRY_TIMEOUT_MS) : first;
+}
+
+/** whereWithRetry through the asynchronous runner. */
+async function whereWithRetryAsync(executable: string, deps: WindowsPowerShellDiscoveryDeps): Promise<WindowsWhereProbe> {
+  const runWhere = deps.runWhereAsync ?? runWhereAsync;
+  const attempt = async (timeoutMs: number): Promise<WindowsWhereProbe> => {
+    try {
+      return await runWhere(executable, timeoutMs);
+    } catch {
+      return FAILED_WHERE_ATTEMPT;
+    }
+  };
+  const first = await attempt(WINDOWS_WHERE_TIMEOUT_MS);
+  return whereTimedOut(first) ? attempt(WINDOWS_WHERE_RETRY_TIMEOUT_MS) : first;
+}
+
+/** The output of a successful lookup, else "". A timed-out lookup is not an
+ *  answer even when the same result also carries exit status 0 and captured
+ *  output: Node reports those fields separately, so neither makes the lookup
+ *  successful, and the chain must keep going. */
+function whereOutput(probe: WindowsWhereProbe): string {
+  return !whereTimedOut(probe) && probe.status === 0 ? probe.stdout : "";
+}
+
+/** Pi's first-line rule: only the first reported line is considered, and only
+ *  when the existence check accepts it. */
+function firstWhereMatch(probe: WindowsWhereProbe, deps: WindowsPowerShellDiscoveryDeps): string | null {
+  const output = whereOutput(probe);
+  if (!output) return null;
+  const firstLine = output.trim().split(/\r?\n/)[0];
+  return firstLine && existsOrFalse(deps.pathExists ?? windowsPathExists, firstLine) ? firstLine : null;
+}
+
+/** Every existing, de-duplicated line of one resolved `where` probe, in order. */
+function allWhereMatches(probe: WindowsWhereProbe, deps: WindowsPowerShellDiscoveryDeps): string[] {
+  const output = whereOutput(probe);
+  if (!output) return [];
+  const pathExists = deps.pathExists ?? windowsPathExists;
+  const matches: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const candidate = line.trim();
+    if (!candidate) continue;
+    if (matches.some((seen) => seen.toLowerCase() === candidate.toLowerCase())) continue;
+    if (existsOrFalse(pathExists, candidate)) matches.push(candidate);
+  }
+  return matches;
+}
+
 /**
  * Find an executable the way Pi's `findExecutableOnPath` does on Windows:
  * `where` can report paths that do not exist, so the first reported line must
@@ -174,32 +244,7 @@ export function findWindowsExecutable(
   executable: string,
   deps: WindowsPowerShellDiscoveryDeps = {},
 ): string | null {
-  const runWhere = deps.runWhere ?? runWhereSync;
-  const pathExists = deps.pathExists ?? windowsPathExists;
-  // Pi wraps the lookup so an unexpected throw reads as "not found" instead of
-  // escaping discovery. A throw is not a timeout, so it is never retried.
-  const attempt = (timeoutMs: number): WindowsWhereProbe => {
-    try {
-      return runWhere(executable, timeoutMs);
-    } catch {
-      return { status: null, stdout: "" };
-    }
-  };
-  const first = attempt(WINDOWS_WHERE_TIMEOUT_MS);
-  // Only a timeout is retried, and only once: exit 1 is `where` answering
-  // "not found", and any other outcome is already an answer.
-  const resolved = first.error?.code === "ETIMEDOUT"
-    ? attempt(WINDOWS_WHERE_RETRY_TIMEOUT_MS)
-    : first;
-  // A timed-out lookup is not an answer even when the same result also carries
-  // exit status 0 and captured output: Node reports those fields separately, so
-  // neither makes the lookup successful, and the chain must keep going.
-  if (resolved.error?.code === "ETIMEDOUT") return null;
-  if (resolved.status === 0 && resolved.stdout) {
-    const firstMatch = resolved.stdout.trim().split(/\r?\n/)[0];
-    if (firstMatch && existsOrFalse(pathExists, firstMatch)) return firstMatch;
-  }
-  return null;
+  return firstWhereMatch(whereWithRetry(executable, deps), deps);
 }
 
 /**
@@ -367,48 +412,7 @@ export function findWindowsExecutableMatches(
   executable: string,
   deps: WindowsPowerShellDiscoveryDeps = {},
 ): string[] {
-  const runWhere = deps.runWhere ?? runWhereSync;
-  const pathExists = deps.pathExists ?? windowsPathExists;
-  const attempt = (timeoutMs: number): WindowsWhereProbe => {
-    try {
-      return runWhere(executable, timeoutMs);
-    } catch {
-      return { status: null, stdout: "" };
-    }
-  };
-  const first = attempt(WINDOWS_WHERE_TIMEOUT_MS);
-  const resolved = first.error?.code === "ETIMEDOUT" ? attempt(WINDOWS_WHERE_RETRY_TIMEOUT_MS) : first;
-  return whereMatches(resolved, pathExists);
-}
-
-/** Every existing, de-duplicated line of one resolved `where` probe; a timed
- *  out or unsuccessful probe has none. Shared by both runners. */
-function whereMatches(resolved: WindowsWhereProbe, pathExists: (path: string) => boolean): string[] {
-  if (resolved.error?.code === "ETIMEDOUT") return [];
-  if (resolved.status !== 0 || !resolved.stdout) return [];
-  const matches: string[] = [];
-  for (const line of resolved.stdout.split(/\r?\n/)) {
-    const candidate = line.trim();
-    if (!candidate) continue;
-    if (matches.some((seen) => seen.toLowerCase() === candidate.toLowerCase())) continue;
-    if (existsOrFalse(pathExists, candidate)) matches.push(candidate);
-  }
-  return matches;
-}
-
-/** One `where` lookup through the asynchronous runner, with the same single
- *  retry-on-timeout and throw-is-a-failed-attempt rules as the sync path. */
-async function whereAsyncWithRetry(executable: string, deps: WindowsPowerShellDiscoveryDeps): Promise<WindowsWhereProbe> {
-  const runWhere = deps.runWhereAsync ?? runWhereAsync;
-  const attempt = async (timeoutMs: number): Promise<WindowsWhereProbe> => {
-    try {
-      return await runWhere(executable, timeoutMs);
-    } catch {
-      return { status: null, stdout: "" };
-    }
-  };
-  const first = await attempt(WINDOWS_WHERE_TIMEOUT_MS);
-  return first.error?.code === "ETIMEDOUT" ? attempt(WINDOWS_WHERE_RETRY_TIMEOUT_MS) : first;
+  return allWhereMatches(whereWithRetry(executable, deps), deps);
 }
 
 /** findWindowsExecutableMatches through the asynchronous runner. */
@@ -416,7 +420,7 @@ export async function findWindowsExecutableMatchesAsync(
   executable: string,
   deps: WindowsPowerShellDiscoveryDeps = {},
 ): Promise<string[]> {
-  return whereMatches(await whereAsyncWithRetry(executable, deps), deps.pathExists ?? windowsPathExists);
+  return allWhereMatches(await whereWithRetryAsync(executable, deps), deps);
 }
 
 /** findWindowsExecutable (Pi's first-line rule) through the asynchronous runner. */
@@ -424,13 +428,7 @@ async function findWindowsExecutableAsync(
   executable: string,
   deps: WindowsPowerShellDiscoveryDeps,
 ): Promise<string | null> {
-  const resolved = await whereAsyncWithRetry(executable, deps);
-  if (resolved.error?.code === "ETIMEDOUT") return null;
-  if (resolved.status === 0 && resolved.stdout) {
-    const firstMatch = resolved.stdout.trim().split(/\r?\n/)[0];
-    if (firstMatch && existsOrFalse(deps.pathExists ?? windowsPathExists, firstMatch)) return firstMatch;
-  }
-  return null;
+  return firstWhereMatch(await whereWithRetryAsync(executable, deps), deps);
 }
 
 /**
@@ -481,7 +479,7 @@ export function createWindowsJobShellSelector(
       ...deps,
       runWhereAsync: async (executable, timeoutMs) => {
         const probe = await runWhere(executable, timeoutMs);
-        if (probe.error?.code === "ETIMEDOUT") timedOut.add(executable);
+        if (whereTimedOut(probe)) timedOut.add(executable);
         else timedOut.delete(executable);
         return probe;
       },

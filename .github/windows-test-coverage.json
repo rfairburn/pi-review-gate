@@ -4107,6 +4107,7 @@
         "a settings file that stays open reports one failure and keeps the old setting",
         "a theme saved after its pane was closed still applies, and a late failure is still shown",
         "shortcuts saved after their editor was closed still apply",
+        "a theme or shortcut save that stays refused is explained without the system error",
         "shutdown finishes a waiting settings save, or reports the one it could not make",
         "the roster store reports a refused save as one that can be tried again"
       ]

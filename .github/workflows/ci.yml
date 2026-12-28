@@ -1016,7 +1016,7 @@ jobs:
       - name: Direct Git clone and failure handling
         timeout-minutes: 3
         run: node --test dist-test/tests/session-host-workspace-clone.test.js
-      # #833: nineteen session-instance cases run natively on this Windows
+      # #833: twenty session-instance cases run natively on this Windows
       # runner. The two real host-descriptor cases assert the complete
       # platform-native descriptor composed by src/session-host/launch.ts:
       # Windows runs the canonical Pi CLI through the host Node executable

@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { REPLACE_ATTEMPTS, REPLACE_RETRY_MS, retryRefusedReplace } from "../src/replace-file";
 import { appearancePath, writeAppearanceConfig } from "../src/session-host/appearance-store";
-import { hostShortcutsPath, readHostShortcutConfig, writeHostLoggingConfig } from "../src/session-host/host-shortcuts-store";
+import { hostShortcutsPath, readHostShortcutConfig, writeHostLoggingConfig, writeHostShortcutConfig } from "../src/session-host/host-shortcuts-store";
 import {
   nativeManagedAssociationPath, readNativeManagedAssociations, writeNativeManagedAssociations, type NativeManagedAssociationOwner,
 } from "../src/session-host/native-managed-association-store";
@@ -341,6 +341,80 @@ test("shortcuts saved after their editor was closed still apply", { skip: window
     main.harness.terminal.emitInput("\x1b[116;7u"); // the new toggle key
     await nextTurn();
     assert.equal(main.sidebar().visible, !before, "the saved toggle key works at once");
+  } finally {
+    assert.equal(await closeWithSignal(main.harness), 0);
+  }
+});
+
+const THEME_FAILURE = "Appearance settings could not be saved; the previous appearance remains active";
+const SHORTCUTS_FAILURE = "Host shortcut settings could not be saved; previous bindings remain active";
+const NEW_SHORTCUTS = { toggle: "ctrl+alt+t", returnToMain: "ctrl+alt+m" };
+
+test("a theme or shortcut save that stays refused is explained without the system error", { skip: windowsOnly }, async (t) => {
+  const agentDir = agentDirectory(t);
+  writeAppearanceConfig(agentDir, { theme: "dark" });
+  writeHostShortcutConfig(agentDir, { toggle: "f8", returnToMain: "f9" });
+  const main = mainOver(agentDir);
+  const paths = [appearancePath(agentDir), hostShortcutsPath(agentDir)];
+  const before = paths.map((path) => readFileSync(path, "utf8"));
+  const pane = () => main.sidebar().renderForm(100, 30).lines.join(" ").replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
+  try {
+    await ready(main.harness);
+    const errors = t.mock.method(main.sidebar(), "showError");
+    const held = paths.map((path) => openSync(path, "r"));
+    try {
+      await choose(main.harness, "Settings");
+      await choose(main.harness, "Theme");
+      await choose(main.harness, "Light");
+      await until(() => pane().includes(THEME_FAILURE), "the Theme pane explains the failure");
+      assert.doesNotMatch(pane(), /EPERM|EBUSY|EACCES|rename|\.tmp/);
+      main.harness.terminal.emitInput(ESC);
+      await nextTurn();
+      await choose(main.harness, "Host shortcuts");
+      main.harness.terminal.emitInput(ENTER);
+      await until(() => pane().includes(SHORTCUTS_FAILURE), "the shortcut editor explains the failure");
+      assert.doesNotMatch(pane(), /EPERM|EBUSY|EACCES|rename|\.tmp/);
+      assert.equal(errors.mock.callCount(), 0);
+
+      // No pane is waiting for these two, so the sidebar shows them.
+      main.act({ type: "theme-save", requestId: 900, theme: "light" });
+      await until(() => errors.mock.callCount() === 1, "the sidebar explains the theme failure");
+      main.act({ type: "host-shortcuts-save", requestId: 901, bindings: NEW_SHORTCUTS });
+      await until(() => errors.mock.callCount() === 2, "the sidebar explains the shortcut failure");
+      assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [THEME_FAILURE, SHORTCUTS_FAILURE]);
+    } finally {
+      for (const fd of held) closeSync(fd);
+    }
+    assert.deepEqual(paths.map((path) => readFileSync(path, "utf8")), before);
+  } finally {
+    assert.equal(await closeWithSignal(main.harness), 0);
+  }
+});
+
+test("a settings save hides system errors but keeps messages that help correct the setting", async (t) => {
+  const agentDir = agentDirectory(t);
+  let failure = new Error();
+  const refuse = () => { throw failure; };
+  const main = mainOver(agentDir, { writeAppearanceConfig: refuse, writeHostShortcutConfig: refuse });
+  try {
+    await ready(main.harness);
+    const errors = t.mock.method(main.sidebar(), "showError");
+    const shown = (error: Error, bindings = NEW_SHORTCUTS): unknown[] => {
+      failure = error;
+      errors.mock.resetCalls();
+      main.act({ type: "theme-save", requestId: 900, theme: "light" });
+      main.act({ type: "host-shortcuts-save", requestId: 901, bindings });
+      return errors.mock.calls.map((call) => call.arguments[0]);
+    };
+    for (const code of ["ENOSPC", "EACCES", "EROFS", "UNKNOWN"]) {
+      const error = Object.assign(new Error(`${code}: failed, open '/private/settings.json.tmp'`), { code, syscall: "open" });
+      assert.deepEqual(shown(error), [THEME_FAILURE, SHORTCUTS_FAILURE], code);
+    }
+    const helpful = "existing settings contain malformed JSON; the existing file was not replaced";
+    assert.deepEqual(shown(new Error(helpful)), [helpful, helpful]);
+    const [, invalid] = shown(new Error(helpful), { toggle: "f8", returnToMain: "f8" });
+    assert.match(String(invalid), /must|different|distinct|same/i, "an invalid shortcut is still explained");
+    assert.notEqual(invalid, SHORTCUTS_FAILURE);
   } finally {
     assert.equal(await closeWithSignal(main.harness), 0);
   }

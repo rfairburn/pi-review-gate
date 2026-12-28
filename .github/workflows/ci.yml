@@ -766,6 +766,8 @@ jobs:
           $env:PI_REVIEW_GATE_FD = Join-Path $env:RUNNER_TEMP "$name\fd.exe"
           node --test dist-test/tests/pi-tui-live-settings-smoke.test.js dist-test/tests/message-expansion-compiled-launch.test.js
       - name: Image fixture forced PTY cleanup (Windows ConPTY)
+        env:
+          PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
         run: node --test --test-name-pattern="^forced PTY timeout:" dist-test/tests/pi-host-image-proof.test.js
       - name: Saved search parity with the installed Pi (native Windows)
         # The saved-conversation search is compared with the pinned Pi's own

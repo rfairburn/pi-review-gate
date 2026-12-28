@@ -99,10 +99,14 @@ test("a child still in the test's own process group is signalled alone", { timeo
   // An ordinary child shares this process's group, as a terminal child does until
   // it has started its own session. Signalling that group would end this test.
   const shared = spawn(process.execPath, ["-e", LAST_RESORT], { stdio: "ignore" });
-  const exited = once(shared, "exit");
-  signalOwnedChild(shared.pid!, "SIGTERM");
-  await exited;
-  assertGone(shared.pid!);
+  try {
+    const exited = once(shared, "exit");
+    signalOwnedChild(shared.pid!, "SIGTERM");
+    await exited;
+    assertGone(shared.pid!);
+  } finally {
+    shared.kill("SIGKILL");
+  }
   for (const pid of [0, 1, -1, Number.NaN]) {
     assert.throws(() => signalOwnedChild(pid, "SIGTERM"), /refusing to signal/);
   }

@@ -57,6 +57,8 @@ function loadPty(): typeof import("@lydell/node-pty") {
 function signalGroup(pid: number, signal: NodeJS.Signals): boolean {
   // Zero and one would address this test's own group or every process.
   if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error(`refusing to signal pid ${pid}`);
+  // Windows has no POSIX process groups. Signal only the owned PID there.
+  if (process.platform === "win32") return false;
   try {
     process.kill(-pid, signal);
     return true;
@@ -96,6 +98,11 @@ export class TestPty {
     // Everything that can fail comes before the spawn.
     const { spawn } = loadPty();
     const env = Object.fromEntries(Object.entries(options.env).filter(([, value]) => value !== undefined));
+    if (process.platform === "win32") {
+      const root = env.SystemRoot ?? process.env.SystemRoot ?? process.env.WINDIR;
+      if (!root) throw new Error("Windows PTY requires SystemRoot");
+      env.SystemRoot = root;
+    }
     this.terminal = new Terminal({ cols, rows, allowProposedApi: true });
     this.deadline = performance.now() + options.limitMs;
     this.pty = spawn(file, args, { name: "xterm-256color", cols, rows, cwd, env: { ...env, TERM: "xterm-256color" }, useConptyDll: true });

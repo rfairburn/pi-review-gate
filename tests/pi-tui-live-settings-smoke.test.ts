@@ -82,10 +82,6 @@ const SESSION_LIMIT_MS = 8 * 60_000;
 
 const screenText = (pty: TestPty): string => pty.screen().join("\n");
 
-/** Pi can wrap an unbroken field value with whitespace in its fresh render. */
-const frameContains = (current: string, marker: string): boolean =>
-  current.includes(marker) || current.replace(/\s+/g, "").includes(marker.replace(/\s+/g, ""));
-
 /** The shared headless screen is the VT implementation used by TestPty. */
 async function checkTerminalDecoder(): Promise<void> {
   const probe = new Terminal({ cols: 16, rows: 2, allowProposedApi: true });
@@ -142,7 +138,7 @@ async function assertLatest(pty: TestPty, step: DriverStep): Promise<void> {
   await pty.settle(400);
   requireStatusMarker(pty);
   let current = pty.fresh();
-  const includesPresent = (): boolean => includes.every((marker) => frameContains(current, marker));
+  const includesPresent = (): boolean => includes.every((marker) => current.includes(marker));
   if (!includesPresent()) {
     await pty.until(() => {
       current = pty.fresh();
@@ -152,10 +148,10 @@ async function assertLatest(pty: TestPty, step: DriverStep): Promise<void> {
   }
   requireStatusMarker(pty);
   for (const marker of includes) {
-    assert.ok(frameContains(current, marker), `fresh frame missing ${JSON.stringify(marker)}\nfresh output:\n${current.slice(-4_000)}`);
+    assert.ok(current.includes(marker), `fresh frame missing ${JSON.stringify(marker)}\nfresh output:\n${current.slice(-4_000)}`);
   }
   for (const marker of excludes) {
-    assert.ok(!frameContains(current, marker), `fresh frame unexpectedly contains ${JSON.stringify(marker)}`);
+    assert.ok(!current.includes(marker), `fresh frame unexpectedly contains ${JSON.stringify(marker)}`);
   }
 }
 

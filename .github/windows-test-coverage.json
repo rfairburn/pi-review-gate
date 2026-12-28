@@ -1380,7 +1380,7 @@
     "tests/pi-host-image-proof.test.ts": {
       "triage": "a",
       "reason": "ConPTY must stop the owned child on timeout or setup failure. The exact kitty byte stream is tested on Linux.",
-      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^forced PTY timeout:"] }]
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^forced PTY timeout:"], "env": { "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1" } }]
     },
     "tests/pi-installed-launch.test.ts": {
       "triage": "a",

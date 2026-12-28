@@ -288,6 +288,7 @@ import { isOwnerSavedWindowFacts, type OwnerSavedWindowFacts } from "./network/p
 import { isSavedRowRecovery, type SavedRowRecovery } from "./network/peer-recover";
 import { isNativeNameSelection, isOwnerCodexRenameRowStillCurrent } from "./network/peer-rename";
 import { LoggingPane, type DisplayedLoggingPane } from "./sidebar-logging-pane";
+import { ThemePane, type DisplayedThemePane } from "./sidebar-theme-pane";
 import {
   blankLines,
   labeledFieldRows,
@@ -306,9 +307,7 @@ import {
 } from "./sidebar-scrollbar";
 import {
   DEFAULT_SIDEBAR_THEME,
-  SIDEBAR_THEME_IDS,
   SIDEBAR_THEME_SGR_CODES,
-  isSidebarThemeId,
   parseSidebarThemeId,
   sidebarPaletteFor,
   sidebarThemeLabel,
@@ -2884,7 +2883,7 @@ function mouseAuthorizationKey(
   formHost: DisplayedFormHostRow | undefined,
   formProvider: DisplayedFormProviderRow | undefined,
   settings: DisplayedSettingsRows | undefined,
-  theme: DisplayedSettingsRows | undefined,
+  theme: DisplayedThemePane | undefined,
   workspaceMode?: DisplayedWorkspaceMode,
   formTextFields: readonly DisplayedFormTextField[] = [],
   savedQuery?: DisplayedSavedQuery,
@@ -5177,11 +5176,8 @@ export class SidebarController {
   private palette: SidebarPalette = sidebarPaletteFor(DEFAULT_SIDEBAR_THEME);
   /** One bounded notice about the stored appearance (read refusal or save failure). */
   private themeNoticeValue: string | undefined;
-  private pendingThemeSave: { readonly requestId: number; readonly theme: SidebarThemeId } | undefined;
-  /** Highlighted row of the Theme pane (kept while it stays open). */
-  private themeSelectedId: SidebarThemeId | undefined;
-  /** Exact rows/geometry drawn by the last complete Theme-pane render. */
-  private themeDisplay: DisplayedSettingsRows | undefined;
+  /** The Theme picker's selection, drawn rows, and outstanding save. */
+  private readonly themePane: ThemePane;
   /** Highlighted row of the Settings submenu (one of the SettingsRowKey ids). */
   private settingsSelectedKey: string | undefined;
   /** Exact rows/geometry drawn by the last complete Settings-submenu render. */
@@ -5503,6 +5499,7 @@ export class SidebarController {
     this.themeNoticeValue = options.themeNotice === undefined
       ? undefined
       : sanitizeBounded(options.themeNotice, ERROR_TEXT_MAX_CODEPOINTS);
+    this.themePane = this.createThemePane();
     this.onAction = options.onAction;
     this.onInvalidate = options.onInvalidate;
     this._visible = options.initialVisible ?? true;
@@ -7051,7 +7048,7 @@ export class SidebarController {
     // stay open: the roster keeps focus where it is and nothing is emitted.
     if ((this.formKind === "settings" || this.formKind === "theme") && !this.settingsEntryAvailable()) {
       this.settingsDisplay = undefined;
-      this.themeDisplay = undefined;
+      this.themePane.forgetDisplay();
       this.formKind = undefined;
       this.settingsPaneReturn = false;
       if (this._focus === "form") this._focus = "sidebar";
@@ -7381,7 +7378,7 @@ export class SidebarController {
     const displayedFormProvider = this.formProviderDisplay;
     const displayedMode = this.formModeDisplay;
     const displayedSettingsRows = this.settingsDisplay;
-    const displayedThemeRows = this.themeDisplay;
+    const displayedThemeRows = this.themePane.displayed;
     const displayedFormTextFields = this.formTextFieldDisplays;
     const displayedSavedQuery = this.savedQueryDisplay;
     const displayedReviewSettingsScreen = this.reviewSettingsScreenDisplay;
@@ -7459,7 +7456,7 @@ export class SidebarController {
             ? this.activateSavedAtFrom(displayedSavedRows, column, row, cols, rows)
             : this.activatePeerAtFrom(displayedPeerRows, column, row, cols, rows, peerOptInPointerEpoch))
           || this.activateSettingsAtFrom(displayedSettingsRows, column, row, cols, rows)
-          || this.activateThemeAtFrom(displayedThemeRows, column, row, cols, rows)
+          || this.themePane.activateAt(displayedThemeRows, column, row, cols, rows)
           || this.loggingPane.activateAt(displayedLogging, column, row, cols, rows)
           // A press on the drawn editable text places the native caret (#714)
           // through the same written-frame press route; it activates nothing.
@@ -9491,7 +9488,7 @@ export class SidebarController {
     if (this.formKind !== "peer") this.peerDisplay = undefined;
     // The same rule for the grouped Settings submenu and the Theme pane.
     if (this.formKind !== "settings") this.settingsDisplay = undefined;
-    if (this.formKind !== "theme") this.themeDisplay = undefined;
+    if (this.formKind !== "theme") this.themePane.forgetDisplay();
     // Only a complete review-settings render may keep its drawn frame (#653),
     // and only a complete settings render that clipped a notice offers its reader.
     this.noticeReaderOffer = undefined;
@@ -9528,7 +9525,7 @@ export class SidebarController {
       // An unshowable grouped menu or Theme pane is not on screen either: its
       // drawn rows may not keep authorizing Enter or a captured press.
       this.settingsDisplay = undefined;
-      this.themeDisplay = undefined;
+      this.themePane.forgetDisplay();
       // An unshowable New form is not on screen at all, and neither is its
       // selector: it never keeps the keyboard behind the fallback (#493).
       this.invalidateFormPanePresentations();
@@ -9582,7 +9579,7 @@ export class SidebarController {
     }
     if (this.formKind === "theme") {
       this.invalidateFormPanePresentations();
-      return this.renderThemePane(cols, rows);
+      return this.themePane.render(cols, rows);
     }
     if (this.formKind === "review-settings") {
       this.invalidateFormPanePresentations();
@@ -10857,7 +10854,7 @@ export class SidebarController {
       return;
     }
     if (this.formKind === "theme") {
-      this.handleThemePaneInput(data);
+      this.themePane.handleInput(data);
       return;
     }
     if (this.formKind === "logging") {
@@ -14162,10 +14159,10 @@ export class SidebarController {
     this.pendingRename = undefined;
     this.pendingShortcutSave = undefined;
     this.pendingSavedOpen = undefined;
-    this.pendingThemeSave = undefined;
+    this.themePane.forgetDisplay();
+    this.themePane.clearPending();
     this.editTarget = undefined;
     this.settingsDisplay = undefined;
-    this.themeDisplay = undefined;
     this.peerDisplay = undefined;
     // Change the form first: replacing an already-open resources pane retires
     // the old request before the new view state is installed.
@@ -14286,10 +14283,10 @@ export class SidebarController {
     this.pendingRename = undefined;
     this.pendingShortcutSave = undefined;
     this.pendingSavedOpen = undefined;
-    this.pendingThemeSave = undefined;
+    this.themePane.forgetDisplay();
+    this.themePane.clearPending();
     this.editTarget = undefined;
     this.settingsDisplay = undefined;
-    this.themeDisplay = undefined;
     this.settingsPaneReturn = false;
     this.formKind = "settings";
     this.formError = undefined;
@@ -14320,9 +14317,7 @@ export class SidebarController {
       return;
     }
     this.settingsDisplay = undefined;
-    this.themeDisplay = undefined;
-    this.themeSelectedId = undefined;
-    this.pendingThemeSave = undefined;
+    this.themePane.close();
     this.formKind = "settings";
     this.formError = undefined;
     this._focus = "form";
@@ -16148,120 +16143,28 @@ export class SidebarController {
     return true;
   }
 
-  /** Pointer activation inside the drawn Theme pane: the row's Enter action. */
-  private activateThemeAtFrom(
-    shown: DisplayedSettingsRows | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    if (!this._visible || this._focus !== "form" || this.formKind !== "theme"
-      || !validHitGeometry(column, row, cols, rows)) return false;
-    if (shown === undefined || shown.cols !== cols || shown.rows !== rows) return false;
-    const live = this.themeDisplay;
-    if (live === undefined || live.signature !== shown.signature
-      || live.cols !== shown.cols || live.rows !== shown.rows) return false;
-    const clicked = shown.entries.find((candidate) => candidate.paneRow === row);
-    if (clicked === undefined) return false;
-    const drawn = live.entries.find((candidate) => candidate.paneRow === row);
-    if (drawn === undefined || !sameSettingsPaneRow(drawn.row, clicked.row)) return false;
-    const current = this.drawnThemeRow(drawn.row.key);
-    if (current === undefined || !sameSettingsPaneRow(current, drawn.row)) return false;
-    // The clicked row is already proven against the written frame, so it is the
-    // activation target; moving the highlight first and re-resolving it through
-    // the PREVIOUS render's selection would refuse a normal click on the
-    // unselected choice.
-    this.themeSelectedId = current.key.slice("theme:".length) as SidebarThemeId;
-    this.emitThemeSaveFor(current);
-    return true;
-  }
-
   // --- Theme: the host's own appearance choice, persisted by Main. ---
-
-  private themeRows(): SettingsPaneRow[] {
-    return SIDEBAR_THEME_IDS.map((id) => ({
-      key: `theme:${id}`,
-      text: sidebarThemeLabel(id),
-      current: id === this.themeId,
-    }));
-  }
 
   private openThemePane(): void {
     if (!this.settingsAvailable) return;
-    this.themeDisplay = undefined;
-    this.themeSelectedId = this.themeId;
-    this.pendingThemeSave = undefined;
     this.formKind = "theme";
     this.formError = undefined;
     this._focus = "form";
+    this.themePane.open();
     this.onInvalidate?.();
   }
 
-  private moveThemeSelection(delta: number): void {
-    const rows = this.themeRows();
-    const current = rows.findIndex((row) => row.key === `theme:${this.themeSelectedId ?? ""}`);
-    const next = current < 0
-      ? (delta > 0 ? 0 : rows.length - 1)
-      : (current + delta + rows.length) % rows.length;
-    this.themeSelectedId = rows[next]?.key.slice("theme:".length) as SidebarThemeId;
+  private closeThemePane(): void {
+    this.themePane.close();
+    this.formKind = undefined;
     this.formError = undefined;
   }
 
-  private drawnThemeRow(key: string): SettingsPaneRow | undefined {
-    const shown = this.themeDisplay;
-    if (shown === undefined || this.formKind !== "theme" || this._focus !== "form" || !this._visible) {
-      return undefined;
-    }
-    if (shown.signature !== this.settingsRowsSignature(this.themeRows())) return undefined;
-    const drawn = shown.entries.find((entry) => entry.row.key === key);
-    if (drawn === undefined) return undefined;
-    const current = this.themeRows().find((row) => row.key === key);
-    if (current === undefined || !sameSettingsPaneRow(current, drawn.row)) return undefined;
-    return drawn.row;
-  }
-
-  private selectedThemeRow(): SettingsPaneRow | undefined {
-    const shown = this.themeDisplay;
-    const selectedKey = this.themeSelectedId === undefined ? undefined : `theme:${this.themeSelectedId}`;
-    if (shown === undefined || selectedKey === undefined || shown.selectedKey !== selectedKey) {
-      return undefined;
-    }
-    return this.drawnThemeRow(selectedKey);
-  }
-
-  /**
-   * Validate and act on ONE already-proven Theme row. Keyboard activation
-   * supplies the row its own written selection resolved to; pointer activation
-   * supplies the row whose written coordinate was just proven, so a click on an
-   * unhighlighted choice still applies without weakening the drawn-row proof.
-   */
-  private emitThemeSaveFor(row: SettingsPaneRow): void {
-    if (this.pendingThemeSave !== undefined) return;
-    const theme = row.key.slice("theme:".length);
-    if (!isSidebarThemeId(theme)) return;
-    if (theme === this.themeId) {
-      this.formError = `${row.text} is already the current appearance`;
-      this.onInvalidate?.();
-      return;
-    }
-    const requestId = this.nextRequestId++;
-    this.pendingThemeSave = { requestId, theme };
-    this.formError = undefined;
-    // Main owns the write to the host's own settings file; the palette is only
-    // applied after Main reports that the save actually succeeded.
-    this.emit({ type: "theme-save", requestId, theme });
-  }
-
-  private activateThemeRow(): void {
-    if (this.pendingThemeSave !== undefined) return;
-    const row = this.selectedThemeRow();
-    if (row === undefined) {
-      this.formError = "The Theme pane changed; review it before choosing";
-      this.onInvalidate?.();
-      return;
-    }
-    this.emitThemeSaveFor(row);
+  /** Back to the Settings submenu that opened Theme, preserving its place. */
+  private escapeThemePane(): void {
+    this.formEscapeClaimed = true;
+    this.closeThemePane();
+    this.returnToSettingsMenu();
   }
 
   /**
@@ -16274,68 +16177,18 @@ export class SidebarController {
     this.themeId = validated;
     this.palette = sidebarPaletteFor(validated);
     this.themeNoticeValue = undefined;
-    const paneOpen = this.pendingThemeSave?.requestId === requestId;
-    if (paneOpen) {
-      this.pendingThemeSave = undefined;
-      this.formError = undefined;
-    }
+    const paneOpen = this.themePane.completeSave(requestId);
+    if (paneOpen) this.formError = undefined;
     this.onInvalidate?.();
     return paneOpen;
   }
 
   /** A refused read or write keeps the previous palette active and says so; false when its pane has closed. */
   failThemeSave(requestId: number, message: string): boolean {
-    if (this.pendingThemeSave?.requestId !== requestId) return false;
-    this.pendingThemeSave = undefined;
+    if (!this.themePane.failSave(requestId)) return false;
     this.formError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
     this.onInvalidate?.();
     return true;
-  }
-
-  private handleThemePaneInput(data: string): void {
-    this.unblockLoneEscape(data);
-    if (this.routeBracketedPaste(data)) return;
-    if (this.consumeFormEscapeClaim(data)) return;
-    if (this.consumeClaimedReturnChord(data)) return;
-    if (this.handleReservedToggle(data, () => this.closeThemePane())) return;
-    const returnEvent = hostKeyEventType(data, this.returnToMainKey);
-    if (returnEvent !== undefined) {
-      if (returnEvent === "press") this.claimReturnToMainChord();
-      return;
-    }
-    if (this.consumeSavedActionClaim(data)) return;
-    if (isKeyRelease(data)) return;
-    if (matchesKey(data, "up")) {
-      this.moveThemeSelection(-1);
-      this.onInvalidate?.();
-      return;
-    }
-    if (matchesKey(data, "down")) {
-      this.moveThemeSelection(1);
-      this.onInvalidate?.();
-      return;
-    }
-    if (matchesKey(data, "escape")) {
-      this.formEscapeClaimed = true;
-      // Back to the Settings submenu, not past it: the grouped menu keeps its
-      // place until the operator leaves it.
-      this.closeThemePane();
-      this.returnToSettingsMenu();
-      return;
-    }
-    if (matchesKey(data, "enter")) {
-      if (isKeyRepeat(data)) return;
-      this.activateThemeRow();
-      return;
-    }
-  }
-
-  private closeThemePane(): void {
-    this.themeDisplay = undefined;
-    this.themeSelectedId = undefined;
-    this.pendingThemeSave = undefined;
-    this.formKind = undefined;
-    this.formError = undefined;
   }
 
   /**
@@ -16475,6 +16328,30 @@ export class SidebarController {
     this.loggingPane.open(saved);
   }
 
+  private createThemePane(): ThemePane {
+    return new ThemePane({
+      ownsInput: () => this.formKind === "theme" && this._focus === "form" && this._visible,
+      theme: () => this.themeId,
+      settingsAvailable: () => this.settingsAvailable,
+      toggleLabel: () => this.toggleLabel,
+      notice: () => this.themeNoticeValue,
+      error: () => this.formError,
+      sanitizeError: (message) => sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS),
+      setError: (message) => {
+        this.formError = message === undefined ? undefined : sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
+      },
+      nextRequestId: () => this.nextRequestId++,
+      emitSave: (requestId, theme) => this.emit({ type: "theme-save", requestId, theme }),
+      invalidate: () => this.onInvalidate?.(),
+      paint: (role) => this.paint(role),
+      renderTooSmall: (cols, rows) => this.renderTooSmall(cols, rows),
+      unblockLoneEscape: (data) => this.unblockLoneEscape(data),
+      routeBracketedPaste: (data) => this.routeBracketedPaste(data),
+      consumeReservedInput: (data) => this.consumeReservedMenuInput(data, () => this.closeThemePane()),
+      escape: () => this.escapeThemePane(),
+    });
+  }
+
   private createLoggingPane(overrides: Partial<LoggingSettings>): LoggingPane {
     return new LoggingPane({
       isOpen: () => this.formKind === "logging",
@@ -16509,10 +16386,13 @@ export class SidebarController {
   }
 
   /** The held-key claims and reserved chords that outrank a form menu's own keys. */
-  private consumeReservedMenuInput(data: string): boolean {
+  private consumeReservedMenuInput(
+    data: string,
+    beforeToggle: () => void = () => this.abandonForm(),
+  ): boolean {
     if (this.consumeFormEscapeClaim(data)) return true;
     if (this.consumeClaimedReturnChord(data)) return true;
-    if (this.handleReservedToggle(data, () => this.abandonForm())) return true;
+    if (this.handleReservedToggle(data, beforeToggle)) return true;
     const returnEvent = hostKeyEventType(data, this.returnToMainKey);
     if (returnEvent !== undefined) {
       if (returnEvent === "press") this.claimReturnToMainChord();
@@ -19206,8 +19086,8 @@ export class SidebarController {
     // Nor does it hold a Settings submenu, a Theme pane, or the grouping's
     // return routing: none of them may authorize anything off-screen.
     this.settingsDisplay = undefined;
-    this.themeDisplay = undefined;
-    this.pendingThemeSave = undefined;
+    this.themePane.forgetDisplay();
+    this.themePane.clearPending();
     this.settingsPaneReturn = false;
     // A hidden resources pane retires its request just like any other form;
     // no late sample may repaint after the pane becomes visible again.
@@ -20522,74 +20402,6 @@ export class SidebarController {
     for (const line of footerLines) lines.push(wrapRow(line, cols, this.paint("hint")));
     this.markNoticeReaderReturnDrawn("settings", cols, rows, lines);
     this.settingsDisplay = {
-      cols,
-      rows,
-      signature: this.settingsRowsSignature(paneRows),
-      selectedKey: paneRows[selectedIndex]?.key,
-      entries: drawn,
-    };
-    return { lines };
-  }
-
-  /**
-   * The host's own appearance picker. Both choices are always shown, the
-   * current one is marked in TEXT (never by color alone), and a pending save
-   * states that it is pending rather than claiming it applied.
-   */
-  private renderThemePane(
-    cols: number,
-    rows: number,
-  ): { lines: string[] } {
-    // Exactly as for the Settings menu: a refused or too-small render clears the
-    // drawn-row map, so Enter or a captured pointer target cannot authorize a
-    // save until the pane is completely drawn again.
-    this.themeDisplay = undefined;
-    const header = " Theme ";
-    const contextLines = wrapHintLines([
-      "Host sidebar only; Pi's own theme is never read or changed.",
-      ...(this.settingsAvailable
-        ? ["Saved for this native Pi agent."]
-        : ["No native Pi agent directory: a choice cannot be saved."]),
-    ], cols);
-    const footerLines = wrapHintLines([
-      `${this.toggleLabel} toggle`,
-      "up/down select",
-      "enter apply",
-      "esc back",
-    ], cols);
-    const notices = [this.themeNoticeValue, this.formError]
-      .filter((message): message is string => typeof message === "string" && message.trim().length > 0)
-      .map((message) => `! ${sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS)}`);
-    const noticeLines = notices.length === 0 ? [] : wrapHintLines(notices, cols);
-    if (contextLines === undefined || footerLines === undefined || noticeLines === undefined
-      || visibleWidth(header) > cols) return this.renderTooSmall(cols, rows);
-    const statusLines = this.pendingThemeSave === undefined
-      ? []
-      : wrapHintLines(["Applying the saved appearance..."], cols);
-    if (statusLines === undefined) return this.renderTooSmall(cols, rows);
-    const paneRows = this.themeRows();
-    const listRows = rows - 1 - contextLines.length - noticeLines.length - statusLines.length
-      - footerLines.length;
-    if (listRows < paneRows.length) return this.renderTooSmall(cols, rows);
-    const selectedIndex = paneRows.findIndex((row) => row.key === `theme:${this.themeSelectedId ?? ""}`);
-    const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of contextLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
-    for (const line of noticeLines) lines.push(wrapRow(line, cols, this.paint("error")));
-    for (const line of statusLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
-    const drawn: DisplayedSettingsRow[] = [];
-    for (let index = 0; index < paneRows.length && drawn.length < listRows; index += 1) {
-      const row = paneRows[index];
-      const selected = index === selectedIndex;
-      drawn.push({ paneRow: lines.length, row });
-      lines.push(wrapRow(
-        `${selected ? "> " : "  "}${row.text}${row.current === true ? " (current)" : ""}`,
-        cols,
-        selected ? this.paint("selected") : row.current === true ? this.paint("accent") : undefined,
-      ));
-    }
-    lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
-    for (const line of footerLines) lines.push(wrapRow(line, cols, this.paint("hint")));
-    this.themeDisplay = {
       cols,
       rows,
       signature: this.settingsRowsSignature(paneRows),

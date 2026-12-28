@@ -1296,8 +1296,8 @@ class ClientApplicationController private constructor(
                 val host = state.value.hostState(intent.target.base.hostId)
                 if (NativeRenameRowFence.row(host, intent.target) == null) return
                 dialogs = dialogs.copy(nativeRenameSession = NativeRenameSessionDialog(intent.target,
-                    intent.target.currentCaption,
-                    proof(listOf("native-rename", intent.target, ++proofGeneration), UiProofScreen.NATIVE_SESSION_RENAME,
+                    nameDraft = "",
+                    proof = proof(listOf("native-rename", intent.target, ++proofGeneration), UiProofScreen.NATIVE_SESSION_RENAME,
                         intent.target.base.hostId, intent.target.base.hostRunId, intent.target.base.rowId)))
             }
             is ClientIntent.SubmitNativeSessionRename -> {

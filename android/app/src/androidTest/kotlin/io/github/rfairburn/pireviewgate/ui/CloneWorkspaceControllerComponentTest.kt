@@ -527,7 +527,7 @@ class CloneWorkspaceControllerComponentTest : WorkspaceControllerHarness() {
  * subscribe, confirms an unsubscribe, records every frame it is sent, and answers a
  * create only when the test says so. [lose] ends the channel the way a lost route does.
  */
-private class ScriptedOwner(
+internal class ScriptedOwner(
     private val run: String,
     private val supported: List<String>,
     private val row: RemoteSessionMetadata,
@@ -565,6 +565,9 @@ private class ScriptedOwner(
     }
 
     fun createRequests(): List<RosterFrame.CreateRequest> = received.filterIsInstance<RosterFrame.CreateRequest>()
+
+    fun nativeRenameRequests(): List<RosterFrame.NativeRenameRequest> =
+        received.filterIsInstance<RosterFrame.NativeRenameRequest>()
 
     fun answerCreate(requestId: String, outcome: OwnerCreateFacts) = deliver(RosterFrame.CreateResult(requestId, outcome))
 

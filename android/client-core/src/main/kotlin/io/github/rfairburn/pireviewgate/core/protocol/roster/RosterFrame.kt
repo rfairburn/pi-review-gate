@@ -21,7 +21,8 @@ import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
  * sides acknowledged their capability. Each is a closed frame set: no payload,
  * error, signal, path, native current file, or owner text can ride along beside
  * them. The native create lane also carries the owner's advertised catalog on
- * [SnapshotEnd], and the separate native-name lane never borrows the Pi rename.
+ * [SnapshotEnd], and the separate exact Codex rename lane never borrows the Pi
+ * rename or a host-caption route.
  */
 sealed interface RosterFrame {
 
@@ -244,10 +245,13 @@ sealed interface RosterFrame {
     }
 
     /**
-     * One owner-routed HOST ROW NAME of exactly one row: this owner's run, one row,
-     * the native backend this side observed on it, the replacement caption, and the
-     * separate native-name attempt number. It carries NO Pi native conversation id
-     * or epoch, because a native row has no conversation tuple to fence.
+     * One owner-routed exact Codex rename of one row: this owner's run, one row,
+     * the Codex backend observed on it, the owner-minted current selection, the
+     * verbatim provider name, and the separate native-name attempt number. It
+     * carries NO Pi native conversation id or epoch and no provider thread id,
+     * storage path, or previous name. `nativeNameSelection` is nullable only so
+     * an invalid locally built request can be refused by the encoder; a valid
+     * wire request always carries the exact selection.
      */
     data class NativeRenameRequest(
         val requestId: String,
@@ -256,11 +260,12 @@ sealed interface RosterFrame {
         val backend: NativeCliBackend,
         val name: String,
         val sequence: Long,
+        val nativeNameSelection: String? = null,
     ) : RosterFrame {
         override val type: String get() = "rename_native_request"
     }
 
-    /** One fixed owner answer for exactly one native host-name request id. */
+    /** One fixed owner answer for exactly one exact Codex rename request id. */
     data class NativeRenameResult(
         val requestId: String,
         val outcome: OwnerNativeRenameFacts,

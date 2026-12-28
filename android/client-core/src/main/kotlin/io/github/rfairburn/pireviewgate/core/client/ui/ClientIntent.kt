@@ -46,7 +46,7 @@ public sealed interface ClientDraft {
     /** Rename draft for one frozen target. */
     public data class Rename(public val target: RenameTarget, public val value: String) : ClientDraft
 
-    /** Native host-caption draft for one frozen native row target. */
+    /** Exact Codex provider-name draft for one frozen selection-pinned target. */
     public data class NativeRename(public val target: NativeRenameTarget, public val value: String) : ClientDraft
 
     /** Saved search draft. Typing changes nothing until it is submitted. */
@@ -292,12 +292,12 @@ public sealed interface ClientIntent {
         public val proof: UiActionProof,
     ) : ClientIntent
 
-    /** Arm the native host-caption form for one native row. */
+    /** Arm the exact Codex rename form for one selection-pinned row. */
     public data class RequestNativeSessionRename(public val target: NativeRenameTarget) : ClientIntent
 
     /**
-     * Submit a native host caption fenced to the frozen owner row and the backend
-     * the owner reported on it. It carries no Pi conversation tuple.
+     * Submit an exact Codex rename fenced to the frozen owner row, backend, and
+     * owner-minted selection. It carries no Pi conversation tuple or provider id.
      */
     public data class SubmitNativeSessionRename(
         public val target: NativeRenameTarget,

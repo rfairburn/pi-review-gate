@@ -1,6 +1,7 @@
 package io.github.rfairburn.pireviewgate.core.protocol.roster
 
 import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
+import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeNameSelection
 import io.github.rfairburn.pireviewgate.core.protocol.roster.internal.RosterErrorText
 import io.github.rfairburn.pireviewgate.core.protocol.roster.internal.RosterJson
 import io.github.rfairburn.pireviewgate.core.protocol.roster.internal.RosterText
@@ -65,6 +66,7 @@ object RosterMetadataRow {
         "rosterSlotId",
         "label",
         "backend",
+        "nativeNameSelection",
         "workspace",
         "lifecycle",
         "hasLiveProcess",
@@ -114,11 +116,12 @@ object RosterMetadataRow {
         val record = element as? JsonObject ?: reject()
         if (record.keys.any { it !in ALLOWED_ROW_KEYS }) reject()
         if (REQUIRED_ROW_KEYS.any { !record.containsKey(it) }) reject()
+        val rowBackend = backend(record["backend"])
 
         return RemoteSessionMetadata(
             id = requiredText(record["id"], MAX_REMOTE_ROW_ID_BYTES, null),
             label = requiredText(record["label"], MAX_REMOTE_LABEL_BYTES, MAX_REMOTE_LABEL_CHARS),
-            backend = backend(record["backend"]),
+            backend = rowBackend,
             workspace = exactText(record["workspace"], MAX_REMOTE_WORKSPACE_BYTES),
             lifecycle = lifecycleOf(record["lifecycle"]),
             hasLiveProcess = requiredBoolean(record["hasLiveProcess"]),
@@ -134,6 +137,7 @@ object RosterMetadataRow {
             activeShells = count(record["activeShells"]),
             callbackDelivery = callbackDelivery(record),
             recovery = recovery(record),
+            nativeNameSelection = nativeNameSelection(record, rowBackend),
             exitCode = exitCode(record["exitCode"]),
             error = errorText(record["error"]),
         )
@@ -165,6 +169,19 @@ object RosterMetadataRow {
         if (element == null) return null
         val value = stringOf(element) ?: reject()
         return SessionBackend.fromWireName(value) ?: reject()
+    }
+
+    /**
+     * The optional exact Codex proof/visit selection. Absence is honest; a present
+     * value must be a canonical UUIDv4 on a row the owner reports as Codex. An
+     * explicit null, a selection on another backend, or an invalid token refuses
+     * the whole row rather than being silently discarded.
+     */
+    private fun nativeNameSelection(record: JsonObject, backend: SessionBackend?): String? {
+        if (!record.containsKey("nativeNameSelection")) return null
+        val value = stringOf(record["nativeNameSelection"]) ?: reject()
+        if (backend != SessionBackend.CODEX || !isNativeNameSelection(value)) reject()
+        return value
     }
 
     /** Workspace paths are exact owner data: bounded in size, never rewritten. */
@@ -374,6 +391,12 @@ object RosterMetadataRow {
             writeText(row.label, MAX_REMOTE_LABEL_BYTES, MAX_REMOTE_LABEL_CHARS),
         )
         row.backend?.let { fields += "backend" to RosterJson.stringOf(it.wireName) }
+        row.nativeNameSelection?.let { selection ->
+            if (row.backend != SessionBackend.CODEX || !isNativeNameSelection(selection)) {
+                fail(RosterFailureCode.INVALID_FRAME)
+            }
+            fields += "nativeNameSelection" to RosterJson.stringOf(selection)
+        }
         fields += "workspace" to RosterJson.stringOf(writeExact(row.workspace, MAX_REMOTE_WORKSPACE_BYTES))
         fields += "lifecycle" to RosterJson.stringOf(row.lifecycle.wireName)
         fields += "hasLiveProcess" to row.hasLiveProcess.toString()

@@ -26,6 +26,7 @@ class CreateProviderSelectionTest {
     /** A named external worker profile an older owner may still advertise (#493). */
     private val namedProfile = NativeCliTarget("external:review-box", NativeCliBackend.CODEX, "review-box (Codex CLI)")
     private val scope = NativeCatalogScope("run-1", 1L, 1L)
+    private val selection = "3afd7626-5ca2-48b6-80cd-7dccc0fb6f34"
 
     private fun owner(
         host: HostId = hostA,
@@ -51,6 +52,7 @@ class CreateProviderSelectionTest {
         label: String = "My caption",
         lifecycle: RosterLifecycle = RosterLifecycle.ALIVE,
         nativeName: String? = "Pi conversation",
+        nativeNameSelection: String? = null,
     ): SessionUiState = SessionUiState(
         hostId = hostA,
         hostLabel = "Owner A",
@@ -66,6 +68,7 @@ class CreateProviderSelectionTest {
             inputSurface = false,
             nativeSession = nativeName?.let { RemoteNativeSession("conversation-1", 2L, it) },
             backend = backend,
+            nativeNameSelection = nativeNameSelection,
         ),
     )
 
@@ -437,22 +440,37 @@ class CreateProviderSelectionTest {
     }
 
     @Test
-    fun `native caption target requires the owner-reported backend and no Pi tuple`() {
-        val native = row()
+    fun `exact Codex target requires the reported backend and current selection`() {
+        val native = row(
+            backend = SessionBackend.CODEX,
+            nativeName = null,
+            nativeNameSelection = selection,
+        )
         val target = assertNotNull(NativeRenameTarget.of(native))
-        assertEquals(NativeCliBackend.CLAUDE, target.backend)
+        assertEquals(NativeCliBackend.CODEX, target.backend)
+        assertEquals(selection, target.nativeNameSelection)
         assertEquals("My caption", target.currentCaption)
         assertEquals(
-            NativeRenameTarget(SessionActionTarget.of(native), NativeCliBackend.CLAUDE, "My caption"),
+            NativeRenameTarget(
+                SessionActionTarget.of(native), NativeCliBackend.CODEX, "My caption", selection,
+            ),
             target,
         )
-        val unavailable = row(lifecycle = RosterLifecycle.ERROR)
+        val unavailable = row(
+            backend = SessionBackend.CODEX,
+            lifecycle = RosterLifecycle.ERROR,
+            nativeName = null,
+            nativeNameSelection = selection,
+        )
         assertEquals("My caption", unavailable.nativeCaption)
         assertEquals("My caption (unavailable)", unavailable.displayTitle)
-        assertEquals("My caption", assertNotNull(NativeRenameTarget.of(unavailable)).currentCaption)
+        assertEquals(selection, assertNotNull(NativeRenameTarget.of(unavailable)).nativeNameSelection)
+        assertNull(NativeRenameTarget.of(row(backend = SessionBackend.CODEX, nativeNameSelection = null)))
+        assertNull(NativeRenameTarget.of(row(backend = SessionBackend.CODEX, nativeNameSelection = "not-a-uuid")))
+        assertNull(NativeRenameTarget.of(row(backend = SessionBackend.CLAUDE, nativeNameSelection = selection)))
         assertNull(NativeRenameTarget.of(row(backend = SessionBackend.PI)))
         assertNull(NativeRenameTarget.of(row(backend = null)))
-        assertEquals(SessionBackend.CLAUDE, native.metadata.backend)
-        assertEquals("Claude", native.providerLabel)
+        assertEquals(SessionBackend.CODEX, native.metadata.backend)
+        assertEquals("Codex", native.providerLabel)
     }
 }

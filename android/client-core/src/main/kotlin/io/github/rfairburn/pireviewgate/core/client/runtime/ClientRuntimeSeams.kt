@@ -163,7 +163,7 @@ data class ClientRuntimeConfig(
             "roster capability is not implementable"
         }
         require(RosterWire.dependenciesHold(rosterCapabilities)) {
-            "roster native availability requires the native capability, create-workspace and its result require a create lane, clone requires create-workspace, and callback pause requires callback health"
+            "roster Codex rename and native availability require the native capability, create-workspace and its result require a create lane, clone requires create-workspace, and callback pause requires callback health"
         }
         require(
             contentCapabilities.distinct().all { ContentProtocol.IMPLEMENTABLE_OPTIONAL_CAPABILITIES.contains(it) },

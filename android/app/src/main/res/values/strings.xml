@@ -212,12 +212,12 @@
     <string name="rename_name_field">New name</string>
     <string name="rename_submit">Rename</string>
 
-    <!-- Native host caption -->
-    <string name="native_rename_title">Rename</string>
-    <string name="native_rename_caption_field">Current caption</string>
+    <!-- Exact Codex session rename -->
+    <string name="native_rename_title">Rename Codex session</string>
+    <string name="native_rename_caption_field">Current title</string>
     <string name="native_rename_backend_field">Provider</string>
-    <string name="native_rename_note">This caption is a host-side row label only. It is never sent to the provider or typed into its session. If the row or its provider has changed, the rename is refused rather than applied elsewhere.</string>
-    <string name="native_rename_name_field">New caption</string>
+    <string name="native_rename_note">This renames the exact Codex conversation selected when this form opened. It is sent only to that provider; if the row, selection, or provider changes, the rename is refused rather than applied elsewhere.</string>
+    <string name="native_rename_name_field">New session name</string>
     <string name="native_rename_submit">Rename</string>
 
     <!-- Close session -->

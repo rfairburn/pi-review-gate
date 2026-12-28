@@ -59,12 +59,14 @@ object RosterWire {
     const val NATIVE_CAPABILITY: String = "roster-native-v1"
 
     /**
-     * Optional capability for the owner's SEPARATE native host-caption lane. An
-     * owner may advertise native targets while never accepting a remote caption,
-     * so this is negotiated independently and never inferred from
-     * [NATIVE_CAPABILITY] or from the Pi rename capability.
+     * Optional capability for the owner's SEPARATE exact Codex rename lane. It is
+     * negotiated independently from native create and from Pi rename, but an
+     * acknowledgement carrying it without [NATIVE_CAPABILITY] is a protocol
+     * violation: the owner must also hold the native row/catalog lane and the
+     * exact-thread Codex rename handler. The retired host-caption protocol is not
+     * offered or acknowledged.
      */
-    const val NATIVE_NAME_CAPABILITY: String = "roster-native-name-v1"
+    const val NATIVE_NAME_CAPABILITY: String = "roster-codex-rename-v1"
 
     /**
      * Optional capability DESCRIBING how the owner's [NATIVE_CAPABILITY] catalog is
@@ -200,10 +202,12 @@ object RosterWire {
      * result exists only beside at least one create lane (Pi create or native)
      * whose result it can describe, and the clone choice exists only beside the
      * create-workspace flag it nests in and a create lane it rides on, and the
-     * callback pause exists only beside the callback-health field it is a state of.
+     * callback pause exists only beside the callback-health field it is a state of,
+     * and Codex rename exists only beside the native lane it depends on.
      */
     fun dependenciesHold(capabilities: Collection<String>): Boolean =
-        nativeAvailabilityDependencyHolds(capabilities) &&
+        nativeNameDependencyHolds(capabilities) &&
+            nativeAvailabilityDependencyHolds(capabilities) &&
             createWorkspaceDependencyHolds(capabilities) &&
             createWorkspaceResultDependencyHolds(capabilities) &&
             cloneWorkspaceDependencyHolds(capabilities) &&
@@ -212,6 +216,10 @@ object RosterWire {
     /** The callback pause is present only beside the callback-health field. */
     fun callbackPauseDependencyHolds(capabilities: Collection<String>): Boolean =
         !capabilities.contains(CALLBACK_PAUSE_CAPABILITY) || capabilities.contains(CALLBACK_HEALTH_CAPABILITY)
+
+    /** Exact Codex rename is present only beside the native row/catalog lane. */
+    fun nativeNameDependencyHolds(capabilities: Collection<String>): Boolean =
+        !capabilities.contains(NATIVE_NAME_CAPABILITY) || capabilities.contains(NATIVE_CAPABILITY)
 
     /** The native availability description is present only beside the native lane. */
     fun nativeAvailabilityDependencyHolds(capabilities: Collection<String>): Boolean =

@@ -125,6 +125,9 @@ enum class RemoteRecovery(val wireName: String) {
  * @property error Bounded, terminal-safe, redacted diagnostic text; absent when none.
  * @property backend The owner's typed backend identity, or `null` when the row
  *   reports none (the legacy Pi row). It is never inferred and never a guess.
+ * @property nativeNameSelection The owner-minted opaque UUIDv4 selection for the
+ *   current Codex proof/visit, or `null` when no Codex rename selection is live.
+ *   It is never a provider thread id, path, or previous name.
  * @property callbackDelivery The owner's callback-delivery state, or
  *   `null` when the row carries none. Unlike the honest-absence fields above, an
  *   explicit wire `null` is a malformed row, never absence.
@@ -167,4 +170,9 @@ data class RemoteSessionMetadata(
      * [RosterWire.RECOVER_CAPABILITY]. Absence is "not offered" and is never filled in.
      */
     val recovery: RemoteRecovery? = null,
+    /**
+     * Owner-minted exact Codex proof/visit selection. Present only on a Codex row
+     * when the owner has a live selection; absence is honest and never inferred.
+     */
+    val nativeNameSelection: String? = null,
 )

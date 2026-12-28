@@ -100,8 +100,10 @@ public sealed interface RosterSendProof {
     ) : RosterSendProof
 
     /**
-     * One native HOST ROW NAME, proven against the exact drawn row AND the backend
-     * this side observed on it. No Pi conversation tuple is expressible here.
+     * One exact Codex rename, proven against the exact drawn row, its observed
+     * Codex backend, and the owner-minted selection this side last observed.
+     * No Pi conversation tuple or provider thread id is expressible here. The
+     * selection is nullable only so an invalid caller proof can be refused.
      */
     public data class NativeRowAction(
         override val channelGeneration: Long,
@@ -109,6 +111,7 @@ public sealed interface RosterSendProof {
         public val rowId: String,
         public val backend: NativeCliBackend,
         public val ui: RosterUiProof,
+        public val nativeNameSelection: String? = null,
     ) : RosterSendProof
 
     /** One Saved read intent, proven against the exact live picker and its query revision. */
@@ -221,19 +224,22 @@ public data class RosterRenameCommand(
 )
 
 /**
- * Ask this owner to caption exactly one of its native rows.
+ * Ask this owner to rename the exact Codex thread selected when the form opened.
  *
- * The request names the exact run, row, and backend this side observed. It carries
- * NO Pi conversation tuple and never falls back to a Pi conversation rename.
+ * The request names the exact run, row, observed Codex backend, and opaque
+ * owner-minted selection. It carries NO Pi conversation tuple, provider thread
+ * id, path, or previous name and never falls back to Pi or a host caption.
  */
 public data class RosterNativeRenameCommand(
     public val hostRunId: String,
     public val rowId: String,
-    /** Native backend last observed on that row; a fence, never a guess. */
+    /** The exact Codex backend last observed on that row; a fence, never a guess. */
     public val backend: NativeCliBackend,
-    /** Exact replacement caption, forwarded verbatim. */
+    /** Exact requested provider name, forwarded verbatim. */
     public val name: String,
     public val proof: RosterSendProof.NativeRowAction? = null,
+    /** The selection pinned by the written form; null is refused, never refreshed. */
+    public val nativeNameSelection: String? = null,
 )
 
 /** Fresh Saved catalog listing. */

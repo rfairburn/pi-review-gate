@@ -1296,8 +1296,8 @@ class ClientApplicationController private constructor(
                 val host = state.value.hostState(intent.target.base.hostId)
                 if (NativeRenameRowFence.row(host, intent.target) == null) return
                 dialogs = dialogs.copy(nativeRenameSession = NativeRenameSessionDialog(intent.target,
-                    intent.target.currentCaption,
-                    proof(listOf("native-rename", intent.target, ++proofGeneration), UiProofScreen.SESSION_RENAME,
+                    nameDraft = "",
+                    proof = proof(listOf("native-rename", intent.target, ++proofGeneration), UiProofScreen.NATIVE_SESSION_RENAME,
                         intent.target.base.hostId, intent.target.base.hostRunId, intent.target.base.rowId)))
             }
             is ClientIntent.SubmitNativeSessionRename -> {
@@ -1545,7 +1545,7 @@ class ClientApplicationController private constructor(
             is ClientDraft.NativeRename -> dialogs.nativeRenameSession?.let { form ->
                 if (form.target != draft.target || form.proof in busyForms) return
                 dialogs = dialogs.copy(nativeRenameSession = form.copy(nameDraft = draft.value,
-                    proof = proof(listOf("native-rename-draft", draft, ++proofGeneration), UiProofScreen.SESSION_RENAME,
+                    proof = proof(listOf("native-rename-draft", draft, ++proofGeneration), UiProofScreen.NATIVE_SESSION_RENAME,
                         draft.target.base.hostId, draft.target.base.hostRunId, draft.target.base.rowId)))
             }
             is ClientDraft.SavedSearch -> {

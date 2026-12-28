@@ -167,7 +167,7 @@ class RosterCreateWorkspaceProtocolTest {
         // The flag rides only the two create requests; no other frame may carry it.
         assertBadFrame(
             """{"type":"rename_native_request","requestId":"req-1","hostRunId":"$run",""" +
-                """"rowId":"row-1","backend":"codex","name":"Row","sequence":1,"createWorkspace":true}""",
+                """"rowId":"row-1","backend":"codex","nativeNameSelection":"${RosterFixtures.NATIVE_NAME_SELECTION}","name":"Row","sequence":1,"createWorkspace":true}""",
         )
     }
 }

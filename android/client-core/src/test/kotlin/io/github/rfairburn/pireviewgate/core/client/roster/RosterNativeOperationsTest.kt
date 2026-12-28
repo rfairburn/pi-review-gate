@@ -14,14 +14,47 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
-/** Synthetic native create and host-caption operations through the real endpoint. */
+/** Synthetic native create and exact Codex rename operations through the real endpoint. */
 class RosterNativeOperationsTest {
 
     private val target = NativeCliTarget("claude-default", NativeCliBackend.CLAUDE, "Claude default")
     private val codex = NativeCliTarget("codex-review", NativeCliBackend.CODEX, "Codex review")
+    private val selection = "3afd7626-5ca2-48b6-80cd-7dccc0fb6f34"
+    private val nextSelection = "8e210010-559e-46bb-88ee-e09380ad8a20"
 
     private fun nativeRow(id: String = "row-1", backend: SessionBackend = SessionBackend.CLAUDE): RemoteSessionMetadata =
         RosterClientHarness.row(id).copy(backend = backend)
+
+    private fun codexRow(
+        id: String = "row-1",
+        backend: SessionBackend = SessionBackend.CODEX,
+        nativeNameSelection: String? = selection,
+    ): RemoteSessionMetadata = nativeRow(id, backend).copy(
+        nativeSession = null,
+        nativeNameSelection = nativeNameSelection,
+    )
+
+    private fun codexRenameCommand(
+        harness: RosterClientHarness,
+        rowId: String = "row-1",
+        backend: NativeCliBackend = NativeCliBackend.CODEX,
+        nativeNameSelection: String? = selection,
+        name: String = "Codex title",
+    ): RosterNativeRenameCommand = RosterNativeRenameCommand(
+        hostRunId = RosterClientHarness.RUN_ID,
+        rowId = rowId,
+        backend = backend,
+        name = name,
+        proof = RosterSendProof.NativeRowAction(
+            channelGeneration = harness.generation,
+            hostRunId = RosterClientHarness.RUN_ID,
+            rowId = rowId,
+            backend = backend,
+            ui = RosterClientHarness.TRUE_PROOF,
+            nativeNameSelection = nativeNameSelection,
+        ),
+        nativeNameSelection = nativeNameSelection,
+    )
 
     private fun formProof(
         harness: RosterClientHarness,
@@ -262,13 +295,9 @@ class RosterNativeOperationsTest {
 
     @Test
     fun `channel loss clears the catalog and settles native work unknown without replay`() {
-        val harness = subscribedWithCatalog()
+        val harness = subscribedWithCatalog(rows = listOf(codexRow()))
         harness.push(harness.endpoint.createNativeSession(nativeCreate(harness)))
-        harness.push(harness.endpoint.renameNativeSession(RosterNativeRenameCommand(
-            RosterClientHarness.RUN_ID, "row-1", NativeCliBackend.CLAUDE, "Caption",
-            RosterSendProof.NativeRowAction(harness.generation, RosterClientHarness.RUN_ID, "row-1",
-                NativeCliBackend.CLAUDE, RosterClientHarness.TRUE_PROOF),
-        )))
+        harness.push(harness.endpoint.renameNativeSession(codexRenameCommand(harness)))
         harness.drain()
         harness.push(harness.endpoint.onChannelClosed())
 
@@ -281,34 +310,32 @@ class RosterNativeOperationsTest {
     }
 
     @Test
-    fun `a native host caption sends rename_native_request and no Pi tuple`() {
-        val harness = subscribedWithCatalog()
-        harness.push(harness.endpoint.renameNativeSession(RosterNativeRenameCommand(
-            RosterClientHarness.RUN_ID, "row-1", NativeCliBackend.CLAUDE, "Review row",
-            RosterSendProof.NativeRowAction(harness.generation, RosterClientHarness.RUN_ID, "row-1",
-                NativeCliBackend.CLAUDE, RosterClientHarness.TRUE_PROOF),
-        )))
+    fun `an exact Codex rename sends its selection and no Pi tuple`() {
+        val harness = subscribedWithCatalog(rows = listOf(codexRow()))
+        harness.push(harness.endpoint.renameNativeSession(codexRenameCommand(harness, name = "Review row")))
         val frame = assertIs<RosterFrame.NativeRenameRequest>(harness.sends.last().frame)
         assertEquals("row-1", frame.rowId)
-        assertEquals(NativeCliBackend.CLAUDE, frame.backend)
+        assertEquals(NativeCliBackend.CODEX, frame.backend)
+        assertEquals(selection, frame.nativeNameSelection)
         assertEquals("Review row", frame.name)
         assertEquals(1L, frame.sequence)
-        assertTrue(!RosterProtocol.encode(frame).decodeToString().contains("expectedSession"))
+        val encoded = RosterProtocol.encode(frame).decodeToString()
+        assertTrue(encoded.contains("\"nativeNameSelection\":\"$selection\""))
+        assertTrue(!encoded.contains("expectedSession"))
         harness.drain()
 
-        harness.deliver(RosterFrame.NativeRenameResult(frame.requestId, OwnerNativeRenameFacts.RENAMED_IN_MEMORY))
+        harness.deliver(RosterFrame.NativeRenameResult(frame.requestId, OwnerNativeRenameFacts.RENAMED))
         val settled = harness.events.filterIsInstance<RosterClientEvent.OperationSettled>().single()
         assertEquals(RosterOperationKind.NATIVE_RENAME, settled.kind)
         val facts = ((settled.result as RosterRequestResult.OwnerResult).outcome as RosterOwnerOutcome.NativeRename).facts
-        assertEquals(OwnerNativeRenameFacts.RENAMED_IN_MEMORY, facts)
+        assertEquals(OwnerNativeRenameFacts.RENAMED, facts)
     }
 
     @Test
-    fun `native caption eligibility and attempt scalar are separate from the Pi rename`() {
-        val harness = subscribedWithCatalog()
-
-        // The Pi rename capability is not the native-name capability. A channel that
-        // acknowledged only the native create lane cannot accept a native caption.
+    fun `Codex eligibility and attempt scalar are separate from the Pi rename`() {
+        val harness = subscribedWithCatalog(rows = listOf(codexRow(), RosterClientHarness.row("row-2")))
+        // The Pi rename capability is not the Codex rename capability. A channel
+        // that acknowledged only the native create lane cannot accept Codex rename.
         val createOnly = RosterClientHarness(offeredCapabilities = listOf(
             RosterWire.CLOSE_CAPABILITY,
             RosterWire.CREATE_CAPABILITY,
@@ -323,49 +350,70 @@ class RosterNativeOperationsTest {
             RosterWire.NATIVE_CAPABILITY,
         ))
         createOnly.push(createOnly.endpoint.subscribe())
-        createOnly.publishSnapshot(rows = listOf(nativeRow()), nativeCliTargets = listOf(target))
+        createOnly.publishSnapshot(rows = listOf(codexRow(nativeNameSelection = null)), nativeCliTargets = listOf(target))
         val before = createOnly.sends.size
-        createOnly.push(createOnly.endpoint.renameNativeSession(RosterNativeRenameCommand(
-            RosterClientHarness.RUN_ID, "row-1", NativeCliBackend.CLAUDE, "Caption",
-            RosterSendProof.NativeRowAction(createOnly.generation, RosterClientHarness.RUN_ID, "row-1",
-                NativeCliBackend.CLAUDE, RosterClientHarness.TRUE_PROOF),
-        )))
+        createOnly.push(createOnly.endpoint.renameNativeSession(codexRenameCommand(createOnly)))
         assertEquals(before, createOnly.sends.size)
         assertEquals(RosterNotSentReason.CAPABILITY_UNSUPPORTED,
             createOnly.events.filterIsInstance<RosterClientEvent.OperationRefused>().last().reason)
 
-        // The same acknowledged lane still accepts the Pi conversation rename and
-        // keeps its own scalar, which the native lane never reused above.
+        // The same acknowledged channel keeps independent in-flight slots and
+        // monotonic scalars for exact Codex rename and Pi conversation rename.
+        harness.push(harness.endpoint.renameNativeSession(codexRenameCommand(harness)))
+        assertEquals(1L, harness.endpoint.state().nativeRenameSequence)
         harness.push(harness.endpoint.renameSession(RosterRenameCommand(
-            RosterClientHarness.RUN_ID, "row-1", "session-row-1", 2L, "Pi name",
-            RosterSendProof.RowAction(harness.generation, RosterClientHarness.RUN_ID, "row-1",
-                expectedSessionId = "session-row-1", expectedSessionEpoch = 2L,
+            RosterClientHarness.RUN_ID, "row-2", "session-row-2", 2L, "Pi name",
+            RosterSendProof.RowAction(harness.generation, RosterClientHarness.RUN_ID, "row-2",
+                expectedSessionId = "session-row-2", expectedSessionEpoch = 2L,
                 ui = RosterClientHarness.TRUE_PROOF),
         )))
         assertEquals(1L, assertIs<RosterFrame.RenameRequest>(harness.sends.last().frame).sequence)
-        assertEquals(0L, harness.endpoint.state().nativeRenameSequence)
+        assertEquals(1L, harness.endpoint.state().nativeRenameSequence)
+        assertTrue(harness.frames().any { it is RosterFrame.NativeRenameRequest })
+        assertTrue(harness.frames().any { it is RosterFrame.RenameRequest })
     }
 
     @Test
-    fun `native caption result is unknown after the observed backend moves`() {
-        val harness = subscribedWithCatalog()
-        harness.push(harness.endpoint.renameNativeSession(RosterNativeRenameCommand(
-            RosterClientHarness.RUN_ID, "row-1", NativeCliBackend.CLAUDE, "Caption",
-            RosterSendProof.NativeRowAction(harness.generation, RosterClientHarness.RUN_ID, "row-1",
-                NativeCliBackend.CLAUDE, RosterClientHarness.TRUE_PROOF),
-        )))
+    fun `Codex result is unknown after the observed selection moves`() {
+        val harness = subscribedWithCatalog(rows = listOf(codexRow()))
+        harness.push(harness.endpoint.renameNativeSession(codexRenameCommand(harness)))
         val request = assertIs<RosterFrame.NativeRenameRequest>(harness.sends.last().frame)
         harness.drain()
-        // The owner republishes the row under the other native backend before the
-        // reply arrives: the old caption must not be reported as applied to this row.
+        // A newer selection is never substituted for the one the request named.
         harness.publishSnapshot(
             revision = 2L,
-            rows = listOf(nativeRow(backend = SessionBackend.CODEX)),
+            rows = listOf(codexRow(nativeNameSelection = nextSelection)),
             nativeCliTargets = listOf(target, codex),
         )
-        harness.deliver(RosterFrame.NativeRenameResult(request.requestId, OwnerNativeRenameFacts.RENAMED_DURABLE))
+        harness.deliver(RosterFrame.NativeRenameResult(request.requestId, OwnerNativeRenameFacts.RENAMED))
         val settled = harness.events.filterIsInstance<RosterClientEvent.OperationSettled>().single()
         assertEquals(RosterRequestResult.Unknown, settled.result)
+    }
+
+    @Test
+    fun `missing selection and non Codex commands are refused before transport`() {
+        val missing = subscribedWithCatalog(rows = listOf(codexRow(nativeNameSelection = null)))
+        val missingBefore = missing.sends.size
+        missing.push(missing.endpoint.renameNativeSession(codexRenameCommand(missing)))
+        assertEquals(missingBefore, missing.sends.size)
+        assertEquals(RosterNotSentReason.TARGET_UNAVAILABLE,
+            missing.events.filterIsInstance<RosterClientEvent.OperationRefused>().last().reason)
+
+        val invalid = subscribedWithCatalog(rows = listOf(codexRow()))
+        val invalidBefore = invalid.sends.size
+        invalid.push(invalid.endpoint.renameNativeSession(codexRenameCommand(invalid, nativeNameSelection = null)))
+        assertEquals(invalidBefore, invalid.sends.size)
+        assertEquals(RosterNotSentReason.INVALID_REQUEST,
+            invalid.events.filterIsInstance<RosterClientEvent.OperationRefused>().last().reason)
+
+        val wrongBackend = subscribedWithCatalog(rows = listOf(codexRow()))
+        val wrongBefore = wrongBackend.sends.size
+        wrongBackend.push(wrongBackend.endpoint.renameNativeSession(
+            codexRenameCommand(wrongBackend, backend = NativeCliBackend.CLAUDE),
+        ))
+        assertEquals(wrongBefore, wrongBackend.sends.size)
+        assertEquals(RosterNotSentReason.INVALID_REQUEST,
+            wrongBackend.events.filterIsInstance<RosterClientEvent.OperationRefused>().last().reason)
     }
 
     @Test

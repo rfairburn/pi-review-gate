@@ -288,7 +288,7 @@ public data class RosterClientState(
      * no automatic follow-up happens from this endpoint.
      */
     public val armedCloseConfirmationRows: List<String>,
-    /** The SEPARATE native host-caption attempt scalar, never shared with Pi rename. */
+    /** The SEPARATE exact Codex rename attempt scalar, never shared with Pi rename. */
     public val nativeRenameSequence: Long = 0L,
     /** Negotiated compatibility minor, including flags carried beside named capabilities. */
     public val minor: Long? = null,
@@ -347,8 +347,13 @@ public data class RosterClientState(
             capabilities.contains(RosterWire.CREATE_WORKSPACE_CAPABILITY) &&
             (capabilities.contains(RosterWire.CREATE_CAPABILITY) || capabilities.contains(RosterWire.NATIVE_CAPABILITY))
 
-    /** True only when this owner acknowledged the SEPARATE native host-caption lane. */
-    public val supportsNativeName: Boolean get() = capabilities.contains(RosterWire.NATIVE_NAME_CAPABILITY)
+    /**
+     * True only when this owner acknowledged the exact Codex rename lane beside
+     * its required native row/catalog lane. A half pair never grants the operation.
+     */
+    public val supportsNativeName: Boolean
+        get() = capabilities.contains(RosterWire.NATIVE_NAME_CAPABILITY) &&
+            capabilities.contains(RosterWire.NATIVE_CAPABILITY)
 
     /** True only when this owner acknowledged the optional Saved catalog exchange. */
     public val supportsSaved: Boolean get() = capabilities.contains(RosterWire.SAVED_CAPABILITY)

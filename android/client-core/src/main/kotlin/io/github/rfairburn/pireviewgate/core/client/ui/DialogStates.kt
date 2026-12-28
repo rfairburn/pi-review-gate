@@ -295,12 +295,12 @@ public data class RenameSessionDialog(
 )
 
 /**
- * Caption one native CLI row.
+ * Rename the exact Codex thread selected when this form opened.
  *
- * This is the native HOST ROW NAME form, not the Pi conversation rename: the
- * target carries no conversation tuple, the backend is the one the owner reported,
- * and the replacement caption is never sent to the provider or typed into its
- * child. It is gated by the SEPARATE native-name capability.
+ * This is separate from the Pi conversation rename: the target carries the
+ * owner-reported Codex backend and opaque current selection, never a Pi tuple or
+ * provider thread id. The replacement provider name is sent only through the
+ * exact-Codex lane and becomes visible through a later authoritative roster.
  */
 public data class NativeRenameSessionDialog(
     public val target: NativeRenameTarget,

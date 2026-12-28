@@ -12973,7 +12973,7 @@ async #ensureNativeReviewDirectoryAsync(
 	}
 
 	/**
-	 * The ONE native CLI PTY wiring (issue 277) of the direct launch:
+	 * The ONE PTY wiring shared by Pi and native CLI direct launches:
 	 * record the exact handle, register this run's owned reader for the #666
 	 * release, attach the exit listener before anything else can report an exit,
 	 * build the terminal surface from that same handle, and subscribe the
@@ -12982,13 +12982,15 @@ async #ensureNativeReviewDirectoryAsync(
 	 * It is one synchronous stretch with no await, so ownership exists before any
 	 * child callback can fire. The caller owns the spawn itself; a throw here leaves
 	 * `record.pty` set, which is exactly what the caller's failure path needs to
-	 * keep the child that already exists. `markAlive: false` keeps the row `starting`
-	 * until its composer positively establishes that child.
+	 * keep the child that already exists. `statusRun` is undefined for Pi; native
+	 * CLI reader and initial-prompt settlement remain on their native-only records.
+	 * `markAlive: false` keeps the row `starting` until its composer positively
+	 * establishes that child.
 	 *
 	 * Returns false when a synchronous exit callback detached the row during this
 	 * stretch: nothing else may be allocated for it.
 	 */
-	#wireNativeCliPty(
+	#wirePty(
 		record: ManagedInstance,
 		pty: InstancePty,
 		statusRun: OwnedNativeStatusRun | undefined,
@@ -12997,7 +12999,7 @@ async #ensureNativeReviewDirectoryAsync(
 		record.pty = pty;
 		this.#adoptOwnedConptyReader(record, pty, statusRun);
 		record.exitDisposable = pty.onExit((event) => this.#onPtyExit(record, event));
-		return this.#wireNativeCliPtySurface(record, pty, markAlive);
+		return this.#wirePtySurface(record, pty, markAlive);
 	}
 
 	/**
@@ -13031,10 +13033,9 @@ async #ensureNativeReviewDirectoryAsync(
 
 	/**
 	 * Everything after the ONE exit subscription: the synchronous-exit handling, the
-	 * terminal surface, and the read-error/data listeners, run by the direct launch
-	 * after its own raw subscription.
+	 * terminal surface, and the read-error/data listeners, shared by both launch paths.
 	 */
-	#wireNativeCliPtySurface(
+	#wirePtySurface(
 		record: ManagedInstance,
 		pty: InstancePty,
 		markAlive: boolean,
@@ -13421,7 +13422,7 @@ async #ensureNativeReviewDirectoryAsync(
 					cols: record.cols,
 					rows: record.rows,
 				});
-				if (!this.#wireNativeCliPty(record, pty, statusRun)) {
+				if (!this.#wirePty(record, pty, statusRun)) {
 					return;
 				}
 			} catch {
@@ -13834,55 +13835,8 @@ async #ensureNativeReviewDirectoryAsync(
 					cols: record.cols,
 					rows: record.rows,
 				});
-				record.pty = pty;
-				// #666: record this row's owned-reader settlement for the disposal-time
-				// confirmation; the release itself is triggered by the handle's own exit.
-				// Settled readers are already history, so they are dropped here instead of
-				// retaining a finished handle graph for the manager's whole lifetime.
-				for (const settled of this.#ownedConptyReaders) {
-					if (settled.settled) this.#ownedConptyReaders.delete(settled);
-				}
-				const ownedReader = ownedConptyReaderRecord(pty);
-				if (ownedReader !== undefined) this.#ownedConptyReaders.add(ownedReader.settlement);
-				record.exitDisposable = pty.onExit((event) => this.#onPtyExit(record, event));
-				if (record.ptyExited) {
-					this.#disposeExitListener(record);
-					if (this.#records.get(record.id) !== record) {
-						// An exit observer may synchronously close the row while
-						// onExit() is registering its listener. Do not allocate a
-						// surface or any other resources for a detached record.
-						return;
-					}
-				}
-				record.surface = new TerminalSurface(record.cols, record.rows, {
-					onReply: (data) => this.#onQueryReply(record, data),
-					onChange: () => this.#safeChanged(record.id),
-					onBackpressure: (paused) => this.#onBackpressure(record, paused),
-					onDiagnostic: (event) => this.#safeTerminalDiagnostic(record.id, event),
-					// The row's own CLOSED OSC 52 TEXT capture: Pi's own copy sequence
-					// (forced by the launcher's PI_CLIPBOARD_OSC52=1) is parsed here and
-					// attributed to this row's last accepted input. Every other OSC number,
-					// including a stray private one, keeps the surface's default denial.
-					onNativeCliOsc52Copy: this.#hostOsc52Sink(record, pty),
-					getSupportedKeyboardFlags: this.#getSupportedKeyboardFlags,
-					graphicsBudget: this.#graphicsBudget,
-				});
-				if (!record.ptyExited) {
-					record.readErrorDisposable = subscribePtyReadErrors(pty, () => this.#onPtyReadError(record));
-					if (record.ptyExited) {
-						this.#disposeReadErrorListener(record);
-					}
-				}
-				if (!record.ptyExited) {
-					record.dataDisposable = pty.onData((data) => this.#onPtyData(record, data));
-					if (record.ptyExited) {
-						// An injected/fake event source may emit synchronously while
-						// listener registration is returning; dispose the now-known
-						// handle and never revive its row.
-						this.#disposeDataListener(record);
-					} else if (record.lifecycle === "starting") {
-						this.#markAlive(record);
-					}
+				if (!this.#wirePty(record, pty, undefined)) {
+					return;
 				}
 			} catch {
 				if (pty) {

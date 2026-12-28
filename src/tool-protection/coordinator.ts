@@ -759,7 +759,11 @@ export class ToolProtectionCoordinator {
       this.reset();
       // A branch switch is exactly when restored UI state matters: only the new
       // active branch is read, never every file entry.
-      this.restoreDisplayState(extractContext(args));
+      const ctx = extractContext(args);
+      this.restoreDisplayState(ctx);
+      // Match session_start after reset and display restoration. Seeding keeps
+      // restored text historical; it does not restore live approval authority.
+      this.seedBranchEvidence(ctx);
     });
     registerHook(pi, "session_shutdown", () => {
       this.reset();

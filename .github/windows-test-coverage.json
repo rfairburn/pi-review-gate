@@ -614,9 +614,12 @@
     },
     "tests/entrypoint-tool-only-evidence.test.ts": {
       "triage": "a",
-      "reason": "Exercise the Pi recipient's review history for both review methods on Windows.",
-      "nativeCases": ["#1260 Pi receives a SessionSend reply as evidence only under both review methods"],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^#1260 Pi receives a SessionSend reply"] }]
+      "reason": "Exercise the Pi recipient's review history for both review methods, and which tool results count as correction progress, on Windows.",
+      "nativeCases": [
+        "#1260 Pi receives a SessionSend reply as evidence only under both review methods",
+        "#1414 Pi correction progress ignores successful reads and counts failed reads, shell calls and writes"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^#1260 Pi receives a SessionSend reply", "^#1414 Pi correction progress"] }]
     },
     "tests/entrypoint-uncertain-transmission.test.ts": {
       "triage": "a",

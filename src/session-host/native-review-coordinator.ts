@@ -146,7 +146,7 @@ import { join } from "node:path";
 
 import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
 import { automaticPrimaryReviewEnabled, effectiveReviewEvidenceSettings, resolveReviewers, type ReviewGateConfig } from "../config";
-import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
+import { createCorrectionFeedbackMarker, isCorrectionProgress, isRepeatedNoProgressFeedback } from "../correction-feedback";
 import { incomingPeerEvidence, recordToolEventObservability, rememberFinalAssistantSummaryText } from "../evidence";
 import {
   isProvenCancellation,
@@ -270,9 +270,13 @@ export type NativeReviewBackgroundState = ReviewReadiness;
  * One completed tool call the provider reported for this row's conversation.
  * #754: activity only. The name is never classified here; whether the call
  * wrote anything is decided from positive observation findings or the delta.
+ * #1414: only the repeated-feedback rule reads the name, through the rule Pi
+ * uses, and only when the provider also reported how the call completed.
  */
 export interface NativeReviewToolActivity {
   readonly toolName: string;
+  /** The provider's own completion event; absent when it reported none. */
+  readonly completion?: "succeeded" | "failed";
 }
 
 export interface NativeReviewCoordinatorDependencies {
@@ -479,6 +483,7 @@ interface Conversation {
   protectedOwners?: Set<string>;
   savingActivity?: boolean;
   detachedActivity?: number;
+  detachedDiscovery?: number;
   durableWindow?: boolean;
   recoveryNotice?: string;
   /** Why the last save failed; only its error code is shown. */
@@ -926,12 +931,13 @@ export function createNativeReviewCoordinator(
   const observationScopes = new Set<string>();
   /**
    * EVERY tool call reported per provider conversation id (#754: no read-only
-   * exemption). It is the activity gate's watermarked count, and also the
-   * native stand-in for Pi's no-progress `window.evidence.events.length`; the
-   * separate native activity lane remains the source of that fact, since
-   * structured observation delivery need not be complete.
+   * exemption). It is the activity gate's watermarked count. The separate
+   * native activity lane remains the source of that fact, since structured
+   * observation delivery need not be complete.
    */
   const toolActivity = new Map<string, number>();
+  /** #1414: how many of those calls were reported as successful discovery. */
+  const discoveryActivity = new Map<string, number>();
   /** Every in-flight review's controller, so dispose can abort all of them. */
   const inFlight = new Set<AbortController>();
   /**
@@ -1037,10 +1043,15 @@ export function createNativeReviewCoordinator(
   }
 
   const activityCount = (sessionId: string): number => toolActivity.get(sessionId) ?? 0;
+  const discoveryCount = (sessionId: string): number => discoveryActivity.get(sessionId) ?? 0;
+  /** The native stand-in for Pi's correction-progress event count. Subtracting
+   * keeps it comparable with markers saved before discovery was counted. */
+  const progressCount = (sessionId: string): number => activityCount(sessionId) - discoveryCount(sessionId);
 
   function intakeMetadata(c: Conversation, window: ReviewWindow) {
     return {
       version: 1 as const, mark: c.mark, activity: c.detachedActivity ?? activityCount(c.sessionId), tracked: activityTracked,
+      discovery: (c.detachedDiscovery ?? discoveryCount(c.sessionId)) || undefined,
       structured: c.captureWindow?.window === window, toolOnly: configuredToolOnly(c, window),
       captureFailed: reviewCheckpointFailureFor(window) !== undefined, provisional: c.provisionalFallbackTurn,
       disabled: c.reviewDisabled?.window === window ? c.reviewDisabled.reason : undefined,
@@ -1085,6 +1096,8 @@ export function createNativeReviewCoordinator(
         const saved = restored.primaryIntake as ReturnType<typeof intake>;
         if (saved?.version !== 1 || !Number.isSafeInteger(saved.mark) || !Number.isSafeInteger(saved.activity)
           || saved.mark < 0 || saved.activity < saved.mark || !Array.isArray(saved.turns)
+          || (saved.discovery !== undefined && (!Number.isSafeInteger(saved.discovery)
+            || saved.discovery < 0 || saved.discovery > saved.activity))
           || saved.turns.length > MAX_NATIVE_OBSERVATION_SCOPES || !saved.turns.every(isNativeObservationId)
           || typeof saved.structured !== "boolean" || typeof saved.toolOnly !== "boolean"
           || typeof saved.tracked !== "boolean" || typeof saved.captureFailed !== "boolean"
@@ -1107,6 +1120,7 @@ export function createNativeReviewCoordinator(
         for (const delivery of c.state.pendingModelDeliveries) reconcileDeliveryReceipt(delivery, false);
         c.mark = saved.mark;
         toolActivity.set(c.sessionId, saved.activity + activityCount(c.sessionId));
+        discoveryActivity.set(c.sessionId, (saved.discovery ?? 0) + discoveryCount(c.sessionId));
         activityTracked ||= saved.tracked;
         if (saved.structured) c.captureWindow = { window, config: { review: { evidence: { primaryToolOnly: saved.toolOnly } } } };
         else c.unscopedToolOnly = saved.toolOnly;
@@ -1645,7 +1659,9 @@ export function createNativeReviewCoordinator(
     // A pending save drains against the retiring generation's own count.
     // An immediate return to this session must not add the old count twice.
     conversation.detachedActivity = activityCount(conversation.sessionId);
+    conversation.detachedDiscovery = discoveryCount(conversation.sessionId);
     toolActivity.delete(conversation.sessionId);
+    discoveryActivity.delete(conversation.sessionId);
   }
 
   /**
@@ -2713,7 +2729,7 @@ export function createNativeReviewCoordinator(
           previous: window.lastCorrectionFeedback,
           result: output.result,
           changes: output.changes,
-          evidenceEventCount: activityCount(conversation.sessionId),
+          evidenceEventCount: progressCount(conversation.sessionId),
         })) {
           const transmission = await transmit("sent_at_cap", "deferred");
           if (transmission === undefined) return hungUp();
@@ -2722,7 +2738,7 @@ export function createNativeReviewCoordinator(
             reason: transmission,
             userMessage: notice([
               `review gate: repeated changes requested with no new correction evidence (${formatTokenUsage(output.result.usage)})`,
-              "Reviewer feedback matched the previous blocking feedback, and the correction turn produced no new tool evidence or file-change fingerprint.",
+              "Reviewer feedback matched the previous blocking feedback, and the correction turn produced no new correction evidence or file-change fingerprint.",
               "Stopping automatic correction to avoid a loop.",
               NATIVE_CONTINUATION_GUIDANCE,
             ].join("\n")),
@@ -2735,7 +2751,7 @@ export function createNativeReviewCoordinator(
           changes: output.changes,
           // The same stand-in count, read live here as Pi reads its event list
           // live, so the next turn's activity is what raises the bar.
-          evidenceEventCount: activityCount(conversation.sessionId),
+          evidenceEventCount: progressCount(conversation.sessionId),
         });
         if (window.correctionCycles >= reviewConfig.maxCorrectionCycles) {
           const transmission = await transmit("sent_at_cap", "deferred");
@@ -3781,11 +3797,15 @@ export function createNativeReviewCoordinator(
       saveIntakeActivity(conversation, delta);
     },
 
-    noteToolActivity(sessionId) {
+    noteToolActivity(sessionId, activity) {
       activityTracked = true;
       if (disposed) return;
       const conversation = conversations.get(sessionId);
-      toolActivity.set(sessionId, (toolActivity.get(sessionId) ?? 0) + 1);
+      toolActivity.set(sessionId, activityCount(sessionId) + 1);
+      if (activity.completion !== undefined
+        && !isCorrectionProgress({ toolName: activity.toolName, isError: activity.completion === "failed" })) {
+        discoveryActivity.set(sessionId, discoveryCount(sessionId) + 1);
+      }
       saveIntakeActivity(conversation);
     },
 
@@ -3816,6 +3836,7 @@ export function createNativeReviewCoordinator(
       // descriptors too, and nothing this module created is left behind.
       await Promise.all([...pendingReleases]);
       toolActivity.clear();
+      discoveryActivity.clear();
       observationScopes.clear();
       return { unreviewedConversations };
     },

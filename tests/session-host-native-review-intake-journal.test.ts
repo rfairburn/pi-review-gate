@@ -58,6 +58,18 @@ function makeDelta(activity: number, observation?: NativeReviewObservationDelta)
   };
 }
 
+test("#1414: the successful-discovery count replays from the journal and older records stay readable", () => {
+  const replay = (base: unknown, ...deltas: unknown[]) =>
+    applyNativeReviewIntakeDeltas(base, deltas) as TestIntake & { discovery?: number };
+  assert.equal(replay(makeIntake(2), makeDelta(3)).discovery, undefined, "a record without the count stays without it");
+  assert.equal(replay(makeIntake(2), { ...makeDelta(3), discovery: 1 }).discovery, 1);
+  assert.equal(replay({ ...makeIntake(3), discovery: 1 }, makeDelta(4)).discovery, 1, "an omitted count never lowers the saved one");
+  for (const discovery of [-1, 0.5, "1", 4]) {
+    assert.throws(() => replay(makeIntake(2), { ...makeDelta(3), discovery }));
+    assert.throws(() => replay({ ...makeIntake(3), discovery }, makeDelta(3)));
+  }
+});
+
 test("#1260: native intake deltas append without republishing the accumulated snapshot", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-native-journal-"));
   try {

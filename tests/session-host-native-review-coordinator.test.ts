@@ -4704,10 +4704,10 @@ test("a prompt after a repeated-no-progress deferral continues nothing", async (
 });
 
 test("a correction turn that reported tool activity is not judged no-progress", async () => {
-  // #736 U7: native records no evidence events, so its no-progress check reads
-  // the count of ALL reported tool activity, exactly where Pi reads
-  // `window.evidence.events.length`. A correction turn that ran tools made
-  // progress even when its file-change fingerprint is byte-identical.
+  // #736 U7: this lane's no-progress check reads reported tool activity where Pi
+  // reads its evidence events. A correction turn that ran a command made
+  // progress even when its file-change fingerprint is byte-identical. #1414:
+  // successful discovery is the exception, covered by the table below.
   const harness = await createHarness();
   try {
     await harness.coordinator.onReviewRequest(ups("session-activity-evidence"), newAbortSignal().signal);
@@ -4715,8 +4715,8 @@ test("a correction turn that reported tool activity is not judged no-progress", 
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     harness.coordinator.noteToolActivity("session-activity-evidence", { toolName: "Write" });
     // The NEXT Stop's qualifying call is the one the row reports while THIS
-    // reviewer runs (#736 U6), so the correction turn's own report can be
-    // read-only alone and that turn still reaches the reviewer.
+    // reviewer runs (#736 U6), so the correction turn reaches the reviewer
+    // whatever its own report is.
     harness.noteActivityDuringNextReview("session-activity-evidence");
     const first = await harness.coordinator.onReviewRequest(stop("session-activity-evidence"), newAbortSignal().signal);
     assert.equal(first.action, "block");
@@ -4724,11 +4724,9 @@ test("a correction turn that reported tool activity is not judged no-progress", 
     assert.match(first.reason ?? "", /Action: Review found blocking issues/, "sent_for_correction");
 
     // Identical blocking findings over an unchanged change set, and the ONLY
-    // activity this turn reports is a read-only call: read-only activity counts
-    // toward the no-progress evidence exactly as Pi's evidence events do, so it
-    // alone keeps this a correction. Drop it and the unchanged fingerprint makes
-    // this the no-progress deferral instead.
-    harness.coordinator.noteToolActivity("session-activity-evidence", { toolName: "Read" });
+    // activity this turn reports is a command: it alone keeps this a correction.
+    // Drop it and the unchanged fingerprint makes this the no-progress deferral.
+    harness.coordinator.noteToolActivity("session-activity-evidence", { toolName: "Bash", completion: "succeeded" });
     const second = await harness.coordinator.onReviewRequest(stop("session-activity-evidence", "I did not change anything."), newAbortSignal().signal);
     assert.equal(second.action, "block");
     assert.doesNotMatch(second.userMessage ?? "", /repeated changes requested with no new correction evidence/,
@@ -4740,6 +4738,95 @@ test("a correction turn that reported tool activity is not judged no-progress", 
     await harness.dispose();
   }
 });
+
+// #1414: the same table Pi's own case pins. Every row still earns its review;
+// only the repeated-feedback decision after it differs. A provider that reports
+// no completion (Codex names a category as the item starts) supplies no
+// successful-discovery fact, so its call keeps counting.
+for (const { backend, toolName, completion, progress } of [
+  { backend: "claude", toolName: "Read", completion: "succeeded", progress: false },
+  { backend: "claude", toolName: "Grep", completion: "succeeded", progress: false },
+  { backend: "claude", toolName: "WebSearch", completion: "succeeded", progress: false },
+  { backend: "claude", toolName: "Read", completion: "failed", progress: true },
+  { backend: "claude", toolName: "Bash", completion: "succeeded", progress: true },
+  { backend: "claude", toolName: "Write", completion: "succeeded", progress: true },
+  { backend: "claude", toolName: "SomeNewTool", completion: "succeeded", progress: true },
+  { backend: "claude", toolName: "Read", completion: undefined, progress: true },
+  { backend: "codex", toolName: "web-search", completion: undefined, progress: true },
+  { backend: "codex", toolName: "command", completion: undefined, progress: true },
+] as const) {
+  test(`#1414 ${backend}: a ${completion ?? "completion-less"} ${toolName} ${progress ? "is" : "is not"} correction progress on repeated findings`, async () => {
+    const id = "session-correction-progress";
+    const harness = await createHarness({ backend });
+    const send = (request: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(withProvider(backend, request), newAbortSignal().signal);
+    try {
+      await send(ups(id));
+      await harness.setMode("needs_changes");
+      await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+      harness.coordinator.noteToolActivity(id, { toolName: backend === "codex" ? "file-change" : "Write" });
+      assert.match((await send(stop(id))).userMessage ?? "", /changes requested \(/);
+
+      harness.coordinator.noteToolActivity(id, { toolName, ...(completion === undefined ? {} : { completion }) });
+      const second = await send(stop(id, "I did not change anything."));
+      assert.equal(await harness.calls(), 2, "the call is still activity, so the turn is still reviewed");
+      assert.equal(second.action, "block", "the unresolved finding is delivered, never approved");
+      assert.match(second.reason ?? "", /missing test/);
+      if (progress) assert.match(second.userMessage ?? "", /changes requested \(/);
+      else assert.match(second.userMessage ?? "", /repeated changes requested with no new correction evidence/);
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+
+for (const { when, completion, progress } of [
+  { when: "before", completion: "succeeded", progress: false },
+  { when: "after", completion: "succeeded", progress: false },
+  { when: "before", completion: "failed", progress: true },
+  { when: "after", completion: "failed", progress: true },
+] as const) {
+  test(`#1414: a ${completion} read ${when} a restart ${progress ? "is" : "is not"} correction progress`, async () => {
+    const id = "session-progress-recovery";
+    const recovery: RecoveryOptions = {
+      agentDir: await makeRecoveryAgentDir(`progress-${when}-${completion}`), verified: (key) => key === id,
+    };
+    let first: Harness | undefined;
+    let second: Harness | undefined;
+    try {
+      first = await createHarness({ recovery, git: false });
+      await first.setMode("needs_changes");
+      const sendFirst = recoverySender(first, "claude");
+      await sendFirst(ups(id));
+      // A record saved before #1414 counted every read and holds no discovery
+      // count. A call without a completion is saved in exactly that form.
+      first.coordinator.noteToolActivity(id, { toolName: "Read" });
+      noteRecoveryWrite(first, "claude", id, "first-write");
+      await writeFile(join(first.workspace, "index.ts"), "after\n", "utf8");
+      const verdict = await sendFirst(stop(id));
+      assert.match(verdict.userMessage ?? "", /changes requested \(/);
+      takeNativeReviewHandoff(verdict)!("handed-off");
+      if (when === "before") first.coordinator.noteToolActivity(id, { toolName: "Read", completion });
+      const workspace = first.workspace;
+      await first.dispose();
+      first = undefined;
+
+      second = await createHarness({ recovery, workspace, git: false });
+      await second.setMode("needs_changes");
+      const sendSecond = recoverySender(second, "claude");
+      await sendSecond(ups(id, "continue"), "next");
+      if (when === "after") second.coordinator.noteToolActivity(id, { toolName: "Read", completion });
+      const repeated = await sendSecond(stop(id, "I only read."), "next");
+      assert.equal(await second.calls(), 1, "the saved or new read is still activity");
+      assert.equal(repeated.action, "block", "the unresolved finding is delivered, never approved");
+      if (progress) assert.match(repeated.userMessage ?? "", /changes requested \(/);
+      else assert.match(repeated.userMessage ?? "", /repeated changes requested with no new correction evidence/);
+    } finally {
+      await first?.dispose();
+      await second?.dispose();
+    }
+  });
+}
 
 test("repeated identical feedback with no new correction evidence stops the loop", async () => {
   const harness = await createHarness();

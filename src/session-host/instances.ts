@@ -1557,8 +1557,9 @@ export interface NativeMcpSourceRegistrar {
 export interface NativeReviewCoordinatorHandle {
 	onReviewRequest(request: NativeReviewRequest, signal: AbortSignal, captureScope?: NativeReviewCaptureScope,
 		conflictsWithLiveTurn?: (protectedTurn?: string, pending?: boolean) => boolean): Promise<NativeReviewVerdict>;
-	/** #754: any actual root tool activity; never a write classification. */
-	noteToolActivity(sessionId: string, activity: { toolName: string }): void;
+	/** #754: any actual root tool activity; never a write classification. `completion`
+	 * is the provider's own completion event, absent when it reported none (#1414). */
+	noteToolActivity(sessionId: string, activity: { toolName: string; completion?: "succeeded" | "failed" }): void;
 	noteToolObservation?(observation: NativeReviewToolObservation): void;
 	noteAcceptedUserSteer?(sessionId: string, turnId: string): void;
 	notePeerMessage?(sessionId: string, text: string, current: () => boolean): void;
@@ -9020,6 +9021,7 @@ async #ensureNativeReviewDirectoryAsync(
 	 * reports only a bound root thread's newly started item, once per item. #754: every
 	 * category is actual tool activity; whether it was a write is decided only from
 	 * positive observation findings or the workspace delta, never from the category.
+	 * #1414: an item start has no outcome, so none is claimed for it.
 	 * Fire-and-forget and contained, like the Claude half below.
 	 */
 	#noteNativeReviewCodexToolActivity(
@@ -9074,7 +9076,9 @@ async #ensureNativeReviewDirectoryAsync(
 			return;
 		}
 		try {
-			lane.handle.noteToolActivity(sessionId, { toolName });
+			lane.handle.noteToolActivity(sessionId, {
+				toolName, completion: event.hook_event_name === "PostToolUse" ? "succeeded" : "failed",
+			});
 		} catch {
 			// A review lane's own activity note is advisory and contained.
 		}

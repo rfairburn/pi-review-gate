@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { automaticPrimaryReviewEnabled, type ReviewGateConfig } from "../config";
-import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
+import { createCorrectionFeedbackMarker, isCorrectionProgress, isRepeatedNoProgressFeedback } from "../correction-feedback";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
-import { incomingPeerEvidence, isDiscoveryTool, rememberFinalAssistantSummary } from "../evidence";
+import { incomingPeerEvidence, rememberFinalAssistantSummary } from "../evidence";
 import { SESSION_PEER_CUSTOM_TYPE } from "../session-host/session-peer-pi";
 import { closePrimaryOperationBoundary, primaryEvidencePolicy, evidenceMethodNotice, isReviewableToolObservation, latchPrimarySnapshotFallback, toolReviewBaseline } from "../review-evidence";
 import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, initialReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor } from "../review-checkpoint-failure";
@@ -1512,10 +1512,8 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       }
 
       if (output.result?.verdict === "needs_changes") {
-        // Retain successful discovery for inspection without treating it as
-        // correction progress. Failed discovery results counted previously.
         const evidenceEventCount = window.evidence.events.reduce((count, event) =>
-          count + Number(event.phase !== "peer_message" && (!isDiscoveryTool(event.toolName) || event.isError === true)), 0);
+          count + Number(event.phase !== "peer_message" && isCorrectionProgress(event)), 0);
         if (isRepeatedNoProgressFeedback({
           previous: window.lastCorrectionFeedback,
           result: output.result,

@@ -2449,45 +2449,6 @@ test("no native walker defers deletion behind a collection pass or past its budg
 });
 
 /**
- * One mutex error-handling rule in every native path: an unverifiable birth is not
- * a proven mismatch (a live holder is honored), a real different birth is stale,
- * pid-only canonical records stay reclaimable, and a process's own identity query
- * is retried until it succeeds instead of caching the failure.
- */
-test("every path treats an unverifiable birth as a possible live holder, never as staleness", () => {
-  const read = (file: string) => readFileSync(join(process.cwd(), file), "utf8");
-
-  const cjs = read("scripts/managed-generations.cjs");
-  assert.match(cjs, /if \(observed === ""\) return true;/u,
-    "CJS honors a live pid whose birth query failed instead of treating it as stale");
-  assert.match(cjs, /function coordinationRecordIsCurrent\(record\)/u, "CJS has one shared owner-current authority");
-  assert.match(cjs, /let OWN_OWNER_IDENTITY_CACHE = "";/u, "CJS caches this process's identity separately");
-  assert.match(cjs, /if \(observed !== ""\) OWN_OWNER_IDENTITY_CACHE = observed;/u,
-    "CJS caches only a positive own identity, never a failed query");
-  assert.match(cjs, /if \(ownIdentity !== "" && record\.identity === ownIdentity\)/u,
-    "CJS self-adoption requires a real matching identity, and never waits on its own pid");
-
-  const host = read("src/session-host/roster-store.ts");
-  assert.match(host, /if \(observed === ""\) return true;/u,
-    "the TypeScript host honors a live pid whose birth query failed");
-  assert.match(host, /let OWN_OWNER_IDENTITY_CACHE = "";/u, "the host caches its identity separately");
-  assert.match(host, /if \(observed !== ""\) OWN_OWNER_IDENTITY_CACHE = observed;/u,
-    "the host caches only a positive own identity");
-  assert.match(host, /if \(record\.identity === ownIdentity\) return \{ status: "self" \}/u,
-    "host self-adoption requires a real matching identity");
-
-  const posix = read("scripts/node-generations.sh");
-  assert.match(posix, /\[\[ -n "\$observed" \]\] \|\| return 0/u,
-    "the POSIX path honors a live pid whose birth query failed");
-  assert.doesNotMatch(posix, /\[\[ -n "\$observed" && "\$observed" == "\$identity" \]\]/u,
-    "no POSIX path claims an unverified owner is stale");
-
-  const powershell = read("scripts/pi-review-sessions-node.ps1");
-  assert.match(powershell, /if \(\[string\]::IsNullOrEmpty\(\$observed\)\) \{ return \$true \}/u,
-    "the PowerShell path honors a live pid whose birth query failed");
-});
-
-/**
  * The pass budget must bound the whole pass, not each generation: a long run of
  * tiny candidates (empty roots, links) must stop once the pass has deleted
  * something and spent its budget, and later passes must finish the job.

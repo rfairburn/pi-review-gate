@@ -185,6 +185,7 @@ function verifyTarball({ tarballPath, extractDir }) {
     "skills/pi-review-gate-orchestrator/references/recovery.md",
     "skills/pi-review-gate-execution/SKILL.md",
     "skills/pi-review-gate-research/SKILL.md",
+    "skills/pi-review-gate-completion/SKILL.md",
   ]) {
     if (!entries.includes(required)) problems.push(`required tarball entry missing: ${required}`);
   }

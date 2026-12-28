@@ -1824,6 +1824,7 @@ const FIXTURE_PROJECT_FILES: Record<string, string> = {
   "skills/pi-review-gate-orchestrator/references/recovery.md": "# Recovery\n\nFixture reference document.\n",
   "skills/pi-review-gate-execution/SKILL.md": "# pi-review-gate-execution\n\nFixture skill document.\n",
   "skills/pi-review-gate-research/SKILL.md": "# pi-review-gate-research\n\nFixture skill document.\n",
+  "skills/pi-review-gate-completion/SKILL.md": "# pi-review-gate-completion\n\nFixture skill document.\n",
 };
 
 function fixtureProjectRoot(parent: string): string {

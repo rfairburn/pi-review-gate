@@ -50,6 +50,7 @@ import { explicitInstalledAgentDir, findInstalledAgentDir } from "./menu-tui-fak
 import { ptyProblem, withPty, type PtyExit, type TestPty } from "./helpers/test-pty";
 
 const projectRoot = join(dirname(__dirname), "..");
+const isWindows = process.platform === "win32";
 
 /** Raw key hex for the driver steps. */
 const KEYS = {
@@ -259,6 +260,12 @@ test("live Pi TUI smoke: /review-settings workspace field drives the real native
   const home = join(sandbox, "home");
   const binDir = join(home, ".pi", "agent", "bin");
   const workspace = join(sandbox, "workspace");
+  // On Windows the leading-/ file branch addresses the current drive root.
+  // Keep the same owned workspace in that spelling; UNC paths already start
+  // with two slashes and need no drive-prefix removal.
+  const workspaceToken = isWindows
+    ? workspace.replace(/\\/g, "/").replace(/^[A-Za-z]:/, "")
+    : workspace;
   const docs = join(workspace, "docs");
   await mkdir(binDir, { recursive: true });
   await mkdir(join(docs, "assets"), { recursive: true });
@@ -271,9 +278,28 @@ test("live Pi TUI smoke: /review-settings workspace field drives the real native
   // surface it (the docs/ prefix completion lists docs/ contents only), so it
   // makes the @ assertion discriminating.
   await writeFile(join(workspace, "root-smoke.md"), "root\n");
-  const editorScript = join(binDir, "ext-editor.sh");
-  await writeFile(editorScript, '#!/bin/sh\n{ cat "$1"; echo "ext-edit-mark"; } > "$1.new" && mv "$1.new" "$1"\n');
-  await chmod(editorScript, 0o700);
+  const editorScript = join(binDir, isWindows ? "ext-editor.cjs" : "ext-editor.sh");
+  const editorCommand = isWindows ? ".\\ext-editor.cmd" : editorScript;
+  if (isWindows) {
+    // Pi appends its prompt path to the editor command unquoted on Windows.
+    // Keep that path relative to the workspace, and pass the Node executable
+    // and implementation through quoted environment expansions instead.
+    await mkdir(join(workspace, "tmp"), { recursive: true });
+    await writeFile(editorScript,
+      'const fs = require("node:fs");\n'
+      + 'const target = process.argv[2];\n'
+      + 'const original = fs.readFileSync(target, "utf8");\n'
+      + 'fs.writeFileSync(target + ".new", original + "ext-edit-mark\\n", "utf8");\n'
+      + 'fs.renameSync(target + ".new", target);\n',
+      "utf8");
+    await writeFile(join(workspace, "ext-editor.cmd"),
+      '@echo off\r\nsetlocal DisableDelayedExpansion\r\n'
+      + '"%PRG_TUI_SMOKE_EDITOR_EXE%" "%PRG_TUI_SMOKE_EDITOR_SCRIPT%" %*\r\n',
+      "utf8");
+  } else {
+    await writeFile(editorScript, '#!/bin/sh\n{ cat "$1"; echo "ext-edit-mark"; } > "$1.new" && mv "$1.new" "$1"\n');
+    await chmod(editorScript, 0o700);
+  }
 
   // --- Scripted walk (markers verified against pi 0.87.1's real TUI) --------
   // Each observable is asserted in its own field session; fields are closed
@@ -326,13 +352,13 @@ test("live Pi TUI smoke: /review-settings workspace field drives the real native
     // workspace must appear in Pi's file list, never slash-command items.
     { type: "send", hex: KEYS.enter },
     { type: "wait", marker: "Authorized target workspace directory", timeoutMs: 30_000 },
-    { type: "send", hex: textKeys(`${workspace}/`) },
+    { type: "send", hex: textKeys(`${workspaceToken}/`) },
     // Typing the complete absolute prefix opens Pi's list immediately here;
     // assert that fresh render before Tab, since Tab then applies its first
     // directory selection rather than reopening the visible list.
     { type: "assert_latest", includes: ["→ docs/", "root-smoke.md"], excludes: ["→ /review-settings", "→ /subtasks"], timeoutMs: 30_000 },
     { type: "send", hex: KEYS.tab },
-    { type: "assert_latest", includes: [`${workspace}/docs/`] },
+    { type: "assert_latest", includes: [`${workspaceToken}/docs/`] },
     { type: "send", hex: KEYS.escape },
     { type: "assert_latest", includes: ["Schedule (cron)"] },
     // The task menu re-shows with the workspace row retained (issue #140);
@@ -400,6 +426,15 @@ test("live Pi TUI smoke: /review-settings workspace field drives the real native
     { type: "wait_exit", timeoutMs: 30_000 },
   ];
 
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+  const childPath = isWindows
+    ? [
+        dirname(fdBinary!),
+        dirname(process.execPath),
+        ...(systemRoot ? [join(systemRoot, "System32"), systemRoot] : []),
+      ].join(delimiter)
+    : [dirname(fdBinary!), process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin"].join(delimiter);
+
   const exit = await withPty({
     file: process.execPath,
     args: [
@@ -412,16 +447,31 @@ test("live Pi TUI smoke: /review-settings workspace field drives the real native
     cwd: workspace,
     env: {
       // Keep the child's finder resolution identical to the prerequisite check.
-      PATH: [dirname(fdBinary!), process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin"].join(delimiter),
+      PATH: childPath,
       LANG: process.env.LANG ?? "C.UTF-8",
       LC_ALL: process.env.LC_ALL,
-      TMPDIR: sandbox,
+      TMPDIR: isWindows ? "tmp" : sandbox,
       SHELL: process.env.SHELL,
       LOGNAME: process.env.LOGNAME,
       USER: process.env.USER,
       HOME: home,
       USERPROFILE: home,
-      EDITOR: editorScript,
+      EDITOR: editorCommand,
+      ...(isWindows ? {
+        PI_CODING_AGENT_DIR: join(home, ".pi", "agent"),
+        PI_OFFLINE: "1",
+        PI_TELEMETRY: "0",
+        TEMP: "tmp",
+        TMP: "tmp",
+        SystemRoot: systemRoot,
+        WINDIR: process.env.WINDIR ?? systemRoot,
+        COMSPEC: process.env.ComSpec ?? process.env.COMSPEC ?? (systemRoot ? join(systemRoot, "System32", "cmd.exe") : undefined),
+        PATHEXT: process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD",
+        APPDATA: join(home, "AppData", "Roaming"),
+        LOCALAPPDATA: join(home, "AppData", "Local"),
+        PRG_TUI_SMOKE_EDITOR_EXE: process.execPath,
+        PRG_TUI_SMOKE_EDITOR_SCRIPT: editorScript,
+      } : {}),
       // Deliberately no inherited PI_REVIEW_GATE_*, session/model, or provider
       // variables: withPty supplies only this explicit allowlist plus TERM.
     },

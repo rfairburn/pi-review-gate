@@ -404,6 +404,64 @@ test("#1309 every question ending is distinct, timed and free of its text", asyn
   assertOperationalOnly(events);
 });
 
+test("#1441 ordinary async answers and notice details preserve the host receiver", async () => {
+  type Delivery = { message: string; options?: { deliverAs?: "steer" | "followUp" } };
+  class ReceiverHost {
+    readonly sent: Delivery[] = [];
+    sendUserMessage(message: string, options?: Delivery["options"]): void {
+      assert.ok(this instanceof ReceiverHost, "sendUserMessage lost its host receiver");
+      this.sent.push({ message, options });
+    }
+  }
+
+  const exercise = async (idle: boolean) => {
+    const host = new ReceiverHost();
+    const controller = new UserQuestionController({ pi: host, uiAvailable: () => true });
+    const session = { id: idle ? "idle" : "busy" };
+    controller.beginSession(session);
+    const question = controller.register(
+      { toolCallId: "question", question: "Question?", mode: "async" }, session,
+    );
+    assert.ok(question.ok);
+    if (!question.ok) throw new Error("question registration failed");
+    assert.deepEqual(controller.submitAnswer(question.question.id, "answer", { isIdle: () => idle }), {
+      status: "delivered", empty: true,
+    });
+    await new Promise<void>((resolvePromise) => setImmediate(resolvePromise));
+
+    const notice = controller.registerNotice(
+      { toolCallId: "notice", title: "Notice", body: "Body" }, session,
+    );
+    assert.ok(notice.ok);
+    if (!notice.ok) throw new Error("notice registration failed");
+    const noticeDelivered = await controller.requestNoticeDetails(
+      notice.notice.id, { isIdle: () => idle }, notice.notice,
+    );
+    return { host, noticeDelivered };
+  };
+
+  const idle = await exercise(true);
+  const busy = await exercise(false);
+  const answer = 'Answer to pending question "Question?": answer';
+  const details = 'More details requested for "Notice":\n\nBody\n\nPlease elaborate on these details in your normal conversation reply.';
+  assert.deepEqual(
+    {
+      idle: { noticeDelivered: idle.noticeDelivered, sent: idle.host.sent },
+      busy: { noticeDelivered: busy.noticeDelivered, sent: busy.host.sent },
+    },
+    {
+      idle: { noticeDelivered: true, sent: [
+        { message: answer, options: undefined },
+        { message: details, options: undefined },
+      ] },
+      busy: { noticeDelivered: true, sent: [
+        { message: answer, options: { deliverAs: "steer" } },
+        { message: details, options: { deliverAs: "steer" } },
+      ] },
+    },
+  );
+});
+
 test("#1309 a review phase records failures without their text and nothing without an owner", async (t) => {
   const events = observe(t);
   const failure = new Error("SECRET /home/someone/path");

@@ -491,7 +491,7 @@ export async function persistReviewSettings(
       // rename chains/swaps cannot delete a newly installed definition.
       for (const operation of selection.externalAgentOperations) if (operation.baseline !== undefined) delete merged[operation.id];
       for (const operation of selection.externalAgentOperations) {
-        if (operation.nextId !== undefined) Object.defineProperty(merged, operation.nextId, { value: operation.definition, enumerable: true, writable: true, configurable: true });
+        if (operation.nextId !== undefined) setCatalogKey(merged, operation.nextId, operation.definition);
       }
       parsed.externalAgents = merged;
     }
@@ -506,7 +506,7 @@ export async function persistReviewSettings(
         if (Object.prototype.hasOwnProperty.call(stored, id)) {
           throw new Error("An external worker ID created in this menu already exists on disk. Reopen settings and create it with a different ID.");
         }
-        Object.defineProperty(merged, id, { value: definition, enumerable: true, writable: true, configurable: true });
+        setCatalogKey(merged, id, definition);
       }
       parsed.externalAgents = merged;
     }
@@ -704,7 +704,7 @@ function mergeScheduledTaskEntries(
   for (const [id, entry] of Object.entries(staged)) {
     // Own data property even for a key like "__proto__": the definition keeps
     // the merge prototype-safe for validated staged ids.
-    Object.defineProperty(merged, id, { value: entry, enumerable: true, writable: true, configurable: true });
+    setCatalogKey(merged, id, entry);
   }
   return merged;
 }

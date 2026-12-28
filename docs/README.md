@@ -81,8 +81,9 @@ pages link to each other instead of duplicating detail.
 - [SECURITY](../SECURITY.md) — private vulnerability reporting route.
 - [CHANGELOG](../CHANGELOG.md) — notable changes per build, with the preserved
   pre-adoption aggregate history.
-- [Releases](releases.md) — how each validated merge is published as a numbered
-  prerelease, and how a failed publication is recovered.
+- [Releases](releases.md) — when numbered prereleases are built and published
+  (merging a pull request publishes nothing), and how a failed publication is
+  recovered.
 - Issue and pull request templates, code ownership, and external review guidance
   live in the source-only `.github/` directory of the checkout (not shipped in
   the npm package); see the

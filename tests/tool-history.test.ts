@@ -352,4 +352,18 @@ test("#1400 previews round-trip exactly without normalizing retained input or lo
   assert.deepEqual(rows.slice(4).map(row => row.summary), cases.slice(4).map(row => row.summary));
   const recovered = readReviewerEvidence(pass.invocationDir);
   assert.deepEqual(recovered.events.map(({ summary, detail }) => [summary, detail]), cases.map(c => [c.summary, c.detail]));
+
+  // UTF-8 replaces an unpaired surrogate in a file, but JSON can preserve
+  // the original preview. It must not be derived from the changed text.
+  const invalid = external + "\ud800";
+  const separate = createEvidenceState();
+  separate.events.push({ sequence: separate.nextSequence++, phase: "tool_result", toolName: "fixture",
+    summary: invalid, detail: invalid, candidatePaths: [], riskSignals: [] });
+  const lone = await createReviewBundle({ ...input, evidence: buildEvidenceBundle(separate, []) });
+  t.after(() => removeReviewBundle(lone.dir));
+  const [row] = (await readPass(lone.dir, lone.invocationDir)).rows;
+  assert.ok(row?.detailPath);
+  assert.equal(await readFile(join(lone.dir, row.detailPath), "utf8"), external + "\ufffd");
+  assert.equal(row.summaryFrom, undefined);
+  assert.equal(row.summary, invalid);
 });

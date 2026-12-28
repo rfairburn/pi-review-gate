@@ -305,6 +305,7 @@ import {
   sidebarScrollbarOffsetAt,
   type SidebarScrollbarGeometry,
 } from "./sidebar-scrollbar";
+import { ShortcutPane } from "./sidebar-shortcut-pane";
 import {
   DEFAULT_SIDEBAR_THEME,
   SIDEBAR_THEME_SGR_CODES,
@@ -5158,8 +5159,8 @@ export class SidebarController {
   /** The REMOTE Edit frame the last complete render drew (writer receipt pending). */
   private editFormCandidate: EditFormCandidate | undefined;
   private editFormTokenSequence = 1;
-  private shortcutDraft: { toggle: string; returnToMain: string } = { ...DEFAULT_HOST_SHORTCUTS };
-  private shortcutFieldIndex: 0 | 1 = 0;
+  /** The Host shortcuts editor: its draft, active field, validation, and drawing. */
+  private readonly shortcutPane: ShortcutPane;
   private pendingShortcutSave: { readonly requestId: number } | undefined;
   /** Why the stored shortcuts need correcting; kept until a save succeeds. */
   private shortcutWarning: string | undefined;
@@ -5493,6 +5494,7 @@ export class SidebarController {
     this.settingsAvailable = options.settingsAvailable ?? false;
     this.hostResourcesAvailable = options.hostResourcesAvailable ?? false;
     this.loggingSettings = this.settingsAvailable ? options.logging : undefined;
+    this.shortcutPane = this.createShortcutPane();
     this.loggingPane = this.createLoggingPane(options.loggingOverrides ?? {});
     this.themeId = options.theme === undefined ? DEFAULT_SIDEBAR_THEME : parseSidebarThemeId(options.theme);
     this.palette = sidebarPaletteFor(this.themeId);
@@ -7499,7 +7501,7 @@ export class SidebarController {
     if (this.formKind === "new") {
       return this.newFormActiveSlot === "workspace" ? "new" : `new:${this.newFormActiveSlot}`;
     }
-    if (this.formKind === "shortcuts") return `shortcut:${this.shortcutFieldIndex}`;
+    if (this.formKind === "shortcuts") return this.shortcutPane.fieldSlot;
     if (this.formKind === "logging") return this.loggingPane.fieldSlot;
     if (this.formKind === "peer-field") return `peer:${this.peerFieldTarget?.purpose ?? ""}`;
     if (this.formKind === "host-resources" && this.hostResourcesTransaction) {
@@ -9567,7 +9569,7 @@ export class SidebarController {
     }
     if (this.formKind === "shortcuts") {
       this.invalidateFormPanePresentations();
-      return this.renderHostShortcutPane(cols, rows);
+      return this.shortcutPane.render(cols, rows);
     }
     if (this.formKind === "logging") {
       this.invalidateFormPanePresentations();
@@ -16216,6 +16218,20 @@ export class SidebarController {
     this.settingsPaneReturn = false;
   }
 
+  private createShortcutPane(): ShortcutPane {
+    return new ShortcutPane({
+      field: () => this.formField,
+      captureField: (field, frame, prefix, prefixWidth, top, drawnRows, cols, rows) =>
+        this.captureFormTextFieldDisplay(field, frame, prefix, prefixWidth, top, drawnRows, cols, rows),
+      hints: () => this.formHints,
+      legacyToggleLabel: () => this.legacyToggleOverride ? this.toggleLabel : undefined,
+      errors: () => [this.shortcutWarning, this.formError].filter((text) => text !== undefined),
+      saving: () => this.pendingShortcutSave !== undefined,
+      paint: (role) => this.paint(role),
+      renderTooSmall: (cols, rows) => this.renderTooSmall(cols, rows),
+    });
+  }
+
   private openHostShortcutForm(): void {
     this.forgetDisplayedRoster();
     this.disposeFormField();
@@ -16224,12 +16240,11 @@ export class SidebarController {
     this.pendingShortcutSave = undefined;
     this.formKind = "shortcuts";
     this.editTarget = undefined;
-    this.shortcutDraft = { ...this.configuredShortcuts };
-    this.shortcutFieldIndex = 0;
+    this.shortcutPane.load(this.configuredShortcuts);
     this.formError = undefined;
     this.noticeError = undefined;
     this._focus = "form";
-    this.createFormField(this.shortcutDraft.toggle);
+    this.createFormField(this.shortcutPane.activeValue);
   }
 
   /**
@@ -16253,7 +16268,7 @@ export class SidebarController {
       return false;
     }
     this.pendingShortcutSave = undefined;
-    this.shortcutDraft = { ...configured };
+    this.shortcutPane.load(configured);
     this.disposeFormField();
     this.formKind = undefined;
     this.formError = undefined;
@@ -16267,32 +16282,28 @@ export class SidebarController {
     if (this.pendingShortcutSave?.requestId !== requestId || this.formKind !== "shortcuts") return false;
     this.pendingShortcutSave = undefined;
     this.formError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
-    this.createFormField(this.shortcutFieldIndex === 0 ? this.shortcutDraft.toggle : this.shortcutDraft.returnToMain);
+    this.createFormField(this.shortcutPane.activeValue);
     this.onInvalidate?.();
     return true;
   }
 
   private switchShortcutField(): void {
     if (this.formKind !== "shortcuts" || this.pendingShortcutSave !== undefined) return;
-    if (this.shortcutFieldIndex === 0) this.shortcutDraft.toggle = this.formField?.getValue() ?? this.shortcutDraft.toggle;
-    else this.shortcutDraft.returnToMain = this.formField?.getValue() ?? this.shortcutDraft.returnToMain;
-    this.shortcutFieldIndex = this.shortcutFieldIndex === 0 ? 1 : 0;
+    this.shortcutPane.storeActive(this.formField?.getValue());
+    this.shortcutPane.switchField();
     this.formError = undefined;
-    this.createFormField(this.shortcutFieldIndex === 0 ? this.shortcutDraft.toggle : this.shortcutDraft.returnToMain);
+    this.createFormField(this.shortcutPane.activeValue);
   }
 
   private submitHostShortcutForm(): void {
     if (this.formKind !== "shortcuts" || this.pendingShortcutSave !== undefined) return;
-    if (this.shortcutFieldIndex === 0) this.shortcutDraft.toggle = this.formField?.getValue() ?? this.shortcutDraft.toggle;
-    else this.shortcutDraft.returnToMain = this.formField?.getValue() ?? this.shortcutDraft.returnToMain;
+    this.shortcutPane.storeActive(this.formField?.getValue());
     let bindings: HostShortcutBindings;
     try {
-      bindings = normalizeHostShortcutBindings(this.shortcutDraft);
-      const effectiveToggle = this.legacyToggleOverride ? this.toggleKey : bindings.toggle;
-      assertHostShortcutsDistinct(effectiveToggle, bindings.returnToMain);
+      bindings = this.shortcutPane.validate(this.legacyToggleOverride ? this.toggleKey : undefined);
     } catch (error) {
       this.formError = sanitizeBounded(error instanceof Error ? error.message : "Shortcut settings are invalid", ERROR_TEXT_MAX_CODEPOINTS);
-      this.createFormField(this.shortcutFieldIndex === 0 ? this.shortcutDraft.toggle : this.shortcutDraft.returnToMain);
+      this.createFormField(this.shortcutPane.activeValue);
       this.onInvalidate?.();
       return;
     }
@@ -16939,10 +16950,7 @@ export class SidebarController {
   private abandonForm(): void {
     if (this.formKind === "new" && this.formField) this.workspaceDraft = this.formField.getValue();
     if (this.formKind === "edit" && this.formField) this.editDraft = this.formField.getValue();
-    if (this.formKind === "shortcuts" && this.formField) {
-      if (this.shortcutFieldIndex === 0) this.shortcutDraft.toggle = this.formField.getValue();
-      else this.shortcutDraft.returnToMain = this.formField.getValue();
-    }
+    if (this.formKind === "shortcuts") this.shortcutPane.storeActive(this.formField?.getValue());
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
     this.pendingShortcutSave = undefined;
@@ -20409,116 +20417,6 @@ export class SidebarController {
       entries: drawn,
     };
     return { lines };
-  }
-
-  private renderHostShortcutPane(
-    cols: number,
-    rows: number,
-  ): { lines: string[]; cursor?: { column: number; row: number } } {
-    return this.renderTabbedFieldPane({
-      header: " Host shortcuts ",
-      context: [
-        "Separate from native Pi keybindings; terminal/OS delivery may vary.",
-        ...(this.legacyToggleOverride
-          ? [`Legacy --sidebar-key override active: ${this.toggleLabel}`]
-          : []),
-      ],
-      fields: [
-        { label: "Toggle (stored)", value: this.shortcutDraft.toggle },
-        { label: "Return to Main", value: this.shortcutDraft.returnToMain },
-      ],
-      active: this.shortcutFieldIndex,
-      errors: [this.shortcutWarning, this.formError].filter((text) => text !== undefined),
-      saving: this.pendingShortcutSave === undefined ? undefined : " Saving host shortcuts... ",
-    }, cols, rows);
-  }
-
-  /** Labeled values with one live editor; Tab moves it, and the other rows show their drafts. */
-  private renderTabbedFieldPane(
-    pane: {
-      readonly header: string;
-      readonly context: readonly string[];
-      readonly fields: readonly { readonly label: string; readonly value: string }[];
-      readonly active: number;
-      /** Hidden while `saving` has the status row. */
-      readonly errors: readonly string[];
-      readonly saving: string | undefined;
-    },
-    cols: number,
-    rows: number,
-  ): { lines: string[]; cursor?: { column: number; row: number } } {
-    const footerLines = wrapHintLines([
-      `${this.formHints.submit} Save`,
-      `${this.formHints.cancel} Cancel`,
-      "tab switch field",
-    ], cols);
-    const contextLines = wrapHintLines(pane.context, cols);
-    const errorLines = pane.saving !== undefined || pane.errors.length === 0 ? [] : wrapHintLines(pane.errors.map((error) => `! ${error}`), cols);
-    if (!this.formField || footerLines === undefined || contextLines === undefined || errorLines === undefined
-      || visibleWidth(pane.header) > cols) return this.renderTooSmall(cols, rows);
-
-    // The active field's rows are filled in once the others leave it a budget.
-    const fieldRows: string[][] = [];
-    for (const [index, { label, value }] of pane.fields.entries()) {
-      if (index === pane.active) {
-        fieldRows.push([]);
-        continue;
-      }
-      const prefix = `  ${label}: `;
-      const prefixWidth = Math.min(visibleWidth(prefix), cols - 1);
-      const valueLines = wrapHintLines([value], Math.max(1, cols - prefixWidth));
-      if (valueLines === undefined) return this.renderTooSmall(cols, rows);
-      fieldRows.push(valueLines.map((line, row) =>
-        wrapRow(`${row === 0 ? prefix : " ".repeat(prefixWidth)}${line}`, cols)));
-    }
-
-    const fixedRows = 1 + contextLines.length + fieldRows.flat().length + 1 + 1 + errorLines.length + footerLines.length;
-    const activeRows = rows - fixedRows;
-    if (activeRows < 1) return this.renderTooSmall(cols, rows);
-    const activePrefix = `> ${pane.fields[pane.active].label}: `;
-    const activePrefixWidth = Math.min(visibleWidth(activePrefix), cols - 1);
-    const fieldWidth = Math.max(1, cols - activePrefixWidth);
-    const fieldFrame = this.formField.render(fieldWidth, activeRows);
-    if (!fieldFrame.cursor.visible || fieldFrame.lines.length === 0) return this.renderTooSmall(cols, rows);
-
-    // The active editor's label sits beside its editable body row, exactly like
-    // the inactive sibling rows, whose labels sit beside their value text.
-    const activeRowsToDraw = labeledFieldRows(
-      fieldFrame,
-      Math.min(activeRows, fieldFrame.lines.length),
-      activePrefix,
-      activePrefixWidth,
-      cols,
-    );
-    if (activeRowsToDraw === undefined) return this.renderTooSmall(cols, rows);
-    const fieldRow = 1 + contextLines.length + fieldRows.slice(0, pane.active).flat().length;
-    fieldRows[pane.active] = activeRowsToDraw;
-    const lines = [wrapRow(pane.header, cols, this.paint("header"))];
-    for (const contextLine of contextLines) lines.push(wrapRow(contextLine, cols, this.paint("secondary")));
-    lines.push(...fieldRows.flat());
-    this.captureFormTextFieldDisplay(
-      this.formField,
-      fieldFrame,
-      activePrefix,
-      activePrefixWidth,
-      fieldRow,
-      activeRowsToDraw.length,
-      cols,
-      rows,
-    );
-    const status = pane.saving ?? errorLines[0] ?? "";
-    lines.push(wrapRow(status, cols,
-      pane.saving !== undefined ? this.paint("secondary") : errorLines.length > 0 ? this.paint("error") : undefined));
-    for (const errorLine of errorLines.slice(1)) lines.push(wrapRow(errorLine, cols, this.paint("error")));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
-    for (const footerLine of footerLines) lines.push(wrapRow(footerLine, cols, this.paint("hint")));
-    return {
-      lines,
-      cursor: {
-        column: Math.min(activePrefixWidth + fieldFrame.cursor.column, cols - 1),
-        row: fieldRow + fieldFrame.cursor.row,
-      },
-    };
   }
 
   /**

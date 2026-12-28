@@ -636,6 +636,8 @@ in the retry overview. In a `tool-events.json` index:
 
 - Search by tool name, path, `observationId`, `childAgentId` or outcome.
   Read a page by line range: each event occupies one line starting at line 2.
+- To find text, search both this pass's indexes and the files they reference
+  via `detailPath`. A diagnostic may appear only in a referenced file.
 - Look up a sequence number and follow `relatedSequence` to its matching
   call or result when the provider supplied a usable ID. Read `detail`,
   `summary` when `detailIsSummary` is true, or the bundle-relative

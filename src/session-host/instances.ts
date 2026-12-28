@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { prepareWorkspaceClone } from "./workspace-clone";
 import { cloneFailureNotice, parseWorkspaceCreation, type CloneFailureReason, type WorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
-import { NATIVE_CALLBACK_USER_INTERRUPTED, readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
+import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
 import { spawnSync as nodeSpawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
@@ -247,6 +247,12 @@ import type {
 	OwnedCodexBackendReady,
 } from "./native-codex-backend";
 import type { NativeCodexTuiRootCallbackFactsReader, NativeCodexTuiRootFactsSource } from "./native-codex-tui-root-facts";
+import {
+	codexCallbackStopLoss,
+	proveCodexCallbackHandshake,
+	proveCodexCallbackRoot,
+	readCodexCallbackFacts,
+} from "./native-codex-callback-readiness";
 import type { NativeCodexRootToolEvidenceSink } from "./native-codex-root-item-evidence";
 import { deliverNativeCodexManagedCallback, type NativeCodexManagedDeliveryResult } from "./native-codex-managed-delivery";
 import { claudeInboxSessionPeerResult, codexCallbackSessionPeerResult } from "./session-peer-handoff";
@@ -258,7 +264,6 @@ import {
 	isCodexCallbackPlatformDeclined,
 	isCodexCallbackSupportedCliVersion,
 	readCodexBackendDiscoveryVersion,
-	readCodexBackendHandshakeVersion,
 	readCodexCallbackCompatibilityVersion,
 } from "./native-codex-version-probe";
 import type { StagedSessionHostPayload } from "./payload";
@@ -2445,41 +2450,6 @@ export interface NativeCodexCallbackSender {
 		readonly signal?: AbortSignal;
 		readonly extraCurrent?: () => boolean;
 	}) => Promise<NativeCodexManagedDeliveryResult>;
-}
-
-/**
- * #911: whether the exact relay generation behind `facts` positively proves no
- * server operator-input request (approval, elicitation, or tool user input) is
- * open or unprovable on the bound root. A reader without the read, a throw, a
- * proof for another root or generation, `pending`, and `unknown` are all false:
- * absence never grants authority, and no observer status is consulted.
- */
-function codexServerInputClear(
-	reader: NativeCodexTuiRootCallbackFactsReader,
-	facts: { readonly threadId: string; readonly runId: string },
-): boolean {
-	try {
-		if (typeof reader.callbackServerInput !== "function") return false;
-		const proof: unknown = reader.callbackServerInput();
-		if (proof === null || typeof proof !== "object") return false;
-		const { threadId, runId, serverInput } = proof as { threadId?: unknown; runId?: unknown; serverInput?: unknown };
-		return serverInput === "none" && threadId === facts.threadId && runId === facts.runId;
-	} catch {
-		return false;
-	}
-}
-
-/** #1060: whether the user's own interrupt is the proved reason `facts` say stopped. Diagnostics only. */
-function codexUserInterruptProved(
-	reader: NativeCodexTuiRootCallbackFactsReader,
-	facts: { readonly threadId: string; readonly runId: string },
-): boolean {
-	try {
-		const proof = reader.callbackUserInterrupt?.();
-		return proof?.threadId === facts.threadId && proof.runId === facts.runId;
-	} catch {
-		return false;
-	}
 }
 
 export interface ShutdownOptions {
@@ -10275,26 +10245,7 @@ async #ensureNativeReviewDirectoryAsync(
 			return undefined;
 		}
 		const reader = this.#codexCallbackFacts.get(resource);
-		if (reader === undefined || typeof reader.callbackBackendVersion !== "function") return undefined;
-		let proof: unknown;
-		let facts: unknown;
-		try {
-			proof = reader.callbackBackendVersion();
-			facts = reader.callbackFacts();
-		} catch {
-			return undefined;
-		}
-		const proved = readCodexBackendHandshakeVersion(proof, {
-			threadId: scope.conversationId,
-			...(expectedRunId === undefined ? {} : { runId: expectedRunId }),
-		});
-		// The proof's generation must still be the facts' current generation.
-		if (proved === undefined || facts === null || typeof facts !== "object"
-			|| (facts as { runId?: unknown }).runId !== proved.runId
-			|| (facts as { threadId?: unknown }).threadId !== scope.conversationId) {
-			return undefined;
-		}
-		return proved;
+		return reader === undefined ? undefined : proveCodexCallbackHandshake(reader, scope.conversationId, expectedRunId);
 	}
 
 	/**
@@ -12088,13 +12039,7 @@ async #ensureNativeReviewDirectoryAsync(
 		const { conversationId } = scope;
 		const reader = this.#codexCallbackFacts.get(resource);
 		if (reader === undefined) return undefined;
-		const readFacts = () => {
-			try {
-				return reader.callbackFacts();
-			} catch {
-				return null;
-			}
-		};
+		const readFacts = () => readCodexCallbackFacts(reader);
 		// The first failing gate's diagnostic code, or `undefined` while every gate
 		// holds. A stop is read last, so a stop code means nothing else is wrong.
 		const blocked = (): string | undefined => {
@@ -12106,16 +12051,9 @@ async #ensureNativeReviewDirectoryAsync(
 				&& this.#codexHandshakeVersion(run, lane, lane.codexContinuity === true ? undefined : handshake.runId)?.version !== handshake.version) {
 				return "version-unproved";
 			}
-			const facts = readFacts();
-			if (facts === null) return "facts-unavailable";
-			if (facts.threadId !== conversationId) return "facts-thread-mismatch";
-			// #911: an operator approval, elicitation, or tool input the provider is
-			// still waiting on for this exact root (or whose closure this relay
-			// generation cannot prove) admits no callback socket, dispatch, or write.
-			// Only the TUI's own matched reply on the same relay generation re-arms
-			// (a reconnect never closes earlier input); this blocks without touching
-			// activity, display, or stop knowledge, and is re-proved at every write edge.
-			if (!codexServerInputClear(reader, facts)) return "server-input-pending";
+			const root = proveCodexCallbackRoot(reader, conversationId);
+			if (root.loss !== undefined) return root.loss;
+			const { facts } = root;
 			if (lane.codexContinuity === true) {
 				const selected = nativeCodexRootSelection(resource);
 				if (selected?.connectionId !== facts.runId) return "connection-changed";
@@ -12131,13 +12069,7 @@ async #ensureNativeReviewDirectoryAsync(
 						selected.selection, facts.activity.state === "idle")) {
 					return "workspace-unproved";
 				}
-				// #1060: only the user's own interrupt request proves an intentional
-				// stop. Any other stop, or an unknown one, blocks just the same.
-				if (facts.userStop !== "none") {
-					if (facts.userStop !== "stopped") return "stop-unknown";
-					return codexUserInterruptProved(reader, facts) ? NATIVE_CALLBACK_USER_INTERRUPTED : "turn-interrupted";
-				}
-				return undefined;
+				return codexCallbackStopLoss(reader, facts);
 			}
 			return handshake === undefined || facts.runId === handshake.runId ? undefined : "connection-changed";
 		};
@@ -12285,15 +12217,8 @@ async #ensureNativeReviewDirectoryAsync(
 		const resource = lane.ownedBackend;
 		const reader = resource === undefined ? undefined : this.#codexCallbackFacts.get(resource);
 		if (reader === undefined) return { reason: "no-callback-facts" };
-		let facts: ReturnType<NativeCodexTuiRootCallbackFactsReader["callbackFacts"]> | null;
-		try {
-			facts = reader.callbackFacts();
-		} catch {
-			facts = null;
-		}
-		if (facts === null) return { reason: "facts-unavailable" };
-		if (facts.threadId !== scope.conversationId) return { reason: "facts-thread-mismatch" };
-		if (!codexServerInputClear(reader, facts)) return { reason: "server-input-pending" };
+		const { loss } = proveCodexCallbackRoot(reader, scope.conversationId);
+		if (loss !== undefined) return { reason: loss };
 		const existing = this.#codexCallbackSenders.get(scope);
 		if (existing === undefined) {
 			return this.#codexCallbackVersions.get(run) === undefined ? { reason: "version-unverified" } : undefined;

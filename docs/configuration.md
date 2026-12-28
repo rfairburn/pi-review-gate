@@ -557,9 +557,17 @@ Code or Codex CLI binaries produce a warning when settings are saved, including
 for selected workers, but do not prevent saving; those workers will fail until
 their CLI is installed or available on `PATH` for definitions created or applied
 through the native editor. Untouched custom commands remain compatible. Runtime
-command failures remain errors. Other adapters retain their existing executable
-validation. Pi-scoped internal models are never copied into the external
-catalog.
+command failures remain errors. Pi-scoped internal models are never copied into
+the external catalog.
+
+A selected `generic-cli` or `run-as-binary` worker blocks saving when its
+`command` cannot be found. The command must name an executable file, not a
+directory, and a bare name is searched on the `PATH` that role runs with: its
+own `env`, then the agent's, then the one Pi was started with. These commands
+start directly, without a shell, so on Windows use a `.exe` or `.com` program,
+with or without the extension. A `.cmd` or `.bat` file cannot start this way and
+is rejected; to run a script, set `command` to its interpreter and pass the
+script in `args`.
 
 These definitions configure delegated review and execution workers only. The
 session host's interactive Claude Code and Codex CLI sessions — New, a paired

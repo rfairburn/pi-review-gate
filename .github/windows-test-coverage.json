@@ -1245,6 +1245,11 @@
       "reason": "Every multi-task steering case runs on Windows against real controller persistence with simulated worker transports.",
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
+    "tests/jsonl.test.ts": {
+      "triage": "a",
+      "reason": "The complete JSONL and bounded UTF-8 accumulator suite runs on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/native-fixture-disposal.test.ts": {
       "triage": "a",
       "reason": "Windows CI selects the timed-out-body retention control to exercise a real Windows path through nested node:test TAP reporting. The parent compares the hex receipt against the exact retained root it located itself. Other external ownership controls require POSIX paths and modes; portable Saved Main observation controls remain in Linux CI.",
@@ -1563,7 +1568,8 @@
         {
           "job": "ci.yml#windows-shell",
           "filter": [
-            "^tarball verification rejects unexpected and secret-shaped contents$"
+            "^tarball verification rejects unexpected and secret-shaped contents$",
+            "^tarball verification requires the completion skill$"
           ]
         }
       ]
@@ -3458,7 +3464,7 @@
     },
     "tests/session-host-network-peer-preferences-store.test.ts": {
       "triage": "a",
-      "reason": "Twenty preference store cases run natively. The absent-document, first-byte, dedicated-directory, failed-first-write, failed-replacement, symlinked-document and inter-session opt-in cases run the genuine createPeerStatePermissionPolicy() for all five mandatory protection operations (issue 833); the others are about the document's contents and check only object types on Windows (issue 1182). The first-byte case also proves the saved file and its directory private from their real security descriptors, in place of POSIX mode bits. The dedicated-directory case proves both Windows refusals natively: the missing document is the sole gap in a real protected store after both genuine native directory proofs pass, and the no-longer-private refusal comes from one non-inheriting NULL SID write-data grant through the fixed system icacls on the exact preferences directory, classified as unsafe permissions by the real native proof, removed and proven restored afterwards, because a chmod cannot change a Windows DACL. The three data-refusal cases seed genuinely protected private fixtures on Windows and require the recorded checks to pass on the refusing open before the parse refusal, so the refusal comes from the document itself and not from missing privacy; the inter-session case makes those checks natively. The symlinked-document case publishes through the real protected store, plants a real file symlink, and requires the refusal's own diagnostic to name the linked document as the unsafe object, so an unrelated permission error cannot pass; the shared capability probe skips that link half only for the exact local Windows EPERM creation refusal — GitHub Actions and POSIX always run the real link — and the case keeps its original title. Only those twenty titles are scheduled; the rest of the file is unchanged and stays in the Linux full suite.",
+      "reason": "Twenty-two preference store cases run natively. The absent-document, first-byte, dedicated-directory, failed-first-write, no-longer-private retry, failed-replacement, symlinked-document and inter-session opt-in cases run the genuine createPeerStatePermissionPolicy() for all five mandatory protection operations (issue 833); the others are about the document's contents and check only object types on Windows (issue 1182). The first-byte case also proves the saved file and its directory private from their real security descriptors, in place of POSIX mode bits. The dedicated-directory case proves both Windows refusals natively: the missing document is the sole gap in a real protected store after both genuine native directory proofs pass, and the no-longer-private refusal comes from one non-inheriting NULL SID write-data grant through the fixed system icacls on the exact preferences directory, classified as unsafe permissions by the real native proof, removed and proven restored afterwards, because a chmod cannot change a Windows DACL. The three data-refusal cases seed genuinely protected private fixtures on Windows and require the recorded checks to pass on the refusing open before the parse refusal, so the refusal comes from the document itself and not from missing privacy; the inter-session case makes those checks natively. The symlinked-document case publishes through the real protected store, plants a real file symlink, and requires the refusal's own diagnostic to name the linked document as the unsafe object, so an unrelated permission error cannot pass; the shared capability probe skips that link half only for the exact local Windows EPERM creation refusal — GitHub Actions and POSIX always run the real link — and the case keeps its original title. Only those twenty-two titles are scheduled; the rest of the file is unchanged and stays in the Linux full suite.",
       "invocations": [
         {
           "job": "ci.yml#windows-launcher",
@@ -3468,6 +3474,8 @@
             "^saving settings is independent of identity and the key/trust directory$",
             "^a dedicated directory without its document, or a non-private one, is unavailable$",
             "^a failed first write leaves no document and no protected temporary$",
+            "^a retried first save never adopts a directory or document it did not create \\(#1409\\)$",
+            "^a retried first save refuses its own directory once it is no longer private \\(#1409\\)$",
             "^a failed replacement keeps the committed document and the handle usable$",
             "^caller-built values are validated and bounded before any publication$",
             "^an otherwise valid legacy document without the optional flags reads them as their defaults, untouched$",
@@ -3492,6 +3500,8 @@
         "saving settings is independent of identity and the key/trust directory",
         "a dedicated directory without its document, or a non-private one, is unavailable",
         "a failed first write leaves no document and no protected temporary",
+        "a retried first save never adopts a directory or document it did not create (#1409)",
+        "a retried first save refuses its own directory once it is no longer private (#1409)",
         "a failed replacement keeps the committed document and the handle usable",
         "caller-built values are validated and bounded before any publication",
         "an otherwise valid legacy document without the optional flags reads them as their defaults, untouched",
@@ -4278,8 +4288,14 @@
       ]
     },
     "tests/settings-cli-availability.test.ts": {
-      "triage": "b",
-      "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
+      "triage": "a",
+      "reason": "Settings Save command checks use the host's real files, PATH and platform; one case compares them with real direct spawns of a native program, batch files and directories, and one with the Pi launch shims.",
+      "nativeCases": [
+        "#1428 Save resolves direct commands on the agent and role PATH and rejects directories",
+        "#1428 Save agrees with a real direct spawn about which commands start",
+        "#1428 Save accepts only a Pi file the Pi launch would start"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/settings-config-write-publication.test.ts": {
       "triage": "a",
@@ -4461,6 +4477,11 @@
       "reason": "Review and question indexes, child correlation, native cancellation and bundle-relative payload retrieval use the same on-disk contract on Windows.",
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
+    "tests/tool-protection-admission.test.ts": {
+      "triage": "a",
+      "reason": "The portable session lifecycle and bounded branch-evidence regression runs natively on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^session_tree seeds the same bounded active-branch evidence as session_start$"] }]
+    },
     "tests/tool-protection-override-admission.test.ts": {
       "triage": "b",
       "reason": "Injected auditor replies and operator decisions test portable admission behavior.",
@@ -4502,6 +4523,11 @@
     "tests/transmission.test.ts": {
       "triage": "c",
       "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
+    },
+    "tests/user-question-controller.test.ts": {
+      "triage": "a",
+      "reason": "The pending-question controller runs in memory with fake hosts and abort signals; no case depends on the platform.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/wave-git-child-settlement.test.ts": {
       "triage": "a",
@@ -4874,6 +4900,16 @@
     "tests/web-page-parser.test.ts": {
       "triage": "a",
       "reason": "Reads small pages with the HTML parser the package.json override installs; the Windows checkout resolves it through its own install.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ]
+    },
+    "tests/tool-result-wide-text.test.ts": {
+      "triage": "a",
+      "reason": "Renders CJK and emoji tool_search and ApplyPatch results in narrow panes and checks every row against the pinned pi-tui width and a real xterm buffer.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",

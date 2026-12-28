@@ -228,6 +228,10 @@ interface Job {
    *  acknowledgement while its stdio pipe was still held open by a process
    *  outside the job (#800). */
   settledOnAcknowledgement?: OwnershipAcknowledgement;
+  /** Outstanding forced stops, one per stop request. Cleared only when the job
+   *  settles: until then a descendant may still need the forced stop even
+   *  though the shell itself has exited (#1427). */
+  forceTimers?: ReturnType<typeof setTimeout>[];
 }
 
 const jobs = new Map<string, Job>();
@@ -912,11 +916,11 @@ function resendUnobservedExitWakes(pi: BackgroundShellHost): void {
  *  instead of waiting for the natural stop (settlement). Delivery is therefore
  *  never held by this code merely because an agent run is already active. */
 function deliverWake(pi: BackgroundShellHost, job: Job, event: WakeEvent, now: number): boolean {
-  // A Store/MSIX job reaped by a session change stays observed until its job
-  // object is verified empty (#800), and its pipe can stay open meanwhile; no
-  // match, silence, or exit wake from it — and none of its command or output —
-  // may reach the replacement session.
-  if (job.shellRoute === "msix" && jobs.get(job.id) !== job) return false;
+  // A job removed by reapAll belongs to the earlier session. Its streams and
+  // ownership watchers may remain until settlement, but no match, silence, or
+  // exit wake from it — and none of its command or output — may reach the
+  // replacement session, regardless of shell route.
+  if (jobs.get(job.id) !== job) return false;
   return sendWake(pi, job, event, now);
 }
 
@@ -1011,6 +1015,9 @@ function settleJob(pi: BackgroundShellHost, job: Job, code: number, options: { w
     clearTimeout(job.pendingWake);
     job.pendingWake = undefined;
   }
+  // A settled job needs no forced stop; a pending one only holds the host open.
+  for (const timer of job.forceTimers ?? []) clearTimeout(timer);
+  job.forceTimers = undefined;
   setIndicator();
   if (!wake) return;
   const event = evaluateExit(code, job.rules);
@@ -1261,10 +1268,10 @@ function killJob(job: Job): void {
   // proc.killed — which Node sets on dispatch, making the old check unreachable
   // (PR #102). On Windows each retry just re-asserts the synchronous stop-file
   // request; the watchdog acts on it within one poll.
-  scheduleForceKill(
+  (job.forceTimers ??= []).push(scheduleForceKill(
     { kill: (s?: any) => { signalGroup(job, (s ?? "SIGKILL") as NodeJS.Signals); return true; } } as any,
     () => job.exited,
-  );
+  ));
 }
 
 /** Reap everything. A background job may outlive a turn, never the session. */

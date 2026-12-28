@@ -806,6 +806,8 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     return { inspection: await inspectOperation(createReattachmentBundle(record, waveRoot)), lifecycle, integration };
   }
   const landingWarnings: string[] = [];
+  // Outside the retried stage: a later attempt does not undo markers already written.
+  let conflictMaterialized = false;
   const landing = await retryOperationStage<LandingExecutionResult>(
     record,
     input.config,
@@ -824,7 +826,10 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
           : await resolveLandingBase(capture, record, landingHistory, manualBase);
         const landingCapture = { ...continuationCapture, baseCommit: baseCommit ?? capture.baseCommit };
         const plan = await planWaveLanding(landingCapture, integration.finalCommitSha, capture.discovery.captureRoot, input.signal);
-        if (plan.conflicts.length > 0) await input.onLandingConflict?.({ capture: landingCapture, plan });
+        if (plan.conflicts.length > 0) {
+          const resolution = await input.onLandingConflict?.({ capture: landingCapture, plan });
+          if (resolution?.materialized === true) conflictMaterialized = true;
+        }
         // Awaited here so the source lease is held until the landing is done.
         return await executeWaveLanding(plan, landingCapture, input.signal);
       } finally {
@@ -856,7 +861,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     landingWarnings.push(landingSaveWarning(name, error));
   };
   await writeOperationRecord(record).catch(error => saveFailure("operation record", error));
-  await publishContinuationManifest(join(waveRoot, "wave-manifest.json"), manifest, lifecycle, integration, landing)
+  await publishContinuationManifest(join(waveRoot, "wave-manifest.json"), manifest, lifecycle, integration, landing, conflictMaterialized)
     .catch(error => saveFailure("wave manifest", error));
   let worktreeWarning: string | undefined;
   if (landing.status === "landed") {
@@ -1583,6 +1588,7 @@ async function publishContinuationManifest(
   lifecycle: WaveWorkerLifecycleResult,
   integration?: WaveIntegrationResult,
   landing?: LandingExecutionResult,
+  conflictMaterialized = false,
 ): Promise<void> {
   const task = manifest.tasks.find((item) => item.taskId === lifecycle.taskId);
   if (task) {
@@ -1656,6 +1662,7 @@ async function publishContinuationManifest(
       manifest.landingAlreadyAppliedPaths = landing.alreadyAppliedPaths;
     } else if (landing.status === "conflicted") {
       manifest.landingConflicts = landing.conflicts;
+      if (conflictMaterialized) manifest.landingConflictMaterialized = true;
     } else if (landing.status === "recovery_required") {
       manifest.landingFailedAtPath = landing.diagnostics.failedAtPath;
       manifest.landingFailureReason = landing.diagnostics.failureReason;

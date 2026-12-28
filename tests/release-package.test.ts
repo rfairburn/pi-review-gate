@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { loadReleaseModule, projectRoot } from "./helpers/release-scripts";
 import type { PackagingModule, ReleaseCommon } from "./helpers/release-scripts";
@@ -82,6 +82,55 @@ test("tarball verification rejects unexpected and secret-shaped contents", () =>
       rmSync(join(stage, name), { force: true });
       assert.throws(() => packaging.verifyTarball({ tarballPath: tarball, extractDir: join(scratch, "extract") }), pattern);
     }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("tarball verification requires the completion skill", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "release-package-completion-"));
+  try {
+    const stage = join(scratch, "package");
+    const requiredFiles = [
+      "dist/src/index.js",
+      "dist/src/index.d.ts",
+      "README.md",
+      "LICENSE",
+      "scripts/pi-review-gate.sh",
+      "scripts/pi-review-gate.cmd",
+      "scripts/pi-review-gate-launcher.cjs",
+      "skills/pi-review-gate-orchestrator/SKILL.md",
+      "skills/pi-review-gate-orchestrator/references/recovery.md",
+      "skills/pi-review-gate-execution/SKILL.md",
+      "skills/pi-review-gate-research/SKILL.md",
+      "skills/pi-review-gate-completion/SKILL.md",
+    ];
+    mkdirSync(stage, { recursive: true });
+    writeFileSync(join(stage, "package.json"), JSON.stringify({
+      name: "pi-review-gate",
+      version: DEV_VERSION,
+      files: ["dist/src", "scripts", "skills", "README.md", "LICENSE"],
+    }));
+    for (const entry of requiredFiles) {
+      const filePath = join(stage, entry);
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, entry.endsWith(".md") || entry === "LICENSE" ? `# ${entry}\n` : "synthetic\n");
+    }
+
+    const completeTarball = join(scratch, "complete.tgz");
+    execFileSync("tar", ["-czf", "../complete.tgz", "."], { cwd: stage });
+    const { entries } = packaging.verifyTarball({ tarballPath: completeTarball, extractDir: join(scratch, "extract-complete") });
+    assert.ok(entries.includes("skills/pi-review-gate-completion/SKILL.md"));
+
+    const archiveRoot = join(scratch, "archive");
+    cpSync(stage, archiveRoot, { recursive: true });
+    rmSync(join(archiveRoot, "skills", "pi-review-gate-completion", "SKILL.md"));
+    const missingTarball = join(scratch, "missing-completion.tgz");
+    execFileSync("tar", ["-czf", "../missing-completion.tgz", "."], { cwd: archiveRoot });
+    assert.throws(
+      () => packaging.verifyTarball({ tarballPath: missingTarball, extractDir: join(scratch, "extract-missing") }),
+      /required tarball entry missing: skills\/pi-review-gate-completion\/SKILL\.md/,
+    );
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

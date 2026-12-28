@@ -33,15 +33,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.rfairburn.pireviewgate.core.client.ui.*
+import io.github.rfairburn.pireviewgate.core.input.BitmapBudget
+import io.github.rfairburn.pireviewgate.core.input.DeliverySlots
 import io.github.rfairburn.pireviewgate.core.input.ImeCommitEncoder
 import io.github.rfairburn.pireviewgate.core.input.KeyboardEncoder
 import io.github.rfairburn.pireviewgate.core.input.KeyboardModifiers
 import io.github.rfairburn.pireviewgate.core.input.PasteEncoder
 import io.github.rfairburn.pireviewgate.core.input.TerminalFunctionKey
 import io.github.rfairburn.pireviewgate.core.input.TerminalKey
+import io.github.rfairburn.pireviewgate.core.protocol.content.TERMINAL_GRAPHICS_PNG_MIME_TYPE
 import io.github.rfairburn.pireviewgate.core.protocol.content.NativeIoInputKind
 import io.github.rfairburn.pireviewgate.core.protocol.content.NativeIoSource
 import io.github.rfairburn.pireviewgate.core.protocol.content.NativeIoStartupSource
+import io.github.rfairburn.pireviewgate.core.protocol.content.TerminalGraphicsClip
+import io.github.rfairburn.pireviewgate.core.protocol.content.TerminalGraphicsCrop
+import io.github.rfairburn.pireviewgate.core.protocol.content.TerminalGraphicsFrame
+import io.github.rfairburn.pireviewgate.core.protocol.content.TerminalGraphicsImage
+import io.github.rfairburn.pireviewgate.core.protocol.content.TerminalGraphicsPlacement
+import io.github.rfairburn.pireviewgate.ui.render.DecodedImage
+import io.github.rfairburn.pireviewgate.ui.render.TerminalImageDecoder
 import io.github.rfairburn.pireviewgate.ui.terminal.FrameCommitReceipt
 import io.github.rfairburn.pireviewgate.ui.terminal.InputUnavailableReason
 import io.github.rfairburn.pireviewgate.ui.terminal.TerminalInputConnection
@@ -51,8 +61,11 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.ByteArrayOutputStream
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /** Real Canvas commits and renderer APIs, with explicitly synthetic immutable snapshots. */
 @RunWith(AndroidJUnit4::class)
@@ -778,6 +791,219 @@ class TerminalSurfaceComponentTest {
             }
         }
     }
+
+    /**
+     * A held decode from an image frame must be retired by every image clear,
+     * including binding removal, rejected frames and layouts, zero grids, and
+     * graphics-free replacements. Otherwise the old generation still matches,
+     * so its result is retained and reserves the surface's bitmap budget even
+     * though the surface no longer asks for that image.
+     */
+    @Test fun allImageClearsRecycleStaleHeldDecodeWithoutOccupyingBudget() {
+        val png = pngBase64()
+        assertHeldDecodeRecycledAfterClear("no graphics", png) { pane, binding ->
+            pane.setBinding(binding.copy(
+                publishSequence = binding.publishSequence + 1,
+                frame = binding.frame.copy(graphics = null),
+            ))
+        }
+        assertHeldDecodeRecycledAfterClear("empty placements", png) { pane, binding ->
+            pane.setBinding(binding.copy(
+                publishSequence = binding.publishSequence + 1,
+                frame = binding.frame.copy(
+                    graphics = TerminalGraphicsFrame(emptyList(), emptyList(), emptyList()),
+                ),
+            ))
+        }
+        assertHeldDecodeRecycledAfterClear("binding cleared", png) { pane, _ ->
+            pane.setBinding(null)
+        }
+        assertHeldDecodeRecycledAfterClear("contradictory source", png) { pane, binding ->
+            pane.setBinding(binding.copy(
+                publishSequence = binding.publishSequence + 1,
+                ownerRun = "contradictory-owner-run",
+            ))
+            assertTrue("contradictory source was not rejected", privateField(pane, "frameRejected") as Boolean)
+        }
+        assertHeldDecodeRecycledAfterClear("zero grid", png) { pane, _ ->
+            pane.layout(0, 0, 0, 0)
+        }
+        assertHeldDecodeRecycledAfterClear("rejected layout", png) { pane, binding ->
+            pane.setBinding(binding.copy(
+                publishSequence = binding.publishSequence + 1,
+                // Valid for the binding, but over TerminalCellLayout.MAX_DIMENSION.
+                frame = binding.frame.copy(cols = 1_001),
+            ))
+            assertTrue("invalid frame layout was not rejected", privateField(pane, "frameRejected") as Boolean)
+        }
+        assertHeldDecodeRecycledAfterClear("detachment", png) { pane, _ ->
+            detach(pane)
+        }
+    }
+
+    private fun assertHeldDecodeRecycledAfterClear(
+        label: String,
+        pngBase64: String,
+        clear: (TerminalSurfaceView, TerminalViewBinding) -> Unit,
+    ) {
+        val deliveryHeld = CountDownLatch(1)
+        val held = AtomicReference<Runnable?>(null)
+        val decoder = TerminalImageDecoder(deliverOnMain = { runnable ->
+            held.set(runnable)
+            deliveryHeld.countDown()
+            true
+        })
+        val base = NativeUiFixtures.binding(sourced = true)
+        val imageId = "fixture-image"
+        val imageFrame = base.frame.copy(
+            graphics = TerminalGraphicsFrame(
+                images = listOf(
+                    TerminalGraphicsImage(
+                        id = imageId,
+                        mimeType = TERMINAL_GRAPHICS_PNG_MIME_TYPE,
+                        widthPx = 4,
+                        heightPx = 4,
+                        base64 = pngBase64,
+                    ),
+                ),
+                placements = listOf(
+                    TerminalGraphicsPlacement(
+                        id = "fixture-placement",
+                        imageId = imageId,
+                        column = 0,
+                        row = 0,
+                        columns = 1,
+                        rows = 1,
+                        crop = TerminalGraphicsCrop(0, 0, 4, 4),
+                        clip = TerminalGraphicsClip(0, 0, 0, 0),
+                    ),
+                ),
+                fallbacks = emptyList(),
+            ),
+        )
+        val imageBinding = base.copy(frame = imageFrame)
+        var surface: TerminalSurfaceView? = null
+        var delivered = false
+        try {
+            compose.runOnIdle {
+                val pane = TerminalSurfaceView(compose.activity)
+                surface = pane
+                setPrivateField(pane, "imageDecoder", decoder)
+                pane.layout(0, 0, 1200, 1200)
+                pane.setBinding(imageBinding)
+            }
+            assertTrue("$label: decode did not reach the held delivery",
+                deliveryHeld.await(10, TimeUnit.SECONDS))
+            val heldDelivery = requireNotNull(held.get())
+            val staleBitmap = heldBitmap(heldDelivery)
+            assertFalse("$label: held decode bitmap is live before delivery", staleBitmap.isRecycled)
+            compose.runOnIdle {
+                val pane = requireNotNull(surface)
+                val oldGeneration = privateLong(pane, "imageGeneration")
+                assertTrue("$label: image frame requested a generation", oldGeneration > 0L)
+                assertTrue("$label: pending image belongs to the old frame",
+                    privateCollection(pane, "pendingImageIds").contains(imageId))
+                assertEquals("$label: held bitmap has not entered the budget",
+                    0L, bitmapBudget(pane).reservedBytes)
+                assertEquals("$label: held delivery owns the decoder slot",
+                    0, deliverySlots(decoder).freeSlots)
+
+                clear(pane, imageBinding)
+
+                assertTrue("$label: image clear advances image generation",
+                    privateLong(pane, "imageGeneration") > oldGeneration)
+                assertTrue("$label: old pending image is cleared",
+                    privateCollection(pane, "pendingImageIds").isEmpty())
+                assertTrue("$label: no stale image is retained",
+                    privateMap(pane, "decodedImages").isEmpty())
+                assertEquals("$label: clear leaves budget clean",
+                    0L, bitmapBudget(pane).reservedBytes)
+            }
+            compose.runOnIdle {
+                delivered = true
+                heldDelivery.run()
+            }
+            compose.runOnIdle {
+                val pane = requireNotNull(surface)
+                assertTrue("$label: stale held delivery recycles its bitmap", staleBitmap.isRecycled)
+                assertTrue("$label: stale delivery is not retained",
+                    privateMap(pane, "decodedImages").isEmpty())
+                assertEquals("$label: stale delivery occupies no bitmap budget",
+                    0L, bitmapBudget(pane).reservedBytes)
+                assertTrue("$label: stale delivery leaves no pending image",
+                    privateCollection(pane, "pendingImageIds").isEmpty())
+                assertEquals("$label: stale delivery releases its hand-off slot",
+                    1, deliverySlots(decoder).freeSlots)
+            }
+        } finally {
+            compose.runOnIdle {
+                if (!delivered) held.get()?.run()
+                surface?.release()
+            }
+            decoder.close()
+        }
+    }
+
+    private fun pngBase64(): String {
+        val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        try {
+            val output = ByteArrayOutputStream()
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+            return Base64.getEncoder().encodeToString(output.toByteArray())
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun heldBitmap(runnable: Runnable): Bitmap {
+        var type: Class<*>? = runnable.javaClass
+        while (type != null && type != Any::class.java) {
+            for (field in type.declaredFields) {
+                if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+                field.isAccessible = true
+                when (val value = field.get(runnable)) {
+                    is DecodedImage -> return value.bitmap
+                    is Bitmap -> return value
+                }
+            }
+            type = type.superclass
+        }
+        error("Held decode delivery retains no bitmap")
+    }
+
+    private fun detach(surface: TerminalSurfaceView) {
+        // This pane is deliberately not attached by the fixture, so invoke the
+        // lifecycle callback directly to exercise the real detachment clear path.
+        val method = TerminalSurfaceView::class.java.getDeclaredMethod("onDetachedFromWindow")
+        method.isAccessible = true
+        method.invoke(surface)
+    }
+
+    private fun privateField(target: Any, name: String): Any? {
+        val field = target.javaClass.getDeclaredField(name)
+        field.isAccessible = true
+        return field.get(target)
+    }
+
+    private fun setPrivateField(target: Any, name: String, value: Any?) {
+        val field = target.javaClass.getDeclaredField(name)
+        field.isAccessible = true
+        field.set(target, value)
+    }
+
+    private fun privateLong(target: Any, name: String): Long = privateField(target, name) as Long
+
+    private fun privateCollection(target: Any, name: String): Collection<*> =
+        privateField(target, name) as Collection<*>
+
+    private fun privateMap(target: Any, name: String): Map<*, *> =
+        privateField(target, name) as Map<*, *>
+
+    private fun bitmapBudget(surface: TerminalSurfaceView): BitmapBudget =
+        privateField(surface, "bitmapBudget") as BitmapBudget
+
+    private fun deliverySlots(decoder: TerminalImageDecoder): DeliverySlots =
+        privateField(decoder, "deliverySlots") as DeliverySlots
 
     /* ------------------------------------------------------------------ *
      * IME edit ledger: synthetic callback sequences. They prove app state and

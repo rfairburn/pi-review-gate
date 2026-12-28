@@ -1161,7 +1161,7 @@ export async function collectGitDiffBounded(
     let settled = false;
     let bound: NodeJS.Timeout | undefined;
     const kill = () => {
-      bound ??= setTimeout(() => fail(killedChildUnconfirmed("close")), KILLED_CHILD_SETTLE_MS);
+      bound ??= setTimeout(() => fail(killedChildUnconfirmed("close", child)), KILLED_CHILD_SETTLE_MS);
       child.kill("SIGKILL");
     };
     // Not spawn's own `timeout`: its kill is unobservable, so it has no bound.
@@ -1198,7 +1198,7 @@ export async function collectGitDiffBounded(
       // An error event from a started child (a failed kill) proves no exit.
       const unproven = bound !== undefined && child.pid !== undefined
         && child.exitCode === null && child.signalCode === null;
-      fail(unproven ? killedChildUnconfirmed("close") : error);
+      fail(unproven ? killedChildUnconfirmed("close", child) : error);
     });
     // Settle on "close", not "exit": "exit" can fire before the stdio streams
     // are fully drained, which under load loses the tail of a large diff and

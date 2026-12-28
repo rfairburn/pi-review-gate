@@ -399,7 +399,8 @@ See the shipped orchestrator skill's recovery runbook
 The page cache is force-removed on session/application shutdown. Shutdown also removes
 settled subtask wave roots, completed execution manifests, and review bundles. A
 settled wave root stays if a Git process may still be using it, and a message names
-it. Only genuinely unlanded recovery checkpoints are preserved for exact-session
+it. All of them stay if a Git process that the application had to stop is still
+running. Only genuinely unlanded recovery checkpoints are preserved for exact-session
 restart. Clean
 worktrees are removed after completion; dirty or conflicted worktrees are preserved for
 diagnosis ([Delegated execution](delegated-execution.md#landing-and-source-preservation)).
@@ -430,7 +431,8 @@ Four cases differ:
   of its worktree get stuck, it stays landed and shows a warning. Closing the
   session then keeps the subtask's folder and names it.
 - If you steer a subtask while its review is running, the subtask continues with
-  your instruction. It shows a `cleanup_unconfirmed` warning.
+  your instruction. It shows a `cleanup_unconfirmed` warning. When it lands, its
+  worktree is removed as usual.
 - One check that Git is really gone, made just before a review commits its
   result, cannot stop waiting. It kills Git after 10 seconds, but the application
   is blocked until Git exits.

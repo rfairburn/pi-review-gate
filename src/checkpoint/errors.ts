@@ -5,6 +5,7 @@
  * values to fail-closed results. Imports only the leaf capture-deadline module.
  */
 
+import type { ChildProcess } from "node:child_process";
 import { ReviewCaptureTimeoutError, checkReviewCaptureSignal } from "../review-capture-deadline";
 
 // ── Reasons and results ──────────────────────────────────────────────────────
@@ -159,9 +160,24 @@ export function throwIfAborted(signal: AbortSignal | undefined): void {
  * cleanup is reported as unconfirmed instead of as the original interruption. */
 export const KILLED_CHILD_SETTLE_MS = 60_000;
 
+/** Killed Git children this process stopped waiting for and has not seen close. */
+const unconfirmedChildren = new Set<ChildProcess>();
+
+/** Remember such a child until it closes, however its caller reports it. */
+export function trackUnconfirmedChild(child: ChildProcess): void {
+  unconfirmedChildren.add(child);
+  child.once("close", () => unconfirmedChildren.delete(child));
+}
+
+/** Whether any of them may still be running. */
+export function unconfirmedChildMayRun(): boolean {
+  return unconfirmedChildren.size > 0;
+}
+
 /** The outcome of a killed Git child whose expected event never arrived. The
  * message names the reason because worker results carry only the message. */
-export function killedChildUnconfirmed(event: "exit" | "close"): GitCheckpointError {
+export function killedChildUnconfirmed(event: "exit" | "close", child?: ChildProcess): GitCheckpointError {
+  if (child) trackUnconfirmedChild(child);
   return new GitCheckpointError(
     `cleanup_unconfirmed: git was killed but its ${event} event was not observed; the owned process may still be live`,
     "cleanup_unconfirmed",

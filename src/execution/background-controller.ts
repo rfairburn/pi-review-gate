@@ -44,6 +44,7 @@ import {
   ownedTaskArchiveIsPositivelyAbsent,
   readOwnedTaskArchive,
   removeOwnedExecutionRoot,
+  ownedWaveRoot,
   removeOwnedWaveRoot,
   serializeGroupSnapshot,
   writeGroupSnapshot,
@@ -150,7 +151,7 @@ import {
 } from "./subtask-notifications";
 import { notifyDispatchCards } from "./dispatch-cards";
 import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
-import { GitCheckpointError, isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed, unconfirmedChildMayRun } from "../checkpoint/errors";
 import { isWaveChildCloseUnconfirmedError, readWaveCaptureRecord, waveCaptureEntryRejectionOf } from "./wave-repository";
 import { MAX_CLEANUP_REFUSALS } from "./native-session-refs";
 import { executeWaveLanding, planWaveLanding } from "./wave-landing";
@@ -4227,7 +4228,7 @@ export class BackgroundExecutionController {
       });
       if (inspection) {
         await verifyContinuationEvidence(inspection.record, await readOperationTask(inspection.record.artifactDir));
-        if (inspection.checkpointVerification.status === "verified") await readVerifiedAcceptedResult(inspection);
+        if (inspection.checkpointVerification.status === "verified") await readVerifiedAcceptedResult(inspection).catch(noteLiveGit(task));
       }
     }
     // No await between this recheck and command/queue mutation. Recovery may
@@ -4444,7 +4445,7 @@ export class BackgroundExecutionController {
     if (group.kind === "research") {
       if (options?.inPlace === true) throw new Error("In-place continuation applies only to execute tasks.");
       return this.recoverResearchTaskAssociation(group, task, explicit, options?.beforeUpdate,
-        options?.verifyContinuationAdmission);
+        options?.verifyContinuationAdmission).catch(noteLiveGit(task));
     }
     if (!task.waveRoot) {
       if (explicit || options?.verifyContinuationAdmission) throw new Error("Recovery task has no durable wave ownership anchor.");
@@ -4504,7 +4505,7 @@ export class BackgroundExecutionController {
       && options?.tolerateUnverifiedCheckpoint !== true) {
       throw new Error(`Recovery checkpoint is not verified: ${inspection.checkpointVerification.error ?? inspection.checkpointVerification.status}`);
     }
-    const savedResult = verifiedCheckpoint ? await readVerifiedAcceptedResult(inspection) : undefined;
+    const savedResult = verifiedCheckpoint ? await readVerifiedAcceptedResult(inspection).catch(noteLiveGit(task)) : undefined;
     const accepted = savedResult === "outdated" ? undefined : savedResult;
     // #781: a verified checkpoint and a dead writer are not the whole question.
     // The canonical inspection can still refuse an automatic continuation for the
@@ -6276,7 +6277,11 @@ export class BackgroundExecutionController {
     const removeWaveRoot = async (task: BackgroundTaskRecord, waveRoot: string): Promise<void> => {
       const operation = await readOperationRecord(join(waveRoot, "artifacts", task.taskId, "operation.json")).catch(() => undefined);
       if (mayHoldLiveGit(task) || operation?.incidents.some((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt)) inUse.add(waveRoot);
-      if (inUse.has(waveRoot)) kept.add(waveRoot);
+      // A child this process gave up on may use any of them until it closes, even if no task recorded it.
+      if (inUse.has(waveRoot) || unconfirmedChildMayRun()) {
+        const owned = await ownedWaveRoot(waveRoot);
+        if (owned !== undefined) kept.add(owned);
+      }
       else nativeSessionRefusals.push(...(await removeOwnedWaveRoot(waveRoot, deleteNativeSessions)).refused);
     };
     for (const [executionId, group] of [...this.groups]) {
@@ -7577,7 +7582,10 @@ function isInsideDirectory(directory: string, candidate: string): boolean {
 /** Remember a Git child that may still be live before any command or result can record it. */
 function noteLiveGit(task: BackgroundTaskRecord): (error: unknown) => never {
   return (error) => {
-    if (isCleanupUnconfirmed(error)) task.gitMayBeLive = true;
+    if (isCleanupUnconfirmed(error)) {
+      task.gitMayBeLive = true;
+      task.updatedAt = new Date().toISOString();
+    }
     throw error;
   };
 }

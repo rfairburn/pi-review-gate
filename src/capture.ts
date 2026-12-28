@@ -42,7 +42,7 @@ export function boundKilledChild(child: ChildProcess, giveUp: (error: Error) => 
   const kill = child.kill;
   child.kill = (signal) => {
     bound ??= setTimeout(() => giveUp(killedChildUnconfirmed(
-      child.exitCode === null && child.signalCode === null ? "exit" : "close")), KILLED_CHILD_SETTLE_MS);
+      child.exitCode === null && child.signalCode === null ? "exit" : "close", child)), KILLED_CHILD_SETTLE_MS);
     return kill.call(child, signal);
   };
   return { started: () => bound !== undefined, end: () => { clearTimeout(bound); child.kill = kill; } };

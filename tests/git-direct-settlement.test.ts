@@ -8,13 +8,15 @@
  */
 import assert from "node:assert/strict";
 import { createHook } from "node:async_hooks";
-import { ChildProcess, execFileSync } from "node:child_process";
+import { ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
-import { isCleanupUnconfirmed } from "../src/checkpoint/errors";
+import { settleReadOnlyChild } from "../src/capture";
+import { isCleanupUnconfirmed, killedChildUnconfirmed, unconfirmedChildMayRun } from "../src/checkpoint/errors";
 import { normalizeConfig } from "../src/config";
 import { BackgroundExecutionController } from "../src/execution/background-controller";
 import { materializeLandingConflicts } from "../src/execution/conflict-materialization";
@@ -567,6 +569,47 @@ test("#1363 closing the session during a stuck last checkpoint check leaves a re
   assert.match(taskOf(controller).error ?? "", /cleanup_unconfirmed/);
   assert.deepEqual(later, [], NOTHING_LATER);
   await closed();
+});
+
+test("#1363 closing the session keeps every settled folder while a Git process it gave up on still runs", async (t) => {
+  const { root, controller, messages, pass, executionId, taskId, taskOf, idle } = await pausedTask(t);
+  const { waveRoot } = taskOf(controller);
+  t.after(() => rm(waveRoot!, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  await pass();
+  await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user" });
+  await waitFor(() => idle() && taskOf(controller).state === "landed");
+  assert.equal(taskOf(controller).gitMayBeLive, undefined, "no task has recorded a child");
+  const git = spawn("git", ["hash-object", "--stdin"], { cwd: root, stdio: ["pipe", "ignore", "ignore"] }); // waits for its input
+  const closed = new Promise((resolve) => git.once("close", resolve));
+  t.after(() => { git.stdin.end(); return closed; });
+  killedChildUnconfirmed("exit", git);
+  assert.equal(unconfirmedChildMayRun(), true);
+  await controller.shutdown();
+  assert.ok(existsSync(waveRoot!));
+  assert.ok(messages.some((message) => message.includes("may still be using them") && message.includes(waveRoot!)), messages.join("\n"));
+  git.stdin.end();
+  await closed;
+  assert.equal(unconfirmedChildMayRun(), false, "its close ends that");
+});
+
+test("#1363 closing the session removes a landed folder when every Git process closed", async (t) => {
+  const { controller, messages, pass, executionId, taskId, taskOf, idle } = await pausedTask(t);
+  const { waveRoot } = taskOf(controller);
+  await pass();
+  await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user" });
+  await waitFor(() => idle() && taskOf(controller).state === "landed");
+  await controller.shutdown();
+  assert.equal(existsSync(waveRoot!), false);
+  assert.deepEqual(messages.filter((message) => message.includes("may still be using them")), []);
+});
+
+test("#1363 a Git child its caller gave up on is known to be running until it closes", async (t) => {
+  const { closed } = holdGit(t, /^git --version$/);
+  let during = false;
+  await settleReadOnlyChild(promisify(execFile)("git", ["--version"])).catch(() => { during = unconfirmedChildMayRun(); });
+  assert.equal(during, true);
+  await closed();
+  assert.equal(unconfirmedChildMayRun(), false);
 });
 
 test("#1363 a queued continuation starts no checkpoint check of its own before the worker's", async (t) => {

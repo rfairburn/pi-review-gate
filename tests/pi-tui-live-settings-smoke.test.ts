@@ -481,5 +481,5 @@ test("live Pi TUI smoke: /review-settings workspace field drives the real native
     }
   });
   // The final documented Ctrl+C-twice exit must have terminated the process.
-  assert.ok(exit, "the pi process must have exited on the final Ctrl+C-twice exit");
+  assert.deepEqual(exit, { exitCode: 0 });
 });

@@ -415,7 +415,7 @@ async function commitOperation(
       addedLines: 0,
       removedLines: 0,
       bytes: Buffer.byteLength(entry.newContent!, "utf8"),
-      requestedDiff: clipText(op.diff ?? "", MAX_REQUESTED_DIFF_CHARS),
+      requestedDiff: clipRequestedDiff(op.diff ?? ""),
       mutated: false,
     };
   }
@@ -445,7 +445,7 @@ async function commitOperation(
       changed: true,
       ...countDiffLines(diff),
       bytes: Buffer.byteLength(content, "utf8"),
-      requestedDiff: clipText(op.diff ?? "", MAX_REQUESTED_DIFF_CHARS),
+      requestedDiff: clipRequestedDiff(op.diff ?? ""),
       finalDiff: diff,
       mutated: true,
     };
@@ -491,7 +491,7 @@ async function commitOperation(
     changed: entry.changed === true,
     ...countDiffLines(diff),
     bytes: Buffer.byteLength(content, "utf8"),
-    requestedDiff: clipText(op.diff ?? "", MAX_REQUESTED_DIFF_CHARS),
+    requestedDiff: clipRequestedDiff(op.diff ?? ""),
     finalDiff: diff,
     mutated: true,
   };
@@ -744,8 +744,11 @@ function countDiffLines(patch: string): { addedLines: number; removedLines: numb
   return { addedLines: added, removedLines: removed };
 }
 
-function clipText(value: string, max: number): string {
-  return value.length <= max ? value : `${value.slice(0, max)}\n[... truncated ...]`;
+/** Bounded preview of a requested patch or diff for result details. */
+export function clipRequestedDiff(value: string): string {
+  return value.length <= MAX_REQUESTED_DIFF_CHARS
+    ? value
+    : `${value.slice(0, MAX_REQUESTED_DIFF_CHARS)}\n[... truncated ...]`;
 }
 
 function messageOf(error: unknown): string {

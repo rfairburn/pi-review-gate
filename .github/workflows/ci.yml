@@ -3149,16 +3149,19 @@ jobs:
       # separators through join(dir, "sub", "dir"), while POSIX keeps the
       # slash-path regex. The slash operation path and every applied,
       # failed, and not-attempted accounting assertion are unchanged, and
-      # neither case adds a skip. Only these two titles are scheduled,
-      # exactly as declared for this file in
+      # neither case adds a skip. #1455 adds the two requested-diff preview
+      # cases, which pin the 4000-character limit and marker. Only these
+      # four titles are scheduled, exactly as declared for this file in
       # .github/windows-test-coverage.json; the rest of the file stays in
       # the Linux full suite.
-      - name: Windows apply-patch mode preservation and directory-cleanup path (Node 24)
+      - name: Windows apply-patch mode preservation, directory-cleanup path, and requested-diff previews (Node 24)
         timeout-minutes: 3
         run: >-
           node --test
           --test-name-pattern="^update_file patches content and preserves mode, BOM, line endings, and trailing newlines$"
           --test-name-pattern="^a directory-cleanup failure is reported without discarding the partial-failure accounting$"
+          --test-name-pattern="^requested patch previews keep 4000 characters and clip longer patches on success and failure$"
+          --test-name-pattern="^per-operation update previews keep 4000 characters and clip longer diffs$"
           dist-test/tests/apply-patch.test.js
       # #1207: real files replaced or swapped on NTFS while every file id is
       # substituted by one that rounds to the same JavaScript number.

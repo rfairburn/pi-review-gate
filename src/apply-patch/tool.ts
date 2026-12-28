@@ -14,7 +14,7 @@
 import { isAbsolute } from "node:path";
 import { expandableResult } from "../tool-result-expansion";
 import { parseApplyPatchEnvelope, type ApplyPatchFileOp } from "./envelope";
-import { performApplyPatchRequest, type AppliedOperation, type ApplyPatchFailure, type ApplyPatchOperationType } from "./request";
+import { clipRequestedDiff, performApplyPatchRequest, type AppliedOperation, type ApplyPatchFailure, type ApplyPatchOperationType } from "./request";
 import {
   renderApplyPatchResult,
   renderExpandedApplyPatchResult,
@@ -219,7 +219,7 @@ async function executeApplyPatch(
     const message = failureMessage(applied, failed, notAttempted);
     throw new ApplyPatchExecutionError(message, failureDetails(result, request));
   }
-  const requestedDiff = clipText(request.patch, MAX_REQUESTED_DIFF_CHARS);
+  const requestedDiff = clipRequestedDiff(request.patch);
   // The model-facing success text follows the upstream Codex print_summary
   // format for every call.
   const summary = canonicalSuccessSummary(applied);
@@ -255,7 +255,6 @@ function canonicalSuccessSummary(applied: AppliedOperation[]): string {
   return lines.join("\n");
 }
 
-const MAX_REQUESTED_DIFF_CHARS = 4_000;
 const MAX_FAILURE_RENDER_PACKETS = 128;
 
 /**
@@ -328,7 +327,7 @@ function failureDetails(
     } : {}),
     notAttempted: [...result.notAttempted],
     ...(result.finalDiff !== undefined ? { finalDiff: result.finalDiff } : {}),
-    requestedDiff: clipText(request.patch, MAX_REQUESTED_DIFF_CHARS),
+    requestedDiff: clipRequestedDiff(request.patch),
     mutated: result.applied.some((outcome) => outcome.mutated),
   };
 }
@@ -406,10 +405,6 @@ function resolveToolCwd(options: ApplyPatchToolOptions, ctx: unknown): string {
 
 function textResult(text: string, details: Record<string, unknown>): Record<string, unknown> {
   return { content: [{ type: "text", text }], details, isError: false };
-}
-
-function clipText(value: string, max: number): string {
-  return value.length <= max ? value : `${value.slice(0, max)}\n[... truncated ...]`;
 }
 
 function clip(value: string, width: number): string {

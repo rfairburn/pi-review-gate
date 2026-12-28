@@ -109,6 +109,13 @@ test("#1405 command evidence keeps readable output and redacts after stripping t
     }
   }
   assert.equal(piResult("a\u001b[0m  b\tc\n").detail, "a  b\tc\n");
+  const state = createEvidenceState();
+  const log = "\u001b]0;npm test\u0007pass 16971\npass\u001b[4:3mword=fixture-hidden";
+  const result = { content: [{ type: "text", text: log }] };
+  recordToolResultEvidence({ state, toolName: "ShellLog", result });
+  assert.equal(state.events[0]!.detail, "pass 16971\npassword=[REDACTED]");
+  const bell = "\u001b[32mdone\u0007";
+  assert.equal(piResult(bell).detail, `[output omitted: ${bell.length} characters]`);
   const onlyColour = { content: [{ text: "\u001b[0m" }], details: "ignored sibling" };
   assert.equal(piResult(onlyColour).detail, "[output omitted: 4 characters]");
   const media = piResult("data:image/png;base64,ABC\u001b[32mDEF\u001b[0m");

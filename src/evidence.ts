@@ -246,6 +246,8 @@ const APPLY_PATCH_TOOL = "applypatch";
  * the extension's own background shell tool name.
  */
 const SHELL_TOOLS = new Set(["bash", "powershell", "shellstart"]);
+// ShellLog returns command output but does not itself launch a command.
+const COMMAND_OUTPUT_TOOLS = new Set([...SHELL_TOOLS, "shelllog"]);
 
 export function isDiscoveryTool(toolName: string): boolean {
   return DISCOVERY_TOOLS.has(normalizedToolName(toolName));
@@ -950,7 +952,7 @@ export function projectObservedToolEvidence(input: {
   const [selected, includeAllFields] = payload === undefined ? [undefined, false] as const
     : isStart ? inputToolName === undefined ? [omitNativeEvidence(budget), false] as const : selectNativeToolInput(payload, budget, inputToolName)
     : [selectNativeToolResult(payload, budget, typeof rawToolName === "string" && rawToolName.length <= 500
-      && SHELL_TOOLS.has(normalizedToolName(rawToolName))), false] as const;
+      && COMMAND_OUTPUT_TOOLS.has(normalizedToolName(rawToolName))), false] as const;
   const value = omitEvidenceMedia(selected);
   const isError = !isStart && input.isError === true;
   const args = isRecord(value) && !Array.isArray(value) ? value : undefined;
@@ -1805,7 +1807,7 @@ function commandStream(key: string): boolean {
 }
 
 function toolResultForDisplay(toolName: string, result: unknown): unknown {
-  return omitEvidenceMedia(result, false, 0, SHELL_TOOLS.has(normalizedToolName(toolName)) ? "output" : undefined);
+  return omitEvidenceMedia(result, false, 0, COMMAND_OUTPUT_TOOLS.has(normalizedToolName(toolName)) ? "output" : undefined);
 }
 
 const MEDIA_TYPE = /^(?:(?:(?:input|output)_?)?(?:image|audio|video)\b|base64$|Buffer$)/i;

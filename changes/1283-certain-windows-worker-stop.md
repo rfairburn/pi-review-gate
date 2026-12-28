@@ -1,2 +1,0 @@
-- Stopping a Pi, Codex or Claude worker on Windows no longer sometimes reports uncertain cleanup after all of its processes have already ended.
-- Interrupting a Claude worker on Windows now ends every process it started, instead of stopping only the main one and reporting that shutdown was not verified.

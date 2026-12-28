@@ -15,6 +15,176 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.405]
+
+- `SubtasksWatch` can now wake once on a matching new worker tool call, recorded result, or message. Filter by source or set a deadline to wake on whichever happens first.
+
+- Start fewer Git processes when loading review checkpoints and checking subtask
+  worktrees. Questions that were asked one after another now share a Git process;
+  every check and refusal is unchanged.
+
+- Stopping a Pi, Codex or Claude worker on Windows no longer sometimes reports uncertain cleanup after all of its processes have already ended.
+- Interrupting a Claude worker on Windows now ends every process it started, instead of stopping only the main one and reporting that shutdown was not verified.
+
+- Browser, web and session tests now close their local servers even when an earlier cleanup step fails, so one failed test no longer keeps a full test run from ending.
+
+- Cancelling a review on Windows no longer sometimes warns that reviewer processes may still be running after they have all been stopped.
+
+- The browser download tests no longer leave a file write running after a test ends, which could fail the whole test file on a busy machine.
+
+- A popup that closes or crashes while the browser is still setting up its tab is now noticed. Before, the closed tab stayed listed, and closing the browser then failed and blocked further browser use.
+
+- On Windows, saving automatic review state and recording a review delivery now retry briefly when another program has the file open. Before, one refused save could stop review feedback from being sent. If a save still fails, the warning now includes the error code.
+
+- `BrowserExtract` no longer discards a page it has already read when Chromium takes more than five seconds to close, which can happen on a busy computer. It now allows 20 seconds and still fails if Chromium never closes.
+
+- The interactive browser no longer stops working until Pi restarts when Chromium takes more than five seconds to end after a forced stop, which can happen on a busy computer. It now allows 15 seconds and still fails if Chromium has not ended by then.
+
+- A Claude worker that times out or is cancelled now ends together with every program it started. It is also stopped when it is too stuck to answer the interrupt; before, such a run could wait forever.
+
+- Tests now wait for another process to write its result file, not just create it, and fake workers retry a file replacement that Windows briefly refuses. A busy machine no longer fails these tests.
+
+- Release builds now work on Windows when Git's `tar` is first on `PATH`, and the check that installs the packed release allows more time for a cold npm install.
+
+- Give reviewers the exact patch when a subtask's worktree snapshot times out,
+  whether it was taken before the subtask started or after it finished.
+
+  On a busy machine, most often on Windows, either snapshot could exceed its
+  time limit. The review then fell back to Tools only, or did not run, even though
+  Git could still produce the patch from the base commit to the candidate.
+
+  - Each review round now tries the patch again, whatever happened to the
+    snapshot or to an earlier round. The review says that the snapshot is
+    missing and what that leaves uncovered.
+  - If the patch itself is unavailable, the snapshot-failure fallback setting
+    applies as before, both On and Off.
+
+- Wait for interrupted Git commands to exit before a subtask reports that it has
+  stopped.
+
+  Interrupting a subtask while it captured the workspace, prepared or combined
+  worktrees, or planned a landing stopped its Git command but did not wait for it
+  to exit. On Windows the command could briefly keep the workspace folder open,
+  so deleting or renaming that folder right away could fail.
+
+  - If a stopped Git command doesn't exit within 60 seconds, the subtask fails
+    and says so. These steps aren't retried or reported as a clean stop, and a
+    folder that Git may still be using is kept. If only the final worktree
+    cleanup is stuck, a finished subtask keeps its result and shows a warning.
+  - A temporary capture folder that can't be deleted at first is retried for
+    about a second. If it still can't be deleted, a warning names it.
+  - A continued subtask now keeps other work out of the source folder until its
+    landing has finished. The lock was released as soon as the landing started.
+  - Test-only: the `#824 real owner` test now reports shutdown and detach errors,
+    retries removing its folder for a limited time, and names a folder it leaves
+    behind (#1306).
+  - Test-only: two `#772` tests no longer fail when a baseline capture takes more
+    than five seconds. If the prompt returns before the baseline is published,
+    they fail at once and show its answer.
+
+- Update the managed Pi fallback, packaged TUI, and locked CI runtimes to
+  1.12.0, which includes Pi's fix for a slow version-range check in `semver`.
+  Executable selection and the Pi 1.0.4 minimum are unchanged.
+
+  Also update the dependencies `npm audit` flagged: `ws`, `linkedom`,
+  `htmlparser2`, `domutils`, `css-what`, `cross-spawn` and `hono`. An install of
+  the packed release still gets `htmlparser2` 10, because npm ignores overrides
+  there. `npm audit` reports its `domutils` 3 dependency, but Review Gate never
+  calls the affected code.
+
+- When a review checkpoint or a landing has to stop a Git process, it now waits up
+  to 60 seconds for that process to stop. If it does not, the result is
+  `cleanup_unconfirmed`: nothing is retried, and files Git may still be using are
+  kept (#1320, #1321). The recovery docs now say that locks are still released
+  and the subtask can still be continued after that result (#1324).
+
+- Keep successful subtask landings visible when saving a record fails, and
+  warn instead of repeating the landing. Cancelling a continuation now stops
+  retry waits promptly. A conflict at the final workspace check wakes the
+  orchestrator even when no markers were written. Live tasks that stop without
+  an explicit interrupt also report their cancellation.
+
+- Choose a logging level with the mouse or arrow keys instead of typing it.
+  In Settings → Logging, you can also click to edit either rotation value and
+  click Save or Cancel.
+
+- Choose a logging level from a submenu that marks the current choice. Save and
+  Cancel now appear as menu rows below the rotation settings, not in the footer.
+
+- Keep the files a subtask already landed when its next continuation was interrupted
+  while starting.
+
+  Continuing a landed subtask recreates its worktree. If that was interrupted, the
+  next continuation used the unfinished worktree, and its landing deleted the files
+  landed earlier while still reporting success. An unfinished worktree is now
+  recorded, removed and recreated from the checkpoint. If Git may still be running
+  in it, or the application stopped before that was known, the continuation is
+  refused and names the folder to check and the marker file to delete.
+
+  A worktree left locked by a stopped `git worktree add` no longer blocks creating
+  it again.
+
+- Notify the orchestrator when restoring a session pauses one of its subtasks,
+  instead of leaving the task to be found by inspection.
+
+  The notification says why the task is paused and what to do next. For example,
+  a task with an accepted checkpoint says to inspect it and force-merge it, which
+  does not run the worker again. A worker lost in a crash during its first
+  turn says whether it can continue, be salvaged, or must be replaced. A task
+  with an unresolved conflict says to copy newer edits out before clearing it.
+
+  - Each pause is reported once in Pi, Claude Code and Codex sessions. Restoring
+    the session again while the task is still paused does not repeat it.
+  - If the session closes before it can receive the notification, the next
+    restore sends it.
+
+- Filter `SessionPeers` and `SessionHosts` in Pi, Claude Code and Codex so only
+  matching sessions and hosts reach the model. Compare operating systems,
+  native architectures, CPU usage, free RAM and free space by volume before
+  choosing a local, direct or relayed host for `SessionSpawn`.
+
+`SessionPeers` now reports and filters background-only work separately from idle sessions. It includes active task and shell counts when known, without changing message delivery.
+
+- Stop crediting a subtask's correction with earlier work after a Tools only
+  fallback.
+
+  The review bundle's record of the next correction could show everything since
+  the subtask started. It now says that the correction's own change was not
+  measured. Reviewers already received the right full patch.
+
+- Keep the files a subtask already landed when the removal of its worktree was
+  interrupted.
+
+  A finished subtask's worktree is removed. If that stopped partway, because Git
+  was killed or another program was using the folder on Windows, the next
+  continuation used what was left. It could delete the files landed earlier while
+  still reporting success, or fail each time because the folder was no longer a Git
+  worktree. An unfinished removal is now recorded, and the worktree is recreated
+  from the checkpoint. If Git may still be removing it, the continuation is refused
+  and names the marker file to delete.
+
+- Stabilize the Codex TUI relay buffered-reset regression test.
+
+  The fixture now corks the relay-side client write so the reset occurs with a
+  genuinely pending forwarding write, rather than relying on TCP buffer timing.
+  The orderly-drain and fully flushed controls still omit `forwardingIncomplete`;
+  no product behavior changes.
+
+- Steer several subtasks, or a whole execution group, with one `SubtasksSteer`
+  call.
+
+  When a decision affects more than one worker, the orchestrator no longer has to
+  repeat the instruction for each task. `taskIds` steers the tasks it names, and
+  `all: true` steers every task the group holds at that moment. Both need
+  `executionId`. Steering one task by `taskId` works as before, and leaving out
+  the target in a group with several tasks is still refused.
+
+  - Each task is steered on its own, and the result lists every task's status.
+    Tasks that are finished or stopped are skipped. The call fails only if no
+    task took the instructions; a partial delivery says so.
+  - An unknown task handle refuses the whole call before anything is sent.
+  - `interrupt: true` works with both forms and applies to every steered task.
+
 ## [0.1.0-dev.404]
 
 - Correct a code comment about refreshing a remote host's available agents.

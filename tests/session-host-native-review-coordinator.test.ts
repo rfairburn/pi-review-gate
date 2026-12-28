@@ -3449,33 +3449,26 @@ test("the coordinator and its whole import closure stay Pi-free", async () => {
   assert.deepEqual(piModules, [], "loading the coordinator must never pull a Pi package into the process");
 });
 
-test("transmitReviewPass is one shared step the Pi path imports, not a copy", async () => {
-  const shared = await readText(join(process.cwd(), "src", "review-transmission-pass.ts"));
-  const piPath = await readText(join(process.cwd(), "src", "activation", "review-turn.ts"));
-  assert.ok(shared.includes("recordReviewerFeedbackAndArmExchange"), "the shared step records feedback");
-  assert.ok(shared.includes("createReviewTransmissionMessage"), "the shared step renders the transmission");
-  assert.ok(piPath.includes('from "../review-transmission-pass"'), "the Pi path imports it");
-  assert.equal(piPath.includes("async function transmitReviewPass"), false, "the Pi path keeps no private copy");
+test("every review host renders and records through the shared steps, not a copy", async () => {
+  for (const [path, records] of [
+    [["activation", "review-turn.ts"], true],
+    [["commands.ts"], true],
+    [["session-host", "native-review-coordinator.ts"], true],
+    // Workers only render here; their lifecycles own their recording.
+    [["execution", "wave-worker-lifecycle.ts"], false],
+  ] as const) {
+    const host = await readText(join(process.cwd(), "src", ...path));
+    const name = path.join("/");
+    assert.ok(host.includes("renderReviewTransmissionMessage("), `${name} renders through the shared step`);
+    assert.equal(host.includes("createReviewTransmissionMessage"), false, `${name} never rebuilds the render input`);
+    assert.equal(host.includes("recordReviewTransmissionPass("), records, `${name} records through the shared step`);
+    assert.equal(host.includes("recordReviewerFeedbackAndArmExchange"), false, `${name} never rebuilds the recording details`);
+  }
 });
 
 test("the coordinator module never carries a search-exclusion special case", async () => {
   const source = await readText(join(process.cwd(), "src", "session-host", "native-review-coordinator.ts"));
   assert.equal(source.includes(".terraform"), false);
-});
-
-test("the native lane validates the inline form between rendering and recording", async () => {
-  // The shared step stays one step for the Pi path, but is exposed in halves so
-  // a host with a bounded transport can make the message deliverable before the
-  // reviewer's feedback counts as delivered.
-  const shared = await readText(join(process.cwd(), "src", "review-transmission-pass.ts"));
-  assert.ok(/export function renderReviewTransmissionMessage/.test(shared), "the render half is exported");
-  assert.ok(/export function recordReviewTransmissionPass/.test(shared), "the recording half is exported");
-  const coordinator = await readText(join(process.cwd(), "src", "session-host", "native-review-coordinator.ts"));
-  assert.ok(coordinator.includes("renderReviewTransmissionMessage"), "the native lane renders");
-  assert.ok(coordinator.includes("recordReviewTransmissionPass"), "and records only afterwards");
-  assert.equal(coordinator.includes("transmitReviewPass"), false, "never the composed call: it would record text it has not checked");
-  const sharedCallOrder = shared.indexOf("renderReviewTransmissionMessage") < shared.indexOf("recordReviewTransmissionPass(input)");
-  assert.ok(sharedCallOrder, "the composed call keeps render-then-record order");
 });
 
 // ---------------------------------------------------------------------------

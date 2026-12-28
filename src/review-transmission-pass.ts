@@ -1,28 +1,29 @@
 /**
- * The recording steps a completed review shares between every host that runs
- * one.
+ * The rendering and recording steps every host that runs a completed review
+ * shares.
  *
  * A finished {@link runReview} has already produced its verdict, its immutable
- * bundle, and its reviewed after-baseline descriptor. What is left is a single
- * host-shaped act: render the model-visible transmission from the bundle, and
- * record the reviewer's feedback into the review window so the next turn is
- * reviewed against what was just reviewed. Both halves have to happen together
- * and in this order — recording before the message exists would arm a response
- * exchange the model was never told about, and messaging before recording would
- * arm it against a baseline that is not owned yet.
+ * bundle, and its reviewed after-baseline descriptor. What is left is to render
+ * the model-visible transmission from the bundle, and then to record the
+ * reviewer's feedback into the review window so the next turn is reviewed
+ * against what was just reviewed. The order matters: recording before the
+ * message exists would arm a response exchange the model was never told about.
  *
- * They are exposed separately as well as composed, because a host may have to
- * do work with the rendered message BEFORE the feedback counts as delivered.
- * A native row's review travels as a bounded transport field, so its
- * coordinator renders, normalizes and bounds the text, and confirms the request
- * is still alive, and only then records; a host that persists its state has
- * nothing to check in between and uses the composed call.
+ * They are two calls, not one, because rendering yields and every recording
+ * host has its own checks to repeat before the feedback counts as delivered:
+ * `/review-now` and the Pi automatic review re-prove that the window and
+ * exchange are still theirs, and the native coordinator also bounds the text
+ * for its transport and confirms the request is still alive. Delegated workers
+ * only render here; their lifecycles own their recording.
  *
- * This module exists so a second host (the native row coordinator in
- * ./session-host/native-review-coordinator) performs exactly this step without
- * importing the Pi activation path, and so the Pi path and that host can never
- * drift apart on what "the review was transmitted" means. It carries no Pi
- * import: everything here is state, transmission rendering, and the run output.
+ * What a host does with an incomplete run output is also its own choice, made
+ * before it calls in here.
+ *
+ * This module exists so the native row coordinator
+ * (./session-host/native-review-coordinator) performs exactly these steps
+ * without importing the Pi activation path, and so the hosts can never drift
+ * apart on what "the review was transmitted" means. It carries no Pi import:
+ * everything here is state, transmission rendering, and the run output.
  *
  * Durability is deliberately NOT part of this step. A caller that persists
  * state owns when the save happens and what a failed save means; the release
@@ -87,20 +88,4 @@ export function recordReviewTransmissionPass(input: {
     snapshotCompared: input.output.evidenceMethod === "snapshot",
     displayLabels: input.output.reviewerDisplayLabels,
   });
-}
-
-/**
- * Render the transmission for one finished review, then record its feedback and
- * arm the response exchange. Returns the exact message the model is shown, so
- * the caller can deliver the same text it recorded.
- *
- * A rejection means nothing was recorded, and the run output's
- * `releaseReviewedBaseline` is still the caller's to call — unless the caller
- * already made that descriptor reachable from its own state, in which case it
- * must retain it instead of deleting a live reference.
- */
-export async function transmitReviewPass(input: ReviewTransmissionPass): Promise<string> {
-  const message = await renderReviewTransmissionMessage({ output: input.output, action: input.action });
-  recordReviewTransmissionPass(input);
-  return message;
 }

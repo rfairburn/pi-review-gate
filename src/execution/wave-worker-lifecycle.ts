@@ -93,10 +93,8 @@ import type { SubtaskProgressUpdate } from "./types";
 import { createWorkspaceSnapshot, type WorkspaceSnapshot } from "../capture";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { ReviewCaptureTimeoutError } from "../review-capture-deadline";
-import {
-  createReviewTransmissionMessage,
-  type ReviewTransmissionAction,
-} from "../transmission";
+import { renderReviewTransmissionMessage } from "../review-transmission-pass";
+import type { ReviewTransmissionAction } from "../transmission";
 import {
   createReattachmentBundle,
   buildOperationDiagnostics,
@@ -328,15 +326,15 @@ export async function buildReviewTransmission(
   if (!result) {
     return "Review feedback unavailable.";
   }
-  return createReviewTransmissionMessage({
-    invocationDir,
-    reviewSequence,
-    gateVerdict: result.verdict,
-    reviewerResults: reviewOutput.reviewerResults ?? [result],
-    bundleDir,
+  return renderReviewTransmissionMessage({
+    output: {
+      ...reviewOutput,
+      invocationDir,
+      bundleDir,
+      reviewSequence,
+      reviewerResults: reviewOutput.reviewerResults ?? [result],
+    },
     action,
-    evidenceMethod: reviewOutput.evidenceMethod,
-    evidenceCoverageNotice: reviewOutput.evidenceCoverageNotice,
   });
 }
 

@@ -3256,6 +3256,8 @@ jobs:
           --test-name-pattern="^InPlace snapshot reviews a delayed foreground Claude child write after a pass$"
           --test-name-pattern="^InPlace re-reviews a reused Codex child write across resumed worker turns$"
           dist-test/tests/inplace-snapshot-noop.test.js
+      - name: Shared review transmission (command and worker paths)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/review-transmission-pass.test.js
       - name: Reviewer tool history and payload retrieval
         run: >-
           node --test

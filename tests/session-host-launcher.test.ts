@@ -157,6 +157,9 @@ const applicationBuild = requireCjs("../scripts/application-build.cjs") as {
     spawnError: Error | undefined,
   ): boolean;
 };
+const prepareApplication = requireCjs("../scripts/prepare-application.cjs") as {
+  acquireCleanupLock(stateRoot: string): Promise<{ release(): void } | null>;
+};
 const gateLauncher = requireCjs("../scripts/pi-review-gate-launcher.cjs") as { ensureDdgs(homeDir: string, env: NodeJS.ProcessEnv): { ok: boolean; python?: string; exitCode?: number } };
 const SCRIPT = join(process.cwd(), "scripts", "pi-review-sessions.cjs");
 
@@ -2741,6 +2744,203 @@ test("an explicit selection of the historical 1.8.0 release still reuses its com
 
 test("an explicit selection of an earlier managed release still reuses its completed discovery", async (t) => {
   await assertExplicitOlderManagedSelectionIsPreserved(t, EARLIER_MANAGED_PI_VERSION, ".session-host-pi-discovery-explicit-earlier-");
+});
+
+/** One managed Pi generation of an agent directory, holding a valid package. */
+function writeManagedPi(agentDir: string, name = `pi-${launcher.PI_PROVISION_VERSION}`, version = launcher.PI_PROVISION_VERSION) {
+  const versionRoot = join(agentDir, ".pi-review-gate", "pi-runtime", name);
+  const nodeModules = join(versionRoot, "node_modules");
+  const pkgDir = join(nodeModules, "@earendil-works", "pi-coding-agent");
+  return { versionRoot, nodeModules, pkgDir, entry: writePiPackage(pkgDir, version) };
+}
+
+/**
+ * A public package whose bin is itself named `pi`, so its directory can be put
+ * on PATH without a symlink. Returns that directory and the entry.
+ */
+function writePathPi(pkgDir: string, version = launcher.PI_PROVISION_VERSION): { bin: string; entry: string } {
+  const bin = join(pkgDir, "bin");
+  const entry = writePiEntry(join(bin, "pi"), version);
+  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: launcher.PI_PACKAGE_NAME, version, bin: { pi: "bin/pi" } }), "utf8");
+  return { bin, entry };
+}
+
+function leaseDirectory(agentDir: string): string {
+  return join(agentDir, ".pi-review-gate", "application", "consumers");
+}
+
+/** Make every lease of this agent's managed runtimes fail until undone. */
+function blockLeases(agentDir: string): () => void {
+  const consumers = leaseDirectory(agentDir);
+  mkdirSync(dirname(consumers), { recursive: true });
+  writeFileSync(consumers, "not a directory\n", "utf8");
+  return () => unlinkSync(consumers);
+}
+
+function npmInstalls(fixture: RuntimeFixture): number {
+  if (!existsSync(fixture.npmLog)) return 0;
+  return readFileSync(fixture.npmLog, "utf8").trim().split("\n")
+    .filter((line) => (JSON.parse(line) as { args: string[] }).args[0] === "install").length;
+}
+
+function piVersionResult(stdout: string): BoundedProcessResult {
+  return { status: 0, signal: null, cleanupConfirmed: true, timedOut: false, outputExceeded: false, stdout };
+}
+
+test("managed Pi lease: a failure on the npm-global copy stops instead of using the PATH install", async (t) => {
+  const fixture = makeRuntimeFixture(".session-host-pi-lease-global-");
+  cleanupFixture(t, fixture);
+  const otherAgent = join(fixture.root, "other agent");
+  const managed = writeManagedPi(otherAgent);
+  const installed = writePathPi(join(fixture.root, "path install", "pi-coding-agent"));
+  writeFakeNpm(fixture, "global");
+  const env = runtimeEnv(fixture, { PATH: [fixture.bin, installed.bin].join(delimiter), PI_FAKE_GLOBAL_ROOT: managed.nodeModules });
+  const resolve = () => launcher.__test.resolvePiRuntime({ env, agentDir: fixture.agentDir, cwd: fixture.root, writeError: () => undefined });
+
+  const unblock = blockLeases(otherAgent);
+  await assert.rejects(resolve, /managed Pi runtime could not be leased/);
+  unblock();
+  const result = await resolve();
+  assert.deepEqual([result.source, result.file], ["npm-global", managed.entry], "the same copy is selected once it can be leased");
+});
+
+test("managed Pi lease: a failure on the PATH copy stops instead of provisioning another", async (t) => {
+  const fixture = makeRuntimeFixture(".session-host-pi-lease-path-");
+  cleanupFixture(t, fixture);
+  const otherAgent = join(fixture.root, "other agent");
+  const managed = writeManagedPi(otherAgent);
+  const onPath = writePathPi(managed.pkgDir);
+  writeFakeNpm(fixture, "install");
+  const env = runtimeEnv(fixture, { PATH: [fixture.bin, onPath.bin].join(delimiter) });
+  const resolve = () => launcher.__test.resolvePiRuntime({ env, agentDir: fixture.agentDir, cwd: fixture.root, writeError: () => undefined });
+
+  const unblock = blockLeases(otherAgent);
+  await assert.rejects(resolve, /managed Pi runtime could not be leased/);
+  assert.equal(npmInstalls(fixture), 0, "no other copy is provisioned");
+  unblock();
+  const result = await resolve();
+  assert.deepEqual([result.source, result.file], ["path", onPath.entry], "the same copy is selected once it can be leased");
+});
+
+test("managed Pi lease: an unsupported copy that can be leased still falls through", async (t) => {
+  const fixture = makeRuntimeFixture(".session-host-pi-lease-unsupported-");
+  cleanupFixture(t, fixture);
+  const otherAgent = join(fixture.root, "other agent");
+  const managed = writeManagedPi(otherAgent, "pi-1.0.3", "1.0.3");
+  const installed = writePathPi(join(fixture.root, "path install", "pi-coding-agent"));
+  writeFakeNpm(fixture, "global");
+  const env = runtimeEnv(fixture, { PATH: [fixture.bin, installed.bin].join(delimiter), PI_FAKE_GLOBAL_ROOT: managed.nodeModules });
+
+  const result = await launcher.__test.resolvePiRuntime({ env, agentDir: fixture.agentDir, cwd: fixture.root, writeError: () => undefined });
+  assert.deepEqual([result.source, result.file], ["path", installed.entry]);
+  assert.deepEqual(readdirNames(leaseDirectory(otherAgent)), [], "the rejected copy's lease was released");
+});
+
+test("managed Pi lease: a failure while reusing a cached copy stops instead of trying the next one", async (t) => {
+  const fixture = makeRuntimeFixture(".session-host-pi-lease-reuse-");
+  cleanupFixture(t, fixture);
+  const first = writeManagedPi(fixture.agentDir);
+  const second = writeManagedPi(fixture.agentDir, `pi-${launcher.PI_PROVISION_VERSION}.1`);
+  const unblock = blockLeases(fixture.agentDir);
+  const probed: string[] = [];
+
+  await assert.rejects(() => launcher.__test.provisionPiRuntime({
+    env: runtimeEnv(fixture),
+    agentDir: fixture.agentDir,
+    writeError: () => undefined,
+    processRunner: async (_file, args) => {
+      probed.push(args[0]!);
+      // Only the first copy's lease fails: the next one would succeed.
+      if (args[0] === second.entry) unblock();
+      return piVersionResult(launcher.PI_PROVISION_VERSION);
+    },
+  }), /managed Pi runtime could not be leased/);
+  assert.deepEqual(probed, [first.entry], "the second copy is never considered");
+});
+
+test("managed Pi lease: a copy removed before it is leased stops provisioning instead of being replaced", async (t) => {
+  const fixture = makeRuntimeFixture(".session-host-pi-lease-provision-");
+  cleanupFixture(t, fixture);
+  const managed = writeManagedPi(fixture.agentDir);
+  const stateRoot = dirname(leaseDirectory(fixture.agentDir));
+  mkdirSync(stateRoot, { recursive: true });
+  let probes = 0;
+  let installs = 0;
+
+  await assert.rejects(() => launcher.__test.provisionPiRuntime({
+    env: runtimeEnv(fixture),
+    agentDir: fixture.agentDir,
+    npmCli: join(fixture.bin, "npm"),
+    writeError: () => undefined,
+    runNpm: async (_npm, _args, options) => {
+      installs += 1;
+      writePiPackage(join(String(options.cwd), "node_modules", "@earendil-works", "pi-coding-agent"), launcher.PI_PROVISION_VERSION);
+      return piVersionResult("");
+    },
+    processRunner: async () => {
+      probes += 1;
+      // The reuse scan rejects the copy, so the provisioning loop selects it.
+      if (probes === 1) return { ...piVersionResult(""), status: 1 };
+      if (probes === 2) {
+        // Another cleanup holds the coordination entry while this copy is
+        // validated, and has removed it by the time the lease can be taken.
+        const lock = await prepareApplication.acquireCleanupLock(stateRoot);
+        assert.ok(lock);
+        setImmediate(() => {
+          rmSync(managed.versionRoot, { recursive: true, force: true });
+          lock.release();
+        });
+      }
+      return piVersionResult(launcher.PI_PROVISION_VERSION);
+    },
+  }), /selected managed Pi runtime changed before leasing/);
+  assert.deepEqual([probes, installs], [2, 0], "no replacement copy is installed");
+});
+
+test("managed Pi lease: a failure on a freshly installed copy stops without installing another", async (t) => {
+  const fixture = makeRuntimeFixture(".session-host-pi-lease-fresh-");
+  cleanupFixture(t, fixture);
+  writeFakeNpm(fixture, "install");
+  blockLeases(fixture.agentDir);
+  await assert.rejects(
+    () => launcher.__test.resolvePiRuntime({ env: runtimeEnv(fixture), agentDir: fixture.agentDir, cwd: fixture.root, writeError: () => undefined }),
+    /managed Pi runtime could not be leased/,
+  );
+  assert.equal(npmInstalls(fixture), 1);
+});
+
+test("managed Pi lease: a failure in the ownership handoff stops before the host starts", async (t) => {
+  const fixture = makeRuntimeFixture(".session-host-pi-lease-handoff-");
+  cleanupFixture(t, fixture);
+  const managed = writeManagedPi(fixture.agentDir);
+  writeFakeNpm(fixture, "install");
+  const env = runtimeEnv(fixture, { PI_CODING_AGENT_DIR: fixture.agentDir });
+  const selections: Array<string | undefined> = [];
+  let lock: { release(): void } | null = null;
+  let diagnostics = "";
+  try {
+    const status = await launcher.__test.runSessionHostLauncher([], baseOverrides(fixture.root, env, [], [], {
+      platform: process.platform,
+      cwd: fixture.root,
+      isRegularFile: () => true,
+      resolvePiRuntime: async (options) => {
+        selections.push(options.explicit);
+        // The coordination entry is busy only for the handoff's own selection.
+        if (selections.length === 2) lock = await prepareApplication.acquireCleanupLock(dirname(leaseDirectory(fixture.agentDir)));
+        else lock?.release();
+        return launcher.__test.resolvePiRuntime(options);
+      },
+      loadMain: () => assert.fail("the host must not load"),
+      writeError: (text) => { diagnostics += text; },
+    }));
+    assert.ok(lock, "the handoff selection ran while the coordination entry was held");
+    assert.equal(status, 1);
+    assert.deepEqual(selections, [undefined, managed.entry], "no second selection follows the failure");
+    assert.match(diagnostics, /managed Pi runtime coordination entry is unavailable/);
+    assert.deepEqual(readdirNames(leaseDirectory(fixture.agentDir)), [], "the first selection's lease was released");
+  } finally {
+    (lock as { release(): void } | null)?.release();
+  }
 });
 
 test("an invalid cached runtime is preserved and fails closed", async (t) => {

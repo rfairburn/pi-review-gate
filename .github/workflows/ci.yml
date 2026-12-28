@@ -2571,10 +2571,10 @@ jobs:
       - name: Session-host field editor path completion and typed quotes (native)
         run: node --test dist-test/tests/session-host-field-editor.test.js
       - name: Session-host launcher setup subprocesses and CLI admission (native)
-        # Only the cases whose expected outcomes differ on Windows: real bounded
-        # setup subprocess cleanup (no descendant claim on Windows) and the
-        # admitted-Node CLI entry probe. The file's POSIX mode-bit and symlink
-        # cases stay in the Linux suite, so the name filters are required.
+        # Only selected cases run on Windows: real bounded setup subprocess
+        # cleanup (no descendant claim on Windows), the admitted-Node CLI entry
+        # probe, and managed Pi lease failures. The file's POSIX mode-bit and
+        # symlink cases stay in the Linux suite, so the name filters are required.
         timeout-minutes: 8
         run: >-
           node scripts/test-scratch.cjs -- node --test
@@ -2586,6 +2586,7 @@ jobs:
           --test-name-pattern="^source staging rejects symlink aliases and retains its partial stage$"
           --test-name-pattern="^an unsupported global install falls through to PATH discovery$"
           --test-name-pattern="^an in-package bin symlink that resolves outside is never executed$"
+          --test-name-pattern="^managed Pi lease: "
           dist-test/tests/session-host-launcher.test.js
       # #833: nineteen session-host launch fixtures run natively in this
       # one filtered invocation. Ten resolveNativePi cases run their real

@@ -787,6 +787,15 @@ function enclosingPiPackage(file) {
 }
 
 /**
+ * True for a failure that must end Pi selection. Any other error only rejects
+ * one candidate. A managed runtime that cannot be leased is not a rejected
+ * candidate: moving on would silently run a different Pi than the one selected.
+ */
+function stopsPiSelection(error) {
+  return Boolean(error && (error.cleanupUnconfirmed || error.leaseUnavailable));
+}
+
+/**
  * Provision a pinned isolated Pi runtime. Existing partial or invalid version
  * roots remain untouched. Fresh staging is exclusively created and identity
  * checked; publication is admitted only after validating the resulting public
@@ -924,7 +933,7 @@ async function provisionPiRuntime(options) {
       await cleanupAround(versionRoot);
       return { ...validated, lease, managedRoot: versionRoot };
     } catch (error) {
-      if (error.cleanupUnconfirmed) throw error;
+      if (stopsPiSelection(error)) throw error;
     }
   }
   // Provisioning: the fixed root is preferred, then confined numbered
@@ -951,7 +960,7 @@ async function provisionPiRuntime(options) {
         await cleanupAround(versionRoot);
         return { ...validated, lease, managedRoot: versionRoot };
       } catch (error) {
-        if (error.cleanupUnconfirmed) throw error;
+        if (stopsPiSelection(error)) throw error;
         // A published runtime (or one that cannot be retried without npm) is
         // preserved with its truthful validation error. Only a settled
         // incomplete setup root is retried, and possibly replaced by a fallback.
@@ -1448,7 +1457,7 @@ async function resolvePiRuntimeUncached(options) {
           ...await validatePiPackage(pkgDir, env, { processRunner: runner }), source: "npm-global",
         }), { warn: warnCache, agentDir, leasePid: options.leasePid });
       } catch (error) {
-        if (error && error.cleanupUnconfirmed) throw error;
+        if (stopsPiSelection(error)) throw error;
         // An unsupported or corrupt global install falls through to PATH and
         // then to the isolated cache; it is never modified.
       }
@@ -1464,7 +1473,7 @@ async function resolvePiRuntimeUncached(options) {
           ...await validatePiPackage(pkgDir, env, { expectedFile: onPath, processRunner: runner }), source: "path",
         }), { warn: warnCache, agentDir, leasePid: options.leasePid });
       } catch (error) {
-        if (error && error.cleanupUnconfirmed) throw error;
+        if (stopsPiSelection(error)) throw error;
         // Not positively identified as the public package: fall through.
       }
     }
@@ -1788,6 +1797,10 @@ async function runSessionHostLauncher(argv, overrides = {}) {
         } catch (error) {
           if (error && error.cleanupUnconfirmed) {
             deps.writeError("pi-review-sessions: Pi runtime validation cleanup was not confirmed; preserving its runtime.\n");
+            return 1;
+          }
+          if (stopsPiSelection(error)) {
+            deps.writeError(`pi-review-sessions: ${error.message}\n`);
             return 1;
           }
           resolved = undefined;

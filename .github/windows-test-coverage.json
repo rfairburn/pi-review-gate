@@ -2163,7 +2163,7 @@
     },
     "tests/session-host-launcher.test.ts": {
       "triage": "a",
-      "reason": "Windows-specific expected cleanup outcomes for real bounded setup subprocesses (NATURAL_CLEANUP_STATUS / ABNORMAL_CLEANUP_SETTLES) and the admitted-Node CLI entry probe. Only those cases run on Windows: the file's POSIX mode-bit (owned staging root 0o077) and symlink cases stay in the Linux suite.",
+      "reason": "Windows-specific expected cleanup outcomes for real bounded setup subprocesses (NATURAL_CLEANUP_STATUS / ABNORMAL_CLEANUP_SETTLES), the admitted-Node CLI entry probe, and managed Pi lease failures. Only those cases run on Windows: the file's POSIX mode-bit (owned staging root 0o077) and symlink cases stay in the Linux suite.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -2175,7 +2175,8 @@
             "a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise",
             "^source staging rejects symlink aliases and retains its partial stage$",
             "^an unsupported global install falls through to PATH discovery$",
-            "^an in-package bin symlink that resolves outside is never executed$"
+            "^an in-package bin symlink that resolves outside is never executed$",
+            "^managed Pi lease: "
           ]
         }
       ],
@@ -2187,7 +2188,14 @@
         "a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise",
         "source staging rejects symlink aliases and retains its partial stage",
         "an unsupported global install falls through to PATH discovery",
-        "an in-package bin symlink that resolves outside is never executed"
+        "an in-package bin symlink that resolves outside is never executed",
+        "managed Pi lease: a failure on the npm-global copy stops instead of using the PATH install",
+        "managed Pi lease: a failure on the PATH copy stops instead of provisioning another",
+        "managed Pi lease: an unsupported copy that can be leased still falls through",
+        "managed Pi lease: a failure while reusing a cached copy stops instead of trying the next one",
+        "managed Pi lease: a copy removed before it is leased stops provisioning instead of being replaced",
+        "managed Pi lease: a failure on a freshly installed copy stops without installing another",
+        "managed Pi lease: a failure in the ownership handoff stops before the host starts"
       ]
     },
     "tests/session-host-main.test.ts": {

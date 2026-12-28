@@ -89,7 +89,6 @@
 
 import { createHash } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
-import { isAbsolute } from "node:path";
 import {
   EVIDENCE_TEXT_TRUNCATION_MARKER,
   MAX_OBSERVED_CONTENT_CHARS,
@@ -104,6 +103,17 @@ import {
 import { commandEvidenceText, omittedCommandStream } from "../command-evidence";
 import { redactSensitiveText, redactSensitiveValue } from "../redaction";
 import { isRecord } from "../record-guard";
+import {
+  CLAUDE_ATTACH_ROUTE_ARG,
+  CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS,
+  readBoundedClaudeAttachRoute,
+  readProductionClaudeAttachRoute,
+  selectClaudeAttachRouteMarker,
+  type ClaudeAttachRouteArgv,
+  type ClaudeAttachRouteReadBudget,
+  type ClaudeAttachRouteReadContext,
+  type ClaudeAttachRouteReader,
+} from "./native-claude-attach-route-relay";
 import type {
   ClaudeReviewEvidenceTool,
   ClaudeReviewToolEventName,
@@ -143,6 +153,15 @@ import {
   projectClaudeManagedToolResult,
 } from "./native-review-managed-evidence";
 import { isNativeHookShellLaunchTool } from "./native-hook-protocol";
+import { readBoundedStdin } from "./native-hook-relay-stdin";
+
+/** The route spellings and bound every Claude relay shares; this lane's own timeouts are below. */
+export {
+  CLAUDE_ATTACH_ROUTE_ARG,
+  CLAUDE_ATTACH_ROUTE_ENV,
+  CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS,
+  type ClaudeAttachRouteReadContext,
+} from "./native-claude-attach-route-relay";
 
 /** Upper bound for the provider's stdin document read, in milliseconds. */
 export const NATIVE_REVIEW_HOOK_STDIN_TIMEOUT_MS = 1500;
@@ -160,27 +179,6 @@ export const CLAUDE_REVIEW_TOOL_RECEIPT_TIMEOUT_MS = 750;
 export const NATIVE_REVIEW_HOOK_PARENT_POLL_MS = 400;
 
 /**
- * #912: the child-environment marker whose value is the EXACT path of the
- * current host's private durable attach-route file — the same marker the
- * observer lane reads. Its presence is the hook's whole opt-in, and the
- * previous host's inline review bootstrap stays in the same environment unused.
- * It carries a path only — never a token, endpoint, or generation — and, like
- * every other hook marker, the shared capability sanitizer must drop it from
- * inherited child environments (./launch) so a stale value can never
- * authenticate a later launch.
- */
-export const CLAUDE_ATTACH_ROUTE_ENV = "PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE";
-
-/**
- * #912 Windows: the argv locator — the same pointer, in the closed pair
- * `--claude-attach-route <exact seed path>`, for a child whose hosted provider
- * fork dropped the per-launch environment. Restated here for the same reason the
- * marker above is: this one-shot child's dependency closure stays what it was
- * (a focused test pins the two spellings together).
- */
-export const CLAUDE_ATTACH_ROUTE_ARG = "--claude-attach-route";
-
-/**
  * Upper bound for one durable-route read, in milliseconds. This lane's provider
  * ceiling is `NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS` (one hour, with the relay's own
  * backstop a full minute inside it), so unlike the observer lane — whose whole
@@ -188,25 +186,6 @@ export const CLAUDE_ATTACH_ROUTE_ARG = "--claude-attach-route";
  * nothing the held wait was not already allowed.
  */
 export const CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS = 1000;
-
-/**
- * #911/#912 Windows: the bounded attempt one route read gets when — and only
- * when — the pointer arrived as the closed Windows argv locator on a Windows
- * launch. The value was sized for a cold native route read measured on the
- * reviewed fixture at about 1.25–1.28 s from a fresh Node process, which
- * {@link CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS} cannot carry; the production
- * entrypoint reads the exact seed through the direct local Node reader
- * (./native-claude-attach-route-windows-local-read) inside it. This lane's own
- * ceiling (`NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS`, with the relay's backstop a
- * minute inside it) is unchanged and dwarfs it. The observer, review, and MCP
- * relays each restate this value; a focused test pins the three. A
- * Windows argv read is always bounded: a non-positive `routeMs` override does
- * not unbound it.
- */
-export const CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS = 2_200;
-
-/** Largest route-pointer value this hook will hand to the canonical reader. */
-const MAX_CLAUDE_ATTACH_ROUTE_PATH_BYTES = 4096;
 
 /**
  * The closed projection of one durable attach route as the REVIEW lane
@@ -228,50 +207,10 @@ export interface NativeClaudeAttachRoute {
  * `readNativeClaudeAttachRoute`; tests inject their own. A route the reader
  * cannot validate must come back as nothing, never as a partial record.
  */
-export type ReadClaudeAttachRoute = (
-  routePath: string,
-  /** Always supplied by this relay; optional only so a reader may ignore it. */
-  context?: ClaudeAttachRouteReadContext,
-) => NativeClaudeAttachRoute | undefined | Promise<NativeClaudeAttachRoute | undefined>;
-
-/**
- * #911/#912: which closed channel named the pointer, and the whole-millisecond
- * budget this one read must finish inside. `windows-argv` is set only for the
- * closed argv locator on a Windows launch, after the carrier rule accepted it
- * and no environment marker conflicted; the per-launch environment marker is
- * always `environment`. The production entrypoint selects its reader from this
- * and nothing else, and never falls back from one reader to the other.
- */
-export interface ClaudeAttachRouteReadContext {
-  readonly channel: "environment" | "windows-argv";
-  /** The read's bound in whole milliseconds; `0` means this read has no bound of its own. */
-  readonly deadlineMs: number;
-  /**
-   * `windows-argv` only: the same bound as ONE absolute deadline on the
-   * `performance.now()` clock, fixed before the reader is invoked (so a lazy
-   * import inside the reader counts against it). The relay refuses any result
-   * observed at or after it.
-   */
-  readonly deadlineAtMs?: number;
-}
-
-/** Marker state. Only the branch that reads the route ever holds its path. */
-type ClaudeAttachRouteMarker =
-  | { readonly kind: "absent" }
-  | { readonly kind: "invalid" }
-  | { readonly kind: "path"; readonly path: string; readonly channel: ClaudeAttachRouteReadContext["channel"] };
-
-/** Outcome of one route read, closed and path-free. */
-type ClaudeAttachRouteRead =
-  | { readonly kind: "legacy" }
-  | { readonly kind: "unavailable" }
-  | { readonly kind: "route"; readonly route: NativeClaudeAttachRoute };
+export type ReadClaudeAttachRoute = ClaudeAttachRouteReader<NativeClaudeAttachRoute>;
 
 /** What this child's own argv says about its durable route. */
-export type NativeReviewHookRelayArgvRoute =
-  | { readonly kind: "absent" }
-  | { readonly kind: "invalid" }
-  | { readonly kind: "path"; readonly path: string };
+export type NativeReviewHookRelayArgvRoute = ClaudeAttachRouteArgv;
 
 /**
  * The closed shape of this child's own argv when it carries a route pointer:
@@ -299,110 +238,22 @@ export function selectNativeReviewHookRelayArgvRoute(argv: readonly string[]): N
 }
 
 /**
- * Classifies one pointer value. Only the pointer's own shape is checked here —
- * absolute, bounded, control-free — because that is all this side can honestly
- * prove before handing the exact path to the canonical reader, which owns the
- * ownership, permission, regular-file, and content validation.
+ * This lane's timing for one route read. A Windows argv read is always bounded:
+ * a non-positive `routeMs` override falls back to
+ * {@link CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS} instead of unbounding
+ * it, and its one absolute deadline is fixed here, before the reader is invoked.
+ * An environment-marked read keeps its option. This lane's own ceiling
+ * (`NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS`, with the relay's backstop a minute
+ * inside it) dwarfs either, so there is no attempt-wide deadline to cap at.
  */
-function classifyRoutePointer(value: unknown): ClaudeAttachRouteMarker {
-  if (typeof value !== "string" || value.length === 0
-    || Buffer.byteLength(value, "utf8") > MAX_CLAUDE_ATTACH_ROUTE_PATH_BYTES
-    || !isAbsolute(value) || /[\u0000-\u001f\u007f\u2028\u2029]/u.test(value)) return { kind: "invalid" };
-  return { kind: "path", path: value, channel: "environment" };
-}
-
-/**
- * The one route marker of this attempt, from the two channels a host may use.
- * They are deliberately NOT symmetric, because they are not the same channel:
- *
- * - the per-launch environment marker keeps exactly the classification it always
- *   had (absolute, bounded, control-free), so no launch that works today changes;
- * - the argv locator is the Windows fork's channel, so it is held to what that
- *   channel can carry: a Windows launch, and the store's own seed spelling,
- *   validated by the same carrier rule the host applied when it generated the
- *   command. Anything else is `invalid`: this child was marked, and a marked
- *   child with no usable route is the standard not-reviewed notice.
- *
- * At most one channel may speak for a launch: two pointers is a conflict, never
- * a precedence or a merge.
- */
-async function selectClaudeAttachRouteMarker(
-  env: NodeJS.ProcessEnv,
-  fromArgv: NativeReviewHookRelayArgvRoute,
-  platform: NodeJS.Platform,
-): Promise<ClaudeAttachRouteMarker> {
-  const fromEnvironment = env[CLAUDE_ATTACH_ROUTE_ENV];
-  if (fromEnvironment === undefined) {
-    if (fromArgv.kind === "absent") return { kind: "absent" };
-    if (fromArgv.kind === "invalid") return { kind: "invalid" };
-    // Loaded only for an argv-marked call, so an ordinary review child does not
-    // pull the route store's module graph into a run that never consults it.
-    const { resolveNativeClaudeAttachRouteCarrier } = await import("./native-claude-attach-route-carrier");
-    const carrier = resolveNativeClaudeAttachRouteCarrier({ platform, attachRouteSeedPath: fromArgv.path });
-    return carrier.carrier === "ready" ? { kind: "path", path: carrier.seedPath, channel: "windows-argv" } : { kind: "invalid" };
-  }
-  if (fromArgv.kind !== "absent") return { kind: "invalid" };
-  return classifyRoutePointer(fromEnvironment);
-}
-
-/**
- * Reads the durable route behind the marker under its own bounded deadline.
- * Never throws and never leaves an unhandled rejection: every failure — an
- * unusable marker, no wired reader, a throw, a rejection, or an expired
- * deadline — is the closed `unavailable`, which the caller reads as "marked but
- * unusable" and answers with the standard not-reviewed notice.
- *
- * The deadline timer is deliberately NOT unref'd, unlike this relay's connect,
- * poll, and backstop timers: this read happens before any stream or socket
- * handle exists, so an async reader that never settles and holds no handle would
- * otherwise let this short-lived child exit zero with NOTHING written — a turn
- * the provider could not tell apart from a quiet allow. It is cleared the moment
- * the read or the deadline wins, so it never keeps the process alive past this
- * attempt.
- */
-async function readClaudeAttachRoute(
-  marker: ClaudeAttachRouteMarker,
+function routeReadBudget(
+  channel: ClaudeAttachRouteReadContext["channel"],
   options: NativeReviewHookRelayOptions,
-): Promise<ClaudeAttachRouteRead> {
-  if (marker.kind === "absent") return { kind: "legacy" };
-  const readRoute = options.readClaudeAttachRoute;
-  if (marker.kind !== "path" || readRoute === undefined) return { kind: "unavailable" };
-  const windowsArgv = marker.channel === "windows-argv";
-  const requestedMs = options.timeouts?.routeMs
-    ?? (windowsArgv ? CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS : CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS);
-  // A Windows argv read is always bounded; every other read keeps its option.
-  const timeoutMs = windowsArgv && !(requestedMs > 0) ? CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS : requestedMs;
-  // The read's one absolute deadline, fixed before the reader is invoked.
-  const readDeadlineAtMs = windowsArgv ? performance.now() + timeoutMs : undefined;
-  let pending: Promise<NativeClaudeAttachRoute | undefined>;
-  try {
-    pending = Promise.resolve(readRoute(marker.path, {
-      channel: marker.channel,
-      deadlineMs: timeoutMs > 0 ? Math.floor(timeoutMs) : 0,
-      ...(readDeadlineAtMs === undefined ? {} : { deadlineAtMs: readDeadlineAtMs }),
-    }));
-  } catch {
-    return { kind: "unavailable" };
-  }
-  // A rejection that lands after the deadline already won is still handled.
-  pending = pending.catch(() => undefined);
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    const route = timeoutMs > 0
-      ? await Promise.race([
-        pending,
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), timeoutMs);
-        }),
-      ])
-      : await pending;
-    // A Windows argv route observed at or after its deadline is late, even if
-    // a delayed event loop let it win the race against the timer.
-    if (readDeadlineAtMs !== undefined && !(performance.now() < readDeadlineAtMs)) return { kind: "unavailable" };
-    return route === undefined ? { kind: "unavailable" } : { kind: "route", route };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+): ClaudeAttachRouteReadBudget {
+  if (channel !== "windows-argv") return { timeoutMs: options.timeouts?.routeMs ?? CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS };
+  const requestedMs = options.timeouts?.routeMs ?? CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS;
+  const timeoutMs = requestedMs > 0 ? requestedMs : CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS;
+  return { timeoutMs, deadlineAtMs: performance.now() + timeoutMs };
 }
 
 /**
@@ -428,7 +279,8 @@ async function resolveReviewBootstrap(
   // foreign locator cannot be bypassed by an inherited non-Claude marker.
   if (argvRoute.kind === "absent" && inline !== undefined && inline.backend !== "claude") return inline;
   const marker = await selectClaudeAttachRouteMarker(env, argvRoute, options.platform ?? process.platform);
-  const read = await readClaudeAttachRoute(marker, options);
+  const read = await readBoundedClaudeAttachRoute(marker, options.readClaudeAttachRoute,
+    (channel) => routeReadBudget(channel, options));
   if (read.kind === "legacy") return inline;
   if (read.kind !== "route") return undefined;
   const review = parseNativeReviewBootstrap(read.route.review);
@@ -548,12 +400,6 @@ function createParentLivenessProbe(): () => boolean {
   };
 }
 
-type StdinReadResult =
-  | { readonly kind: "bytes"; readonly bytes: Buffer }
-  | { readonly kind: "too-large" }
-  | { readonly kind: "timeout" }
-  | { readonly kind: "unavailable" };
-
 /**
  * What the held wait can end as: the host's answer, one closed transport
  * failure the user is told about, or `abandoned` — this relay's own guard fired,
@@ -564,81 +410,6 @@ type ExchangeResult =
   | { readonly failure: NativeReviewUnavailableReason }
   | { readonly frame: NativeReviewServerFrame; readonly acknowledge?: (error?: Error | null) => void }
   | { readonly abandoned: true };
-
-/**
- * The same bounded stdin reader the observer relay uses: read at most
- * `limitBytes`, never retain a caller-owned buffer through a subarray view, and
- * treat a close without `end` as truncation rather than as data.
- */
-function readBoundedStdin(
-  stream: NodeJS.ReadableStream,
-  limitBytes: number,
-  timeoutMs: number,
-): Promise<StdinReadResult> {
-  return new Promise<StdinReadResult>((resolve) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let settled = false;
-    let ended = false;
-    let timer: NodeJS.Timeout | undefined;
-
-    const cleanup = (): void => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      stream.removeListener("data", onData);
-      stream.removeListener("end", onEnd);
-      stream.removeListener("error", onError);
-      stream.removeListener("close", onClose);
-    };
-    const finish = (result: StdinReadResult): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (result.kind !== "bytes") {
-        try {
-          (stream as { destroy?: () => void }).destroy?.();
-        } catch {
-          // The read is already over; a stream teardown error is not observable here.
-        }
-      }
-      resolve(result);
-    };
-    const onData = (chunk: Buffer | string): void => {
-      const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-      total += bytes.length;
-      if (total > limitBytes) {
-        finish({ kind: "too-large" });
-        return;
-      }
-      // Copy the bounded chunk so a larger caller-owned buffer cannot be
-      // retained through a subarray view.
-      chunks.push(Buffer.from(bytes));
-    };
-    const onEnd = (): void => {
-      ended = true;
-      finish({ kind: "bytes", bytes: Buffer.concat(chunks, total) });
-    };
-    const onError = (): void => finish({ kind: "unavailable" });
-    const onClose = (): void => {
-      // A close without a preceding end means the provider stdin was truncated.
-      if (!ended) finish({ kind: "unavailable" });
-    };
-
-    timer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
-    timer.unref?.();
-    stream.on("data", onData);
-    stream.once("end", onEnd);
-    stream.once("error", onError);
-    stream.once("close", onClose);
-    try {
-      (stream as { resume?: () => void }).resume?.();
-    } catch {
-      finish({ kind: "unavailable" });
-    }
-  });
-}
 
 type ClipCallback = (key?: string) => void;
 type FieldSelector = (value: unknown, lost: () => void, onClip?: ClipCallback) => unknown;
@@ -1864,12 +1635,7 @@ if (require.main === module) {
     process.exitCode = 0;
   };
   void runNativeReviewHookRelay({ readClaudeAttachRoute: async (seedPath, context) => {
-    // The Windows argv locator uses a bounded local read, not a helper. The
-    // environment marker keeps the canonical store reader. Neither falls back.
-    const route = context?.channel === "windows-argv"
-      ? await (await import("./native-claude-attach-route-windows-local-read"))
-        .readLocalWindowsClaudeAttachRoute(seedPath, context.deadlineAtMs ?? Number.NaN)
-      : await (await import("./native-claude-attach-routing-store")).readNativeClaudeAttachRoute(seedPath);
+    const route = await readProductionClaudeAttachRoute(seedPath, context);
     return route === undefined ? undefined : { review: route.reviewBootstrap, generation: route.statusBootstrap.generation };
   } }).then(finish, finish);
 }

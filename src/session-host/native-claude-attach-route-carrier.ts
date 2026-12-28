@@ -68,25 +68,28 @@ import { Buffer } from "node:buffer";
 import { win32 as windowsPath } from "node:path";
 
 import {
+  CLAUDE_ATTACH_ROUTE_ARG,
+  CLAUDE_ATTACH_ROUTE_DISALLOWED_CHARACTERS,
+  MAX_CLAUDE_ATTACH_ROUTE_PATH_BYTES,
+} from "./native-claude-attach-route-relay";
+import {
   NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME,
   isNativeClaudeAttachLaunchId,
 } from "./native-claude-attach-routing-store";
 
 /**
  * The one closed flag a generated hosted-Claude command uses to name this
- * launch's private route seed. It is a fixed literal of this module: no caller
- * chooses a flag name, no flag is configurable, and no second spelling exists.
+ * launch's private route seed. It is the relays' own literal: no caller chooses a
+ * flag name, no flag is configurable, and no second spelling exists.
  */
-export const NATIVE_CLAUDE_ATTACH_ROUTE_ARG = "--claude-attach-route";
+export const NATIVE_CLAUDE_ATTACH_ROUTE_ARG = CLAUDE_ATTACH_ROUTE_ARG;
 
 /**
- * Largest pointer this carrier will place in a generated command. It matches the
- * pointer bound the relays already apply to a route marker
- * (`MAX_CLAUDE_ATTACH_ROUTE_PATH_BYTES` in ./native-hook-relay and
- * ./native-review-hook-relay), so a pointer this carrier emits is never one the
- * child would refuse on size alone.
+ * Largest pointer this carrier will place in a generated command. It is the
+ * pointer bound the relays apply to a route marker, so a pointer this carrier
+ * emits is never one the child would refuse on size alone.
  */
-export const MAX_NATIVE_CLAUDE_ATTACH_ROUTE_LOCATOR_BYTES = 4096;
+export const MAX_NATIVE_CLAUDE_ATTACH_ROUTE_LOCATOR_BYTES = MAX_CLAUDE_ATTACH_ROUTE_PATH_BYTES;
 
 /**
  * Closed reasons a supplied locator was refused. A refusal always means the
@@ -125,8 +128,6 @@ export interface NativeClaudeAttachRouteCarrierInput {
   readonly attachRouteSeedPath?: unknown;
 }
 
-/** Control characters and the line separators a shell or provider could split on. */
-const DISALLOWED_CHARACTERS = /[\u0000-\u001f\u007f\u2028\u2029]/u;
 /** A drive-rooted Windows file path: `X:\…` or `X:/…`, and nothing else. */
 const DRIVE_ROOTED = /^[A-Za-z]:[\\/]/u;
 /**
@@ -189,7 +190,7 @@ function classifyNativeClaudeAttachRouteLocator(
   value: string,
 ): NativeClaudeAttachRouteCarrierReason | undefined {
   if (value.length === 0 || Buffer.byteLength(value, "utf8") > MAX_NATIVE_CLAUDE_ATTACH_ROUTE_LOCATOR_BYTES
-    || DISALLOWED_CHARACTERS.test(value)) return "invalid-locator";
+    || CLAUDE_ATTACH_ROUTE_DISALLOWED_CHARACTERS.test(value)) return "invalid-locator";
   // A UNC share and the `\\?\` / `\\.\` device namespaces both name a file the
   // store never creates, and each has its own parsing rules: not a pointer.
   if (value.startsWith("\\\\")) return "ambiguous-locator";

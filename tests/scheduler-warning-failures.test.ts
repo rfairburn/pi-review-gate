@@ -1,0 +1,369 @@
+/** #1442: a queued task whose settings changed gets a warning before it is
+ *  dispatched. The warning must be saved first; showing it is best effort. A
+ *  failure of either must not stop the scheduler, leak a worker slot or escape
+ *  as an unhandled rejection. The real controller, queue, pool and group store
+ *  run here; only the worker itself is replaced through `lifecycleRunner`. */
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { normalizeConfig } from "../src/config";
+import { BackgroundExecutionController, type BackgroundExecutionGroup } from "../src/execution/background-controller";
+import type { ExecutorPoolScheduler } from "../src/execution/executor-pool";
+import { transitionTaskState } from "../src/execution/task-state";
+import { createState } from "../src/state";
+import { controllerInternals, waitFor } from "./helpers/background-controller-fixtures";
+
+const SETTINGS_WARNING = /^review gate: Current \/review-settings differ from the settings used by the prior /;
+const NOT_SAVED = /stays queued because its settings-change warning could not be saved: injected save failure/;
+
+function deferred(): { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } {
+  let resolve!: () => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+interface Fixture {
+  controller: BackgroundExecutionController;
+  config: ReturnType<typeof normalizeConfig>;
+  root: string;
+  launches: string[];
+  notices: string[];
+  unhandled: unknown[];
+  hooks: {
+    save?: (executionId: string | undefined) => void | Promise<void>;
+    notify?: (message: string) => void | Promise<void>;
+  };
+  start: (title: string, options?: { count?: number; pinned?: boolean }) => Promise<string>;
+  settle: (title: string) => void;
+  group: (executionId: string) => BackgroundExecutionGroup;
+  leases: () => number;
+  reservations: () => number;
+  idle: () => Promise<void>;
+}
+
+async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<void> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-1442-")));
+  const agent = (id: string) => ({
+    adapter: "run-as-binary",
+    command: process.execPath,
+    execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", id] },
+  });
+  const config = normalizeConfig({
+    enabled: true,
+    retainBundles: "always",
+    review: { activeReviewers: [] },
+    externalAgents: { main: agent("main"), pinned: agent("pinned") },
+    execution: {
+      maxWorkers: 1,
+      workerResources: {
+        main: { selection: { source: "external", id: "main" }, maxConcurrent: 1 },
+        pinned: { selection: { source: "external", id: "pinned" }, maxConcurrent: 1 },
+      },
+      routes: { execute: [{ resourceId: "main" }], research: [] },
+    },
+  });
+  const launches: string[] = [];
+  const notices: string[] = [];
+  const unhandled: unknown[] = [];
+  const hooks: Fixture["hooks"] = {};
+  const running = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
+  const roots = new Set<string>();
+  const controller = new BackgroundExecutionController({
+    pi: {},
+    config,
+    state: createState(),
+    cwd: () => root,
+    notify: (message) => { notices.push(message); return hooks.notify?.(message); },
+    faults: { save: (context) => hooks.save?.(context.executionId) },
+    lifecycleRunner: (_group, task, abort) => {
+      const title = task.definition.title;
+      launches.push(title);
+      transitionTaskState(task, "running");
+      task.pendingContinuation = undefined;
+      const worker = deferred();
+      abort.signal.addEventListener("abort", () => worker.reject(new Error("aborted")), { once: true });
+      running.set(title, {
+        resolve: () => { transitionTaskState(task, "reported"); worker.resolve(); },
+        reject: worker.reject,
+      });
+      return worker.promise;
+    },
+  });
+  const internals = controller as unknown as {
+    pumping: boolean;
+    pool: ExecutorPoolScheduler;
+    workerReservations: Set<unknown>;
+  };
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  const fixture: Fixture = {
+    controller, config, root, launches, notices, unhandled, hooks,
+    start: async (title, options = {}) => {
+      const started = await controller.start(
+        Array.from({ length: options.count ?? 1 }, (_, index) => ({
+          title: options.count ? `${title}${index + 1}` : title, instructions: title, acceptanceCriteria: ["done"],
+        })),
+        "inplace",
+        undefined,
+        options.pinned ? { scheduledTaskId: "nightly", workerResourceId: "pinned" } : undefined,
+      );
+      roots.add(started.root);
+      return started.executionId;
+    },
+    settle: (title) => running.get(title)!.resolve(),
+    group: (executionId) => controllerInternals(controller).groups.get(executionId)!,
+    leases: () => internals.pool.capacitySnapshot().activeLeases,
+    reservations: () => internals.workerReservations.size,
+    idle: async () => {
+      await waitFor(() => !internals.pumping, 10_000);
+      // Unhandled rejections are reported after the microtask queue drains.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    },
+  };
+  try {
+    await run(fixture);
+    await fixture.idle();
+    assert.deepEqual(unhandled, [], "no scheduler rejection was left unhandled");
+  } finally {
+    hooks.save = undefined;
+    hooks.notify = undefined;
+    await controller.shutdown().catch(() => undefined);
+    await controller.detach().catch(() => undefined);
+    process.off("unhandledRejection", onUnhandled);
+    for (const path of [root, ...roots]) await rm(path, { recursive: true, force: true });
+  }
+}
+
+/** A is a continuation queued behind a running blocker, with settings changed
+ *  since its first run. B is an ordinary task queued after it. */
+async function queueBehindBlocker(fixture: Fixture): Promise<{ a: string; b: string; taskA: string }> {
+  const { controller, config } = fixture;
+  const a = await fixture.start("A");
+  const taskA = controller.inspect(a).tasks[0]!.taskId;
+  await waitFor(() => fixture.launches.length === 1);
+  await controller.interrupt({ executionId: a, taskId: taskA, mode: "interrupt_as_failure", instructionId: "stop-a", actor: "user" });
+  await fixture.start("blocker");
+  await waitFor(() => fixture.launches.length === 2);
+  await controller.continueTask({ executionId: a, taskId: taskA, instructions: "go on", instructionId: "continue-a", actor: "user" });
+  const b = await fixture.start("B");
+  config.retainBundles = "never";
+  assert.equal(controller.inspect(a).tasks[0]!.state, "queued");
+  assert.equal(controller.inspect(b).tasks[0]!.state, "queued");
+  fixture.launches.length = 0;
+  fixture.notices.length = 0;
+  return { a, b, taskA };
+}
+
+const activity = (fixture: Fixture, executionId: string): string[] =>
+  fixture.group(executionId).tasks[0]!.activity.map((event) => event.message);
+
+test("#1442 control: the settings warning is saved, then shown, before the continuation is dispatched", async () => {
+  await withFixture(async (fixture) => {
+    const { a } = await queueBehindBlocker(fixture);
+    let seen: { launched: number; saved: boolean } | undefined;
+    fixture.hooks.notify = async (message) => {
+      if (!SETTINGS_WARNING.test(message)) return;
+      const saved = await readFile(join(fixture.group(a).root, "execution.json"), "utf8");
+      seen = { launched: fixture.launches.length, saved: saved.includes("differ from the settings used by the prior") };
+    };
+    fixture.settle("blocker");
+    await waitFor(() => fixture.launches.length === 1);
+    assert.deepEqual(seen, { launched: 0, saved: true });
+    assert.deepEqual(fixture.launches, ["A"]);
+    fixture.settle("A");
+    await waitFor(() => fixture.launches.length === 2);
+    assert.deepEqual(fixture.launches, ["A", "B"]);
+    assert.equal(fixture.leases(), 1);
+    fixture.settle("B");
+    await waitFor(() => fixture.leases() === 0);
+  });
+});
+
+for (const [name, fail] of [
+  ["rejects", async () => { throw new Error("injected display failure"); }],
+  ["throws", () => { throw new Error("injected display failure"); }],
+] as const) {
+  test(`#1442 a saved warning whose display ${name} is recorded and dispatch continues`, async () => {
+    await withFixture(async (fixture) => {
+      const { a } = await queueBehindBlocker(fixture);
+      fixture.hooks.notify = fail;
+      fixture.settle("blocker");
+      await waitFor(() => fixture.launches.length === 1, 5_000);
+      assert.deepEqual(fixture.launches, ["A"]);
+      assert.ok(activity(fixture, a).some((message) => /warning was saved but could not be shown: injected display failure/.test(message)));
+      assert.deepEqual([fixture.leases(), fixture.reservations()], [1, 0]);
+      fixture.settle("A");
+      await waitFor(() => fixture.launches.length === 2, 5_000);
+      fixture.settle("B");
+      await waitFor(() => fixture.leases() === 0);
+      assert.equal(fixture.reservations(), 0);
+    });
+  });
+}
+
+for (const displayFails of [false, true]) {
+  test(`#1442 a warning that cannot be saved leaves its task queued and starts the next one${displayFails ? ", even when the report cannot be shown" : ""}`, async () => {
+    await withFixture(async (fixture) => {
+      const { a, taskA } = await queueBehindBlocker(fixture);
+      fixture.hooks.save = (executionId) => { if (executionId === a) throw new Error("injected save failure"); };
+      if (displayFails) fixture.hooks.notify = () => Promise.reject(new Error("injected display failure"));
+      fixture.settle("blocker");
+      await waitFor(() => fixture.launches.length === 1, 5_000);
+      await fixture.idle();
+      assert.deepEqual(fixture.launches, ["B"], "only the unrelated task started");
+      const task = fixture.controller.inspect(a, taskA).tasks[0]!;
+      assert.equal(task.state, "queued");
+      assert.match(task.summary ?? "", NOT_SAVED);
+      assert.ok(activity(fixture, a).some((message) => NOT_SAVED.test(message)));
+      assert.equal(fixture.group(a).tasks[0]!.pendingContinuation?.instructionId, "continue-a");
+      assert.equal(fixture.notices.filter((message) => NOT_SAVED.test(message)).length, 1, "reported once, not retried in the same pass");
+      assert.equal(fixture.notices.filter((message) => SETTINGS_WARNING.test(message)).length, 0, "an unsaved warning is not shown");
+      assert.deepEqual([fixture.leases(), fixture.reservations()], [1, 0], "only B holds a worker");
+
+      // Nothing retries on its own. The next ordinary scheduling pass considers A again.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fixture.notices.filter((message) => NOT_SAVED.test(message)).length, 1);
+      fixture.hooks.save = undefined;
+      fixture.settle("B");
+      await waitFor(() => fixture.launches.length === 2, 5_000);
+      assert.deepEqual(fixture.launches, ["B", "A"]);
+      assert.equal(fixture.notices.filter((message) => SETTINGS_WARNING.test(message)).length, 1, "the warning still precedes the dispatch");
+      fixture.settle("A");
+      await waitFor(() => fixture.leases() === 0);
+    });
+  });
+}
+
+test("#1442 a task interrupted while its warning save fails is neither started nor reported as queued", async () => {
+  await withFixture(async (fixture) => {
+    const { a, taskA } = await queueBehindBlocker(fixture);
+    const saving = deferred();
+    const held = deferred();
+    let first = true;
+    fixture.hooks.save = async (executionId) => {
+      if (executionId !== a || !first) return;
+      first = false;
+      saving.resolve();
+      await held.promise;
+    };
+    fixture.settle("blocker");
+    await saving.promise;
+    const interrupting = fixture.controller.interrupt({ executionId: a, taskId: taskA, mode: "interrupt_as_failure", instructionId: "stop-again", actor: "user" });
+    await waitFor(() => fixture.group(a).tasks[0]!.state === "interrupted");
+    held.reject(new Error("injected save failure"));
+    await interrupting;
+    await waitFor(() => fixture.launches.length === 1, 5_000);
+    assert.deepEqual(fixture.launches, ["B"]);
+    const task = fixture.controller.inspect(a, taskA).tasks[0]!;
+    assert.equal(task.state, "interrupted");
+    assert.doesNotMatch(task.summary ?? "", NOT_SAVED);
+    assert.equal(fixture.notices.some((message) => NOT_SAVED.test(message)), false);
+    assert.deepEqual([fixture.leases(), fixture.reservations()], [1, 0]);
+    fixture.settle("B");
+    await waitFor(() => fixture.leases() === 0);
+  });
+});
+
+for (const step of ["save", "display", "report"] as const) {
+  for (const stop of ["detach", "shutdown"] as const) {
+    test(`#1442 a warning ${step} that fails during ${stop} starts nothing`, async () => {
+      await withFixture(async (fixture) => {
+        const { a } = await queueBehindBlocker(fixture);
+        const reached = deferred();
+        const held = deferred();
+        // The other group's saves are held too, so B is still queued when A fails.
+        const others = deferred();
+        let first = true;
+        const hold = async () => {
+          if (!first) return;
+          first = false;
+          reached.resolve();
+          await held.promise;
+        };
+        fixture.hooks.save = async (executionId) => {
+          if (step === "save" && executionId === a && first) return hold();
+          if (step === "report" && executionId === a && first) throw new Error("injected save failure");
+          if (!first) await others.promise;
+        };
+        const heldNotice = step === "display" ? SETTINGS_WARNING : NOT_SAVED;
+        if (step !== "save") fixture.hooks.notify = (message) => heldNotice.test(message) ? hold() : undefined;
+        fixture.settle("blocker");
+        await reached.promise;
+        const stopping = fixture.controller[stop]();
+        try {
+          held.reject(new Error(`injected ${step} failure`));
+          await fixture.idle();
+          assert.deepEqual(fixture.launches, []);
+          assert.equal(fixture.notices.some((message) => NOT_SAVED.test(message)), step === "report");
+        } finally {
+          // Also after a failed check, so that teardown never waits for these saves.
+          others.resolve();
+        }
+        await stopping;
+        await fixture.idle();
+        assert.deepEqual(fixture.launches, []);
+        assert.deepEqual([fixture.leases(), fixture.reservations()], [0, 0]);
+      });
+    });
+  }
+}
+
+test("#1442 a task detached while its warning is shown is not started afterwards", async () => {
+  await withFixture(async (fixture) => {
+    await queueBehindBlocker(fixture);
+    const reached = deferred();
+    const held = deferred();
+    fixture.hooks.notify = async (message) => {
+      if (!SETTINGS_WARNING.test(message)) return;
+      reached.resolve();
+      await held.promise;
+    };
+    fixture.settle("blocker");
+    await reached.promise;
+    await fixture.controller.detach();
+    held.resolve();
+    await fixture.idle();
+    assert.deepEqual(fixture.launches, []);
+    assert.deepEqual([fixture.leases(), fixture.reservations()], [0, 0]);
+  });
+});
+
+for (const failures of ["every", "first"] as const) {
+  test(`#1442 a scheduled task whose worker was removed still fails, and the queue moves on, when ${failures} save fails`, async () => {
+    await withFixture(async (fixture) => {
+      await fixture.start("blocker");
+      await waitFor(() => fixture.launches.length === 1);
+      const scheduled = await fixture.start("S", { count: 2, pinned: true });
+      await fixture.start("B");
+      fixture.launches.length = 0;
+      fixture.notices.length = 0;
+      delete fixture.config.execution!.workerResources!.pinned;
+      let saves = 0;
+      fixture.hooks.save = (executionId) => {
+        if (executionId !== scheduled) return;
+        saves += 1;
+        if (failures === "every" || saves === 1) throw new Error("injected save failure");
+      };
+      fixture.settle("blocker");
+      await waitFor(() => fixture.launches.length === 1, 5_000);
+      await fixture.idle();
+      assert.deepEqual(fixture.launches, ["B"], "the invalid scheduled tasks never start");
+      const tasks = fixture.controller.inspect(scheduled).tasks;
+      assert.deepEqual(tasks.map((task) => task.state), ["failed", "failed"]);
+      for (const task of tasks) assert.match(task.summary ?? "", /pinned worker resource pinned no longer resolves/);
+      assert.equal(saves, 2, "each task is saved once, without a retry");
+      const notices = fixture.notices.filter((message) => message.includes("Scheduled task nightly cannot run"));
+      assert.equal(notices.length, 1);
+      assert.equal(/could not be saved.*injected save failure/.test(notices[0]!), failures === "every",
+        "a later save of the same group also stores the earlier failure");
+      const stored = JSON.parse(await readFile(join(fixture.group(scheduled).root, "execution.json"), "utf8")) as { tasks: Array<{ state: string }> };
+      assert.deepEqual(stored.tasks.map((task) => task.state), failures === "every" ? ["queued", "queued"] : ["failed", "failed"]);
+      assert.deepEqual([fixture.leases(), fixture.reservations()], [1, 0]);
+      fixture.settle("B");
+      await waitFor(() => fixture.leases() === 0);
+    });
+  });
+}

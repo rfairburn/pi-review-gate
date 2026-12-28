@@ -616,6 +616,11 @@ function createHostActivitySource(): {
   };
 }
 
+interface QueuedTask {
+  group: BackgroundExecutionGroup;
+  task: BackgroundTaskRecord;
+}
+
 interface BackgroundControllerInput {
   pi: unknown;
   config: ReviewGateConfig;
@@ -6616,12 +6621,15 @@ export class BackgroundExecutionController {
    * completion of skipped work. #465: this is a settings-caused invalidation
    * before any worker started, so it is reported to the USER only through the
    * existing local notify callback — never a model wake, message, or turn —
-   * and nothing is re-routed, re-spawned, or retried.
+   * and nothing is re-routed, re-spawned, or retried. #1442: a save that fails
+   * is reported in that notice and does not undo the failure. Returns false
+   * when the group's last save failed.
    */
-  private async failScheduledRoute(queued: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord }): Promise<void> {
+  private async failScheduledRoute(queued: QueuedTask): Promise<boolean> {
     const resource = queued.group.scheduledWorkerResourceId!;
     const message = `Scheduled task ${queued.group.scheduledTaskId ?? queued.group.executionId} cannot run: pinned worker resource ${resource} no longer resolves in /review-settings. The due occurrence was skipped; fix the entry or its worker choice, and inspect the active tasks before re-dispatching.`;
     let failed = 0;
+    let saveError: string | undefined;
     // #228: how long each skipped task was queued. More than one can be, once
     // tasks were added to the scheduled group.
     const runtimes: string[] = [];
@@ -6633,7 +6641,15 @@ export class BackgroundExecutionController {
       task.error = message;
       task.summary = message;
       this.addActivity(task, "scheduled_route_failure", message);
-      await this.save(queued.group);
+      try {
+        await this.save(queued.group);
+        // Each save stores the whole group, so it covers earlier failed saves.
+        saveError = undefined;
+      } catch (error) {
+        if (this.groups.get(queued.group.executionId) !== queued.group) return false;
+        saveError = messageOf(error);
+        this.addActivity(task, "bookkeeping", `This failure could not be saved: ${saveError}`);
+      }
       // Wake housekeeping without delivery: a one-shot watch on this group
       // must not later carry the invalidation to the model either.
       this.wakes.suppressWake(task, "failure", { group: queued.group, task }, "notice");
@@ -6641,10 +6657,29 @@ export class BackgroundExecutionController {
     }
     if (failed > 0) {
       try {
-        await this.input.notify?.([`review gate: ${message}`, ...runtimes].join("\n"));
+        const unsaved = saveError === undefined ? "" : ` This result could not be saved and may be reported again after a restart: ${saveError}`;
+        await this.input.notify?.([`review gate: ${message}${unsaved}`, ...runtimes].join("\n"));
       } catch {
-        // Best-effort; the failure is already recorded durably.
+        // Best-effort; the failure is already recorded on the task.
       }
+    }
+    return saveError === undefined;
+  }
+
+  /** Still attached, queued and without a worker, after any await in the scheduler. */
+  private awaitsDispatch({ group, task }: QueuedTask): boolean {
+    return this.groups.get(group.executionId) === group && task.state === "queued" && !this.hasAssignedWorker(task);
+  }
+
+  /** #1442: say why a task was passed over. Best effort: its save just failed. */
+  private async reportUnsavedDispatchWarning({ task }: QueuedTask, error: unknown): Promise<void> {
+    const message = `Task ${task.taskId} was not started and stays queued because its settings-change warning could not be saved: ${messageOf(error)}. It is considered again the next time queued tasks are checked, for example when another task finishes.`;
+    task.summary = message;
+    this.addActivity(task, "configuration", message);
+    try {
+      await this.input.notify?.(`review gate: ${message}`);
+    } catch {
+      // The task summary and activity already carry the report.
     }
   }
 
@@ -6693,11 +6728,20 @@ export class BackgroundExecutionController {
       return;
     }
     this.pumping = true;
+    // #1442: tasks this pass left queued because their warning was not saved.
+    // A later pass considers them again; nothing schedules one for them.
+    const passedOver = new Set<BackgroundTaskRecord>();
+    const epoch = this.detachEpoch;
+    // A failure during shutdown or detach ends the pass, so that carrying on
+    // after it never starts work for an owner that is going away.
+    const stopping = () => this.shuttingDown || !this.ownerEpochCurrent(epoch);
     try {
       const maxWorkers = this.workerLimit();
       while (this.occupiedWorkers() < maxWorkers) {
         let launched = false;
         for (const queued of this.queuedTasks()) {
+          // An earlier task in this list may have awaited.
+          if (passedOver.has(queued.task) || !this.awaitsDispatch(queued)) continue;
           let route = this.routeForGroup(queued.group);
           if (route.length === 0) {
             // Issue #26: an ordinary group with no global route keeps the
@@ -6705,7 +6749,7 @@ export class BackgroundExecutionController {
             // resource that no longer resolves fails closed instead of
             // queueing forever — each queued task gets one actionable failure.
             if (queued.group.scheduledWorkerResourceId !== undefined) {
-              await this.failScheduledRoute(queued);
+              if (!await this.failScheduledRoute(queued) && stopping()) return;
             }
             continue;
           }
@@ -6737,22 +6781,41 @@ export class BackgroundExecutionController {
               : `Current /review-settings differ from the settings used by the prior ${queued.task.taskId} run; the restart will use the current values and may behave differently.`;
             queued.task.summary = warning;
             this.addActivity(queued.task, "configuration", warning);
-            try {
-              await this.save(queued.group);
-              await this.input.notify?.(`review gate: ${warning}`);
-            } catch (error) {
+            const release = () => {
               this.workerReservations.delete(lease);
               lease.release();
-              throw error;
+            };
+            // The warning must be durable before the task starts.
+            try {
+              await this.save(queued.group);
+            } catch (error) {
+              release();
+              if (stopping()) return;
+              passedOver.add(queued.task);
+              if (this.awaitsDispatch(queued) && queued.task.pendingContinuation === pendingContinuation) {
+                await this.reportUnsavedDispatchWarning(queued, error);
+                if (stopping()) return;
+              }
+              continue;
+            }
+            // Showing it is best effort.
+            try {
+              await this.input.notify?.(`review gate: ${warning}`);
+            } catch (error) {
+              if (stopping()) {
+                release();
+                return;
+              }
+              this.addActivity(queued.task, "configuration", `The settings-change warning was saved but could not be shown: ${messageOf(error)}`);
             }
           }
           // Queue inspection and continuation routing can await. An interrupt
-          // may have terminalized this task or replaced its pending work while
-          // the scheduler was suspended; never launch the stale selection.
+          // may have terminalized this task or replaced its pending work, or its
+          // group may have been detached, while the scheduler was suspended;
+          // never launch the stale selection.
           this.workerReservations.delete(lease);
           if (
-            queued.task.state !== "queued"
-            || this.runtimes.has(queued.task.taskId)
+            !this.awaitsDispatch(queued)
             || queued.task.pendingContinuation !== pendingContinuation
           ) {
             lease.release();
@@ -7366,7 +7429,7 @@ export class BackgroundExecutionController {
     }
   }
 
-  private queuedTasks(): Array<{ group: BackgroundExecutionGroup; task: BackgroundTaskRecord }> {
+  private queuedTasks(): QueuedTask[] {
     return [...this.activeTasks.values()].filter(({ task }) =>
       task.state === "queued" && !this.hasAssignedWorker(task));
   }

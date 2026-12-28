@@ -1898,6 +1898,11 @@
         }
       ]
     },
+    "tests/scheduler-warning-failures.test.ts": {
+      "triage": "a",
+      "reason": "The real controller, queue, worker pool and group store run natively with only the worker replaced, so a failed warning save, a failed notice and a failed scheduled-route save are checked against the execution files Windows writes. The whole file is scheduled.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/session-host-412-restore-recovery.test.ts": {
       "triage": "c",
       "reason": "Real host, executor or paired-TLS acceptance on POSIX; skips on win32."

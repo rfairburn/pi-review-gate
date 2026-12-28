@@ -971,7 +971,7 @@ async function appendEvidenceDisclosure(artifactDir: string, result: WaveWorkerL
       .filter((note): note is string => typeof note === "string");
     const disclosures = notes.slice(-4);
     if (value.toolObservationsTruncated === true) {
-      disclosures.push("The bounded tool-event/path evidence limit was reached; additional observations were omitted.");
+      disclosures.push("Some tool fields or file observations could not be retained; see the marked omissions and adapter notes.");
     }
     if (value.reviewEvidenceNotesTruncated === true) {
       disclosures.push("Earlier method/fallback notices were omitted at the evidence bound.");
@@ -1219,14 +1219,6 @@ async function runLifecycle(
     }
   }
   const { state: reviewState, window } = createWorkerReviewState();
-  // #831: this isolated execute lane alone opts into a rolling observed-event
-  // ledger. The admission limit stays 200 redacted events; what changes is that
-  // a correction's own newest observations replace the oldest retained ones
-  // instead of being discarded, so the reviewer of a correction can inspect the
-  // verification the correction actually ran. Runtime-only: it is never
-  // persisted, and Primary, InPlace, and native evidence keep their existing
-  // behavior.
-  window.evidence.observedEventRolling = true;
   if ("kind" in baseSnapshot) setReviewWindowCheckpointBaseline(reviewState, baseSnapshot);
   else setReviewWindowBaseline(reviewState, baseSnapshot);
   if (input.initialResult) {

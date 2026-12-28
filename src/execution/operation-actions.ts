@@ -7,7 +7,7 @@ import { resolvedExecutorPool, type ReviewGateConfig } from "../config";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { landingSaveWarning } from "./landing-bookkeeping";
 import { atomicWrite } from "./durable-write";
-import { createEvidenceState, captureObservedToolPathAfterStates } from "../evidence";
+import { createEvidenceState, captureObservedToolPathAfterStates, recordReviewEvidenceNote } from "../evidence";
 import { persistObservedToolEvidence, restoreObservedToolEvidence } from "./observed-evidence";
 import { normalizeWorkerReviewEvidencePolicy, workerReviewEvidenceScope } from "./review-evidence-policy";
 import type { ExecutorPoolAssignment } from "./executor-pool";
@@ -336,6 +336,8 @@ export async function resolveLandingBase(
   return landed;
 }
 
+const INTERRUPTED_TURN_NOTE = "Tool observations from the interrupted worker turn may be missing. Earlier saved observations are preserved; retained edits alone do not identify who made them.";
+
 async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperation>>, input: {
   bundle: ReattachmentBundle;
   /** Read under the source lease: MarkClean may settle a conflict while we run. */
@@ -386,6 +388,17 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
 }> {
   const { waveRoot, manifest } = resolved;
   let record = resolved.record;
+  const discloseInterruptedTurn = async (): Promise<void> => {
+    // Review/integration/landing retries also use "retrying", after a completed turn.
+    if (record.state === "retrying" && record.attempts.at(-1)?.outcome === "completed") return;
+    const task = await readOperationTask(record.artifactDir);
+    const evidence = createEvidenceState();
+    await restoreObservedToolEvidence(evidence, record.artifactDir, record.worktreeRoot, {
+      required: requiresSavedToolEvidence(task),
+    });
+    recordReviewEvidenceNote(evidence, INTERRUPTED_TURN_NOTE);
+    await persistObservedToolEvidence(evidence, record.artifactDir);
+  };
   if (input.bundle.expectedRevision !== record.revision) {
     throw new Error(
       `Stale reattachment bundle revision ${input.bundle.expectedRevision}; current operation revision is ${record.revision}. Inspect and retry with the returned bundle.`,
@@ -445,6 +458,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     if (record.state === "running" || record.state === "compacting" || record.state === "retrying") {
       // The owner is recorded and proven dead/released by the preflight.
       // Release it as bookkeeping only; the retained worktree stays as-is.
+      await discloseInterruptedTurn();
       releaseOperationOwner(record);
       record.incidents.push(createIncident({
         attempt: Math.max(1, record.attempts.length),
@@ -482,6 +496,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   const stateRefusal = await strictContinuationStateRefusal(record);
   if (stateRefusal !== undefined) throw new Error(stateRefusal);
   if (record.state === "running" || record.state === "compacting" || record.state === "retrying") {
+    await discloseInterruptedTurn();
     record = await reconcileAbandonedOperation(record, waveRoot);
   }
   capture = await readWaveCaptureRecord(waveRoot);
@@ -626,10 +641,9 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   let continued: WaveWorkerResult;
   try {
     // An explicit continuation runs its first turn before the normal lifecycle
-    // resumes. Record that turn in the same bounded ledger, not just the later
-    // confirmation, so the first reviewer sees the current operation.
+    // resumes. Include it in the same history as the later confirmation so
+    // the first reviewer sees the current operation.
     const evidence = createEvidenceState();
-    evidence.observedEventRolling = true;
     await restoreObservedToolEvidence(evidence, record.artifactDir, recoveryWorktree.worktreeRoot, {
       required: requiresSavedToolEvidence(task),
     });

@@ -37,8 +37,14 @@ export interface ExecutorToolObservation {
   toolInput?: Record<string, unknown>;
   result?: unknown;
   isError?: boolean;
+  /** The adapter withheld the payload; record only canonical identity/outcome evidence. */
+  identityOnly?: true;
+  /** Buffered for attribution or turn confirmation; delivery cannot prove a pre-operation boundary. */
+  delayed?: true;
   /** Adapter-local tool-use id when its stream supplies one. */
   observationId?: string;
+  /** Native subagent responsible for this operation, not a managed task. */
+  childAgentId?: string;
 }
 
 export type ExecutorToolEventObservability =
@@ -80,6 +86,8 @@ export interface ExecutorRequest {
   onAttention?: (text: string) => void;
   /** Optional structured adapter event stream; observational only, not a pre-write acknowledgement. A return value is ignored, but a caller that needs an observation-boundary action to finish may await the call. */
   onToolObservation?: (event: ExecutorToolObservation) => void;
+  /** A provider operation was withheld because its worker scope was not proven. */
+  onToolScopeGap?: () => void;
   onProcessStart?: (process: { pid: number; processGroupId?: number }) => void | Promise<void>;
   onProcessExit?: (process: { pid: number; processGroupId?: number; code: number | null; signal: NodeJS.Signals | null }) => void | Promise<void>;
   /**

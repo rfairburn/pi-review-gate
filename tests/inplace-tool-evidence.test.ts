@@ -7,7 +7,9 @@ import test, { type TestContext } from "node:test";
 import * as capture from "../src/capture";
 import * as executorAdapters from "../src/execution/adapters/factory";
 import { normalizeConfig, resolvedExecutorPool } from "../src/config";
-import { MAX_OBSERVED_TOOL_EVENTS } from "../src/evidence";
+import { readObservedToolEvidence } from "../src/execution/observed-evidence";
+import { readReviewerEvidence } from "./reviewer-evidence";
+const MAX_OBSERVED_TOOL_EVENTS = 200; // Former retention boundary, not a production limit.
 import { runInplaceLifecycle, type InPlaceLifecycleInput, type InPlaceLifecycleResult } from "../src/execution/inplace-worker";
 import { setDurableWriteFaultInjectionForTesting } from "../src/execution/durable-write";
 import { buildInPlaceCompletionLines, inPlaceReviewDisposition } from "../src/execution/inplace-task-lifecycle";
@@ -115,7 +117,8 @@ async function fixture(t: TestContext, options: { toolOnly?: boolean; fallback?:
 async function assertContent(result: InPlaceLifecycleResult, marker = "actual retained SCRIPT body 303") {
   const output = result.reviewCycles[0]!.reviewOutput;
   for (const file of ["evidence.json", "evidence.md"]) {
-    const body = await readFile(join(output.invocationDir!, file), "utf8");
+    const body = file === "evidence.json" ? JSON.stringify(readReviewerEvidence(output.invocationDir!))
+      : await readFile(join(output.invocationDir!, file), "utf8");
     assert.ok(body.includes(marker), `${file} retains actual SCRIPT content`);
     assert.ok(!body.includes("independent report writer"), `${file} does not turn unrelated REPORT content into evidence`);
   }
@@ -229,7 +232,7 @@ test("read-only confirmation calls after the bounded ledger fills do not rearm r
   assert.equal(result.reviewCycles.length, 1);
   assert.equal((await f.captured()).length, 1);
   assert.equal(f.requests.length, 2, "bounded: one pass response, no confirmation loop");
-  assert.equal(result.toolObservationsTruncated, true, "overflow disclosure is preserved");
+  assert.equal(result.toolObservationsTruncated, false, "all observations are retained");
 });
 
 test("read-only confirmation calls that first cross the retention limit after a pass do not rearm review", async (t) => {
@@ -251,12 +254,14 @@ test("read-only confirmation calls that first cross the retention limit after a 
       });
       const result = await runInplaceLifecycle(f.input);
       assert.equal(result.status, "reviewed", `${label}: ${result.error}`);
-      assert.equal(result.toolObservationsTruncated, true, `${label}: overflow disclosure is preserved`);
+      assert.equal(result.toolObservationsTruncated, false, `${label}: all observations are retained`);
       assert.equal(result.reviewCycles.length, rereview ? 2 : 1, label);
       assert.equal((await f.captured()).length, rereview ? 2 : 1, `${label}: exact reviewer invocations`);
       assert.equal(f.requests.length, rereview ? 3 : 2, `${label}: bounded executor turns, no post-pass spam`);
-      if (rereview) assert.match(result.automaticReviewNotArmed ?? "", /Later unattributed changes are NOT approved/, label);
-      else assert.match(result.automaticReviewNotArmed ?? "", /known read-only calls do not qualify/, label);
+      const finalNotice = result.automaticReviewNotArmed ?? "";
+      if (rereview) assert.match(finalNotice, /final pass-response turn made no tool calls/, label);
+      else if (!toolOnly && activity === "reads+drift") assert.match(finalNotice, /Later unattributed changes are NOT approved/, label);
+      else assert.match(finalNotice, /reads and unclassified calls do not qualify/, label);
     }
   }
 });
@@ -411,7 +416,7 @@ test("#754 a known write beyond a full event ledger still re-reviews once; trunc
     "the positive-write revision advances even past overflow");
   assert.equal((await f.captured()).length, 2);
   assert.equal(f.requests.length, 3, "the idle final turn does not rearm on sticky truncation");
-  assert.equal(result.toolObservationsTruncated, true);
+  assert.equal(result.toolObservationsTruncated, true, "the oversized write path could not be retained");
   assert.match(result.summary, /Later unattributed changes are NOT approved/);
 });
 
@@ -515,7 +520,7 @@ test("run-as-binary keeps needs_changes corrections, then reports its final pass
   assert.match(durable.automaticReviewNotArmed, /added FINAL-NOTE/);
   const evidence = JSON.parse(await readFile(join(f.artifactDir, "observed-tool-evidence.json"), "utf8"));
   assert.ok(evidence.finalAssistantSummaries.includes("Worker claim turn 3"));
-  assert.deepEqual(evidence.events, [], "no tool calls are fabricated");
+  assert.deepEqual((await readObservedToolEvidence(f.artifactDir)).events, [], "no tool calls are fabricated");
   assert.match(buildInPlaceCompletionLines(result).join("\n"), /passed for the earlier reviewed delta only/);
 });
 
@@ -771,7 +776,7 @@ test("later capture fault: fallback Off settles unreviewed without a reviewer an
       assert.match(f.warnings[0]!, /workspace snapshot capture for comparison with the launch basis after executor turn 1 failed \(later acquisition fault\)/);
       assert.equal(result.reviewEvidenceUnavailable?.reason, "later acquisition fault");
       assert.deepEqual(result.changedSinceLaunch, []); assert.match(result.attributionError!, /not snapshot-captured/);
-      assert.match(await readFile(join(f.artifactDir, "observed-tool-evidence.json"), "utf8"), /actual retained SCRIPT body 303/, "retained observations survive");
+      assert.match(JSON.stringify(await readObservedToolEvidence(f.artifactDir)), /actual retained SCRIPT body 303/, "retained observations survive");
       // Fallback is not sticky: a continuation retries capture against the same basis.
       failing = false;
       const resumed = await runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } });
@@ -1070,7 +1075,7 @@ test("#803 a multiline quoted credential in an evidence fault never survives int
   assert.equal(result.status, "reviewed", result.error);
   assert.equal(f.warnings.length, 1);
   assert.match(f.warnings[0]!, /token="\[REDACTED\]"/, f.warnings[0]!);
-  const evidence = await readFile(join(f.artifactDir, "observed-tool-evidence.json"), "utf8");
+  const evidence = JSON.stringify(await readObservedToolEvidence(f.artifactDir));
   const surfaces: Array<[string, string]> = [
     ["warning", f.warnings[0]!],
     ["durable evidence", evidence],
@@ -1577,7 +1582,7 @@ test("tool-only cancellation settlement retains bounded observations without any
   const result = await runInplaceLifecycle({ ...f.input, signal: abort.signal });
   assert.equal(result.status, "cancelled"); assert.equal(result.reviewCycles.length, 0);
   assert.match(result.attributionError!, /not captured under Tools only/);
-  assert.match(await readFile(join(f.artifactDir, "observed-tool-evidence.json"), "utf8"), /actual retained SCRIPT body 303/);
+  assert.match(JSON.stringify(await readObservedToolEvidence(f.artifactDir)), /actual retained SCRIPT body 303/);
 });
 
 test("required post-work publication stays blocking, while optional cycle publication/marker failures remain best-effort", async (t) => {

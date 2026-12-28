@@ -101,11 +101,11 @@ export async function settleInPlace(input: InPlaceLifecycleInput, result: InPlac
     const interval = result.baseline.mode === "tool" || result.baseline.toolOnlyHistory
       ? `No subsequent-work snapshot delta was recorded. Earlier ${TOOLS_ONLY_LABEL} work is not certified as unchanged since launch.`
       : "No workspace paths changed within the recorded bounded snapshot since launch.";
-    result.summary = `${interval} This does not establish that no external side effects occurred.${snapshotLimits}${notes.length > 0 ? ` Tool-event observability limits: ${notes.join("; ")}` : ""}${result.toolObservationsTruncated ? " The bounded tool-event evidence limit was reached; additional observations were omitted." : ""}`;
+    result.summary = `${interval} This does not establish that no external side effects occurred.${snapshotLimits}${notes.length > 0 ? ` Tool-event observability limits: ${notes.join("; ")}` : ""}${result.toolObservationsTruncated ? " Some tool fields or file observations could not be retained." : ""}`;
   }
   const disclosureNotes = [...(result.reviewEvidenceNotes ?? []), ...(result.toolObservabilityNotes ?? [])];
   if (result.toolObservationsTruncated && result.status !== "no_changes") {
-    disclosureNotes.push("The bounded tool-event/path evidence limit was reached; additional observations were omitted.");
+    disclosureNotes.push("Some tool fields or file observations could not be retained; see the marked omissions and adapter notes.");
   }
   if (result.reviewEvidenceNotesTruncated) {
     disclosureNotes.push("Earlier method/fallback notices were omitted at the evidence bound.");

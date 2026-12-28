@@ -1,6 +1,6 @@
 import { DEFAULT_EXECUTION_RETRY_POLICY, executorAgentFingerprint, type ReviewGateConfig } from "../../config";
 import { compareFileSnapshots, createPathSnapshot, withoutSnapshotContent, type FileSnapshot, type SnapshotOptions } from "../../capture";
-import { recordObservedToolEventEvidence, isObservablePathAddress, type EvidenceEvent, type EvidenceState } from "../../evidence";
+import { recordObservedToolEventEvidence, recordToolScopeGap, isObservablePathAddress, type EvidenceEvent, type EvidenceState } from "../../evidence";
 import { expandHomePath } from "../../apply-patch/paths";
 import { resolve } from "node:path";
 import { workerMessagesForLaunch } from "../worker-message-context";
@@ -327,7 +327,8 @@ export async function runInplaceTurnLoop(input: {
         return snapshots;
       };
       const observableIdentities = (paths: string[]) => paths.filter(isObservablePathAddress).map(boundaryIdentity);
-      const observationKey = (event: ExecutorToolObservation) => event.observationId ?? event.toolName;
+      const observationKey = (event: ExecutorToolObservation) =>
+        JSON.stringify([event.childAgentId, event.observationId ?? event.toolName]);
       const settleBoundary = async (capture: BoundaryCapture | undefined) => capture
         ? new Map(await Promise.all([...capture].map(async ([identity, snapshot]) => [identity, await snapshot] as const)))
         : undefined;
@@ -412,6 +413,7 @@ export async function runInplaceTurnLoop(input: {
             attention: true,
           }),
           onLiveControl: input.onLiveControl,
+          onToolScopeGap: () => recordToolScopeGap(input.evidence, input.adapter.kind),
           onToolObservation: (event) => {
             const { event: observation, observedPaths, incompleteTargets } = recordObservedToolEventEvidence({
               state: input.evidence,
@@ -422,9 +424,11 @@ export async function runInplaceTurnLoop(input: {
               extensionTool: event.extensionTool,
               toolName: event.toolName,
               observationId: event.observationId,
+              childAgentId: event.childAgentId,
               toolInput: event.toolInput,
               result: event.result,
               isError: event.isError,
+              identityOnly: event.identityOnly,
             });
             // Classify every observation, including ones a full bounded ledger
             // no longer retains, from the recorder's canonical projection. One
@@ -444,7 +448,11 @@ export async function runInplaceTurnLoop(input: {
             // boundary (or at settlement when the result never arrives).
             const key = observationKey(event);
             if (event.stage === "start") {
-              const pre = boundaryObservations(incompleteTargets ? [] : observableIdentities(observedPaths));
+              // A buffered start or an independently running native child's
+              // notification can arrive after the edit. The child does not
+              // wait for this process to finish taking its prestate.
+              const canCaptureBefore = !incompleteTargets && !event.delayed && event.childAgentId === undefined;
+              const pre = boundaryObservations(canCaptureBefore ? observableIdentities(observedPaths) : []);
               const starts = observationStarts.get(key) ?? [];
               starts.push({ event: observation, paths: observedPaths, reviewable, pre });
               observationStarts.set(key, starts);

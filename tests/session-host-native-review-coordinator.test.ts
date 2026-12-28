@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { Readable } from "node:stream";
 import test, { afterEach, type TestContext } from "node:test";
+import { readReviewerEvidence } from "./reviewer-evidence";
 import WebSocket from "ws";
 
 import * as reviewBundle from "../src/bundle";
@@ -36,7 +37,6 @@ import {
   createEvidenceState,
   EVIDENCE_TEXT_TRUNCATION_MARKER,
   MAX_OBSERVED_CONTENT_CHARS,
-  MAX_OBSERVED_TOOL_EVENTS,
   projectObservedToolEvidence,
   recordToolResultEvidence,
   type EvidenceBundle,
@@ -62,8 +62,10 @@ import {
   type NativeReviewVerdict,
   sanitizeNativeReviewProviderInput,
 } from "../src/session-host/native-review-hook-protocol";
+import { applyNativeReviewIntakeDeltas, MAX_UNCLAIMED_TOOL_IDS } from "../src/session-host/native-review-observations";
 import { ReviewEvidenceCaptureFailure, TOOL_ONLY_HISTORY_NOTICE } from "../src/review-evidence";
 import { formatSessionPeerMessage, isSessionPeerEnvelope, sessionPeerHostId, type SessionPeerEnvelope } from "../src/session-host/session-peer";
+import { createNativeSessionPeerTarget } from "../src/session-host/native-session-peer";
 import { NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS } from "../src/session-host/native-review-hook-launch-prep";
 import { NATIVE_REVIEW_HOOK_RELAY_DEADLINE_MS } from "../src/session-host/native-review-hook-relay";
 import { runNativeReviewHookRelay } from "../src/session-host/native-review-hook-relay";
@@ -640,7 +642,7 @@ async function observationBundle(verdict: NativeReviewVerdict, pass = "0001") {
   assert.equal(verdict.action, "block", verdict.userMessage);
   const root = bundleDirOf(verdict.reason!);
   const invocation = join(root, "reviews", pass);
-  const evidence = JSON.parse(await readText(join(invocation, "evidence.json"))) as EvidenceBundle;
+  const evidence = readReviewerEvidence(invocation);
   return { root, invocation, evidence };
 }
 
@@ -967,7 +969,7 @@ test("#316: a route without structured capture never supplies a same-pass observ
   }
 });
 
-test("#961: at the event limit, captured payload evicts staged identity-only edges and never the reverse", async () => {
+test("#1260: identity-only edges and captured payload are both retained past 200 events", async () => {
   const harness = await createHarness({ backend: "claude", git: false });
   const { coordinator } = harness;
   const id = "identity-budget";
@@ -980,26 +982,22 @@ test("#961: at the event limit, captured payload evicts staged identity-only edg
   try {
     await harness.setMode("needs_changes");
     assert.deepEqual(await send(ups(id)), { action: "allow" });
-    // One identity-only result each; one id short of the per-interval id limit.
-    for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS - 1; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
+    for (let index = 0; index < 240; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
     coordinator.noteToolObservation(observation(id, "root", "payload", "payload"));
     coordinator.noteToolActivity(id, { toolName: "Write" });
     coordinator.noteToolObservation(named("toolu_late"));
     await writeFile(join(harness.workspace, "index.ts"), "after\n");
     const { evidence } = await observationBundle(await send(stop(id)));
-    assert.equal(evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
-    assert.deepEqual(evidence.events.slice(-2).map((event) => event.summary), ["payload call", "payload result"]);
-    assert.equal(evidence.events.filter((event) => event.observationId === "toolu_late").length, 0);
-    assert.deepEqual(evidence.events.filter((event) => ["toolu_n0", "toolu_n1"].includes(event.observationId ?? "")).map((event) => event.observationId),
-      ["toolu_n1"], "the oldest identity yields first");
-    const notes = evidence.toolObservabilityNotes.join("\n");
-    assert.match(notes, /uncaptured tool call identities were omitted to retain captured tool payloads/);
+    assert.deepEqual(evidence.events.map((event) => event.observationId ?? event.summary),
+      [...Array.from({ length: 240 }, (_, index) => `toolu_n${index}`), "payload call", "payload result", "toolu_late"]);
+    assert.equal(evidence.toolObservationsTruncated, false);
+    assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /were omitted/);
   } finally {
     await harness.dispose();
   }
 });
 
-test("#961: a correction's captured payload evicts identities an earlier exchange retained, not that exchange's payload", async () => {
+test("#1260: a correction keeps every identity and payload an earlier exchange retained", async () => {
   const harness = await createHarness({ backend: "claude", git: false });
   const { coordinator } = harness;
   const id = "two-pass-budget";
@@ -1014,27 +1012,20 @@ test("#961: a correction's captured payload evicts identities an earlier exchang
     assert.deepEqual(await send(ups(id)), { action: "allow" });
     coordinator.noteToolObservation(observation(id, "root", "toolu_original", "original"));
     coordinator.noteToolActivity(id, { toolName: "Write" });
-    for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS - 2; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
+    for (let index = 0; index < 240; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
     await writeFile(join(harness.workspace, "index.ts"), "first\n");
     const first = await observationBundle(await send(stop(id)));
-    assert.equal(first.evidence.events.length, MAX_OBSERVED_TOOL_EVENTS, "the first pass fills the shared limit");
+    assert.equal(first.evidence.events.length, 242);
 
     coordinator.noteToolObservation(observation(id, "root", "toolu_correction", "correction"));
     coordinator.noteToolActivity(id, { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "corrected\n");
     const second = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
-    const summaries = second.evidence.events.map((event) => event.summary);
-    for (const summary of ["original call", "original result", "correction call", "correction result"]) {
-      assert.ok(summaries.includes(summary), `${summary} is retained`);
-    }
-    assert.equal(second.evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
-    assert.deepEqual(second.evidence.events.filter((event) => ["toolu_n0", "toolu_n1", "toolu_n2"].includes(event.observationId ?? ""))
-      .map((event) => event.observationId), ["toolu_n2"], "the earlier exchange's oldest identities yield");
-    assert.match(second.evidence.toolObservabilityNotes.join("\n"), /uncaptured tool call identities were omitted to retain captured tool payloads/);
-    assert.doesNotMatch(second.evidence.toolObservabilityNotes.join("\n"), /Earlier exchange observations were omitted/);
-    // The first pass's completed bundle is immutable.
-    const reread = JSON.parse(await readText(join(first.invocation, "evidence.json"))) as EvidenceBundle;
-    assert.equal(reread.events.filter((event) => event.observationId === "toolu_n0").length, 1);
+    assert.deepEqual(second.evidence.events.slice(0, 242), first.evidence.events);
+    assert.deepEqual(second.evidence.events.slice(242).map((event) => [event.exchangeSequence, event.summary]),
+      [[2, "correction call"], [2, "correction result"]]);
+    assert.equal(second.evidence.toolObservationsTruncated, false);
+    assert.doesNotMatch(second.evidence.toolObservabilityNotes.join("\n"), /were omitted/);
   } finally {
     await harness.dispose();
   }
@@ -1071,41 +1062,56 @@ test("#961: a first-seen identity-only result after a Stop block is not attribut
   }
 });
 
-test("#772 phase 2: a full live tool ledger admits a new correction pair without replay or rewriting prior artifacts", async () => {
+test("#1260: a long session's early failure and later passing correction are both retained across passes", async () => {
   const harness = await createHarness({ backend: "claude", git: false });
   const { coordinator } = harness;
   const id = "full-tools-ledger";
   const send = (request: NativeReviewRequest) =>
     coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
+  const check = (toolId: string, isError: boolean): NativeReviewToolObservation => {
+    const { call, result, ...rest } = observation(id, "root", toolId, toolId);
+    return { ...rest, call: call!, result: { ...result!, isError } };
+  };
   try {
     harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
     await harness.setMode("needs_changes");
     await send(ups(id));
-    for (let i = 0; i < MAX_OBSERVED_TOOL_EVENTS / 2; i++) {
-      coordinator.noteToolObservation(observation(id, "root", `original-${i}`, `original-${i}`));
-    }
+    coordinator.noteToolObservation(check("failed-check", true));
+    for (let i = 1; i < 122; i++) coordinator.noteToolObservation(observation(id, "root", `original-${i}`, `original-${i}`));
     coordinator.noteToolActivity(id, { toolName: "Write" });
-    const blocked = await send(stop(id));
-    assert.match(blocked.userMessage ?? "", /changes requested/);
-    const first = await observationBundle(blocked);
+    const first = await observationBundle(await send(stop(id)));
     const originPath = join(first.root, "exchanges", "0001", "tool-events.json");
     const origin = await readText(originPath);
-    assert.equal(first.evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
+    assert.equal(first.evidence.events.length, 244);
 
-    await harness.setMode("pass");
-    coordinator.noteToolObservation(observation(id, "root", "original-0", "old replay"));
-    coordinator.noteToolObservation(observation(id, "root", "new-pair", "correction"));
+    // The second pass alone also exceeds the old limit.
+    coordinator.noteToolObservation(observation(id, "root", "original-1", "old replay"));
+    for (let i = 0; i < 122; i++) coordinator.noteToolObservation(observation(id, "root", `second-${i}`, `second-${i}`));
     coordinator.noteToolActivity(id, { toolName: "Write" });
     const second = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
-    await assertToolMethodBundle(second.invocation, "tool-only");
-    assert.equal(second.evidence.toolObservationsTruncated, true);
-    assert.match(second.evidence.toolObservabilityNotes.join("\n"), /Earlier exchange observations were omitted/);
-    assert.deepEqual(second.evidence.events.map(({ sequence, exchangeSequence, summary }) => [sequence, exchangeSequence, summary]), [
-      [MAX_OBSERVED_TOOL_EVENTS + 1, 2, "correction call"], [MAX_OBSERVED_TOOL_EVENTS + 2, 2, "correction result"],
+    assert.equal(second.evidence.events.length, 488);
+
+    await harness.setMode("pass");
+    coordinator.noteToolObservation(observation(id, "root", "second-0", "old replay"));
+    coordinator.noteToolObservation(observation(id, "root", "correction", "correction"));
+    coordinator.noteToolObservation(check("passed-check", false));
+    coordinator.noteToolActivity(id, { toolName: "Write" });
+    const third = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0003");
+    await assertToolMethodBundle(third.invocation, "tool-only");
+    const { events } = third.evidence;
+    assert.deepEqual(events.slice(0, 488), second.evidence.events);
+    assert.deepEqual(events.slice(488).map(({ exchangeSequence, summary }) => [exchangeSequence, summary]), [
+      [3, "correction call"], [3, "correction result"], [3, "passed-check call"], [3, "passed-check result"],
     ]);
+    assert.deepEqual(events.map(({ sequence }) => sequence),
+      Array.from({ length: 492 }, (_, index) => index + 1), "no operation is lost or attributed twice");
+    assert.deepEqual([events[1], events.at(-1)].map((event) => [event?.summary, event?.isError]),
+      [["failed-check result", true], ["passed-check result", false]]);
+    assert.equal(third.evidence.toolObservationsTruncated, false);
+    assert.doesNotMatch(third.evidence.toolObservabilityNotes.join("\n"), /were omitted/);
     assert.equal(await readText(originPath), origin);
-    assert.deepEqual(JSON.parse(await readText(join(first.invocation, "evidence.json"))), first.evidence);
-    assert.equal(await harness.calls(), 2);
+    assert.deepEqual(readReviewerEvidence(first.invocation), first.evidence);
+    assert.equal(await harness.calls(), 3);
   } finally {
     await harness.dispose();
   }
@@ -1568,7 +1574,7 @@ for (const backend of ["claude", "codex"] as const) {
       const third = await observationBundle(later, "0003");
       await assertToolMethodBundle(third.invocation, "tool-only-fallback");
       // A correction bundle shows the first and latest exchanges; the one between keeps its own record.
-      assert.deepEqual(eventCalls(third.evidence), ["initial call", "after fallback call"]);
+      assert.deepEqual(eventCalls(third.evidence), ["initial call", "before change call", "after fallback call"]);
       assert.match(await readText(join(third.root, "exchanges", "0002", "tool-events.json")), /before change result/);
       assert.equal(occurrences([fallback.userMessage, prompted.userMessage, later.userMessage], METHOD_RESET), 0);
       assert.deepEqual(await saveEvidenceSettings(harness), []);
@@ -1899,6 +1905,124 @@ for (const backend of ["claude", "codex"] as const) {
       }
     });
   }
+}
+
+// ---------------------------------------------------------------------------
+// #1260: a positively attributed native child belongs to the hosted parent's
+// review unless that child has its own independent review.
+// ---------------------------------------------------------------------------
+
+for (const backend of ["claude", "codex"] as const) for (const method of ["Tools only", "Tools + workspace changes"] as const) {
+  test(`#1260 hosted native child ${backend} ${method}: child-only writes earn the parent review before and after a pass`, async () => {
+    const harness = await createHarness({ backend, git: false });
+    const id = "hosted-child-review";
+    const childAgentId = "native-child";
+    if (method === "Tools only") {
+      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+    }
+    const send = (request: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+    const noteChild = (observed: NativeReviewToolObservation): void => {
+      // The root-only activity lane does not report a child's edit.
+      harness.coordinator.noteToolObservation({ ...observed, childAgentId });
+    };
+    const read = (toolId: string): NativeReviewToolObservation => backend === "claude"
+      ? claudeTool(id, toolId, "Read", { file_path: "index.ts" },
+        { type: "text", file: { filePath: "index.ts", content: "before\n" } })
+      : {
+          sessionId: id, turnId: "root", toolId,
+          call: passEdge("codex-tui", "web_search", toolId, "start", { query: "index.ts" }),
+          result: passEdge("codex-tui", "web_search", toolId, "end", { action: "read" }),
+        };
+    const launch = (toolId: string): NativeReviewToolObservation => backend === "claude"
+      ? claudeTool(id, toolId, "Task", { description: "inspect", prompt: "read only", subagent_type: "Explore" },
+        { status: "async_launched", agentId: "launched-child" })
+      : {
+          sessionId: id, turnId: "root", toolId,
+          call: passEdge("codex-tui", "spawnAgent", toolId, "start", { prompt: "read only" }),
+          result: passEdge("codex-tui", "spawnAgent", toolId, "end", { status: "completed" }),
+        };
+    const assertChildWriteEvidence = (bundle: { readonly evidence: ReturnType<typeof readReviewerEvidence> }, toolId: string, exchange: number): void => {
+      const toolName = backend === "claude" ? "Write" : "write";
+      const events = bundle.evidence.events.filter(event => event.exchangeSequence === exchange);
+      assert.deepEqual(events.map(event => [event.phase, event.toolName, event.observationId, event.childAgentId]), [
+        ["tool_call", toolName, toolId, childAgentId],
+        ["tool_result", toolName, toolId, childAgentId],
+      ], "the reviewer receives the child's call and result, not a root relabel");
+      assert.ok(bundle.evidence.markdown.includes(`child=${childAgentId}`),
+        "the reviewer-facing evidence digest retains the child identity");
+    };
+    try {
+      assert.equal((await send(ups(id))).action, "allow");
+      noteChild(hostedWrite(backend, id, "child-initial"));
+      const firstVerdict = await send(stop(id));
+      const first = await observationBundle(firstVerdict, "0001");
+      assert.match(firstVerdict.userMessage ?? "", /passed/);
+      assertChildWriteEvidence(first, "child-initial", 1);
+      assert.equal(await harness.calls(), 1);
+
+      await harness.setMode("needs_changes");
+      noteChild(hostedWrite(backend, id, "child-after-pass"));
+      const secondVerdict = await send({ ...stop(id, "Confirmed the child edit."), stopHookActive: true });
+      const second = await observationBundle(secondVerdict, "0002");
+      assert.match(secondVerdict.userMessage ?? "", /changes requested/);
+      assertChildWriteEvidence(second, "child-after-pass", 2);
+      assert.equal(await harness.calls(), 2, "a new child edit after the pass earns exactly one more review");
+
+      // No new prompt or root activity: the child alone addresses the feedback.
+      await harness.setMode("pass");
+      noteChild(hostedWrite(backend, id, "child-correction"));
+      const corrected = await send({ ...stop(id, "The child corrected the edit."), stopHookActive: true });
+      assertChildWriteEvidence(await observationBundle(corrected, "0003"), "child-correction", 3);
+      assert.match(corrected.userMessage ?? "", /passed/);
+      assert.equal(await harness.calls(), 3, "the child-only correction earns exactly one more review");
+
+      // Reads and launching another child are activity, not a recognized write.
+      // Unattributed workspace drift must not rearm the pass either.
+      const rootRead = read("root-read");
+      harness.coordinator.noteToolObservation(rootRead);
+      harness.coordinator.noteToolActivity(id, { toolName: rootRead.call?.toolName ?? "Read" });
+      const rootLaunch = launch("root-launch");
+      harness.coordinator.noteToolObservation(rootLaunch);
+      harness.coordinator.noteToolActivity(id, { toolName: rootLaunch.call?.toolName ?? "Task" });
+      await writeFile(join(harness.workspace, "index.ts"), "unrelated workspace drift\n");
+      const quiet = await send({ ...stop(id, "Read and launched a follow-up; no edit."), stopHookActive: true });
+      assert.equal(quiet.action, "allow");
+      if (method === "Tools only") assert.deepEqual(quiet, { action: "allow" });
+      else assert.match(quiet.userMessage ?? "", /Unattributed changes/, "the drift remains disclosed but unreviewed");
+      assert.equal(await harness.calls(), 3, "read/launch and unrelated drift do not rearm a pass");
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1260 hosted native child ${backend} Tools only: correction writes show progress but still reach the cap`, async () => {
+    const harness = await createHarness({ backend, git: false });
+    const id = "child-correction-progress";
+    const send = (request: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+    try {
+      harness.config = { ...harness.config, maxCorrectionCycles: 2,
+        review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+      await harness.setMode("needs_changes");
+      await send(ups(id));
+      // Identical feedback and no snapshot delta: only the child's new write
+      // distinguishes each correction from a turn with no new evidence.
+      for (const attempt of [1, 2, 3]) {
+        harness.coordinator.noteToolObservation({ ...hostedWrite(backend, id, `write-${attempt}`), childAgentId: "child" });
+        const verdict = await send({ ...stop(id), stopHookActive: attempt > 1 });
+        assert.equal(await harness.calls(), attempt);
+        assert.equal(verdict.action, "block");
+        assert.doesNotMatch(verdict.userMessage ?? "", /no new correction evidence/);
+        if (attempt < 3) assert.match(verdict.reason ?? "", /Action: Review found blocking issues/);
+        else assert.match(verdict.userMessage ?? "", /automatic correction cap reached/);
+      }
+    } finally {
+      await harness.dispose();
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2503,7 +2627,7 @@ for (const backend of ["claude", "codex"] as const) {
       assert.deepEqual(secondExchange, second.evidence.events.slice(3));
       assert.ok(secondExchange.every((event) => event.exchangeSequence === 2));
       assert.match(second.evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
-      assert.deepEqual(JSON.parse(await readText(join(invocation, "evidence.json"))), evidence, "earlier invocation stays immutable");
+      assert.deepEqual(readReviewerEvidence(invocation), evidence, "earlier invocation stays immutable");
     } finally {
       await harness.dispose();
     }
@@ -2594,8 +2718,8 @@ test("#772: bounded canonical projection retains Pi's failed-result summary and 
     const pi = createEvidenceState();
     recordToolResultEvidence({ ...failed, state: pi });
     assert.equal(result.event.summary, `error: ${"x".repeat(1000)}${marker}`);
-    assert.equal(result.event.detail, `${"x".repeat(50_000)}${marker}`);
-    assert.equal(call.event.detail, `${"c".repeat(MAX_OBSERVED_CONTENT_CHARS)}${marker}`);
+    assert.match(result.event.detail!, /^x+\n\[\.\.\. truncated: characters \d+-\d+ of 50001 omitted \.\.\.\]\nx+$/);
+    assert.match(call.event.detail!, /^c+\n\[\.\.\. truncated: characters \d+-\d+ of 20001 omitted \.\.\.\]\nc+$/);
     coordinator.noteToolObservation({ sessionId: session, turnId: turn, toolId: "oversized",
       call: { ...call.event, summary: "oversized call", detail: `${"d".repeat(MAX_OBSERVED_CONTENT_CHARS + 1)}${marker}` } });
     coordinator.noteToolObservation({ sessionId: session, turnId: turn, toolId: "projected",
@@ -2603,10 +2727,9 @@ test("#772: bounded canonical projection retains Pi's failed-result summary and 
     await writeFile(join(harness.workspace, "index.ts"), "independently qualified edit\n");
     coordinator.noteToolActivity(session, { toolName: "Bash" });
     const { evidence } = await observationBundle(await send(stop(session)));
-    assert.deepEqual(evidence.events, [
-      { ...call.event, sequence: 1, exchangeSequence: 1 },
-      { ...result.event, sequence: 2, exchangeSequence: 1 },
-    ]);
+    assert.equal(evidence.events.length, 2);
+    assert.partialDeepStrictEqual(evidence.events[0], { ...call.event, sequence: 1, exchangeSequence: 1 });
+    assert.partialDeepStrictEqual(evidence.events[1], { ...result.event, sequence: 2, exchangeSequence: 1, outcome: "failure" });
     assert.equal(evidence.events[1]?.summary, pi.events[0]?.summary);
     assert.equal(evidence.events[1]?.detail, pi.events[0]?.detail);
     assert.match(evidence.toolObservabilityNotes.join("\n"), /incomplete.*call or result/);
@@ -2646,12 +2769,14 @@ test("#772: early replay ledger overflow withholds new-turn observations but not
   const send = (event: NativeReviewRequest, promptId: string) => coordinator.onReviewRequest({ ...event, promptId }, newAbortSignal().signal);
   try {
     await send(ups(session), "turn-a");
-    for (let i = 0; i < MAX_OBSERVED_TOOL_EVENTS; i++) {
+    for (let i = 0; i < MAX_UNCLAIMED_TOOL_IDS; i++) {
       coordinator.noteToolObservation(observation(session, "other-unclaimed-turn", `tool-${i}`, "early tool"));
     }
     const overflow = observation(session, "turn-b", "overflow", "untracked early tool");
     coordinator.noteToolObservation(overflow);
-    assert.deepEqual(await send(ups(session), "turn-b"), { action: "allow" });
+    const opening = send(ups(session), "turn-b");
+    coordinator.notePeerMessage(session, "confirmed during overflow", () => true);
+    assert.deepEqual(await opening, { action: "allow" });
     coordinator.noteToolObservation(overflow);
     coordinator.noteToolObservation(observation(session, "turn-b", "new", "new tool"));
     await writeFile(join(harness.workspace, "index.ts"), "independently qualified edit\n");
@@ -2660,6 +2785,7 @@ test("#772: early replay ledger overflow withholds new-turn observations but not
     assert.deepEqual(evidence.events, []);
     assert.equal(evidence.toolObservationRevision, 0);
     assert.match(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
+    assert.match(evidence.toolObservabilityNotes.join("\n"), /confirmed peer report/i);
     assert.equal(await harness.calls(), 1);
   } finally {
     await harness.dispose();
@@ -2725,7 +2851,7 @@ for (const loss of ["late observation", "payload-free gap"] as const) {
       assert.deepEqual(second.evidence.events.map((event) => event.summary),
         ["first edit call", "first edit result", "second edit call", "second edit result"]);
       assert.match(second.evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
-      assert.deepEqual(JSON.parse(await readText(join(first.invocation, "evidence.json"))), first.evidence);
+      assert.deepEqual(readReviewerEvidence(first.invocation), first.evidence);
     } finally {
       await harness.dispose();
     }
@@ -2784,7 +2910,7 @@ test("#772: late loss reaches a matching retry after the cancelled reviewer cons
     await waitFor(async () => await harness.calls() === 1);
     assert.ok(firstEvidencePath);
     const firstEvidenceText = await readText(firstEvidencePath);
-    const firstEvidence = JSON.parse(firstEvidenceText) as EvidenceBundle;
+    const firstEvidence = readReviewerEvidence(dirname(firstEvidencePath));
     assert.deepEqual(firstEvidence.toolObservabilityNotes, []);
     coordinator.noteToolObservationGap(session, turn);
     assert.equal(await readText(firstEvidencePath), firstEvidenceText, "the in-flight bundle did not change");
@@ -2825,7 +2951,7 @@ test("#772: an exact gap note does not follow a fresh turn in the same retained 
     assert.deepEqual(second.evidence.events.filter((event) => event.exchangeSequence === 2).map((event) => event.summary),
       ["fresh call", "fresh result"]);
     assert.doesNotMatch(second.evidence.toolObservabilityNotes.join("\n"), incomplete);
-    assert.deepEqual(JSON.parse(await readText(join(first.invocation, "evidence.json"))), first.evidence);
+    assert.deepEqual(readReviewerEvidence(first.invocation), first.evidence);
   } finally {
     await harness.dispose();
   }
@@ -2891,7 +3017,7 @@ test("#772: a mismatched held Stop cannot promote or reopen an interval", async 
   }
 });
 
-test("#772: bounded observations disclose overflow and malformed/partial fragments", async () => {
+test("#1260: a malformed fragment is disclosed and costs no other observation past 200 events", async () => {
   const harness = await createHarness();
   const session = "session-bounded";
   const send = (event: NativeReviewRequest) => harness.coordinator.onReviewRequest({ ...event, promptId: "prompt" }, newAbortSignal().signal);
@@ -2899,15 +3025,15 @@ test("#772: bounded observations disclose overflow and malformed/partial fragmen
     await send(ups(session));
     const malformed = observation(session, "prompt", "first", "partial");
     harness.coordinator.noteToolObservation({ ...malformed, incomplete: true, call: { ...malformed.call!, detail: "x".repeat(50_001) } });
-    for (let i = 0; i < MAX_OBSERVED_TOOL_EVENTS; i++) {
+    for (let i = 0; i < 125; i++) {
       harness.coordinator.noteToolObservation(observation(session, "prompt", `item-${i}`, `item ${i}`));
     }
     await writeFile(join(harness.workspace, "index.ts"), "reviewable change\n");
     harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const { evidence } = await observationBundle(await send(stop(session)));
-    assert.equal(evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
-    assert.equal(evidence.events[0]?.summary, "partial result");
-    assert.match(evidence.toolObservabilityNotes.join("\n"), /observation limit was reached/);
+    assert.deepEqual(evidence.events.map((event) => event.summary), ["partial result",
+      ...Array.from({ length: 125 }, (_, index) => [`item ${index} call`, `item ${index} result`]).flat()]);
+    assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /observation limit was reached/);
     assert.match(evidence.toolObservabilityNotes.join("\n"), /incomplete.*call or result/);
   } finally {
     await harness.dispose();
@@ -3049,7 +3175,7 @@ test("#772: a cancelled Stop before its slot preserves sealed evidence across a 
   }
 });
 
-test("#961: after a cancelled Stop, a fresh prompt's payload evicts identities from the sealed intake, not its pairs", async () => {
+test("#1260: after a cancelled Stop, a fresh prompt adds to a sealed intake past 200 events", async () => {
   const harness = await createHarness();
   const session = "session-sealed-identity-budget";
   const send = (event: NativeReviewRequest, promptId: string, signal = newAbortSignal().signal) =>
@@ -3061,26 +3187,23 @@ test("#961: after a cancelled Stop, a fresh prompt's payload evicts identities f
   try {
     await send(ups(session), "original");
     harness.coordinator.noteToolObservation(observation(session, "original", "tool", "original sealed"));
-    for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS - 2; index += 1) harness.coordinator.noteToolObservation(named(`toolu_n${index}`));
+    for (let index = 0; index < 240; index += 1) harness.coordinator.noteToolObservation(named(`toolu_n${index}`));
     await writeFile(join(harness.workspace, "index.ts"), "still pending\n");
     harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const cancel = newAbortSignal();
     const stopping = send(stop(session), "original", cancel.signal);
-    cancel.abort(); // The matching cut sealed the full ledger, but its chained handler did not run.
+    cancel.abort(); // The matching cut sealed the whole batch, but its chained handler did not run.
     const arming = send(ups(session, "follow-up in the same window"), "fresh");
     assert.deepEqual(await stopping, { action: "allow" });
     assertOwedDisconnect(await arming, "review");
 
     harness.coordinator.noteToolObservation(observation(session, "fresh", "tool", "fresh prompt"));
     const { evidence } = await observationBundle(await send(stop(session), "fresh"));
-    assert.equal(evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
-    const summaries = evidence.events.map((event) => event.summary);
-    for (const summary of ["original sealed call", "original sealed result", "fresh prompt call", "fresh prompt result"]) {
-      assert.ok(summaries.includes(summary), `${summary} is retained`);
-    }
-    assert.deepEqual(evidence.events.filter((event) => ["toolu_n0", "toolu_n1", "toolu_n2"].includes(event.observationId ?? ""))
-      .map((event) => event.observationId), ["toolu_n2"], "the two oldest sealed identities yield");
-    assert.match(evidence.toolObservabilityNotes.join("\n"), /uncaptured tool call identities were omitted to retain captured tool payloads/);
+    assert.deepEqual(evidence.events.map((event) => event.summary.startsWith("[payload") ? event.observationId : event.summary), [
+      "original sealed call", "original sealed result", ...Array.from({ length: 240 }, (_, index) => `toolu_n${index}`),
+      "fresh prompt call", "fresh prompt result",
+    ]);
+    assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /limit was reached|identities were omitted/);
   } finally {
     await harness.dispose();
   }
@@ -3296,7 +3419,7 @@ async function assertInitialFallbackPass(harness: Harness, verdict: NativeReview
   assert.match(verdict.userMessage ?? "", /NOT certification of an exact workspace snapshot/);
   const pass = join(bundleDirOf(verdict.reason!), "reviews", "0001");
   assert.match(await readText(join(pass, "request.md")), /Tools only \(snapshot-failure fallback\)/);
-  const evidence = await readText(join(pass, "evidence.json"));
+  const evidence = JSON.stringify(readReviewerEvidence(pass));
   assert.match(evidence, /I changed index\.ts\./);
   assert.match(evidence, /recognized write call/, "the observed write that made the turn eligible");
 }
@@ -4308,6 +4431,77 @@ test("a prompt into a capped window resumes automatic correction with a fresh bu
   }
 });
 
+for (const backend of ["claude", "codex"] as const) for (const primaryToolOnly of [true, false]) {
+  test(`#1260 ${backend}: confirmed SessionSend receipts are peer reports, not user guidance or local activity (Tools only: ${primaryToolOnly})`, async () => {
+    const harness = await createHarness({ backend, git: false });
+    // The quiet confirmation closes a Tools-only window. Inspect its index
+    // after close without changing the product's normal retention policy.
+    harness.config = { ...harness.config, retainBundles: "always", review: { ...harness.config.review!, evidence: { primaryToolOnly } } };
+    const id = "receiving-session";
+    const send = (request: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+    const envelope: SessionPeerEnvelope = {
+      from: { hostId: sessionPeerHostId("windows"), sessionId: "s_" + "a".repeat(43), sessionName: "Windows validation",
+        hostName: "builder", harness: "pi", model: null, workspace: "/work", activity: "idle", available: true },
+      to: { hostId: sessionPeerHostId("target"), sessionId: "s_" + "b".repeat(43) },
+      messageId: "11111111-1111-4111-8111-111111111111",
+      message: "Ready for Windows testing",
+    };
+    let result: "accepted" | "claude_inbox_delivered" | "unknown" = "unknown";
+    let current = true;
+    const target = createNativeSessionPeerTarget({ conversationId: id, harness: backend, current: () => current,
+      humanInput: () => "none", readSender: () => ({ conversationId: id, isCurrent: () => true, deliver: async () => result }),
+      onDelivered: harness.coordinator.notePeerMessage,
+    })!;
+    let nextId = 0;
+    const receive = (message: string) => target.deliver({ ...envelope, message,
+      messageId: envelope.messageId.slice(0, -1) + ++nextId }, newAbortSignal().signal);
+    try {
+      assert.equal(await receive("uncertain handoff"), "unknown");
+      result = backend === "claude" ? "claude_inbox_delivered" : "accepted";
+      assert.equal(await receive(envelope.message), result);
+      // The provider may echo the first inbox delivery as a prompt. A busy
+      // recipient can receive the next message without any such prompt.
+      await send(ups(id, formatSessionPeerMessage(envelope)));
+      assert.equal(harness.coordinator.activityTracked, false);
+      const adapter = backend === "claude" ? "claude-cli" : "codex-tui";
+      const outgoing = { hostId: envelope.from.hostId, sessionId: envelope.from.sessionId,
+        message: "build 12345 is ready, use it for results\npassword=outgoing-secret" };
+      harness.coordinator.noteToolObservation({ sessionId: id, turnId: "root", toolId: "send",
+        call: passEdge(adapter, "SessionSend", "send", "start", outgoing),
+        result: passEdge(adapter, "SessionSend", "send", "end", { result: "accepted" }),
+      });
+      assert.equal(await receive("build 1234 passes windows validation\npassword=not-for-review\nlog: C:\\tests\\result.txt"), result);
+      harness.coordinator.noteToolObservation(hostedWrite(backend, id, "edit"));
+      const { root, invocation, evidence } = await observationBundle(await send(stop(id)));
+      assert.deepEqual(evidence.events.map(e => e.phase), ["peer_message", "tool_call", "tool_result", "peer_message", "tool_call", "tool_result"]);
+      const [first, call, handoff, reply] = evidence.events;
+      assert.match(first!.detail!, /Ready for Windows testing/);
+      assert.match(call!.detail!, /build 12345 is ready/);
+      assert.match(call!.detail!, /password=\[REDACTED\]/);
+      assert.equal(JSON.parse(call!.detail!).sessionId, envelope.from.sessionId);
+      assert.match(handoff!.detail!, /accepted/);
+      assert.equal(reply!.toolName, "SessionSend");
+      assert.match(reply!.summary, /untrusted report/);
+      assert.match(reply!.detail!, /Windows validation.*builder[\s\S]*build 1234 passes windows validation/);
+      assert.match(reply!.detail!, /password=\[REDACTED\][\s\S]*result\.txt/);
+      assert.equal(JSON.stringify(evidence.events).match(/build 12345 is ready/g)?.length, 1);
+      assert.doesNotMatch(JSON.stringify(evidence), /not-for-review|outgoing-secret|uncertain handoff/);
+      assert.doesNotMatch(await readText(join(invocation, "request.md")), /1234 passes|Ready for Windows testing/);
+      assert.equal(await receive("another peer report"), result);
+      await writeFile(join(harness.workspace, "index.ts"), "unrelated drift\n");
+      assert.equal((await send({ ...stop(id), stopHookActive: true })).action, "allow");
+      assert.equal(await harness.calls(), 1);
+      const quiet = JSON.parse(await readText(join(root, "exchanges", "0002", "tool-events.json")));
+      assert.equal(quiet.length, 1);
+      assert.match(quiet[0].detail, /another peer report/);
+    } finally {
+      current = false;
+      await harness.dispose();
+    }
+  });
+}
+
 test("peer text with Unicode separators arms native review without becoming human guidance", async () => {
   const envelope: SessionPeerEnvelope = {
     from: {
@@ -4974,7 +5168,7 @@ test("a Stop deferred by running background work still records its final assista
       newAbortSignal().signal,
     );
     assert.equal(reviewed.action, "block");
-    const evidence = await readText(join(bundleDirOf(reviewed.reason!), "current", "evidence.md"));
+    const evidence = await readText(join(bundleDirOf(reviewed.reason!), "reviews", "0001", "evidence.md"));
     assert.match(evidence, /DEFERRED TURN SUMMARY: rewrote upload\(\) with a retry\./,
       "the deferred turn's summary reached the reviewer's evidence");
     assert.match(evidence, /REVIEWED TURN SUMMARY: the retry is in place\./);
@@ -5017,7 +5211,7 @@ test("a Stop that answers the no-reviewer notice still records its final assista
       newAbortSignal().signal,
     );
     assert.equal(reviewed.action, "block");
-    const evidence = await readText(join(bundleDirOf(reviewed.reason!), "current", "evidence.md"));
+    const evidence = await readText(join(bundleDirOf(reviewed.reason!), "reviews", "0001", "evidence.md"));
     assert.match(evidence, /NO REVIEWER TURN SUMMARY: changed upload\(\) and its caller\./,
       "the no-reviewer turn's summary reached the reviewer's evidence");
   } finally {
@@ -5209,6 +5403,34 @@ for (const primaryToolOnly of [true, false]) for (const confirmed of [true, fals
     } finally { await h.dispose(); }
   });
 }
+
+test("#1260 Claude: a confirmed queued prompt keeps every buffered operation past 200 events", async () => {
+  const id = "queued-long";
+  const h = await createHarness({ backend: "claude", liveReviewerDelay: true, reviewerDelayMs: 10_000,
+    confirmQueuedReviewPrompt: async () => true });
+  const send = (request: NativeReviewRequest, turn = "P1") => h.coordinator.onReviewRequest(
+    observationCut("claude", request, turn), newAbortSignal().signal, true);
+  try {
+    await send(ups(id, "first request A"));
+    await writeFile(join(h.workspace, "index.ts"), "after A\n");
+    reportWrite(h, id, "P1", "write-A");
+    const held = send(stop(id));
+    await waitFor(async () => await h.calls() === 1, 20_000);
+    const queued = send(ups(id, "second request B"));
+    await held;
+    await queued;
+    await h.setDelay!(0);
+    await writeFile(join(h.workspace, "index.ts"), "after B\n");
+    const names = ["write-A", ...Array.from({ length: 205 }, (_, index) => `write-B${index}`)];
+    for (const name of names.slice(1)) reportWrite(h, id, "P2", name);
+    reportWrite(h, id, "P2", "write-B0");
+    const { evidence } = await observationBundle(await send(stop(id), "P2"), "0002");
+    assert.deepEqual(evidence.events.map((event) => event.summary), names.flatMap((name) => [`${name} call`, `${name} result`]));
+    assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /incomplete|omitted/);
+  } finally {
+    await h.dispose();
+  }
+});
 
 test("#1220 Claude: a third message during successor verification preserves all three writes", async () => {
   const id = "successive-queued";
@@ -9683,7 +9905,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         "T1 ended without its Stop, so its own pair stays owed beside T2's");
       assert.match(evidence.toolObservabilityNotes.join("\n"), /ended without a matching Stop/);
       assert.match(JSON.stringify(evidence.events), /CURRENT-TURN-TOOL/);
-      assert.deepEqual(JSON.parse(await readText(join(bundle, "exchanges", "0001", "tool-events.json"))), evidence.events);
+      assert.partialDeepStrictEqual(evidence.events, JSON.parse(await readText(join(bundle, "exchanges", "0001", "tool-events.json"))));
       assert.deepEqual(evidence.finalAssistantSummaries, ["CURRENT-TURN-SUMMARY"]);
       assert.equal(await readText(join(bundle, "exchanges", "0001", "assistant-summary.md")), "CURRENT-TURN-SUMMARY");
       const request = await readText(join(invocation, "request.md"));
@@ -9782,7 +10004,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       assert.equal(await readText(join(bundle, "exchanges", "0001", "assistant-summary.md")), "SUCCESSOR-ROOT-SUMMARY");
       assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]),
         [[item.id, "tool_call"], [item.id, "tool_result"]]);
-      assert.deepEqual(JSON.parse(await readText(join(bundle, "exchanges", "0001", "tool-events.json"))), evidence.events);
+      assert.partialDeepStrictEqual(evidence.events, JSON.parse(await readText(join(bundle, "exchanges", "0001", "tool-events.json"))));
       assert.match(JSON.stringify(evidence.events), /SUCCESSOR-ROOT-TOOL/);
       assert.equal(await reviewerCount(), callsBefore + 1, "B spent its already-recorded activity exactly once");
 
@@ -9952,7 +10174,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const write = fs.promises.writeFile;
       const mock = t.mock.method(fs.promises, "writeFile", async (...args: Parameters<typeof write>) => {
         const path = String(args[0]);
-        if (path.endsWith(join("reviews", "0002", "evidence.json")) && String(args[1]).includes("REVOKED-BUNDLE-MARKER")) {
+        if (path.endsWith(join("reviews", "0002", "evidence.md")) && String(args[1]).includes("REVOKED-BUNDLE-MARKER")) {
           staged = dirname(dirname(dirname(path)));
           await gate.seam();
         }
@@ -10909,6 +11131,136 @@ for (const backend of ["claude", "codex"] as const) {
     } finally {
       await first?.dispose();
       await second?.dispose();
+    }
+  });
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1260 ${backend}: verified recovery keeps more than 200 reviewed and pending events`, async (t) => {
+    const sessionId = `session-recovery-long-${backend}`;
+    const recovery: RecoveryOptions = {
+      agentDir: await makeRecoveryAgentDir(`long-${backend}`),
+      verified: (id) => id === sessionId,
+    };
+    const reviewed = Array.from({ length: 125 }, (_, index) => `reviewed-${index}`);
+    const pending = Array.from({ length: 125 }, (_, index) => `pending-${index}`);
+    let first: Harness | undefined;
+    let second: Harness | undefined;
+    try {
+      first = await createHarness({ backend, recovery, git: false });
+      first.config = { ...first.config, review: { ...first.config.review!, evidence: { primaryToolOnly: true } } };
+      await first.setMode("needs_changes");
+      const sendFirst = recoverySender(first, backend);
+      await sendFirst(withProvider(backend, ups(sessionId)));
+      // Separate the first few writes so a full snapshot per observation
+      // cannot hide behind coalescing the rest of the burst.
+      const append = SessionStateStore.prototype.saveNativeDelta;
+      let store: SessionStateStore | undefined;
+      const spy = t.mock.method(SessionStateStore.prototype, "saveNativeDelta", function (
+        this: SessionStateStore, ...args: Parameters<typeof append>
+      ) {
+        store = this;
+        return append.apply(this, args);
+      });
+      let previous = "";
+      for (const label of reviewed.slice(0, 4)) {
+        noteRecoveryWrite(first, backend, sessionId, label);
+        assert.ok(store, "the coordinator appends ordinary observations");
+        await store.drain();
+        const journal = await fs.promises.readFile(store.path, "utf8");
+        assert.ok(journal.startsWith(previous));
+        assert.ok(journal.slice(previous.length).includes(label));
+        previous = journal;
+      }
+      spy.mock.restore();
+      for (const label of reviewed.slice(4)) noteRecoveryWrite(first, backend, sessionId, label);
+      const blocked = await sendFirst(withProvider(backend, stop(sessionId)));
+      assert.equal(blocked.action, "block");
+      takeNativeReviewHandoff(blocked)!("handed-off");
+      for (const label of pending) noteRecoveryWrite(first, backend, sessionId, label);
+      const { workspace, agentDir } = first;
+      await first.dispose();
+      first = undefined;
+      await rm(agentDir, { recursive: true, force: true });
+
+      second = await createHarness({ backend, workspace, recovery, git: false });
+      second.config = { ...second.config, review: { ...second.config.review!, evidence: { primaryToolOnly: true } } };
+      await second.setMode("pass");
+      const verdict = await recoverySender(second, backend)({ ...withProvider(backend, stop(sessionId)), stopHookActive: true });
+      const { evidence } = await observationBundle(verdict, "0002");
+      const edges = (labels: readonly string[], exchange: number) => labels.flatMap((label) =>
+        [["tool_call", label, exchange], ["tool_result", label, exchange]]);
+      assert.deepEqual(evidence.events.map(({ phase, observationId, exchangeSequence }) => [phase, observationId, exchangeSequence]),
+        [...edges(reviewed, 1), ...edges(pending, 2)]);
+      assert.deepEqual(evidence.events.map(({ sequence }) => sequence), evidence.events.map((_, index) => index + 1));
+      assert.equal(evidence.toolObservationsTruncated, false);
+    } finally {
+      await first?.dispose();
+      await second?.dispose();
+    }
+  });
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1260 ${backend}: proof-gap intake publishes the complete snapshot before restart`, async (t) => {
+    const sessionId = `proof-gap-${backend}`;
+    const recoveryDir = await makeRecoveryAgentDir(`proof-gap-${backend}`);
+    let verified = true;
+    const recovery: RecoveryOptions = { agentDir: recoveryDir, verified: () => verified };
+    let first: Harness | undefined;
+    try {
+      first = await createHarness({ backend, recovery, git: false });
+      await first.setMode("pass");
+      const send = recoverySender(first, backend);
+      assert.deepEqual(await send(withProvider(backend, ups(sessionId))), { action: "allow" });
+      const sidecars = (await walkFiles(recoveryDir)).filter(path => path.endsWith(".pi-review-gate-state.json"));
+      assert.equal(sidecars.length, 1);
+
+      // Capture the actual full intake passed to the real store. This is the
+      // live snapshot that a restart must reconstruct, not a reviewer result.
+      const originalSave = SessionStateStore.prototype.save;
+      let liveStore: SessionStateStore | undefined;
+      let liveIntake: unknown;
+      t.mock.method(SessionStateStore.prototype, "save", async function (
+        this: SessionStateStore, ...args: Parameters<typeof originalSave>
+      ) {
+        const saved = await originalSave.apply(this, args);
+        const candidate = args[3];
+        if (saved && liveIntake === undefined && candidate !== undefined) {
+          const serialized = JSON.stringify(candidate);
+          if (serialized.includes("proof-gap call") && serialized.includes("proof-gap result")) {
+            liveStore = this;
+            liveIntake = JSON.parse(serialized);
+          }
+        }
+        return saved;
+      });
+
+      const pair = observation(sessionId, "root", "proof-gap", "proof-gap");
+      verified = false;
+      first.coordinator.noteToolObservation({ ...pair, result: undefined });
+      verified = true;
+      first.coordinator.noteToolObservation({ ...pair, call: undefined });
+      first.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
+
+      // No Stop or prompt intervenes: the result must force the complete
+      // current snapshot rather than append a result without its call.
+      await waitFor(() => liveIntake !== undefined);
+      const store = liveStore;
+      assert.ok(store);
+      await store.drain();
+      const workspace = await fs.promises.realpath(first.workspace);
+      const identity = store.identity;
+      const scope = { agentDir: dirname(identity.sessionFile), sessionId };
+      await first.dispose();
+      first = undefined;
+
+      const restored = await new SessionStateStore(identity, undefined, applyNativeReviewIntakeDeltas)
+        .restore(workspace, scope);
+      assert.ok(restored);
+      assert.deepEqual(restored.primaryIntake, liveIntake);
+    } finally {
+      await first?.dispose();
     }
   });
 }

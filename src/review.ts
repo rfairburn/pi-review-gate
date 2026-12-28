@@ -368,7 +368,7 @@ export interface AskReviewerOutput {
  *
  * The review sequence is read before the asynchronous bundle write and advanced
  * only afterwards, so two overlapping Pi reviews of one window can bind the same
- * numbered directory and the same `current`/`REVIEW.md` root and overwrite each
+ * numbered directory and shared `REVIEW.md` and manifest, overwriting each
  * other's patch and metadata. A settlement guard cannot detect that afterwards:
  * the later verdict would still be a snapshot verdict, just built from the other
  * run's files. Ownership is therefore exclusive for the whole run — settlement,
@@ -377,7 +377,7 @@ export interface AskReviewerOutput {
  * the owner exits.
  *
  * A reviewer question shares that bundle: it reads the same window sequence and
- * writes the same `current/`, `REVIEW.md`, and manifest its reviewer is directed
+ * writes the same `REVIEW.md` and `manifest.json` its reviewer is directed
  * to read, while its own answers live in a separate `questions/` directory that
  * protects none of those files. So a Pi question and a transition-enabled review
  * honor one claim: whichever arrives second is refused before it reads the
@@ -824,11 +824,12 @@ async function runReviewSettled(
   // checks below; old exchanges cannot re-arm a pass.
   const outsideOperation = completedExchange?.evidenceEvents.some(event =>
     event.phase === "tool_call" && hasObservedOutsideCandidate(event, input.cwd, settled.evidenceRoot ?? input.cwd)) === true;
+  const exchangeTools = completedExchange?.evidenceEvents ?? input.evidence?.events ?? [];
+  const hasToolEvents = exchangeTools.some(event => event.phase !== "peer_message");
   const retainedObservationNeedsReview = input.evidence?.requiresReview === true
-    && (settled.evidenceMethod === "snapshot" || (completedExchange?.evidenceEvents.length ?? input.evidence.events.length) > 0);
+    && (settled.evidenceMethod === "snapshot" || hasToolEvents);
   const observedToolWork = settled.evidenceMethod !== "snapshot" && (settled.primaryToolChangeGate
-    ? (completedExchange?.evidenceEvents ?? input.evidence?.events ?? []).some(isReviewableToolObservation)
-    : (completedExchange?.evidenceEvents.length ?? input.evidence?.events.length ?? 0) > 0);
+    ? exchangeTools.some(isReviewableToolObservation) : hasToolEvents);
   // Tool activity admits a new snapshot delta, but is not itself a write.
   // Use the current exchange, not the cumulative window, for both facts.
   const primaryScope = (input.evidencePolicy?.scope ?? "primary") === "primary";
@@ -857,7 +858,7 @@ async function runReviewSettled(
       && (interruptedAt === undefined || event.sequence >= interruptedAt))));
   const exchangeToolActive = input.qualifyingToolActivity !== undefined
     ? input.qualifyingToolActivity === true
-    : userToolActivity === true || completedExchange?.discoveryActivity === true || (completedExchange?.evidenceEvents.length ?? 0) > 0;
+    : userToolActivity === true || completedExchange?.discoveryActivity === true || (completedExchange !== undefined && hasToolEvents);
   // Since-verdict activity still governs retries and corrections. A fresh
   // workspace delta needs activity in this exchange, not a previous read.
   const deltaActivity = exchangeDelta && exchangeToolActive && (input.reportedActivity === undefined
@@ -1047,9 +1048,11 @@ async function runReviewSettled(
   const activity = initial
     ? mutationAttempt || deltaActivity
     : callerQualifyingToolActivity
-      // A prompt can interrupt a response before its Stop. Its retained
-      // mutation call still qualifies even if no result or activity note arrived.
-      ? qualifyingToolActivity || (input.nativeToolEvidence?.mutationAttempt === true && !!completedExchange?.userRequests.length)
+      // A scoped write proves activity for a correction or an interrupted
+      // response joined by a prompt. Native child writes have no root activity
+      // note. A pass response still needs its own qualifying write above.
+      ? qualifyingToolActivity || (input.nativeToolEvidence?.mutationAttempt === true
+          && (isCorrectionValidation || !!completedExchange?.userRequests.length))
       : hasNewQualifyingToolCall(input.window) || deltaActivity || correctionActivity;
   if (!retry && input.requireNewToolActivity === true && !capturedPassActivity && !activity) {
     return await completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_new_tool_activity" }, true);
@@ -1152,25 +1155,12 @@ async function runReviewSettled(
         evidenceChanges.map((change) => change.path),
         isCorrectionValidation && completedExchange
           ? {
-              events: input.evidence.observedEventRolling === true
-                // #831: that worker's retained observed-event ledger IS the
-                // bounded recency window — it already holds the newest admitted
-                // observations (a correction's own command and result) together
-                // with the earlier attribution that survived in the same slots,
-                // in chronological order with their provenance, and never
-                // exceeds the shared admission limit. Concatenating a first
-                // exchange with the latest one would exceed that limit, and on
-                // a first correction there is no earlier exchange record to
-                // concatenate at all.
-                ? input.evidence.events
-                // Preserve the task-origin evidence plus the latest correction
-                // exchange. Intermediate cycles remain available on disk, but do
-                // not grow every correction prompt without bound. Use the
-                // prospective exchanges, including the projected native record.
-                : focusedCorrectionEvidence(
-                  exchanges?.[0]?.evidenceEvents,
-                  completedExchange.evidenceEvents,
-                ),
+              // The immutable indexes preserve earlier work. The reviewer overview
+              // is scoped to events since the previous pass at publication.
+              // A native boundary can withhold this turn's events from the
+              // eligibility decision. Preserve the already reviewed origin
+              // as display context, without admitting withheld events.
+              events: input.evidence.events.length ? input.evidence.events : exchanges?.[0]?.evidenceEvents,
               finalAssistantSummaries: focusedCorrectionEvidence(
                 exchanges?.[0]?.assistantSummaries,
                 completedExchange.assistantSummaries,
@@ -1192,7 +1182,6 @@ async function runReviewSettled(
       omittedDiffs: patchResult.omitted,
       sideEffectPatchTruncated: sideEffectPatchResult.truncated,
       omittedSideEffectDiffs: sideEffectPatchResult.omitted,
-      changeIdentity: input.changeIdentity,
       snapshotOmissions: settled.snapshotOmissions,
       snapshotOmissionsTruncated: settled.snapshotOmissionsTruncated,
       evidenceMethod: settled.evidenceMethod,
@@ -1626,7 +1615,6 @@ async function runAskReviewerSettled(input: AskReviewerInput, collected: Current
       omittedDiffs: patchResult.omitted,
       sideEffectPatchTruncated: sideEffectPatchResult.truncated,
       omittedSideEffectDiffs: sideEffectPatchResult.omitted,
-      changeIdentity: input.changeIdentity,
       snapshotOmissions,
       snapshotOmissionsTruncated,
       evidenceMethod: collected.evidenceMethod,
@@ -2405,7 +2393,7 @@ async function settleReviewEvidence(
     // work never latches the session — Tools only belongs to the gap, not to
     // every later turn.
     const sessionTransition = fallback && primarySessionLatchDue() && local.noSessionLatch !== true;
-    if (!input.evidence?.events.length) coverageNotice = [coverageNotice, "No structured tool observations were collected for this assessment; supplied summaries and context are claims, not verified actions or evidence of no effects."].filter(Boolean).join(" ");
+    if (!input.evidence?.events.some(event => event.phase !== "peer_message")) coverageNotice = [coverageNotice, "No structured tool observations were collected for this assessment; supplied summaries and context are claims, not verified actions or evidence of no effects."].filter(Boolean).join(" ");
     else if (policy.scope === "primary" && !unansweredMutations(input.evidence.events).next().done) {
       coverageNotice = [coverageNotice, "A mutation attempt has no matching tool result. Its outcome is unknown; do not assume success."].filter(Boolean).join(" ");
     }

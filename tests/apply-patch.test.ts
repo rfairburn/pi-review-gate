@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { APPLY_PATCH_TOOL_NAME, applyPatchToolSchema, registerApplyPatchTool, renderApplyPatchCall, renderApplyPatchResult, renderExpandedApplyPatchResult } from "../src/apply-patch/tool";
-import { collectEvidenceChanges, createEvidenceState, extractCandidatePaths, recordToolCallEvidence, recordToolResultEvidence, shouldRecordToolCallEvidence, shouldRecordToolResultEvidence } from "../src/evidence";
+import { collectEvidenceChanges, createEvidenceState, extractCandidatePaths, recordToolCallEvidence, recordToolResultEvidence } from "../src/evidence";
 import { activate } from "../src/index";
 import { ExecutionToolManager } from "../src/execution/tool";
 import { normalizeConfig } from "../src/config";
@@ -1008,8 +1008,6 @@ test("ApplyPatch call evidence pre-captures envelope path and move destination m
     assert.ok(extracted.paths.every((candidate) => candidate.source.startsWith("ApplyPatch:patch")));
     assert.ok(extracted.riskSignals.includes("apply_patch_mutation"));
 
-    assert.equal(shouldRecordToolCallEvidence("ApplyPatch"), true);
-    assert.equal(shouldRecordToolResultEvidence("ApplyPatch", false), true);
 
     await recordToolCallEvidence({
       state,

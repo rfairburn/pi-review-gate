@@ -89,9 +89,11 @@ test("review state restores only when the same persisted conversation resumes", 
     const targetStore = new SessionStateStore({ sessionId: "conversation-a", sessionFile, cwd: dir });
     const targetState = await targetStore.restore(dir);
     assert.ok(targetState);
-    assert.deepEqual(targetState.state.reviewWindow?.evidence.events.map((event) => event.toolName), ["bash", "grep", "bash"]);
-    assert.match(targetState.state.reviewWindow?.evidence.events[0]?.summary ?? "", /printf evidence/);
-    assert.equal(targetState.state.reviewWindow?.evidence.events[1]?.isError, true);
+    assert.deepEqual(targetState.state.reviewWindow?.evidence.events.map((event) => event.toolName),
+      ["read", "grep", "bash", "read", "grep", "bash"]);
+    assert.match(targetState.state.reviewWindow?.evidence.events[2]?.summary ?? "", /printf evidence/);
+    assert.match(targetState.state.reviewWindow?.evidence.events[3]?.summary ?? "", /contents/);
+    assert.equal(targetState.state.reviewWindow?.evidence.events[4]?.isError, true);
     queueModelDelivery(targetState.state, {
       kind: "review_authorization",
       channel: "follow_up",

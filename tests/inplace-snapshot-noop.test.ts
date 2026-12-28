@@ -4,11 +4,14 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import * as capture from "../src/capture";
+import { CodexExecutorAdapter } from "../src/execution/adapters/codex-cli";
+import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import { normalizeConfig, resolvedExecutorPool } from "../src/config";
-import { MAX_OBSERVED_TOOL_EVENTS, type PersistedEvidenceState } from "../src/evidence";
+import { readReviewerEvidence } from "./reviewer-evidence";
 import { runInplaceLifecycle, type InPlaceLifecycleInput } from "../src/execution/inplace-worker";
 import { buildInPlaceCompletionLines, inPlaceReviewDisposition } from "../src/execution/inplace-task-lifecycle";
-import { OBSERVED_TOOL_EVIDENCE_FILE } from "../src/execution/observed-evidence";
+import { readObservedToolEvidence } from "../src/execution/observed-evidence";
+const MAX_OBSERVED_TOOL_EVENTS = 200; // Former retention boundary, not a production limit.
 import type { ExecutorAdapter, ExecutorLiveControl, ExecutorRequest } from "../src/execution/types";
 
 const script = "#!/bin/sh\nprintf 'retained no-op SCRIPT content'\n";
@@ -78,7 +81,7 @@ async function fixture(t: TestContext, mode: "snapshot" | "tool" | "fallback" = 
     unavailableObservations() { unavailable = true; },
     setAction(next: typeof action) { action = next; },
     async prompts() { return (await readFile(prompts, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string); },
-    async evidence() { return JSON.parse(await readFile(join(artifactDir, OBSERVED_TOOL_EVIDENCE_FILE), "utf8")) as PersistedEvidenceState; },
+    async evidence() { return readObservedToolEvidence(artifactDir); },
   };
 }
 
@@ -207,12 +210,122 @@ for (const mode of ["tool", "fallback"] as const) {
     assert.equal(prompts.length, 1);
     assert.ok(prompts[0]!.includes(script.trim()), "actual SCRIPT content reaches reviewer stdin");
     for (const file of ["evidence.json", "evidence.md"]) {
-      const body = await readFile(join(result.reviewCycles[0]!.reviewOutput.invocationDir!, file), "utf8");
+      const invocation = result.reviewCycles[0]!.reviewOutput.invocationDir!;
+      const body = file === "evidence.json" ? JSON.stringify(readReviewerEvidence(invocation)) : await readFile(join(invocation, file), "utf8");
       assert.ok(body.includes("retained no-op SCRIPT content"));
       assert.ok(!body.includes("independent REPORT writer"));
     }
   });
 }
+
+test("InPlace re-reviews a reused Codex child write across resumed worker turns", async t => {
+  const f = await fixture(t, "tool");
+  const server = join(f.input.artifactDir, "child.cjs");
+  // Each turn gets a new app-server process and adapter. Only the actual
+  // session returned by the preceding run carries the child's launch proof.
+  await mkdir(f.input.artifactDir, { recursive: true });
+  await writeFile(server, `
+    const fs = require("node:fs");
+    const root = "root-thread", child = "known-child";
+    const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
+    require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+      const { id, method, params } = JSON.parse(line);
+      if (!id) return;
+      if (method === "initialize") return send({ id, result: { userAgent: "fixture" } });
+      if (method === "thread/start" || method === "thread/resume") {
+        return send({ id, result: { thread: { id: root } } });
+      }
+      if (method !== "turn/start") throw Error(method);
+      const n = +process.argv[2], turnId = "turn-" + n;
+      const emit = (threadId, item) => send({ method: "item/completed", params: { threadId, turnId, item } });
+      send({ id, result: { turn: { id: turnId } } });
+      if (n === 2) emit("unknown", { type: "fileChange", id: "not-ours", status: "completed",
+        changes: [{ path: "UNRELATED", kind: { type: "add" }, diff: "foreign payload" }] });
+      if (n < 3) {
+        emit(root, { type: "collabAgentToolCall", id: "assignment-" + n, status: "completed",
+          tool: n === 1 ? "spawnAgent" : "resumeAgent", senderThreadId: root, receiverThreadIds: [child] });
+        const owner = n === 1 ? root : child;
+        const edit = { type: "fileChange", id: "edit-" + n,
+          changes: [{ path: "SCRIPT", kind: { type: "update" }, diff: "+version " + n }] };
+        send({ method: "item/started", params: { threadId: owner, turnId, item: { ...edit, status: "inProgress" } } });
+        fs.writeFileSync("SCRIPT", "version " + n);
+        emit(owner, { ...edit, status: "completed" });
+      }
+      emit(root, { type: "agentMessage", text: "turn " + n });
+      send({ method: "turn/completed", params: { threadId: root, turn: { id: turnId, status: "completed" } } });
+    });
+  `);
+  let turns = 0;
+  const result = await runInplaceLifecycle({ ...f.input, adapterFactory: () => new CodexExecutorAdapter({
+    id: "codex", adapter: "codex-cli", command: process.execPath, args: [server, String(++turns)], model: "fixture", timeoutMs: 10_000,
+  }) });
+  assert.equal(result.status, "reviewed", result.error ?? result.status);
+  assert.equal(await readFile(join(f.workspaceRoot, "SCRIPT"), "utf8"), "version 2");
+  assert.equal(result.reviewCycles.length, 2);
+  const second = readReviewerEvidence(result.reviewCycles[1]!.reviewOutput.invocationDir!);
+  const child = second.events.filter(event => event.childAgentId === "known-child");
+  assert.deepEqual(child.map(event => event.phase), ["tool_call", "tool_result"]);
+  assert.match(child[1]!.detail!, /version 2/);
+  assert.match(second.toolObservabilityNotes.join(" "), /could not be attributed/);
+  assert.doesNotMatch(JSON.stringify(second.events), /UNRELATED|foreign payload|not-ours/);
+  assert.equal(turns, 3);
+});
+
+async function delayedClaudeChildWrite(t: TestContext, mode: "tool" | "snapshot") {
+  const f = await fixture(t, mode);
+  const file = join(f.workspaceRoot, "SCRIPT");
+  const content = "changed by foreground child after pass\n";
+  const query = {
+    async initializationResult() {},
+    async enqueue() {},
+    async interrupt() { return { still_queued: [] }; },
+    close() {},
+    async *[Symbol.asyncIterator]() {
+      const session_id = "fixture-session";
+      yield { type: "assistant", session_id, message: { content: [
+        { type: "tool_use", id: "launch", name: "Agent", input: { prompt: "Edit SCRIPT" } },
+      ] } };
+      yield { type: "assistant", session_id, parent_tool_use_id: "launch", message: { content: [
+        { type: "tool_use", id: "edit", name: "Write", input: { file_path: file, content } },
+      ] } };
+      await writeFile(file, content);
+      yield { type: "user", session_id, parent_tool_use_id: "launch", message: { content: [
+        { type: "tool_result", tool_use_id: "edit", content: "written", is_error: false },
+      ] } };
+      yield { type: "user", session_id, tool_use_result: { agentId: "child-1" }, message: { content: [
+        { type: "tool_result", tool_use_id: "launch", content: "finished", is_error: false },
+      ] } };
+      yield { type: "result", subtype: "success", result: "completed", session_id };
+    },
+  };
+  const claude = new ClaudeExecutorAdapter(
+    { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
+    { loadSdk: async () => ({ query: ((input: { prompt: AsyncIterable<unknown> }) => {
+      void input.prompt[Symbol.asyncIterator]().next();
+      return query;
+    }) as never }) },
+  );
+  f.setAction(async (request, turn) => {
+    if (turn === 1) await f.observedWrite(request, script);
+    if (turn === 2) {
+      const result = await claude.run({ cwd: request.cwd, artifactDir: request.artifactDir, prompt: request.prompt,
+        turn, onToolObservation: request.onToolObservation });
+      assert.equal(result.text, "completed");
+    }
+  });
+  const result = await runInplaceLifecycle(f.input);
+  assert.equal(result.status, "reviewed", result.error ?? result.status);
+  assert.equal(await readFile(file, "utf8"), content);
+  assert.equal(result.reviewCycles.length, 2, "a late start cannot establish an unchanged file");
+  assert.equal(f.turns, 3, "one idle confirmation after the second pass");
+  const review = readReviewerEvidence(result.reviewCycles[1]!.reviewOutput.invocationDir!);
+  const child = review.events.filter(event => event.childAgentId === "child-1");
+  assert.deepEqual(child.map(event => event.phase), ["tool_call", "tool_result"]);
+  assert.match(child[0]!.detail!, /changed by foreground child after pass/);
+}
+
+test("InPlace Tools only reviews a delayed foreground Claude child write after a pass", async t => delayedClaudeChildWrite(t, "tool"));
+test("InPlace snapshot reviews a delayed foreground Claude child write after a pass", async t => delayedClaudeChildWrite(t, "snapshot"));
 
 test("new in-root SCRIPT plus unknown overflow advances both review revisions and reaches a second tool review", async (t) => {
   const f = await fixture(t, "tool");
@@ -860,8 +973,8 @@ test("#759 truncated tool capture keeps the cautionary pass-response wording", a
   f.setAction(async (request, turn) => {
     if (turn === 1) {
       await f.observedWrite(request, "reviewed SCRIPT\n");
-      // Fill the bounded ledger before review so the evidence is truncated.
-      for (let i = 0; i <= MAX_OBSERVED_TOOL_EVENTS; i++) await request.onToolObservation?.({ stage: "end", toolName: "read", toolInput: { path: "SCRIPT" }, result: "x" });
+      // An oversized identity cannot be kept as a complete path.
+      await request.onToolObservation?.({ stage: "start", toolName: "read", toolInput: { path: "x".repeat(100_000) } });
     }
   });
   const result = await runInplaceLifecycle(f.input);

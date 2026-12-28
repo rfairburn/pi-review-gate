@@ -274,8 +274,8 @@ review: { activeReviewers: [
     assert.equal(followUps.length, 1);
     assert.match(followUps[0] ?? "", /reviewed accumulated paused work/);
     const bundleDir = extractBundleDir(followUps[0] ?? "", 1);
-    assert.match(await readFile(join(bundleDir, "exchanges", "0001", "tool-events.md"), "utf8"), /paused-tool-one/);
-    assert.match(await readFile(join(bundleDir, "exchanges", "0002", "tool-events.md"), "utf8"), /paused-tool-two/);
+    assert.match(await readFile(join(bundleDir, "exchanges", "0001", "tool-events.json"), "utf8"), /paused-tool-one/);
+    assert.match(await readFile(join(bundleDir, "exchanges", "0002", "tool-events.json"), "utf8"), /paused-tool-two/);
     assert.match(await readFile(join(bundleDir, "exchanges", "0001", "assistant-summary.md"), "utf8"), /first paused change/);
     assert.match(await readFile(join(bundleDir, "exchanges", "0002", "assistant-summary.md"), "utf8"), /second paused change/);
     assert.match(notices.join("\n"), /reviews unpaused/);
@@ -1471,7 +1471,7 @@ externalAgents: {
           "process.stdout.write(JSON.stringify({verdict:'needs_changes',summary:'fix required',findings:[{severity:'blocking',file:'index.ts',line:1,issue:'missing guard',recommendation:'add the guard'}]}));",
           "return;",
           "}",
-          "const ok=input.includes('original-tool-evidence')",
+          "const ok=!input.includes('original-tool-evidence') && fs.readFileSync(process.env.PI_REVIEW_GATE_BUNDLE_DIR+'/exchanges/0001/tool-events.json','utf8').includes('original-tool-evidence')",
           "&& input.includes('fix-tool-evidence')",
           "&& input.includes('first assistant summary')",
           "&& input.includes('second assistant summary')",
@@ -1582,7 +1582,7 @@ externalAgents: {
           "&& bundle===firstBundle",
           "&& fs.readFileSync(bundle+'/exchanges/0002/submitted.patch','utf8').includes('-incorrect')",
           "&& fs.readFileSync(bundle+'/exchanges/0002/submitted.patch','utf8').includes('+original')",
-          "&& fs.readFileSync(bundle+'/exchanges/0002/tool-events.md','utf8').includes('correction-tool-evidence');",
+          "&& fs.readFileSync(bundle+'/exchanges/0002/tool-events.json','utf8').includes('correction-tool-evidence');",
           "process.stdout.write(JSON.stringify(ok",
           "?{verdict:'pass',summary:'exact restoration validated',findings:[]}",
           ":{verdict:'needs_changes',summary:'lost exact-restoration context',findings:[{severity:'blocking',file:'session',line:null,issue:'follow-up review lost the prior feedback or correction evidence',recommendation:'preserve and review the correction window'}]}));",
@@ -1804,7 +1804,7 @@ externalAgents: {
           "process.stdout.write(JSON.stringify({verdict:'needs_changes',summary:'fix required',findings:[{severity:'blocking',file:'index.ts',line:1,issue:'missing guard',recommendation:'add the guard'}]}));",
           "return;",
           "}",
-          "const ok=input.includes('capped-original-evidence')",
+          "const ok=!input.includes('capped-original-evidence') && fs.readFileSync(process.env.PI_REVIEW_GATE_BUNDLE_DIR+'/exchanges/0001/tool-events.json','utf8').includes('capped-original-evidence')",
           "&& input.includes('continued-fix-evidence')",
           "&& input.includes('first capped summary')",
           "&& input.includes('continued summary')",
@@ -1922,7 +1922,7 @@ externalAgents: {
           "return;",
           "}",
           "const ok=input.includes('fresh-task-evidence')",
-          "&& input.includes('old-capped-evidence')",
+          "&& !input.includes('old-capped-evidence') && fs.readFileSync(process.env.PI_REVIEW_GATE_BUNDLE_DIR+'/exchanges/0001/tool-events.json','utf8').includes('old-capped-evidence')",
           "&& input.includes('first capped summary')",
           "&& input.includes('missing guard')",
           "&& input.includes('feedback held at the correction cap, then sent for correction')",
@@ -2739,6 +2739,16 @@ test("#461 restored legacy unattributed calls arm only their unreviewed paused e
     // A legacy sidecar: retained calls carry no exchange attribution.
     const raw = JSON.parse(await readFile(f.sidecar, "utf8"));
     const window = raw.state.reviewWindow;
+    // Legacy sidecars stored every exchange event inline.
+    for (const exchange of window.exchanges) {
+      exchange.evidenceEvents = exchange.evidenceEvents.map((event: any) => {
+        if (!event.$evidenceEventRef) return event;
+        const canonical = window.evidence.events.find((candidate: any) =>
+          candidate.sequence === event.$evidenceEventRef.sequence);
+        assert.ok(canonical);
+        return structuredClone(canonical);
+      });
+    }
     for (const event of [...window.evidence.events, ...window.exchanges.flatMap((exchange: { evidenceEvents: unknown[] }) => exchange.evidenceEvents)]) {
       assert.equal(typeof event.exchangeSequence, "number");
       delete event.exchangeSequence;

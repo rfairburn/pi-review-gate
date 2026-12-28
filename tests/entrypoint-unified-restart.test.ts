@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
+import { readReviewerEvidence } from "./reviewer-evidence";
 import { activate } from "../src/index";
 import { SESSION_STATE_QUARANTINE_MARKER, SessionStateStore } from "../src/session-state";
 import { agentCatalog } from "./helpers";
@@ -288,7 +289,7 @@ test("nested Git cwd restores its selected Pi root and reviews frozen repository
     const metadata = JSON.parse(await readFile(join(window!.bundleDir!, "reviews", "0001", "metadata.json"), "utf8"));
     assert.equal(metadata.cwd, f.cwd);
     assert.equal(metadata.workspaceRoot, f.repoRoot);
-    const evidence = JSON.parse(await readFile(join(window!.bundleDir!, "reviews", "0001", "evidence.json"), "utf8"));
+    const evidence = readReviewerEvidence(join(window!.bundleDir!, "reviews", "0001"));
     assert.ok(evidence.changedCandidatePaths.includes("nested/work.txt"));
     assert.ok(evidence.changedCandidatePaths.includes("sibling.txt"));
     assert.ok(evidence.changedCandidatePaths.includes("eligible-sibling.txt"));
@@ -302,9 +303,8 @@ test("nested Git cwd restores its selected Pi root and reviews frozen repository
     const exchangeEvents = JSON.parse(await readFile(join(window!.bundleDir!, "exchanges", "0001", "tool-events.json"), "utf8"));
     const exchangeEvent = exchangeEvents.find((event: { phase: string; toolName: string }) => event.phase === "tool_call" && event.toolName === "bash");
     assert.deepEqual(exchangeEvent?.candidatePaths.slice().sort(), expectedEventPaths);
-    assert.match(exchangeEvent?.detail ?? "", /\.\.\/sibling\.txt/, "exchange tool-event detail preserves the original command");
-    const exchangeMarkdown = await readFile(join(window!.bundleDir!, "exchanges", "0001", "tool-events.md"), "utf8");
-    assert.match(exchangeMarkdown, /paths=nested\/work\.txt,sibling\.txt,eligible-sibling\.txt/);
+    assert.match(exchangeEvent?.detail ?? exchangeEvent?.summary ?? "", /\.\.\/sibling\.txt/, "exchange tool-event detail preserves the original command");
+    assert.deepEqual(exchangeEvent.candidatePaths, ["nested/work.txt", "sibling.txt", "eligible-sibling.txt"]);
   } finally { await f.cleanup(); }
 });
 

@@ -14,10 +14,57 @@ import { WakeDelivery, type ManagedNativeEvent, type WakeDeliveryEnv } from "../
 import type { BackgroundExecutionGroup } from "../src/execution/background-group-store";
 import type { BackgroundTaskRecord } from "../src/execution/task-state";
 import { withWorkerMessages, workerMessagesForLaunch } from "../src/execution/worker-message-context";
+import {
+  createEvidenceState,
+  recordObservedToolEventEvidence,
+  reportedToolOutcome,
+  type EvidenceState,
+} from "../src/evidence";
+import { isReviewableToolObservation } from "../src/review-evidence";
+import type { ExecutorToolObservation } from "../src/execution/types";
+import { WORKER_MESSAGE_SUBMITTED } from "../src/execution/worker-message";
 
 const group = { executionId: "exec-14" } as BackgroundExecutionGroup;
 const worker = (taskId: string) => ({ taskId, state: "running" } as BackgroundTaskRecord);
 const current = () => true;
+const migrationMessage = "the migration failed on table X at src/migration.log (build 4821); password=hunter2; token=sk-abcdefghijkl";
+
+function recordWorkerEvidence(
+  observations: readonly ExecutorToolObservation[],
+  adapter: string,
+  cwd: string,
+): EvidenceState {
+  const state = createEvidenceState();
+  for (const observation of observations) {
+    recordObservedToolEventEvidence({ ...observation, state, cwd, selectedRoot: cwd, adapter });
+  }
+  return state;
+}
+
+function assertWorkerMessageEvidence(state: EvidenceState, toolName: string): void {
+  const events = state.events.filter(event => event.toolName === toolName);
+  assert.equal(events.length, 2, "one start and one end observation");
+  const call = events.find(event => event.phase === "tool_call");
+  const result = events.find(event => event.phase === "tool_result");
+  assert.ok(call);
+  assert.ok(result);
+  assert.equal(JSON.stringify(events).match(/the migration failed on table X/g)?.length, 1);
+  const callDetail = call.detail ?? "";
+  assert.match(callDetail, /the migration failed on table X/);
+  assert.match(callDetail, /src\/migration\.log/);
+  assert.match(callDetail, /build 4821/);
+  assert.match(callDetail, /\[REDACTED\]/);
+  assert.doesNotMatch(callDetail, /hunter2|sk-abcdefghijkl/);
+  const resultDetail = result.detail ?? "";
+  assert.doesNotMatch(resultDetail, /the migration failed on table X|src\/migration\.log|build 4821|hunter2|sk-abcdefghijkl/);
+  assert.doesNotMatch(resultDetail, /\b(?:delivered|received)\b/i);
+  assert.equal(result.isError, false);
+  assert.equal(reportedToolOutcome(result), "success");
+  assert.equal(state.requiresReview, false);
+  assert.equal(state.candidates.size, 0);
+  assert.ok(events.every(event => !isReviewableToolObservation(event)));
+  assert.doesNotMatch(JSON.stringify(state.events), /hunter2|sk-abcdefghijkl/);
+}
 
 test("worker notices batch for the owning parent without consuming Watch or repeating sibling context", async () => {
   const events: ManagedNativeEvent[] = [];
@@ -114,9 +161,10 @@ test("worker message delivery attempts a failing parent transport only once", as
 
 test("Pi forwards successful SubtasksSend results only to the bound parent", () => {
   const sent: string[] = [];
+  const observations: ExecutorToolObservation[] = [];
   const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: new EventEmitter() });
   new PiRpc(proc as unknown as ChildProcess, new BackgroundProcessReadiness(), () => undefined,
-    undefined, undefined, undefined, undefined, { send: message => sent.push(message), unavailable: assert.fail });
+    undefined, event => observations.push(event), undefined, undefined, { send: message => sent.push(message), unavailable: assert.fail });
   const result = { type: "tool_execution_end", toolName: "SubtasksSend", toolCallId: "call", isError: false, result: { details: { message: "hello" } } };
   for (const event of [{ ...result, type: "tool_execution_start" }, { ...result, isError: true },
     { ...result, toolName: "read" }, { ...result, result: { details: { message: "hello", recipient: "other" } } }, result]) {
@@ -124,6 +172,59 @@ test("Pi forwards successful SubtasksSend results only to the bound parent", () 
   }
   proc.emit("close", 0, null);
   assert.deepEqual(sent, ["hello"]);
+  // A result with no matching call input is not a complete pair.
+  const { events } = recordWorkerEvidence(observations.slice(-1), "pi-model", process.cwd());
+  assert.deepEqual(events.map(event => event.phase), ["tool_result"]);
+  assert.equal(JSON.stringify(events).match(/hello/g)?.length, 1);
+});
+
+test("Pi RPC full start/end notifications retain outgoing SubtasksSend evidence once", () => {
+  const sent: string[] = [];
+  const observations: ExecutorToolObservation[] = [];
+  const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: new EventEmitter() });
+  new PiRpc(proc as unknown as ChildProcess, new BackgroundProcessReadiness(), () => undefined,
+    undefined, event => observations.push(event), undefined, undefined,
+    { send: message => sent.push(message), unavailable: assert.fail });
+  // Match the registered tool's real start and result shapes.
+  const start = { type: "tool_execution_start", toolName: "SubtasksSend", toolCallId: "call", args: { message: migrationMessage } };
+  const end = { type: "tool_execution_end", toolName: "SubtasksSend", toolCallId: "call",
+    isError: false,
+    result: {
+      content: [{ type: "text", text: WORKER_MESSAGE_SUBMITTED }],
+      details: { message: migrationMessage },
+    } };
+  proc.stdout.emit("data", Buffer.from(`${JSON.stringify(start)}\n${JSON.stringify(end)}\n`));
+  proc.emit("close", 0, null);
+  assert.deepEqual(sent, [migrationMessage]);
+  const state = recordWorkerEvidence(observations, "pi-model", process.cwd());
+  assertWorkerMessageEvidence(state, "SubtasksSend");
+  assert.equal(state.events.find(event => event.phase === "tool_result")?.detail, WORKER_MESSAGE_SUBMITTED);
+});
+
+test("Pi reviewer sees the submitted message when the tool result differs from the call or its start is missing", () => {
+  const sent: string[] = [];
+  const observations: ExecutorToolObservation[] = [];
+  const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: new EventEmitter() });
+  new PiRpc(proc as unknown as ChildProcess, new BackgroundProcessReadiness(), () => undefined,
+    undefined, event => observations.push(event), undefined, undefined,
+    { send: message => sent.push(message), unavailable: assert.fail });
+  const toolName = "SubtasksSend";
+  const end = (toolCallId: string, message: string) => ({ type: "tool_execution_end", toolName, toolCallId, isError: false,
+    result: { content: [{ type: "text", text: WORKER_MESSAGE_SUBMITTED }], details: { message } } });
+  for (const event of [
+    { type: "tool_execution_start", toolName, toolCallId: "changed", args: { message: "test 12345" } },
+    end("changed", "test 1234 password=example-secret"), end("missing", "rerun 4321"),
+  ]) proc.stdout.emit("data", Buffer.from(JSON.stringify(event) + "\n"));
+  proc.emit("close", 0, null);
+  assert.deepEqual(sent, ["test 1234 password=example-secret", "rerun 4321"]);
+  const { events, requiresReview } = recordWorkerEvidence(observations, "pi-model", process.cwd());
+  assert.deepEqual(events.map(event => event.phase), ["tool_call", "tool_result", "tool_result"]);
+  assert.match(events[0]!.detail!, /test 12345/);
+  assert.match(events[1]!.detail!, /test 1234 password=\[REDACTED\]/);
+  assert.match(events[2]!.detail!, /rerun 4321/);
+  assert.equal(JSON.stringify(events).match(/rerun 4321/g)?.length, 1);
+  assert.doesNotMatch(JSON.stringify(events), /example-secret/);
+  assert.equal(requiresReview, false);
 });
 
 test("Claude research exposes only the dedicated in-process parent tool alongside its read-only tools", async () => {
@@ -155,6 +256,44 @@ test("Claude research exposes only the dedicated in-process parent tool alongsid
       workerMessages: { send: message => sent.push(message), unavailable: assert.fail } });
     assert.equal(result.text, "done");
     assert.deepEqual(sent, ["logger changed"]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("Claude SDK retains outgoing SubtasksSend evidence once with redaction and no write", async () => {
+  const root = await mkdtemp(join(tmpdir(), "worker-parent-claude-evidence-"));
+  try {
+    const sent: string[] = [];
+    const observations: ExecutorToolObservation[] = [];
+    let invoke: (args: { message: string }) => Promise<unknown>;
+    const adapter = new ClaudeExecutorAdapter({ id: "claude", adapter: "claude-cli", model: "sonnet", timeoutMs: 5000 }, {
+      loadSdk: async () => ({
+        tool: (_name: string, _description: string, _shape: unknown, handler: typeof invoke) => { invoke = handler; },
+        createSdkMcpServer: () => ({ type: "sdk", name: "parent" }),
+        query: ({ prompt }: { prompt: AsyncIterable<unknown> }) => {
+          void prompt[Symbol.asyncIterator]().next();
+          return {
+            async initializationResult() {}, async enqueue() {}, close() {},
+            async *[Symbol.asyncIterator]() {
+              yield { type: "assistant", session_id: "claude-session", message: { content: [
+                { type: "tool_use", id: "send-1", name: "mcp__parent__SubtasksSend", input: { message: migrationMessage } },
+              ] } };
+              const outcome = await invoke({ message: migrationMessage }) as { content: Array<{ type: string; text: string }> };
+              yield { type: "user", session_id: "claude-session", message: { content: [
+                { type: "tool_result", tool_use_id: "send-1", content: outcome.content, is_error: false },
+              ] } };
+              yield { type: "result", subtype: "success", result: "done", session_id: "claude-session" };
+            },
+          };
+        },
+      } as never),
+    });
+    const result = await adapter.run({ cwd: root, artifactDir: root, turn: 1, prompt: "investigate", workspaceAccess: "read-only",
+      executorToolCatalog: { allowedToolCatalog: ["read"], initialActiveTools: ["read"] },
+      workerMessages: { send: message => sent.push(message), unavailable: assert.fail },
+      onToolObservation: event => observations.push(event) });
+    assert.equal(result.text, "done");
+    assert.deepEqual(sent, [migrationMessage]);
+    assertWorkerMessageEvidence(recordWorkerEvidence(observations, "claude-cli", root), "mcp__parent__SubtasksSend");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -228,6 +367,26 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   } finally { await rm(root, { recursive: true, force: true }); }
 }
 
+test("Codex app-server full dynamicToolCall notifications retain outgoing SubtasksSend evidence once", () =>
+  withCodexServer(`
+  if(method==='thread/start') return lines(thread(id));
+  const item = {type:'dynamicToolCall',id:'send-call',tool:'SubtasksSend',arguments:{message:${JSON.stringify(migrationMessage)}}};
+  if(method==='turn/start') return lines(turn(id,'turn'),
+    {method:'item/started',params:{threadId,turnId:'turn',item}},call(item.id,'turn',item.arguments));
+  if(id===item.id) return lines(
+    {method:'item/completed',params:{threadId,turnId:'turn',item:{...item,status:'completed',...msg.result}}},
+    say('done'),done('turn'));
+  `, async ({ adapter, request }) => {
+    const sent: string[] = [];
+    const observations: ExecutorToolObservation[] = [];
+    const result = await adapter.run({ ...request,
+      workerMessages: { send: message => sent.push(message), unavailable: assert.fail },
+      onToolObservation: event => observations.push(event) });
+    assert.equal(result.failure, undefined);
+    assert.deepEqual(sent, [migrationMessage]);
+    assertWorkerMessageEvidence(recordWorkerEvidence(observations, "codex-cli", request.cwd), "SubtasksSend");
+  }));
+
 test("Codex accepts a call sent in the same chunk as the turn reply, and refuses one from a finished turn", () =>
   withCodexServer(`
   if(method==='thread/start') return lines(thread(id));
@@ -235,10 +394,22 @@ test("Codex accepts a call sent in the same chunk as the turn reply, and refuses
   if(id==='extra') return lines(verdict(msg), done('turn'), call('late','turn'));
   `, async ({ adapter, request }) => {
     const sent: string[] = [];
-    const result = await adapter.run({ ...request, workerMessages: { send: message => sent.push(message), unavailable: assert.fail } });
+    const observations: ExecutorToolObservation[] = [];
+    const result = await adapter.run({ ...request, workerMessages: { send: message => sent.push(message), unavailable: assert.fail },
+      onToolObservation: event => observations.push(event) });
     assert.equal(result.failure, undefined);
     assert.match(result.text, /^extra:false:.*only the message field is accepted/);
     assert.deepEqual(sent, ["early"]);
+    // No item notifications here: the tool request and its actual local
+    // response still exist, but the post-terminal request has no authority.
+    const { events } = recordWorkerEvidence(observations, "codex-cli", request.cwd);
+    for (const [id, outcome] of [["early", "success"], ["extra", "failure"]]) {
+      const pair = events.filter(event => event.observationId === id);
+      assert.deepEqual(pair.map(event => event.phase), ["tool_call", "tool_result"]);
+      assert.equal(reportedToolOutcome(pair[1]!), outcome);
+    }
+    assert.equal(events.length, 4);
+    assert.match(events[0]!.detail!, /"early"/);
   }));
 
 test("Codex accepts calls only from the replacement turn after a steering interrupt", () =>

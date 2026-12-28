@@ -8,12 +8,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CodexExecutorAdapter } from "../src/execution/adapters/codex-cli";
+import { CodexAppServerOperationProjector, projectCodexSpecialItem } from "../src/execution/adapters/codex-app-server";
 import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import { PiExecutorAdapter, PiRpc, type PiExecutorOptions } from "../src/execution/adapters/pi-model";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import { piWorkerToolArgs } from "../src/execution/tool-catalog";
 import type { ExecutorLiveControl, ExecutorRequest, ExecutorToolObservation } from "../src/execution/types";
-import { buildEvidenceBundle, createEvidenceState, recordObservedToolEventEvidence } from "../src/evidence";
+import { buildEvidenceBundle, renderEvidenceMarkdown, createEvidenceState, recordObservedToolEventEvidence, reportedToolOutcome } from "../src/evidence";
 import { isReviewableToolObservation } from "../src/review-evidence";
 import { RENAME_INTO_PLACE_SOURCE } from "./helpers/rename-into-place";
 
@@ -130,9 +131,27 @@ test("Claude executor forwards SDK tool_use and tool_result blocks with their ca
         message: { content: [{ type: "tool_use", id: "tool-1", name: "Write", input: { file_path: "/tmp/claude-outside.txt", content: "external" } }] },
       },
       {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: "launch-1",
+        message: { content: [{ type: "tool_use", id: "tool-1", name: "Read", input: { file_path: "child.txt" } }] },
+      },
+      {
+        type: "user", session_id: "claude-session", parent_tool_use_id: "launch-1",
+        message: { content: [{ type: "tool_result", tool_use_id: "tool-1",
+          content: Array.from({ length: 24 }, (_, i) => ({ type: "text", text: `block-${i}` })) }] },
+      },
+      {
         type: "user",
         session_id: "claude-session",
         message: { content: [{ type: "tool_result", tool_use_id: "tool-1", content: "file written", is_error: false }] },
+      },
+      {
+        type: "assistant", session_id: "claude-session",
+        message: { content: [{ type: "tool_use", id: "clone-1", name: "mcp__host__SessionSpawn",
+          input: { workspace: "private-clone-path", createWorkspace: { clone: { url: "private-repository" } } } }] },
+      },
+      {
+        type: "user", session_id: "claude-session",
+        message: { content: [{ type: "tool_result", tool_use_id: "clone-1", content: "private-clone-error", is_error: true }] },
       },
       { type: "result", subtype: "success", result: "completed", session_id: "claude-session" },
     ];
@@ -158,7 +177,7 @@ test("Claude executor forwards SDK tool_use and tool_result blocks with their ca
         }),
       },
     );
-    const observations: Array<{ stage: string; toolName: string; toolInput?: Record<string, unknown>; result?: unknown; observationId?: string }> = [];
+    const observations: ExecutorToolObservation[] = [];
     const result = await adapter.run({
       cwd: root,
       prompt: "write the external file",
@@ -167,11 +186,205 @@ test("Claude executor forwards SDK tool_use and tool_result blocks with their ca
       onToolObservation: (event) => observations.push(event),
     });
     assert.equal(result.text, "completed");
-    assert.deepEqual(observations.map((event) => [event.stage, event.toolName, event.toolInput?.file_path, event.observationId]), [
+    const parent = observations.filter(event => !event.childAgentId);
+    assert.deepEqual(parent.map((event) => [event.stage, event.toolName, event.toolInput?.file_path, event.observationId]), [
       ["start", "Write", "/tmp/claude-outside.txt", "tool-1"],
       ["end", "Write", "/tmp/claude-outside.txt", "tool-1"],
+      ["start", "mcp__host__SessionSpawn", undefined, "clone-1"],
+      ["end", "mcp__host__SessionSpawn", undefined, "clone-1"],
     ]);
-    assert.equal(observations[1]?.result, "file written");
+    assert.equal(parent[1]?.result, "file written");
+    const state = createEvidenceState();
+    for (const event of parent.slice(2)) recordObservedToolEventEvidence({ ...event, state, cwd: root, selectedRoot: root, adapter: "claude-cli" });
+    assert.doesNotMatch(JSON.stringify(state.events), /private-clone-|private-repository/);
+    assert.match(state.events[1]!.detail!, /clone request withheld/);
+    const child = observations.filter(event => event.childAgentId === "launch-1");
+    assert.deepEqual(child.map(event => [event.stage, event.toolName, event.observationId]), [
+      ["start", "Read", "tool-1"], ["end", "Read", "tool-1"],
+    ]);
+    assert.ok(child.every(event => event.delayed), "unresolved child scope was flushed after the operation");
+    assert.ok(parent.every(event => !event.delayed));
+    assert.equal(child[1]?.isError, undefined);
+    assert.match(JSON.stringify(child[1]?.result), /block-0.*entries 11-14 of 24 omitted.*block-23/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Claude executor reports invalid parent tool activity without admitting it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-claude-scope-gap-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    await mkdir(artifactDir);
+    const messages = [
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: "invalid.parent",
+        message: { content: [
+          { type: "text", text: "ordinary text" },
+          { type: "tool_use", id: "dropped-use-1", name: "Read", input: { file_path: "dropped.txt" } },
+          { type: "tool_use", id: "dropped-use-2", name: "Read", input: { file_path: "dropped-too.txt" } },
+        ] },
+      },
+      {
+        type: "user", session_id: "claude-session", parent_tool_use_id: "invalid.parent",
+        message: { content: [
+          { type: "text", text: "ordinary result text" },
+          { type: "tool_result", tool_use_id: "dropped-result", content: "private dropped result", is_error: false },
+        ] },
+      },
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: "invalid.parent",
+        message: { content: [{ type: "text", text: "plain text only" }] },
+      },
+      { type: "result", subtype: "success", result: "completed", session_id: "claude-session" },
+    ];
+    const query = {
+      async initializationResult() {},
+      async enqueue() {},
+      async interrupt() { return { still_queued: [] }; },
+      close() {},
+      [Symbol.asyncIterator]() {
+        return (async function* () {
+          for (const message of messages) yield message as never;
+        })();
+      },
+    };
+    const adapter = new ClaudeExecutorAdapter(
+      { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
+      {
+        loadSdk: async () => ({
+          query: ((request: { prompt: AsyncIterable<unknown> }) => {
+            void request.prompt[Symbol.asyncIterator]().next();
+            return query;
+          }) as never,
+        }),
+      },
+    );
+    const observations: ExecutorToolObservation[] = [];
+    let gaps = 0;
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "work",
+      artifactDir,
+      turn: 1,
+      onToolObservation: (event) => observations.push(event),
+      onToolScopeGap: () => { gaps++; },
+    });
+    assert.equal(result.text, "completed");
+    assert.equal(gaps, 2, "one gap per dropped tool-bearing message, none for plain text");
+    assert.deepEqual(observations, [], "invalid parent ids never admit tool observations");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Claude executor retains structured non-media fields while omitting encoded media", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-claude-structured-result-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    await mkdir(artifactDir);
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const extensionlessPath = "/var/tmp/worker-output-without-extension";
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]).toString("base64");
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]).toString("base64");
+    const gif = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00]).toString("base64");
+    const tiffLittle = Buffer.concat([Buffer.from([0x49, 0x49, 0x2a, 0x00]), Buffer.alloc(20, 0x11)]).toString("base64");
+    const tiffBig = Buffer.concat([Buffer.from([0x4d, 0x4d, 0x00, 0x2a]), Buffer.alloc(20, 0x22)]).toString("base64");
+    const ico = Buffer.concat([Buffer.from([0x00, 0x00, 0x01, 0x00]), Buffer.alloc(20, 0x33)]).toString("base64");
+    const photoshop = Buffer.concat([Buffer.from([0x38, 0x42, 0x50, 0x53]), Buffer.alloc(20, 0x44)]).toString("base64");
+    const bitmap = Buffer.from([0x42, 0x4d, 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0]).toString("base64");
+    const privateImage = "private-image-bytes";
+    const privateBytes = "private-byte-value";
+    const messages = [
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: null,
+        message: { content: [{ type: "tool_use", id: "structured-result", name: "Read", input: { file_path: "structured.txt" } }] },
+      },
+      {
+        type: "user", session_id: "claude-session", parent_tool_use_id: null,
+        message: { content: [{ type: "tool_result", tool_use_id: "structured-result", is_error: false,
+          content: {
+            data: commit,
+            content: extensionlessPath,
+            status: "completed",
+            result: "useful sibling",
+            sized: { bytes: 4096, content: "useful text", status: "checked", nested: { data: "not media" } },
+            identifier: { data: "Qk0" },
+            bitmap: { data: bitmap },
+            declared: { mime_type: "image/jxl", content: "opaque-image-bytes" },
+            mediaData: { data: png, note: "keep data sibling" },
+            mediaContent: { content: jpeg, note: "keep content sibling" },
+            dataUrl: { data: `data:image/gif;base64,${gif}`, note: "keep URL sibling" },
+            tiffLittle: { data: tiffLittle, note: "keep TIFF little sibling" },
+            tiffBig: { content: tiffBig, note: "keep TIFF big sibling" },
+            ico: { data: ico, note: "keep ICO sibling" },
+            photoshop: { content: photoshop, note: "keep Photoshop sibling" },
+            typedImage: { type: "image", filePath: "/tmp/private.png", caption: "private caption", data: privateImage },
+            byteRecord: { bytes: privateBytes, path: "/tmp/bytes.png" },
+          },
+        }] },
+      },
+      { type: "result", subtype: "success", result: "completed", session_id: "claude-session" },
+    ];
+    const query = {
+      async initializationResult() {},
+      async enqueue() {},
+      async interrupt() { return { still_queued: [] }; },
+      close() {},
+      [Symbol.asyncIterator]() {
+        return (async function* () {
+          for (const message of messages) yield message as never;
+        })();
+      },
+    };
+    const adapter = new ClaudeExecutorAdapter(
+      { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
+      {
+        loadSdk: async () => ({
+          query: ((request: { prompt: AsyncIterable<unknown> }) => {
+            void request.prompt[Symbol.asyncIterator]().next();
+            return query;
+          }) as never,
+        }),
+      },
+    );
+    const observations: ExecutorToolObservation[] = [];
+    let gaps = 0;
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "work",
+      artifactDir,
+      turn: 1,
+      onToolObservation: (event) => observations.push(event),
+      onToolScopeGap: () => { gaps++; },
+    });
+    assert.equal(result.text, "completed");
+    const ended = observations.find(event => event.observationId === "structured-result" && event.stage === "end");
+    assert.ok(ended);
+    assert.deepEqual(ended.result, {
+      data: commit,
+      content: extensionlessPath,
+      status: "completed",
+      result: "useful sibling",
+      sized: { bytes: 4096, content: "useful text", status: "checked", nested: { data: "not media" } },
+      identifier: { data: "Qk0" },
+      bitmap: { data: "[media payload omitted]" },
+      declared: { mime_type: "image/jxl", payload: "[media payload omitted]" },
+      mediaData: { data: "[media payload omitted]", note: "keep data sibling" },
+      mediaContent: { content: "[media payload omitted]", note: "keep content sibling" },
+      dataUrl: { data: "[media payload omitted]", note: "keep URL sibling" },
+      tiffLittle: { data: "[media payload omitted]", note: "keep TIFF little sibling" },
+      tiffBig: { content: "[media payload omitted]", note: "keep TIFF big sibling" },
+      ico: { data: "[media payload omitted]", note: "keep ICO sibling" },
+      photoshop: { content: "[media payload omitted]", note: "keep Photoshop sibling" },
+      typedImage: { type: "image", filePath: "/tmp/private.png", caption: "private caption", payload: "[media payload omitted]" },
+      byteRecord: { path: "/tmp/bytes.png", payload: "[media payload omitted]" },
+    });
+    const serialized = JSON.stringify(ended.result);
+    for (const withheld of [png, jpeg, gif, tiffLittle, tiffBig, ico, photoshop, privateImage, privateBytes]) {
+      assert.equal(serialized.includes(withheld), false, "encoded media and private byte payloads stay withheld");
+    }
+    assert.equal(gaps, 0, "media omission is not a worker-scope gap");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1822,7 +2035,7 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
     await writeFile(command, [
       "#!/usr/bin/env node",
       NATIVE_SESSION_STATE,
-      "let input='';process.stdin.setEncoding('utf8');const send=(value)=>console.log(JSON.stringify(value));",
+      "let input='';process.stdin.setEncoding('utf8');const send=(value)=>{if(value.method==='item/started'||value.method==='item/completed')value.params={...value.params,threadId:'thread-observe',turnId:'turn-observe'};console.log(JSON.stringify(value));};",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c.id)continue;",
       "if(c.method==='initialize')send({jsonrpc:'2.0',id:c.id,result:{userAgent:'codex-test/1.0'}});",
       "else if(c.method==='thread/start')send({jsonrpc:'2.0',id:c.id,result:{thread:{id:'thread-observe'}}});",
@@ -1855,16 +2068,17 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       assert.equal(isReviewableToolObservation(event), false);
       assert.doesNotMatch(JSON.stringify(event), /fixture/);
     }
-    assert.match(state.events[1]!.summary, /web search payload not captured/);
+    assert.equal(state.events[1]!.isError, undefined, "an empty web result still has no reported outcome");
+    assert.doesNotMatch(JSON.stringify(state.events), /fixture/);
     // #1222: Codex names no outcome for a search, so none is invented.
     const ended = (id: string) => observations.find(event => event.observationId === id && event.stage === "end");
     assert.deepEqual(["webSearch", "dynamicToolCall", "dyn-silent", "dyn-failed", "cmd-1", "mcp-ok", "mcp-bad"].map(id => ended(id)?.isError),
       [undefined, false, undefined, true, false, false, true], "an MCP call always carries `error`, null when there is none");
-    assert.match(buildEvidenceBundle(state, []).markdown, /web_search.* OUTCOME NOT REPORTED/);
+    assert.match(renderEvidenceMarkdown(buildEvidenceBundle(state, [])), /web_search.* OUTCOME NOT REPORTED/);
     const untrusted = observations.filter(event => event.observationId?.endsWith("ToolCall"));
     assert.deepEqual(untrusted.map(event => [event.stage, "extensionTool" in event && event.extensionTool]),
       [["start", true], ["end", true], ["start", true], ["end", true]]);
-    assert.ok(untrusted.slice(2).every(event => event.toolInput === undefined));
+    assert.ok(untrusted.every(event => event.toolInput?.path === "fixture"), "dynamic and MCP arguments remain structured details");
     assert.ok(observations.some((event) => event.stage === "start" && event.toolName === "bash" && event.observationId === "cmd-1" && typeof event.toolInput?.command === "string" && event.toolInput.command.includes(externalPath)));
     assert.ok(observations.some((event) => event.stage === "end" && event.toolName === "bash" && event.observationId === "cmd-1"));
     assert.ok(observations.some((event) => event.stage === "start" && event.toolName === "write" && event.observationId === "change-1" && Array.isArray(event.toolInput?.files) && event.toolInput.files.includes(externalPath)));
@@ -1873,6 +2087,343 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("Codex app-server preserves a turn delivered in one stdout chunk", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-codex-single-chunk-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "codex-single-chunk.cjs");
+    await mkdir(artifactDir);
+    const commandItem = { type: "commandExecution", id: "cmd-single", command: "printf ok", status: "completed", exit_code: 0, aggregated_output: "ok" };
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "let input='';process.stdin.setEncoding('utf8');const nl=String.fromCharCode(10);",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf(nl);if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c.id)continue;",
+      "if(c.method==='initialize')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{userAgent:'codex-test/1.0'}}));",
+      "else if(c.method==='thread/start')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{thread:{id:'thread-single'}}}));",
+      `else if(c.method==='turn/start'){const reply={jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-single'}}};const item=${JSON.stringify(commandItem)};const lines=[reply,{jsonrpc:'2.0',method:'item/started',params:{threadId:'thread-single',turnId:'turn-single',item}},{jsonrpc:'2.0',method:'item/completed',params:{threadId:'thread-single',turnId:'turn-single',item}},{jsonrpc:'2.0',method:'item/completed',params:{threadId:'thread-single',turnId:'turn-single',item:{type:'agentMessage',text:'single chunk'}}},{jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-single',turn:{id:'turn-single',status:'completed'}}}];process.stdout.write(lines.map(value=>JSON.stringify(value)).join(nl)+nl);}`,
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    const observations: ExecutorToolObservation[] = [];
+    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "write one chunk",
+      artifactDir,
+      turn: 1,
+      onToolObservation: (event) => observations.push(event),
+    });
+    assert.equal(result.text, "single chunk");
+    assert.deepEqual(observations.filter((event) => event.observationId === "cmd-single").map((event) => event.stage), ["start", "end"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex special items project structured details without scope state or media bytes (#1260)", () => {
+  const secret = "sk-abcdefghijkl";
+  const collaboration = projectCodexSpecialItem({
+    type: "collabAgentToolCall",
+    id: "collab-1",
+    tool: "spawnAgent",
+    prompt: `investigate ${secret}`,
+    senderThreadId: "root",
+    receiverThreadIds: ["child"],
+    status: "completed",
+    agentsStates: { child: { status: "failed", message: `peer ${secret}` } },
+  }, "end");
+  assert.equal(collaboration?.toolName, "spawnAgent");
+  assert.equal(collaboration?.extensionTool, true);
+  assert.equal(collaboration?.isError, false, "launch status is separate from child assignment status");
+  assert.equal(collaboration?.childAgentId, undefined, "the pure function never invents child scope");
+  assert.equal(collaboration?.identityOnly, undefined);
+  assert.match(JSON.stringify(collaboration), /agentsStates/);
+  assert.doesNotMatch(JSON.stringify(collaboration), /sk-abcdefghijkl/);
+
+  const imageView = projectCodexSpecialItem({
+    type: "imageView", id: "image-1", tool: "view_image", path: "/tmp/diagram.png",
+    content: secret, image: { bytes: secret }, status: "failed", error: { message: "cannot read" },
+  }, "end");
+  assert.deepEqual(imageView?.toolInput, { path: "/tmp/diagram.png" });
+  assert.deepEqual(imageView?.result, { path: "/tmp/diagram.png", status: "failed", error: { message: "cannot read" } });
+  assert.equal(imageView?.isError, true);
+  assert.doesNotMatch(JSON.stringify(imageView), /sk-abcdefghijkl/);
+
+  const generation = projectCodexSpecialItem({
+    type: "imageGeneration", id: "image-gen-1", tool: "generate_image", prompt: "draw", revisedPrompt: "draw a kite",
+    inputImages: [{ path: "/tmp/input.png", sha256: "abc" }],
+    image: { bytes: secret }, result: { fileId: "file-1", result: secret },
+    savedPath: "/tmp/output.png", status: "completed",
+  }, "end");
+  assert.deepEqual(generation?.toolInput?.inputImages, [{ path: "/tmp/input.png", sha256: "abc" }]);
+  const generationResult = generation?.result as Record<string, unknown>;
+  assert.equal(generationResult.revisedPrompt, "draw a kite");
+  assert.equal(generationResult.savedPath, "/tmp/output.png");
+  assert.equal(generationResult.fileId, "file-1");
+  assert.equal(generationResult.imageBytesOmitted, true);
+  assert.equal(generation?.isError, false);
+  assert.doesNotMatch(JSON.stringify(generation), /sk-abcdefghijkl/);
+  const malformedImages = projectCodexSpecialItem({ type: "imageGeneration", inputImages: [secret] }, "start");
+  assert.deepEqual(malformedImages?.toolInput?.inputImages, ["[image payload omitted]"]);
+
+  const sleep = projectCodexSpecialItem({ type: "sleep", id: "sleep-1", duration_ms: 25, status: "completed" }, "end");
+  assert.deepEqual(sleep?.toolInput, { durationMs: 25 });
+  assert.deepEqual(sleep?.result, { durationMs: 25, status: "completed" });
+  assert.equal(sleep?.isError, false);
+  const unreported = projectCodexSpecialItem({ type: "sleep", id: "sleep-2", durationMs: 1 }, "end");
+  assert.equal(unreported?.isError, undefined, "a missing outcome stays unreported");
+  assert.equal(projectCodexSpecialItem({ type: "commandExecution" }, "end"), undefined);
+
+  for (const tool of ["write", "edit", "applypatch", "bash"]) {
+    const observation = projectCodexSpecialItem({
+      type: "collabAgentToolCall", id: `collab-${tool}`, tool, path: "/tmp/out", command: "touch /tmp/out",
+    }, "start");
+    assert.ok(observation);
+    const state = createEvidenceState();
+    const { event } = recordObservedToolEventEvidence({
+      ...observation, state, cwd: process.cwd(), selectedRoot: process.cwd(), adapter: "codex-cli",
+    });
+    assert.deepEqual(event.candidatePaths, []);
+    assert.equal(isReviewableToolObservation(event), false, `${tool} collaboration items cannot become write triggers`);
+  }
+});
+
+test("Codex recorder receives raw command and file identities but retains redacted evidence", () => {
+  const projector = new CodexAppServerOperationProjector();
+  projector.bindRootThread("root");
+  projector.confirmRootTurn("root", "turn");
+  const command = "echo password=hunter2>/tmp/out.txt";
+  const [commandObservation] = projector.observe("item/started", {
+    threadId: "root", turnId: "turn",
+    item: { type: "commandExecution", id: "cmd-secret", command },
+  });
+  assert.ok(commandObservation);
+  assert.equal(commandObservation.toolInput?.command, command);
+  const commandState = createEvidenceState();
+  const { event: commandEvent } = recordObservedToolEventEvidence({
+    ...commandObservation, state: commandState, cwd: process.cwd(), selectedRoot: process.cwd(), adapter: "codex-cli",
+  });
+  assert.deepEqual(commandEvent.candidatePaths, ["/tmp/out.txt"]);
+  assert.ok(commandEvent.riskSignals.includes("shell_redirection"));
+  assert.equal(isReviewableToolObservation(commandEvent), true);
+  assert.doesNotMatch(JSON.stringify(commandEvent), /hunter2/);
+
+  const filePath = "/tmp/file-out.txt";
+  const [fileObservation] = projector.observe("item/started", {
+    threadId: "root", turnId: "turn",
+    item: { type: "fileChange", id: "change-secret", changes: [{ path: filePath, kind: "add" }] },
+  });
+  assert.ok(fileObservation);
+  assert.deepEqual(fileObservation.toolInput?.files, [filePath]);
+  const fileState = createEvidenceState();
+  const { event: fileEvent, observedPaths } = recordObservedToolEventEvidence({
+    ...fileObservation, state: fileState, cwd: process.cwd(), selectedRoot: process.cwd(), adapter: "codex-cli",
+  });
+  assert.deepEqual(observedPaths, [filePath]);
+  assert.equal(isReviewableToolObservation(fileEvent), true);
+});
+
+test("Codex projector replays items before an ordered retirement marker", () => {
+  const projector = new CodexAppServerOperationProjector();
+  projector.bindRootThread("root");
+  projector.beginRootTurn();
+  const item = { type: "commandExecution", id: "cmd-wire", command: "printf ok", status: "completed", exit_code: 0, aggregated_output: "ok" };
+  projector.observe("item/started", { threadId: "root", turnId: "turn", item });
+  projector.observe("item/completed", { threadId: "root", turnId: "turn", item });
+  projector.retireRootTurn("root", "turn");
+  projector.observe("item/completed", { threadId: "root", turnId: "turn", item: { ...item, id: "cmd-late" } });
+  const observations = projector.confirmRootTurn("root", "turn");
+  assert.deepEqual(observations.map((event) => [event.observationId, event.stage]),
+    [["cmd-wire", "start"], ["cmd-wire", "end"]]);
+  assert.ok(observations.every(event => event.delayed), "a buffered start cannot establish a prestate");
+});
+
+test("Codex projector discloses tool items dropped by a canceled turn start", () => {
+  let textGaps = 0;
+  const textOnly = new CodexAppServerOperationProjector(() => { textGaps++; });
+  textOnly.bindRootThread("root");
+  textOnly.beginRootTurn();
+  textOnly.observe("item/completed", {
+    threadId: "child", turnId: "replacement", item: { type: "agentMessage", text: "ordinary text" },
+  });
+  textOnly.cancelRootTurn();
+  assert.equal(textGaps, 0, "plain text is not withheld tool activity");
+
+  let gaps = 0;
+  const projector = new CodexAppServerOperationProjector(() => { gaps++; });
+  projector.bindRootThread("root");
+  projector.confirmRootTurn("root", "initial");
+  projector.observe("item/completed", {
+    threadId: "root", turnId: "initial",
+    item: { type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", status: "completed", receiverThreadIds: ["child"] },
+  });
+  assert.deepEqual([...projector.provenChildren()], ["child"]);
+  projector.beginRootTurn();
+  const command = { type: "commandExecution", id: "child-command", command: "printf child", status: "completed", exit_code: 0, aggregated_output: "child" };
+  const change = { type: "fileChange", id: "child-change", changes: [{ path: "child.txt", kind: "add" }] };
+  assert.deepEqual(projector.observe("item/completed", { threadId: "child", turnId: "replacement", item: command }), []);
+  assert.deepEqual(projector.observe("item/completed", { threadId: "child", turnId: "replacement", item: change }), []);
+  projector.observe("item/completed", {
+    threadId: "child", turnId: "replacement", item: { type: "agentMessage", text: "ordinary text" },
+  });
+  projector.cancelRootTurn();
+  assert.equal(gaps, 1, "one bounded gap covers the discarded tool batch");
+  assert.deepEqual([...projector.provenChildren()], ["child"], "cancellation does not change child ownership");
+});
+
+test("Codex projector retains every sequential operation, collection entry, and diagnostic tail", () => {
+  const projector = new CodexAppServerOperationProjector();
+  projector.bindRootThread("root");
+  projector.beginRootTurn();
+  const ids = Array.from({ length: 205 }, (_, index) => `sleep-${index}`);
+  for (const id of ids) {
+    const item = { type: "sleep", id, durationMs: 1 };
+    projector.observe("item/started", { threadId: "root", turnId: "turn", item });
+    projector.observe("item/completed", { threadId: "root", turnId: "turn", item: { ...item, status: "completed" } });
+  }
+  const observations = projector.confirmRootTurn("root", "turn");
+  assert.equal(observations.length, ids.length * 2, "no fixed event or item-state cutoff drops operations");
+  assert.deepEqual(observations.filter((event) => event.stage === "end").map((event) => event.observationId), ids);
+
+  const images = Array.from({ length: 25 }, (_, index) => ({ path: `/tmp/input-${index}.png`, sha256: `hash-${index}` }));
+  const generation = projectCodexSpecialItem({ type: "imageGeneration", inputImages: images }, "start");
+  assert.equal((generation?.toolInput?.inputImages as unknown[]).length, 25, "collections are not capped at 20");
+  const states = Object.fromEntries(Array.from({ length: 25 }, (_, index) => [`child-${index}`, { status: "completed" }]));
+  const collaboration = projectCodexSpecialItem({ type: "collabAgentToolCall", tool: "wait", agentsStates: states }, "end");
+  assert.equal(Object.keys(collaboration?.result as Record<string, unknown>).length > 0, true);
+  assert.equal(Object.keys((collaboration?.result as Record<string, unknown>).agentsStates as Record<string, unknown>).length, 25);
+
+  const large = `HEAD apiKey=SECRET_VALUE ${"x".repeat(60_000)} TAIL`;
+  const sleep = projectCodexSpecialItem({ type: "sleep", durationMs: large, status: "completed" }, "end");
+  const state = createEvidenceState();
+  const record = (event: ExecutorToolObservation) => recordObservedToolEventEvidence({
+    ...event, state, cwd: process.cwd(), selectedRoot: process.cwd(), adapter: "codex-cli",
+  }).event.detail!;
+  assert.ok(sleep);
+  assert.doesNotMatch(JSON.stringify(sleep), /SECRET_VALUE/, "redaction precedes the recorder's bound");
+  const diagnostic = record(sleep);
+  assert.match(diagnostic, /HEAD.*characters \d+-\d+ of \d+ omitted.*TAIL/s);
+  assert.doesNotMatch(diagnostic, /SECRET_VALUE/);
+
+  const files = Array.from({ length: 150 }, (_, index) => `path-${index + 1}.txt`);
+  const [started] = projector.observe("item/started", { threadId: "root", turnId: "turn",
+    item: { id: "wide", type: "fileChange", status: "inProgress",
+      changes: files.map(path => ({ path, kind: { type: "update" } })) } });
+  for (const event of [started!, { ...started!, toolInput: { paths: files } }]) {
+    const detail = record(event);
+    assert.match(detail, /path-1\.txt/);
+    assert.match(detail, /path-150\.txt/);
+    assert.match(detail, /entries 10-141 of 150 omitted/);
+    assert.equal(detail.match(/truncated: entries/g)?.length, 1);
+    assert.ok(state.events.at(-1)!.candidatePaths.every(path => files.includes(path) && path !== "path-150.txt"));
+    assert.ok(!state.candidates.has("path-150.txt"), "display-only tail does not extend file-read authority");
+  }
+
+  const changes = [60_000, 75_000].map((size, index) => ({
+    path: `script-${index}.ts`, kind: { type: "update" }, diff: `HEAD-${index}\n${"x".repeat(size)}\nTAIL-${index}`,
+  }));
+  const completed = projector.observe("item/completed", { threadId: "root", turnId: "turn",
+    item: { id: "two-edits", type: "fileChange", status: "completed", changes } });
+  const result = JSON.parse(record(completed.find(event => event.stage === "end")!));
+  for (const [index, { diff }] of changes.entries()) {
+    const shown = result.changes[index].diff as string;
+    const gap = /\n\[\.\.\. truncated: characters (\d+)-(\d+) of (\d+) omitted \.\.\.\]\n/.exec(shown);
+    assert.ok(gap);
+    assert.equal(Number(gap[3]), diff.length);
+    assert.equal(shown.slice(0, gap.index), diff.slice(0, Number(gap[1]) - 1));
+    assert.equal(shown.slice(gap.index + gap[0].length), diff.slice(Number(gap[2])));
+  }
+});
+
+test("Codex projector attributes only positively associated native children", () => {
+  let gaps = 0;
+  const projector = new CodexAppServerOperationProjector(() => { gaps++; });
+  projector.bindRootThread("root");
+  projector.confirmRootTurn("root", "turn");
+  const emit = (method: "item/started" | "item/completed", threadId: string, turnId: string, item: Record<string, unknown>) =>
+    projector.observe(method, { threadId, turnId, item });
+  const childItem = { type: "sleep", id: "child-sleep", durationMs: 1 };
+  assert.deepEqual(emit("item/completed", "unrelated", "turn", childItem), []);
+  assert.deepEqual(emit("item/completed", "root", "wrong-turn", childItem), []);
+
+  const receivers = Array.from({ length: 130 }, (_, index) => `child-${index}`);
+  const launched = emit("item/completed", "root", "turn", {
+    type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", status: "completed",
+    receiverThreadIds: receivers, agentsStates: { "child-0": { status: "failed" } },
+  });
+  assert.equal(launched.length, 1);
+  assert.equal(launched[0]?.childAgentId, undefined, "launch success is not child assignment success");
+  assert.equal(launched[0]?.isError, false);
+  assert.equal(emit("item/completed", "child-0", "child-turn", childItem)[0]?.childAgentId, "child-0");
+  assert.deepEqual(emit("item/completed", "child-0", "child-turn", childItem), [], "replayed completion is not a new operation");
+  assert.equal(emit("item/completed", "child-129", "child-turn", childItem)[0]?.childAgentId, "child-129", "child association has no small fixed cap");
+
+  for (const [status, id] of [["failed", "child-failed"], ["unknown", "child-unknown"]] as const) {
+    emit("item/completed", "root", "turn", {
+      type: "collabAgentToolCall", id: `spawn-${status}`, tool: "spawnAgent", status, receiverThreadIds: [id],
+    });
+    assert.deepEqual(emit("item/completed", id, "child-turn", childItem), [], `${status} launch must not authorize attribution`);
+  }
+  assert.equal(gaps, 1, "unproven activity yields one bounded gap, never a worker action");
+  const spawn = { type: "collabAgentToolCall", id: "nested", tool: "spawnAgent", status: "completed",
+    senderThreadId: "child-0", receiverThreadIds: ["grandchild"] };
+  emit("item/completed", "child-0", "child-turn", spawn);
+  assert.equal(emit("item/completed", "grandchild", "grand-turn", childItem)[0]?.childAgentId, "grandchild");
+  emit("item/completed", "child-0", "child-turn", { ...spawn, id: "wrong-sender", senderThreadId: "root", receiverThreadIds: ["untrusted"] });
+  assert.deepEqual(emit("item/completed", "untrusted", "grand-turn", childItem), []);
+  projector.retireRootTurn("root", "turn");
+  assert.deepEqual(emit("item/completed", "root", "turn", { ...childItem, id: "late-root" }), [], "retired root turns reject late items");
+  assert.equal(emit("item/completed", "child-0", "child-turn", { ...childItem, id: "late-child" })[0]?.childAgentId, "child-0", "positive child association survives root retirement");
+});
+
+test("Codex projector retains redacted SessionSend input and withholds SessionSpawn payloads", () => {
+  const projector = new CodexAppServerOperationProjector();
+  projector.bindRootThread("root");
+  projector.confirmRootTurn("root", "turn");
+  const emit = (method: "item/started" | "item/completed", item: Record<string, unknown>) =>
+    projector.observe(method, { threadId: "root", turnId: "turn", item });
+  const peerBody = "build 12345 is ready; use C:\\build\\12345; password=PRIVATE_PEER_BODY";
+  const redactedPeerBody = "build 12345 is ready; use C:\\build\\12345; password=[REDACTED]";
+  const sendInput = { hostId: `h_${"A".repeat(43)}`, sessionId: `s_${"B".repeat(43)}`, message: peerBody };
+  const observations = [
+    ...emit("item/started", { type: "mcpToolCall", id: "send-raw", tool: "SessionSend", arguments: sendInput }),
+    ...emit("item/completed", { type: "mcpToolCall", id: "send-raw", tool: "SessionSend", arguments: sendInput, status: "completed", result: "accepted" }),
+    ...emit("item/completed", { type: "mcpToolCall", id: "send-structured", tool: "SessionSend", status: "completed", result: { content: [{ type: "text", text: "accepted" }] } }),
+    ...emit("item/completed", { type: "dynamicToolCall", id: "send-dynamic", tool: "SessionSend", status: "completed", success: true, contentItems: [{ type: "inputText", text: "accepted" }] }),
+  ];
+  assert.equal(observations[0]?.toolInput?.message, redactedPeerBody);
+  assert.equal(observations[0]?.toolInput?.hostId, sendInput.hostId);
+  assert.equal(observations[0]?.toolInput?.sessionId, sendInput.sessionId);
+  assert.equal(observations[1]?.toolInput, undefined, "the completion does not repeat the call input");
+  const state = createEvidenceState();
+  const record = (event: ExecutorToolObservation) => recordObservedToolEventEvidence({
+    ...event, state, cwd: process.cwd(), selectedRoot: process.cwd(), adapter: "codex-cli",
+  }).event;
+  assert.equal(record(observations[1]!).detail, "[peer send diagnostic withheld]", "raw text is not a closed outcome");
+  assert.equal(record(observations[2]!).detail, "accepted");
+  assert.equal(record(observations[3]!).detail, "accepted");
+  const declined = emit("item/completed", { type: "mcpToolCall", id: "declined", tool: "SessionSend",
+    arguments: sendInput, status: "declined", result: { content: [{ type: "text", text: peerBody }] } });
+  assert.equal(reportedToolOutcome(record(declined[0]!)), "declined");
+  assert.doesNotMatch(JSON.stringify(state.events), /PRIVATE_PEER_BODY/);
+
+  const cloneSecret = "CLONE_SECRET";
+  const cloneInput = { workspace: cloneSecret, createWorkspace: { repository: cloneSecret } };
+  observations.push(
+    ...emit("item/started", { type: "mcpToolCall", id: "clone", tool: "SessionSpawn", arguments: cloneInput }),
+    ...emit("item/completed", { type: "mcpToolCall", id: "clone", tool: "SessionSpawn", arguments: cloneInput, status: "completed", result: { input: cloneInput, output: cloneSecret } }),
+  );
+  assert.equal(observations[4]?.toolInput?.createWorkspace, "[clone request withheld]");
+  assert.equal((observations[5]?.result as Record<string, unknown>).result, "[clone request withheld]");
+  observations.push(
+    ...emit("item/started", { type: "mcpToolCall", id: "clone-missing", tool: "SessionSpawn", arguments: { createWorkspace: false } }),
+    ...emit("item/completed", { type: "mcpToolCall", id: "clone-missing", tool: "SessionSpawn", status: "completed", result: { output: cloneSecret } }),
+  );
+  assert.equal((observations[7]?.result as Record<string, unknown>).result, "[clone request withheld]", "missing completion arguments fail closed");
+  assert.doesNotMatch(JSON.stringify(observations), /PRIVATE_PEER_BODY|CLONE_SECRET/);
 });
 
 test("Codex terminal interrupt requires native confirmation and actual child close for acknowledgement", async () => {

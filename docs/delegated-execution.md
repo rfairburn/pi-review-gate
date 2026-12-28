@@ -197,6 +197,9 @@ interface change; the parent decides which tasks need a steer.
 Findings, questions, and responses are advisory. The parent chooses the affected
 tasks and relays instructions through authoritative `SubtasksSteer`. Workers continue
 independent work and report unresolved blockers; silence is not approval.
+The worker's reviewer can inspect the outgoing message and reported result in
+the [tool history](review-workflow.md). The parent's notification is not a
+second tool call or proof that the parent read it.
 
 When messaging is enabled, a message wakes a quiet parent. Brief compact batching is
 independent of `SubtasksWatch`. `SubtasksInspect` is unchanged, and there is no
@@ -343,6 +346,20 @@ current-work tool evidence. The
 [review workflow](review-workflow.md#review-evidence-methods) owns that evidence
 contract and the warning-bearing fallback, including allowed first-baseline
 fallback for InPlace before work.
+
+Pi, Claude Code and Codex workers use the same [reviewer tool history](review-workflow.md#inspecting-tool-history)
+as primary sessions. An earlier failure stays inspectable after a correction,
+without sending the whole log to every reviewer. A native child’s observations
+are separate from the parent’s assignment and the result returned to it.
+For an independently running native child or a buffered start, InPlace cannot
+use the file's state at delivery to prove the write changed nothing. A known
+write without that proof still requires review after a pass.
+Codex workers follow agents launched by the root or by an already attributed
+agent. A resumed worker can follow a previously confirmed child when addressed
+again in that session. If the worker cannot prove the relationship (for example
+after a restart), the reviewer sees a coverage gap, not a guessed attribution.
+Collaboration, image and sleep calls do not count as writes or trigger review
+on their own. A missing outcome means “not reported”, not success.
 
 Tool-only review never replaces the isolated input capture needed to construct a
 worker workspace, nor its verified candidate checkpoint or landing inputs. Even

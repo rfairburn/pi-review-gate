@@ -117,6 +117,12 @@ test("bounded native arguments use Pi's actual command, structured and browser d
   }
   const ordinary = projectObservedToolEvidence({ ...base, stage: "start", toolInput: cases[0]!.toolInput });
   assert.equal(ordinary.event.detail, "npm run check:static\nnode --test suite.js");
+  const toolInput = { command: "inspect", target: "build", password: "fixture-secret" };
+  const toolName = "mcp__example__request";
+  const generic = projectObservedToolEvidence({ ...base, stage: "start", toolInput, toolName });
+  assert.deepEqual(display(generic.event), await piCall(toolName, toolInput));
+  assert.deepEqual(JSON.parse(generic.event.detail!), { command: "inspect", target: "build", password: "[REDACTED]" });
+  assert.deepEqual(generic.event.candidatePaths, []);
 
   // Native path spellings are display only, even for mutation tools.
   const edit = projectObservedToolEvidence({ ...base, stage: "start", toolName: "edit",
@@ -190,14 +196,24 @@ test("bounded native evidence reports Pi detail clipping without changing the di
   assert.deepEqual(display(call.event), await piCall(base.toolName, { command }));
   assert.equal(call.incomplete, true);
   assert.equal(call.event.summary.length, 1000 + marker.length);
-  assert.equal(call.event.detail!.length, 20_000 + marker.length);
+  assert.ok(call.event.detail!.length <= 20_000);
+  assert.match(call.event.detail!, /^echo x+\n\[.*characters .* omitted .*\]\nx+$/);
 
   const result = "x".repeat(50_100);
   const end = projectObservedToolEvidence({ ...base, stage: "end", result, isError: true });
   assert.deepEqual({ ...display(end.event), riskSignals: end.event.riskSignals }, piResult(result, true));
   assert.equal(end.incomplete, true);
   assert.equal(end.event.summary.length, "error: ".length + 1000 + marker.length);
-  assert.equal(end.event.detail!.length, 50_000 + marker.length);
+  assert.ok(end.event.detail!.length <= 50_000);
+  assert.match(end.event.detail!, /^x+\n\[.*characters .* omitted .*\]\nx+$/);
+
+  const overIngress = `head${"y".repeat(100_000)}tail`;
+  for (const { event } of [
+    projectObservedToolEvidence({ ...base, stage: "start", toolInput: { command: overIngress } }),
+    projectObservedToolEvidence({ ...base, stage: "end", result: overIngress }),
+  ]) {
+    assert.match(event.detail!, /^heady+\n\[.*characters \d+-\d+ of 100008 omitted .*\]\ny+tail$/);
+  }
 
   const exact = `${"x".repeat(1000 - marker.length)}${marker}`;
   assert.equal(projectObservedToolEvidence({ ...base, stage: "end", result: exact }).incomplete, false);
@@ -257,10 +273,15 @@ test("native ingress budgets structure and aggregate text and never formats a pa
     result: Object.fromEntries(Array.from({ length: 31 }, (_, index) => [`key${index}`, index])),
   });
   assert.equal(many.incomplete, true);
-  assert.equal(Object.keys(JSON.parse(many.event.detail!)).length, 30);
+  assert.equal(JSON.parse(many.event.detail!).key30, 30);
+  assert.match(many.event.detail!, /entries 16-16 of 31 omitted/);
   const items = projectObservedToolEvidence({ ...base, stage: "end", result: Array(21).fill(0) });
   assert.equal(items.incomplete, true);
-  assert.deepEqual(JSON.parse(items.event.detail!), Array(20).fill(0));
+  assert.deepEqual(JSON.parse(items.event.detail!), [...Array(10).fill(0), "[... truncated: entries 11-11 of 21 omitted ...]", ...Array(10).fill(0)]);
+  const stream = projectObservedToolEvidence({ ...base, stage: "end", result: {
+    content: Array.from({ length: 42 }, (_, n) => ({ text: `diagnostic-${n}` })),
+  } });
+  assert.match(stream.event.detail!, /^diagnostic-0[^]+entries 11-32 of 42 omitted[^]+diagnostic-41$/);
 
   const branches = Array.from({ length: 15 }, () => Array.from({ length: 10 }, () => Array(8).fill(null)));
   const nodes = projectObservedToolEvidence({ ...base, stage: "end", result: branches });
@@ -271,8 +292,9 @@ test("native ingress budgets structure and aggregate text and never formats a pa
     first: "a".repeat(35_000), second: `fixture-aggregate-prefix${"z".repeat(30_000)}`,
   } });
   assert.equal(budget.incomplete, true);
-  assert.equal(JSON.parse(budget.event.detail!).second, omitted);
-  assert.doesNotMatch(budget.event.summary + budget.event.detail, /fixture-aggregate-prefix/);
+  const retained = JSON.parse(budget.event.detail!);
+  assert.match(retained.second, /^fixture-aggregate-prefixz+/);
+  assert.match(budget.event.detail!, /characters .* omitted/);
 
 });
 
@@ -281,7 +303,7 @@ test("native ingress cannot switch from Pi's selected display branch and reveal 
   const result = { content: [{ text: "fixture-partial-stream" }, { text: "x".repeat(64_001) }], details: ignored };
   const blocks = projectObservedToolEvidence({ ...base, stage: "end", result });
   assert.equal(blocks.incomplete, true);
-  assert.deepEqual(display(blocks.event), { summary: omitted, detail: omitted });
+  assert.match(blocks.event.detail!, /^fixture-partial-stream[^]+characters .* omitted [^]+x+$/);
   const piBlocks = piResult(result);
   assert.match(piBlocks.detail!, /^fixture-partial-stream/);
   for (const item of [blocks.event, piBlocks]) assert.doesNotMatch(item.summary + item.detail, /synthetic-ignored-value/);
@@ -295,7 +317,8 @@ test("native ingress cannot switch from Pi's selected display branch and reveal 
   const oversized = { ...earlierFields, cmd: "x".repeat(40_001) };
   const unavailable = projectObservedToolEvidence({ ...base, stage: "start", toolInput: oversized });
   assert.equal(unavailable.incomplete, true);
-  assert.deepEqual(display(unavailable.event), { summary: omitted, detail: omitted });
+  assert.match(unavailable.event.detail!, /^x+[^]+characters .* omitted [^]+x+$/);
+  assert.deepEqual(unavailable.event.candidatePaths, []);
   for (const item of [unavailable.event, await piCall(base.toolName, oversized)]) {
     assert.doesNotMatch(item.summary + item.detail, /synthetic-ignored-value/);
   }
@@ -308,7 +331,7 @@ test("native ingress cannot switch from Pi's selected display branch and reveal 
   const structured = JSON.parse(emptyAlias.event.detail!);
   assert.equal(structured.field0, 0);
   assert.equal(structured.cmd, "echo not selected");
-  assert.ok(!Object.hasOwn(structured, "command"));
+  assert.equal(structured.command, "");
 });
 
 test("native text branch skips unsupported or wide result siblings that Pi does not display", () => {

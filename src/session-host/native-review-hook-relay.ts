@@ -90,8 +90,18 @@
 import { createHash } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import { isAbsolute } from "node:path";
-import { MAX_OBSERVED_CONTENT_CHARS, OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence } from "../evidence";
-import { redactSensitiveText } from "../redaction";
+import {
+  EVIDENCE_TEXT_TRUNCATION_MARKER,
+  MAX_OBSERVED_CONTENT_CHARS,
+  OMITTED_DIFF_EVIDENCE,
+  boundedStructuredDetail,
+  claudeBytePayload,
+  claudeMediaRecord,
+  clipMiddle,
+  projectObservedToolEvidence,
+  retainedPositions,
+} from "../evidence";
+import { redactSensitiveText, redactSensitiveValue } from "../redaction";
 import { isRecord } from "../record-guard";
 import type {
   ClaudeReviewEvidenceTool,
@@ -110,10 +120,12 @@ import {
   NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV,
   NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
   NATIVE_REVIEW_TOOL_OBSERVATION_ACK,
+  decodeNativeReviewClientFrame,
   decodeNativeReviewServerFrame,
   encodeNativeReviewRequestFrame,
   encodeNativeReviewToolObservation,
   hasClaudeReviewToolEvidence,
+  isClaudeReviewChildAgentId,
   isClaudeReviewRootPayload,
   isClaudeReviewToolEventName,
   isClaudeReviewToolIdentity,
@@ -121,6 +133,7 @@ import {
   isNativeReviewHookEventName,
   parseNativeReviewBootstrap,
   parseNativeReviewBootstrapEnv,
+  redactNativeReviewToolObservation,
   sanitizeNativeReviewProviderInput,
 } from "./native-review-hook-protocol";
 import {
@@ -626,23 +639,63 @@ function readBoundedStdin(
   });
 }
 
-type FieldSelector = (value: unknown, lost: () => void) => unknown;
+type ClipCallback = (key?: string) => void;
+type FieldSelector = (value: unknown, lost: () => void, onClip?: ClipCallback) => unknown;
 type ToolFields = Readonly<Record<string, FieldSelector>>;
 
-function selectText(max: number): FieldSelector {
-  return (value, lost) => {
+function selectText(max: number, clipOversized = false): FieldSelector {
+  return (value, lost, onClip) => {
     // Never clip unredacted text mid-secret. Tagged media is excluded by the
     // tool selectors; also omit binary controls and encoded media URLs in
-    // otherwise text-only fields.
-    if (typeof value === "string" && value.length <= max
-      && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f\u2028\u2029]/u.test(value)
-      && !/\bdata:[^\s,]*;base64,/iu.test(value)) return value;
-    lost();
-    return undefined;
+    // otherwise text-only fields. When enabled, oversized text keeps both
+    // ends after redaction; the shared projector owns the final evidence budget.
+    if (typeof value !== "string"
+      || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f\u2028\u2029]/u.test(value)
+      || /\bdata:[^\s,]*;base64,/iu.test(value)) {
+      lost();
+      return undefined;
+    }
+    const clip = (text: string): string => clipMiddle(text, max, () => {
+      lost();
+      onClip?.();
+    });
+    if (value.length <= max) {
+      if (!clipOversized) return value;
+      const redacted = redactSensitiveText(value);
+      // Keep short raw commands available to the shared classifier. Only a
+      // redaction-driven overflow needs the diagnostic head/tail projection.
+      return redacted.length <= max ? value : clip(redacted);
+    }
+    if (!clipOversized) {
+      lost();
+      return undefined;
+    }
+    return clip(redactSensitiveText(value));
   };
 }
 
 const fieldText = selectText(MAX_OBSERVED_CONTENT_CHARS);
+const clippedFieldText = selectText(MAX_OBSERVED_CONTENT_CHARS, true);
+// The provider frame is already bounded. Validate file text before clipping,
+// leaving room for the full path and JSON framing in the call. A missing
+// part of the body does not make the independently retained path untrusted.
+const frameText = selectText(MAX_NATIVE_REVIEW_STDIN_BYTES);
+// Bound all the edit arguments together below. Clipping old and new strings
+// separately first would make the final gap count an intermediate excerpt.
+const fileInputText: FieldSelector = (value, lost, onClip) => {
+  const text = frameText(value, lost);
+  if (typeof text === "string" && text.length > MAX_OBSERVED_CONTENT_CHARS) {
+    lost();
+    onClip?.();
+  }
+  return text;
+};
+const fileText: FieldSelector = (value, lost) => {
+  const text = frameText(value, lost);
+  if (typeof text !== "string" || text.length <= MAX_OBSERVED_CONTENT_CHARS) return text;
+  lost();
+  return boundedStructuredDetail(redactSensitiveText(text), MAX_OBSERVED_CONTENT_CHARS - 1_000);
+};
 const fieldNumber: FieldSelector = (value, lost) => {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   lost();
@@ -654,12 +707,17 @@ const fieldBoolean: FieldSelector = (value, lost) => {
   return undefined;
 };
 
-function selectFields(fields: ToolFields, value: unknown, lost: () => void): Record<string, unknown> | undefined {
+function selectFields(
+  fields: ToolFields,
+  value: unknown,
+  lost: () => void,
+  onClip?: ClipCallback,
+): Record<string, unknown> | undefined {
   if (!isRecord(value) || Array.isArray(value)) { lost(); return undefined; }
   const selected: Record<string, unknown> = {};
   for (const [key, select] of Object.entries(fields)) {
     if (!Object.hasOwn(value, key)) continue;
-    const retained = select(value[key], lost);
+    const retained = select(value[key], lost, onClip ? () => onClip(key) : undefined);
     if (retained !== undefined) selected[key] = retained;
   }
   if (Object.keys(selected).length > 0) return selected;
@@ -667,17 +725,27 @@ function selectFields(fields: ToolFields, value: unknown, lost: () => void): Rec
   return undefined;
 }
 
-const fieldObject = (fields: ToolFields): FieldSelector => (value, lost) => selectFields(fields, value, lost);
-const fieldList = (item: FieldSelector): FieldSelector => (value, lost) => {
+const fieldObject = (fields: ToolFields): FieldSelector => (value, lost, onClip) => selectFields(fields, value, lost, onClip);
+const fieldList = (item: FieldSelector, keep?: number): FieldSelector => (value, lost, onClip) => {
   if (!Array.isArray(value)) { lost(); return undefined; }
-  if (value.length > 20) lost();
-  return value.slice(0, 20).flatMap((entry) => {
-    const retained = item(entry, lost);
-    return retained === undefined ? [] : [retained];
-  });
+  const retained: unknown[] = [];
+  // Keep a slot for one explicit omitted-range marker so the tail survives
+  // instead of being silently discarded by the old head-only projection.
+  const limit = keep ?? (value.length > 20 ? 18 : 20);
+  for (const position of retainedPositions(value.length, limit)) {
+    if (typeof position === "string") {
+      lost();
+      onClip?.();
+      retained.push(position);
+      continue;
+    }
+    const selected = item(value[position], lost, onClip);
+    if (selected !== undefined) retained.push(selected);
+  }
+  return retained;
 };
 
-const editFields = { old_string: fieldText, new_string: fieldText, replace_all: fieldBoolean };
+const editFields = { old_string: fileInputText, new_string: fileInputText, replace_all: fieldBoolean };
 /** Decides only whether the call was observed whole, by the generic list and text bounds. */
 const patchList = fieldList(fieldObject({
   oldStart: fieldNumber, oldLines: fieldNumber, newStart: fieldNumber, newLines: fieldNumber, lines: fieldList(fieldText),
@@ -687,70 +755,55 @@ const MAX_PATCH_DETAIL_CHARS = 48_000;
 
 /**
  * #1222: Claude's structured hunks as one unified diff text, since the generic
- * list cap keeps only 20 lines of a hunk. Whatever this leaves out is named in
- * `diffOmitted` and never changes whether the call counts as observed whole. An
- * over-limit diff is redacted whole first, then keeps its leading whole hunks.
+ * list cap keeps only 20 lines of a hunk. Redact the complete diff before
+ * bounding it, so even a single oversized line has a useful head and tail.
  */
-function unifiedPatch(patch: readonly unknown[]): { diff?: string; diffOmitted?: string } {
+function unifiedPatch(patch: readonly unknown[], lost: () => void): { diff?: string; diffOmitted?: string } {
   const hunks: string[] = [];
   let unreadable = false;
   for (const hunk of patch) {
     if (!isRecord(hunk) || ![hunk.oldStart, hunk.oldLines, hunk.newStart, hunk.newLines].every(Number.isSafeInteger)
       || !Array.isArray(hunk.lines) || !hunk.lines.every((line) => typeof line === "string")) return { diffOmitted: OMITTED_DIFF_EVIDENCE };
     const lines = (hunk.lines as string[]).map((line) =>
-      fieldText(line, () => { unreadable = true; }) ?? `${line.slice(0, 1)}[line not captured]`);
+      frameText(line, () => { unreadable = true; }) ?? `${line.slice(0, 1)}[line not captured]`);
     hunks.push([`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`, ...lines].join("\n"));
   }
-  const notes = unreadable ? ["some lines not captured: unreadable or over the size limit"] : [];
-  const retained = (text: string) => ({ diff: text, ...(notes.length ? { diffOmitted: notes.join("; ") } : {}) });
-  const diff = hunks.join("\n");
-  if (JSON.stringify(diff).length <= MAX_PATCH_DETAIL_CHARS) return retained(diff);
-  const kept: string[] = [];
-  let used = 0;
-  for (const hunk of redactSensitiveText(diff).split(/\n(?=@@ -)/u)) {
-    used += JSON.stringify(hunk).length;
-    if (used > MAX_PATCH_DETAIL_CHARS) {
-      // Redaction alone can make every hunk fit, so only a real stop is named.
-      notes.push("later hunks not captured: over the size limit");
-      break;
-    }
-    kept.push(hunk);
-  }
-  return kept.length ? retained(kept.join("\n")) : { diffOmitted: OMITTED_DIFF_EVIDENCE };
+  const diff = boundedStructuredDetail(redactSensitiveText(hunks.join("\n")), MAX_PATCH_DETAIL_CHARS, lost);
+  return { diff: diff as string, ...(unreadable ? { diffOmitted: "some lines not captured: unreadable" } : {}) };
 }
 const searchFields = { pattern: fieldText, path: fieldText };
 const matches = { filenames: fieldList(fieldText), numFiles: fieldNumber, truncated: fieldBoolean };
 
 /** Explicit SDK tool fields, not recursive copying (including for unfamiliar tools or fields). */
-const shellInput = { command: fieldText, timeout: fieldNumber, run_in_background: fieldBoolean };
+const shellInput = { command: clippedFieldText, timeout: fieldNumber, run_in_background: fieldBoolean };
 const toolFields: Record<ClaudeReviewEvidenceTool, { input: ToolFields; output?: ToolFields }> = {
   Bash: { input: shellInput },
   PowerShell: { input: shellInput },
   Read: { input: { file_path: fieldText, offset: fieldNumber, limit: fieldNumber, pages: fieldText } },
   Write: {
-    input: { file_path: fieldText, content: fieldText },
-    output: { type: fieldText, filePath: fieldText, content: fieldText, structuredPatch: patchList, userModified: fieldBoolean },
+    input: { file_path: fieldText, content: fileInputText },
+    output: { type: fieldText, filePath: fieldText, content: fileText, structuredPatch: patchList, userModified: fieldBoolean },
   },
   Edit: {
     input: { file_path: fieldText, ...editFields },
-    output: { filePath: fieldText, oldString: fieldText, newString: fieldText, structuredPatch: patchList, replaceAll: fieldBoolean, userModified: fieldBoolean },
+    output: { filePath: fieldText, oldString: fileText, newString: fileText, structuredPatch: patchList, replaceAll: fieldBoolean, userModified: fieldBoolean },
   },
   MultiEdit: {
     input: { file_path: fieldText, edits: fieldList(fieldObject(editFields)) },
     output: { filePath: fieldText, structuredPatch: patchList, userModified: fieldBoolean },
   },
   NotebookEdit: {
-    input: { notebook_path: fieldText, cell_id: fieldText, new_source: fieldText, cell_type: fieldText, edit_mode: fieldText },
-    output: { cell_id: fieldText, old_source: fieldText, new_source: fieldText, cell_type: fieldText, language: fieldText, edit_mode: fieldText, error: fieldText },
+    input: { notebook_path: fieldText, cell_id: fieldText, new_source: fileInputText, cell_type: fieldText, edit_mode: fieldText },
+    output: { cell_id: fieldText, old_source: fileText, new_source: fileText, cell_type: fieldText, language: fieldText, edit_mode: fieldText, error: clippedFieldText },
   },
   Glob: { input: searchFields, output: { ...matches, totalMatches: fieldNumber, countIsComplete: fieldBoolean } },
   Grep: {
     input: { ...searchFields, glob: fieldText, type: fieldText, output_mode: fieldText, head_limit: fieldNumber, offset: fieldNumber },
-    output: { ...matches, mode: fieldText, content: fieldText, numLines: fieldNumber, numMatches: fieldNumber },
+    output: { ...matches, mode: fieldText, content: fileText, numLines: fieldNumber, numMatches: fieldNumber },
   },
   WebFetch: {
     input: { url: fieldText, prompt: fieldText },
-    output: { url: fieldText, code: fieldNumber, codeText: fieldText, result: fieldText },
+    output: { url: fieldText, code: fieldNumber, codeText: fieldText, result: clippedFieldText },
   },
   WebSearch: {
     input: { query: fieldText, allowed_domains: fieldList(fieldText), blocked_domains: fieldList(fieldText) },
@@ -769,7 +822,7 @@ function selectBashResult(value: unknown, error: unknown, isError: boolean, lost
     } else {
       for (const key of ["stdout", "stderr"]) {
         if (!Object.hasOwn(value, key)) continue;
-        const selected = fieldText(value[key], lost);
+        const selected = clippedFieldText(value[key], lost);
         if (typeof selected === "string") output.push(`${key}:\n${selected}`);
       }
     }
@@ -778,7 +831,7 @@ function selectBashResult(value: unknown, error: unknown, isError: boolean, lost
     if (!output.length) lost();
   } else if (!isError || value !== undefined) lost();
   if (isError) {
-    const selected = fieldText(error, lost);
+    const selected = clippedFieldText(error, lost);
     if (typeof selected === "string") output.push(`error:\n${selected}`);
   }
   // Preserve both streams with explicit boundaries as canonical textual tool
@@ -786,41 +839,414 @@ function selectBashResult(value: unknown, error: unknown, isError: boolean, lost
   return output.length ? output.join("\n") : undefined;
 }
 
+const JSON_OMIT = Symbol("omitted-json-value");
+
+const delegatedInputFields: ToolFields = {
+  description: clippedFieldText,
+  prompt: clippedFieldText,
+  subagent_type: clippedFieldText,
+  model: clippedFieldText,
+  run_in_background: fieldBoolean,
+};
+const delegatedTaskInputFields: ToolFields = {
+  name: clippedFieldText,
+  mode: clippedFieldText,
+  isolation: clippedFieldText,
+};
+const delegatedResultFields: ToolFields = {
+  agentId: clippedFieldText,
+  agentType: clippedFieldText,
+  taskId: clippedFieldText,
+  status: clippedFieldText,
+  description: clippedFieldText,
+  prompt: clippedFieldText,
+  report: clippedFieldText,
+  totalToolUseCount: fieldNumber,
+  totalDurationMs: fieldNumber,
+  totalTokens: fieldNumber,
+  content: delegatedContent,
+  output: delegatedContent,
+};
+
+function delegatedContent(value: unknown, lost: () => void, onClip?: ClipCallback): unknown {
+  if (typeof value === "string") return clippedFieldText(value, lost, onClip);
+  if (!Array.isArray(value)) {
+    lost();
+    return undefined;
+  }
+  const content: string[] = [];
+  for (const position of retainedPositions(value.length, 20)) {
+    if (typeof position === "string") {
+      lost();
+      content.push(position);
+      continue;
+    }
+    const block = value[position];
+    if (typeof block === "string") {
+      const text = clippedFieldText(block, lost, onClip);
+      if (typeof text === "string") content.push(text);
+      continue;
+    }
+    if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") {
+      lost();
+      continue;
+    }
+    const text = clippedFieldText(block.text, lost, onClip);
+    if (typeof text === "string") content.push(text);
+  }
+  // Keep the result object-shaped for the wire verifier. A top-level content
+  // array would otherwise be formatted as bare text and rejected there. The
+  // final text selector redacts before clipping and names the omitted range.
+  return clippedFieldText(content.join("\n"), lost, onClip);
+}
+
+function selectDelegatedFields(fields: ToolFields, value: unknown, lost: () => void): Record<string, unknown> | undefined {
+  const selected = selectFields(fields, value, lost);
+  if (isRecord(value) && !Array.isArray(value)) {
+    for (const key of Object.keys(value)) {
+      if (!Object.hasOwn(fields, key)) lost();
+    }
+  }
+  return selected;
+}
+
+function selectDelegatedResult(response: unknown, lost: () => void): unknown {
+  if (typeof response === "string") {
+    const report = clippedFieldText(response, lost);
+    return report === undefined ? undefined : { report };
+  }
+  if (Array.isArray(response)) return { content: delegatedContent(response, lost) };
+  if (!isRecord(response)) {
+    lost();
+    return undefined;
+  }
+  return selectDelegatedFields(delegatedResultFields, response, lost);
+}
+
+function isPlainJsonRecord(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value) || Array.isArray(value)) return false;
+  try {
+    const prototype = Object.getPrototypeOf(value) as unknown;
+    return prototype === Object.prototype || prototype === null;
+  } catch {
+    return false;
+  }
+}
+
+function sensitiveJsonKey(key: string): boolean {
+  const assignment = `${JSON.stringify(key)}: null`;
+  return redactSensitiveText(assignment) !== assignment;
+}
+
+function omitJsonKey(key: string, media: boolean, value: unknown): boolean {
+  const normalized = key.toLowerCase();
+  if (normalized === "transcript_path" || normalized === "agent_transcript_path" || normalized === "transcriptpath") return true;
+  if (claudeBytePayload(key, value)) return true;
+  if (media && ["data", "content"].includes(normalized)) return true;
+  return normalized === "data" && typeof value === "string" && /^data:.*;base64,/iu.test(value);
+}
+
+/** Copy only JSON-shaped, bounded tool data; never recursively retain media or provider transcripts. */
+function projectJsonValue(
+  input: unknown,
+  lost: () => void,
+  depth = 0,
+  media = false,
+  onClip?: ClipCallback,
+): unknown {
+  if (input === null || typeof input === "boolean") return input;
+  if (typeof input === "number") return Number.isFinite(input) ? input : (lost(), JSON_OMIT);
+  if (typeof input === "string") return clippedFieldText(input, lost, onClip) ?? JSON_OMIT;
+  if (depth >= 6 || input === undefined || (typeof input !== "object" && typeof input !== "function")) {
+    lost();
+    return JSON_OMIT;
+  }
+  if (Array.isArray(input)) {
+    if (input.length > 20) lost();
+    const result: unknown[] = [];
+    // Reserve a slot for the shared omission marker before reading values.
+    // This keeps provider-controlled wide arrays bounded during projection;
+    // the shared formatter still owns the final evidence rendering.
+    const positions = retainedPositions(input.length, input.length > 20 ? 18 : 20);
+    for (const position of positions) {
+      if (typeof position === "string") {
+        lost();
+        result.push(position);
+        continue;
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(input, String(position));
+      if (!descriptor) continue;
+      if (!("value" in descriptor)) {
+        lost();
+        continue;
+      }
+      const projected = projectJsonValue(descriptor.value, lost, depth + 1, media, onClip);
+      if (projected !== JSON_OMIT) result.push(projected);
+    }
+    return result;
+  }
+  if (!isPlainJsonRecord(input)) {
+    lost();
+    return JSON_OMIT;
+  }
+  let mediaHere = media;
+  try {
+    mediaHere = media || claudeMediaRecord(input);
+  } catch {
+    lost();
+    return JSON_OMIT;
+  }
+  const result: Record<string, unknown> = {};
+  let keys: (string | symbol)[];
+  try {
+    keys = Reflect.ownKeys(input);
+  } catch {
+    lost();
+    return JSON_OMIT;
+  }
+  if (keys.length > 30) lost();
+  const positions = retainedPositions(keys.length, keys.length > 30 ? 28 : 30);
+  for (const position of positions) {
+    if (typeof position === "string") {
+      lost();
+      result[EVIDENCE_TEXT_TRUNCATION_MARKER.trimStart()] = position;
+      continue;
+    }
+    const key = keys[position];
+    if (key === undefined) continue;
+    if (typeof key !== "string") {
+      lost();
+      continue;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    if (!descriptor?.enumerable) continue;
+    if (!("value" in descriptor)) {
+      lost();
+      continue;
+    }
+    if (omitJsonKey(key, mediaHere, descriptor.value)) {
+      lost();
+      continue;
+    }
+    if (sensitiveJsonKey(key)) {
+      result[key] = "[REDACTED]";
+      continue;
+    }
+    const projected = projectJsonValue(descriptor.value, lost, depth + 1, mediaHere, onClip);
+    if (projected !== JSON_OMIT) result[key] = projected;
+  }
+  return result;
+}
+
+function projectMcpInput(input: unknown, lost: () => void): Record<string, unknown> | undefined {
+  try {
+    const projected = projectJsonValue(input, lost);
+    const bounded = boundMcpProjectedJson(projected, lost);
+    const value = typeof bounded === "string" ? { input: bounded } : bounded;
+    if (!isPlainJsonRecord(value)) return undefined;
+    // The shared input formatter treats these aliases as plaintext commands.
+    // Wrap only those MCP inputs; ordinary arguments retain their shape while
+    // this lane has its own JSON-safe fallback for the non-shell wire check.
+    const commandAlias = ["command", "cmd", "script", "chars"]
+      .some((key) => typeof value[key] === "string");
+    return commandAlias ? { input: value } : value;
+  } catch {
+    lost();
+    return undefined;
+  }
+}
+
+const MAX_MCP_PROJECTED_JSON_CHARS = MAX_OBSERVED_CONTENT_CHARS * 2;
+
+/** Keep an oversized MCP payload's redacted head and tail ahead of Pi's ingress
+ * budget, which otherwise spends its room on the first long entries. The
+ * shared projector still formats the single resulting value and owns the wire
+ * evidence rendering; this is not a second evidence field. */
+function boundMcpProjectedJson(value: unknown, lost: () => void): unknown {
+  if (value === undefined || value === JSON_OMIT) return value;
+  let encoded: string;
+  try {
+    encoded = JSON.stringify(redactSensitiveValue(value), null, 2) ?? "";
+  } catch {
+    lost();
+    return undefined;
+  }
+  if (encoded.length <= MAX_MCP_PROJECTED_JSON_CHARS) return value;
+  // The shared structured projector redacts strings again. Decode escaped
+  // newlines immediately after redaction markers first, so ASSIGNMENT_RE cannot
+  // consume the escaped newline and the safe text following it.
+  const diagnostic = encoded.replace(/(\[REDACTED\])\\n/g, "$1\n");
+  return clipMiddle(diagnostic, MAX_OBSERVED_CONTENT_CHARS, lost);
+}
+
+function projectMcpResult(response: unknown, lost: () => void): unknown {
+  try {
+    if (response === undefined) {
+      lost();
+      return undefined;
+    }
+    if (typeof response === "string") {
+      const output = clippedFieldText(response, lost);
+      return output === undefined ? undefined : { output };
+    }
+    if (response === null || Array.isArray(response) || !isRecord(response)) {
+      const projected = projectJsonValue(response, lost);
+      return projected === JSON_OMIT ? undefined
+        : { payload: boundMcpProjectedJson(projected, lost) };
+    }
+    if (claudeMediaRecord(response)) {
+      const projected = projectJsonValue(response, lost);
+      if (projected === JSON_OMIT) return undefined;
+      const bounded = boundMcpProjectedJson(projected, lost);
+      return typeof bounded === "string" ? { payload: bounded } : bounded;
+    }
+    const content = Object.getOwnPropertyDescriptor(response, "content");
+    const structured = Object.getOwnPropertyDescriptor(response, "structuredContent");
+    if (!content && !structured) {
+      const projected = projectJsonValue(response, lost);
+      if (projected === JSON_OMIT) return undefined;
+      const bounded = boundMcpProjectedJson(projected, lost);
+      return typeof bounded === "string" ? { payload: bounded } : bounded;
+    }
+    // MCP's transport envelope is not additional tool evidence. Project only
+    // its payload, never isError/error or unrelated provider metadata. The
+    // payload wrapper keeps the canonical detail JSON-shaped for verification.
+    const result: Record<string, unknown> = {};
+    if (content?.enumerable && "value" in content) {
+      const projected = projectJsonValue(content.value, lost);
+      if (projected !== JSON_OMIT) {
+        result.payload = boundMcpProjectedJson(projected, lost);
+      }
+    }
+    if (structured?.enumerable && "value" in structured) {
+      const projected = projectJsonValue(structured.value, lost);
+      if (projected !== JSON_OMIT) {
+        result.structuredContent = boundMcpProjectedJson(projected, lost);
+      }
+    }
+    return Object.keys(result).length === 0 ? undefined : result;
+  } catch {
+    lost();
+    return undefined;
+  }
+}
+
+type ObservedToolProjection = ReturnType<typeof projectObservedToolEvidence>;
+
+/** Keep the summary derived from the exact bounded detail that will cross the
+ * wire. The shared formatter can clip a structured detail after deriving its
+ * first summary; reprojecting the retained JSON makes both canonical displays
+ * verifiable at ingress without retaining a second/raw representation. */
+function stabilizeClippedProjection(
+  projected: ObservedToolProjection,
+  common: { toolName: string; adapter: string; observationId: string },
+  stage: "start" | "end",
+  isError?: boolean,
+): ObservedToolProjection {
+  const detail = projected.event.detail;
+  if (!projected.incomplete || detail === undefined
+    || !/\[\.\.\. truncated: (?:characters|entries|items) \d+-\d+ of \d+ omitted \.\.\.\]|fields \d+-\d+ of \d+ omitted|\[\.\.\. truncated \.\.\.\]/u.test(detail)) return projected;
+  try {
+    const decoded: unknown = JSON.parse(detail);
+    if (!isRecord(decoded) || Array.isArray(decoded)) return projected;
+    const again = stage === "start"
+      ? projectObservedToolEvidence({ ...common, stage, toolInput: decoded })
+      : projectObservedToolEvidence({ ...common, stage, result: decoded, isError });
+    if (again.event.detail !== detail) return projected;
+    return { ...projected, event: { ...projected.event, summary: again.event.summary } };
+  } catch {
+    return projected;
+  }
+}
+
 function projectClaudeToolObservation(
   value: unknown,
   event: ClaudeReviewToolEventName,
 ): NativeReviewToolObservation | undefined {
-  if (!isRecord(value) || value.hook_event_name !== event || !isClaudeReviewRootPayload(value)) return undefined;
-  const { session_id: sessionId, prompt_id: turnId, tool_use_id: toolId, tool_name: toolName } = value;
-  if (!isClaudeReviewToolIdentity(sessionId) || !isClaudeReviewToolIdentity(turnId)
-    || !isClaudeReviewToolIdentity(toolId, 200) || !isClaudeReviewToolName(toolName)) return undefined;
+  if (!isRecord(value) || value.hook_event_name !== event) return undefined;
+  const { session_id: sessionId, tool_use_id: toolId, tool_name: toolName } = value;
+  if (!isClaudeReviewToolIdentity(sessionId) || !isClaudeReviewToolIdentity(toolId, 200)
+    || !isClaudeReviewToolName(toolName)) return undefined;
+  const parentToolUseId = value.parent_tool_use_id;
+  const hasParent = parentToolUseId !== null && parentToolUseId !== undefined;
+  if (hasParent && !isClaudeReviewChildAgentId(parentToolUseId)) return undefined;
+  let childAgentId: string | undefined;
+  let turnId: unknown;
+  if (Object.hasOwn(value, "agent_id")) {
+    if (!isClaudeReviewChildAgentId(value.agent_id)) return undefined;
+    childAgentId = value.agent_id;
+  } else if (hasParent) {
+    // Some SDK hook envelopes expose only the parent call. It is still a
+    // child scope, never a reason to reclassify the operation as root.
+    childAgentId = parentToolUseId;
+  } else if (!isClaudeReviewRootPayload(value)) {
+    return undefined;
+  }
+  if (childAgentId === undefined) {
+    turnId = value.prompt_id;
+    if (!isClaudeReviewToolIdentity(turnId)) return undefined;
+  } else {
+    const promptId = value.prompt_id;
+    const fallbackTurnId = value.turn_id;
+    if ((promptId !== undefined && !isClaudeReviewToolIdentity(promptId))
+      || (fallbackTurnId !== undefined && !isClaudeReviewToolIdentity(fallbackTurnId))
+      || (promptId !== undefined && fallbackTurnId !== undefined && promptId !== fallbackTurnId)) return undefined;
+    turnId = promptId ?? fallbackTurnId;
+    if (!isClaudeReviewToolIdentity(turnId)) return undefined;
+  }
   const response = value.tool_response;
   // #961: an MCP result envelope can report failure on PostToolUse through its
-  // explicit error bit; reading that flag retains none of its content.
+  // explicit error bit. Managed failures remain identity-only below; other MCP
+  // results use the bounded projection without copying the transport envelope.
   const isError = event === "PostToolUseFailure" || (toolName.startsWith("mcp__")
-    && isRecord(response) && !Array.isArray(response) && Array.isArray(response.content) && response.isError === true);
+    && isRecord(response) && !Array.isArray(response) && response.isError === true);
   // #1222: an interrupted or still-running shell command has no final outcome,
   // even though its hook event is the success one.
   const outcome = !isError && isNativeHookShellLaunchTool(toolName) && isRecord(response)
     && (response.interrupted === true || response.backgroundTaskId != null) ? undefined : isError;
-  // #961: every root call is named by its exact tool name, call id, and genuine
+  // #961: every call is named by its exact tool name, call id, and genuine
   // observed outcome (the event it arrived on): a missing result is the fixed
   // identity-only result. A start is never synthesized: an uncaptured input
   // stays absent, so a same-turn response still withholds a possible
   // prior-exchange tail instead of treating an identity as an established start.
   type Edge = NativeReviewToolObservation["result"];
-  const edges = (call: Edge, result: Edge) => ({ ...(call !== undefined ? { call } : {}), result: result ?? identityResult });
   const identityResult = claudeReviewIdentityEvidence(toolName, toolId, outcome);
+  const edges = (call: Edge, result: Edge) => ({
+    ...(call !== undefined ? { call } : {}),
+    result: result ?? identityResult,
+  });
   const managed = parseClaudeReviewManagedToolName(toolName);
-  // Agent/Task, third-party MCP, and all other unsupported tools carry no input
-  // or output, including failure text: identity and outcome only.
-  if (!hasClaudeReviewToolEvidence(toolName) && managed === undefined) {
-    return { sessionId, turnId, toolId, result: identityResult, incomplete: true };
+  const delegated = (toolName === "Agent" || toolName === "Task") && managed === undefined;
+  const thirdPartyMcp = toolName.startsWith("mcp__") && managed === undefined;
+  // Unknown tools remain identity/outcome only. Agent/Task and third-party MCP
+  // use the explicit bounded projections below; no recursive provider copy.
+  if (!hasClaudeReviewToolEvidence(toolName) && managed === undefined && !delegated && !thirdPartyMcp) {
+    return {
+      sessionId, turnId, toolId,
+      ...(childAgentId === undefined ? {} : { childAgentId }),
+      result: identityResult, incomplete: true,
+    };
   }
 
   let incomplete = false;
   const lost = (): void => { incomplete = true; };
   const common = { toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId };
+  const projectStart = (toolInput: Record<string, unknown>) => stabilizeClippedProjection(
+    projectObservedToolEvidence({ ...common, stage: "start", toolInput }), common, "start",
+  );
+  const projectEnd = (result: unknown) => stabilizeClippedProjection(
+    projectObservedToolEvidence({ ...common, stage: "end", result, isError: outcome }), common, "end", outcome,
+  );
+  const finish = (
+    call: ReturnType<typeof projectObservedToolEvidence> | undefined,
+    end: ReturnType<typeof projectObservedToolEvidence> | undefined,
+    alwaysIncomplete = false,
+  ) => ({
+    sessionId, turnId, toolId,
+    ...(childAgentId === undefined ? {} : { childAgentId }),
+    ...edges(call?.event, end?.event),
+    ...(!alwaysIncomplete && call && end && !incomplete && !call.incomplete && !end.incomplete ? {} : { incomplete: true }),
+  });
   if (managed !== undefined) {
     // Review Gate's own MCP tools: exact schema projections, never a recursive copy.
     const managedInput = projectClaudeManagedToolInput(managed.tool, value.tool_input, lost);
@@ -831,24 +1257,83 @@ function projectClaudeToolObservation(
       : projectObservedToolEvidence({ ...common, stage: "end", result: managedResult, isError });
     // Always incomplete: a managed result is a status summary by design, so it
     // never forms a reviewable pair or changes Tools-only review eligibility.
-    return { sessionId, turnId, toolId, ...edges(call?.event, end?.event), incomplete: true };
+    return finish(call, end, true);
+  }
+  if (delegated) {
+    const fields = { ...delegatedInputFields, ...(toolName === "Task" ? delegatedTaskInputFields : {}) };
+    const toolInput = selectDelegatedFields(fields, value.tool_input, lost);
+    const call = toolInput === undefined ? undefined : projectStart(toolInput);
+    let result: unknown;
+    if (isError) {
+      const error = clippedFieldText(value.error, lost);
+      result = error === undefined ? selectDelegatedResult(response, lost) : { error };
+    } else {
+      result = selectDelegatedResult(response, lost);
+    }
+    const end = result === undefined ? undefined : projectEnd(result);
+    return finish(call, end);
+  }
+  if (thirdPartyMcp) {
+    const toolInput = projectMcpInput(value.tool_input, lost);
+    const call = toolInput === undefined ? undefined : projectStart(toolInput);
+    let result: unknown;
+    if (isError) {
+      const error = clippedFieldText(value.error, lost);
+      result = error === undefined ? projectMcpResult(response, lost) : error;
+    } else {
+      result = projectMcpResult(response, lost);
+    }
+    const end = result === undefined ? undefined : projectEnd(result);
+    return finish(call, end);
   }
   if (!hasClaudeReviewToolEvidence(toolName)) {
-    return { sessionId, turnId, toolId, result: identityResult, incomplete: true };
+    return finish(undefined, undefined);
   }
   const fields = toolFields[toolName];
 
-  const toolInput = selectFields(fields.input, value.tool_input, lost);
+  let clippedInput = false;
+  let clippedOutput = false;
+  let toolInput = selectFields(fields.input, value.tool_input, lost, () => { clippedInput = true; });
   const shell = isNativeHookShellLaunchTool(toolName);
+  if (toolName === "MultiEdit" && toolInput && !clippedInput
+    && JSON.stringify(redactSensitiveValue(toolInput), null, 2).length > MAX_OBSERVED_CONTENT_CHARS) {
+    clippedInput = true;
+    lost();
+  }
+  if (clippedInput && !shell && toolInput) {
+    const pathKey = toolName === "NotebookEdit" ? "notebook_path" : "file_path";
+    const { [pathKey]: path, ...body } = toolInput;
+    const identity = path === undefined ? {} : { [pathKey]: path };
+    const room = MAX_OBSERVED_CONTENT_CHARS - JSON.stringify(identity, null, 2).length;
+    const bound = (candidate: Record<string, unknown>): unknown =>
+      boundedStructuredDetail(redactSensitiveValue(candidate), Math.max(1_000, room));
+    let bounded = bound(body);
+    const rawEdits = isRecord(value.tool_input) ? value.tool_input.edits : undefined;
+    if (toolName === "MultiEdit" && Array.isArray(rawEdits)) {
+      // Even fewer than twenty large edits can exhaust the detail budget even after each
+      // string is clipped. Reselect from the original list with fewer entries
+      // so the marker still describes the full list and both ends survive.
+      for (const keep of [12, 8, 4, 2]) {
+        if (isRecord(bounded)) break;
+        if (rawEdits.length <= keep) continue;
+        const edits = fieldList(fieldObject(editFields), keep)(rawEdits, lost);
+        bounded = bound({ ...body, edits });
+      }
+    }
+    if (isRecord(bounded)) {
+      toolInput = { ...identity, ...bounded };
+      clippedInput = false; // Only the body was shortened; the path is exact.
+    }
+  }
   if (shell && typeof toolInput?.command !== "string") lost();
-  const project = (value: unknown) => projectObservedToolEvidence({ ...common, stage: "end", result: value, isError: outcome });
+  const project = projectEnd;
   let result: unknown;
   if (shell) result = selectBashResult(response, value.error, isError, lost);
-  else if (isError) result = fieldText(value.error, lost);
+  else if (isError) result = clippedFieldText(value.error, lost);
   else if (toolName === "Read") {
     if (isRecord(response) && response.type === "text") {
       const file = selectFields({
-        filePath: fieldText, content: fieldText, numLines: fieldNumber, startLine: fieldNumber, totalLines: fieldNumber,
+        filePath: fieldText, content: fileText, numLines: fieldNumber, startLine: fieldNumber, totalLines: fieldNumber,
       }, response.file, lost);
       if (file) result = { type: "text", file };
       if (typeof file?.content !== "string" || (isRecord(response.file) && response.file.truncatedByTokenCap === true)) lost();
@@ -858,11 +1343,12 @@ function projectClaudeToolObservation(
     // discriminator must not turn an opaque string into reviewable content.
     lost();
   } else if (fields.output) {
-    const selected = selectFields(fields.output, response, lost);
+    const selected = selectFields(fields.output, response, lost, toolName === "Glob" || toolName === "Grep"
+      ? () => { clippedOutput = true; } : undefined);
     // An empty patch can also mean the provider omitted the diff. Compare
     // returned text before redaction, without forwarding the old file.
     if (toolName === "Write" && selected?.type === "update" && typeof selected.content === "string"
-      && isRecord(response) && typeof response.originalFile === "string") {
+      && isRecord(response) && response.content === selected.content && typeof response.originalFile === "string") {
       selected.contentUnchanged = response.originalFile === selected.content;
     }
     // The same fields the Codex lane uses for a provider's unified diff. An
@@ -872,13 +1358,26 @@ function projectClaudeToolObservation(
       // shorter or trimmed diff text cannot make an oversized result look whole.
       if (JSON.stringify(selected, null, 2).length > MAX_PATCH_DETAIL_CHARS - 8_000 && project(selected).incomplete) lost();
       delete selected.structuredPatch;
-      Object.assign(selected, unifiedPatch(response.structuredPatch));
+      Object.assign(selected, unifiedPatch(response.structuredPatch, lost));
     }
     result = selected;
     if (isRecord(response) && (response.truncated === true || response.countIsComplete === false)) lost();
   }
 
-  const call = toolInput === undefined ? undefined : projectObservedToolEvidence({ ...common, stage: "start", toolInput });
+  if (clippedOutput && isRecord(result)) {
+    // A wide result list has its own omitted-range marker. Bound the already
+    // selected object after redaction so the shared projector cannot spend its
+    // remaining budget on the head and discard the marker and tail.
+    const bounded = boundedStructuredDetail(redactSensitiveValue(result), MAX_OBSERVED_CONTENT_CHARS, lost);
+    if (isRecord(bounded)) result = bounded;
+    else lost();
+  }
+  const call = toolInput === undefined ? undefined : projectStart(toolInput);
+  if (clippedInput && call) {
+    // A clipped input is display evidence only. In particular, do not let
+    // shell-write or path classification promote a clipped command/path to authority.
+    call.event = { ...call.event, candidatePaths: [], riskSignals: [] };
+  }
   let end = result === undefined && !isError ? undefined : project(result);
   if (end?.incomplete && isRecord(result) && result.diff !== undefined) {
     // Too large together: keep the actual diff over the whole texts beside it.
@@ -890,11 +1389,7 @@ function projectClaudeToolObservation(
       end = project({ ...bare, diffOmitted: OMITTED_DIFF_EVIDENCE });
     }
   }
-  return {
-    sessionId, turnId, toolId,
-    ...edges(call?.event, end?.event),
-    ...(!call || !end || incomplete || call.incomplete || end.incomplete ? { incomplete: true } : {}),
-  };
+  return finish(call, end);
 }
 
 /** No held exchange: even a silent or hostile peer can only cost a short receipt wait. */
@@ -960,15 +1455,27 @@ async function runClaudeToolObservation(
     // fallback never turns a failure into a success.
     const toolName = (call ?? result)?.toolName;
     const identityResult = toolName === undefined ? undefined
-      : claudeReviewIdentityEvidence(toolName, identity.toolId, event === "PostToolUseFailure" || result?.isError);
-    const line = encodeNativeReviewToolObservation(bootstrap, observation)
+      : claudeReviewIdentityEvidence(
+        toolName, identity.toolId, event === "PostToolUseFailure" || result?.isError,
+      );
+    // Encoding alone only checks the unauthenticated shape. Verify the exact
+    // candidate with the broker's redacting decoder too, so an edge that the
+    // host would reject cannot strand the observation instead of falling back.
+    const deliverable = (candidate: NativeReviewToolObservation): string | undefined => {
+      const candidateLine = encodeNativeReviewToolObservation(bootstrap, candidate);
+      if (candidateLine === undefined) return undefined;
+      const decoded = decodeNativeReviewClientFrame(candidateLine);
+      return decoded?.kind === "observation" && redactNativeReviewToolObservation(decoded.frame) !== undefined
+        ? candidateLine : undefined;
+    };
+    const line = deliverable(observation)
       // If combined evidence is over the wire bound or contains an unsafe
       // field, keep a usable edge if possible, name the outcome by identity,
       // never synthesize a start, and never imply completeness.
-      ?? (call && encodeNativeReviewToolObservation(bootstrap, { ...identity, call, result: identityResult, incomplete: true }))
-      ?? (result && encodeNativeReviewToolObservation(bootstrap, { ...identity, result, incomplete: true }))
-      ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, result: identityResult, incomplete: true })
-      ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, incomplete: true });
+      ?? (call ? deliverable({ ...identity, call, result: identityResult, incomplete: true }) : undefined)
+      ?? (result ? deliverable({ ...identity, result, incomplete: true }) : undefined)
+      ?? deliverable({ ...identity, result: identityResult, incomplete: true })
+      ?? deliverable({ ...identity, incomplete: true });
     if (!line || !await exchangeObservation(line, bootstrap.socketPath, options, isParentAlive)) return dropped;
     return { status: "observation-acknowledged" };
   } catch {

@@ -34,7 +34,7 @@ const threadResponseLine = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 2, r
 const turnResponseLine = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { turn: { id: TURN_ID } } }) + "\n");
 const interruptResponseLine = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 4, result: {} }) + "\n");
 const agentMessageLine = Buffer.from(JSON.stringify({ jsonrpc: "2.0", method: "item/completed", params: { item: { type: "agentMessage", text: AGENT_TEXT } } }) + "\n");
-const fileChangeLine = Buffer.from(JSON.stringify({ jsonrpc: "2.0", method: "item/completed", params: { item: { type: "fileChange", id: "change-1", changes: [{ path: NON_ASCII_PATH, kind: "add" }] } } }) + "\n");
+const fileChangeLine = Buffer.from(JSON.stringify({ jsonrpc: "2.0", method: "item/completed", params: { threadId: THREAD_ID, turnId: TURN_ID, item: { type: "fileChange", id: "change-1", changes: [{ path: NON_ASCII_PATH, kind: "add" }] } } }) + "\n");
 const turnCompletedLine = Buffer.from(JSON.stringify({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: THREAD_ID, turn: { id: TURN_ID, status: "completed" } } }) + "\n");
 const diagnosticBytes = Buffer.from(DIAGNOSTIC, "utf8");
 
@@ -648,7 +648,7 @@ function fakeAppServerSource(): string {
     `const NON_ASCII_PATH=${JSON.stringify(NON_ASCII_PATH)};`,
     `const DIAGNOSTIC=${JSON.stringify(DIAGNOSTIC)};`,
     "const agentMessageLine=Buffer.from(JSON.stringify({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:AGENT_TEXT}}})+'\\n');",
-    "const fileChangeLine=Buffer.from(JSON.stringify({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'fileChange',id:'change-1',changes:[{path:NON_ASCII_PATH,kind:'add'}]}}})+'\\n');",
+    "const fileChangeLine=Buffer.from(JSON.stringify({jsonrpc:'2.0',method:'item/completed',params:{threadId:'thread-u8',turnId:'turn-u8',item:{type:'fileChange',id:'change-1',changes:[{path:NON_ASCII_PATH,kind:'add'}]}}})+'\\n');",
     "const turnCompletedLine=Buffer.from(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-u8',turn:{id:'turn-u8',status:'completed'}}})+'\\n');",
     "const diagnosticBytes=Buffer.from(DIAGNOSTIC,'utf8');",
     "function release(stream,index){if(!barrierEndpoint)return Promise.resolve();const sep=barrierEndpoint.lastIndexOf(':');return new Promise((resolve,reject)=>{const client=net.connect({host:barrierEndpoint.slice(0,sep),port:Number(barrierEndpoint.slice(sep+1))});let settled=false;let acked=false;const finish=(fn,value)=>{if(settled)return;settled=true;fn(value);};client.once('data',()=>{acked=true;client.end();});client.once('close',()=>{if(acked)finish(resolve,undefined);else finish(reject,new Error('barrier '+stream+':'+index+' closed before the go ACK'));});client.once('error',(error)=>finish(reject,error));client.write(stream+':'+index+'\\n');});}",
@@ -1509,7 +1509,7 @@ test("Codex app-server frames split, glued, CRLF, blank, and malformed lines whi
     const command = frameLine({
       jsonrpc: "2.0",
       method: "item/completed",
-      params: { item: { type: "commandExecution", id: "cmd-1", command: "echo hi", aggregatedOutput: "hi 🚀\n", exitCode: 0, status: "completed" } },
+      params: { threadId: THREAD_ID, turnId: TURN_ID, item: { type: "commandExecution", id: "cmd-1", command: "echo hi", aggregatedOutput: "hi 🚀\n", exitCode: 0, status: "completed" } },
     });
     const bravo = agentMessageFrame("bravo");
     const charlie = agentMessageFrame("charlie ✓");

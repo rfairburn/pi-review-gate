@@ -130,11 +130,7 @@ review: { activeReviewers: [
     assert.equal(metadata.changeIdentity.baseCommit, VALID_BASE);
     assert.equal(metadata.changeIdentity.candidateCommit, VALID_CANDIDATE);
 
-    // Verify current/change-identity.json exists
-    await access(join(output.bundleDir!, "current", "change-identity.json"));
-    const ci = JSON.parse(await readFile(join(output.bundleDir!, "current", "change-identity.json"), "utf8"));
-    assert.equal(ci.baseCommit, VALID_BASE);
-    assert.equal(ci.candidateCommit, VALID_CANDIDATE);
+    await assert.rejects(access(join(output.bundleDir!, "current")), /ENOENT/, "no change identity mirror");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -300,8 +296,7 @@ review: { activeReviewers: [
     const metadata = JSON.parse(await readFile(join(output.bundleDir!, "reviews", "0001", "metadata.json"), "utf8"));
     assert.equal(metadata.changeIdentity, undefined);
 
-    // Verify current/change-identity.json does NOT exist
-    await assert.rejects(access(join(output.bundleDir!, "current", "change-identity.json")), /ENOENT/);
+    await assert.rejects(access(join(output.bundleDir!, "current")), /ENOENT/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -358,7 +353,7 @@ review: { activeReviewers: [
   }
 });
 
-test("reused bundle removes stale change-identity.json when identity is omitted", async () => {
+test("reused bundle keeps change identity only in the invocation that supplied it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-ci-reuse-"));
   const bundleDir = await mkdtemp(join(tmpdir(), "pi-review-gate-ci-bundle-"));
   try {
@@ -407,9 +402,11 @@ review: { activeReviewers: [
       window: state.reviewWindow!,
     });
     assert.equal(withIdentity.result?.verdict, "pass");
-    await access(join(bundleDir, "current", "change-identity.json"));
+    const first = join(bundleDir, "reviews", "0001", "metadata.json");
+    const original = await readFile(first, "utf8");
+    assert.deepEqual(JSON.parse(original).changeIdentity, VALID_IDENTITY);
 
-    // Second review without identity — should remove the stale file
+    // A new invocation must not inherit the earlier identity.
     const after = await createWorkspaceSnapshot(dir, {
       maxFileBytes: baseConfig.maxFileBytes,
       maxSnapshotBytes: baseConfig.maxSnapshotBytes,
@@ -427,8 +424,10 @@ review: { activeReviewers: [
     });
     assert.equal(withoutIdentity.result?.verdict, "pass");
 
-    // Stale change-identity.json must be removed
-    await assert.rejects(access(join(bundleDir, "current", "change-identity.json")), /ENOENT/);
+    assert.equal(await readFile(first, "utf8"), original);
+    const second = JSON.parse(await readFile(join(bundleDir, "reviews", "0002", "metadata.json"), "utf8"));
+    assert.equal(second.changeIdentity, undefined);
+    await assert.rejects(access(join(bundleDir, "current")), /ENOENT/);
   } finally {
     await rm(dir, { recursive: true, force: true });
     await rm(bundleDir, { recursive: true, force: true });

@@ -34,6 +34,7 @@
  */
 
 import { isRecord } from "../record-guard";
+import { omitInlineMedia, redactSensitiveText } from "../redaction";
 import {
   isSessionPeerHostId,
   isSessionPeerId,
@@ -557,13 +558,16 @@ export function registerSessionPeerTools(
  * Evidence redaction                                                        *
  * ------------------------------------------------------------------------- */
 
-/** The fixed marker any evidence or diagnostic keeps in place of a SessionSend message body. */
+/** Legacy fail-closed input marker for a foreign same-named MCP tool. */
 export const SESSION_SEND_WITHHELD_MESSAGE = "[peer message body withheld]";
+
+/** The native Claude MCP spelling; foreign same-named tools stay withheld. */
+const NATIVE_MCP_SESSION_SEND_NAME = /^mcp__pi_review_gate_[0-9a-f]{32}__SessionSend$/u;
 
 /**
  * True for SessionSend as a Pi tool name, a bare MCP tool name, or a Claude
- * `mcp__<server>__SessionSend` name. Over-matching another server's tool of the
- * same name only withholds more; it never retains anything.
+ * `mcp__<server>__SessionSend` name. Result classification intentionally also
+ * covers foreign same-named MCP tools; input retention is limited below.
  */
 export function isSessionSendToolName(toolName: unknown): boolean {
   return typeof toolName === "string"
@@ -571,12 +575,13 @@ export function isSessionSendToolName(toolName: unknown): boolean {
 }
 
 /**
- * A SessionSend input as evidence or diagnostics may keep it: ONLY a valid
- * opaque `hostId` and `sessionId` (anything else in those fields is dropped)
- * and the fixed {@linkcode SESSION_SEND_WITHHELD_MESSAGE}; every other field,
- * including the message body, is dropped. Any other tool's input is returned
- * unchanged (same object). Use it on the evidence copy only, never on the
- * payload the authorized handler delivers. Never throws.
+ * A native SessionSend input as evidence may keep its valid opaque `hostId`
+ * and `sessionId` and its message text after the shared best-effort secret
+ * redaction. Every other field is dropped. A foreign same-named MCP tool keeps
+ * the prior fixed withheld marker instead. The existing evidence projector
+ * applies media omission and bounding to this copy. Any other tool's input is
+ * returned unchanged (same object). Use it on the evidence copy only, never on
+ * the payload the authorized handler delivers. Never throws.
  */
 export function redactSessionPeerToolInput(
   toolName: unknown,
@@ -584,15 +589,23 @@ export function redactSessionPeerToolInput(
 ): Record<string, unknown> | undefined {
   if (!isSessionSendToolName(toolName) || input === undefined) return input;
   try {
-    const hostId: unknown = isRecord(input) ? input.hostId : undefined;
-    const sessionId: unknown = isRecord(input) ? input.sessionId : undefined;
+    const record = isRecord(input) ? input : undefined;
+    const hostId: unknown = record?.hostId;
+    const sessionId: unknown = record?.sessionId;
+    const message: unknown = record?.message;
+    const nativeName = toolName === SESSION_SEND_TOOL_NAME
+      || (typeof toolName === "string" && NATIVE_MCP_SESSION_SEND_NAME.test(toolName));
     return {
       ...(isSessionPeerHostId(hostId) ? { hostId } : {}),
       ...(isSessionPeerId(sessionId) ? { sessionId } : {}),
-      message: SESSION_SEND_WITHHELD_MESSAGE,
+      ...(nativeName
+        ? typeof message === "string"
+          ? { message: redactSensitiveText(omitInlineMedia(message)) }
+          : {}
+        : { message: SESSION_SEND_WITHHELD_MESSAGE }),
     };
   } catch {
-    return { message: SESSION_SEND_WITHHELD_MESSAGE };
+    return {};
   }
 }
 

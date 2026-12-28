@@ -10,7 +10,7 @@ import { normalizeConfig } from "../src/config";
 import { BackgroundExecutionController, type BackgroundExecutionGroup } from "../src/execution/background-controller";
 import { readGroup, serializeGroupSnapshot, writeGroupSnapshot } from "../src/execution/background-group-store";
 import { inspectOperation } from "../src/execution/operation-actions";
-import { createReattachmentBundle, operationOwnershipStatus, readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
+import { createIncident, createReattachmentBundle, operationOwnershipStatus, readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
 import { transitionTaskState } from "../src/execution/task-state";
 import { createTestSignedManifest } from "../src/execution/wave-landing";
 import { createState } from "../src/state";
@@ -915,9 +915,9 @@ test("restore after an interrupted landing with a forged manifest names no comma
 
 test("restore after an interrupted landing of a follow-up names Continue, which recovers the landing", () => landingInterrupted(false, true));
 
-async function crashInterrupted({ kind = "execute", fallback = true, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, attached = false, forgeAccepted = false, afterAcceptance = false, manual, refuse, step, act }: {
-  kind?: "execute" | "inplace"; fallback?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean; unchanged?: boolean; outlived?: boolean; attached?: boolean;
-  forgeAccepted?: boolean; afterAcceptance?: boolean; manual?: "clean" | "conflict" | "waiting" | "revert" | "delete" | "ignored" | "untrack"; refuse?: "strict" | "in-place";
+async function crashInterrupted({ kind = "execute", fallback = true, toolOnly = false, retry = false, followUp = false, midTurn = false, unchanged = false, outlived = false, attached = false, forgeAccepted = false, afterAcceptance = false, captureReviewEvidence = false, staleIncident = false, reviewRetryCrash = false, failFirstContinue = false, manual, refuse, step, act }: {
+  kind?: "execute" | "inplace"; fallback?: boolean; toolOnly?: boolean; retry?: boolean; followUp?: boolean; midTurn?: boolean; unchanged?: boolean; outlived?: boolean; attached?: boolean;
+  forgeAccepted?: boolean; afterAcceptance?: boolean; captureReviewEvidence?: boolean; staleIncident?: boolean; reviewRetryCrash?: boolean; failFirstContinue?: boolean; manual?: "clean" | "conflict" | "waiting" | "revert" | "delete" | "ignored" | "untrack"; refuse?: "strict" | "in-place";
   step: RegExp; act: "salvage" | "in-place" | "replace" | "continue";
 }): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "crash-recovery-")));
@@ -937,23 +937,33 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
       externalAgents: { worker: { adapter: "run-as-binary", command: process.execPath,
         execution: { protocol: "pi-review-executor-jsonl-v1", args: ["-e", worker] } },
         reviewer: { adapter: "generic-cli", command: process.execPath, args: [], review: { args: ["-e", reviewer], timeoutMs: 30000 } } },
-      review: { activeReviewers: ${followUp ? '[{ source: "external", id: "reviewer" }]' : "[]"}, evidence: { snapshotFailureFallback: ${fallback} } },
+      review: { activeReviewers: ${followUp ? '[{ source: "external", id: "reviewer" }]' : "[]"}, evidence: { worktreeToolOnly: ${toolOnly}, inplaceToolOnly: ${toolOnly}, snapshotFailureFallback: ${fallback} } },
       execution: { workerResources: { default: { selection: { source: "external", id: "worker" }, maxConcurrent: 1 } },
         routes: { execute: [{ resourceId: "default" }], research: [] }, maxWorkers: 1,
         retryPolicy: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitter: false, maxSameIncidentRepeats: 1 } } })`;
     const started = join(root, ".git", "started.json");
     const attempted = join(root, ".git", "attempted");
     const reviewCalls = join(root, ".git", "review-calls.txt");
+    const reviewPrompts = join(root, ".git", "review-prompts.jsonl");
+    const reviewRetryMarker = join(root, ".git", "review-retry-failed");
     // Every crash waits until the host has recorded what it started.
     // With a retry, the first attempt fails after its edit and leaves a checkpoint.
     const fail = retry ? `if(!fs.existsSync(${JSON.stringify(attempted)})){fs.writeFileSync(${JSON.stringify(attempted)},'');process.exit(1);}` : "";
     const kill = `setInterval(()=>{if(fs.existsSync(${JSON.stringify(started)}))process.kill(HOST,'SIGKILL'),process.exit(1);},10);`;
-    const reply = "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'done'}));";
+    const reply = captureReviewEvidence
+      ? "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'done-'+((typeof again==='undefined')?'recovery':again?'follow-up':'initial')}));"
+      : "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'done'}));";
     // The follow-up starts once the first result has landed. It ends in its turn, or in its review.
     const reviewLog = `fs.appendFileSync(${JSON.stringify(reviewCalls)},'review\\n');`;
-    const passReviewing = `const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>{${reviewLog}process.stdout.write(JSON.stringify({verdict:'pass',summary:'ok',findings:[]}));});`;
-    const reviewing = afterAcceptance ? passReviewing : passReviewing.replace("process.stdout.write",
-      `if(fs.existsSync(${JSON.stringify(attempted)})){${kill}return;}process.stdout.write`);
+    const reviewStart = captureReviewEvidence
+      ? `let prompt='';process.stdin.on('data',chunk=>prompt+=chunk);process.stdin.resume();process.stdin.on('end',()=>{fs.appendFileSync(${JSON.stringify(reviewPrompts)},JSON.stringify(prompt)+String.fromCharCode(10));`
+      : "process.stdin.resume();process.stdin.on('end',()=>{";
+    const passReviewing = `const fs=require('node:fs');${reviewStart}${reviewLog}process.stdout.write(JSON.stringify({verdict:'pass',summary:'ok',findings:[]}));});`;
+    const reviewing = reviewRetryCrash
+      ? passReviewing.replace("process.stdout.write",
+        `if(fs.existsSync(${JSON.stringify(attempted)})){if(!fs.existsSync(${JSON.stringify(reviewRetryMarker)})){fs.writeFileSync(${JSON.stringify(reviewRetryMarker)},'');process.exit(1);}${kill}return;}process.stdout.write`)
+      : afterAcceptance ? passReviewing : passReviewing.replace("process.stdout.write",
+        `if(fs.existsSync(${JSON.stringify(attempted)})){${kill}return;}process.stdout.write`);
     const edit = manual === "untrack"
       ? `if(again){
            fs.writeFileSync('base.txt','base\\n');
@@ -1068,7 +1078,8 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
       instructions: act === "continue" ? "Add only other.txt" : "Finish base.txt" };
     const reviewCount = async () => (await readFile(reviewCalls, "utf8").catch(() => ""))
       .split(/\r?\n/).filter(Boolean).length;
-    const recoverWithContinue = async (controller: BackgroundExecutionController, expectContinueNotice = true) => {
+    let failedFirstContinue = false;
+    const recoverWithContinue = async (controller: BackgroundExecutionController, expectContinueNotice = true, instructionId = "recover") => {
       const notice = messages.at(-1);
       if (followUp) {
         assert.equal(await readFile(join(root, "base.txt"), "utf8"), unchanged ? "base\n" : "first\n",
@@ -1078,8 +1089,57 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
         await assert.rejects(readFile(join(root, "other.txt"), "utf8"), /ENOENT/,
           "other.txt is added only by the recovery continuation");
       }
+      if (failFirstContinue && !failedFirstContinue) {
+        failedFirstContinue = true;
+        const current = await record();
+        const validEffectiveCwd = current.effectiveCwd;
+        current.effectiveCwd = root;
+        await writeOperationRecord(current);
+        await controller.continueTask({
+          ...request,
+          instructionId: "recover-fails",
+          bundle: createReattachmentBundle(current, saved.waveRoot!),
+        });
+        await waitFor(() => controller.inspect(executionId).tasks[0]!.state !== "queued"
+          && !internals(controller).runtimes.size);
+        const failedTaskState = controller.inspect(executionId).tasks[0]!.state;
+        assert.ok(failedTaskState === "failed" || failedTaskState === "paused_recoverable",
+          `the first Continue stops recoverably, not as a queued task: ${failedTaskState}`);
+        const failed = await record();
+        assert.equal(failed.state, "paused_recoverable");
+        assert.ok(failed.incidents.some((incident) => incident.cause === "interruption" && incident.stage === "application_restart"),
+          "the first Continue reconciles the abandoned writer before failing");
+        const earlyEvidence = JSON.parse(await readFile(join(saved.waveRoot!, "artifacts", saved.taskId, "observed-tool-evidence.json"), "utf8")) as { reviewEvidenceNotes?: string[] };
+        assert.equal(earlyEvidence.reviewEvidenceNotes?.filter((note) => note.includes("Tool observations from the interrupted worker turn may be missing")).length ?? 0, 1,
+          "the first Continue saves the gap before reconciliation leaves the active state");
+        failed.effectiveCwd = validEffectiveCwd;
+        await writeOperationRecord(failed);
+        await recoverWithContinue(controller, false, instructionId);
+        return;
+      }
+      const continuationRequest: Parameters<BackgroundExecutionController["continueTask"]>[0] = { ...request, instructionId,
+        ...(failFirstContinue ? { bundle: createReattachmentBundle(await record(), saved.waveRoot!) } : {}) };
+      if (staleIncident) {
+        const current = await record();
+        current.incidents.push(createIncident({
+          attempt: Math.max(1, current.attempts.length - 1),
+          generation: Math.max(0, current.generation - 1),
+          cause: "interruption",
+          stage: "application_restart",
+          message: "An earlier recovery incident retained after a completed turn.",
+          retryable: true,
+        }));
+        await writeOperationRecord(current);
+        continuationRequest.bundle = createReattachmentBundle(current, saved.waveRoot!);
+      }
+      if (reviewRetryCrash) {
+        const current = await record();
+        assert.equal(current.state, "retrying", "the host died during the reviewer retry");
+        assert.equal(current.attempts.at(-1)?.outcome, "completed",
+          "the worker turn completed before the reviewer retry");
+      }
       const beforeReviews = await reviewCount();
-      const continued = await controller.continueTask({ ...request, instructionId: "recover" });
+      const continued = await controller.continueTask(continuationRequest);
       assert.equal(continued.tasks[0]!.state, "queued");
       if (manual === "waiting") {
         await waitFor(() => controller.inspect(executionId).tasks[0]!.state === "landing");
@@ -1092,9 +1152,34 @@ async function crashInterrupted({ kind = "execute", fallback = true, retry = fal
       assert.equal(await readFile(join(root, "base.txt"), "utf8"), manual ? "first\n" : "second\n");
       assert.equal(await readFile(join(root, "other.txt"), "utf8"), "other\n");
       assert.equal(await reviewCount(), beforeReviews + 1, "the recovered candidate gets a fresh review");
+      if (captureReviewEvidence) {
+        const prompts = (await readFile(reviewPrompts, "utf8")).trim().split(/\r?\n/).filter(Boolean)
+          .map((line) => JSON.parse(line) as string);
+        const fresh = prompts.at(-1)!;
+        const gap = "Tool observations from the interrupted worker turn may be missing";
+        assert.ok(fresh.includes("done-initial"), "the fresh reviewer retains earlier turn history");
+        if (midTurn) {
+          assert.ok(fresh.includes(gap), "the fresh review discloses observations that may be missing");
+          assert.ok(!fresh.includes("done-follow-up"), "the interrupted turn is not invented into the retained history");
+          assert.ok(prompts.slice(0, -1).every((prompt) => !prompt.includes(gap)),
+            "the gap is not retroactively added to earlier reviewer inputs");
+        } else {
+          assert.ok(prompts.at(-2)!.includes("done-follow-up"),
+            "the interrupted reviewer follows a completed follow-up turn");
+          assert.ok(prompts.every((prompt) => !prompt.includes(gap)),
+            "a reviewer interruption after a completed turn is not an executor-history gap");
+        }
+        assert.equal(fresh.split(gap).length - 1, midTurn ? 1 : 0,
+          midTurn ? "the gap is disclosed once in the fresh review" : "the fresh review has no gap disclosure");
+        const persistedEvidence = JSON.parse(await readFile(join(saved.waveRoot!, "artifacts", saved.taskId, "observed-tool-evidence.json"), "utf8")) as { reviewEvidenceNotes?: string[] };
+        assert.equal(persistedEvidence.reviewEvidenceNotes?.filter((note) => note.includes(gap)).length ?? 0, midTurn ? 1 : 0,
+          "the durable evidence stores one canonical gap note without duplicate entries");
+      }
       const cycle = settled.result?.taskResults[0]?.reviewCycles?.at(-1);
       assert.ok(cycle, "the recovered result has a fresh review cycle");
       assert.equal(cycle!.verdict, "pass");
+      const durableResult = JSON.parse(await readFile(join(saved.waveRoot!, "artifacts", saved.taskId, "result.json"), "utf8")) as { evidenceMethod?: string };
+      assert.equal(durableResult.evidenceMethod, toolOnly ? "tool-only" : "snapshot");
       const capture = JSON.parse(await readFile(join(saved.waveRoot!, "capture.json"), "utf8"));
       assert.equal(await git(capture.repositoryPath, "show", `${cycle!.candidateCommit}:base.txt`),
         "second", "the fresh review contains the interrupted edit");
@@ -1313,9 +1398,14 @@ test("Continue respects the conflict resolution after MarkClean settles a follow
 test("Continue waiting for MarkClean respects the resolution made after dispatch", () =>
   crashInterrupted({ followUp: true, afterAcceptance: true, manual: "waiting", act: "continue", step: /SubtasksForceMerge/ }));
 
-test("a crash mid-follow-up names Continue and lands second plus other.txt after a fresh review", () =>
-  crashInterrupted({ followUp: true, midTurn: true, act: "continue",
-    step: /SubtasksContinue to resume from it|SubtasksContinue, which recovers/ }));
+test("a crash mid-follow-up names Continue and lands second plus other.txt after a fresh review", async () => {
+  for (const toolOnly of [false, true]) {
+    await crashInterrupted({ followUp: true, midTurn: true, act: "continue", captureReviewEvidence: true, toolOnly,
+      step: /SubtasksContinue to resume from it|SubtasksContinue, which recovers/ });
+    await crashInterrupted({ followUp: true, midTurn: true, failFirstContinue: true, act: "continue", captureReviewEvidence: true, toolOnly,
+      step: /SubtasksContinue to resume from it|SubtasksContinue, which recovers/ });
+  }
+});
 
 test("a crash that a follow-up worker outlives says to wait, then names salvage, which keeps the edit", () => crashInterrupted({
   followUp: true, midTurn: true, outlived: true, act: "salvage",
@@ -1332,10 +1422,18 @@ test("a crash while a follow-up to no-changes work is reviewed names Continue an
   crashInterrupted({ followUp: true, unchanged: true, act: "continue",
     step: /SubtasksContinue to resume from it|SubtasksContinue, which recovers/ }));
 
-test("a crash while a follow-up is reviewed names Continue and runs a fresh review without skipping second", () => crashInterrupted({
-  followUp: true, act: "continue",
-  step: /SubtasksContinue to resume from it|SubtasksContinue, which recovers/,
-}));
+test("a crash while a follow-up is reviewed names Continue and runs a fresh review without skipping second", async () => {
+  for (const toolOnly of [false, true]) {
+    await crashInterrupted({
+      followUp: true, act: "continue", captureReviewEvidence: true, staleIncident: true, toolOnly,
+      step: /SubtasksContinue to resume from it|SubtasksContinue, which recovers/,
+    });
+    await crashInterrupted({
+      followUp: true, act: "continue", captureReviewEvidence: true, reviewRetryCrash: true, toolOnly,
+      step: /SubtasksContinue to resume from it|SubtasksContinue, which recovers/,
+    });
+  }
+});
 
 test("a forged older acceptance refuses Continue and ForceMerge before mutation, then recovers", () => crashInterrupted({
   followUp: true, act: "continue", forgeAccepted: true,

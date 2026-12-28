@@ -735,7 +735,11 @@ generated request locally.
 
 A message becomes part of the normal receiving
 conversation and may be retained there or sent to the recipient's model provider.
-Treat every recipient and forwarding hub as trusted with the text you send.
+Both the sender's and recipient's [review evidence](review-workflow.md) can
+include the message. This can expose the text to configured reviewers and
+retain it in review bundles and recovery data. Secret redaction is best effort.
+Treat every recipient, forwarding hub and reviewer as trusted with the text
+you send.
 
 The host derives addresses from its persistent public key and the harness's
 verified conversation identity. Claude addresses include a digest of the

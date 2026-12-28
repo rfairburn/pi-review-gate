@@ -7,6 +7,7 @@ import {
   captureObservedToolPathAfterStates,
   collectEvidenceChanges,
   buildEvidenceBundle,
+  renderEvidenceMarkdown,
   codexDynamicToolIsError,
   createEvidenceState,
   extractCandidatePaths,
@@ -19,8 +20,9 @@ import {
   serializeEvidenceState,
   rememberFinalAssistantSummary,
   rememberFinalAssistantSummaryText,
-  shouldRecordToolCallEvidence,
-  shouldRecordToolResultEvidence,
+  isDiscoveryTool,
+  isWriteObservation,
+  recordToolResultEvidence,
 } from "../src/evidence";
 
 const snapshotOptions = {
@@ -59,9 +61,10 @@ test("post-hoc outside-root tool observations are separate evidence with an unve
     assert.equal(bundle.candidates[0]?.baseline, "unverified");
     assert.equal(bundle.candidates[0]?.externalSideEffect, true);
     assert.equal(bundle.candidates[0]?.afterSnapshot?.content, "written before the parent event was delivered\n");
-    assert.match(bundle.markdown, /outside the selected workspace/);
-    assert.match(bundle.markdown, /prior state is unverified/);
-    assert.match(bundle.markdown, /not a diff/);
+    const markdown = renderEvidenceMarkdown(bundle);
+    assert.match(markdown, /outside the selected workspace/);
+    assert.match(markdown, /prior state is unverified/);
+    assert.match(markdown, /not a diff/);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
@@ -115,7 +118,7 @@ test("observed external evidence persists across continuations and stays bounded
   }
 });
 
-test("durable evidence clips oversized event histories and discloses the loss", () => {
+test("durable evidence preserves long histories and discloses oversized fields", () => {
   const state = createEvidenceState();
   for (let index = 1; index <= 205; index += 1) {
     state.events.push({
@@ -130,8 +133,8 @@ test("durable evidence clips oversized event histories and discloses the loss", 
   state.nextSequence = 206;
 
   const persisted = serializeEvidenceState(state);
-  assert.equal(persisted.events.length, 200);
-  assert.equal(persisted.events[0]?.sequence, 6);
+  assert.equal(persisted.events.length, 205);
+  assert.equal(persisted.events[0]?.sequence, 1);
   assert.equal(persisted.events.at(-1)?.candidatePaths.length, 25);
   assert.equal(persisted.toolObservationsTruncated, true);
   assert.equal(persisted.requiresReview, true);
@@ -160,8 +163,9 @@ test("structured tool observations retain bounded current SCRIPT content and adv
     assert.equal(first.candidates[0]?.baseline, "unverified");
     assert.equal(first.candidates[0]?.afterSnapshot?.content, "#!/bin/sh\necho first\n");
     assert.equal(first.changedCandidatePaths.length, 0, "a bounded after observation is not a diff");
-    assert.match(first.markdown, /Tool-observed in-workspace candidates/);
-    assert.match(first.markdown, /Redacted after-content \(not a diff\)/);
+    const markdown = renderEvidenceMarkdown(first);
+    assert.match(markdown, /Tool-observed in-workspace candidates/);
+    assert.match(markdown, /Redacted after-content \(not a diff\)/);
     const firstRevision = first.toolObservationRevision;
 
     recordObservedToolEventEvidence({
@@ -236,13 +240,14 @@ test("an unavailable event stream is disclosed without inventing a tool observat
   const bundle = buildEvidenceBundle(state, []);
   assert.equal(bundle.requiresReview, false);
   assert.deepEqual(bundle.events, []);
-  assert.match(bundle.markdown, /No structured tool calls are forwarded/);
-  assert.match(bundle.markdown, /Missing events do not prove/);
-  assert.match(bundle.markdown, /No structured mutation-path observations retained/);
-  assert.match(bundle.markdown, /The evidence limitation alone is not a review block/);
+  const markdown = renderEvidenceMarkdown(bundle);
+  assert.match(markdown, /No structured tool calls are forwarded/);
+  assert.match(markdown, /Missing events do not prove/);
+  assert.match(markdown, /No structured mutation-path observations retained/);
+  assert.match(markdown, /The evidence limitation alone is not a review block/);
 });
 
-test("tool path and event limits stay bounded and force review when evidence is truncated", async () => {
+test("tool path limits disclose missing paths without dropping later events", async () => {
   const scratch = await mkdtemp(join(process.cwd(), ".pi-review-gate-inplace-bounds-"));
   const workspace = join(scratch, "root");
   await mkdir(workspace, { recursive: true });
@@ -275,7 +280,7 @@ test("tool path and event limits stay bounded and force review when evidence is 
         result: "observed",
       });
     }
-    assert.equal(state.events.length, 200);
+    assert.equal(state.events.length, 205);
     assert.equal(state.toolObservationsTruncated, true);
     assert.equal(state.requiresReview, true);
   } finally {
@@ -468,8 +473,9 @@ test("null-only observed shell writes do not create candidates, review, or revis
     assert.equal(bundle.candidates.length, 0);
     assert.equal(bundle.requiresReview, false);
     assert.equal(bundle.changedCandidatePaths.length, 0);
-    assert.match(bundle.markdown, /2>\/dev\/null \|\| echo fallback/, "the original command stays in the tool event digest");
-    assert.doesNotMatch(bundle.markdown, /Tool-observed external side-effect candidates/);
+    const markdown = renderEvidenceMarkdown(bundle);
+    assert.match(markdown, /2>\/dev\/null \|\| echo fallback/, "the original command stays in the tool event digest");
+    assert.doesNotMatch(markdown, /Tool-observed external side-effect candidates/);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
@@ -512,9 +518,10 @@ test("a mixed command keeps the real external write under review while omitting 
     assert.equal(bundle.candidates.length, 1);
     assert.equal(bundle.candidates[0]?.externalSideEffect, true);
     assert.equal(bundle.candidates[0]?.baseline, "unverified");
-    assert.ok(bundle.markdown.includes(realOutside), "the real outside path stays visible for review");
-    assert.match(bundle.markdown, /2>\/dev\/null/, "the original command history is preserved");
-    assert.doesNotMatch(bundle.markdown, /candidate.*\/dev\/null/, "the sink is not itself listed as a candidate");
+    const markdown = renderEvidenceMarkdown(bundle);
+    assert.ok(markdown.includes(realOutside), "the real outside path stays visible for review");
+    assert.match(markdown, /2>\/dev\/null/, "the original command history is preserved");
+    assert.doesNotMatch(markdown, /candidate.*\/dev\/null/, "the sink is not itself listed as a candidate");
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
@@ -591,22 +598,27 @@ test("a compound null redirect and destructive sink command keeps the deletion c
     assert.equal(bundle.candidates[0]?.externalSideEffect, true);
     assert.equal(bundle.candidates[0]?.baseline, "unverified");
     assert.equal(bundle.requiresReview, true);
-    assert.match(bundle.markdown, /external side-effect candidates/);
-    assert.match(bundle.markdown, /\/dev\/null/, "the sink deletion stays visible for review");
-    assert.match(bundle.markdown, /ls 2>\/dev\/null; rm \/dev\/null/, "the original compound command history is preserved");
+    const markdown = renderEvidenceMarkdown(bundle);
+    assert.match(markdown, /external side-effect candidates/);
+    assert.match(markdown, /\/dev\/null/, "the sink deletion stays visible for review");
+    assert.match(markdown, /ls 2>\/dev\/null; rm \/dev\/null/, "the original compound command history is preserved");
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
 });
 
-test("successful discovery tools are transient while their failures remain review evidence", () => {
-  for (const toolName of ["read", "grep", "glob", "find", "ls", "Read", "GREP", "BrowserScreenshot"]) {
-    assert.equal(shouldRecordToolCallEvidence(toolName), false, toolName);
-    assert.equal(shouldRecordToolResultEvidence(toolName, false), false, toolName);
-    assert.equal(shouldRecordToolResultEvidence(toolName, true), true, toolName);
+test("Pi discovery retains successful calls and results without making them writes", async () => {
+  for (const toolName of ["read", "grep", "glob", "find", "ls", "Read", "GREP", "BrowserScreenshot", "WebSearch", "WebFetch"]) {
+    const state = createEvidenceState();
+    const input = { state, toolName, toolInput: { path: "SCRIPT" }, observationId: "discovery-1" };
+    assert.ok(isDiscoveryTool(toolName));
+    await recordToolCallEvidence({ ...input, cwd: process.cwd(), snapshotOptions });
+    recordToolResultEvidence({ ...input, result: "matched input", isError: false });
+    assert.deepEqual(state.events.map(event => event.observationId), ["discovery-1", "discovery-1"]);
+    assert.equal(state.events[1]?.detail, "matched input");
+    assert.equal(state.events.some(isWriteObservation), false, toolName);
+    assert.equal(state.candidates.size, 0);
   }
-  assert.equal(shouldRecordToolCallEvidence("write"), true);
-  assert.equal(shouldRecordToolResultEvidence("bash", false), true);
 });
 
 test("browser form tool-call evidence structurally removes exact values and selections", async () => {
@@ -845,7 +857,7 @@ test("#1222: the digest separates an unreported outcome from success and failure
   for (const isError of [undefined, false, true]) {
     recordObservedToolEventEvidence({ state, cwd: "/w", selectedRoot: "/w", adapter: "x", stage: "end", toolName: "bash", result: "r", isError });
   }
-  const lines = buildEvidenceBundle(state, []).markdown.split("\n").filter((line) => line.startsWith("- #"));
+  const lines = renderEvidenceMarkdown(buildEvidenceBundle(state, [])).split("\n").filter((line) => line.startsWith("- #"));
   assert.match(lines[0]!, /tool_result x\/bash OUTCOME NOT REPORTED/);
   assert.doesNotMatch(lines[1]!, /OUTCOME NOT REPORTED|ERROR/);
   assert.match(lines[2]!, / ERROR/);
@@ -877,10 +889,11 @@ test("rememberFinalAssistantSummary keeps multiple turn summaries for continued 
   const bundle = buildEvidenceBundle(state, []);
 
   assert.deepEqual(state.finalAssistantSummaries, ["first summary", "second summary"]);
-  assert.match(bundle.markdown, /Summary 1/);
-  assert.match(bundle.markdown, /first summary/);
-  assert.match(bundle.markdown, /Summary 2/);
-  assert.match(bundle.markdown, /second summary/);
+  const markdown = renderEvidenceMarkdown(bundle);
+  assert.match(markdown, /Summary 1/);
+  assert.match(markdown, /first summary/);
+  assert.match(markdown, /Summary 2/);
+  assert.match(markdown, /second summary/);
 });
 
 test("rememberFinalAssistantSummaryText bounds and redacts adapter-extracted responses", () => {
@@ -907,11 +920,12 @@ test("review-window evidence does not discard older assistant summaries", () => 
   const bundle = buildEvidenceBundle(state, []);
 
   assert.equal(state.finalAssistantSummaries.length, 12);
-  assert.match(bundle.markdown, /Summary 1\n\nsummary 1/);
-  assert.match(bundle.markdown, /Summary 12\n\nsummary 12/);
+  const markdown = renderEvidenceMarkdown(bundle);
+  assert.match(markdown, /Summary 1\n\nsummary 1/);
+  assert.match(markdown, /Summary 12\n\nsummary 12/);
 });
 
-test("evidence markdown preserves every tool event in the review window", () => {
+test("evidence overview stays compact while the full history remains inspectable", () => {
   const state = createEvidenceState();
   for (let index = 1; index <= 200; index += 1) {
     state.events.push({
@@ -926,13 +940,11 @@ test("evidence markdown preserves every tool event in the review window", () => 
 
   const bundle = buildEvidenceBundle(state, []);
 
-  assert.match(bundle.markdown, /#1 tool_call bash: event 1/);
-  assert.match(bundle.markdown, /#40 tool_call bash: event 40/);
-  assert.match(bundle.markdown, /#41 tool_call bash: event 41/);
-  assert.match(bundle.markdown, /#80 tool_call bash: event 80/);
-  assert.match(bundle.markdown, /#81 tool_call bash: event 81/);
-  assert.match(bundle.markdown, /#200 tool_call bash: event 200/);
-  assert.doesNotMatch(bundle.markdown, /events omitted/);
+  assert.equal(bundle.events.length, 200);
+  const markdown = renderEvidenceMarkdown(bundle);
+  assert.match(markdown, /#200 tool_call bash: event 200/);
+  assert.doesNotMatch(markdown, /#40 tool_call bash: event 40/);
+  assert.ok(markdown.length < 4000);
 });
 
 test("accepted reviewer questions and edited answers become structured evidence", () => {
@@ -952,8 +964,9 @@ test("accepted reviewer questions and edited answers become structured evidence"
     acceptedAnswer: "Use this exact edit:\n\n```diff\n-old\n+new\n```",
     acceptedAt: "2026-07-29T00:00:00.000Z",
   }]);
-  assert.match(bundle.markdown, /Accepted reviewer questions and answers/);
-  assert.match(bundle.markdown, /```diff\n-old\n\+new\n```/);
+  const markdown = renderEvidenceMarkdown(bundle);
+  assert.match(markdown, /Accepted reviewer questions and answers/);
+  assert.match(markdown, /```diff\n-old\n\+new\n```/);
 });
 
 test("evidence candidate baselines distinguish unreadable existing paths and surface in markdown", async (t) => {
@@ -976,7 +989,7 @@ test("evidence candidate baselines distinguish unreadable existing paths and sur
     const candidate = bundle.candidates.find((entry) => entry.path === "candidate.txt");
     assert.equal(candidate?.baseline, "unreadable");
     assert.equal(candidate?.baselineSnapshot?.omittedReason, "unreadable");
-    assert.match(bundle.markdown, /candidate\.txt \(unreadable;/);
+    assert.match(renderEvidenceMarkdown(bundle), /candidate\.txt \(unreadable;/);
   } finally {
     await chmod(join(dir, "candidate.txt"), 0o644).catch(() => undefined);
     await rm(dir, { recursive: true, force: true });

@@ -879,7 +879,7 @@ jobs:
     # check and the reused release verification.
     name: Windows shell (Node 24)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"
     steps:
@@ -1276,6 +1276,10 @@ jobs:
       - name: Windows outside-worktree evidence pre-capture cases (Node 24)
         run: >-
           node --test
+          --test-name-pattern="^Pi discovery retains successful calls and results without making them writes$"
+          --test-name-pattern="^durable evidence preserves long histories and discloses oversized fields$"
+          --test-name-pattern="^tool path limits disclose missing paths without dropping later events$"
+          --test-name-pattern="^evidence overview stays compact while the full history remains inspectable$"
           --test-name-pattern="^evidence pre-captures a missing outside-worktree file before creation$"
           --test-name-pattern="^evidence pre-captures an existing outside-worktree file before modification$"
           dist-test/tests/evidence.test.js
@@ -1377,15 +1381,9 @@ jobs:
           dist-test/tests/review-git-baseline.test.js
       - name: Windows raw checkpoint regressions (Node 24)
         run: node --test dist-test/tests/review-checkpoint-windows.test.js dist-test/tests/review-checkpoint-session-storage.test.js
-      # #833: the genuine no-review artifact-sync failure plants a regular file
-      # where the bundle directory belongs. Native Windows reports the
-      # concurrent manifest and review document opens below that file as
-      # ENOENT, and either open can reject first, so the case pins the exact
-      # code, open syscall, and one of those two exact bundle paths and
-      # proves the fixture file keeps its bytes; POSIX keeps its
-      # ENOTDIR/EEXIST match. The anchored filter selects exactly the title
-      # declared for this file in .github/windows-test-coverage.json; the
-      # file's posixOnly cases stay in the Linux full suite.
+      # #833: Windows refuses recursive exchange mkdir at the fixture file
+      # before sync can publish the index. Check the exact error and unchanged
+      # file bytes. The posixOnly cases stay in the Linux full suite.
       - name: Windows no-review artifact-sync refusal below a file (Node 24)
         run: node --test --test-name-pattern="^a genuine no-review artifact-sync failure preserves its error and releases the still-private recovery$" dist-test/tests/review-checkpoint-abort-recovery.test.js
       - name: Windows review capture deadline during enumeration and content reads
@@ -1461,8 +1459,10 @@ jobs:
       - name: Windows restore pause notices (Node 24)
         timeout-minutes: 5
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/restore-pause-notice.test.js
+      # The follow-up cases run real crash/restart cycles under both evidence
+      # methods, including a failed Continue and an interrupted reviewer retry.
       - name: Windows restore notices for real checkpoints (Node 24)
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^an accepted checkpoint paused by restore is reported once and lands with the step it names$"
@@ -1829,6 +1829,17 @@ jobs:
           node --test
           --test-name-pattern="#971"
           --test-name-pattern="^Codex executor settles from a real child close that lands while durable PID persistence is pending \(\x23234\)$"
+          --test-name-pattern="^Codex app-server preserves a turn delivered in one stdout chunk$"
+          --test-name-pattern="^Codex special items project structured details without scope state or media bytes \(\x231260\)$"
+          --test-name-pattern="^Codex recorder receives raw command and file identities but retains redacted evidence$"
+          --test-name-pattern="^Codex projector replays items before an ordered retirement marker$"
+          --test-name-pattern="^Codex projector retains every sequential operation, collection entry, and diagnostic tail$"
+          --test-name-pattern="^Codex projector attributes only positively associated native children$"
+          --test-name-pattern="^Claude executor reports invalid parent tool activity without admitting it$"
+          --test-name-pattern="^Claude executor retains structured non-media fields while omitting encoded media$"
+          --test-name-pattern="^Codex projector discloses tool items dropped by a canceled turn start$"
+          --test-name-pattern="^Codex projector retains redacted SessionSend input and withholds SessionSpawn payloads$"
+          --test-name-pattern="^Claude executor forwards SDK tool_use and tool_result blocks with their call identity$"
           dist-test/tests/executor-adapters.test.js
       # #833: the two real-launch Codex research cases keep the owned shebang
       # .cjs app-server fixture as the adapter command; on native Windows a
@@ -2044,6 +2055,13 @@ jobs:
         run: >-
           node --test
           --test-name-pattern="^production bundle refuses transformed/marker external addresses, retaining safe external after-content$"
+          --test-name-pattern="^worker evidence keeps the late failure of a 1204-character command log for the reviewer$"
+          --test-name-pattern="^worker evidence keeps long file edits and provider diffs for the reviewer$"
+          --test-name-pattern="^worker detail preserves original wide collection ranges when escaped edits exceed the display budget$"
+          --test-name-pattern="^worker detail limits keep result metadata and redact before clipping oversized inputs and results$"
+          --test-name-pattern="^worker evidence keeps discovery, collaboration, and extension payloads and redacted peer input$"
+          --test-name-pattern="^tool evidence omits image bytes but keeps image paths, types, and failures$"
+          --test-name-pattern="^child agent attribution survives saving and keeps children apart from the root agent$"
           dist-test/tests/evidence-fidelity.test.js
       # #833: the uncorrected stale-pooled-socket case is selected natively.
       # The discovery GET and draft-creation POST leave a keep-alive pooled
@@ -2105,12 +2123,15 @@ jobs:
           dist-test/tests/settings.test.js
           dist-test/tests/session-state.test.js
           dist-test/tests/settings-persistence.test.js
+      - name: Pi peer replies in reviewer evidence
+        run: node --test --test-name-pattern="^#1260 Pi receives a SessionSend reply" dist-test/tests/entrypoint-tool-only-evidence.test.js
       - name: Streaming subtask watches and worker messages
         run: >-
           node --test
           dist-test/tests/streaming-watch.test.js
           dist-test/tests/watch-adapter-events.test.js
           dist-test/tests/worker-message.test.js
+          dist-test/tests/session-host-session-peer-tools.test.js
           dist-test/tests/worker-message-delivery.test.js
           dist-test/tests/worker-message-launch.test.js
           dist-test/tests/managed-tool-watch-parity.test.js
@@ -3212,17 +3233,44 @@ jobs:
       # genuine directory links. The shared quarantine warning is matched as
       # the exact JSON-encoded expected path inside the serialized warning, so
       # the native backslash spelling cannot erase the refusal evidence.
-      # Exactly these three titles are declared for this file in
-      # .github/windows-test-coverage.json; the file's other cases stay in the
-      # Linux full suite.
+      # The same step also exercises pending writes, shared content, native
+      # staging and rollback as declared in .github/windows-test-coverage.json.
       - name: Windows bundle quarantine substitution fixtures (Node 24)
         timeout-minutes: 5
         run: >-
           node --test
+          --test-name-pattern="^failure drains late artifact and exchange writes before removing the root$"
           --test-name-pattern="^symlink: cleanup refuses unsafe ownership without masking initialization failure$"
           --test-name-pattern="^directory substitution at the rename boundary is preserved in quarantine, never deleted$"
           --test-name-pattern="^symlink substitution at the rename boundary is preserved in quarantine, never deleted$"
+          --test-name-pattern="^unchanged and repeated file content is stored once across passes, exchanges and questions$"
+          --test-name-pattern="^native staging references published content, and discard or rollback leaves it untouched$"
+          --test-name-pattern="^rollback of a first native content directory removes it$"
+          --test-name-pattern="^a native no-review exchange publishes only new content and stages nothing for a completed one$"
+          --test-name-pattern="^an interrupted or damaged content write is never referenced by a later pass$"
           dist-test/tests/bundle-initialization.test.js
+      - name: InPlace foreground child writes after a pass
+        run: >-
+          node --test
+          --test-name-pattern="^InPlace Tools only reviews a delayed foreground Claude child write after a pass$"
+          --test-name-pattern="^InPlace snapshot reviews a delayed foreground Claude child write after a pass$"
+          --test-name-pattern="^InPlace re-reviews a reused Codex child write across resumed worker turns$"
+          dist-test/tests/inplace-snapshot-noop.test.js
+      - name: Reviewer tool history and payload retrieval
+        run: >-
+          node --test
+          dist-test/tests/change-identity.test.js
+          dist-test/tests/tool-history.test.js
+          dist-test/tests/observed-evidence.test.js
+          dist-test/tests/session-host-native-review-intake-journal.test.js
+          dist-test/tests/session-host-native-review-managed-evidence.test.js
+          dist-test/tests/session-host-native-review-observations.test.js
+      - name: Session sidecar tool evidence
+        run: >-
+          node --test
+          --test-name-pattern="^session state retains equal exchange event payloads once and preserves historical values$"
+          --test-name-pattern="^session state restores inline event history and rejects unresolved event references$"
+          dist-test/tests/session-state.test.js
       - name: Displaced arm directory staging refusal through a junction (native)
         # The displaced-arm staging refusal is proven through a genuine
         # Windows directory link: the owned arm is renamed aside and the

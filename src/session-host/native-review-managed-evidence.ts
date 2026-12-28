@@ -28,12 +28,12 @@
  *   the request's place and the observation is marked incomplete. A clone
  *   call's response keeps only an exact fixed clone failure notice, otherwise a
  *   fixed withheld marker.
- * - peer messaging (#1020): a `SessionSend` message body is NEVER retained, in
- *   input or result; its input keeps only the public opaque peer address and a
- *   fixed withheld marker (the observation is marked incomplete). `SessionPeers`
- *   keeps the listing outcome and each peer's address, harness, activity,
- *   background counts, and availability, never a peer-reported label or
- *   workspace; `SessionSend` keeps its contract result only.
+ * - peer messaging (#1020): a `SessionSend` input keeps its public opaque peer
+ *   addresses and its message text after the shared secret redaction, media
+ *   omission, and bounding. Its result keeps only the contract outcome; result
+ *   diagnostics remain withheld. `SessionPeers` keeps the listing outcome and
+ *   each peer's address, harness, activity, background counts, and availability,
+ *   never a peer-reported label or workspace.
  *
  * Text is redacted BEFORE it is clipped, so a clip can never cut a secret into a
  * form the redactor no longer recognizes; the shared projector redacts again.
@@ -45,10 +45,10 @@
  * Third-party MCP tools never reach this module.
  */
 
-import { MAX_OBSERVED_CONTENT_CHARS } from "../evidence";
+import { MAX_OBSERVED_CONTENT_CHARS, boundedStructuredDetail, clipMiddle, retainedPositions } from "../evidence";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import { isRecord } from "../record-guard";
-import { redactSensitiveText } from "../redaction";
+import { omitInlineMedia, redactSensitiveText, redactSensitiveValue } from "../redaction";
 import { isSessionPeerHostId, isSessionPeerId } from "./session-peer";
 import { SESSION_SPAWN_WITHHELD_CLONE, hasWithheldSessionSpawnCreation, redactSessionSpawnToolInput } from "./spawn-evidence";
 import { SAFE_CLONE_NOTICES } from "./workspace-creation";
@@ -60,13 +60,6 @@ import { SAFE_CLONE_NOTICES } from "./workspace-creation";
  * `SESSION_PEER_TOOL_NAMES`.
  */
 export const CLAUDE_REVIEW_MANAGED_SESSION_TOOLS = Object.freeze(["SessionSpawn", "SessionHosts", "SessionPeers", "SessionSend"] as const);
-
-/**
- * The fixed marker retained in place of a peer message body; the body itself is
- * never kept. Restated like the names above; a focused test pins it to
- * `SESSION_SEND_WITHHELD_MESSAGE`, so every evidence path uses one marker.
- */
-export const CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE = "[peer message body withheld]";
 
 /** Every bare managed tool name this lane projects, in canonical order. */
 export const CLAUDE_REVIEW_MANAGED_TOOLS: readonly string[] = Object.freeze([
@@ -99,13 +92,17 @@ type Lost = () => void;
 type Selector = (value: unknown, lost: Lost) => unknown;
 type Fields = Readonly<Record<string, Selector>>;
 
-/** Whole text under the cap, never clipped, with no controls or encoded media (same rule as the relay). */
-const text: Selector = (value, lost) => {
-  if (typeof value === "string" && value.length <= MAX_OBSERVED_CONTENT_CHARS
+/** Select plain prose before budgeting the whole call. Keep identifiers whole or omit them. */
+const prose: Selector = (value, lost) => {
+  if (typeof value === "string"
     && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f\u2028\u2029]/u.test(value)
     && !/\bdata:[^\s,]*;base64,/iu.test(value)) return value;
   lost();
   return undefined;
+};
+const text: Selector = (value, lost) => {
+  if (typeof value === "string" && value.length > MAX_OBSERVED_CONTENT_CHARS) { lost(); return undefined; }
+  return prose(value, lost);
 };
 const integer: Selector = (value, lost) => {
   if (typeof value === "number" && Number.isSafeInteger(value)) return value;
@@ -126,10 +123,22 @@ const list = (item: Selector): Selector => (value, lost) => {
   });
 };
 
+/** Leave room for the original range marker under the shared projector's 20-entry limit. */
+const inputList = (item: Selector, keep = 20): Selector => (value, lost) => {
+  if (!Array.isArray(value)) { lost(); return undefined; }
+  const retained: unknown[] = [];
+  for (const position of retainedPositions(value.length, value.length > 20 ? Math.min(18, keep) : keep)) {
+    if (typeof position === "string") { lost(); retained.push(position); continue; }
+    const selected = item(value[position], lost);
+    if (selected !== undefined) retained.push(selected);
+  }
+  return retained;
+};
+
 /** A single text value or a bounded list of text values (watch match rules). */
 const textOrList: Selector = (value, lost) => typeof value === "string"
   ? text(value, lost)
-  : list(text)(value, lost);
+  : inputList(text)(value, lost);
 
 /**
  * Exactly the listed fields; any other own field is omitted and marks the
@@ -150,10 +159,18 @@ function select(fields: Fields, value: unknown, lost: Lost): Record<string, unkn
 }
 const object = (fields: Fields): Selector => (value, lost) => select(fields, value, lost);
 
-/** A peer message body: never retained, whatever it is; only a fixed marker, and the projection is incomplete. */
-const withheld: Selector = (_value, lost) => {
+/**
+ * A peer message is useful input, not a result diagnostic. Remove media bytes,
+ * apply the shared secret redaction, and only then bound the retained text.
+ */
+const peerMessage: Selector = (value, lost) => {
+  if (typeof value !== "string") { lost(); return undefined; }
+  const withoutMedia = omitInlineMedia(value);
+  if (withoutMedia !== value) lost();
+  const redacted = redactSensitiveText(withoutMedia);
+  if (redacted.length <= MAX_OBSERVED_CONTENT_CHARS) return redacted;
   lost();
-  return CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE;
+  return clipMiddle(redacted, MAX_OBSERVED_CONTENT_CHARS);
 };
 
 /**
@@ -184,14 +201,14 @@ const workspaceCreation: Selector = (value, lost) => {
   return undefined;
 };
 
-const task = object({ title: text, instructions: text, acceptanceCriteria: list(text), relevantContext: text, model: text });
+const task = object({ title: prose, instructions: prose, acceptanceCriteria: inputList(prose), relevantContext: prose, model: text });
 const ids = { executionId: text, taskId: text };
-const instruction = { instructions: text, instructionId: text };
+const instruction = { instructions: prose, instructionId: text };
 
 /** The canonical parameter fields of each managed tool (../execution/tool `toolSchema`, ./spawn-tool, ./hosts-tool). */
 const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
-  SubtasksStart: { kind: text, workspace: text, tasks: list(task) },
-  SubtasksAdd: { executionId: text, tasks: list(task) },
+  SubtasksStart: { kind: text, workspace: text, tasks: inputList(task) },
+  SubtasksAdd: { executionId: text, tasks: inputList(task) },
   SubtasksInspect: {
     ...ids, offset: integer, lines: integer,
     evidence: object({
@@ -201,7 +218,7 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
   SubtasksWatch: {
     executionId: text,
     after: text,
-    wake_on: object({ match: textOrList, sources: list(text) }),
+    wake_on: object({ match: textOrList, sources: inputList(text) }),
   },
   SubtasksContinue: {
     ...ids, ...instruction, inPlace: boolean,
@@ -209,18 +226,18 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
       version: integer, operationId: text, waveId: text, taskId: text, waveRoot: text, expectedRevision: integer,
     }),
   },
-  SubtasksSteer: { ...ids, taskIds: list(text), all: boolean, ...instruction, interrupt: boolean },
+  SubtasksSteer: { ...ids, taskIds: inputList(text), all: boolean, ...instruction, interrupt: boolean },
   SubtasksInterrupt: { ...ids, interruptMode: text, instructionId: text },
   SubtasksForceMerge: { ...ids, mergeAnyhow: boolean, instructionId: text },
   SubtasksMarkClean: {},
   SubtasksModels: {},
-  SessionSpawn: { workspace: text, title: text, prompt: text, host: text, kind: text, createWorkspace: workspaceCreation },
+  SessionSpawn: { workspace: text, title: prose, prompt: prose, host: text, kind: text, createWorkspace: workspaceCreation },
   SessionHosts: { hostName: text, id: text, hostId: text, own: boolean, harness: text, platform: text, arch: text },
   SessionPeers: {
     hostName: text, hostId: text, own: boolean, harness: text, workspace: text, sessionName: text,
     available: boolean, activity: text,
   },
-  SessionSend: { hostId: peerHostId, sessionId: peerSessionId, message: withheld },
+  SessionSend: { hostId: peerHostId, sessionId: peerSessionId, message: peerMessage },
 };
 
 /** Bounded canonical input for one managed call; `undefined` only when nothing usable was supplied. */
@@ -233,9 +250,34 @@ export function projectClaudeManagedToolInput(tool: string, input: unknown, lost
   // evidence; only the fixed marker is kept and the observation is incomplete.
   if (tool === "SessionSpawn" && hasWithheldSessionSpawnCreation(input)) {
     lost();
-    return select(fields, redactSessionSpawnToolInput(tool, input as Record<string, unknown>), lost);
+    input = redactSessionSpawnToolInput(tool, input as Record<string, unknown>);
   }
-  return select(fields, input, lost);
+  const selected = select(fields, input, lost);
+  if (!selected || JSON.stringify(selected, null, 2).length <= MAX_OBSERVED_CONTENT_CHARS) return selected;
+
+  // Share the display budget before a single long instruction can exhaust
+  // ingress. Keep top-level identities and clone markers out of prose clipping.
+  const identity = { ...selected };
+  const body: Record<string, unknown> = {};
+  for (const key of ["tasks", "instructions", "title", "prompt"]) {
+    if (!Object.hasOwn(selected, key)) continue;
+    body[key] = selected[key];
+    delete identity[key];
+  }
+  const room = Math.max(1_000, MAX_OBSERVED_CONTENT_CHARS - JSON.stringify(identity, null, 2).length);
+  const bound = () => boundedStructuredDetail(redactSensitiveValue(body), room, lost);
+  let bounded = bound();
+  if (Array.isArray(body.tasks) && isRecord(input) && Array.isArray(input.tasks)) {
+    // Nested acceptance criteria can exceed the budget even with short strings.
+    // Reselect from the source so the gap always names the original range.
+    for (const keep of [12, 8, 4, 2]) {
+      if (isRecord(bounded)) break;
+      if (input.tasks.length <= keep) continue;
+      body.tasks = inputList(task, keep)(input.tasks, lost);
+      bounded = bound();
+    }
+  }
+  return isRecord(bounded) ? { ...identity, ...bounded } : identity;
 }
 
 /** Longest retained outcome or status line, after redaction. */

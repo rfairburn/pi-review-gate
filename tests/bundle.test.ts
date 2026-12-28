@@ -35,8 +35,8 @@ test("completed exchange artifacts are not rewritten during later synchronizatio
     await syncReviewWindowArtifacts({ dir, cwd: dir, currentReviewSequence: 2, exchanges: [exchange] });
 
     assert.equal(await readFile(join(exchangeDir, "submitted.patch"), "utf8"), "first patch");
-    assert.equal(await readFile(join(exchangeDir, "tool-events.md"), "utf8"),
-      "- #1 tool_result bash OUTCOME NOT REPORTED: r\n- #2 tool_result bash: r\n- #3 tool_result bash ERROR: r\n");
+    const index = JSON.parse(await readFile(join(exchangeDir, "tool-events.json"), "utf8"));
+    assert.deepEqual(index.map((row: { outcome: string }) => row.outcome), ["not reported", "success", "failure"]);
     assert.equal(await readFile(join(exchangeDir, "assistant-summary.md"), "utf8"), "first summary");
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -56,7 +56,6 @@ test("artifact publication keeps colliding sanitized paths distinct", async () =
     finalAssistantSummaries: [],
     acceptedReviewerQuestions: [],
     changedCandidatePaths: [],
-    markdown: "",
     candidates: [
       { path: "a+b", absolutePath: join(dir, "a+b"), sources: ["test"], baseline: "captured", baselineSnapshot: snapshot(join(dir, "a+b"), "plus") },
       { path: "a=b", absolutePath: join(dir, "a=b"), sources: ["test"], baseline: "captured", baselineSnapshot: snapshot(join(dir, "a=b"), "equals") },
@@ -114,7 +113,8 @@ test("unsafe native bundle rollback preserves the prior artifact for recovery", 
     assert.ok(backup);
     assert.equal(await readFile(backup, "utf8"), prior, "discard must not delete the only prior copy");
     assert.match(dirname(backup), /\.publish-backups$/);
-    assert.equal(await readFile(join(dir, "request.md"), "utf8"), "first request", "other undos still ran");
+    assert.equal(JSON.parse(prior).toolHistory.publication, "reviews/0001");
+    assert.equal(await readFile(join(dir, "reviews", "0001", "request.md"), "utf8"), input.request);
     await assert.rejects(access(join(dir, "reviews", "0002")), { code: "ENOENT" });
   } finally {
     await rm(root, { recursive: true, force: true });

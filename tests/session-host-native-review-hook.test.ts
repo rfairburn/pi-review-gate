@@ -22,6 +22,7 @@
  */
 
 import assert from "node:assert/strict";
+import { readReviewerEvidence } from "./reviewer-evidence";
 import { trackNativeReviewHandoff } from "../src/session-host/native-review-handoff";
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
@@ -32,6 +33,8 @@ import test, { afterEach } from "node:test";
 
 import { DEFAULT_MAX_UNTRACKED_BYTES } from "../src/checkpoint/run-git";
 import { normalizeConfig } from "../src/config";
+import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
+import type { ExecutorToolObservation } from "../src/execution/types";
 import {
   EVIDENCE_TEXT_TRUNCATION_MARKER,
   MAX_OBSERVED_CONTENT_CHARS,
@@ -39,7 +42,6 @@ import {
   projectObservedToolEvidence,
   recordToolCallEvidence,
   recordToolResultEvidence,
-  type EvidenceBundle,
 } from "../src/evidence";
 import {
   __test as brokerTest,
@@ -97,6 +99,8 @@ import {
   type NativeReviewHookRelayOptions,
 } from "../src/session-host/native-review-hook-relay";
 import { NATIVE_REVIEW_DEADLINE_MS } from "../src/session-host/native-review-coordinator";
+import { NativeReviewObservations } from "../src/session-host/native-review-observations";
+import { beginAgentRun, createState, setReviewWindowCheckpointBaseline } from "../src/state";
 import { InstanceManager, type InstanceSpawnDescriptor } from "../src/session-host/instances";
 import { createNativeCliLauncher } from "../src/session-host/native-cli-launch";
 import { createNativeReviewLaneOwner } from "../src/session-host/native-review-lane-owner";
@@ -2579,22 +2583,29 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
       tool_input: { prompt: "private-child-prompt" }, tool_response: { report: "private-child-result" },
     });
   }
-  for (const [index, hint] of observations.slice(5, 8).entries()) {
-    // #961: unsupported tools (Agent, Task, third-party MCP) are identity and
-    // outcome only: exact name and call id, no input, output, or failure text.
+  for (const [index, captured] of observations.slice(5, 8).entries()) {
+    // Agent/Task and ordinary third-party MCP retain their explicitly selected
+    // prompt/report payload through the canonical bounded projection.
     const toolName = ["Agent", "Task", "mcp__unknown__tool"][index]!;
-    assert.deepEqual(hint, {
-      sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_exact",
-      result: claudeReviewIdentityEvidence(toolName, "toolu_exact", false),
-      incomplete: true,
-    });
+    assert.equal(captured.call?.toolName, toolName);
+    assert.equal(captured.result?.toolName, toolName);
+    assert.equal(Object.hasOwn(captured.call ?? {}, "childAgentId"), false);
+    assert.equal(Object.hasOwn(captured.result ?? {}, "childAgentId"), false);
+    assert.match(captured.call?.detail ?? "", /private-child-prompt/);
+    assert.match(captured.result?.detail ?? "", /private-child-result/);
+    assert.notEqual(captured.incomplete, true);
   }
 
   await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_input: { command: "oversize-command".repeat(2000) } });
-  assert.equal(observations[8]!.incomplete, true);
-  // A captured result without a valid start stays unpaired; no call is synthesized.
-  assert.equal(observations[8]!.call, undefined);
-  assert.match(observations[8]!.result?.detail ?? "", /all checks passed/);
+  const oversized = observations[8]!;
+  assert.equal(oversized.incomplete, true);
+  assert.ok(oversized.call);
+  assert.match(oversized.call.detail ?? "", /^oversize-command/);
+  assert.match(oversized.call.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
+  assert.match(oversized.call.detail ?? "", /oversize-command/);
+  assert.deepEqual(oversized.call.candidatePaths, []);
+  assert.deepEqual(oversized.call.riskSignals, []);
+  assert.match(oversized.result?.detail ?? "", /all checks passed/);
   await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_response: { stdout: registration.bootstrap.token } });
   assert.equal(observations[9]!.incomplete, true);
   assert.deepEqual(observations[9]!.result, claudeReviewIdentityEvidence("Bash", "toolu_exact", false));
@@ -2644,7 +2655,11 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   });
   const clippedWrite = observations[13];
   assert.equal(clippedWrite?.incomplete, true);
-  assert.equal(clippedWrite?.call, undefined);
+  assert.ok(clippedWrite?.call);
+  assert.equal(clippedWrite.call.observationId, "toolu_write_clipped");
+  assert.match(clippedWrite.call.detail ?? "", /"file_path": "notes.txt"/);
+  assert.match(clippedWrite.call.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
+  assert.deepEqual(clippedWrite.call.candidatePaths, []);
   assert.deepEqual(clippedWrite?.result, { ...written.result, observationId: "toolu_write_clipped" });
 
   // The compiled child is silent on both success and failure; check that the
@@ -2660,9 +2675,11 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   assert.equal(acknowledgedWrite?.call?.observationId, ackToolId);
   assert.equal(acknowledgedWrite?.result?.observationId, ackToolId);
 
-  for (const input of [
-    { ...CLAUDE_BASH_POST, agent_id: "child" },
-    { ...CLAUDE_BASH_POST, agent_id: "child", agent_type: "worker" },
+  // Invalid child/root attribution stays silent; valid child scoping is covered
+  // by the #1260 hosted-projection cases below.
+  for (const [index, input] of [
+    { ...CLAUDE_BASH_POST, agent_id: "child id" },
+    { ...CLAUDE_BASH_POST, agent_id: "child", agent_type: "worker", turn_id: "different-turn" },
     { ...CLAUDE_BASH_POST, agent_transcript_path: null },
     { ...CLAUDE_BASH_POST, prompt_id: undefined, turn_id: "not-a-claude-prompt" },
     { ...CLAUDE_BASH_POST, prompt_id: null },
@@ -2675,7 +2692,10 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     // Both would deliver a valid observation if the relay accepted replacement
     // UTF-8 or counted characters instead of actual stdin bytes.
     { ...CLAUDE_BASH_POST, ignored: "é".repeat(MAX_NATIVE_REVIEW_STDIN_BYTES / 2) },
-  ]) await post("PostToolUse", input);
+  ].entries()) {
+    await post("PostToolUse", input);
+    assert.equal(observations.length, 15, `invalid input ${index} was accepted`);
+  }
   await post("PostToolUse", CLAUDE_BASH_POST, {
     ...environment, [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: encodeNativeReviewBootstrapEnv({ ...registration.bootstrap, token: "0".repeat(64) }),
   });
@@ -2705,7 +2725,8 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     tool_input: { executionId: "exec-1", taskId: "task-1", instructions: "retry" },
     tool_response: { content: [{ type: "text", text: diagnostic }], isError: true },
   });
-  // A third-party envelope's error bit is a genuine outcome too; its content stays out.
+  // A third-party envelope's error bit is a genuine outcome and its bounded
+  // payload remains ordinary MCP evidence; managed failures above stay identity-only.
   await post("PostToolUse", {
     ...CLAUDE_BASH_POST, tool_use_id: "toolu_echo_envelope", tool_name: "mcp__probe_echo__Echo",
     tool_input: { text: "x" }, tool_response: { content: [{ type: "text", text: diagnostic }], isError: true },
@@ -2717,11 +2738,12 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     assert.match(failed.call?.detail ?? "", /"taskId": "task-1"/);
     assert.deepEqual(failed.result, claudeReviewIdentityEvidence(steer, toolUseId, true));
   }
-  assert.deepEqual(observations[18], {
-    sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_echo_envelope",
-    result: claudeReviewIdentityEvidence("mcp__probe_echo__Echo", "toolu_echo_envelope", true), incomplete: true,
-  });
-  assert.equal(JSON.stringify(observations.slice(16)).includes("executor-private-diagnostic"), false);
+  const thirdPartyEnvelope = observations[18]!;
+  assert.equal(thirdPartyEnvelope.incomplete, true);
+  assert.equal(thirdPartyEnvelope.call?.toolName, "mcp__probe_echo__Echo");
+  assert.equal(thirdPartyEnvelope.result?.isError, true);
+  assert.match(thirdPartyEnvelope.result?.detail ?? "", /executor-private-diagnostic/);
+  assert.equal(JSON.stringify(observations.slice(16, 18)).includes("executor-private-diagnostic"), false);
   // #857: a managed SessionSpawn clone keeps neither its repository, branch, nor
   // destination: not from its input, and not from a response that echoes them.
   const spawnTool = `mcp__pi_review_gate_${"a".repeat(32)}__SessionSpawn`;
@@ -2794,22 +2816,55 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   assert.equal(observations.at(-1)!.incomplete, true, "the bound that decides a reviewable pair is unchanged");
   assert.equal(Object.hasOwn(JSON.parse(observations.at(-1)!.result!.detail!), "diffOmitted"), false);
   assert.equal(JSON.parse(observations.at(-1)!.result!.detail!).diff, ["@@ -1,30 +1,30 @@", ...hunkLines].join("\n"));
-  // Too large together: the actual diff outlives the whole file text beside it.
+  // The returned file can differ from the requested input. Keep both its
+  // bounded text and the actual diff when they fit together.
   await post("PostToolUse", { ...write, tool_use_id: "write-large-file",
     tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "z y ".repeat(14_000), originalFile: null, structuredPatch: longPatch } });
   assert.equal(observations.at(-1)!.incomplete, true);
   const compact = JSON.parse(observations.at(-1)!.result!.detail!);
   assert.equal(compact.diff.includes("+new 29"), true);
-  assert.equal(Object.hasOwn(compact, "content"), false);
+  assert.match(compact.content, /^z y [\s\S]*characters \d+-\d+ of \d+ omitted[\s\S]*z y $/);
   // Edits that were observed whole before still are, and a lost part is named.
   const hunk = (start: number, lines: string[]) => ({ oldStart: start, oldLines: 1, newStart: start, newLines: 1, lines });
+  const largeText = `FILE_HEAD\npassword=file-private\nvisible after secret\n${"x\"".repeat(36_000)}\nFILE_TAIL`;
+  await post("PostToolUse", { ...write, tool_use_id: "large-create",
+    tool_input: { ...write.tool_input, content: largeText },
+    tool_response: { type: "create", filePath: "/workspace/notes.txt", content: largeText } });
+  const largeCreate = observations.at(-1)!;
+  assert.equal(largeCreate.toolId, "large-create");
+  assert.equal(largeCreate.incomplete, true);
+  assert.deepEqual(largeCreate.call?.candidatePaths, ["/workspace/notes.txt"]);
+  for (const edge of [largeCreate.call, largeCreate.result]) {
+    const { content } = JSON.parse(edge!.detail!);
+    assert.match(content, /^FILE_HEAD\npassword=\[REDACTED\]\nvisible after secret/);
+    assert.match(content, /characters \d+-\d+ of \d+ omitted[\s\S]*FILE_TAIL$/);
+  }
+  assert.doesNotMatch(JSON.stringify(largeCreate), /file-private/);
+  await post("PostToolUse", { ...write, tool_name: "Edit", tool_use_id: "large-edit",
+    tool_input: { file_path: "notes.txt", old_string: `BEFORE${"a".repeat(30_000)}OLD`, new_string: `AFTER${"b".repeat(40_000)}NEW` },
+    tool_response: { filePath: "notes.txt", structuredPatch: [] } });
+  const edited = observations.at(-1)!;
+  assert.equal(edited.toolId, "large-edit");
+  const editBody = JSON.parse(edited.call!.detail!);
+  assert.match(editBody.old_string, /^BEFOREa+\n\[.* of 30009 omitted .*\]\na+OLD$/);
+  assert.match(editBody.new_string, /^AFTERb+\n\[.* of 40008 omitted .*\]\nb+NEW$/);
+  await post("PostToolUse", { ...write, tool_use_id: "large-single-hunk",
+    tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes",
+      structuredPatch: [hunk(1, ["-old", "+password=diff-private", `+LINE_HEAD${"x".repeat(70_000)}LINE_TAIL`])] } });
+  const patched = observations.at(-1)!;
+  assert.equal(patched.toolId, "large-single-hunk");
+  assert.equal(patched.incomplete, true);
+  assert.doesNotMatch(JSON.stringify(patched), /diff-private/);
+  const largeDiff = JSON.parse(patched.result!.detail!).diff;
+  assert.match(largeDiff, /^@@ -1,1 \+1,1 @@\n-old\n\+password=\[REDACTED\]\n\+LINE_HEAD/);
+  assert.match(largeDiff, /characters \d+-\d+ of \d+ omitted[\s\S]*LINE_TAIL$/);
   for (const [id, structuredPatch, incomplete, omitted] of [
     ["long-lines", [hunk(1, [`-${"a ".repeat(5_500)}`, `+${"b ".repeat(5_500)}`])], undefined, undefined],
     ["many-hunks", Array.from({ length: 18 }, (_, index) => hunk(index * 10 + 1, Array.from({ length: 8 }, () => `+${"c ".repeat(75)}`))), undefined, undefined],
-    ["huge", Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 1, [`+${"d ".repeat(7_000)}`])), true, /^later hunks not captured/],
-    ["control", [hunk(1, ["-a", "+b\fc", "+kept"])], true, /^some lines not captured: unreadable or over the size limit$/],
+    ["huge", Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 1, [`+${"d ".repeat(7_000)}`])), true, undefined],
+    ["control", [hunk(1, ["-a", "+b\fc", "+kept"])], true, /^some lines not captured: unreadable$/],
     ["huge-control", [hunk(1, ["+b\fc"]), ...Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 11, [`+${"d ".repeat(7_000)}`]))], true,
-      /^some lines not captured: [^;]+; later hunks not captured: over the size limit$/],
+      /^some lines not captured: unreadable$/],
   ] as const) {
     await post("PostToolUse", { ...write, tool_use_id: `write-${id}`,
       tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes", originalFile: null, structuredPatch } });
@@ -2819,8 +2874,11 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     const detail = JSON.parse(observed.result!.detail!);
     assert.match(detail.diff, /^@@ -1,1 \+1,1 @@\n/, id);
     if (omitted) assert.match(detail.diffOmitted, omitted, id);
-    else {
-      assert.equal(Object.hasOwn(detail, "diffOmitted"), false, id);
+    else assert.equal(Object.hasOwn(detail, "diffOmitted"), false, id);
+    if (id.startsWith("huge")) {
+      assert.match(detail.diff, /characters \d+-\d+ of \d+ omitted/);
+      assert.ok(detail.diff.includes(`@@ -${structuredPatch.at(-1)!.oldStart},1`), "the final hunk survives");
+    } else if (!omitted) {
       assert.equal(detail.diff, structuredPatch.map((entry) => [`@@ -${entry.oldStart},1 +${entry.newStart},1 @@`, ...entry.lines].join("\n")).join("\n"));
     }
     if (id === "control") assert.match(detail.diff, /\n-a\n\+\[line not captured\]\n\+kept$/);
@@ -2847,9 +2905,11 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   assert.equal(observer.events.length, 0);
   assert.deepEqual(reviewLaneCounts(broker), { inFlight: 0, heldConnections: 0, sources: 1 });
   const text = JSON.stringify(observations);
+  assert.match(text, /private-child-prompt/);
+  assert.match(text, /private-child-result/);
   for (const secret of ["provider-transcript", "provider-only-secret", "raw-provider-note", "local-command-secret",
     "local-stdout-secret", "local-stderr-secret", "local-error-secret", "local-write-secret", "private-image-bytes", plainBase64,
-    "private-child-prompt", "private-child-result", registration.bootstrap.token]) {
+    registration.bootstrap.token]) {
     assert.equal(text.includes(secret), false, "only canonical redacted evidence reaches the callback");
   }
   assert.deepEqual((await prepared.lease.cleanup()).preserved, []);
@@ -3005,7 +3065,7 @@ test("#961: a prompt queued into a busy Claude turn keeps the turn's evidence, a
     assert.equal(output.decision, "block", output.systemMessage);
     const pass = /Complete immutable pass evidence: (.+[/\\]reviews[/\\]\d+)/.exec(output.reason ?? "")?.[1];
     assert.ok(pass, "the delivered verdict names a real review invocation");
-    const evidence = JSON.parse(fs.readFileSync(path.join(pass, "evidence.json"), "utf8")) as EvidenceBundle;
+    const evidence = readReviewerEvidence(pass);
     const markdown = fs.readFileSync(path.join(pass, "evidence.md"), "utf8");
     const byId = (id: string) => evidence.events.filter((event) => event.observationId === id);
 
@@ -3025,25 +3085,35 @@ test("#961: a prompt queued into a busy Claude turn keeps the turn's evidence, a
     assert.match(cleanResult?.detail ?? "", /"taskId": "task-bb22"[\s\S]*"state": "landed"/);
     assert.match(byId("toolu_inspect")[0]?.detail ?? "", /"executionId": "exec-aa11"[\s\S]*"find": "landed"/);
 
-    // A server that only matches the grammar, a third-party server, and an
-    // unsupported built-in: identity and genuine outcome only.
+    // A server that only matches the grammar and an unsupported built-in stay
+    // identity-only. The reviewer history adds an outcome to those identity
+    // records; it does not make their withheld payloads visible.
     for (const [id, toolName, failed] of [
       ["toolu_foreign_managed", `mcp__${foreignServer}__SubtasksMarkClean`, false],
-      ["toolu_third_party", "mcp__probe_echo__Echo", false],
       ["toolu_search", "ToolSearch", true],
     ] as const) {
-      assert.deepEqual(byId(id).map(({ sequence: _s, exchangeSequence: _e, ...event }) => event), [
-        claudeReviewIdentityEvidence(toolName, id, failed),
-      ]);
+      const events = byId(id);
+      assert.equal(events.length, 1);
+      const [{ sequence: _s, exchangeSequence: _e, ...event }] = events;
+      const { outcome: _outcome, ...identity } = event as typeof event & { outcome?: string };
+      assert.deepEqual(identity, claudeReviewIdentityEvidence(toolName, id, failed));
+      assert.equal((event as typeof event & { outcome?: string }).outcome, failed ? "failure" : "success");
       assert.match(markdown, new RegExp(`${toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} id=${id}: outcome ${failed ? "failure" : "success"}`));
     }
+    // Ordinary third-party MCP is not a managed/foreign server: its bounded
+    // input and result remain ordinary canonical evidence through the bundle.
+    const thirdParty = byId("toolu_third_party");
+    assert.deepEqual(thirdParty.map((event) => event.phase), ["tool_call", "tool_result"]);
+    assert.match(thirdParty[0]?.detail ?? "", /third-party-private-input/);
+    assert.match(thirdParty[1]?.detail ?? "", /third-party-private-result/);
+    assert.match(JSON.stringify(evidence), /third-party-private-input/);
+    assert.match(JSON.stringify(evidence), /third-party-private-result/);
     assert.match(markdown, /### Uncaptured tool payloads/);
     assert.match(markdown, /claim to corroborate, not missing work/);
     assert.match(evidence.toolObservabilityNotes.join("\n"), /observations were incomplete/);
     const visible = `${JSON.stringify(evidence)}\n${markdown}`;
     for (const secret of ["worker-private-title", "worker-private-claim", "worker-private-activity", "managed-result-secret",
-      "foreign-managed-private-result", "third-party-private-input", "third-party-private-result", "tool-search-private-query",
-      "tool-search-private-error", "provider-transcript"]) {
+      "foreign-managed-private-result", "tool-search-private-query", "tool-search-private-error", "provider-transcript"]) {
       assert.equal(visible.includes(secret), false, `${secret} never reaches review evidence`);
     }
     assert.equal(children.size, 0, "owned relay children and their stdio closed");
@@ -3168,7 +3238,7 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
       const pass = /Complete immutable pass evidence: (.+[/\\]reviews[/\\]\d+)/.exec(output.reason ?? "")?.[1];
       assert.ok(pass, "the delivered verdict names a real review invocation");
       return {
-        evidence: JSON.parse(fs.readFileSync(path.join(pass, "evidence.json"), "utf8")) as EvidenceBundle,
+        evidence: readReviewerEvidence(pass),
         context: fs.readFileSync(path.join(pass, "reviewer-context.md"), "utf8"),
         metadata: JSON.parse(fs.readFileSync(path.join(pass, "metadata.json"), "utf8")),
         changes: JSON.parse(fs.readFileSync(path.join(pass, "changed-files.json"), "utf8")),
@@ -3229,12 +3299,17 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
     assert.deepEqual(evidence.events.map((event) => [event.sequence, event.exchangeSequence, event.observationId, event.phase]), [
       [1, 1, failure.tool_use_id, "tool_call"],
       [2, 1, failure.tool_use_id, "tool_result"],
-      [3, 1, "toolu_clipped", "tool_result"],
+      [3, 1, "toolu_clipped", "tool_call"],
+      [4, 1, "toolu_clipped", "tool_result"],
     ]);
-    const [call, result, partial] = evidence.events;
+    const [call, result, clippedCall, clippedResult] = evidence.events;
     assert.equal(call?.adapter, CLAUDE_REVIEW_EVIDENCE_ADAPTER);
     assert.equal(result?.isError, true);
-    assert.match(partial?.detail ?? "", /bounded result witness/);
+    assert.equal(clippedCall?.toolName, "Write");
+    assert.match(clippedCall?.detail ?? "", /"file_path": "notes.txt"/);
+    assert.match(clippedCall?.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
+    assert.deepEqual(clippedCall?.candidatePaths, []);
+    assert.match(clippedResult?.detail ?? "", /bounded result witness/);
     assert.match(evidence.toolObservabilityNotes.join("\n"), /observations were incomplete/);
     assert.match(context, /bounded and best-effort/);
     assert.ok(context.includes(rootPrompt));
@@ -3287,6 +3362,15 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
         const toolId = `toolu_${label}`;
         await hook({ ...failure, ...cut, tool_use_id: toolId, tool_input: { command: `touch CLAUDE-${label}` } });
         await activity(cut, toolId);
+        if (point === "configured") {
+          const content = `CREATE_HEAD\npassword=private-file-value\n${"z".repeat(30_000)}\nCREATE_TAIL`;
+          await hook({ ...cut, hook_event_name: "PostToolUse", tool_use_id: "large-create", tool_name: "Write",
+            tool_input: { file_path: "report.txt", content }, tool_response: { type: "create", filePath: "report.txt", content } });
+          await hook({ ...cut, hook_event_name: "PostToolUse", tool_use_id: "large-patch", tool_name: "Edit",
+            tool_input: { file_path: "report.txt", old_string: "old", new_string: "new" },
+            tool_response: { filePath: "report.txt", structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1,
+              lines: ["-old", `+PATCH_HEAD${"z".repeat(70_000)}PATCH_TAIL`] }] } });
+        }
         const output = await stopOutput(cut, `Finished ${label}.`);
         if (!fallback) {
           assert.equal(output.decision, undefined);
@@ -3300,7 +3384,16 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
         assert.equal(metadata.evidenceMethod, point === "configured" ? "tool-only" : "tool-only-fallback");
         assert.equal(metadata.exactSnapshotReviewed, false);
         assert.deepEqual(changes, []);
-        assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]), [[toolId, "tool_call"], [toolId, "tool_result"]]);
+        const ids = point === "configured" ? [toolId, "large-create", "large-patch"] : [toolId];
+        assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]),
+          ids.flatMap(id => [[id, "tool_call"], [id, "tool_result"]]));
+        if (point === "configured") {
+          for (const edge of evidence.events.slice(2, 4)) {
+            assert.match(edge.detail ?? "", /CREATE_HEAD[\s\S]*characters \d+-\d+ of \d+ omitted[\s\S]*CREATE_TAIL/);
+          }
+          assert.doesNotMatch(JSON.stringify(evidence.events), /private-file-value/);
+          assert.match(evidence.events.at(-1)?.detail ?? "", /PATCH_HEAD[\s\S]*characters \d+-\d+ of \d+ omitted[\s\S]*PATCH_TAIL/);
+        }
         assert.match(JSON.stringify(evidence.events), new RegExp(`CLAUDE-${label}`));
         assert.doesNotMatch(JSON.stringify(evidence.events), /local-failure-secret/);
         assert.match(output.systemMessage ?? "", /Tools only/);
@@ -3435,6 +3528,14 @@ test("observation ingress is one-shot and strictly bounded, even when the held r
     ...structured, content: "x".repeat(500) + EVIDENCE_TEXT_TRUNCATION_MARKER,
   });
   assert.deepEqual(JSON.parse(clippedSummary.event.detail!), { ...structured, content: "x".repeat(501) });
+  const clippedCommand = projectObservedToolEvidence({
+    stage: "start", toolName: "Bash", adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER,
+    observationId: "toolu_1", toolInput: { command: "x".repeat(MAX_OBSERVED_CONTENT_CHARS + 1) },
+  });
+  assert.equal(clippedCommand.incomplete, true);
+  const forgedClippedCommand = {
+    ...clippedCommand.event, candidatePaths: ["../outside"], riskSignals: ["shell_redirection"],
+  };
   const unmarkedOmission = raw({ call: omittedCall, result: writeResult, incomplete: undefined });
   assert.equal(decodeNativeReviewClientFrame(unmarkedOmission), undefined, "an actual omission requires the flag on the wire");
   for (const rejected of [
@@ -3460,6 +3561,7 @@ test("observation ingress is one-shot and strictly bounded, even when the held r
     raw({ call: { ...write, detail: shortClipped }, result: { ...writeResult, detail: shortClipped }, incomplete: undefined }),
     raw({ call: write, result: { ...writeResult, detail: shortClipped }, incomplete: true }),
     raw({ call: { ...write, detail: paddedClipped }, result: writeResult, incomplete: true }),
+    raw({ call: forgedClippedCommand, incomplete: true }),
     unmarkedOmission,
     raw({ call: writeCall({ ...structured, content: "password=fixture-secret\nversion=2.3.4" }) }),
     raw({ call: writeCall({ ...structured, "password=fixture-secret": "synthetic key" }) }),
@@ -3784,4 +3886,624 @@ test("a provider that stops reading the relay's stdout still gets exit code zero
   assert.equal(stderr, "", "a closed stdout is not reported as a crash diagnostic");
   assert.doesNotMatch(stderr, /EPIPE|ERR_STREAM|unhandled|Unhandled/i);
   await waitFor(() => recorded.requests.length === 1, "the request was still reviewed");
+});
+
+test("#1260 focused hosted projections retain bounded child and MCP evidence", async () => {
+  const broker = await makeBroker();
+  const recorded = recordingReview();
+  const observations: NativeReviewToolObservation[] = [];
+  const registration = broker.registerNativeReviewSource(INSTANCE_REVIEW, "claude", {
+    ...recorded.handlers,
+    onToolObservation: (observation) => { observations.push(observation); },
+  });
+  try {
+    const post = async (input: Record<string, unknown>, event = "PostToolUse"): Promise<void> => {
+      const { outcome, stdout } = await runRelay(
+        registration.bootstrap, event, relayStdin({ ...CLAUDE_BASH_POST, ...input }),
+      );
+      assert.deepEqual(outcome, { status: "observation-acknowledged" });
+      assert.equal(stdout.text, "");
+    };
+    await post({
+      tool_use_id: "toolu_shared", tool_name: "Agent", agent_id: "child-A",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: { prompt: "password=child-secret", description: "child assignment" },
+      tool_response: {
+        status: "completed", agentId: "child-A",
+        content: [{ type: "text", text: "child result token=child-secret" }],
+      },
+      transcript_path: "/private/child-transcript",
+      provider_note: "unrelated-provider-note",
+    });
+    await post({
+      tool_use_id: "toolu_shared", tool_name: "Agent",
+      tool_input: { prompt: "root assignment" }, tool_response: { report: "root result" },
+    });
+    assert.equal(observations.length, 2);
+    const [child, root] = observations;
+    assert.equal(child?.childAgentId, "child-A");
+    assert.equal(root?.childAgentId, undefined);
+    for (const edge of [child?.call, child?.result]) {
+      assert.equal(Object.hasOwn(edge ?? {}, "childAgentId"), false);
+      assert.equal(edge?.observationId, "toolu_shared");
+    }
+    assert.equal(Object.hasOwn(root?.call ?? {}, "childAgentId"), false);
+    assert.equal(Object.hasOwn(root?.result ?? {}, "childAgentId"), false);
+    const childVisible = JSON.stringify(child);
+    assert.match(childVisible, /child assignment/);
+    assert.match(childVisible, /child result/);
+    assert.match(childVisible, /\[REDACTED\]/);
+    for (const secret of ["child-secret", "child-transcript", "unrelated-provider-note"]) {
+      assert.equal(childVisible.includes(secret), false, secret);
+    }
+
+    await post({
+      tool_use_id: "toolu_mcp", tool_name: "mcp__probe_echo__Echo", agent_id: "child-B",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: { text: "password=mcp-secret", nested: { query: "keep query" } },
+      tool_response: [
+        { type: "text", text: "caption token=mcp-secret" },
+        {
+          type: "image",
+          source: { type: "base64", media_type: "image/png", data: "IMAGE_BYTES_SECRET" },
+          caption: "keep image caption",
+        },
+        {
+          type: "resource",
+          resource: {
+            uri: "file:///private/mcp-resource.png", blob: "RESOURCE_BLOB_SECRET", data: "RESOURCE_SIBLING_DATA_SECRET",
+          },
+          caption: "keep resource caption",
+        },
+        { mimeType: "image/png", data: "MIME_DATA_SECRET", caption: "keep MIME caption" },
+      ],
+      transcript_path: "/private/mcp-transcript",
+      provider_note: "unrelated-mcp-note",
+    });
+    const mcp = observations[2]!;
+    const mcpVisible = JSON.stringify(mcp);
+    assert.equal(mcp.childAgentId, "child-B");
+    assert.equal(Object.hasOwn(mcp.call ?? {}, "childAgentId"), false);
+    assert.equal(Object.hasOwn(mcp.result ?? {}, "childAgentId"), false);
+    assert.match(mcpVisible, /keep query/);
+    assert.match(mcpVisible, /keep image caption/);
+    assert.match(mcpVisible, /\[REDACTED\]/);
+    assert.deepEqual(mcp.call?.candidatePaths, []);
+    for (const secret of [
+      "mcp-secret", "IMAGE_BYTES_SECRET", "RESOURCE_BLOB_SECRET", "RESOURCE_SIBLING_DATA_SECRET", "MIME_DATA_SECRET",
+      "mcp-transcript", "unrelated-mcp-note",
+    ]) {
+      assert.equal(mcpVisible.includes(secret), false, secret);
+    }
+
+    await post({
+      tool_use_id: "toolu_unknown", tool_name: "ToolSearch",
+      tool_input: { query: "unknown-secret" }, tool_response: { query: "unknown-result" },
+    });
+    const unknown = observations[3]!;
+    assert.equal(unknown.call, undefined);
+    assert.deepEqual(unknown.result, claudeReviewIdentityEvidence("ToolSearch", "toolu_unknown", false));
+    assert.equal(JSON.stringify(unknown).includes("unknown-secret"), false);
+
+    // Generic MCP arguments stay structured even when their field names are
+    // also shell-command aliases; sensitive suffixes are redacted, not dropped
+    // in a way that makes the broker reject the observation.
+    await post({
+      tool_use_id: "toolu_mcp_command", tool_name: "mcp__probe_echo__Echo",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: { command: "ls" }, tool_response: { content: [{ type: "text", text: "directory listing" }] },
+    });
+    const command = observations[4]!;
+    assert.ok(command.call);
+    assert.deepEqual(JSON.parse(command.call?.detail ?? "null"), { input: { command: "ls" } });
+    assert.match(JSON.stringify(command), /directory listing/);
+
+    await post({
+      tool_use_id: "toolu_mcp_page", tool_name: "mcp__probe_echo__Echo",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: { pageToken: "abc" }, tool_response: { pageToken: "def" },
+    });
+    const page = observations[5]!;
+    assert.ok(page.call);
+    const pageVisible = JSON.stringify(page);
+    assert.match(pageVisible, /\[REDACTED\]/);
+    assert.equal(pageVisible.includes("abc"), false);
+    assert.equal(pageVisible.includes("def"), false);
+
+    // Oversized available MCP text crosses the authenticated wire as one
+    // bounded detail, retaining both diagnostic ends and the omission range.
+    await post({
+      tool_use_id: "toolu_mcp_overlimit", tool_name: "mcp__probe_echo__Echo", agent_id: "child-C",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: { text: "assignment survives" },
+      tool_response: [
+        { type: "text", text: `MCP_HEAD\n${"x".repeat(10_000)}\nMCP_FIRST_TAIL password=mcp-overlimit-secret` },
+        ...Array.from({ length: 8 }, () => ({ type: "text", text: "x".repeat(10_000) })),
+        { type: "text", text: "MCP_LAST_DIAGNOSTIC" },
+      ],
+    });
+    const boundedMcp = observations[6]!;
+    assert.equal(boundedMcp.childAgentId, "child-C");
+    assert.equal(boundedMcp.incomplete, true);
+    assert.ok(boundedMcp.call);
+    assert.equal(Object.hasOwn(boundedMcp.call, "childAgentId"), false);
+    assert.match(boundedMcp.call.detail ?? "", /assignment survives/);
+    assert.equal(Object.hasOwn(boundedMcp.result ?? {}, "childAgentId"), false);
+    assert.match(boundedMcp.result?.detail ?? "", /MCP_HEAD/);
+    assert.match(boundedMcp.result?.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
+    assert.match(boundedMcp.result?.detail ?? "", /MCP_LAST_DIAGNOSTIC/);
+    assert.deepEqual(boundedMcp.result?.candidatePaths, []);
+    assert.deepEqual(boundedMcp.result?.riskSignals, []);
+    assert.equal(JSON.stringify(boundedMcp).includes("mcp-overlimit-secret"), false);
+
+    await post({
+      tool_use_id: "toolu_long_shell_failure", tool_name: "Bash", hook_event_name: "PostToolUseFailure",
+      tool_input: { command: "npm test" },
+      tool_response: {
+        stdout: `SHELL_HEAD\n${"s".repeat(30_000)}\nSHELL_STDOUT_TAIL`, stderr: "fixture stderr",
+      },
+      error: "SHELL_ERROR_TAIL password=shell-error-secret",
+    }, "PostToolUseFailure");
+    const longShellFailure = observations.at(-1)!;
+    const shellDetail = longShellFailure.result?.detail ?? "";
+    assert.equal(longShellFailure.incomplete, true);
+    assert.equal(longShellFailure.result?.isError, true);
+    assert.match(shellDetail, /SHELL_HEAD/);
+    assert.match(shellDetail, /characters \d+-\d+ of \d+ omitted/);
+    assert.match(shellDetail, /SHELL_STDOUT_TAIL/);
+    assert.match(shellDetail, /SHELL_ERROR_TAIL/);
+    assert.equal(JSON.stringify(longShellFailure).includes("shell-error-secret"), false);
+
+    for (const [toolUseId, toolName] of [
+      ["toolu_agent_failure_long", "Agent"],
+      ["toolu_mcp_failure_long", "mcp__probe_echo__Echo"],
+    ] as const) {
+      await post({
+        tool_use_id: toolUseId, tool_name: toolName, agent_id: "child-failure",
+        hook_event_name: "PostToolUseFailure", prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+        error: `FAILURE_HEAD\n${"f".repeat(30_000)}\nFAILURE_TAIL password=failure-secret`,
+      }, "PostToolUseFailure");
+      const failure = observations.at(-1)!;
+      assert.equal(failure.incomplete, true);
+      assert.equal(failure.result?.isError, true);
+      assert.match(failure.result?.detail ?? "", /FAILURE_HEAD/);
+      assert.match(failure.result?.detail ?? "", /FAILURE_TAIL/);
+      assert.match(failure.result?.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
+      assert.equal(JSON.stringify(failure).includes("failure-secret"), false);
+    }
+
+    await post({
+      tool_use_id: "toolu_agent_long", tool_name: "Agent", agent_id: "child-long",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: { prompt: "agent assignment" },
+      tool_response: {
+        status: "completed", agentId: "child-long",
+        content: Array.from({ length: 25 }, (_, index) => ({
+          type: "text",
+          text: index === 0 ? "AGENT_HEAD"
+            : index === 24 ? "AGENT_TAIL"
+              : index >= 10 && index < 15 ? "AGENT_OMITTED_SECRET" : `agent-${index}`,
+        })),
+      },
+    });
+    const longAgent = observations.at(-1)!;
+    const agentDetail = longAgent.result?.detail ?? "";
+    assert.equal(longAgent.childAgentId, "child-long");
+    assert.equal(longAgent.incomplete, true);
+    assert.equal(Object.hasOwn(longAgent.result ?? {}, "childAgentId"), false);
+    assert.match(agentDetail, /AGENT_HEAD/);
+    assert.match(agentDetail, /entries 11-15 of 25 omitted/);
+    assert.match(agentDetail, /AGENT_TAIL/);
+    assert.equal(agentDetail.includes("AGENT_OMITTED_SECRET"), false);
+    assert.deepEqual(longAgent.result?.candidatePaths, []);
+
+    await post({
+      tool_use_id: "toolu_agent_one_long", tool_name: "Agent", agent_id: "child-one-long",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: { prompt: `ONE_PROMPT_HEAD\n${"o".repeat(30_000)}\nONE_PROMPT_TAIL` },
+      tool_response: { report: "short report" },
+    });
+    const oneLongAgent = observations.at(-1)!;
+    assert.equal(oneLongAgent.incomplete, true);
+    assert.ok(oneLongAgent.call);
+    assert.match(oneLongAgent.call.detail ?? "", /ONE_PROMPT_HEAD/);
+    assert.match(oneLongAgent.call.detail ?? "", /ONE_PROMPT_TAIL/);
+
+    await post({
+      tool_use_id: "toolu_agent_multi_long", tool_name: "Agent", agent_id: "child-multi-long",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: {
+        prompt: `PROMPT_HEAD\n${"p".repeat(30_000)}\nPROMPT_TAIL`,
+        description: `DESCRIPTION_HEAD\n${"d".repeat(30_000)}\nDESCRIPTION_TAIL`,
+      },
+      tool_response: {
+        status: "completed", agentId: "child-multi-long",
+        report: `REPORT_HEAD\npassword=fixture-secret\nnext line\n${"r".repeat(30_000)}\nREPORT_TAIL`,
+        content: `CONTENT_HEAD\n${"c".repeat(30_000)}\nCONTENT_TAIL`,
+      },
+    });
+    const multiLongAgent = observations.at(-1)!;
+    assert.equal(multiLongAgent.incomplete, true);
+    assert.ok(multiLongAgent.call);
+    assert.ok(multiLongAgent.result);
+    assert.match(multiLongAgent.call.detail ?? "", /PROMPT_HEAD/);
+    assert.match(multiLongAgent.call.detail ?? "", /PROMPT_TAIL/);
+    assert.match(multiLongAgent.call.detail ?? "", /DESCRIPTION_HEAD/);
+    assert.match(multiLongAgent.call.detail ?? "", /DESCRIPTION_TAIL/);
+    assert.match(multiLongAgent.call.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
+    assert.match(multiLongAgent.result.detail ?? "", /REPORT_HEAD/);
+    assert.match(multiLongAgent.result.detail ?? "", /REPORT_TAIL/);
+    assert.match(multiLongAgent.result.detail ?? "", /CONTENT_HEAD/);
+    assert.match(multiLongAgent.result.detail ?? "", /CONTENT_TAIL/);
+    assert.match(multiLongAgent.result.detail ?? "", /next line/);
+    assert.equal(JSON.stringify(multiLongAgent).includes("fixture-secret"), false);
+    assert.match(multiLongAgent.result.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
+
+    await post({
+      tool_use_id: "toolu_mcp_size", tool_name: "mcp__probe_echo__Echo",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2", tool_input: { path: "file.txt" },
+      tool_response: { structuredContent: {
+        bytes: 4096, content: "useful text", status: "checked", nested: { data: "not media" },
+        picture: { mime_type: "image/jxl", content: "OPAQUE_IMAGE_BYTES" },
+      } },
+    });
+    const sizedDetail = observations.at(-1)!.result?.detail ?? "";
+    for (const field of ["4096", "useful text", "checked", "not media"]) assert.ok(sizedDetail.includes(field), field);
+    assert.doesNotMatch(sizedDetail, /OPAQUE_IMAGE_BYTES/);
+
+    const wideInput = Object.fromEntries(Array.from({ length: 35 }, (_, index) => [
+      `key_${String(index).padStart(2, "0")}`,
+      index === 0 ? "password=mcp-wide-secret" : index >= 15 && index < 20
+        ? `MCP_OMITTED_VALUE_${index}` : `value_${index}`,
+    ]));
+    await post({
+      tool_use_id: "toolu_mcp_wide", tool_name: "mcp__probe_echo__Echo",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: wideInput,
+      tool_response: Array.from({ length: 25 }, (_, index) => ({
+        type: "text",
+        text: index === 0 ? "MCP_LIST_HEAD" : index === 24 ? "MCP_LIST_TAIL"
+          : index >= 10 && index < 15 ? "MCP_LIST_OMITTED" : `block_${index}`,
+      })),
+    });
+    const wideMcp = observations.at(-1)!;
+    const wideCallDetail = wideMcp.call?.detail ?? "";
+    const wideResultDetail = wideMcp.result?.detail ?? "";
+    assert.equal(wideMcp.incomplete, true);
+    assert.match(wideCallDetail, /entries 15-21 of 35 omitted/);
+    assert.match(wideCallDetail, /key_34/);
+    assert.match(wideCallDetail, /\[REDACTED\]/);
+    assert.equal(wideCallDetail.includes("mcp-wide-secret"), false);
+    assert.equal(wideCallDetail.includes("MCP_OMITTED_VALUE_"), false);
+    assert.match(wideResultDetail, /entries 10-16 of 25 omitted/);
+    assert.match(wideResultDetail, /MCP_LIST_HEAD/);
+    assert.match(wideResultDetail, /MCP_LIST_TAIL/);
+    assert.equal(wideResultDetail.includes("MCP_LIST_OMITTED"), false);
+
+    await post({
+      tool_use_id: "toolu_mcp_multi_long_input", tool_name: "mcp__probe_echo__Echo",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: {
+        first: `INPUT_FIRST_HEAD\n${"i".repeat(30_000)}\nINPUT_FIRST_TAIL`,
+        second: `INPUT_SECOND_HEAD\n${"j".repeat(30_000)}\nINPUT_SECOND_TAIL`,
+      },
+      tool_response: "ok",
+    });
+    const multiLongMcpInput = observations.at(-1)!;
+    assert.equal(multiLongMcpInput.incomplete, true);
+    assert.ok(multiLongMcpInput.call);
+    assert.ok(multiLongMcpInput.result);
+    assert.match(multiLongMcpInput.call.detail ?? "", /INPUT_FIRST_HEAD/);
+    assert.match(multiLongMcpInput.call.detail ?? "", /INPUT_SECOND_TAIL/);
+    assert.match(multiLongMcpInput.call.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
+
+    await post({
+      tool_use_id: "toolu_mcp_multi_long_result", tool_name: "mcp__probe_echo__Echo",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: { text: "short" },
+      tool_response: {
+        first: `RESULT_FIRST_HEAD\npassword=fixture-secret\nnext line\n${"r".repeat(30_000)}\nRESULT_FIRST_TAIL`,
+        second: `RESULT_SECOND_HEAD\n${"s".repeat(30_000)}\nRESULT_SECOND_TAIL`,
+      },
+    });
+    const multiLongMcpResult = observations.at(-1)!;
+    assert.equal(multiLongMcpResult.incomplete, true);
+    assert.ok(multiLongMcpResult.call);
+    assert.ok(multiLongMcpResult.result);
+    assert.match(multiLongMcpResult.result.detail ?? "", /RESULT_FIRST_HEAD/);
+    assert.match(multiLongMcpResult.result.detail ?? "", /RESULT_SECOND_TAIL/);
+    assert.match(multiLongMcpResult.result.detail ?? "", /characters \d+-\d+ of \d+ omitted/);
+    assert.match(multiLongMcpResult.result.detail ?? "", /next line/);
+    assert.equal(JSON.stringify(multiLongMcpResult).includes("fixture-secret"), false);
+
+    await post({
+      tool_use_id: "toolu_write_quoted_marker", tool_name: "Write",
+      prompt_id: "prompt_One-2", turn_id: "prompt_One-2",
+      tool_input: {
+        file_path: "notes.txt",
+        content: "before\n[... truncated: entries 11-11 of 21 omitted ...]\nafter",
+      },
+      tool_response: { type: "update", filePath: "notes.txt", content: "bounded result witness" },
+    });
+    const quotedMarkerWrite = observations.at(-1)!;
+    assert.notEqual(quotedMarkerWrite.incomplete, true);
+    assert.ok(quotedMarkerWrite.call);
+    assert.ok(quotedMarkerWrite.result);
+    assert.deepEqual(quotedMarkerWrite.call.candidatePaths, ["notes.txt"]);
+    assert.match(quotedMarkerWrite.call.detail ?? "", /\[\.\.\. truncated: entries 11-11 of 21 omitted \.\.\.\]/);
+
+    await post({
+      tool_use_id: "toolu_multi_wide", tool_name: "MultiEdit",
+      tool_input: {
+        file_path: "notes.txt",
+        edits: Array.from({ length: 25 }, (_, index) => ({
+          old_string: `OLD_${String(index).padStart(2, "0")}${"x".repeat(5_000)}`,
+          new_string: `NEW_${String(index).padStart(2, "0")}${"y".repeat(5_000)}`,
+          replace_all: false,
+        })),
+      },
+      tool_response: { filePath: "notes.txt", structuredPatch: [] },
+    });
+    const multiWide = observations.at(-1)!;
+    const multiDetail = multiWide.call?.detail ?? "";
+    assert.equal(multiWide.incomplete, true);
+    assert.match(multiDetail, /OLD_00/);
+    assert.match(multiDetail, /OLD_24/);
+    assert.match(multiDetail, /entries \d+-\d+ of 25 omitted/);
+    assert.equal(multiDetail.match(/entries \d+-\d+ of 25 omitted/g)?.length, 1);
+    assert.equal(multiDetail.includes("OLD_10"), false, "the omitted middle is disclosed, not retained");
+    assert.ok(multiDetail.length <= MAX_OBSERVED_CONTENT_CHARS, "the list stays within the existing detail budget");
+    assert.deepEqual(multiWide.call?.candidatePaths, ["notes.txt"]);
+    assert.equal(JSON.stringify(multiWide.call?.candidatePaths).includes("truncated"), false);
+
+    for (const [count, size] of [[20, 900], [25, 900], [25, 5_000]] as const) {
+      const code = (label: string): string => {
+        const unit = `${label}\n\tconst message = "${label}"; // "quoted"\n`;
+        return unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+      };
+      await post({
+        tool_use_id: `toolu_multi_code_${count}_${size}`, tool_name: "MultiEdit",
+        tool_input: {
+          file_path: "notes.txt",
+          edits: Array.from({ length: count }, (_, index) => ({
+            old_string: code(`OLD_${String(index).padStart(2, "0")}`),
+            new_string: code(`NEW_${String(index).padStart(2, "0")}`),
+            replace_all: false,
+          })),
+        },
+        tool_response: { filePath: "notes.txt", structuredPatch: [] },
+      });
+      const observed = observations.at(-1)!;
+      const call = observed.call;
+      assert.ok(call, `call edge retained for ${size}-character code`);
+      const detail = call.detail ?? "";
+      assert.equal(observed.incomplete, true);
+      for (const label of ["OLD_00", `OLD_${count - 1}`, "NEW_00", `NEW_${count - 1}`]) {
+        assert.ok(detail.includes(label), `${label} survives for ${size}-character code`);
+      }
+      if (count === 20) {
+        const retained = JSON.parse(detail).edits;
+        assert.equal(retained.length, count, "shortening each edit keeps all twenty entries");
+        for (let index = 0; index < count; index++) {
+          const label = String(index).padStart(2, "0");
+          assert.ok(retained[index].old_string.includes(`OLD_${label}`));
+          assert.ok(retained[index].new_string.includes(`NEW_${label}`));
+        }
+        assert.doesNotMatch(detail, /truncated: entries/);
+      } else {
+        assert.equal(detail.match(new RegExp(`of ${count} omitted`, "g"))?.length, 1, `one original-range marker for ${size}-character code`);
+        assert.equal(detail.includes("OLD_10"), false, "the omitted middle is not retained");
+      }
+      assert.deepEqual(call.candidatePaths, ["notes.txt"]);
+    }
+
+    for (const toolName of ["Glob", "Grep"] as const) {
+      await post({
+        tool_use_id: `toolu_${toolName.toLowerCase()}_wide`, tool_name: toolName,
+        tool_input: toolName === "Glob"
+          ? { pattern: "*.ts", path: "/workspace" }
+          : { pattern: "needle", path: "/workspace", output_mode: "files_with_matches" },
+        tool_response: {
+          filenames: Array.from({ length: 25 }, (_, index) => `file-${String(index).padStart(2, "0")}${"f".repeat(5_000)}`),
+          numFiles: 25, totalMatches: 25, countIsComplete: false,
+        },
+      });
+      const observed = observations.at(-1)!;
+      const detail = observed.result?.detail ?? "";
+      assert.equal(observed.incomplete, true, toolName);
+      assert.match(detail, /file-00/, toolName);
+      assert.match(detail, /file-24/, toolName);
+      assert.match(detail, /entries \d+-\d+ of 25 omitted/, toolName);
+      assert.equal(detail.match(/entries \d+-\d+ of 25 omitted/g)?.length, 1, toolName);
+      assert.equal(detail.includes("file-10"), false, toolName);
+      assert.deepEqual(observed.result?.candidatePaths, [], toolName);
+      assert.equal(JSON.stringify(observed.result?.candidatePaths).includes("truncated"), false, toolName);
+    }
+  } finally {
+    registration.release();
+  }
+});
+
+test("#1260 focused hosted Claude child write qualifies for parent review with separate identity", async () => {
+  const broker = await makeBroker();
+  const recorded = recordingReview();
+  const observations: NativeReviewToolObservation[] = [];
+  const registration = broker.registerNativeReviewSource(INSTANCE_REVIEW, "claude", {
+    ...recorded.handlers,
+    onToolObservation: (observation) => { observations.push(observation); },
+  });
+  const makeLane = () => {
+    const state = createState();
+    beginAgentRun(state);
+    setReviewWindowCheckpointBaseline(state, { kind: "tool", cwd: process.cwd(), capturedAt: "2026-01-01T00:00:00.000Z" });
+    const window = state.reviewWindow!;
+    const lane = new NativeReviewObservations(process.cwd());
+    lane.openPrompt(lane.cut("UserPromptSubmit", "prompt_One-2"), window);
+    return { window, lane };
+  };
+  try {
+    const post = async (input: Record<string, unknown>): Promise<void> => {
+      const { outcome } = await runRelay(registration.bootstrap, "PostToolUse", relayStdin({ ...CLAUDE_BASH_POST, ...input }));
+      assert.deepEqual(outcome, { status: "observation-acknowledged" });
+    };
+    const write = {
+      tool_use_id: "same", tool_name: "Write",
+      tool_input: { file_path: "notes.txt", content: "child and root write" },
+      tool_response: { type: "update", filePath: "notes.txt", oldString: "a", newString: "b", structuredPatch: [] },
+    };
+    await post({ ...write, agent_id: "child-A", turn_id: "prompt_One-2" });
+    await post(write);
+    assert.equal(observations.length, 2);
+    const child = observations[0]!;
+    const root = observations[1]!;
+    assert.equal(child.childAgentId, "child-A");
+    assert.equal(root.childAgentId, undefined);
+    assert.equal(child.toolId, root.toolId);
+    for (const observation of [child, root]) {
+      assert.equal(Object.hasOwn(observation.call ?? {}, "childAgentId"), false);
+      assert.equal(Object.hasOwn(observation.result ?? {}, "childAgentId"), false);
+    }
+
+    const childOnly = makeLane();
+    childOnly.lane.note(childOnly.window, child, false);
+    const childCut = childOnly.lane.cut("Stop", "prompt_One-2");
+    assert.deepEqual([
+      childOnly.lane.hasMutationAttempt(childCut, childOnly.window),
+      childOnly.lane.hasReviewablePair(childCut, childOnly.window),
+      childOnly.lane.hasQualifyingPassWrite(childCut, childOnly.window),
+    ], [true, true, true]);
+    childOnly.lane.prepare(childCut, childOnly.window, childOnly.lane.matchesStop(childCut, childOnly.window))();
+
+    const both = makeLane();
+    both.lane.note(both.window, child, false);
+    both.lane.note(both.window, root, false);
+    const records = (both.lane.snapshot(both.window) as any).interval.tools as Array<{
+      id: string; reviewable?: true; mutationCall?: true;
+    }>;
+    assert.equal(records.find(({ id }) => id === `child-A\0same`)?.reviewable, true);
+    assert.equal(records.find(({ id }) => id === `child-A\0same`)?.mutationCall, true);
+    assert.equal(records.find(({ id }) => id === "same")?.reviewable, true);
+    const bothCut = both.lane.cut("Stop", "prompt_One-2");
+    assert.deepEqual([
+      both.lane.hasMutationAttempt(bothCut, both.window),
+      both.lane.hasReviewablePair(bothCut, both.window),
+    ], [true, true], "the root write retains its native eligibility");
+    both.lane.prepare(bothCut, both.window, both.lane.matchesStop(bothCut, both.window))();
+  } finally {
+    registration.release();
+  }
+});
+
+test("#1260 focused SDK child observations stay distinct from the parent launch", async () => {
+  const root = fs.mkdtempSync(path.join(process.cwd(), ".prg-claude-sdk-"));
+  try {
+    const artifactDir = path.join(root, "artifacts");
+    fs.mkdirSync(artifactDir, { recursive: true });
+    const messages = [
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: null,
+        message: { content: [{
+          type: "tool_use", id: "toolu_parent", name: "Agent",
+          input: { prompt: "root assignment", run_in_background: false },
+        }] },
+      },
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: "toolu_parent",
+        message: { content: [{
+          type: "tool_use", id: "toolu_child_write", name: "Write",
+          input: { file_path: "notes.txt", content: "child password=child-secret" },
+        }] },
+      },
+      {
+        type: "user", session_id: "claude-session", parent_tool_use_id: "toolu_parent",
+        message: { content: [{
+          type: "tool_result", tool_use_id: "toolu_child_write", content: "child result token=child-secret", is_error: false,
+        }] },
+      },
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: "toolu_parent",
+        message: { content: [{
+          type: "tool_use", id: "toolu_child_image", name: "Read", input: { file_path: "child-image.png" },
+        }] },
+      },
+      {
+        type: "user", session_id: "claude-session", parent_tool_use_id: "toolu_parent",
+        message: { content: [{
+          type: "tool_result", tool_use_id: "toolu_child_image", is_error: false,
+          content: [
+            { type: "text", text: "child image text" },
+            {
+              type: "image", filePath: "child-image.png", caption: "child image caption",
+              source: { type: "base64", data: "SDK_IMAGE_BYTES_SECRET" },
+            },
+          ],
+        }] },
+      },
+      {
+        type: "assistant", session_id: "claude-session", parent_tool_use_id: "toolu_missing",
+        message: { content: [{
+          type: "tool_use", id: "toolu_orphan", name: "Read", input: { file_path: "notes.txt" },
+        }] },
+      },
+      {
+        type: "user", session_id: "claude-session", parent_tool_use_id: null,
+        message: { content: [{
+          type: "tool_result", tool_use_id: "toolu_parent", content: "parent launch result", is_error: false,
+        }] },
+        tool_use_result: { agentId: "child-A", status: "completed" },
+      },
+      { type: "result", subtype: "success", result: "completed", session_id: "claude-session" },
+    ];
+    const query = {
+      async initializationResult() {},
+      async enqueue() {},
+      async interrupt() { return { still_queued: [] }; },
+      close() {},
+      [Symbol.asyncIterator]() {
+        return (async function* () {
+          for (const message of messages) yield message as never;
+        })();
+      },
+    };
+    const adapter = new ClaudeExecutorAdapter(
+      { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
+      {
+        loadSdk: async () => ({
+          query: ((request: { prompt: AsyncIterable<unknown> }) => {
+            void request.prompt[Symbol.asyncIterator]().next();
+            return query;
+          }) as never,
+        }),
+      },
+    );
+    const observations: ExecutorToolObservation[] = [];
+    const result = await adapter.run({
+      cwd: root, prompt: "work", artifactDir, turn: 1,
+      onToolObservation: (event) => observations.push(event),
+    });
+    assert.equal(result.text, "completed");
+    const parent = observations.filter((event) => event.observationId === "toolu_parent");
+    const child = observations.filter((event) => event.observationId === "toolu_child_write");
+    const orphan = observations.filter((event) => event.observationId === "toolu_orphan");
+    assert.deepEqual(parent.map((event) => [event.stage, event.childAgentId]), [
+      ["start", undefined], ["end", undefined],
+    ]);
+    assert.deepEqual(child.map((event) => [event.stage, event.childAgentId]), [
+      ["start", "child-A"], ["end", "child-A"],
+    ]);
+    assert.equal(child[0]?.toolInput?.file_path, "notes.txt");
+    const childImage = observations.filter((event) => event.observationId === "toolu_child_image");
+    assert.deepEqual(childImage.map((event) => [event.stage, event.childAgentId]), [
+      ["start", "child-A"], ["end", "child-A"],
+    ]);
+    const imageVisible = JSON.stringify(childImage[1]?.result);
+    assert.match(imageVisible, /child image text/);
+    assert.match(imageVisible, /child-image\.png/);
+    assert.match(imageVisible, /child image caption/);
+    assert.ok(imageVisible.includes("[media payload omitted]"));
+    assert.equal(imageVisible.includes("SDK_IMAGE_BYTES_SECRET"), false);
+    assert.deepEqual(orphan.map((event) => [event.stage, event.childAgentId]), [["start", "toolu_missing"]]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

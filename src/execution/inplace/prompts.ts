@@ -1,4 +1,4 @@
-import { buildEvidenceBundle, type EvidenceState } from "../../evidence";
+import { renderAssistantSummaries, type EvidenceState } from "../../evidence";
 import { TOOLS_ONLY_LABEL, WORKSPACE_CHANGES_LABEL } from "../../review-evidence";
 import type { WaveWorkerTask } from "../wave-worker";
 import type { InPlaceAttribution } from "./basis";
@@ -87,13 +87,8 @@ export function buildInPlaceReviewRequest(task: WaveWorkerTask, attribution: InP
         : "Filesystem/Git review snapshotting was omitted. Retained bounded candidate after-content is an observation, not a verified before/after diff."
       : "The recorded baseline is a bounded content snapshot; files the snapshot policy skips (ignored directories, oversized files) are excluded from the delta.",
   );
-  // #266: the evidence bundle — including the worker's completed final
-  // summaries — belongs in the request whenever review was admitted with
-  // evidence. A summary-only deliverable (empty recorded delta, no tool
-  // observations) must still reach the reviewer through the request and
-  // evidence channels; it never substitutes for tool observations, and
-  // genuine zero-delta/no-evidence tasks still skip review before this
-  // request is ever built.
+  // #266: summaries can be the deliverable itself. Keep them in the task
+  // request, but let the shared bundle render the pass-specific tool digest.
   if (
     evidence
     && (evidence.events.length > 0
@@ -101,15 +96,12 @@ export function buildInPlaceReviewRequest(task: WaveWorkerTask, attribution: InP
       || evidence.candidates.size > 0
       || evidence.finalAssistantSummaries.length > 0)
   ) {
-    const bundle = buildEvidenceBundle(evidence, [], undefined, {
-      selectedCwd: baseline.workspaceRoot,
-      workspaceRoot: baseline.workspaceRoot,
-    });
     lines.push(
       "",
       "Structured executor tool-observation evidence (post-hoc, bounded, not a pre-write gate):",
       "Absolute paths observed outside the selected workspace are separate external side-effect evidence. Their prior state is unverified; the attached current observation is not a diff and does not prove that this executor caused it.",
-      bundle.markdown,
+      "See the numbered invocation's evidence.md and evidence.json for observed operations and file versions.",
+      ...renderAssistantSummaries(evidence.finalAssistantSummaries),
     );
   }
   lines.push("");

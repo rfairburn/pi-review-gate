@@ -736,36 +736,17 @@ test("a genuine no-review artifact-sync failure preserves its error and releases
       config,
       evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" },
     });
-    if (process.platform === "win32") {
-      // Native Windows reports opening a child below a regular file as
-      // ENOENT, not ENOTDIR. The bundle sync writes manifest.json and
-      // REVIEW.md concurrently through Promise.all, so either open can
-      // reject first; pin the exact code, syscall, and one of those two
-      // exact bundle paths below this fixture file, so an unrelated
-      // missing path cannot pass.
-      await assert.rejects(
-        review,
-        (error: unknown) => {
-          const { code, syscall, path } = error as NodeJS.ErrnoException;
-          assert.equal(code, "ENOENT");
-          assert.equal(syscall, "open");
-          assert.ok(
-            path === join(bundlePath, "manifest.json") || path === join(bundlePath, "REVIEW.md"),
-            `unexpected refused path: ${String(path)}`,
-          );
-          return true;
-        },
-        "the real artifact-sync failure remains visible",
-      );
-      assert.ok((await lstat(bundlePath)).isFile(), "the bundle path is still the fixture's regular file");
-      assert.deepEqual(await readFile(bundlePath), bundleFileBytes, "the fixture file keeps its exact bytes");
-    } else {
-      await assert.rejects(
-        review,
-        /ENOTDIR|EEXIST|not a directory/,
-        "the real artifact-sync failure remains visible",
-      );
-    }
+    // POSIX rejects the initial history read. Windows reports missing children
+    // below the file, then recursive exchange mkdir reaches the file itself.
+    await assert.rejects(
+      review,
+      process.platform === "win32"
+        ? { code: "ENOTDIR", syscall: "mkdir", path: bundlePath }
+        : { code: "ENOTDIR", syscall: "open", path: join(bundlePath, "manifest.json") },
+      "the real artifact-sync failure remains visible",
+    );
+    assert.ok((await lstat(bundlePath)).isFile(), "the bundle path is still the fixture's regular file");
+    assert.deepEqual(await readFile(bundlePath), bundleFileBytes, "the fixture file keeps its exact bytes");
     assert.equal(window.baseline, tool);
     assert.equal(window.activeExchange, originalExchange);
     assert.equal(window.exchanges.length, originalExchangeCount);

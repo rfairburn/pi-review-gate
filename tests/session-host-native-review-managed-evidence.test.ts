@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildEvidenceBundle, createEvidenceState, isUncapturedToolEvidence, type EvidenceEvent } from "../src/evidence";
+import { buildEvidenceBundle, renderEvidenceMarkdown, createEvidenceState, isUncapturedToolEvidence, projectObservedToolEvidence, type EvidenceEvent } from "../src/evidence";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../src/execution/tool-names";
 import { sharedManagedToolDescriptor } from "../src/execution/tool";
 import { BACKGROUND_TASK_STATES } from "../src/execution/task-state";
@@ -31,7 +31,8 @@ import {
   type NativeReviewToolObservation,
 } from "../src/session-host/native-review-hook-protocol";
 import { SESSION_SPAWN_TOOL_NAME, sessionSpawnToolSchema } from "../src/session-host/spawn-tool";
-import { SESSION_PEER_TOOL_NAMES, sessionPeersToolSchema } from "../src/session-host/session-peer-tools";
+import { sessionPeerHostId } from "../src/session-host/session-peer";
+import { SESSION_PEER_TOOL_NAMES, sessionPeersToolSchema, sessionSendToolSchema } from "../src/session-host/session-peer-tools";
 
 const SERVER = `pi_review_gate_${"0123456789abcdef".repeat(2)}`;
 const BOOTSTRAP: NativeReviewBootstrap = {
@@ -92,10 +93,13 @@ test("#961: each managed tool's input projection keeps exactly its canonical sch
   schemas[SESSION_SPAWN_TOOL_NAME] = sessionSpawnToolSchema(40, { routing: true, createWorkspace: true });
   schemas[SESSION_HOSTS_TOOL_NAME] = sessionHostsToolSchema();
   schemas.SessionPeers = sessionPeersToolSchema();
-  // SessionSend is the deliberate exception: its message body is never retained
-  // (focused coverage in session-host-session-peer-tools.test.ts).
-  for (const tool of CLAUDE_REVIEW_MANAGED_TOOLS.filter((name) => name !== "SessionSend")) {
+  schemas.SessionSend = sessionSendToolSchema();
+  for (const tool of CLAUDE_REVIEW_MANAGED_TOOLS) {
     const input = sample(schemas[tool]!) as Record<string, unknown>;
+    if (tool === "SessionSend") {
+      input.hostId = sessionPeerHostId("managed-schema-fixture");
+      input.sessionId = `s_${"A".repeat(43)}`;
+    }
     const flag = tracked();
     const projected = projectClaudeManagedToolInput(tool, input, flag.lost);
     assert.equal(flag.value, false, `${tool}: every canonical field is projected`);
@@ -124,18 +128,49 @@ test("#961: managed input projection drops unknown fields and over-cap or unsafe
   }, extra.lost), { executionId: "exec-1", taskId: "task-1", instructions: "go" });
   assert.equal(extra.value, true);
   const oversized = tracked();
-  const projected = projectClaudeManagedToolInput("SubtasksStart", {
-    kind: "execute", tasks: [{ title: "t", instructions: "x".repeat(20_001), acceptanceCriteria: ["a"] }],
+  const projected = projectClaudeManagedToolInput("SubtasksContinue", {
+    taskId: "x".repeat(20_001), instructions: "continue",
   }, oversized.lost);
   assert.equal(oversized.value, true);
-  assert.deepEqual(projected, { kind: "execute", tasks: [{ title: "t", acceptanceCriteria: ["a"] }] });
+  assert.deepEqual(projected, { instructions: "continue" });
   const media = tracked();
   projectClaudeManagedToolInput("SessionSpawn", { workspace: "/w", title: "t", prompt: "see data:image/png;base64,AAAA" }, media.lost);
   assert.equal(media.value, true);
-  const many = tracked();
-  const tasks = Array.from({ length: 21 }, (_, index) => ({ title: `t${index}`, instructions: "i", acceptanceCriteria: ["a"] }));
-  assert.equal((projectClaudeManagedToolInput("SubtasksAdd", { tasks }, many.lost)?.tasks as unknown[]).length, 20);
-  assert.equal(many.value, true);
+});
+
+test("#1260: hosted Claude managed calls retain both ends of long instructions and task lists", () => {
+  const instructions = `first password=private-value\n${"x".repeat(50_000)}\nlast diagnostic`;
+  const tasks = Array.from({ length: 128 }, (_, index) => ({
+    title: `task-${index}`, instructions: index === 0 || index === 127 ? instructions : "run tests", acceptanceCriteria: ["a"],
+  }));
+  for (const [tool, input] of [
+    ["SubtasksStart", { kind: "execute", tasks }], ["SubtasksAdd", { tasks }],
+    ["SubtasksContinue", { instructions }], ["SubtasksSteer", { instructions }],
+    ["SessionSpawn", { prompt: instructions }],
+  ] as const) {
+    const flag = tracked();
+    const toolInput = projectClaudeManagedToolInput(tool, input, flag.lost);
+    assert.equal(flag.value, true, tool);
+    const { event } = projectObservedToolEvidence({ stage: "start", adapter: "claude-cli", toolName: `mcp__${SERVER}__${tool}`, toolInput });
+    assert.doesNotMatch(JSON.stringify(event), /private-value/);
+    const detail = JSON.parse(event.detail!);
+    if ("tasks" in input) {
+      assert.equal(detail.tasks[0].title, "task-0");
+      assert.match(detail.tasks[9], /entries 10-119 of 128 omitted/);
+      assert.equal(detail.tasks.at(-1).title, "task-127");
+    }
+    const retained = detail.tasks?.at(-1).instructions ?? detail.instructions ?? detail.prompt;
+    assert.match(retained, /^first password=\[REDACTED\][\s\S]*characters \d+-\d+ of 500\d+ omitted[\s\S]*last diagnostic$/, tool);
+  }
+
+  // Even with every nested list at its limit the marker names the source list.
+  const wide = tasks.slice(0, 30).map(task => ({ ...task, acceptanceCriteria: Array(20).fill("w".repeat(400)) }));
+  const input = projectClaudeManagedToolInput("SubtasksAdd", { tasks: wide }, tracked().lost);
+  const kept = input?.tasks as { title: string }[];
+  assert.equal(kept[0]?.title, "task-0");
+  assert.equal(kept.at(-1)?.title, "task-29");
+  assert.match(JSON.stringify(kept), /entries \d+-\d+ of 30 omitted/);
+  assert.ok(JSON.stringify(input, null, 2).length <= 20_000);
 });
 
 test("#961: a managed result keeps only its outcome, task states, and gate/group status", () => {
@@ -237,6 +272,41 @@ test("#961: the host keeps a managed payload only for its own exact server name"
   assert.equal(restrictClaudeReviewManagedEvidence(identity, SERVER), identity);
 });
 
+test("#1260: child scope is envelope-only on the wire and through managed restriction", () => {
+  const named = { ...observation("Bash", "identity"), childAgentId: "child-1" };
+  const line = encodeNativeReviewToolObservation(BOOTSTRAP, named);
+  assert.ok(line);
+  const decoded = decodeNativeReviewClientFrame(line);
+  assert.equal(decoded?.kind, "observation");
+  if (decoded?.kind === "observation") {
+    assert.equal(decoded.frame.childAgentId, "child-1");
+    assert.equal(Object.hasOwn(decoded.frame.result ?? {}, "childAgentId"), false);
+    assert.deepEqual(redactNativeReviewToolObservation(decoded.frame), named);
+  }
+
+  const fallback = { sessionId: "s", turnId: "p", toolId: "toolu_fallback", childAgentId: "child-gap", incomplete: true };
+  const fallbackLine = encodeNativeReviewToolObservation(BOOTSTRAP, fallback);
+  assert.ok(fallbackLine);
+  const fallbackDecoded = decodeNativeReviewClientFrame(fallbackLine);
+  assert.equal(fallbackDecoded?.kind, "observation");
+  if (fallbackDecoded?.kind === "observation") {
+    assert.equal(fallbackDecoded.frame.childAgentId, "child-gap");
+    assert.equal(fallbackDecoded.frame.call, undefined);
+    assert.equal(fallbackDecoded.frame.result, undefined);
+  }
+
+  const legacyEdge = { ...named, result: { ...named.result!, childAgentId: "child-1" } } as unknown as NativeReviewToolObservation;
+  assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, legacyEdge), undefined);
+  const wire = JSON.parse(line) as { result: Record<string, unknown> };
+  wire.result.childAgentId = "child-1";
+  assert.equal(decodeNativeReviewClientFrame(JSON.stringify(wire)), undefined);
+
+  const managed = { ...observation(`mcp__${SERVER}__SubtasksMarkClean`), childAgentId: "child-2" };
+  const restricted = restrictClaudeReviewManagedEvidence(managed, "pi_review_gate_ffffffff");
+  assert.equal(restricted.childAgentId, "child-2");
+  assert.equal(Object.hasOwn(restricted.result ?? {}, "childAgentId"), false);
+});
+
 test("#961: identity-only edges cross the wire only as incomplete, canonical, redaction-stable identities", () => {
   const named = observation("mcp__probe_echo__Echo", "identity");
   const line = encodeNativeReviewToolObservation(BOOTSTRAP, named);
@@ -258,22 +328,24 @@ test("#961: identity-only edges cross the wire only as incomplete, canonical, re
     const bad = observation(toolName, "identity");
     assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, bad), undefined, toolName);
   }
-  // An unsupported tool still cannot smuggle a payload edge.
-  assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, observation("mcp__probe_echo__Echo")), undefined);
+  // Third-party MCP has a bounded payload projection now. An unsupported
+  // tool outside that family still cannot smuggle a payload edge.
+  assert.ok(encodeNativeReviewToolObservation(BOOTSTRAP, observation("mcp__probe_echo__Echo")));
+  assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, observation("UnsupportedTool")), undefined);
 });
 
 test("#961: the evidence digest names uncaptured calls and guides corroboration only when they exist", () => {
   const state = createEvidenceState();
   const push = (event: Omit<EvidenceEvent, "sequence">) => state.events.push({ ...event, sequence: state.nextSequence++ });
   push({ phase: "tool_call", toolName: "Bash", adapter: "claude-cli", observationId: "toolu_a", summary: "ls", detail: "ls", candidatePaths: [], riskSignals: [] });
-  const plain = buildEvidenceBundle(state, []).markdown;
+  const plain = renderEvidenceMarkdown(buildEvidenceBundle(state, []));
   assert.doesNotMatch(plain, /Uncaptured tool payloads/);
 
   const tool = `mcp__${SERVER}__SubtasksMarkClean`;
   push(claudeReviewIdentityEvidence(tool, "toolu_b", false));
   push(claudeReviewIdentityEvidence("ToolSearch", "toolu_c", true));
   assert.equal(state.events.filter(isUncapturedToolEvidence).length, 2);
-  const markdown = buildEvidenceBundle(state, []).markdown;
+  const markdown = renderEvidenceMarkdown(buildEvidenceBundle(state, []));
   assert.match(markdown, /### Uncaptured tool payloads/);
   assert.match(markdown, /claim to corroborate, not missing work/);
   assert.ok(markdown.includes(`- ${tool} id=toolu_b: outcome success`));

@@ -17,7 +17,7 @@ import { extractReviewTextFromPiJsonl, PiJsonlReviewExtractor } from "../../usag
 import { writeExecutorArtifacts } from "../artifacts";
 import { PiJsonlActivityExtractor } from "../progress";
 import { currentWatchObserver, type WatchObserver } from "../watch-events";
-import { parseWorkerMessage, WORKER_MESSAGE_TOOL_NAME } from "../worker-message";
+import { parseWorkerMessage, WORKER_MESSAGE_SUBMITTED, WORKER_MESSAGE_TOOL_NAME } from "../worker-message";
 import { ExecutorLifecycleError, type ExecutorAdapter, type ExecutorInteractionAcknowledgement, type ExecutorRequest, type ExecutorTurn } from "../types";
 import type { ThinkingLevel } from "../../config";
 import { BackgroundProcessReadiness } from "../../background-process-readiness";
@@ -1373,6 +1373,7 @@ function observePiWatchMessage(observe: WatchObserver | undefined, content: unkn
 export class PiRpc {
   private nextId = 1;
   private buffer = "";
+  private readonly pendingMessageInputs = new Map<string, string>();
   private pending = new Map<string, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
   private settledWaiters: Array<{ after: number; resolve: () => void; reject: (error: Error) => void }> = [];
   // #971: waits for the child's authoritative final settlement ordinal, so a
@@ -1826,12 +1827,22 @@ export class PiRpc {
       } else if (event.type === "extension_error" && event.event === "session_shutdown") {
         this.shutdownFailure = "Pi executor terminal session cleanup failed; completion cannot confirm resource cleanup.";
       } else if (event.type === "tool_execution_end" && typeof event.toolName === "string") {
-        if (this.workerMessages && event.toolName === WORKER_MESSAGE_TOOL_NAME && event.isError === false && isRecord(event.result)) {
-          try {
-            this.workerMessages.send(parseWorkerMessage(event.result.details));
-          } catch {
-            // A malformed or modified result isn't a message. Never let it
-            // disrupt the RPC stream or change the worker's outcome.
+        let observedResult = event.result;
+        if (this.workerMessages && event.toolName === WORKER_MESSAGE_TOOL_NAME) {
+          const id = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
+          const requested = id === undefined ? undefined : this.pendingMessageInputs.get(id);
+          if (id !== undefined) this.pendingMessageInputs.delete(id);
+          if (event.isError === false && isRecord(event.result)) {
+            try {
+              const message = parseWorkerMessage(event.result.details);
+              this.workerMessages.send(message);
+              // The channel uses details, not args. Keep the submitted text
+              // only if it isn't already in the call, without inventing a start.
+              observedResult = requested === message ? WORKER_MESSAGE_SUBMITTED : { submittedMessage: message };
+            } catch {
+              // A malformed or modified result isn't a message. Never let it
+              // disrupt the RPC stream or change the worker's outcome.
+            }
           }
         }
         this.backgroundReadiness.observeToolResult(event.toolName, event.result, event.isError === true);
@@ -1839,11 +1850,20 @@ export class PiRpc {
           stage: "end",
           toolName: event.toolName,
           ...(isRecord(event.args) ? { toolInput: event.args } : {}),
-          result: event.result,
-          isError: event.isError === true,
+          result: observedResult,
+          ...(typeof event.isError === "boolean" ? { isError: event.isError } : {}),
           ...(typeof event.toolCallId === "string" ? { observationId: event.toolCallId } : {}),
         });
       } else if (event.type === "tool_execution_start" && typeof event.toolName === "string") {
+        if (this.workerMessages && this.onToolObservation && event.toolName === WORKER_MESSAGE_TOOL_NAME
+          && typeof event.toolCallId === "string") {
+          try {
+            this.pendingMessageInputs.set(event.toolCallId, parseWorkerMessage(event.args));
+          } catch {
+            // Only a bounded valid input can match a submitted message.
+            this.pendingMessageInputs.delete(event.toolCallId);
+          }
+        }
         this.onToolObservation?.({
           stage: "start",
           toolName: event.toolName,

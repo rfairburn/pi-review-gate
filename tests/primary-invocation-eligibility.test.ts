@@ -40,7 +40,7 @@ function escapeRegExp(value: string): string {
 
 /** The retained tool-evidence line the reviewer receives for one call. */
 function evidenceCallLine(toolName: string, path: string, rest: string): RegExp {
-  return new RegExp(`^- #\\d+ tool_call ${escapeRegExp(toolName)} paths=${escapeRegExp(path)}${rest}`, "m");
+  return new RegExp(`^- #\\d+ tool_call ${escapeRegExp(toolName)} id=call-\\d+ paths=${escapeRegExp(path)}${rest}`, "m");
 }
 
 /** Fake pass reviewer that counts invocations and saves each invocation's
@@ -415,7 +415,7 @@ for (const mode of MODES) {
       assert.equal(git(s.ws, "status", "--porcelain").trim(), "", "the known write left the workspace unchanged");
       assert.equal(await s.reviews(), 1, "an unchanged known write is reviewed");
       assert.match(await s.prompt(1), mode.methodLine);
-      assert.match(await s.prompt(1), /^- #\d+ tool_call write paths=\S*index\.ts: /m, "the reviewer saw the write operation");
+      assert.match(await s.prompt(1), /^- #\d+ tool_call write id=call-\d+ paths=\S*index\.ts: /m, "the reviewer saw the write operation");
 
       await s.respond(() => editIndex(s!, original));
       assert.equal(await s.reviews(), 1, "an identical confirmation rewrite leaves the pass standing");

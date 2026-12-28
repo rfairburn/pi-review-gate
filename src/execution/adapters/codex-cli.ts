@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { CodexExecutorConfig } from "../../config";
-import { codexDynamicToolIsError } from "../../evidence";
+import { CodexAppServerOperationProjector } from "./codex-app-server";
 import { processTreeTerminator, reviewerEnv, waitForProcessCloseBounded, waitForPromiseBounded, type BoundedProcessClose, type ProcessRunResult } from "../../adapters/process";
 import { BoundedTextAccumulator, MEBIBYTE } from "../../jsonl";
 import { writeExecutorArtifacts } from "../artifacts";
@@ -9,7 +9,7 @@ import type {
   ExecutorAdapter,
   ExecutorInteractionAcknowledgement,
   ExecutorRequest,
-  ExecutorToolObservation,
+  ExecutorSession,
   ExecutorTurn,
 } from "../types";
 import { createExecutorToolCatalog, rejectPreCutoverRequestFields } from "../tool-catalog";
@@ -48,6 +48,11 @@ const CODEX_RESEARCH_CONFIG_KEYS = new Set([
   "model_verbosity",
   "service_tier",
 ]);
+
+// The lifecycle may create a new adapter for each correction. Bind proof to
+// the actual returned session, never to a globally reusable thread spelling.
+// No child identifiers are serialized into reviewer or operation metadata.
+const childScopes = new WeakMap<ExecutorSession, { root: string; children: string[] }>();
 
 /** Codex executor backed by the official long-lived app-server protocol. */
 export class CodexExecutorAdapter implements ExecutorAdapter {
@@ -98,6 +103,19 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
     // The PID/prompt barrier is preserved — initialize/prompt are still issued
     // only after the await below.
     const agentTexts: string[] = [];
+    let threadId = request.session?.id;
+    const operationProjector = new CodexAppServerOperationProjector(request.onToolScopeGap);
+    const project = (method: string, params: unknown) => {
+      for (const observation of operationProjector.observe(method, params)) request.onToolObservation?.(observation);
+    };
+    // Some servers send only the dynamic request. Prefer the richer item
+    // completion when present; otherwise retain the handler's actual reply
+    // before retiring its turn. Both paths use the same scoped replay key.
+    const workerReplies = new Map<string, Record<string, unknown>[]>();
+    const flushWorkerReplies = (turnId: string) => {
+      for (const item of workerReplies.get(turnId) ?? []) project("item/completed", { threadId, turnId, item });
+      workerReplies.delete(turnId);
+    };
     // Dynamic tools are recorded at thread/start and thread/resume has no
     // field to add or remove them. A resumed thread cannot acquire a
     // declaration it never had, and one that has it keeps showing the tool, so
@@ -111,7 +129,15 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
     const rpc = new AppServerRpc(proc, (method, params) => {
       request.onUpdate?.(summarizeNotification(method, params));
       observeCodexWatchEvent(method, params, observe);
-      for (const observation of codexToolObservations(method, params)) request.onToolObservation?.(observation);
+      project(method, params);
+      if (method === "turn/completed") {
+        const terminalThreadId = stringAt(params, "threadId");
+        const terminalTurnId = stringAt(params, "turn", "id");
+        if (terminalThreadId && terminalTurnId) {
+          if (terminalThreadId === threadId) flushWorkerReplies(terminalTurnId);
+          operationProjector.retireRootTurn(terminalThreadId, terminalTurnId);
+        }
+      }
       if (method === "item/completed" && isRecord(params) && isRecord(params.item)
         && params.item.type === "agentMessage" && typeof params.item.text === "string") {
         agentTexts.push(params.item.text);
@@ -121,15 +147,25 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
         || params.threadId !== threadId || params.turnId !== acceptedTurnId || rpc.isTurnCompleted(threadId, acceptedTurnId)
         || params.namespace != null || params.tool !== WORKER_MESSAGE_TOOL_NAME || typeof params.callId !== "string") return undefined;
       const reply = (success: boolean, text: string) => ({ success, contentItems: [{ type: "inputText", text }] });
-      if (!channel) return reply(false, `${WORKER_MESSAGE_TOOL_NAME} is not available for this launch. Continue without it.`);
-      try {
-        channel.send(parseWorkerMessage(params.arguments));
-        return reply(true, WORKER_MESSAGE_SUBMITTED);
-      } catch (error) {
-        return reply(false, error instanceof Error ? error.message : String(error));
+      let result: ReturnType<typeof reply>;
+      if (!channel) result = reply(false, `${WORKER_MESSAGE_TOOL_NAME} is not available for this launch. Continue without it.`);
+      else {
+        try {
+          channel.send(parseWorkerMessage(params.arguments));
+          result = reply(true, WORKER_MESSAGE_SUBMITTED);
+        } catch (error) {
+          result = reply(false, error instanceof Error ? error.message : String(error));
+        }
       }
+      if (request.onToolObservation) {
+        const item = { type: "dynamicToolCall", id: params.callId, tool: WORKER_MESSAGE_TOOL_NAME };
+        project("item/started", { threadId, turnId: acceptedTurnId, item: { ...item, arguments: params.arguments } });
+        const pending = workerReplies.get(acceptedTurnId) ?? [];
+        pending.push({ ...item, ...result });
+        workerReplies.set(acceptedTurnId, pending);
+      }
+      return result;
     });
-    let threadId = request.session?.id;
     // The turn run() currently tracks. Turn-interrupt steering republishes it
     // to the replacement turn, and default steering plus terminal controls
     // always target this current id, never a frozen launch-time id (issue #63).
@@ -211,25 +247,38 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
       } else {
         threadResponse = await rpc.request("thread/start", start);
       }
-      threadId = stringAt(threadResponse, "thread", "id") ?? threadId;
+      const returnedThread = stringAt(threadResponse, "thread", "id");
+      threadId = returnedThread ?? threadId;
       if (!threadId) throw new Error("Codex app-server did not return a thread id.");
+      const rootThreadId = threadId;
+      const prior = request.session && childScopes.get(request.session);
+      operationProjector.bindRootThread(rootThreadId, prior && prior.root === returnedThread ? prior.children : []);
 
       // One canonical turn-start path so steered replacement turns preserve
       // the launch turn's model, approval policy, and research configuration
       // instead of drifting copies (issue #63).
       const startTurn = async (text: string): Promise<string> => {
         rpc.assertRunning();
-        const response = await rpc.request("turn/start", {
-          threadId,
-          cwd: request.cwd,
-          model: this.config.model,
-          approvalPolicy: "never",
-          ...(researchConfig ? { environments: [] } : {}),
-          input: [{ type: "text", text }],
-        }, (accepted) => { acceptedTurnId = stringAt(accepted, "turn", "id"); });
-        const started = stringAt(response, "turn", "id");
-        if (!started) throw new Error("Codex app-server did not return an active turn id.");
-        return started;
+        operationProjector.beginRootTurn();
+        try {
+          const response = await rpc.request("turn/start", {
+            threadId: rootThreadId,
+            cwd: request.cwd,
+            model: this.config.model,
+            approvalPolicy: "never",
+            ...(researchConfig ? { environments: [] } : {}),
+            input: [{ type: "text", text }],
+          }, (accepted) => { acceptedTurnId = stringAt(accepted, "turn", "id"); });
+          const started = stringAt(response, "turn", "id");
+          if (!started) throw new Error("Codex app-server did not return an active turn id.");
+          for (const observation of operationProjector.confirmRootTurn(rootThreadId, started)) {
+            request.onToolObservation?.(observation);
+          }
+          return started;
+        } catch (error) {
+          operationProjector.cancelRootTurn();
+          throw error;
+        }
       };
       activeTurnId = await startTurn(request.prompt);
       // #93: the app-server accepted the turn carrying the prompt text — the
@@ -389,6 +438,7 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
 
     // A replacement already in flight may have been accepted/completed
     // during drain. Prefer its cached final items without issuing new work.
+    for (const turnId of workerReplies.keys()) flushWorkerReplies(turnId);
     completedTurn = threadId && activeTurnId ? rpc.completedTurn(threadId, activeTurnId) ?? completedTurn : completedTurn;
     const timedOut = rpc.timedOut;
     const aborted = rpc.aborted;
@@ -411,9 +461,11 @@ export class CodexExecutorAdapter implements ExecutorAdapter {
       adapter: this.kind,
     });
     request.onUpdate?.(`codex turn finished in ${Math.max(0, Date.now() - startedAt)}ms`);
+    const session = { adapter: this.kind, id: threadId ?? request.session?.id ?? "missing", ...(declared ? { workerMessageTool: true } : {}) };
+    if (threadId) childScopes.set(session, { root: threadId, children: [...operationProjector.provenChildren()] });
     return {
       text,
-      session: { adapter: this.kind, id: threadId ?? request.session?.id ?? "missing", ...(declared ? { workerMessageTool: true } : {}) },
+      session,
       ...artifacts,
       code,
       timedOut,
@@ -806,11 +858,6 @@ function summarizeNotification(method: string, params: unknown): string {
   return `codex ${method}`;
 }
 
-/** Codex reports no outcome for some items. Leave it out rather than record a success. */
-function reportedOutcome(isError: boolean | undefined): { isError?: boolean } {
-  return isError === undefined ? {} : { isError };
-}
-
 const CODEX_WATCH_RESULT_KEYS: Record<string, readonly string[]> = {
   commandexecution: ["aggregated_output", "aggregatedOutput", "exit_code", "exitCode", "status", "error", "output"],
   filechange: ["changes", "status", "error", "diff"],
@@ -878,67 +925,6 @@ export function observeCodexWatchEvent(method: string, params: unknown, observe:
     const result = codexWatchResult(item, type);
     if (Object.keys(result).length > 0) observe?.("tool_result", result);
   }
-}
-
-function codexToolObservations(method: string, params: unknown): ExecutorToolObservation[] {
-  if (method !== "item/started" && method !== "item/completed") return [];
-  if (!isRecord(params) || !isRecord(params.item)) return [];
-  const item = params.item;
-  if (typeof item.type !== "string") return [];
-  const stage = method === "item/started" ? "start" as const : "end" as const;
-  const type = item.type.toLowerCase().replace(/[_-]/g, "");
-  if (type === "commandexecution") {
-    const toolInput = typeof item.command === "string" ? { command: item.command } : undefined;
-    return [{
-      stage,
-      toolName: "bash",
-      ...(toolInput ? { toolInput } : {}),
-      ...(typeof item.id === "string" ? { observationId: item.id } : {}),
-      ...(stage === "end" ? { result: { output: item.aggregated_output ?? item.aggregatedOutput, exitCode: item.exit_code ?? item.exitCode, status: item.status }, isError: item.status === "failed" || typeof (item.exit_code ?? item.exitCode) === "number" && (item.exit_code ?? item.exitCode) !== 0 } : {}),
-    }];
-  }
-  if (type === "filechange") {
-    const changes = Array.isArray(item.changes) ? item.changes : [];
-    const paths = changes.flatMap((change) => isRecord(change) && typeof change.path === "string" ? [change.path] : []);
-    const toolInput = paths.length > 0 ? { files: paths } : undefined;
-    return [{
-      stage,
-      toolName: "write",
-      ...(toolInput ? { toolInput } : {}),
-      ...(typeof item.id === "string" ? { observationId: item.id } : {}),
-      ...(stage === "end" ? { result: item, isError: item.status === "failed" } : {}),
-    }];
-  }
-  if (type === "websearch") {
-    // Match the hosted item identity without retaining queries or results.
-    return [{
-      stage, toolName: "web_search",
-      ...(typeof item.id === "string" ? { observationId: item.id } : {}),
-      ...(stage === "end" ? { result: "(web search payload not captured)", ...reportedOutcome(item.status === "failed" ? true : undefined) } : {}),
-    }];
-  }
-  if (type === "dynamictoolcall") {
-    // Keep the invocation uncertain without introducing a new payload
-    // capture surface or interpreting an extension label as a built-in.
-    return [{
-      stage, toolName: "dynamic_tool_call", extensionTool: true,
-      ...(typeof item.id === "string" ? { observationId: item.id } : {}),
-      ...(stage === "end" ? { result: "(dynamic tool payload not captured)", ...reportedOutcome(codexDynamicToolIsError(item.status, item.success)) } : {}),
-    }];
-  }
-  if (type === "mcptoolcall") {
-    const toolName = typeof item.tool === "string" ? item.tool : "mcp_tool_call";
-    const toolInput = isRecord(item.arguments) ? item.arguments : isRecord(item.input) ? item.input : undefined;
-    return [{
-      stage,
-      extensionTool: true,
-      toolName,
-      ...(toolInput ? { toolInput } : {}),
-      ...(stage === "end" ? { result: item.result ?? item.error, isError: item.status === "failed" || item.error != null } : {}),
-      ...(typeof item.id === "string" ? { observationId: item.id } : {}),
-    }];
-  }
-  return [];
 }
 
 function stringAt(value: unknown, ...path: string[]): string | undefined {

@@ -1308,7 +1308,7 @@ function commandText(input: Record<string, unknown>): string {
 const MAX_TOOL_EVIDENCE_SUMMARY_CHARS = 1000;
 const MAX_TOOL_EVIDENCE_RESULT_CHARS = 50_000;
 
-function compactEvidenceText(text: string): string {
+export function compactEvidenceText(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 

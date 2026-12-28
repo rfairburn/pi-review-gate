@@ -6,7 +6,13 @@
   "implementationGuidanceAfterCorrectionAttempts": 1,
   "retainBundles": "on-failure",
   "review": {
-    "activeReviewers": [
+    "primaryReviewers": [
+      {
+        "source": "external",
+        "id": "codex-sol"
+      }
+    ],
+    "subtaskReviewers": [
       {
         "source": "external",
         "id": "codex-sol"

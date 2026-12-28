@@ -21,7 +21,21 @@
     }
   },
   "review": {
-    "activeReviewers": [
+    "primaryReviewers": [
+      {
+        "source": "external",
+        "id": "codex"
+      },
+      {
+        "source": "pi",
+        "model": "ollama/glm-5.2"
+      },
+      {
+        "source": "external",
+        "id": "claude"
+      }
+    ],
+    "subtaskReviewers": [
       {
         "source": "external",
         "id": "codex"

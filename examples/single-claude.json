@@ -15,7 +15,13 @@
     }
   },
   "review": {
-    "activeReviewers": [
+    "primaryReviewers": [
+      {
+        "source": "external",
+        "id": "claude"
+      }
+    ],
+    "subtaskReviewers": [
       {
         "source": "external",
         "id": "claude"

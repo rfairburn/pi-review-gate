@@ -406,7 +406,7 @@ test("a settings save hides system errors but keeps messages that help correct t
       main.act({ type: "host-shortcuts-save", requestId: 901, bindings });
       return errors.mock.calls.map((call) => call.arguments[0]);
     };
-    for (const code of ["ENOSPC", "EACCES", "EROFS"]) {
+    for (const code of ["ENOSPC", "EACCES", "EROFS", "UNKNOWN"]) {
       const error = Object.assign(new Error(`${code}: failed, open '/private/settings.json.tmp'`), { code, syscall: "open" });
       assert.deepEqual(shown(error), [THEME_FAILURE, SHORTCUTS_FAILURE], code);
     }

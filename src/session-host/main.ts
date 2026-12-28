@@ -296,7 +296,7 @@ import {
 } from "./session-backend";
 import { loadConfig, type ReviewGateConfig } from "../config";
 import { createDestinationHostKeyOccupancy } from "../host-keybindings";
-import { REPLACE_ATTEMPTS, REPLACE_RETRY_MS, fileErrorCode, isRefusedReplace } from "../replace-file";
+import { REPLACE_ATTEMPTS, REPLACE_RETRY_MS, isRefusedReplace } from "../replace-file";
 import { managedConfigOverrideWarning, resolveManagedConfigOverride, type ManagedConfigOverrideRelativeResolution } from "./startup-config-override";
 import {
   HostClipboardDiagnosticCollector,
@@ -4835,7 +4835,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
 
   /** Keep a message written for the operator; a system error names private paths, so `plain` replaces it. */
   function settingsSaveMessage(error: unknown, plain: string): string {
-    return error instanceof Error && fileErrorCode(error) === undefined ? error.message : plain;
+    return error instanceof Error && typeof (error as NodeJS.ErrnoException).code !== "string" ? error.message : plain;
   }
 
   /**

@@ -131,9 +131,14 @@ export class TestPty {
       buffer.getLine(buffer.baseY + row)?.translateToString(true) ?? "");
   }
 
+  /** Output drawn since the last `send`, with its control sequences. */
+  freshRaw(): string {
+    return this.output.slice(this.sentAt);
+  }
+
   /** Text drawn since the last `send`, in output order and without control sequences. */
   fresh(): string {
-    return stripVTControlCharacters(this.output.slice(this.sentAt));
+    return stripVTControlCharacters(this.freshRaw());
   }
 
   /** Type `keys`, then keep reading for `settleMs`. */

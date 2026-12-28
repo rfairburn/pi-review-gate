@@ -7130,7 +7130,9 @@ export class BackgroundExecutionController {
           if (this.input.notify) void Promise.resolve().then(() => this.input.notify?.(warning)).catch(() => undefined);
         }
         if (command.status === "failed") {
-          void this.wake(task, "failure", `Steering ${command.instructionId} was not applied: ${command.error ?? "unknown failure"}`);
+          // #867: steering is unrelated to watching, whatever state the task has reached by now.
+          void this.wake(task, "failure", `Steering ${command.instructionId} was not applied: ${command.error ?? "unknown failure"}`,
+            undefined, { keepWatches: true });
         }
       }
     });
@@ -7154,8 +7156,9 @@ export class BackgroundExecutionController {
     kind: SubtaskWakeKind,
     content: string,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
+    options?: { keepWatches?: boolean },
   ): Promise<void> {
-    return this.wakes.wake(task, kind, content, eventSnapshot);
+    return this.wakes.wake(task, kind, content, eventSnapshot, undefined, options);
   }
 
   /**

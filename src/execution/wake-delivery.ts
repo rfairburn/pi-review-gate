@@ -593,9 +593,8 @@ export class WakeDelivery {
    * delivery. When a task stops, its actionable wake retires the owning group's
    * one-shot watch and the task's own (#867), never a sibling task's — both the
    * armed checkpoint timer and any queued checkpoint inspection — so a stale
-   * checkpoint can never fire after the event it was watching for. A "failure"
-   * about a task that is still active, such as a steer that could not be
-   * applied, is not that event and leaves every watch armed.
+   * checkpoint can never fire after the event it was watching for. A failed
+   * steer is not a stop: its wake sets `keepWatches` and never gets here.
    * Tool-result-suppressed completions (model force-merge /
    * mark-clean) run this same housekeeping; only the notification itself is
    * folded into the caller's direct result instead of being delivered.
@@ -605,7 +604,7 @@ export class WakeDelivery {
     kind: SubtaskWakeKind,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
   ): void {
-    if (!isActionableWakeKind(kind) || isActiveTaskState((eventSnapshot?.task ?? task).state)) return;
+    if (!isActionableWakeKind(kind)) return;
     const owner = eventSnapshot?.group ?? this.env.groupOf(task.taskId);
     if (!owner) return;
     this.cancelWatch(owner.executionId, "superseded");
@@ -641,6 +640,7 @@ export class WakeDelivery {
     content: string,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
     recoveryStep?: string,
+    options: { keepWatches?: boolean } = {},
   ): Promise<void> {
     const trace = this.trace(
       kind,
@@ -649,7 +649,7 @@ export class WakeDelivery {
       eventSnapshot?.task ?? task,
     );
     try {
-      await this.deliverWake(task, kind, content, eventSnapshot, trace, recoveryStep);
+      await this.deliverWake(task, kind, content, eventSnapshot, trace, recoveryStep, options);
     } catch (error) {
       // Failed before any transport was called; a transport logs its own result.
       if (trace.sentAt === undefined && !trace.unavailable) {
@@ -666,6 +666,7 @@ export class WakeDelivery {
     eventSnapshot: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord } | undefined,
     trace: CallbackTrace,
     recoveryStep: string | undefined,
+    { keepWatches }: { keepWatches?: boolean },
   ): Promise<void> {
     const env = this.env;
     const conflictFailure = kind === "failure" && task.state === "conflicted";
@@ -674,7 +675,7 @@ export class WakeDelivery {
     // by ./subtask-notifications; this method only sequences the fault seam,
     // watch housekeeping (retireWakeWatch), persistence-aware snapshots, and
     // delivery.
-    this.retireWakeWatch(task, kind, eventSnapshot);
+    if (!keepWatches) this.retireWakeWatch(task, kind, eventSnapshot);
     const mode = subtaskNotificationMode(env.config());
     if (isQuietSuppressedWake(kind, mode)) {
       this.logCallback(trace, "callback.attempt", "skipped", { reason: "disabled", level: "debug" });

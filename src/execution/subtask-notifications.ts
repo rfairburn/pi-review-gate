@@ -107,8 +107,8 @@ export function subtaskNotificationMode(config: Pick<ReviewGateConfig, "executio
  * #596 part 2: an "attention" notice is actionable for DELIVERY (it triggers a
  * turn in both modes) but deliberately not here: this predicate is the
  * watch-retirement rule, and a notice that changes no outcome must never
- * retire a task's armed one-shot checkpoint. The rule also requires that the
- * task has stopped, so a failed steer retires nothing either.
+ * retire a task's armed one-shot checkpoint. A failed steer's "failure" wake
+ * opts out of the rule for the same reason.
  */
 export function isActionableWakeKind(kind: SubtaskWakeKind): boolean {
   return kind === "completion" || kind === "failure";

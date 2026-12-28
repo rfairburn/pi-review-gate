@@ -185,6 +185,13 @@ test("#867 a due task checkpoint is dropped by its own terminal event but surviv
   t.mock.timers.tick(25);
   assert.equal(events.length, 1);
   assert.deepEqual(events[0]!.executions.flatMap(item => item.tasks.map(task => task.taskId)), ["a"]);
+  // Settled inside the delivery window, before any save or wake could run.
+  states.b = "running";
+  wakes.armWatch("g", 1000, undefined, "b");
+  t.mock.timers.tick(1000);
+  states.b = "landed";
+  t.mock.timers.tick(25);
+  assert.equal(events.length, 1);
   // Inactive at the deadline without a wake: silent even while a sibling runs.
   states.b = "running";
   states.a = "failed";

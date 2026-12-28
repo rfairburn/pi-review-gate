@@ -218,11 +218,11 @@ function taskEvent(content: string, executionId: string, taskId: string): Manage
   });
 }
 
-function watchEvent(executionId: string): ManagedNativeEvent {
+function watchEvent(executionId: string, taskId?: string): ManagedNativeEvent {
   return Object.freeze({
     customType: "pi-review-subtask-watch",
     content: SECRET_WATCH,
-    executions: Object.freeze([Object.freeze({ executionId })]),
+    executions: Object.freeze([Object.freeze({ executionId, ...(taskId ? { watchTask: { taskId, otherActiveTasks: 1 } } : {}) })]),
     delivery: { deliverAs: "steer" as const, triggerTurn: true },
   }) as unknown as ManagedNativeEvent;
 }
@@ -445,11 +445,12 @@ test("Claude managed callback events record attempts, sent-unconfirmed, unknown,
   // A later successful send restores the episode once, with the real episode
   // duration and missed count, sharing the episode's correlation id.
   senders.set(ROW_CLAUDE, claudeSender(CONVERSATION, "sent").sender);
-  await sink(watchEvent(EXECUTION_WATCH));
+  await sink(watchEvent(EXECUTION_WATCH, TASK_CODEX));
   const restoredWatch = terminalFor(events, lastAttempt(events, "claude").correlationId);
   assert.equal(restoredWatch.event, "callback.delivery");
   assert.equal(restoredWatch.outcome, "sent-unconfirmed");
   assert.equal(restoredWatch.kind, "watch");
+  assert.equal(restoredWatch.taskId, applicationId(TASK_CODEX), "#867: a task watch names its task");
   const restorations = events.filter((item) => item.event === "callback.recovery" && item.outcome === "recovered");
   assert.equal(restorations.length, 1);
   const restored = restorations[0]!;

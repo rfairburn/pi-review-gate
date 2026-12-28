@@ -512,6 +512,7 @@ test("#867 Pi and shared Watch resolve a task's group and refuse unknown, mismat
       assertManagedEnvelope(byTask, false, "resolved from the task alone");
       assert.deepEqual([byTask.details.executionId, byTask.details.taskId, byTask.details.replaced], [executionId, a, false]);
       assert.ok(byTask.content[0].text.startsWith(`SubtasksWatch armed for task ${a} in ${executionId}; `));
+      assert.match(byTask.content[0].text, /if that task is still active after 10s/);
       assert.match(byTask.content[0].text, /for this task cancels it; other tasks do not affect it\./);
       const viaPi = await piWatch(fixture, "by-both", { executionId, taskId: a, after: "10s" });
       assert.equal(viaPi.details.replaced, true, "naming the group too addresses the same task watch");
@@ -525,6 +526,35 @@ test("#867 Pi and shared Watch resolve a task's group and refuse unknown, mismat
     await refuse("settled", { taskId: a }, /is not active \(/);
     assert.equal((await piWatch(fixture, "still-active", { taskId: b, after: "10s" })).isError, false);
     assert.equal((await piWatch(fixture, "group-active", { executionId, after: "10s" })).isError, false);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("#867 a stop without a wake ends the task's watch, so it cannot fire on a later run; siblings keep theirs", async () => {
+  const fixture = await managedToolFixture();
+  const deliveries = recordDeliveries(fixture);
+  try {
+    const { executionId, a, b } = await startSiblings(fixture);
+    const controller = controllerOf(fixture);
+    const { wakes } = controller as unknown as { wakes: import("../src/execution/wake-delivery").WakeDelivery };
+    for (const [id, params] of [["group", { executionId }], ["a", { taskId: a }], ["b", { taskId: b }]] as const) {
+      assert.equal((await piWatch(fixture, id, { ...params, wake_on: { match: "ENOSPC" } })).isError, false, id);
+    }
+    fixture.admission.admit("stop-a", "SubtasksInterrupt", { executionId, taskId: a, interruptMode: "interrupt_as_failure" });
+    const stopped = await fixture.shared("interrupt").invoke(call("stop-a"));
+    assertManagedEnvelope(stopped, false, "interrupt");
+    assert.equal(deliveries.sent.length, 0, "this stop is confirmed by its own result, without a wake");
+    assert.deepEqual([...armedWatches(fixture).values()].map(({ subscription }) => subscription.taskId), [undefined, b],
+      "only the stopped task's watch ended; the group watch keeps its existing rule");
+    // The same task running again must not trigger its old watch.
+    wakes.cancelWatch(executionId, "superseded");
+    controllerInternals(controller).groups.get(executionId)!.tasks.find((task) => task.taskId === a)!.state = "running";
+    await withMockTimers(async () => {
+      wakes.observeWatch(executionId, a, "message", "ENOSPC");
+      elapse(1_000);
+      assert.equal(deliveries.checkpoints().length, 0);
+    });
   } finally {
     await fixture.dispose();
   }

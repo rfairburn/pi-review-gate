@@ -480,6 +480,30 @@ export class WakeDelivery {
     return current !== undefined;
   }
 
+  /**
+   * #867: a task watch ends with the run it was armed for. Interruption and
+   * other stops can settle a task without an actionable wake, and a wake runs
+   * only after the save, so the controller calls this for every saved
+   * transition. Otherwise an old watch could fire on a later continuation.
+   * Group watches keep their wake-driven retirement.
+   */
+  retireSettledTaskWatches(group: BackgroundExecutionGroup): void {
+    if (this.watches.size === 0 && this.pendingWatchInspections.length === 0) return;
+    for (const task of group.tasks) {
+      if (!isActiveTaskState(task.state)) this.cancelWatch(group.executionId, "superseded", task.taskId);
+    }
+  }
+
+  /** Whether a due task checkpoint still describes an active task. */
+  private stillActive(inspection: WatchInspection): boolean {
+    const taskId = inspection.watchTask?.taskId;
+    if (taskId === undefined) return true;
+    const task = this.env.groupOf(taskId)?.tasks.find((candidate) => candidate.taskId === taskId);
+    if (task && isActiveTaskState(task.state)) return true;
+    this.logWatch(scopeOf(inspection), this.watchIds.get(inspection)!, "callback.missed", "skipped", "superseded");
+    return false;
+  }
+
   clearWatches(reason: ApplicationReason = "session-changed"): void {
     this.nextPatternWake.clear();
     const scopes = [...[...this.watches.values()].map(({ subscription }): WatchScope => subscription), ...this.pendingWatchInspections.map(scopeOf)];
@@ -514,7 +538,8 @@ export class WakeDelivery {
     if (this.watchDeliveryTimer) return;
     this.watchDeliveryTimer = setTimeout(() => {
       this.watchDeliveryTimer = undefined;
-      const pending = this.pendingWatchInspections.splice(0);
+      // A task can settle inside this window before its save or wake runs.
+      const pending = this.pendingWatchInspections.splice(0).filter((inspection) => this.stillActive(inspection));
       if (pending.length > 0) void this.deliverWatchInspections(pending);
     }, 25);
     this.watchDeliveryTimer.unref?.();

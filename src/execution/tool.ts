@@ -146,7 +146,7 @@ const SHARED_PROMPT_GUIDELINES = [
   "Steering wins over review: a steer received while reviewing interrupts that review, resumes the executor with the changed request, and reviews the replacement result.",
   "If an active adapter cannot steer its current long-running command, keep the steer queued for the next executor handoff; do not treat that transport limitation as rejection.",
   lifecycleWakeGuidanceLine(),
-  "SubtasksInspect always requires an explicit taskId, even for a single-task execution; for every other operation a taskId may be omitted only when the supplied executionId contains exactly one task, otherwise use the returned taskId. SubtasksSteer can instead name several tasks with taskIds, or every task with all: true.",
+  "SubtasksInspect always requires an explicit taskId, even for a single-task execution; for every other operation a taskId may be omitted only when the supplied executionId contains exactly one task, otherwise use the returned taskId. SubtasksSteer can instead name several tasks with taskIds, or every task with all: true, and SubtasksWatch without a taskId watches the whole execution.",
   completionNotificationGuidanceLine(),
   "Start/add distinguish tasks already assigned for executor startup from tasks still waiting for capacity. Completion events report the COMPLETE verdict or not-yet-complete sibling list, plus the estimated top-off opportunity for SubtasksAdd when scheduling information is available. Use SubtasksInspect for the durable execution revision, peak concurrency, and per-phase task timing instead of expecting them in completion notifications.",
   "A conflicted result means main contains conflict markers and automatic landings are blocked. Resolve it immediately and call SubtasksMarkClean.",
@@ -1702,11 +1702,12 @@ export class ExecutionToolManager {
           const rules = normalized.watchRules;
           const afterMs = normalized.afterMs;
           const subscription = this.controller.watch(normalized.executionId, afterMs, rules, normalized.taskId);
+          const subject = normalized.taskId ? "that task" : "work";
           const trigger = rules
             ? afterMs === undefined
               ? "when new worker events match the requested wake_on patterns"
-              : `when new worker events match the requested wake_on patterns or if work is still active after ${formatDuration(afterMs)}, whichever comes first`
-            : `if work is still active after ${formatDuration(subscription.afterMs!)}`;
+              : `when new worker events match the requested wake_on patterns or if ${subject} is still active after ${formatDuration(afterMs)}, whichever comes first`
+            : `if ${subject} is still active after ${formatDuration(subscription.afterMs!)}`;
           const watched = subscription.taskId;
           const replacement = subscription.replaced ? ` It replaced the prior watch for this ${watched ? "task" : "execution"}.` : "";
           const cancellation = watched

@@ -4046,12 +4046,13 @@ export class BackgroundExecutionController {
   }
 
   /** #867: the one group holding a watched task, live or settled into its
-   * archive. A named execution must be that group; nothing is guessed. */
+   * archive (including handles known only from the archive index). A named execution must be that group; nothing is guessed. */
   private resolveWatchedTaskGroup(executionId: string | undefined, taskId: string): BackgroundExecutionGroup {
     const named = executionId === undefined ? undefined : this.resolveGroup(executionId);
     const owners = (named ? [named] : [...this.groups.values()]).filter((group) =>
       group.tasks.some((task) => task.taskId === taskId)
-      || this.archivedTasks.has(this.archiveHandleKey(group.executionId, taskId)));
+      || this.archivedTasks.has(this.archiveHandleKey(group.executionId, taskId))
+      || this.legacyArchiveHandles.get(group.executionId)?.entries.has(taskId));
     if (owners.length === 1) return owners[0]!;
     if (named) throw new Error(`Task ${taskId} does not belong to execution ${named.executionId}.`);
     throw new Error(owners.length === 0
@@ -7348,6 +7349,7 @@ export class BackgroundExecutionController {
     // synchronized in this synchronous section: widget and scheduler reads
     // never traverse settled history.
     this.syncActiveTasks(group);
+    this.wakes.retireSettledTaskWatches(group);
     // Owned-work observation: reflect this group's authoritative active set in
     // the process-local registry (inert unless the reporter opted in).
     this.reconcileOwnedActivity(group);

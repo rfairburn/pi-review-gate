@@ -225,7 +225,8 @@ is refused and arms nothing. With neither handle, the call is refused.
 - Only that task's events can match, and the checkpoint reports only that task,
   plus a count of the other active tasks.
 - The task's own completion, failure, conflict, or recovery notification cancels
-  the watch. A sibling's does not.
+  the watch, and so does interrupting the task. A sibling's does not. Arm a new
+  watch after you continue the task.
 - Rearming replaces only that task's watch. Watches on other tasks and on the
   whole execution stay armed.
 

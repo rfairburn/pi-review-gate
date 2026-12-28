@@ -74,13 +74,12 @@ import {
   type ToolProtectionScope,
 } from "../tool-protection/config";
 import { protectionPolicyProfile } from "../tool-protection/policy";
-import { compactToolPurpose } from "../tool-inventory";
 import { draftSlot, type DraftSlot } from "./draft";
 import { reviewerKey } from "./review";
 import { selectThinkingLevel, effectiveThinkingLevel, thinkingLevelLabel } from "./thinking";
 import { alignedSettingsRows, formatDuration, notify, type UiContext } from "./ui";
 import { retainedChoice, retainedSelect } from "./menu";
-import { retainedDenySelect, type DenyPickerRow } from "./deny-picker";
+import { selectRetainedToolNames } from "./tool-picker";
 import { editSettingText } from "./text-input";
 import type { ScopedModelChoice } from "./models";
 
@@ -703,85 +702,33 @@ async function selectAuditedToolNames(
   names: DraftSlot<string[]>,
   sources: AuditedToolNameSources,
 ): Promise<void> {
-  // The audit list as this picker opened: the ONLY value a rejected empty
-  // subset restores to (see the exit rule below).
-  const opening = [...names.get()];
-  // Caller-local last selection for this loop only (issue #140).
-  let lastKey: string | undefined;
-  // The transient search query for THIS picker only: carried across the toggle
-  // redraws, never shared with the deny pickers, never staged or persisted.
-  let query = "";
-  while (true) {
-    const current = names.get();
-    const available = new Set(sources.choices.map((choice) => choice.name));
-    // The transaction-opening audit names and any staged name stay configured
-    // rows while the inventory does not offer them — rendered in their CURRENT
-    // checked/unchecked state rather than derived from the audit list, so
-    // unchecking an unavailable name never makes its row disappear.
-    const absent: string[] = [];
-    const seenAbsent = new Set<string>();
-    for (const name of [...sources.retainedNames, ...current]) {
-      if (name.length === 0 || available.has(name) || seenAbsent.has(name)) continue;
-      seenAbsent.add(name);
-      absent.push(name);
-    }
-    const rows: DenyPickerRow[] = [
-      ...sources.choices.map((choice) => ({
-        key: `tool:${choice.name}`,
-        label: `${choice.name}${choice.description ? ` (${compactToolPurpose(choice.description)})` : ""}  ${auditRowMarker(choice.name, current.includes(choice.name))}`,
-        searchText: choice.name,
-      })),
-      ...absent.map((name) => ({
-        key: `tool:${name}`,
-        label: `${name} [not currently available]  ${auditRowMarker(name, current.includes(name))}`,
-        searchText: name,
-      })),
-      // The Back row is never filtered away: the nested navigation out of the
-      // picker stays available under any query.
-      { key: "back", label: "Back", searchText: "back", alwaysVisible: true },
-    ];
-    const result = await retainedDenySelect(ui, {
-      title: `Audited tool names (tools outside the list are NOT AUDITED) — Enter toggles — ${auditableNameCount(current)} audited`,
-      rows,
-      query,
-      initialKey: lastKey,
-    });
-    // The query is view state only: carried into the next presentation of THIS
-    // picker, never staged into the settings draft.
-    query = result.query;
-    if (result.key !== undefined && result.key !== "back") {
-      lastKey = result.key;
-      if (result.key.startsWith("tool:")) {
-        const name = result.key.slice("tool:".length);
-        if (isToolProtectionDiscoveryLoaderExempt(name)) {
-          // Pressing Enter never marks the discovery loader audited: this gate
-          // never audits it, so staging the name would put a tool in the list
-          // that the runtime ignores. The row stays an informational
-          // infrastructure row and nothing else changes.
-          await notify(ui, `${name} is the tool-discovery loader: this gate never audits it, so it cannot be added to the audit list. Its calls stay reported as NOT AUDITED infrastructure, and every existing native authorization, permission, and liveness guard still applies to them. Nothing changed.`, "info");
-          continue;
-        }
-        names.set(current.includes(name)
-          ? current.filter((candidate) => candidate !== name)
-          : [...current, name]);
-      }
-      continue;
-    }
-    // Back or cancel leaves the picker with whatever is checked — except that a
-    // subset with nothing left to audit is never staged: core requires at least
-    // one exact name for `selected`, and an exempt loader name audits nothing,
-    // so the previous names stay and the reason is said. Off and `All calls`
-    // stay the ways to widen or stop the gate.
-    if (auditableNameCount(current) === 0) {
+  await selectRetainedToolNames(ui, names, sources.choices, sources.retainedNames, {
+    title: (current) => `Audited tool names (tools outside the list are NOT AUDITED) — Enter toggles — ${auditableNameCount(current)} audited`,
+    marker: auditRowMarker,
+    // Audit inventory is not deny-filtered: the loader remains visible as an
+    // informational row, while empty names are not configured rows.
+    isNameVisible: (name) => name.length > 0,
+    canToggle: (name) => !isToolProtectionDiscoveryLoaderExempt(name),
+    onToggleRejected: async (ui, name) => {
+      // Pressing Enter never marks the discovery loader audited: this gate
+      // never audits it, so staging the name would put a tool in the list
+      // that the runtime ignores. The row stays informational and nothing
+      // else changes.
+      await notify(ui, `${name} is the tool-discovery loader: this gate never audits it, so it cannot be added to the audit list. Its calls stay reported as NOT AUDITED infrastructure, and every existing native authorization, permission, and liveness guard still applies to them. Nothing changed.`, "info");
+    },
+    onExit: async (ui, current, opening) => {
+      // Back or cancel leaves the picker with whatever is checked — except that
+      // a subset with nothing left to audit is never staged: core requires at
+      // least one exact name for `selected`, and an exempt loader name audits
+      // nothing, so the previous names stay and the reason is said. Off and
+      // `All calls` stay the ways to widen or stop the gate.
+      if (auditableNameCount(current) !== 0) return;
       await notify(ui, "Scope \"Selected tool names\" requires at least one exact tool name that this gate can audit, so nothing changed. The tool-discovery loader is never audited and does not count. Choose Audit scope → All calls to audit every call instead.", "error");
-      // The picker's own scope rollback: the staged list goes back to exactly
-      // what it was when this picker opened, so a subset that audits nothing
-      // never reaches the shared draft or the one dirty comparison.
+      // Restore exactly the value captured when this picker opened, so an empty
+      // subset never reaches the shared draft or the one dirty comparison.
       names.set([...opening]);
-      return;
-    }
-    return;
-  }
+    },
+  });
 }
 
 async function selectTimeout(

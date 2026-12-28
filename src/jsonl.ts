@@ -49,7 +49,9 @@ export class BoundedTextAccumulator {
   }
 
   append(value: string): void {
+    const wasTruncated = this.truncated;
     this.receivedBytes += Buffer.byteLength(value);
+    if (wasTruncated) return;
     const remaining = this.maxBytes - this.currentBytes;
     if (remaining <= 0 || !value) return;
     const addition = utf8Prefix(value, remaining);

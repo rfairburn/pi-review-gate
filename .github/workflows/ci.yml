@@ -2269,6 +2269,9 @@ jobs:
       - name: Steering several subtasks in one call
         timeout-minutes: 5
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/multi-target-steer.test.js
+      - name: Bounded JSONL UTF-8 accumulator
+        timeout-minutes: 5
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/jsonl.test.js
       - name: Managed tool lane action guards
         timeout-minutes: 5
         run: >-

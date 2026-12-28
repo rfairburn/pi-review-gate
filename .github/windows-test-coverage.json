@@ -1242,6 +1242,11 @@
       "reason": "Every multi-task steering case runs on Windows against real controller persistence with simulated worker transports.",
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
+    "tests/jsonl.test.ts": {
+      "triage": "a",
+      "reason": "The complete JSONL and bounded UTF-8 accumulator suite runs on Windows.",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/native-fixture-disposal.test.ts": {
       "triage": "a",
       "reason": "Windows CI selects the timed-out-body retention control to exercise a real Windows path through nested node:test TAP reporting. The parent compares the hex receipt against the exact retained root it located itself. Other external ownership controls require POSIX paths and modes; portable Saved Main observation controls remain in Linux CI.",

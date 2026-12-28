@@ -2086,7 +2086,9 @@ test("a confirmed Stop while the provider is still preparing cancels the owned l
     assert.equal(viewOf(harness.manager, id).error, LAUNCH_PREPARATION_ERROR);
 
     // The provider's later owned answer creates nothing at all: no backend, no plan
-    // render, no TUI, and no live process this manager would then have to stop.
+    // render, no TUI, and no live process this manager would then have to stop. The
+    // files it staged meanwhile still belong to this launch, which gives them back.
+    const lateLease = new SpyLease();
     const latePlan = new SpyPlan();
     latePlan.tuiCwd = harness.workspace;
     releaseProvider?.({
@@ -2094,9 +2096,19 @@ test("a confirmed Stop while the provider is still preparing cancels the owned l
       args: ["--interactive"],
       env: { PATH: "/synthetic/bin" },
       cwd: harness.workspace,
+      nativeHook: {
+        observation: "prepared",
+        backend: "codex",
+        route: "codex-session-start",
+        args: [],
+        environment: {},
+        lease: lateLease,
+      },
       ownedCodex: latePlan as unknown as NativeCodexOwnedLaunchPlan,
     });
+    await until(() => lateLease.cleanupCount > 0, "the late answer's staged files are released");
     await sleep(20);
+    assert.equal(lateLease.cleanupCount, 1, "and released exactly once");
     assert.equal(harness.factoryRequests.length, 0, "a stopped row's late provider answer creates no backend");
     assert.equal(latePlan.tuiRenders.length, 0, "and renders nothing from it");
     assert.equal(harness.spawned.length, 0, "and spawns no TUI");

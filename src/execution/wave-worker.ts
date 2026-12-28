@@ -1578,10 +1578,11 @@ export async function resumeWaveWorker(input: WaveWorkerContinuationInput): Prom
   operation.state = "completed";
   if (inPlace) {
     // #179: the retained worktree now has a verified checkpoint; the earlier
-    // checkpoint staging/verification incidents are resolved by it.
+    // checkpoint staging/verification incidents are resolved by it. It does
+    // not prove that an earlier Git child exited.
     const resolvedAt = new Date().toISOString();
     for (const incident of operation.incidents) {
-      if (incident.terminalCode === "recovery_state_corrupt_or_unverifiable" && !incident.resolvedAt) {
+      if (incident.terminalCode === "recovery_state_corrupt_or_unverifiable" && !incident.resolvedAt && !incident.cleanupUnconfirmed) {
         incident.resolvedAt = resolvedAt;
         incident.resolution = "in_place_continuation_checkpoint_verified";
       }

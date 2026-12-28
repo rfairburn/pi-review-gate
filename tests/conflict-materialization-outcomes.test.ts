@@ -17,11 +17,13 @@ let mergeOverride: (() => Promise<Output>) | undefined;
 // Capture a test-only merge-file interceptor when this module is loaded. Other
 // Git operations (including fixture creation and blob reads) remain real.
 const interceptedExecFile = Object.assign(childProcess.execFile.bind(childProcess), {
-  [promisify.custom]: async (file: string, args: string[], options: childProcess.ExecFileOptions) => {
+  [promisify.custom]: (file: string, args: string[], options: childProcess.ExecFileOptions) => {
     if (file === "git" && args[0] === "merge-file" && mergeOverride) {
       assert.equal(options.encoding, "buffer");
       assert.equal(options.maxBuffer, 128 * 1024 * 1024);
-      return mergeOverride();
+      assert.equal(options.timeout, 5 * 60_000);
+      // Like execFile, name the child. These outcomes all follow its exit.
+      return Object.assign(mergeOverride(), { child: { exitCode: 0, signalCode: null, kill: () => true } });
     }
     return execFileAsync(file, args, options);
   },

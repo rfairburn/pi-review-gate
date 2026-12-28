@@ -418,14 +418,13 @@ async function isDescendantOfCheckpointTree(repoPath: string, headSha: string, c
   return out.split("\n").some((line) => line.trim() === checkpointTree);
 }
 
-/** Read one file entry (mode + object id) from a tree; undefined when absent. */
+/**
+ * Read one file entry (mode + object id) from a tree; undefined when absent,
+ * which Git reports as success. A failed read is thrown: callers take absence
+ * as proof that the worker deleted the file.
+ */
 async function treeEntry(repoPath: string, treeSha: string, path: string): Promise<{ mode: string; oid: string } | undefined> {
-  let out: string;
-  try {
-    out = await gitOut(repoPath, ["ls-tree", treeSha, "--", path]);
-  } catch (error) {
-    return unlessUnconfirmed(undefined)(error);
-  }
+  const out = await gitOut(repoPath, ["ls-tree", treeSha, "--", path]);
   const line = out.split("\n").find((l) => l.trim().length > 0);
   if (!line) return undefined;
   const [meta] = line.split("\t");

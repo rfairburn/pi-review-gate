@@ -414,6 +414,11 @@ export async function runWaveTaskContinuation(
       onUpdate: (update) => waveContinuationProgress(group, task, update, deps),
     });
     task.bundle = result.inspection.bundle;
+    // The last checkpoint check reports a possibly live child instead of throwing. An interrupt must see it.
+    const { cleanupUnconfirmed, error: checkError } = result.inspection.checkpointVerification;
+    const liveGit = cleanupUnconfirmed ? checkError : undefined;
+    const runtime = deps.live.runtime(task.taskId);
+    if (runtime) runtime.captureCloseUnconfirmed ??= liveGit;
     const warnings = [...(result.landingWarnings ?? []), ...(result.worktreeWarning ? [result.worktreeWarning] : [])];
     if (task.result && warnings.length) task.result.infrastructureWarnings = warnings;
     const undeliveredSteering = deps.steering.failUndelivered(task, "The continuation ended before the queued steering instruction reached a verified transport.");
@@ -470,7 +475,8 @@ export async function runWaveTaskContinuation(
     } else {
       transitionTask(group, task, result.lifecycle?.status === "cancelled" ? "interrupted" : "paused_recoverable", stoppedReason(result.lifecycle?.status, "landing"));
       task.summary = result.lifecycle?.summary ?? result.inspection.record.state;
-      task.error = result.lifecycle?.error;
+      const failure = result.lifecycle?.error;
+      task.error = liveGit && !failure?.includes(liveGit) ? [failure, liveGit].filter(Boolean).join("; then: ") : failure;
       const stopped = `Task ${task.taskId} continuation stopped: ${task.error ?? task.summary}`;
       if (task.state !== "interrupted") await deps.wake.wake(task, "failure", stopped);
       else if (!task.interruptionMode) failureNotice = stopped;

@@ -1508,6 +1508,24 @@ async function runLifecycle(
   let lastReviewedBasis: string | undefined;
   // Monotonic executor turn counter was initialized after the first turn and
   // includes any deferred-steering handoff completed before review.
+  /** Settle a pin whose Git child may still be live. Any other pin failure is thrown as before. */
+  const unconfirmedPin = async (error: unknown): Promise<WaveWorkerLifecycleResult> => {
+    if (!isCleanupUnconfirmed(error)) throw error;
+    const result: WaveWorkerLifecycleResult = {
+      status: "review_error",
+      taskId,
+      title: task.title,
+      summary: error.message,
+      adapter: currentResult.adapter,
+      model: currentResult.model,
+      error: error.message,
+      cleanupUnconfirmed: true,
+      reviewCycles,
+      artifactDir: resolvedArtifactDir,
+    };
+    await writeFailedResult(resolvedArtifactDir, result, error, "pinning");
+    return result;
+  };
 
   for (;;) {
     await steeringEvidence.flush();
@@ -1530,7 +1548,12 @@ async function runLifecycle(
       return result;
     }
     if (!frozen.enabled) {
-      const workerRef = await pinCommit(capture, currentCandidate.commitSha, { type: "worker", taskId }, signal);
+      let workerRef: string;
+      try {
+        workerRef = await pinCommit(capture, currentCandidate.commitSha, { type: "worker", taskId }, signal);
+      } catch (error) {
+        return await unconfirmedPin(error);
+      }
       const result: WaveWorkerLifecycleResult = {
         status: "completed_unreviewed",
         taskId,
@@ -1631,10 +1654,17 @@ async function runLifecycle(
     // alias proves the candidate's tree/base/wave/task identity and is
     // create-once: re-pinning the same commit is idempotent, mutation fails closed.
     const reviewAliasRef = reviewCycleAliasRefName(capture.waveId, taskId, reviewCycle);
-    await pinReviewCycleCandidate(capture, taskId, reviewCycle, {
-      commitSha: currentCandidate.commitSha,
-      treeSha: currentCandidate.treeSha,
-    });
+    try {
+      await pinReviewCycleCandidate(capture, taskId, reviewCycle, {
+        commitSha: currentCandidate.commitSha,
+        treeSha: currentCandidate.treeSha,
+      });
+    } catch (error) {
+      const result = await unconfirmedPin(error);
+      publishLiveControl(undefined);
+      await steeringEvidence.flush();
+      return result;
+    }
 
     // Run review on the current candidate (with error handling).
     let reviewOutput: ReviewRunOutput;

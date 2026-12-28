@@ -416,14 +416,16 @@ they had to stop, for example because it ran too long. If that process may still
 be running, the step fails with `cleanup_unconfirmed` and nothing is retried. A
 worktree that Git may still be using is kept. So is a temporary folder it may
 still be using, and the message names it; delete it once no Git process uses it.
-These folders hold line-ending conversions, salvage indexes
+These folders hold line-ending conversions, conflict merges, salvage indexes
 (`pi-review-salvage-*`), index checks (`pi-review-gate-index-*`) and ignore
 matching (`pi-review-gate-ignore-*`).
 
-Two steps report it differently:
+Three cases differ:
 
-- `SubtasksInspect` still answers. Its note on changed files names the process
-  instead of listing the edits in the worktree.
+- `SubtasksInspect` still answers. Its note on changed files says that a Git
+  process may still be running, instead of listing the edits in the worktree.
+- If you steer a subtask while its review is running, the subtask continues with
+  your instruction. It shows a warning that names the unconfirmed Git process.
 - One check that Git is really gone, made just before a review commits its
   result, cannot stop waiting. It kills Git after 10 seconds, but the application
   is blocked until Git exits.

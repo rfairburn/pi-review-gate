@@ -5,6 +5,7 @@ import { chmod, copyFile, link, lstat, mkdir, open, readFile, readlink, rename, 
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { settleReadOnlyChild } from "../capture";
+import { isCleanupUnconfirmed, withKeptFolder } from "../checkpoint/errors";
 import type { WaveCaptureResult } from "./wave-repository";
 import type { LandingPath, LandingPlan } from "./wave-landing";
 import type { EolCheckoutInput, EolCheckoutResult } from "./landing-eol-batch";
@@ -567,7 +568,11 @@ async function prepareConflictPath(
     ], { encoding: "buffer", maxBuffer: MAX_MERGED_BYTES, timeout: MERGE_FILE_TIMEOUT_MS }));
     merged = output.stdout;
   } catch (error) {
-    const candidate = error as Error & { code?: number | string; stdout?: Buffer; killed?: boolean; signal?: string | null };
+    if (isCleanupUnconfirmed(error)) throw withKeptFolder(error, stagedDir);
+    const candidate = error as Error & { code?: number | string | null; stdout?: Buffer; killed?: boolean; signal?: string | null };
+    if (candidate.killed && candidate.code === null) {
+      throw new Error(`git merge-file timed out after ${MERGE_FILE_TIMEOUT_MS / 1_000} seconds for ${entry.path}.`);
+    }
     // git-merge-file documents 0 for clean merges, 1..127 for conflict
     // counts (capped at 127), and negative values for errors. Do not treat
     // process failures or truncated maxBuffer output as conflict data.

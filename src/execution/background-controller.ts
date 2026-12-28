@@ -2832,7 +2832,9 @@ export class BackgroundExecutionController {
             transitionTask(group, task, "paused_recoverable", "restore");
             task.summary = "Accepted checkpoint retained after restart; inspect and force-merge without rerunning the executor.";
           } else if (task.state === "stopped_for_application_exit" && task.bundle
-            && await this.restoreAdmittedInPlaceContinuation(group, task, gatedTaskIds, (reason) => {
+            && await this.restoreAdmittedInPlaceContinuation(group, task, gatedTaskIds, (error) => {
+              const reason = messageOf(error);
+              liveGit = isCleanupUnconfirmed(error);
               // #781: a refusal here is a restore that could not re-establish
               // this task's association, so the shared result must say so.
               restoreAccounted = false;
@@ -3121,7 +3123,11 @@ export class BackgroundExecutionController {
       const bundle = task.bundle ?? await resolveUnverifiedForceMergeBundle(task);
       if (bundle) return await restoreRecoveryRoute(bundle);
       return task.pendingContinuation === undefined ? "replace" : undefined;
-    } catch {
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) {
+        this.addActivity(task, "recovery", `Finding the next step after restart: ${error.message}`);
+        await Promise.resolve(this.input.notify?.(`review gate: finding the next step for task ${task.taskId}: ${error.message}`)).catch(() => undefined);
+      }
       return undefined;
     }
   }
@@ -4360,7 +4366,7 @@ export class BackgroundExecutionController {
     /** #781: required gates this restore has established but not installed yet. */
     restoreGatedTaskIds: ReadonlySet<string>,
     /** #781: reports a refusal into the shared restore accounting. */
-    onRefused: (reason: string) => void,
+    onRefused: (error: unknown) => void,
   ): Promise<boolean> {
     const pending = task.pendingContinuation;
     if (!pending || !hasQueuedInPlaceContinuation(task)) return false;
@@ -4372,7 +4378,7 @@ export class BackgroundExecutionController {
       await this.recoverTaskAssociation(group, task, undefined, { inPlace: true });
       this.assertInPlaceTaskGates(group, task, restoreGatedTaskIds);
     } catch (error) {
-      onRefused(messageOf(error));
+      onRefused(error);
       transitionTask(group, task, "paused_recoverable", "invalid");
       task.summary = "Admitted in-place continuation could not be re-verified after restart; the original instruction is preserved. Inspect before any resume.";
       this.addActivity(task, "recovery", `In-place continuation re-verification refused after restart: ${messageOf(error)}`);
@@ -7550,8 +7556,10 @@ function isInsideDirectory(directory: string, candidate: string): boolean {
 async function continuationEntryId(task: BackgroundTaskRecord): Promise<string | undefined> {
   if (task.executorEntryId) return task.executorEntryId;
   if (!task.bundle) return undefined;
-  const inspection = await inspectOperation(task.bundle);
-  const operation = await readOperationRecord(inspection.record.artifactDir + "/operation.json");
+  // Only the record is needed. Inspecting would start Git, which the continuation then runs again.
+  const { waveRoot, taskId, operationId } = task.bundle;
+  const operation = await readOperationRecord(join(await realpath(waveRoot), "artifacts", taskId, "operation.json"));
+  if (operation.operationId !== operationId) return undefined;
   return operation.assignments.at(-1)?.entryId;
 }
 

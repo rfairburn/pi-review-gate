@@ -7,11 +7,12 @@
  * folder the child may be using.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createHook } from "node:async_hooks";
+import { ChildProcess, execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { isCleanupUnconfirmed } from "../src/checkpoint/errors";
 import { normalizeConfig } from "../src/config";
@@ -19,7 +20,7 @@ import { BackgroundExecutionController } from "../src/execution/background-contr
 import { materializeLandingConflicts } from "../src/execution/conflict-materialization";
 import { buildSubtaskEvidenceContext } from "../src/execution/evidence/context";
 import { continueOperation, inspectOperation, restoreRecoveryRoute, verifyInPlaceContinuation } from "../src/execution/operation-actions";
-import { createReattachmentBundle, readOperationRecord, type OperationRecord } from "../src/execution/operation-record";
+import { createReattachmentBundle, readOperationRecord, writeOperationRecord, type OperationRecord } from "../src/execution/operation-record";
 import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
 import { listSalvageRefCandidates, salvageWorktreeCandidate } from "../src/execution/salvage";
 import { normalizeCandidate, pinReviewCycleCandidate, verifyReviewCycleIdentity } from "../src/execution/wave-commits";
@@ -33,7 +34,7 @@ import {
 } from "../src/review-checkpoint";
 import { ReviewEvidenceCaptureFailure } from "../src/review-evidence";
 import { createState } from "../src/state";
-import { waitFor } from "./helpers/background-controller-fixtures";
+import { controllerInternals, waitFor } from "./helpers/background-controller-fixtures";
 import { holdGit } from "./helpers/held-git";
 import { reportedTeardown } from "./helpers/reported-teardown";
 
@@ -223,13 +224,19 @@ for (const { name, words, divergent = false, index = false } of [
   await closed();
 });
 
-test("#1363 salvage still attributes only the session's commits, and removes its private index", async (t) => {
-  const { capture, worktreeRoot } = await worktree(t, true);
-  const scratch = join(capture.waveRoot, "scratch");
+/** Point temporary folders at an empty one, so a leftover shows. */
+async function privateTemp(t: TestContext, parent: string): Promise<string> {
+  const scratch = join(parent, "scratch");
   await mkdir(scratch);
   const names = ["TMPDIR", "TEMP", "TMP"] as const, saved = names.map((name) => process.env[name]);
   for (const name of names) process.env[name] = scratch;
   t.after(() => names.forEach((name, index) => { if (saved[index] === undefined) delete process.env[name]; else process.env[name] = saved[index]; }));
+  return scratch;
+}
+
+test("#1363 salvage still attributes only the session's commits, and removes its private index", async (t) => {
+  const { capture, worktreeRoot } = await worktree(t, true);
+  const scratch = await privateTemp(t, capture.waveRoot);
   const candidate = await salvageWorktreeCandidate(capture, "task-0", "title", worktreeRoot);
   assert.deepEqual(candidate.attributedPaths.sort(), ["file.txt", "session.txt"]);
   assert.deepEqual(candidate.ambiguousPaths, ["other.txt"], "a commit the source already had is not the worker's");
@@ -251,13 +258,18 @@ for (const { name, words } of [
   await closed();
 });
 
-test("#1363 a stuck merge-file changes nothing in the source and keeps its files", async (t) => {
+async function conflict(t: TestContext) {
   const { root, capture, worktreeRoot } = await worktree(t);
   const candidate = await normalizeCandidate(capture, worktreeRoot, "task-0", "title");
   await pinCommit(capture, candidate.commitSha, { type: "integration" });
   await writeFile(join(root, "file.txt"), "user\n");
   const plan = await planWaveLanding(capture, candidate.commitSha, root);
   assert.deepEqual(plan.conflicts.map(({ path }) => path), ["file.txt"]);
+  return { root, capture, plan };
+}
+
+test("#1363 a stuck merge-file changes nothing in the source and keeps its files", async (t) => {
+  const { root, capture, plan } = await conflict(t);
   let current = "";
   const { later, closed } = holdGit(t, { test: (command) => {
     current = /(\S+\.current) /.exec(command)?.[1] ?? "";
@@ -268,7 +280,62 @@ test("#1363 a stuck merge-file changes nothing in the source and keeps its files
   assert.deepEqual(later, [], NOTHING_LATER);
   assert.equal(await readFile(join(root, "file.txt"), "utf8"), "user\n");
   assert.ok(existsSync(current), "the files Git may still read are kept");
+  assert.equal(dirname(current), /the temporary folder (.+?) was kept/.exec(error.message)?.[1]);
   await closed();
+});
+
+/**
+ * Reach the time limit of the first Git command matching `words` at once. Its
+ * child is killed and closes. Node starts that timer where a mock cannot see
+ * it, so it is found as it is created. A command without the limit is not stopped.
+ */
+function limitGit(t: TestContext, words: RegExp, limitMs: number): () => boolean {
+  let matched = false, reached = false;
+  const prototype = ChildProcess.prototype as unknown as { spawn(options: { args?: string[] }): unknown };
+  const spawn = prototype.spawn;
+  t.mock.method(prototype, "spawn", function (this: ChildProcess, options: { args?: string[] }) {
+    const result = spawn.call(this, options);
+    matched ||= words.test((options.args ?? []).join(" "));
+    return result;
+  });
+  const hook = createHook({ init(_id, type, _trigger, resource) {
+    const timer = resource as NodeJS.Timeout & { _idleTimeout?: number; _onTimeout(): void };
+    if (type !== "Timeout" || !matched || reached || timer._idleTimeout !== limitMs) return;
+    reached = true;
+    queueMicrotask(() => { const run = timer._onTimeout; clearTimeout(timer); run.call(timer); });
+  } }).enable();
+  t.after(() => hook.disable());
+  return () => reached;
+}
+
+for (const { name, words } of [
+  { name: "staging", words: / add -A \.$/ },
+  { name: "reading a file's entry, which would otherwise look deleted,", words: / ls-tree \w+ -- / },
+]) test(`#1363 a salvage that reaches its time limit while ${name} fails and removes its index`, async (t) => {
+  const { capture, worktreeRoot } = await worktree(t, true);
+  const scratch = await privateTemp(t, capture.waveRoot);
+  const reached = limitGit(t, words, 600_000);
+  const error = await failure(salvageWorktreeCandidate(capture, "task-0", "title", worktreeRoot));
+  assert.ok(reached());
+  assert.match(String(error), /^Error: git [\w-]+ timed out after 600 seconds$/);
+  assert.deepEqual(await readdir(scratch), []);
+});
+
+test("#1363 a salvage that cannot check commits against the source in time attributes none of them", async (t) => {
+  const { capture, worktreeRoot } = await worktree(t, true);
+  const reached = limitGit(t, / cat-file --batch-check/, 600_000);
+  const candidate = await salvageWorktreeCandidate(capture, "task-0", "title", worktreeRoot);
+  assert.ok(reached());
+  assert.deepEqual(candidate.attributedPaths, ["file.txt"], "only the edit in the worktree is proven");
+  assert.deepEqual(candidate.ambiguousPaths.sort(), ["other.txt", "session.txt"]);
+});
+
+test("#1363 a conflict merge that reaches its time limit says so and changes nothing", async (t) => {
+  const { root, capture, plan } = await conflict(t);
+  const reached = limitGit(t, /^git merge-file /, 300_000);
+  await assert.rejects(materializeLandingConflicts(capture, plan, "subtask task-0"), /git merge-file timed out after 300 seconds for file\.txt/);
+  assert.ok(reached());
+  assert.equal(await readFile(join(root, "file.txt"), "utf8"), "user\n");
 });
 
 // ── subtasks ─────────────────────────────────────────────────────────────────
@@ -283,6 +350,7 @@ const workerConfig = (script: string, reviewed = false) => normalizeConfig({
       `process.stdin.resume().on('end', () => { console.log(JSON.stringify({ type: 'session', sessionId: 's' })); console.log(JSON.stringify({ type: 'assistant', text: 'Done.' })); ${script} })`] } },
   },
   execution: {
+    retryPolicy: { maxRetries: 0 },
     workerResources: { default: { selection: { source: "external", id: "worker" }, maxConcurrent: 1 } },
     routes: { execute: [{ resourceId: "default" }], research: [] },
   },
@@ -296,6 +364,8 @@ for (const { name, words, held = 1, reviewed = false, exitCode = 0, unavailable 
   { name: "checking the reviewed alias", words: /^git rev-parse --verify \S*\/review-candidates\//, held: 3, reviewed: true },
   { name: "checking the passed alias", words: /^git rev-parse --verify \S*\/review-candidates\//, held: 4, reviewed: true },
   { name: "checking a candidate it could not have reviewed", words: /^git rev-parse --verify \S*\/candidate-snapshots\//, reviewed: true, unavailable: true },
+  { name: "pinning a commit without review", words: /^git update-ref \S*\/workers?\// },
+  { name: "pinning the reviewed alias", words: /^git update-ref \S*\/review-candidates\//, reviewed: true },
   { name: "restoring the reviewed commit", words: /^git reset --hard /, held: 3, reviewed: true },
 ]) test(`#1363 a wave keeps the worktree of a task whose Git child gets stuck while ${name}`, async (t) => {
   const { base, root } = await repository(t);
@@ -356,10 +426,11 @@ test("#1363 an inspection says that its checkpoint check left a child", async (t
   await closed();
 });
 
-test("#1363 a restore notice names no next step beside a stuck checkpoint check", async (t) => {
+test("#1363 finding the next step after a restart passes on a stuck checkpoint check", async (t) => {
   const { bundle } = await failedTask(t);
   const { later, closed } = holdGit(t, /^git cat-file -t /);
-  assert.equal(await restoreRecoveryRoute(bundle), undefined);
+  const error = await failure(restoreRecoveryRoute(bundle));
+  assert.ok(isCleanupUnconfirmed(error), String(error));
   assert.deepEqual(later, [], NOTHING_LATER);
   await closed();
 });
@@ -381,19 +452,96 @@ for (const { name, words } of [
   await closed();
 });
 
-test("#1363 a force-merge does not salvage beside a stuck checkpoint check, and can be asked for again", async (t) => {
-  const { root } = await repository(t);
-  const controller = new BackgroundExecutionController({ pi: {}, config: workerConfig(`${ADDS} process.exitCode = 1;`), state: createState(), cwd: () => root });
-  t.after(async () => {
-    await controller.shutdown().catch(() => undefined);
-    await controller.detach().catch(() => undefined);
-  });
-  const { runtimes } = controller as unknown as { runtimes: Map<string, unknown> };
-  const group = await controller.start(TASKS);
-  const taskId = group.tasks[0]!.taskId;
-  await waitFor(() => !runtimes.has(taskId));
-  const merge = (instructionId: string) => controller.forceMerge({ executionId: group.executionId, taskId, instructionId, mergeAnyhow: false, actor: "user" });
-  const { later, closed } = holdGit(t, /^git cat-file -t /);
+/** A controller whose task failed after its edit. Each worker turn adds a line to `turns`. */
+async function pausedTask(t: TestContext) {
+  const { base, root } = await repository(t);
+  const turns = join(base, "turns");
+  const config = workerConfig(`${ADDS} require('fs').appendFileSync(${JSON.stringify(turns)}, 'turn\\n'); process.exitCode = 1;`);
+  const messages: string[] = [];
+  const make = () => {
+    const made = new BackgroundExecutionController({ pi: {}, config, state: createState(), cwd: () => root, notify: (message) => { messages.push(message); } });
+    t.after(async () => {
+      await made.shutdown().catch(() => undefined);
+      await made.detach().catch(() => undefined);
+    });
+    return made;
+  };
+  const controller = make();
+  const { executionId, tasks } = await controller.start(TASKS);
+  const taskId = tasks[0]!.taskId;
+  const taskOf = (owner: BackgroundExecutionController) => controllerInternals(owner).groups.get(executionId)!.tasks.find((task) => task.taskId === taskId)!;
+  const idle = () => !(controller as unknown as { runtimes: Map<string, unknown> }).runtimes.has(taskId);
+  await waitFor(idle);
+  const turnCount = () => readFileSync(turns, "utf8").split("\n").length - 1;
+  return { root, config, controller, make, messages, executionId, taskId, taskOf, idle, turnCount };
+}
+
+test("#1363 an interrupt does not merge a continuation whose last checkpoint check got stuck", async (t) => {
+  const { root, controller, executionId, taskId, taskOf, idle, turnCount } = await pausedTask(t);
+  const before = turnCount();
+  let interrupted: Promise<unknown> | undefined;
+  // The check after the worker's turns is the last Git command of the continuation.
+  const { later, closed } = holdGit(t, { test: (command) => {
+    if (!/^git cat-file -t /.test(command) || turnCount() === before) return false;
+    interrupted = controller.interrupt({ executionId, taskId, mode: "interrupt_with_merge", instructionId: "stop", actor: "user" }).catch((error: unknown) => error);
+    return true;
+  } });
+  await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user" });
+  await waitFor(idle);
+  assert.ok(interrupted, "the last check was reached");
+  await interrupted;
+  const command = taskOf(controller).commands.find(({ instructionId }) => instructionId === "stop");
+  assert.equal(command?.status, "failed", JSON.stringify(command));
+  assert.match(command?.error ?? "", /Writer quiescence was not verified: .*cleanup_unconfirmed/);
+  assert.equal(existsSync(join(root, "added.txt")), false, "nothing was merged");
+  assert.deepEqual(later, [], NOTHING_LATER);
+  await closed();
+});
+
+test("#1363 a queued continuation starts no checkpoint check of its own before the worker's", async (t) => {
+  const { controller, executionId, taskId, taskOf, idle, turnCount } = await pausedTask(t);
+  const before = turnCount();
+  delete taskOf(controller).executorEntryId; // as after an adoption
+  const { later, closed } = holdGit(t, { test: (command) => taskOf(controller).state !== "paused_recoverable" && /^git cat-file -t /.test(command) });
+  const settled = (id: string) => () => idle() && taskOf(controller).commands.some(({ instructionId, status }) => instructionId === id && status !== "queued" && status !== "delivered");
+  await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user" });
+  await waitFor(settled("next"));
+  assert.match(taskOf(controller).error ?? "", /cleanup_unconfirmed/, "the stuck check is reported");
+  assert.equal(turnCount(), before, "the worker did not start");
+  assert.deepEqual(later, [], NOTHING_LATER);
+  await closed();
+  await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "after", actor: "user" });
+  await waitFor(settled("after"));
+  assert.ok(turnCount() > before, "the task can still be continued");
+});
+
+test("#1363 a restart that cannot verify an in-place continuation runs no more Git to suggest a next step", async (t) => {
+  const { config, controller, make, messages, executionId, taskId, taskOf } = await pausedTask(t);
+  await createWorkerWorktree(await readWaveCaptureRecord(taskOf(controller).waveRoot!), taskId); // the failed wave removed its clean worktree
+  // Only a task without a checkpoint is continued in place.
+  const task = taskOf(controller);
+  const record = await readOperationRecord(join(task.waveRoot!, "artifacts", taskId, "operation.json"));
+  delete record.checkpoint;
+  await writeOperationRecord(record);
+  task.bundle = createReattachmentBundle(record, task.waveRoot!);
+  config.execution!.maxWorkers = 0; // keeps the continuation queued
+  await controller.continueTask({ executionId, taskId, instructions: "again", instructionId: "next", actor: "user", inPlace: true });
+  const associations = controller.associations();
+  await controller.shutdown();
+  const restored = make();
+  const { later, closed } = holdGit(t, /^git symbolic-ref -q HEAD$/);
+  await restored.restore(associations);
+  assert.equal(taskOf(restored).state, "paused_recoverable");
+  assert.ok(messages.some((message) => /was not resumed after restart \(.*cleanup_unconfirmed/.test(message)), messages.join("\n"));
+  assert.deepEqual(later, [], NOTHING_LATER);
+  await closed();
+});
+
+for (const held of [1, 2]) test(`#1363 a force-merge does not salvage beside a stuck checkpoint check (${held}), and can be asked for again`, async (t) => {
+  const { root, controller, executionId, taskId } = await pausedTask(t);
+  const merge = (instructionId: string) => controller.forceMerge({ executionId, taskId, instructionId, mergeAnyhow: false, actor: "user" });
+  let checks = 0;
+  const { later, closed } = holdGit(t, { test: (command) => /^git cat-file -t /.test(command) && (checks += 1) === held });
   const error = await failure(merge("first"));
   assert.ok(isCleanupUnconfirmed(error), String(error));
   assert.deepEqual(later, [], NOTHING_LATER);

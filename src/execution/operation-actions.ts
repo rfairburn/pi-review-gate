@@ -864,9 +864,13 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     });
   }
   await releaseContinuationOwner().catch(error => saveFailure("wave owner release", error));
+  const inspection = await inspectOperation(createReattachmentBundle(record, waveRoot), worktreeWarning);
+  const { cleanupUnconfirmed, error: checkError } = inspection.checkpointVerification;
+  // The work has landed, so a child left by this last check is only a warning.
+  if (cleanupUnconfirmed && !worktreeWarning) landingWarnings.push(`Checking the landed checkpoint: ${checkError}`);
   return {
     ...(landingWarnings.length ? { landingWarnings } : {}),
-    inspection: await inspectOperation(createReattachmentBundle(record, waveRoot), worktreeWarning),
+    inspection,
     lifecycle,
     integration,
     landing,
@@ -1355,7 +1359,8 @@ export type RestoreRecoveryRoute =
 
 /**
  * Read-only: apply the recovery commands' own checks, so a restore notice names
- * a step that works. Undefined when none is known to.
+ * a step that works. Undefined when none is known to. A Git child that may
+ * still be live is thrown.
  */
 export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<RestoreRecoveryRoute | undefined> {
   try {
@@ -1393,8 +1398,8 @@ export async function restoreRecoveryRoute(bundle: ReattachmentBundle): Promise<
     const capture = await readWaveCaptureRecord(inspection.bundle.waveRoot);
     return await verifyInPlaceContinuation({ waveRoot: inspection.bundle.waveRoot, record, capture, manifest: inspection.manifest })
       .then(() => "in_place" as const, unlessUnconfirmed("salvage" as const));
-  } catch {
-    return undefined;
+  } catch (error) {
+    return unlessUnconfirmed(undefined)(error);
   }
 }
 

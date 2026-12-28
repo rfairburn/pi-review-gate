@@ -4669,6 +4669,11 @@
         "discoverWaveSource \u2014 committed repo"
       ]
     },
+    "tests/wave-semantics.test.ts": {
+      "triage": "a",
+      "reason": "The parent checkpoint ledger matches landed paths to real workspace snapshots by native absolute path, then compares the advanced baseline with the live files. The whole file runs, including wave integration conflicts and an aborted landing (#1410).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/wave-source-identity.test.ts": {
       "triage": "a",
       "reason": "Simulates only the root's native Windows stats; capture, Git, file writes and HMAC stay real (header). Real NTFS identity when run natively. Keep in L+S.",

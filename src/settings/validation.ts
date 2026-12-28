@@ -5,9 +5,6 @@
  * scheduled-task reviewer overrides resolve reviewers by one shared
  * contract.
  */
-import { constants } from "node:fs";
-import { access } from "node:fs/promises";
-import { delimiter, isAbsolute, join } from "node:path";
 import { resolveApplicationCommand } from "../application-command";
 import {
   MAX_EXECUTION_WORKERS,
@@ -23,6 +20,7 @@ import {
   type WorkerResourceCatalog,
   type WorkerRouteEntry,
 } from "../config";
+import { DEFAULT_PI_COMMAND, resolvePiChildSpawn } from "../pi-invocation";
 import type { ScopedModelChoice } from "./models";
 import { reviewerKey } from "./review";
 import type { ToolProtectionConfig } from "../tool-protection/config";
@@ -108,8 +106,16 @@ function warnMissingApplication(agent: ExternalAgentConfig, policy: SettingsVali
   return true;
 }
 
-async function applicationRoleAvailable(agent: ExternalAgentConfig, role: "execution" | "review"): Promise<boolean> {
-  return applicationCommandAvailable(agent.command!, { ...process.env, ...agent.env, ...agent[role]?.env });
+/**
+ * Whether one role of an external agent has a command its launch could start,
+ * searched in the environment that role's child receives (this process, then
+ * the agent, then the role).
+ */
+async function agentRoleAvailable(agent: ExternalAgentConfig, role: "execution" | "review"): Promise<boolean> {
+  const environment = { ...process.env, ...agent.env, ...agent[role]?.env };
+  return agent.adapter === "codex-cli" || agent.adapter === "claude-cli"
+    ? applicationCommandAvailable(agent.command!, environment)
+    : directCommandAvailable(agent.command!, environment);
 }
 
 /** Warn for configured application CLIs even when not selected for a role. */
@@ -117,7 +123,7 @@ export async function collectExternalAgentAvailabilityWarnings(config: ReviewGat
   for (const agent of externalAgentCatalog(config)) {
     if (agent.adapter !== "codex-cli" && agent.adapter !== "claude-cli") continue;
     for (const role of ["execution", "review"] as const) {
-      if (agent[role] && !await applicationRoleAvailable(agent, role)) {
+      if (agent[role] && !await agentRoleAvailable(agent, role)) {
         warnMissingApplication(agent, policy);
         break;
       }
@@ -173,14 +179,12 @@ export async function validateSelection(
       if (selection.thinkingLevel && !choice.supportedThinkingLevels.includes(selection.thinkingLevel)) {
         return `Pi executor reasoning is unsupported for ${selection.model}: ${selection.thinkingLevel}`;
       }
-      if (config.enabled && !await commandAvailable("pi")) return "Executor executable is unavailable: pi";
+      if (config.enabled && !await piCommandAvailable()) return "Executor executable is unavailable: pi";
       continue;
     }
     const agent = resolvedExternalAgent(config, selection.id);
     if (!agent || !externalAgentSupportsExecution(agent)) return `External executor is unavailable: ${selection.id}`;
-    const available = policy.allowMissingApplicationCli && (agent.adapter === "codex-cli" || agent.adapter === "claude-cli")
-      ? await applicationRoleAvailable(agent, "execution") : await commandAvailable(agent.command!);
-    if (!available && !warnMissingApplication(agent, policy)) return `Executor executable is unavailable: ${agent.command}`;
+    if (!await agentRoleAvailable(agent, "execution") && !warnMissingApplication(agent, policy)) return `Executor executable is unavailable: ${agent.command}`;
   }
   for (const reviewer of reviewers) {
     if (reviewer.source === "pi") {
@@ -189,15 +193,13 @@ export async function validateSelection(
       if (reviewer.thinkingLevel && !choice.supportedThinkingLevels.includes(reviewer.thinkingLevel)) {
         return `Pi reviewer reasoning is unsupported for ${reviewer.model}: ${reviewer.thinkingLevel}`;
       }
-      if (config.enabled && !await commandAvailable("pi")) return "Reviewer executable is unavailable: pi";
+      if (config.enabled && !await piCommandAvailable()) return "Reviewer executable is unavailable: pi";
       continue;
     }
     const agent = resolvedExternalAgent(config, reviewer.id);
     if (!agent || !externalAgentSupportsReview(agent)) return `External reviewer is unavailable: ${reviewer.id}`;
-    if (config.enabled) {
-      const available = policy.allowMissingApplicationCli && (agent.adapter === "codex-cli" || agent.adapter === "claude-cli")
-        ? await applicationRoleAvailable(agent, "review") : await commandAvailable(agent.command!);
-      if (!available && !warnMissingApplication(agent, policy)) return `Reviewer executable is unavailable: ${agent.command} (${agent.id})`;
+    if (config.enabled && !await agentRoleAvailable(agent, "review") && !warnMissingApplication(agent, policy)) {
+      return `Reviewer executable is unavailable: ${agent.command} (${agent.id})`;
     }
   }
   return undefined;
@@ -218,14 +220,37 @@ export async function applicationCommandAvailable(
   return (await resolveApplicationCommand(command, environment, platform)) !== undefined;
 }
 
-async function commandAvailable(command: string): Promise<boolean> {
-  if (isAbsolute(command) || command.includes("/")) {
-    return access(command, constants.X_OK).then(() => true, () => false);
-  }
-  for (const path of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
-    if (await access(join(path, command), constants.X_OK).then(() => true, () => false)) return true;
+/**
+ * Availability of a `generic-cli` or `run-as-binary` command, which is spawned
+ * directly with no shell and no launch preparation. On Windows that spawn
+ * ignores `PATHEXT`: Node refuses a `.cmd` or `.bat` file, and the lookup tries
+ * a name with an extension as written, then any name with `.com` and `.exe`
+ * appended. Each spelling goes through the shared resolver.
+ */
+export async function directCommandAvailable(
+  command: string,
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  if (platform !== "win32") return applicationCommandAvailable(command, environment, platform);
+  // Trailing dots and spaces are ignored by Windows, and by Node's own refusal.
+  if (/\.(?:cmd|bat)[\s.]*$/iu.test(command)) return false;
+  const hasExtension = /\.[^\\/:]+$/u.test(command);
+  for (const spelling of [...(hasExtension ? [command] : []), `${command}.com`, `${command}.exe`]) {
+    if (await applicationCommandAvailable(spelling, environment, platform)) return true;
   }
   return false;
+}
+
+/**
+ * Availability of the default Pi CLI in this process's environment, which Pi
+ * children inherit. Windows asks the launch resolver itself, so `pi.exe` and
+ * the `pi.cmd` shim count exactly when a launch would accept them.
+ */
+async function piCommandAvailable(): Promise<boolean> {
+  return process.platform === "win32"
+    ? resolvePiChildSpawn(DEFAULT_PI_COMMAND, []).ok
+    : applicationCommandAvailable(DEFAULT_PI_COMMAND);
 }
 
 function duplicate(values: string[]): string | undefined {

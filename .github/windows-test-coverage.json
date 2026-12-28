@@ -4275,8 +4275,14 @@
       ]
     },
     "tests/settings-cli-availability.test.ts": {
-      "triage": "b",
-      "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
+      "triage": "a",
+      "reason": "Settings Save command checks use the host's real files, PATH and platform; one case compares them with real direct spawns of a native program, batch files and directories, and one with the Pi launch shims.",
+      "nativeCases": [
+        "#1428 Save resolves direct commands on the agent and role PATH and rejects directories",
+        "#1428 Save agrees with a real direct spawn about which commands start",
+        "#1428 Save accepts only a Pi file the Pi launch would start"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/settings-config-write-publication.test.ts": {
       "triage": "a",

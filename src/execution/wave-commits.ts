@@ -5,8 +5,8 @@ import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { WaveCaptureResult } from "./wave-repository";
-import { boundKilledChild, settleReadOnlyChild } from "../capture";
-import { isCleanupUnconfirmed, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed } from "../checkpoint/errors";
+import { boundKilledChild, settleReadOnlyChild, settleWritingChild } from "../capture";
+import { isCleanupUnconfirmed, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed, trackKilledChild, unlessUnconfirmed } from "../checkpoint/errors";
 import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
@@ -93,7 +93,7 @@ const zeroShaCache = new Map<string, string>();
 async function zeroShaFor(repoPath: string): Promise<string> {
   const cached = zeroShaCache.get(repoPath);
   if (cached) return cached;
-  const format = await gitOut(["rev-parse", "--show-object-format"], repoPath).catch(() => "sha1");
+  const format = await gitOut(["rev-parse", "--show-object-format"], repoPath).catch(unlessUnconfirmed("sha1"));
   const zero = format.trim() === "sha256" ? SHA256_ZERO_SHA : SHA1_ZERO_SHA;
   zeroShaCache.set(repoPath, zero);
   return zero;
@@ -307,6 +307,7 @@ export async function verifyCandidateCommitIdentity(
   try {
     proof = await readCommitIdentityProof(repoPath, expectation.commitSha);
   } catch (error) {
+    if (isCleanupUnconfirmed(error)) throw error;
     throw new Error(
       `Candidate commit ${expectation.commitSha} could not be read to prove its identity: ` +
         `${error instanceof Error ? error.message : String(error)}`,
@@ -416,7 +417,7 @@ async function ensureImmutableRef(
   newSha: string,
   adopt?: (existingSha: string) => Promise<void> | void,
 ): Promise<string> {
-  const existing = await gitOut(["rev-parse", "--verify", ref], repoPath).catch(() => "");
+  const existing = await gitOut(["rev-parse", "--verify", ref], repoPath).catch(unlessUnconfirmed(""));
   if (existing !== "") {
     if (adopt) await adopt(existing);
     return existing;
@@ -425,7 +426,8 @@ async function ensureImmutableRef(
     await gitCmd(["update-ref", ref, newSha, await zeroShaFor(repoPath)], repoPath);
     return newSha;
   } catch (error) {
-    const raced = await gitOut(["rev-parse", "--verify", ref], repoPath).catch(() => "");
+    if (isCleanupUnconfirmed(error)) throw error;
+    const raced = await gitOut(["rev-parse", "--verify", ref], repoPath).catch(unlessUnconfirmed(""));
     if (raced === "") {
       throw error;
     }
@@ -465,7 +467,7 @@ async function assertUnderWaveRoot(path: string, waveRoot: string): Promise<void
 // ── git helpers ──────────────────────────────────────────────────────────────
 
 async function gitCmd(args: string[], cwd: string, envOverrides: Record<string, string> = {}): Promise<void> {
-  await execFileAsync(
+  await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -473,11 +475,12 @@ async function gitCmd(args: string[], cwd: string, envOverrides: Record<string, 
       env: { ...process.env, ...GIT_ENV, ...envOverrides },
       timeout: 30_000,
     },
-  );
+  ));
 }
 
 async function gitOut(args: string[], cwd: string, envOverrides: Record<string, string> = {}): Promise<string> {
-  const { stdout } = await execFileAsync(
+  // Some callers write, such as `write-tree`.
+  const { stdout } = await settleWritingChild(execFileAsync(
     "git",
     args,
     {
@@ -485,7 +488,7 @@ async function gitOut(args: string[], cwd: string, envOverrides: Record<string, 
       env: { ...process.env, ...GIT_ENV, ...envOverrides },
       timeout: 30_000,
     },
-  );
+  ));
   return stdout.trim();
 }
 
@@ -571,7 +574,7 @@ export async function verifyReviewCycleIdentity(
   aliasRef: string,
   candidate: { commitSha: string; treeSha: string },
 ): Promise<void> {
-  const pinned = await gitOut(["rev-parse", "--verify", aliasRef], capture.repositoryPath).catch(() => "");
+  const pinned = await gitOut(["rev-parse", "--verify", aliasRef], capture.repositoryPath).catch(unlessUnconfirmed(""));
   if (pinned !== candidate.commitSha) {
     throw new Error(
       `Review cycle alias ${aliasRef} points to ${pinned || "nothing"}; ` +
@@ -655,7 +658,7 @@ export async function normalizeCandidate(
   }
 
   // Verify HEAD is detached (worker worktrees must be detached).
-  const headRef = facts ? "" : await gitOut(["symbolic-ref", "--short", "HEAD"], worktreeRoot).catch(() => "");
+  const headRef = facts ? "" : await gitOut(["symbolic-ref", "--short", "HEAD"], worktreeRoot).catch(unlessUnconfirmed(""));
   if (headRef !== "") {
     throw new Error(
       `Worktree at "${worktreeRoot}" is not on a detached HEAD (on branch "${headRef}").`,
@@ -685,6 +688,7 @@ export async function normalizeCandidate(
         );
       }
     } catch (err) {
+      if (isCleanupUnconfirmed(err)) throw err;
       // merge-base failed (unrelated histories) — refuse.
       if (err instanceof Error && err.message.includes("merge-base")) {
         throw err;
@@ -794,7 +798,7 @@ async function adoptPriorCandidate(
 ): Promise<string | undefined> {
   if (!priorCandidate) return undefined;
   if (priorCandidate.ref) {
-    const pinned = await gitOut(["rev-parse", "--verify", priorCandidate.ref], repoPath).catch(() => "");
+    const pinned = await gitOut(["rev-parse", "--verify", priorCandidate.ref], repoPath).catch(unlessUnconfirmed(""));
     if (pinned !== priorCandidate.commitSha) {
       throw new Error(
         `Prior candidate ref ${priorCandidate.ref} points to ${pinned || "nothing"}, ` +
@@ -1157,7 +1161,8 @@ export async function collectGitDiffBounded(
     let settled = false;
     let bound: NodeJS.Timeout | undefined;
     const kill = () => {
-      bound ??= setTimeout(() => fail(killedChildUnconfirmed("close")), KILLED_CHILD_SETTLE_MS);
+      trackKilledChild(child);
+      bound ??= setTimeout(() => fail(killedChildUnconfirmed("close", child)), KILLED_CHILD_SETTLE_MS);
       child.kill("SIGKILL");
     };
     // Not spawn's own `timeout`: its kill is unobservable, so it has no bound.
@@ -1194,7 +1199,7 @@ export async function collectGitDiffBounded(
       // An error event from a started child (a failed kill) proves no exit.
       const unproven = bound !== undefined && child.pid !== undefined
         && child.exitCode === null && child.signalCode === null;
-      fail(unproven ? killedChildUnconfirmed("close") : error);
+      fail(unproven ? killedChildUnconfirmed("close", child) : error);
     });
     // Settle on "close", not "exit": "exit" can fire before the stdio streams
     // are fully drained, which under load loses the tail of a large diff and

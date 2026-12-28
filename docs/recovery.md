@@ -397,8 +397,11 @@ See the shipped orchestrator skill's recovery runbook
 ## What shutdown preserves and removes
 
 The page cache is force-removed on session/application shutdown. Shutdown also removes
-settled subtask wave roots, completed execution manifests, and review bundles. Only
-genuinely unlanded recovery checkpoints are preserved for exact-session restart. Clean
+settled subtask wave roots, completed execution manifests, and review bundles. A
+settled wave root stays if a Git process may still be using it, and a message names
+it. All of them stay if a Git process that the application had to stop is still
+running. Only genuinely unlanded recovery checkpoints are preserved for exact-session
+restart. Clean
 worktrees are removed after completion; dirty or conflicted worktrees are preserved for
 diagnosis ([Delegated execution](delegated-execution.md#landing-and-source-preservation)).
 
@@ -411,12 +414,35 @@ continuation is refused. The message names the folder and a marker file,
 `worktree-git-running.txt`, in the task's artifact directory. Once no Git process
 uses the folder, delete that file and continue again.
 
-A subtask also waits up to 60 seconds for a Git process it had to stop while
-creating a commit or converting line endings for a landing. If that process may
-still be running, the subtask fails with `cleanup_unconfirmed` and nothing is
-retried. A worktree that Git may still be using is kept. So is the temporary
-line-ending folder, if one was created, and the message names it; delete it once
-no Git process uses it.
+Subtasks and review checkpoints also wait up to 60 seconds for any Git process
+they had to stop, for example because it ran too long. If that process may still
+be running, the step fails with `cleanup_unconfirmed` and nothing is retried. A
+worktree that Git may still be using is kept, and while such a process runs, so are
+the worktrees of other subtasks that finish. So is a temporary folder it may
+still be using, and the message names it; delete it once no Git process uses it.
+These folders hold line-ending conversions, conflict merges, comparisons, salvage
+indexes (`pi-review-salvage-*`), index checks (`pi-review-gate-index-*`) and ignore
+matching (`pi-review-gate-ignore-*`). Index files in a review checkpoint's own folder
+are kept there without being named.
+
+Five cases differ:
+
+- `SubtasksInspect` still answers. Its note on changed files says that a Git
+  process may still be running, instead of listing the edits in the worktree.
+- If a subtask's changes have already landed when its last checks or the removal
+  of its worktree get stuck, it stays landed and shows a warning. Closing the
+  session then keeps the subtask's folder and names it.
+- If you steer a subtask while its review is running, the subtask continues with
+  your instruction. It shows a `cleanup_unconfirmed` warning.
+- Listing the files of a folder that is not a Git repository gives up as soon as
+  its time limit ends, and removes its temporary folder. That folder holds only an
+  empty repository, so nothing is lost.
+- One check that Git is really gone, made just before a review commits its
+  result, cannot stop waiting. It kills Git after 10 seconds, but the application
+  is blocked until Git exits.
+
+A salvage stops each of its Git commands after 10 minutes, and a conflict merge
+stops after 5 minutes.
 
 After any `cleanup_unconfirmed` result, the locks the subtask held are still
 released, and other subtasks can start. That result alone does not stop the

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { boundKilledChild, settleReadOnlyChild, settleWritingChild } from "../capture";
-import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { isCleanupUnconfirmed, killedChildrenClosed, trackKilledChild } from "../checkpoint/errors";
 import { coreFilemodeOverrideFor } from "../git-checkpoint";
 import { readCheckoutEolConfig, type CheckoutEolConfig } from "./checkout-eol-config";
 import { atomicWrite } from "./durable-write";
@@ -587,6 +587,7 @@ function runOwnedGitChild(
     };
 
     const kill = (): void => {
+      trackKilledChild(child);
       try { child.kill("SIGKILL"); } catch { /* already dead */ }
     };
 
@@ -607,6 +608,7 @@ function runOwnedGitChild(
     const reportUnconfirmedClose = (): void => {
       if (settled) return;
       kill();
+      trackKilledChild(child, true);
       finish(enumeratorCloseUnconfirmedError(argv, options.timeoutMs, aborted ? "cancellation" : "timeout"));
     };
     const deadline = setTimeout(reportUnconfirmedClose, options.timeoutMs);
@@ -783,7 +785,9 @@ async function enumerateNonGitPaths(
     // so a remaining refusal is either the OS still releasing the killed
     // child's handle or a real problem, and both are disclosed rather than
     // hidden. A cleanup failure can never replace the result or error the
-    // caller is already receiving.
+    // caller is already receiving. Unlike the folders of #1363, this one is
+    // removed even then (#815): it holds only an empty repository that the
+    // child reads, so nothing is lost if a stuck one still has it open.
     await removeOwnedTempDir(tmpDir);
   }
 }
@@ -1276,6 +1280,8 @@ export async function pruneCompletedWaveRoots(
     throw new Error("ttlMs must be a non-negative safe integer");
   }
   const removed: string[] = [];
+  // A killed Git child may still be using one of them. The next capture tries again.
+  if (!(await killedChildrenClosed(0))) return removed;
   const entries = await fs.readdir(artifactParent, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     throwIfAborted(signal);

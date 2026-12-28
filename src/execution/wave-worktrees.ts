@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { settleWritingChild } from "../capture";
-import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { isCleanupUnconfirmed, killedChildrenClosed } from "../checkpoint/errors";
 import { worktreeGitMarkerPath, worktreeRemovalPath } from "./operation-record";
 import { WaveCaptureResult } from "./wave-repository";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
@@ -561,9 +561,12 @@ export async function removeWorktree(
 
 /**
  * #1349: remove a task's worktree so that a removal that stops partway is never
- * mistaken for a retained worktree.
+ * mistaken for a retained worktree. It is kept while any killed Git child may
+ * still run: not every one is recorded on the task whose worktree it uses. That
+ * is no failure of this task, and closing the session settles its folder.
  */
 export async function removeTaskWorktree(task: { worktreeRoot: string; artifactDir: string }, repoPath: string): Promise<void> {
+  if (!(await killedChildrenClosed())) return;
   const { worktreeRoot } = task;
   const removal = worktreeRemovalPath(task);
   const gitMarker = worktreeGitMarkerPath(task);

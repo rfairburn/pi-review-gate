@@ -5,6 +5,8 @@ import { atomicWrite } from "./durable-write";
 import { createExecutorAdapter } from "./adapters/factory";
 import type { WorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import { recordObservedToolEventEvidence, recordToolEventObservability, recordToolScopeGap, type EvidenceState } from "../evidence";
+import { settleReadOnlyChild } from "../capture";
+import { isCleanupUnconfirmed, unlessUnconfirmed } from "../checkpoint/errors";
 import { normalizeCandidate, researchWorkspaceChanges, type CandidateCommit } from "./wave-commits";
 import type { WorkerWorktree } from "./wave-worktrees";
 import type { WaveCaptureResult } from "./wave-repository";
@@ -513,11 +515,11 @@ export async function assertWorktreeBelongsToRepo(worktreeRoot: string, capture:
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const execFileAsync = promisify(execFile);
-  const gitOut = async (args: string[]) => (await execFileAsync("git", args, {
+  const gitOut = async (args: string[]) => (await settleReadOnlyChild(execFileAsync("git", args, {
     cwd: worktreeRoot,
     env: { ...process.env, ...GIT_ENV },
     timeout: 30_000,
-  })).stdout.trim();
+  }))).stdout.trim();
 
   const facts = await readDetachedWorktreeFacts(gitOut);
 
@@ -528,7 +530,7 @@ export async function assertWorktreeBelongsToRepo(worktreeRoot: string, capture:
   }
 
   // Verify HEAD is detached.
-  const headRef = facts ? "" : await gitOut(["symbolic-ref", "--short", "HEAD"]).catch(() => "");
+  const headRef = facts ? "" : await gitOut(["symbolic-ref", "--short", "HEAD"]).catch(unlessUnconfirmed(""));
   if (headRef !== "") {
     throw new Error(`Worker must use detached HEAD (on branch "${headRef}").`);
   }
@@ -1163,7 +1165,7 @@ export async function runWaveWorker(input: WaveWorkerInput): Promise<WaveWorkerR
     };
   }
 
-  operation.checkpoint = await checkpointCandidate(capture, taskId, candidate);
+  operation.checkpoint = await checkpointTurn(operation, capture, taskId, candidate);
   operation.session = turn.session;
   operation.state = "completed";
   await writeOperationRecord(operation);
@@ -1571,15 +1573,16 @@ export async function resumeWaveWorker(input: WaveWorkerContinuationInput): Prom
     };
   }
 
-  operation.checkpoint = await checkpointCandidate(capture, taskId, candidate);
+  operation.checkpoint = await checkpointTurn(operation, capture, taskId, candidate);
   operation.session = turnResult.session;
   operation.state = "completed";
   if (inPlace) {
     // #179: the retained worktree now has a verified checkpoint; the earlier
-    // checkpoint staging/verification incidents are resolved by it.
+    // checkpoint staging/verification incidents are resolved by it. It does
+    // not prove that an earlier Git child exited.
     const resolvedAt = new Date().toISOString();
     for (const incident of operation.incidents) {
-      if (incident.terminalCode === "recovery_state_corrupt_or_unverifiable" && !incident.resolvedAt) {
+      if (incident.terminalCode === "recovery_state_corrupt_or_unverifiable" && !incident.resolvedAt && !incident.cleanupUnconfirmed) {
         incident.resolvedAt = resolvedAt;
         incident.resolution = "in_place_continuation_checkpoint_verified";
       }
@@ -1642,6 +1645,31 @@ export async function resumeWaveWorker(input: WaveWorkerContinuationInput): Prom
   return result;
 }
 
+/** Checkpoint a finished turn. A Git child that may still be live is recorded before the failure goes on. */
+async function checkpointTurn(
+  operation: OperationRecord,
+  capture: WaveCaptureResult,
+  taskId: string,
+  candidate: CandidateCommit,
+): Promise<RecoveryCheckpoint> {
+  try {
+    return await checkpointCandidate(capture, taskId, candidate);
+  } catch (error) {
+    if (!isCleanupUnconfirmed(error)) throw error;
+    operation.incidents.push(markUnconfirmedCleanup(createIncident({
+      attempt: operation.attempts.length,
+      generation: operation.generation,
+      cause: "workspace_error",
+      stage: "checkpointing",
+      message: error.message,
+      retryable: false,
+    }), error));
+    // A failed save must not replace the only report of a possibly live child.
+    await writeOperationRecord(operation).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function checkpointCandidate(
   capture: WaveCaptureResult,
   taskId: string,
@@ -1649,10 +1677,10 @@ async function checkpointCandidate(
 ): Promise<RecoveryCheckpoint> {
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
-  const output = await promisify(execFile)("git", ["diff", "--name-only", "-z", capture.baseCommit, candidate.commitSha], {
+  const output = await settleReadOnlyChild(promisify(execFile)("git", ["diff", "--name-only", "-z", capture.baseCommit, candidate.commitSha], {
     cwd: capture.repositoryPath,
     timeout: 30_000,
-  });
+  }));
   return {
     checkpointId: `${capture.waveId}/${taskId}:${candidate.commitSha.slice(0, 12)}`,
     commitSha: candidate.commitSha,

@@ -44,6 +44,7 @@ import {
   ownedTaskArchiveIsPositivelyAbsent,
   readOwnedTaskArchive,
   removeOwnedExecutionRoot,
+  ownedWaveRoot,
   removeOwnedWaveRoot,
   serializeGroupSnapshot,
   writeGroupSnapshot,
@@ -62,7 +63,7 @@ import {
 import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import { inPlaceWorkerCanResume } from "./inplace/coordinator";
-import { inspectOperation, readOperationTask, readVerifiedAcceptedResult, resolveLandingBase, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
+import { inspectOperation, inspectOperationForGit, readOperationTask, readVerifiedAcceptedResult, resolveLandingBase, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
 import { createReattachmentBundle, operationOwnershipStatus, operationRecordPath, readOperationRecord } from "./operation-record";
 import { resolveArtifactRoot } from "./evidence/sources";
@@ -87,6 +88,7 @@ import {
   isInPlaceKind,
   MAX_ACTIVITY,
   newTask,
+  mayHoldLiveGit,
   salvageEvidenceRequiresRetention,
   taskTiming,
   workerRouteKeyForKind,
@@ -149,7 +151,7 @@ import {
 } from "./subtask-notifications";
 import { notifyDispatchCards } from "./dispatch-cards";
 import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
-import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { GitCheckpointError, isCleanupUnconfirmed, killedChildrenClosed } from "../checkpoint/errors";
 import { isWaveChildCloseUnconfirmedError, readWaveCaptureRecord, waveCaptureEntryRejectionOf } from "./wave-repository";
 import { MAX_CLEANUP_REFUSALS } from "./native-session-refs";
 import { executeWaveLanding, planWaveLanding } from "./wave-landing";
@@ -2763,6 +2765,7 @@ export class BackgroundExecutionController {
               || task.pendingContinuation !== undefined
               || recheckRecovery
               || (group.kind === "research" && task.researchResult?.bundle !== undefined));
+          let liveGit = false;
           if (needsWaveRecovery) {
             try {
               if (group.kind === "execute") {
@@ -2808,6 +2811,7 @@ export class BackgroundExecutionController {
               // keeps them required — and the session gets a bounded signal
               // instead of only an activity row.
               const reason = messageOf(error);
+              liveGit = isCleanupUnconfirmed(error);
               task.restoreRecoveryUnverified = true;
               evidence.taskRecoveryFailures.set(task.taskId, reason);
               try {
@@ -2830,7 +2834,9 @@ export class BackgroundExecutionController {
             transitionTask(group, task, "paused_recoverable", "restore");
             task.summary = "Accepted checkpoint retained after restart; inspect and force-merge without rerunning the executor.";
           } else if (task.state === "stopped_for_application_exit" && task.bundle
-            && await this.restoreAdmittedInPlaceContinuation(group, task, gatedTaskIds, (reason) => {
+            && await this.restoreAdmittedInPlaceContinuation(group, task, gatedTaskIds, (error) => {
+              const reason = messageOf(error);
+              liveGit = isCleanupUnconfirmed(error);
               // #781: a refusal here is a restore that could not re-establish
               // this task's association, so the shared result must say so.
               restoreAccounted = false;
@@ -2895,7 +2901,8 @@ export class BackgroundExecutionController {
           // one notice. The group save below records that together with the pause.
           if (task.state === "paused_recoverable" && savedState !== "paused_recoverable") {
             task.restorePauseNotice = restorePauseNotice(group, task, {
-              route: gatedTaskIds.has(task.taskId) ? "conflict" : await this.restoredTaskRoute(group, task),
+              // Finding the next step would run Git again beside that child.
+              route: gatedTaskIds.has(task.taskId) ? "conflict" : liveGit ? undefined : await this.restoredTaskRoute(group, task),
               kind: savedState === "stopped_for_application_exit" || savedState === "queued" ? "stopped" : "lost",
               inPlaceContinuation: hasQueuedInPlaceContinuation(task),
               ...(task.restoreRecoveryUnverified === true
@@ -3118,7 +3125,12 @@ export class BackgroundExecutionController {
       const bundle = task.bundle ?? await resolveUnverifiedForceMergeBundle(task);
       if (bundle) return await restoreRecoveryRoute(bundle);
       return task.pendingContinuation === undefined ? "replace" : undefined;
-    } catch {
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) {
+        task.gitMayBeLive = true;
+        this.addActivity(task, "recovery", `Finding the next step after restart: ${error.message}`);
+        await Promise.resolve(this.input.notify?.(`review gate: finding the next step for task ${task.taskId}: ${error.message}`)).catch(() => undefined);
+      }
       return undefined;
     }
   }
@@ -4210,13 +4222,13 @@ export class BackgroundExecutionController {
       // Inspect may already have backfilled the bundle after a retry crash.
       // If the wave itself is unavailable, leave the existing missing-wave
       // handling intact: we have no evidence policy to verify here.
-      const inspection = await inspectOperation(task.bundle).catch((error: NodeJS.ErrnoException) => {
+      const inspection = await inspectOperationForGit(task.bundle).catch(noteLiveGit(task)).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
         return undefined;
       });
       if (inspection) {
         await verifyContinuationEvidence(inspection.record, await readOperationTask(inspection.record.artifactDir));
-        if (inspection.checkpointVerification.status === "verified") await readVerifiedAcceptedResult(inspection);
+        if (inspection.checkpointVerification.status === "verified") await readVerifiedAcceptedResult(inspection).catch(noteLiveGit(task));
       }
     }
     // No await between this recheck and command/queue mutation. Recovery may
@@ -4357,7 +4369,7 @@ export class BackgroundExecutionController {
     /** #781: required gates this restore has established but not installed yet. */
     restoreGatedTaskIds: ReadonlySet<string>,
     /** #781: reports a refusal into the shared restore accounting. */
-    onRefused: (reason: string) => void,
+    onRefused: (error: unknown) => void,
   ): Promise<boolean> {
     const pending = task.pendingContinuation;
     if (!pending || !hasQueuedInPlaceContinuation(task)) return false;
@@ -4369,7 +4381,7 @@ export class BackgroundExecutionController {
       await this.recoverTaskAssociation(group, task, undefined, { inPlace: true });
       this.assertInPlaceTaskGates(group, task, restoreGatedTaskIds);
     } catch (error) {
-      onRefused(messageOf(error));
+      onRefused(error);
       transitionTask(group, task, "paused_recoverable", "invalid");
       task.summary = "Admitted in-place continuation could not be re-verified after restart; the original instruction is preserved. Inspect before any resume.";
       this.addActivity(task, "recovery", `In-place continuation re-verification refused after restart: ${messageOf(error)}`);
@@ -4433,7 +4445,7 @@ export class BackgroundExecutionController {
     if (group.kind === "research") {
       if (options?.inPlace === true) throw new Error("In-place continuation applies only to execute tasks.");
       return this.recoverResearchTaskAssociation(group, task, explicit, options?.beforeUpdate,
-        options?.verifyContinuationAdmission);
+        options?.verifyContinuationAdmission).catch(noteLiveGit(task));
     }
     if (!task.waveRoot) {
       if (explicit || options?.verifyContinuationAdmission) throw new Error("Recovery task has no durable wave ownership anchor.");
@@ -4453,7 +4465,7 @@ export class BackgroundExecutionController {
       || (task.bundle && (bundle.operationId !== task.bundle.operationId || bundle.waveId !== task.bundle.waveId))) {
       throw new Error("Recovery bundle does not match the task's durable wave/operation ownership.");
     }
-    const inspection = await inspectOperation(bundle);
+    const inspection = await inspectOperationForGit(bundle).catch(noteLiveGit(task));
     const capture = await readWaveCaptureRecord(ownedRoot);
     // #25: the first clause is the parent-session identity check (the group's
     // creation-time session directory); the second keeps the target-identity
@@ -4477,7 +4489,7 @@ export class BackgroundExecutionController {
       // #179: the verified checkpoint is not required, but the retained
       // folder, HEAD, writer, failed_critical cause, and landing gates are
       // (read-only). The dispatch path re-verifies before any executor runs.
-      await verifyInPlaceContinuation({ waveRoot: ownedRoot, record: inspection.record, capture, manifest: inspection.manifest });
+      await verifyInPlaceContinuation({ waveRoot: ownedRoot, record: inspection.record, capture, manifest: inspection.manifest }).catch(noteLiveGit(task));
     } else if ((!task.bundle || explicit
       // #781: durable identity recovery and strict restart eligibility are
       // separate questions. A queued or stopped strict continuation is the shape
@@ -4493,7 +4505,7 @@ export class BackgroundExecutionController {
       && options?.tolerateUnverifiedCheckpoint !== true) {
       throw new Error(`Recovery checkpoint is not verified: ${inspection.checkpointVerification.error ?? inspection.checkpointVerification.status}`);
     }
-    const savedResult = verifiedCheckpoint ? await readVerifiedAcceptedResult(inspection) : undefined;
+    const savedResult = verifiedCheckpoint ? await readVerifiedAcceptedResult(inspection).catch(noteLiveGit(task)) : undefined;
     const accepted = savedResult === "outdated" ? undefined : savedResult;
     // #781: a verified checkpoint and a dead writer are not the whole question.
     // The canonical inspection can still refuse an automatic continuation for the
@@ -4722,7 +4734,7 @@ export class BackgroundExecutionController {
       if (this.shuttingDown || this.detaching > 0) {
         throw new Error("Application shutdown or controller detach is in progress.");
       }
-      const inspection = await inspectOperation(bundle);
+      const inspection = await inspectOperationForGit(bundle);
       const route = restoring ? await restoreRecoveryRoute(bundle) : undefined;
       if (this.shuttingDown || this.detaching > 0 || this.detachEpoch !== adoptionEpoch) {
         throw new Error("Application shutdown or controller detach began while the execution bundle was being adopted.");
@@ -5546,6 +5558,13 @@ export class BackgroundExecutionController {
 
     const inspection = await inspectOperation(bundle);
     requireOriginalOwner();
+    if (inspection.checkpointVerification.cleanupUnconfirmed) {
+      // Not a failed check: salvaging instead would start more Git beside that child.
+      command.status = "failed";
+      command.error = inspection.checkpointVerification.error!;
+      await this.save(group);
+      throw new GitCheckpointError(command.error, "cleanup_unconfirmed");
+    }
     // Real source authority is preserved regardless of salvage: a live or
     // uncertain writer must be interrupted and acknowledged first, and an
     // incomplete landing rollback blocks further mutation.
@@ -6248,6 +6267,24 @@ export class BackgroundExecutionController {
     // passed its existing ownership guard (a refused root deletes nothing).
     const deleteNativeSessions = this.input.config.deleteSpawnedPiSessionsOnCleanup === true;
     const nativeSessionRefusals: string[] = [];
+    // #1363: folders a Git child may still be using are left where they are.
+    const kept = new Set<string>();
+    await killedChildrenClosed();
+    // Tasks may share one, and a run that was cut short leaves only its operation record.
+    const inUse = new Set<string>();
+    for (const task of [...this.groups.values()].flatMap((group) => group.tasks)) {
+      if (task.waveRoot && mayHoldLiveGit(task)) inUse.add(task.waveRoot);
+    }
+    const removeWaveRoot = async (task: BackgroundTaskRecord, waveRoot: string): Promise<void> => {
+      const operation = await readOperationRecord(join(waveRoot, "artifacts", task.taskId, "operation.json")).catch(() => undefined);
+      if (mayHoldLiveGit(task) || operation?.incidents.some((incident) => incident.cleanupUnconfirmed && !incident.resolvedAt)) inUse.add(waveRoot);
+      // A killed child may use any of them until it closes, even if no task recorded it.
+      if (inUse.has(waveRoot) || !(await killedChildrenClosed(0))) {
+        const owned = await ownedWaveRoot(waveRoot);
+        if (owned !== undefined) kept.add(owned);
+      }
+      else nativeSessionRefusals.push(...(await removeOwnedWaveRoot(waveRoot, deleteNativeSessions)).refused);
+    };
     for (const [executionId, group] of [...this.groups]) {
       // #682: a task still referenced by a conflict gate is not settled for
       // cleanup even if its record reads landed (a clearance can save landed
@@ -6263,9 +6300,7 @@ export class BackgroundExecutionController {
         // path names — survive cleanup and restart. Truly resolved work is
         // cleaned exactly as before.
         const retain = salvageEvidenceRequiresRetention(task);
-        if (task.waveRoot && !retain) {
-          nativeSessionRefusals.push(...(await removeOwnedWaveRoot(task.waveRoot, deleteNativeSessions)).refused);
-        }
+        if (task.waveRoot && !retain) await removeWaveRoot(task, task.waveRoot);
         if (!retain) task.waveRoot = undefined;
         task.bundle = undefined;
         task.updatedAt = new Date().toISOString();
@@ -6301,7 +6336,7 @@ export class BackgroundExecutionController {
           if (archived.waveRoot) {
             // An authenticated archive owns a reference just like an inline
             // task. Propagate cleanup refusal before retiring the group.
-            nativeSessionRefusals.push(...(await removeOwnedWaveRoot(archived.waveRoot, deleteNativeSessions)).refused);
+            await removeWaveRoot(archived, archived.waveRoot);
           }
         }
       }
@@ -6337,6 +6372,12 @@ export class BackgroundExecutionController {
       } else if (settled.length > 0) {
         await this.save(group);
       }
+    }
+    if (kept.size > 0) {
+      // Best-effort, like the notice below. It names all of them: no record of them is left.
+      await Promise.resolve().then(() => this.input.notify?.(
+        `review gate: ${kept.size} finished subtask folder(s) were kept because a Git process may still be using them; delete them once none does: ${[...kept].join("; ")}`,
+      )).catch(() => undefined);
     }
     // A session this cleanup could not verify stays in Pi's store along with
     // the reason. Never a shutdown failure and never silent: the owning
@@ -7537,11 +7578,24 @@ function isInsideDirectory(directory: string, candidate: string): boolean {
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
 }
 
+/** Remember a Git child that may still be live before any command or result can record it. */
+function noteLiveGit(task: BackgroundTaskRecord): (error: unknown) => never {
+  return (error) => {
+    if (isCleanupUnconfirmed(error)) {
+      task.gitMayBeLive = true;
+      task.updatedAt = new Date().toISOString();
+    }
+    throw error;
+  };
+}
+
 async function continuationEntryId(task: BackgroundTaskRecord): Promise<string | undefined> {
   if (task.executorEntryId) return task.executorEntryId;
   if (!task.bundle) return undefined;
-  const inspection = await inspectOperation(task.bundle);
-  const operation = await readOperationRecord(inspection.record.artifactDir + "/operation.json");
+  // Only the record is needed. Inspecting would start Git, which the continuation then runs again.
+  const { waveRoot, taskId, operationId } = task.bundle;
+  const operation = await readOperationRecord(join(await realpath(waveRoot), "artifacts", taskId, "operation.json"));
+  if (operation.operationId !== operationId) return undefined;
   return operation.assignments.at(-1)?.entryId;
 }
 

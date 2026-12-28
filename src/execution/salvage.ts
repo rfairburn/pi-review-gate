@@ -40,11 +40,13 @@
  * afterward.
  */
 
-import { execFile, spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtemp, realpath as fsRealpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { settleReadOnlyChild, settleWritingChild } from "../capture";
+import { isCleanupUnconfirmed, unlessUnconfirmed, withKeptFolder } from "../checkpoint/errors";
 import type { OperationRecord } from "./operation-record";
 import type { WaveCaptureResult } from "./wave-repository";
 import {
@@ -61,6 +63,8 @@ const execFileAsync = promisify(execFile);
 const MAX_SESSION_COMMITS = 10_000;
 /** Bound per-path commit evidence; beyond this, the path is ambiguous. */
 const MAX_PATH_COMMITS = 500;
+/** Longer than other Git calls: salvage stages a whole worktree and walks long histories, as a last resort. */
+const SALVAGE_GIT_TIMEOUT_MS = 10 * 60_000;
 
 export interface SalvagePathClassification {
   /** Paths whose content is proven worker work and is transferred. */
@@ -114,16 +118,23 @@ export type SalvageSourceSelection =
 
 // ── git helpers (read-only except temporary-index staging) ───────────────────
 
+/** Without this, Git reads a file name such as `:!todo` as a pattern. */
+const LITERAL_PATHS = { GIT_LITERAL_PATHSPECS: "1" };
+
 async function gitOut(repoPath: string, args: readonly string[], env?: Record<string, string>): Promise<string> {
   try {
-    const { stdout } = await execFileAsync(
+    // Some callers write: a private index, or objects such as those of `add` and `write-tree`.
+    const { stdout } = await settleWritingChild(execFileAsync(
       "git",
       ["-C", repoPath, ...args],
-      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...env } },
-    );
+      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: SALVAGE_GIT_TIMEOUT_MS, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...env } },
+    ));
     return stdout;
   } catch (error) {
-    const stderr = (error as { stderr?: string }).stderr?.trim();
+    if (isCleanupUnconfirmed(error)) throw error;
+    const { stderr: output, killed, code } = error as { stderr?: string; killed?: boolean; code?: unknown };
+    if (killed && code === null) throw new Error(`git ${args[0]} timed out after ${SALVAGE_GIT_TIMEOUT_MS / 1_000} seconds`);
+    const stderr = output?.trim();
     throw new Error(stderr ? `git ${args[0]} failed: ${stderr}` : `git ${args[0]} failed`);
   }
 }
@@ -169,8 +180,8 @@ async function mergeBaseOf(repoPath: string, a: string, b: string): Promise<stri
     const out = await gitOut(repoPath, ["merge-base", a, b]);
     const sha = out.trim();
     return sha || undefined;
-  } catch {
-    return undefined;
+  } catch (error) {
+    return unlessUnconfirmed(undefined)(error);
   }
 }
 
@@ -181,30 +192,52 @@ async function mergeBaseOf(repoPath: string, a: string, b: string): Promise<stri
  * worker-created commit has no counterpart there. This is exact object
  * identity, not a branch or timestamp heuristic.
  */
-function preexistingInSource(sourceRoot: string, shas: readonly string[]): Set<string> {
+async function preexistingInSource(sourceRoot: string, shas: readonly string[]): Promise<Set<string>> {
   if (shas.length === 0) return new Set();
-  const result = spawnSync(
+  const running = execFileAsync(
     "git",
     ["-C", sourceRoot, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
     {
-      input: `${shas.join("\n")}\n`,
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
+      timeout: SALVAGE_GIT_TIMEOUT_MS,
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     },
   );
-  if (result.error || result.status !== 0) {
+  // Git that stops before it read every line reports why through its exit.
+  running.child.stdin?.on("error", () => undefined);
+  running.child.stdin?.end(`${shas.join("\n")}\n`);
+  let stdout: string;
+  try {
+    ({ stdout } = await settleReadOnlyChild(running));
+  } catch (error) {
+    if (isCleanupUnconfirmed(error)) throw error;
     // The target repository is unavailable or unreadable: pre-existence cannot
     // be proven, so nothing committed may be attributed (conservative).
     return new Set(["__unavailable__"]);
   }
   const existing = new Set<string>();
-  for (const line of (result.stdout ?? "").split("\n")) {
+  for (const line of stdout.split("\n")) {
     if (!line.trim()) continue;
     const [sha, type] = line.split(" ");
     if (sha && type && type !== "missing") existing.add(sha);
   }
   return existing;
+}
+
+/** Run `use` with a private temporary index. Its folder is kept while a Git child may still use it. */
+async function withPrivateIndex<T>(use: (indexEnv: { GIT_INDEX_FILE: string }) => Promise<T>): Promise<T> {
+  const tempDir = await mkdtemp(join(tmpdir(), "pi-review-salvage-"));
+  let keep = false;
+  try {
+    return await use({ GIT_INDEX_FILE: join(tempDir, "index") });
+  } catch (error) {
+    if (!isCleanupUnconfirmed(error)) throw error;
+    keep = true;
+    throw withKeptFolder(error, tempDir);
+  } finally {
+    if (!keep) await rm(tempDir, { recursive: true, force: true });
+  }
 }
 
 // ── attribution ──────────────────────────────────────────────────────────────
@@ -262,12 +295,13 @@ export async function classifySalvagePaths(
         return { sha: sha!, committerSeconds: Number(ct) };
       });
     }
-  } catch {
+  } catch (error) {
+    if (isCleanupUnconfirmed(error)) throw error;
     sessionCapExceeded = true;
   }
   const preexisting = sessionCapExceeded
     ? new Set<string>(["__unavailable__"])
-    : preexistingInSource(capture.discovery.captureRoot, sessionCommits.map((c) => c.sha));
+    : await preexistingInSource(capture.discovery.captureRoot, sessionCommits.map((c) => c.sha));
   const isSessionCommit = (sha: string): boolean => !preexisting.has("__unavailable__") && !preexisting.has(sha);
 
   const attributed: string[] = [];
@@ -291,9 +325,10 @@ export async function classifySalvagePaths(
     // Committed change between the shared ancestor and the source HEAD.
     let touching: string[] = [];
     try {
-      const out = await gitOut(repoPath, ["rev-list", headSha, `^${baseCommit}`, "--", path]);
+      const out = await gitOut(repoPath, ["rev-list", headSha, `^${baseCommit}`, "--", path], LITERAL_PATHS);
       touching = out.split("\n").filter(Boolean);
-    } catch {
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) throw error;
       touching = [];
     }
     if (touching.length === 0 || touching.length > MAX_PATH_COMMITS) {
@@ -380,20 +415,19 @@ async function isDescendantOfCheckpointTree(repoPath: string, headSha: string, c
   let out: string;
   try {
     out = await gitOut(repoPath, ["log", `--max-count=${MAX_SESSION_COMMITS + 1}`, "--format=%T", headSha]);
-  } catch {
-    return false;
+  } catch (error) {
+    return unlessUnconfirmed(false)(error);
   }
   return out.split("\n").some((line) => line.trim() === checkpointTree);
 }
 
-/** Read one file entry (mode + object id) from a tree; undefined when absent. */
+/**
+ * Read one file entry (mode + object id) from a tree; undefined when absent,
+ * which Git reports as success. A failed read is thrown: callers take absence
+ * as proof that the worker deleted the file.
+ */
 async function treeEntry(repoPath: string, treeSha: string, path: string): Promise<{ mode: string; oid: string } | undefined> {
-  let out: string;
-  try {
-    out = await gitOut(repoPath, ["ls-tree", treeSha, "--", path]);
-  } catch {
-    return undefined;
-  }
+  const out = await gitOut(repoPath, ["ls-tree", treeSha, "--", path], LITERAL_PATHS);
   const line = out.split("\n").find((l) => l.trim().length > 0);
   if (!line) return undefined;
   const [meta] = line.split("\t");
@@ -478,14 +512,13 @@ export async function captureWorktreeSnapshot(
   try {
     const headRef = (await gitOut(resolvedRoot, ["symbolic-ref", "--short", "HEAD"])).trim();
     if (headRef) branchName = headRef;
-  } catch {
+  } catch (error) {
+    if (isCleanupUnconfirmed(error)) throw error;
     // Detached HEAD — the ordinary case for worker worktrees.
   }
   const headSha = (await gitOut(resolvedRoot, ["rev-parse", "HEAD"])).trim();
 
-  const tempDir = await mkdtemp(join(tmpdir(), "pi-review-salvage-"));
-  try {
-    const indexEnv = { GIT_INDEX_FILE: join(tempDir, "index") };
+  return withPrivateIndex(async (indexEnv) => {
     // A new ignore rule must not hide checkpoint files. Conversely, a file
     // removed from the checkpoint with rm --cached may still exist on disk:
     // seeding from capture would put that ignored file back into the candidate.
@@ -528,9 +561,7 @@ export async function captureWorktreeSnapshot(
     const finalTree = (await gitOut(resolvedRoot, ["write-tree"], indexEnv)).trim();
     const classification = await classifySalvagePaths(capture, headSha, finalTree);
     return { headSha, ...(branchName ? { branchName } : {}), finalTree, classification };
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
+  });
 }
 
 /**
@@ -599,7 +630,8 @@ export async function listSalvageRefCandidates(
     let tree: string;
     try {
       tree = await treeShaOf(repoPath, tipSha);
-    } catch {
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) throw error;
       return;
     }
     if (tree === baseTree) return;
@@ -619,7 +651,8 @@ export async function listSalvageRefCandidates(
       const out = await gitOut(repoPath, ["log", "--format=%ct", tipSha, `^${capture.baseCommit}`]);
       const newest = out.split("\n").map((l) => Number(l.trim())).filter((n) => Number.isFinite(n)).sort((a, b) => b - a)[0];
       if (newest !== undefined) latestSessionCommitAt = new Date(newest * 1000).toISOString();
-    } catch {
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) throw error;
       // Timestamp evidence is optional; absence never blocks selection.
     }
     const candidate: SalvageRefCandidate = {
@@ -678,7 +711,8 @@ export async function listSalvageRefCandidates(
         lineage,
         taskId,
       });
-    } catch {
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) throw error;
       // The commit cannot prove this task's identity: not a candidate.
       continue;
     }
@@ -744,9 +778,7 @@ export async function buildAttributedCandidateTree(
     return finalTree;
   }
   const repoPath = capture.repositoryPath;
-  const tempDir = await mkdtemp(join(tmpdir(), "pi-review-salvage-"));
-  try {
-    const indexEnv = { GIT_INDEX_FILE: join(tempDir, "index") };
+  return withPrivateIndex(async (indexEnv) => {
     await gitOut(repoPath, ["read-tree", capture.baseCommit], indexEnv);
     for (const path of classification.attributedPaths) {
       const entry = await treeEntry(repoPath, finalTree, path);
@@ -761,9 +793,7 @@ export async function buildAttributedCandidateTree(
       await gitOut(repoPath, ["update-index", "--add", "--force-remove", "--cacheinfo", `${entry.mode},${entry.oid},${path}`], indexEnv);
     }
     return (await gitOut(repoPath, ["write-tree"], indexEnv)).trim();
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
+  });
 }
 
 function entriesEqual(

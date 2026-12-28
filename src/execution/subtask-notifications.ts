@@ -417,7 +417,8 @@ export function formatExecutionEvent(
     if (isWorkerReviewEvidenceWarning(line) && !content.includes(line)) lines.push(line);
   }
   for (const warning of task.result?.infrastructureWarnings ?? []) {
-    if (warning.startsWith(LANDING_SAVE_WARNING) && !content.includes(warning)) lines.push(warning);
+    const shown = warning.startsWith(LANDING_SAVE_WARNING) || (task.result?.cleanupUnconfirmed !== undefined && warning.includes(task.result.cleanupUnconfirmed));
+    if (shown && !content.includes(warning)) lines.push(warning);
   }
   if (archivedSettled > 0) {
     lines.push(`${archivedSettled} earlier task(s) ${successVerb} and are archived; use SubtasksInspect with their taskId for exact history.`);

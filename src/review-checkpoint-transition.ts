@@ -80,6 +80,7 @@
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
+import { isCleanupUnconfirmed } from "./checkpoint/errors";
 import type { GitCheckpointDescriptor } from "./git-checkpoint";
 import { armedGitCheckpointFields, freshGitCheckpointWorkspace, hasAmbientGitCheckpointRedirect, isGitNoRepositoryDiagnostic, locallyArmedGitWorkspace, reviewCheckpointGitAbsence, type LocallyArmedGitWorkspace } from "./review-checkpoint";
 
@@ -178,7 +179,8 @@ async function proveLocalGitLoss(
   let absence: Awaited<ReturnType<typeof reviewCheckpointGitAbsence>>;
   try {
     absence = await reviewCheckpointGitAbsence(cwd);
-  } catch {
+  } catch (error) {
+    if (isCleanupUnconfirmed(error)) throw error;
     return false;
   }
   if (signal?.aborted) return false;

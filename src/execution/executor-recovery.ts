@@ -1,4 +1,5 @@
 import type { ExecutionRetryPolicy } from "../config";
+import { settleReadOnlyChild } from "../capture";
 import { normalizeCandidate, type PriorCandidate } from "./wave-commits";
 import type { WaveCaptureResult } from "./wave-repository";
 import { workerMessagesForLaunch } from "./worker-message-context";
@@ -429,10 +430,10 @@ async function createVerifiedCheckpoint(
 async function changedPaths(repositoryPath: string, base: string, candidate: string): Promise<string[]> {
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
-  const result = await promisify(execFile)("git", ["diff", "--name-only", "-z", base, candidate], {
+  const result = await settleReadOnlyChild(promisify(execFile)("git", ["diff", "--name-only", "-z", base, candidate], {
     cwd: repositoryPath,
     timeout: 30_000,
-  });
+  }));
   return result.stdout.split("\0").filter(Boolean);
 }
 

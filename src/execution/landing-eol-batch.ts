@@ -32,7 +32,7 @@ import { lstat, mkdir, mkdtemp, open, readlink, realpath, rm, writeFile } from "
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { boundKilledChild } from "../capture";
-import { GitCheckpointError, isCleanupUnconfirmed, settleAll } from "../checkpoint/errors";
+import { isCleanupUnconfirmed, settleAll, withKeptFolder, type GitCheckpointError } from "../checkpoint/errors";
 import type { CheckoutEolConfig } from "./checkout-eol-config";
 
 export type { CheckoutEolConfig } from "./checkout-eol-config";
@@ -741,7 +741,7 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
     } catch (error) {
       if (!isCleanupUnconfirmed(error)) throw error;
       throw unconfirmed ??= scratchRoot === undefined ? error
-        : new GitCheckpointError(`${error.message}; the temporary folder ${scratchRoot} was kept`, error.reason);
+        : withKeptFolder(error, scratchRoot);
     }
   };
 

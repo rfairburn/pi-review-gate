@@ -20,6 +20,7 @@ import {
   waveLineageOf,
   type WaveLineage,
 } from "./wave-commits";
+import { buildRecoveryCheckpoint } from "./recovery-checkpoint";
 import type { WaveIntegrationResult } from "./wave-integration";
 import { executeWaveLanding, inspectLandingRecoveryManifests, planWaveLanding, recoverLandingManifest, type LandingExecutionResult, type LandingPlan, type LandingRecoveryManifestInspection } from "./wave-landing";
 import { readWaveCaptureRecord, type WaveCaptureResult } from "./wave-repository";
@@ -1477,25 +1478,13 @@ export async function reconcileAbandonedOperation(record: OperationRecord, waveR
       ref: record.checkpoint.ref,
     } : undefined,
   );
-  const changed = await settleReadOnlyChild(promisify(execFile)("git", [
-    "diff", "--name-only", "-z", capture.baseCommit, candidate.commitSha,
-  ], {
-    cwd: capture.repositoryPath,
-    env: { ...process.env, ...GIT_ENV },
-    timeout: 30_000,
-  }));
-  record.checkpoint = {
+  record.checkpoint = await buildRecoveryCheckpoint({
     checkpointId: `${record.operationId}:restart:${record.revision + 1}`,
-    commitSha: candidate.commitSha,
-    treeSha: candidate.treeSha,
-    // New checkpoints pin the immutable, content-addressed candidate snapshot
-    // ref. Mutable legacy recovery refs are never written again.
-    ref: candidate.candidateRef,
-    differsFromBase: candidate.differsFromBase,
-    createdAt: new Date().toISOString(),
-    verified: true,
-    changedPaths: changed.stdout.split("\0").filter(Boolean),
-  };
+    candidate,
+    repositoryPath: capture.repositoryPath,
+    baseCommit: capture.baseCommit,
+    env: { ...process.env, ...GIT_ENV },
+  });
   record.incidents.push(createIncident({
     attempt: Math.max(1, record.attempts.length),
     generation: record.generation,

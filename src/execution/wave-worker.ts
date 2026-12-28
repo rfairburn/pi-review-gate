@@ -8,6 +8,7 @@ import { recordObservedToolEventEvidence, recordToolEventObservability, recordTo
 import { settleReadOnlyChild } from "../capture";
 import { isCleanupUnconfirmed, unlessUnconfirmed } from "../checkpoint/errors";
 import { normalizeCandidate, researchWorkspaceChanges, type CandidateCommit } from "./wave-commits";
+import { buildRecoveryCheckpoint } from "./recovery-checkpoint";
 import type { WorkerWorktree } from "./wave-worktrees";
 import type { WaveCaptureResult } from "./wave-repository";
 import {
@@ -1675,22 +1676,10 @@ async function checkpointCandidate(
   taskId: string,
   candidate: CandidateCommit,
 ): Promise<RecoveryCheckpoint> {
-  const { execFile } = await import("node:child_process");
-  const { promisify } = await import("node:util");
-  const output = await settleReadOnlyChild(promisify(execFile)("git", ["diff", "--name-only", "-z", capture.baseCommit, candidate.commitSha], {
-    cwd: capture.repositoryPath,
-    timeout: 30_000,
-  }));
-  return {
+  return buildRecoveryCheckpoint({
     checkpointId: `${capture.waveId}/${taskId}:${candidate.commitSha.slice(0, 12)}`,
-    commitSha: candidate.commitSha,
-    treeSha: candidate.treeSha,
-    // New checkpoints pin the immutable, content-addressed candidate snapshot
-    // ref. Mutable legacy recovery refs are never written again.
-    ref: candidate.candidateRef,
-    differsFromBase: candidate.differsFromBase,
-    createdAt: new Date().toISOString(),
-    verified: true,
-    changedPaths: output.stdout.split("\0").filter(Boolean),
-  };
+    candidate,
+    repositoryPath: capture.repositoryPath,
+    baseCommit: capture.baseCommit,
+  });
 }

@@ -1175,7 +1175,9 @@ review gate: passed (review tokens (this pass): input 1.2k (uncached 400, cached
 ```
 
 For a Pi reviewer the summary adds up every model response in the pass, including
-those before tool calls and retries. Tokens Pi spends on compaction summaries are not
+those before tool calls and retries. Replayed final events within one response
+are counted once; a new turn or assistant response counts separately even when
+its text and usage are identical. Tokens Pi spends on compaction summaries are not
 included.
 
 The Pi model adapter stores the extracted final review in `raw-output.txt` and

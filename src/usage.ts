@@ -335,14 +335,17 @@ class PiStreamUsage {
       case "message_end":
         if (isRecord(event.message) && typeof event.message.role === "string" && event.message.role !== "assistant") {
           this.settled = combineTokenUsage(this.settled, usage);
-        } else {
+        } else if (!this.turnCounted) {
+          // A repeated final in this response is a replay, not another response.
+          // A new turn_start or assistant message_start clears turnCounted.
           this.settle(usage);
         }
         return;
       case "turn_end":
-        // Only stands in for a `message_end` that never arrived.
+        // Only stands in for a `message_end` that never arrived. Keep the
+        // response counted after turn_end so a replay cannot count it again;
+        // a new turn_start or assistant message_start starts a fresh response.
         if (!this.turnCounted) this.settle(usage);
-        this.turnCounted = false;
         return;
       default:
         this.other = usage ?? this.other;

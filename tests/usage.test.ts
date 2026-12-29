@@ -204,6 +204,13 @@ const piTurn = (text: string, usage: PiUsage, ...afterMessage: object[]) => [
   ...afterMessage,
   piTurnEnd(text, usage),
 ];
+const replayedPiMessage = {
+  role: "assistant",
+  content: [{ type: "text", text: "ok" }],
+  usage: { input: 100, output: 10, totalTokens: 110, cacheRead: 0, cacheWrite: 0 },
+};
+const replayedPiEnd = { type: "message_end", message: replayedPiMessage };
+const replayedPiTurnEnd = { type: "turn_end", message: replayedPiMessage, toolResults: [] };
 const extractPi = (events: object[]) => extractReviewTextFromPiJsonl(events.map((event) => JSON.stringify(event)).join("\n"));
 
 test("Pi extraction totals a reviewer that reads a file and then answers, once per response", () => {
@@ -273,6 +280,41 @@ test("Pi extraction uses turn_end only for a response whose message_end never ar
     ...piTurn("answer", piUsage(200, 30)),
   ]);
   assert.equal(usage?.totalTokens, 340);
+});
+
+test("Pi extraction counts replayed message_end finals once within a response", () => {
+  const extracted = [
+    extractPi([replayedPiEnd, replayedPiTurnEnd]),
+    extractPi([replayedPiEnd, replayedPiEnd, replayedPiTurnEnd]),
+  ];
+
+  assert.deepEqual(extracted.map(({ usage }) => usage?.totalTokens), [110, 110]);
+  assert.equal(extracted[1].text, "ok");
+  assert.equal(extracted[1].usage?.inputTokens, 100);
+  assert.equal(extracted[1].usage?.outputTokens, 10);
+});
+
+test("Pi extraction counts replayed fallback turn_end finals once", () => {
+  const totals = [
+    extractPi([replayedPiEnd, replayedPiTurnEnd, replayedPiTurnEnd]).usage?.totalTokens,
+    extractPi([replayedPiTurnEnd, replayedPiTurnEnd]).usage?.totalTokens,
+  ];
+
+  assert.deepEqual(totals, [110, 110]);
+});
+
+test("Pi extraction preserves identical responses at new response and turn starts", () => {
+  const start = { type: "message_start", message: replayedPiMessage };
+  const turnStart = { type: "turn_start" };
+  const newResponse = extractPi([
+    turnStart, start, replayedPiEnd, start, replayedPiEnd, replayedPiTurnEnd,
+  ]);
+  const newTurn = extractPi([
+    turnStart, start, replayedPiEnd, replayedPiTurnEnd,
+    turnStart, start, replayedPiEnd, replayedPiTurnEnd,
+  ]);
+
+  assert.deepEqual([newResponse.usage?.totalTokens, newTurn.usage?.totalTokens], [220, 220]);
 });
 
 test("Pi extraction does not add up usage records it cannot tie to a response", () => {

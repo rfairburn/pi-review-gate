@@ -320,7 +320,7 @@
       ]
     },
     "tests/background-shell-jobs.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "bg-shell job management against real processes; bundled with the native shell step. Keep in S.",
       "invocations": [
         {
@@ -946,7 +946,7 @@
       "reason": "POSIX signal semantics; those cases skip on win32."
     },
     "tests/governance-docs.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Docs checker regression tests; run natively to keep the checker portable (CRLF/path). Keep in L.",
       "invocations": [
         {
@@ -1342,7 +1342,7 @@
       ]
     },
     "tests/native-tool-evidence.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Portable bounded tool-evidence projection and Pi display parity fixtures.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
@@ -1639,7 +1639,7 @@
       ]
     },
     "tests/review-cancellation-unknown.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Real review/command registrations; bundled with the Pi child launch step (#397). No Windows branch. Keep in L.",
       "invocations": [
         {
@@ -2359,7 +2359,7 @@
       ]
     },
     "tests/session-host-native-claude-attach-route-windows-daemon-inbox.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Portable synthetic fixtures check Windows daemon rendezvous schema, exact seed and slot binding, and the inherited reader's credential-free projection.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
@@ -2411,7 +2411,7 @@
       ]
     },
     "tests/session-host-native-claude-attach-route-windows-relay.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Portable injected relay tests verify Windows-marked admission, shared deadline, no inline fallback, and caller cancellation without live providers.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
@@ -2645,7 +2645,7 @@
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
     "tests/session-host-native-cli-windows-attach-route-launch.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Synthetic launcher and store seams check Windows managed fresh routes, exact saved-slot Attach and Resume, and refusals without fallback. Run on Windows as well as the Linux full suite.",
       "invocations": [
         {
@@ -2661,8 +2661,8 @@
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^New Session clones over HTTPS with host Git and launches at the checkout root$", "^a native row accepts absolute, relative, and symlink workspace spellings as one canonical directory$", "^Pi, Claude, and Codex rows in one manager keep separate PTYs, registrations, environments, and recorded backends$", "^native rows report unknown activity, always require explicit stop confirmation, and settle only on their own exit$", "^an unusable provider result, a foreign cwd, or a stop during a pending provider fails the row closed without a child$", "^#919 refuseMissingWorkspace leaves a regular file, a path under one, and an inaccessible path on the ordinary launch failure$"] }]
     },
     "tests/session-host-native-cli-windows-delivery.test.ts": {
-      "triage": "b",
-      "reason": "Header: \"checked where it can be checked without a Windows host\"; withPlatform(\"win32\") simulation (L120). Stays in launcher and shell jobs, recorded as (b).",
+      "triage": "a",
+      "reason": "Header: \"checked where it can be checked without a Windows host\"; withPlatform(\"win32\") simulation (L120). Runs in the Windows launcher and shell jobs.",
       "invocations": [
         {
           "job": "ci.yml#windows-launcher",
@@ -2697,7 +2697,7 @@
       "reason": "Native Windows clipboard, sidebar and editor handoff are marked experimental; those cases skip on win32."
     },
     "tests/session-host-native-codex-owned-composite.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Portable synthetic owned backend and loopback fixtures; exercises the review-only relay route without a provider account.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
@@ -2708,7 +2708,7 @@
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^a confirmed stop requests the owned backend stop once, alongside the existing PTY ladder$", "^a graceful TUI exit with an owned backend force escalation reports forced, and remembers it after settlement$", "^a SIGTERM-only backend stop is not forced, while a PTY escalation still is$", "^one row\\x27s backend force attempt never taints another row, and a failed status read reports nothing$"] }]
     },
     "tests/session-host-native-codex-root-item-evidence.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Portable owned Codex tool-evidence fixtures over IPv4 loopback; no live provider account.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
@@ -2760,7 +2760,7 @@
       ]
     },
     "tests/session-host-native-codex-tui-relay.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Portable synthetic WebSocket client and backend over real IPv4 loopback; not a live provider or Windows-specific mechanism.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
@@ -3084,8 +3084,8 @@
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
     "tests/session-host-native-review-coordinator.test.ts": {
-      "triage": "c",
-      "reason": "Only two win32 skips (L3049, L3411) and no Windows-specific mechanism. Runs in the alpha and macOS review-lane steps as part of that bundle; recorded as (c).",
+      "triage": "a",
+      "reason": "The Windows session host alpha job runs the full file, with individual cases skipped on Windows, including the POSIX directory mode check. The macOS review lane also runs this file.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -3145,7 +3145,7 @@
       "reason": "The Windows per-launch checkpoint route is exercised through an injected asynchronous state-directory creator (no PowerShell); the Windows-only namespace fallback assertions run inside win32 runtime branches, and the file is not invoked by a Windows job."
     },
     "tests/session-host-native-review-lane-owner.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Pure lane-owner tests bundled with the alpha native review lane step. Keep in A.",
       "invocations": [
         {
@@ -3168,7 +3168,7 @@
       ]
     },
     "tests/session-host-native-review-tool-classifier.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Shared positive write classification bundled with the alpha native review lane step. Keep in A.",
       "invocations": [
         {
@@ -3316,8 +3316,8 @@
       ]
     },
     "tests/session-host-native-windows-helper-contract.test.ts": {
-      "triage": "b",
-      "reason": "Fake ConPTY handle, cross-platform Worker, and a prototype fake with no PTY for the outer-exit case (L276); the alpha step is named \"Pure Windows helper-contract tests\". Stays in alpha, recorded as (b).",
+      "triage": "a",
+      "reason": "Fake ConPTY handle, cross-platform Worker, and a prototype fake with no PTY for the outer-exit case (L276); the alpha step is named \"Pure Windows helper-contract tests\". Runs in the Windows session host alpha job.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -4519,7 +4519,7 @@
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^session_tree seeds the same bounded active-branch evidence as session_start$"] }]
     },
     "tests/tool-protection-override-admission.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Injected auditor replies and operator decisions test portable admission behavior.",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
@@ -4533,7 +4533,7 @@
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full", "env": { "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1" } }]
     },
     "tests/tool-protection-override.test.ts": {
-      "triage": "b",
+      "triage": "a",
       "reason": "Fake clocks and synthetic terminal keystrokes exercise the portable decision queue.",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },

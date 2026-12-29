@@ -1892,12 +1892,13 @@
     },
     "tests/scheduled-runtime.test.ts": {
       "triage": "a",
-      "reason": "The scheduled controller fixture launches its run-as-binary JSONL executors through the host Node executable on native Windows, so four controller cases run natively: scheduled starts persist identity and overrides, the worker-pin control still fails closed at creation, and pinned execute entries run and derive their role route. TZ switching is not portable to Windows (L883); that case still skips on win32.",
+      "reason": "The cron day-step test uses local dates without changing TZ. The scheduled controller fixture launches its run-as-binary JSONL executors through the host Node executable on native Windows, so four controller cases run natively: scheduled starts persist identity and overrides, the worker-pin control still fails closed at creation, and pinned execute entries run and derive their role route. TZ switching is not portable to Windows (L883); that case still skips on win32.",
       "nativeCases": [
         "scheduled starts persist identity and overrides on the durable group",
         "scheduled worker pins fail closed at creation",
         "a pinned scheduled execute entry runs even when the global execute route is empty",
-        "a pinned group's derived config carries only the pin in its role route"
+        "a pinned group's derived config carries only the pin in its role route",
+        "cron day steps constrain both day fields when either starts with a wildcard"
       ],
       "invocations": [
         {
@@ -1906,7 +1907,8 @@
             "^scheduled starts persist identity and overrides on the durable group$",
             "^scheduled worker pins fail closed at creation$",
             "^a pinned scheduled execute entry runs even when the global execute route is empty$",
-            "^a pinned group\\x27s derived config carries only the pin in its role route$"
+            "^a pinned group\\x27s derived config carries only the pin in its role route$",
+            "^cron day steps constrain both day fields when either starts with a wildcard$"
           ]
         }
       ]

@@ -2531,6 +2531,7 @@ jobs:
           --test-name-pattern="^scheduled worker pins fail closed at creation$"
           --test-name-pattern="^a pinned scheduled execute entry runs even when the global execute route is empty$"
           --test-name-pattern="^a pinned group\x27s derived config carries only the pin in its role route$"
+          --test-name-pattern="^cron day steps constrain both day fields when either starts with a wildcard$"
           dist-test/tests/scheduled-runtime.test.js
       - name: Scheduler warning and save failures (native)
         # #1442: the real controller, queue and group store run natively, with

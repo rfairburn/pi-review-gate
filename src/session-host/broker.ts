@@ -4070,9 +4070,20 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       this.#destroyConnection(conn);
       return;
     }
+    this.#commitStatus(record, status, conn);
+  }
+
+  /**
+   * Commits one status the caller has already admitted, from a pushed frame or
+   * an activity reply. Admission, the sequence check, and request settlement
+   * stay with the caller. Spend a late reply's allowance after projecting the
+   * status but before the host callback can reenter the broker.
+   */
+  #commitStatus(record: RegistrationRecord, status: SessionHostStatus, conn: ConnectionState, lateRequestId?: string): void {
     record.lastSequence = status.sequence;
     record.latestNativeSession = status.nativeSession ?? null;
     this.#observePeerStatus(record, status, conn);
+    if (lateRequestId !== undefined) record.completedActivityRequests.delete(lateRequestId);
     // The decoded object is the shared-contract snapshot (extra fields were
     // dropped by the shared parser, and the optional owned-work counts were
     // already normalized to a nonnegative safe integer or null). They are
@@ -4850,16 +4861,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
           expectedSessionEpoch: completed.expectedSessionEpoch,
         };
         if (classifyActivityResult(result, late, record.instanceId, this.generation, record.lastSequence) === "complete") {
-          const status = result.status!;
-          record.lastSequence = status.sequence;
-          record.latestNativeSession = status.nativeSession ?? null;
-          this.#observePeerStatus(record, status, conn);
-          record.completedActivityRequests.delete(result.requestId);
-          try {
-            record.handlers.onStatus(status);
-          } catch {
-            // Contained: the broker keeps serving subsequent frames.
-          }
+          this.#commitStatus(record, result.status!, conn, result.requestId);
         }
         return;
       }
@@ -4895,19 +4897,11 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       });
       return;
     }
-    const status = result.status!;
     // Commit the fresh observation exactly as an ordinary status snapshot.
     // The registration keeps one monotonic sequence fence for both pushed
     // frames and requested replies, so neither path self-invalidates a valid
     // current snapshot from the other.
-    record.lastSequence = status.sequence;
-    record.latestNativeSession = status.nativeSession ?? null;
-    this.#observePeerStatus(record, status, conn);
-    try {
-      record.handlers.onStatus(status);
-    } catch {
-      // Contained: the broker keeps serving subsequent frames.
-    }
+    this.#commitStatus(record, result.status!, conn);
     this.#settleActivity(record, pending, {
       requestId: result.requestId,
       status: "complete",

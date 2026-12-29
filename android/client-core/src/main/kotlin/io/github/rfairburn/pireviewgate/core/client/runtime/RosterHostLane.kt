@@ -37,7 +37,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
@@ -216,26 +215,22 @@ internal class RosterHostLane(
     ): RosterClientStep? {
         if (phase != HostLanePhase.ATTACHED) return null
         val reply = CompletableDeferred<RosterClientStep?>()
-        val delivered = try {
-            // Delivery is raced against the driver's own completion: a queue the driver
-            // will never drain again must not park a caller here forever.
-            select<Boolean> {
-                driver.onJoin { false }
-                signals.onSend(RosterSignal.Request(action, reply)) { channel -> !channel.isClosedForSend }
-            }
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (ignored: Throwable) {
-            false
-        }
+        // Delivery is raced against the driver's own completion: a queue the driver
+        // will never drain again must not park a caller here forever.
+        val delivered = sendDriverRequest(
+            driver = { driver },
+            signals = signals,
+            signal = { RosterSignal.Request(action, reply) },
+        )
         if (!delivered) return null
         // The reply is awaited against the same completion, so a call queued just before
         // the driver broke out — behind a channel-end notice, for instance — finishes with
         // an honest "never reached" instead of hanging on a deferred nobody will complete.
-        return select {
-            reply.onAwait { it }
-            driver.onJoin { null }
-        }
+        return awaitDriverReply<RosterClientStep?>(
+            driver,
+            reply,
+            { null },
+        )
     }
     // ------------------------------------------------------------- lifecycle
 

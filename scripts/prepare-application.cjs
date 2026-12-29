@@ -1714,19 +1714,21 @@ async function prepareApplication(options) {
   }
   if (status.current && status.reusedPreparedRoot) {
     // Touch-only change: refresh the recorded metadata so the next start is
-    // stat-only again. Best effort and never fatal to a launch.
+    // stat-only again. Best effort and never fatal to a launch. Another launch
+    // may have published a different generation since this one was leased: its
+    // marker is left alone, and only inputs checked under the lock are recorded.
     let refreshedMarker;
     const refreshLock = await acquireLockFile(path.join(stateRoot, LOCK_NAME), { waitMs: 0, pollMs: 0 });
     if (refreshLock) {
       try {
         const recheck = applicationStatus({ packageRoot, agentDir, stateRoot });
-        if (recheck.current && recheck.mode === "development") {
+        if (recheck.current && recheck.computedIdentity && recheck.preparedRoot === status.preparedRoot) {
           refreshedMarker = buildApplicationMarker({
             packageRoot,
             agentDir,
             mode: "development",
             preparedRoot: recheck.preparedRoot,
-            sourceIdentity: status.computedIdentity || computeInputIdentity(packageRoot),
+            sourceIdentity: recheck.computedIdentity,
           });
           writeMarker(stateRoot, MARKER_NAME, refreshedMarker, MAX_APPLICATION_MARKER_BYTES);
         }
@@ -1771,7 +1773,9 @@ async function prepareApplication(options) {
     const recheck = applicationStatus({ packageRoot, agentDir, stateRoot });
     if (recheck.current) {
       const current = await selectCurrentApplication({ packageRoot, agentDir, stateRoot, leasePid: options.leasePid, onCoordinationWait: options.onCoordinationWait });
-      if (current.coordinationUnavailable || current.status.reason === "lease-unavailable") {
+      // The state can change again while this selection waits for its own lock.
+      // Without a current, leased selection there is no root to hand back.
+      if (current.coordinationUnavailable || !current.status.current) {
         writeError("pi-review-gate: application state coordination is unavailable; try again.\n");
         return { mode: "failed", status: 1, stage: "coordination" };
       }

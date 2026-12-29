@@ -15,6 +15,7 @@ import type {
 import { createExecutorToolCatalog, rejectPreCutoverRequestFields } from "../tool-catalog";
 import { currentWatchObserver, type WatchObserver } from "../watch-events";
 import { parseWorkerMessage, WORKER_MESSAGE_DESCRIPTION, WORKER_MESSAGE_SCHEMA, WORKER_MESSAGE_SUBMITTED, WORKER_MESSAGE_TOOL_NAME } from "../worker-message";
+import { capturedOutputAccounting } from "./output-accounting";
 
 interface JsonRpcResponse {
   id: number;
@@ -739,16 +740,7 @@ class AppServerRpc {
 
   output(code: number | null, timedOut: boolean, aborted: boolean): ProcessRunResult {
     return {
-      stdout: this.stdoutCapture.value,
-      stderr: this.stderrCapture.value,
-      stdoutTruncated: this.stdoutCapture.truncated,
-      stderrTruncated: this.stderrCapture.truncated,
-      stdoutBytes: this.stdoutCapture.bytes,
-      stderrBytes: this.stderrCapture.bytes,
-      streamEvents: this.stdoutCapture.value.split("\n").filter(Boolean).length,
-      toolCalls: 0,
-      toolResultBytes: 0,
-      compactions: 0,
+      ...capturedOutputAccounting(this.stdoutCapture, this.stderrCapture),
       code,
       timedOut,
       aborted,

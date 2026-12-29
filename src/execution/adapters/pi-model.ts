@@ -50,6 +50,7 @@ import {
   TOOL_PROTECTION_BOOTSTRAP_ENV,
   type ToolProtectionLaunchPin,
 } from "../../tool-protection/coordinator";
+import { capturedOutputAccounting } from "./output-accounting";
 
 export interface PiExecutorOptions {
   model: string;
@@ -1760,16 +1761,7 @@ export class PiRpc {
 
   output(code: number | null, timedOut: boolean, aborted: boolean): ProcessRunResult {
     return {
-      stdout: this.stdout.value,
-      stderr: this.stderr.value,
-      stdoutTruncated: this.stdout.truncated,
-      stderrTruncated: this.stderr.truncated,
-      stdoutBytes: this.stdout.bytes,
-      stderrBytes: this.stderr.bytes,
-      streamEvents: this.stdout.value.split("\n").filter(Boolean).length,
-      toolCalls: 0,
-      toolResultBytes: 0,
-      compactions: 0,
+      ...capturedOutputAccounting(this.stdout, this.stderr),
       code,
       timedOut,
       aborted,

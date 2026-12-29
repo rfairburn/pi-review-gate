@@ -693,7 +693,9 @@ wrapper execs the launched application, so the shared CLI binds its invoking
 parent's native pid rather than a shell-provided number. Managed-runtime
 selection and lease publication are one coordinated step, so an update cannot
 delete a runtime between selection and leasing; a lease that cannot be published
-stops that selection instead of using unprotected code. The lease and the
+stops that selection instead of using unprotected code. For a managed Pi runtime
+that stops the launch with an error, even when another Pi copy could be used. An
+unsupported or invalid copy is still passed over as before. The lease and the
 selection decision are taken under one short coordination entry, so an update
 cannot reclaim the code a live Pi, web, or sidebar process selected. Consumer
 inventories are bounded: an incomplete or unreadable lease view skips

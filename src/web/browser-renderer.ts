@@ -982,29 +982,7 @@ function renderWait(response: RecordValue, args: RecordValue | undefined): Rende
     { text: `Generation: ${stringOrUnknown(response.generation)}` },
     { text: `Condition: ${formatValue(condition)}` },
   ];
-  switch (condition) {
-    case "ref":
-      lines.push({ text: `Ref: ${requestedValue(args, "ref")}` }, { text: `State: ${requestedValue(args, "state")}` });
-      break;
-    case "text":
-      lines.push(...waitTextLines(args));
-      break;
-    case "url":
-      lines.push({ text: `URL: ${requestedValue(args, "url")}` }, { text: `Match: ${requestedValue(args, "match")}` });
-      break;
-    case "navigation":
-    case "load":
-      lines.push({ text: `State: ${requestedValue(args, "state")}` });
-      break;
-    case "duration":
-      lines.push({ text: `Duration: ${requestedValue(args, "durationMs", "ms")}` });
-      break;
-    case "network_quiet":
-      break;
-    default:
-      lines.push({ text: "Wait criteria: [not recorded]", tone: "muted" });
-      break;
-  }
+  lines.push(...waitCriterionLines(condition, args));
   lines.push(
     { text: `Timeout: ${requestedValue(args, "timeoutMs", "ms")}` },
     { text: `Result: ${booleanOrUnknown(response.satisfied) === "true" ? "satisfied" : booleanOrUnknown(response.satisfied) === "false" ? "not satisfied" : "[unavailable]"}` },
@@ -1238,30 +1216,10 @@ function refusedBrowserRequest(view: BrowserView, args: RecordValue | undefined)
 
 function waitRequestLines(args: RecordValue): RenderLine[] {
   const condition = args.condition;
-  const lines: RenderLine[] = [{ text: `Condition: ${formatValue(condition)}` }];
-  switch (condition) {
-    case "ref":
-      lines.push({ text: `Ref: ${requestedValue(args, "ref")}` }, { text: `State: ${requestedValue(args, "state")}` });
-      break;
-    case "text":
-      lines.push(...waitTextLines(args));
-      break;
-    case "url":
-      lines.push({ text: `URL: ${requestedValue(args, "url")}` }, { text: `Match: ${requestedValue(args, "match")}` });
-      break;
-    case "navigation":
-    case "load":
-      lines.push({ text: `State: ${requestedValue(args, "state")}` });
-      break;
-    case "duration":
-      lines.push({ text: `Duration: ${requestedValue(args, "durationMs", "ms")}` });
-      break;
-    case "network_quiet":
-      break;
-    default:
-      lines.push({ text: "Wait criteria: [not recorded]", tone: "muted" });
-      break;
-  }
+  const lines: RenderLine[] = [
+    { text: `Condition: ${formatValue(condition)}` },
+    ...waitCriterionLines(condition, args),
+  ];
   if (hasArg(args, "timeoutMs")) lines.push({ text: `Timeout: ${requestedValue(args, "timeoutMs", "ms")}` });
   return lines;
 }
@@ -1347,6 +1305,26 @@ function submittedOptionLines(args: RecordValue | undefined): RenderLine[] {
     }
   }
   return lines;
+}
+
+function waitCriterionLines(condition: unknown, args: RecordValue | undefined): RenderLine[] {
+  switch (condition) {
+    case "ref":
+      return [{ text: `Ref: ${requestedValue(args, "ref")}` }, { text: `State: ${requestedValue(args, "state")}` }];
+    case "text":
+      return waitTextLines(args);
+    case "url":
+      return [{ text: `URL: ${requestedValue(args, "url")}` }, { text: `Match: ${requestedValue(args, "match")}` }];
+    case "navigation":
+    case "load":
+      return [{ text: `State: ${requestedValue(args, "state")}` }];
+    case "duration":
+      return [{ text: `Duration: ${requestedValue(args, "durationMs", "ms")}` }];
+    case "network_quiet":
+      return [];
+    default:
+      return [{ text: "Wait criteria: [not recorded]", tone: "muted" }];
+  }
 }
 
 function waitTextLines(args: RecordValue | undefined): RenderLine[] {

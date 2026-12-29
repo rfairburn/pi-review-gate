@@ -311,7 +311,13 @@ interface ReviewWindowArtifactInput {
 }
 
 export async function syncReviewWindowArtifacts(input: ReviewWindowArtifactInput): Promise<void> {
-  await writeWindowArtifacts(input, input.dir);
+  const work = new BundleInitialization();
+  try {
+    await writeWindowArtifacts(input, input.dir, work);
+  } finally {
+    // The caller may retry in this directory. No write from this attempt may land after it fails.
+    await work.drain();
+  }
 }
 
 /** A no-review exchange is subject to the same native ownership boundary. */
@@ -328,7 +334,7 @@ export async function syncNativeReviewWindowArtifacts(
   }
 }
 
-async function writeWindowArtifacts(input: ReviewWindowArtifactInput, dir: string, work = new BundleInitialization()): Promise<void> {
+async function writeWindowArtifacts(input: ReviewWindowArtifactInput, dir: string, work: BundleInitialization): Promise<void> {
   const prior = await priorToolHistory(input.dir);
   const exchanges = await unsealedExchanges(input.dir, input.exchanges.slice(-1), work);
   const { history, byExchange } = planToolHistory(prior, exchanges, []);

@@ -4,6 +4,7 @@ import { parseReviewResult, type ReviewResult } from "../schema";
 import { parseClaudeUsage } from "../usage";
 import { ClaudeStreamJsonParser, ClaudeStreamActivityExtractor } from "../execution/progress";
 import {
+  applyProcessMetadata,
   processFailureResult,
   processTelemetry,
   reviewerArtifactPaths,
@@ -91,9 +92,7 @@ export class ClaudeCliAdapter implements ModelAdapter {
 
     const result = parseReviewResult(req.id, parsed.text, artifacts.rawOutput);
     result.usage = usage;
-    result.telemetry = processTelemetry(output);
-    result.processSettlement = output.processSettlement;
-    result.diagnostic = output.terminationError;
+    applyProcessMetadata(result, output);
     return result;
   }
 }

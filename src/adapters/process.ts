@@ -717,6 +717,12 @@ export function processTelemetry(output: ProcessRunResult): ReviewerInvocationTe
   };
 }
 
+export function applyProcessMetadata(result: ReviewResult, output: ProcessRunResult): void {
+  result.telemetry = processTelemetry(output);
+  result.processSettlement = output.processSettlement;
+  result.diagnostic = output.terminationError;
+}
+
 function emptyProcessResult(overrides: Partial<ProcessRunResult> = {}): ProcessRunResult {
   return {
     stdout: "",

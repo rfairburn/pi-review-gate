@@ -4,6 +4,7 @@ import type { CodexCliDeciderConfig } from "../config";
 import { parseReviewResult, REVIEW_OUTPUT_JSON_SCHEMA, type ReviewResult } from "../schema";
 import { CodexJsonlReviewExtractor, extractCodexReviewFromJsonl } from "../usage";
 import {
+  applyProcessMetadata,
   processFailureResult,
   type ProcessRunResult,
   processTelemetry,
@@ -149,9 +150,7 @@ export class CodexCliAdapter implements ModelAdapter {
     const finalText = finalFile.text.trim() ? finalFile.text : extracted.text || output.stdout;
     const result = parseReviewResult(req.id, finalText, artifacts.rawOutput);
     result.usage = usage;
-    result.telemetry = processTelemetry(output);
-    result.processSettlement = output.processSettlement;
-    result.diagnostic = output.terminationError;
+    applyProcessMetadata(result, output);
     if (result.verdict === "error" && codexSandboxFailed(output.stderr)) {
       return {
         ...reviewerErrorResult(

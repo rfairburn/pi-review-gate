@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
+import { ANDROID_SIGNING_CERT_SHA256, androidToolResult, releaseAndroidAssets } from "./helpers/release-android-fixture";
 import { copyReleaseFixtureTree, loadReleaseModule } from "./helpers/release-scripts";
 import { withLoopbackServer } from "./helpers/release-loopback";
 import type { LoopbackHandler, LoopbackStats } from "./helpers/release-loopback";
@@ -22,32 +23,10 @@ const publish = loadReleaseModule<PublishModule & {
   isOwnedDraft(release: unknown, eligibility: Eligibility): boolean;
 }>("publish.cjs");
 const changelog = loadReleaseModule<ChangelogModule>("changelog.cjs");
-const android = loadReleaseModule<{
-  SCHEMA: string; TOOLCHAIN: Record<string, unknown>;
-  identity(eligibility: Eligibility): Record<string, unknown>;
-}>("android.cjs");
-const CERT = "a".repeat(64);
+
 function androidRun(file: string, args: string[]) {
   const n = Number(args.at(-1)?.match(/-b([0-9]+)\.apk$/)?.[1] ?? 2);
-  if (file.endsWith("aapt2")) return { status: 0, stdout: `package: name='io.github.rfairburn.pireviewgate' versionCode='${n}' versionName='0.1.0+${n}'\nminSdkVersion:'33'\ntargetSdkVersion:'37'\n` };
-  // Pinned build-tools 37.0.0 labels the one signer per verification run: `V3.0 Signer:`
-  // for the default run, `V2 Signer:` for the independent forced SDK 24–27 run.
-  if (args[0] === "verify") {
-    const forcedV2 = args.includes("--min-sdk-version");
-    const label = forcedV2 ? "V2 Signer:" : "V3.0 Signer:";
-    return { status: 0, stdout: `Verified using v2 scheme (APK Signature Scheme v2): ${forcedV2}\nVerified using v3 scheme (APK Signature Scheme v3): ${!forcedV2}\nNumber of signers: 1\n${label} certificate SHA-256 digest: ${CERT}\n` };
-  }
-  return { status: 0, stdout: "" };
-}
-function fakeAndroidAssets(eligibility: Eligibility) {
-  const apk = Buffer.from(`signed APK fixture for ${eligibility.target}`);
-  const sha256 = common.sha256Buffer(apk);
-  const provenance = { schema: android.SCHEMA, source: android.identity(eligibility), unsigned: { sha256: "b".repeat(64), size: 12 }, signed: { sha256, size: apk.length }, certificateSha256: CERT, toolchain: android.TOOLCHAIN };
-  return [
-    { filename: `pi-review-gate-b${eligibility.n}.apk`, buffer: apk },
-    { filename: "ANDROID_SHA256SUMS", buffer: Buffer.from(`${sha256}  pi-review-gate-b${eligibility.n}.apk\n`) },
-    { filename: "android-provenance.json", buffer: Buffer.from(`${JSON.stringify(provenance, null, 2)}\n`) },
-  ].map((asset) => ({ ...asset, sha256: common.sha256Buffer(asset.buffer), size: asset.buffer.length }));
+  return androidToolResult(n, file, args);
 }
 
 const TARGET = "c".repeat(40);
@@ -64,7 +43,7 @@ function baseEnv(overrides: Partial<Record<string, string>> = {}): Record<string
     GITHUB_SHA: TARGET,
     GITHUB_TOKEN: TOKEN,
     ANDROID_HOME: "/mock-sdk",
-    ANDROID_SIGNING_CERT_SHA256: CERT,
+    ANDROID_SIGNING_CERT_SHA256,
     ...overrides,
   };
 }
@@ -593,7 +572,7 @@ function publishWith(repo: SyntheticRepo, github: MockGithub, overrides: {
   const androidEligibility = overrides.env?.GITHUB_SHA === repo.mainChild
     ? { ...eligibilityFor(repo), n: 1, tag: "b1", version: "0.1.0-dev.1", target: repo.mainChild }
     : eligibilityFor(repo);
-  const androidAssets = fakeAndroidAssets(androidEligibility);
+  const androidAssets = releaseAndroidAssets(androidEligibility);
   for (const asset of androidAssets) writeFileSync(join(scratch, asset.filename), asset.buffer);
   return publish.publishRelease({
     env: { ...baseEnv({ GITHUB_SHA: repo.mergeCommit }), EXPECTED_SIGNED_SHA256: androidAssets[0].sha256, EXPECTED_SIGNED_METADATA_SHA256: androidAssets[2].sha256, ...overrides.env, ANDROID_RELEASE_DIR: scratch },
@@ -622,7 +601,7 @@ function seedPublishedRelease(github: MockGithub, repo: SyntheticRepo, releaseId
   const eligibility = eligibilityFor(repo);
   const build = fakeBuildArtifacts(eligibility);
   github.tags.set("refs/tags/b2", repo.mergeCommit);
-  const assets = [...build.assets, ...fakeAndroidAssets(eligibility)].map((asset, index) => {
+  const assets = [...build.assets, ...releaseAndroidAssets(eligibility)].map((asset, index) => {
     const id = releaseId * 10 + index;
     const content = corrupt && asset.filename.endsWith(".tgz") ? Buffer.from("corrupted published bytes") : asset.buffer;
     github.assetContents.set(id, content);

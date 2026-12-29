@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { ANDROID_SIGNING_CERT_SHA256, androidToolResult, releaseAndroidAssets } from "./helpers/release-android-fixture";
 import { loadReleaseModule } from "./helpers/release-scripts";
 
 type Loose = any;
@@ -20,7 +21,6 @@ const android = loadReleaseModule<Loose>("android.cjs");
 
 const REPO = "rfairburn/pi-review-gate";
 const WORKFLOW_REF = `${REPO}/.github/workflows/release.yml@refs/heads/main`;
-const CERT = "a".repeat(64);
 const NOTES_SHA = "d".repeat(64);
 const RUN_ID = "777";
 const ATTEMPT = "2";
@@ -92,7 +92,7 @@ function branchEnv(repo: Repo, overrides: Record<string, string | undefined> = {
     GITHUB_TOKEN: "test-token",
     RELEASE_BRANCH_PLAN: plan(repo),
     ANDROID_HOME: "/mock-sdk",
-    ANDROID_SIGNING_CERT_SHA256: CERT,
+    ANDROID_SIGNING_CERT_SHA256,
     ...overrides,
   };
 }
@@ -212,27 +212,6 @@ class Mock {
   };
 }
 
-function androidRun(file: string, args: string[]) {
-  if (file.endsWith("aapt2")) return { status: 0, stdout: `package: name='io.github.rfairburn.pireviewgate' versionCode='${N}' versionName='0.1.0+${N}'\nminSdkVersion:'33'\ntargetSdkVersion:'37'\n` };
-  if (args[0] === "verify") {
-    const forcedV2 = args.includes("--min-sdk-version");
-    return { status: 0, stdout: `Verified using v2 scheme (APK Signature Scheme v2): ${forcedV2}\nVerified using v3 scheme (APK Signature Scheme v3): ${!forcedV2}\nNumber of signers: 1\n${forcedV2 ? "V2 Signer:" : "V3.0 Signer:"} certificate SHA-256 digest: ${CERT}\n` };
-  }
-  return { status: 0, stdout: "" };
-}
-
-function androidAssets(sourceSha: string) {
-  const eligibility = { n: N, tag: `b${N}`, target: sourceSha };
-  const apk = Buffer.from(`signed APK fixture for ${sourceSha}`);
-  const sha256 = common.sha256Buffer(apk);
-  const provenance = { schema: android.SCHEMA, source: android.identity(eligibility), unsigned: { sha256: "b".repeat(64), size: 12 }, signed: { sha256, size: apk.length }, certificateSha256: CERT, toolchain: android.TOOLCHAIN };
-  return [
-    { filename: `pi-review-gate-b${N}.apk`, buffer: apk },
-    { filename: "ANDROID_SHA256SUMS", buffer: Buffer.from(`${sha256}  pi-review-gate-b${N}.apk\n`) },
-    { filename: "android-provenance.json", buffer: Buffer.from(`${JSON.stringify(provenance, null, 2)}\n`) },
-  ].map((asset) => ({ ...asset, sha256: common.sha256Buffer(asset.buffer), size: asset.buffer.length }));
-}
-
 function fakeBuild({ eligibility }: { eligibility: Loose }) {
   const tarballFilename = publish.tarballFilenameFor(eligibility.version);
   const tarball = Buffer.from(`tarball for ${eligibility.target}`);
@@ -260,14 +239,14 @@ const verifyFold = (expected = NOTES_SHA) => (input: { repoRoot: string; base: s
 async function runPublish(repo: Repo, github: Mock, options: { env?: Record<string, string | undefined>; androidSource?: string; fold?: Loose; inspectOnly?: boolean; build?: Loose } = {}) {
   const scratch = mkdtempSync(join(tmpdir(), "release-branch-scratch-"));
   try {
-    const assets = androidAssets(options.androidSource ?? repo.target);
+    const assets = releaseAndroidAssets({ n: N, tag: `b${N}`, target: options.androidSource ?? repo.target });
     for (const asset of assets) writeFileSync(join(scratch, asset.filename), asset.buffer);
     return await publish.publishRelease({
       env: { ...branchEnv(repo), EXPECTED_SIGNED_SHA256: assets[0].sha256, EXPECTED_SIGNED_METADATA_SHA256: assets[2].sha256, ANDROID_RELEASE_DIR: scratch, RUNNER_TEMP: scratch, ...options.env },
       fetchImpl: github.fetch,
       projectRoot: repo.root,
       scratchRoot: scratch,
-      androidRun,
+      androidRun: (file: string, args: string[]) => androidToolResult(N, file, args),
       inspectOnly: options.inspectOnly,
       verifyFold: options.fold ?? verifyFold(),
       buildArtifacts: options.build ?? fakeBuild,

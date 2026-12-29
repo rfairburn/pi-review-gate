@@ -399,10 +399,11 @@ See the shipped orchestrator skill's recovery runbook
 The page cache is force-removed on session/application shutdown. Shutdown also removes
 settled subtask wave roots, completed execution manifests, and review bundles. A
 settled wave root stays if a Git process may still be using it, and a message names
-it. All of them stay if a Git process that the application had to stop is still
-running. Only genuinely unlanded recovery checkpoints are preserved for exact-session
-restart. Clean
-worktrees are removed after completion; dirty or conflicted worktrees are preserved for
+it. If a Git process the application tried to stop is still running, shutdown
+keeps all settled wave roots. This exception does not cover completed execution
+manifests or review bundles. Only genuinely unlanded recovery checkpoints are
+preserved for exact-session restart. Clean worktrees are removed after completion;
+dirty or conflicted worktrees are preserved for
 diagnosis ([Delegated execution](delegated-execution.md#landing-and-source-preservation)).
 
 If a continued task's worktree is missing, it is recreated from the verified
@@ -418,8 +419,11 @@ Subtasks and review checkpoints also wait up to 60 seconds for any Git process
 they had to stop, for example because it ran too long. If that process may still
 be running, the step fails with `cleanup_unconfirmed` and nothing is retried. A
 worktree that Git may still be using is kept, and while such a process runs, so are
-the worktrees of other subtasks that finish. So is a temporary folder it may
-still be using, and the message names it; delete it once no Git process uses it.
+the worktrees of other subtasks that finish. If Git may still be using a
+temporary folder, the application keeps it and reports its path. If Git gets
+stuck during initial workspace capture, look for the path in a separate Node.js
+process warning, not in the capture error. Delete the folder only once no Git
+process uses it.
 These folders hold line-ending conversions, conflict merges, comparisons, salvage
 indexes (`pi-review-salvage-*`), index checks (`pi-review-gate-index-*`) and ignore
 matching (`pi-review-gate-ignore-*`). Index files in a review checkpoint's own folder

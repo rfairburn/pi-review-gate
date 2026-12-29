@@ -1,0 +1,1 @@
+- Clarify which folders shutdown keeps when Git is still running and where to find the retained folder path after a stalled workspace capture.

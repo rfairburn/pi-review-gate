@@ -784,18 +784,33 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // session's orchestrator-turn occurrences; correlation state is per
     // session and cleared at both boundaries.
     orchestratorTurnTracker.resetSession();
-    await executionTools.shutdown();
-    await webTools?.cleanup();
-    await cleanupReviewBundles(
+    // #1415: a controller save can reject after it has done the in-memory
+    // shutdown transitions. Finish every remaining application cleanup step,
+    // including session persistence and detach, before surfacing the failure.
+    const shutdownFailures: unknown[] = [];
+    const attemptShutdown = async (operation: () => Promise<unknown>): Promise<void> => {
+      try {
+        await operation();
+      } catch (error) {
+        shutdownFailures.push(error);
+      }
+    };
+    await attemptShutdown(() => executionTools.shutdown());
+    await attemptShutdown(async () => { await webTools?.cleanup(); });
+    await attemptShutdown(() => cleanupReviewBundles(
       state,
       config.deleteSpawnedPiSessionsOnCleanup === true,
       (message) => void sendNotice(pi, message),
-    );
-    await reviewTurn.drainEvidenceCaptures();
-    await sessionPersistence.persist(true);
-    await sessionPersistence.drain();
-    await executionTools.detach();
+    ));
+    await attemptShutdown(() => reviewTurn.drainEvidenceCaptures());
+    await attemptShutdown(() => sessionPersistence.persist(true));
+    await attemptShutdown(() => sessionPersistence.drain());
+    await attemptShutdown(() => executionTools.detach());
     discardSessionState(state);
+    if (shutdownFailures.length === 1) throw shutdownFailures[0];
+    if (shutdownFailures.length > 1) {
+      throw new AggregateError(shutdownFailures, "Session shutdown completed with multiple failures.");
+    }
   });
 
   registerHook(pi, "session_start", async (...args) => {

@@ -1123,6 +1123,11 @@ export class BackgroundExecutionController {
   /** The attached tasks that chose a model, with their leases; dispatch leaves them alone. */
   private readonly reservedLaunches = new Map<string, ExecutorPoolLease>();
   private shuttingDown = false;
+  /** #1415: save failures are recorded even when a best-effort caller catches
+   * them, so shutdown can finish cleanup and still report the failure. */
+  private shutdownFailureState?: {
+    errors: unknown[];
+  };
   /** Depth of in-flight detach() calls; > 0 fences group attachment. */
   private detaching = 0;
   private detachEpoch = 0;
@@ -5196,7 +5201,18 @@ export class BackgroundExecutionController {
     // restored/queued continuation may still be queued behind startup. Fail it
     // now so an interrupt during preprocessing cannot dispatch afterwards.
     this.failUndeliveredContinuation(task, "Task was interrupted before the queued continuation was dispatched to an executor.");
-    await this.save(group);
+    // #1415: the command is already in memory. If this prerequisite save
+    // rejects, still deliver the abort and settle the worker; the error is
+    // rethrown after that cleanup and final save attempt.
+    const persistenceErrors: unknown[] = [];
+    const persistenceError = (): unknown => persistenceErrors.length === 1
+      ? persistenceErrors[0]
+      : new AggregateError(persistenceErrors, persistenceErrors.map(messageOf).join("; "));
+    try {
+      await this.save(group);
+    } catch (error) {
+      persistenceErrors.push(error);
+    }
     let transportMessage = "No verified adapter interrupt was available; terminated the owned executor process group.";
     let transport: Promise<ExecutorInteractionAcknowledgement> | undefined;
     if (runtime.control?.capabilities.interrupt) {
@@ -5237,8 +5253,10 @@ export class BackgroundExecutionController {
       try {
         await this.save(group);
       } catch (error) {
-        throw new Error(`Abort requested, stop unconfirmed. ${command.error} Durability warning: ${messageOf(error)}`, { cause: error });
+        persistenceErrors.push(error);
+        throw new Error(`Abort requested, stop unconfirmed. ${command.error} Durability warning: ${messageOf(persistenceError())}`, { cause: error });
       }
+      if (persistenceErrors.length > 0) throw persistenceError();
       return { kind: "settled", inspection: this.inspect(group.executionId, task.taskId) };
     }
     command.status = "acknowledged";
@@ -5249,8 +5267,13 @@ export class BackgroundExecutionController {
     try {
       await this.save(group);
     } catch (error) {
-      return { kind: "settled", inspection: this.interruptWarning(group, task, input.mode, error) };
+      persistenceErrors.push(error);
+      // Preserve the existing final-save warning when it is the only
+      // failure; if the prerequisite save also failed, retain that rejection.
+      if (persistenceErrors.length > 1) throw persistenceError();
+      return { kind: "settled", inspection: this.interruptWarning(group, task, input.mode, persistenceError()) };
     }
+    if (persistenceErrors.length > 0) throw persistenceError();
     if (input.mode === "interrupt_with_merge") return { kind: "merge" };
     return { kind: "settled", inspection: this.inspect(group.executionId, task.taskId) };
   }
@@ -6213,48 +6236,85 @@ export class BackgroundExecutionController {
   }
 
   async shutdown(): Promise<void> {
-    this.wakes.clearReviewWakes("shutdown");
-    this.shuttingDown = true;
-    this.wakes.clearWatches("shutdown");
-    // Quiesce force-merges that are waiting for source workspace access so
-    // shutdown cannot hang behind another mutation or conflict gate.
-    for (const pending of this.pendingForceMerges.values()) {
-      pending.abort.abort(new Error(
-        "Force-merge cancelled: the application is shutting down while the merge waited for source workspace access; no checkpoint landed and the main workspace is unchanged.",
-      ));
-    }
-    for (const group of this.groups.values()) {
-      for (const task of group.tasks) {
-        if (!isActiveTaskState(task.state)) continue;
-        transitionTask(group, task, "stopped_for_application_exit", "shutdown");
-        task.summary = this.runtimes.has(task.taskId)
-          ? "Stopping executor for application shutdown."
-          : "Queued task stopped before dispatch for application shutdown.";
-        task.updatedAt = new Date().toISOString();
+    const state = { errors: [] as unknown[] };
+    this.shutdownFailureState = state;
+    const attempt = async (operation: () => Promise<unknown>): Promise<void> => {
+      try {
+        await operation();
+      } catch (error) {
+        this.recordShutdownFailure(error);
       }
-      await this.save(group);
+    };
+    try {
+      this.wakes.clearReviewWakes("shutdown");
+      this.shuttingDown = true;
+      this.wakes.clearWatches("shutdown");
+      // Quiesce force-merges that are waiting for source workspace access so
+      // shutdown cannot hang behind another mutation or conflict gate. Each
+      // signal is independent: one refusal must not skip the other workers.
+      for (const pending of [...this.pendingForceMerges.values()]) {
+        try {
+          pending.abort.abort(new Error(
+            "Force-merge cancelled: the application is shutting down while the merge waited for source workspace access; no checkpoint landed and the main workspace is unchanged.",
+          ));
+        } catch (error) {
+          this.recordShutdownFailure(error);
+        }
+      }
+      for (const group of this.groups.values()) {
+        for (const task of group.tasks) {
+          if (!isActiveTaskState(task.state)) continue;
+          transitionTask(group, task, "stopped_for_application_exit", "shutdown");
+          task.summary = this.runtimes.has(task.taskId)
+            ? "Stopping executor for application shutdown."
+            : "Queued task stopped before dispatch for application shutdown.";
+          task.updatedAt = new Date().toISOString();
+        }
+        // A rejected save is a durability failure, not a reason to skip the
+        // remaining groups or the abort/settlement phase below.
+        await attempt(() => this.save(group));
+      }
+      for (const runtime of [...this.runtimes.values()]) {
+        try {
+          runtime.abort.abort(new Error("session_shutdown"));
+        } catch (error) {
+          this.recordShutdownFailure(error);
+        }
+      }
+      await Promise.allSettled([...this.runtimes.values()].map((runtime) => runtime.promise));
+      await Promise.allSettled([...this.pendingForceMerges.values()].map((pending) => pending.done));
+      // #682: a markClean already committing validated clearance settles under
+      // this owner before cleanup and final persistence, so a cleared gate is
+      // never left installed (and persisted) for a group cleanup then removes.
+      // New and post-validation markClean calls are refused while shutting down.
+      await attempt(() => this.drainOwnerCommits());
+      await attempt(() => this.quiesceSaveTails());
+      await attempt(() => this.cleanupSettledArtifacts((error) => {
+        this.recordShutdownFailure(error);
+      }));
+      // cleanupSettledArtifacts may itself save; quiesce again so shutdown alone
+      // guarantees no save-tail entries remain (settled tails prune themselves,
+      // but the prune callback can still be queued when cleanup returns).
+      await attempt(() => this.quiesceSaveTails());
+      try {
+        this.updateIndicator();
+      } catch (error) {
+        this.recordShutdownFailure(error);
+      }
+      if (state.errors.length === 1) throw state.errors[0];
+      if (state.errors.length > 1) {
+        throw new AggregateError(
+          state.errors,
+          `Application shutdown completed with ${state.errors.length} failures: ${state.errors.map(messageOf).join("; ")}`,
+        );
+      }
+      // Shutdown deliberately does NOT clear source uncertainty: settled runtime
+      // promises are not proof that a recoverable operation's owned writer is
+      // gone. Outstanding tokens stay owned and any uncertainty remains until an
+      // authoritative re-establishment, so this cannot publish a false zero.
+    } finally {
+      if (this.shutdownFailureState === state) this.shutdownFailureState = undefined;
     }
-    for (const runtime of this.runtimes.values()) {
-      runtime.abort.abort(new Error("session_shutdown"));
-    }
-    await Promise.allSettled([...this.runtimes.values()].map((runtime) => runtime.promise));
-    await Promise.allSettled([...this.pendingForceMerges.values()].map((pending) => pending.done));
-    // #682: a markClean already committing validated clearance settles under
-    // this owner before cleanup and final persistence, so a cleared gate is
-    // never left installed (and persisted) for a group cleanup then removes.
-    // New and post-validation markClean calls are refused while shutting down.
-    await this.drainOwnerCommits();
-    await this.quiesceSaveTails();
-    await this.cleanupSettledArtifacts();
-    // cleanupSettledArtifacts may itself save; quiesce again so shutdown alone
-    // guarantees no save-tail entries remain (settled tails prune themselves,
-    // but the prune callback can still be queued when cleanup returns).
-    await this.quiesceSaveTails();
-    this.updateIndicator();
-    // Shutdown deliberately does NOT clear source uncertainty: settled runtime
-    // promises are not proof that a recoverable operation's owned writer is
-    // gone. Outstanding tokens stay owned and any uncertainty remains until an
-    // authoritative re-establishment, so this cannot publish a false zero.
   }
 
   /**
@@ -6282,7 +6342,7 @@ export class BackgroundExecutionController {
     onQuiesced?.();
   }
 
-  async cleanupSettledArtifacts(): Promise<void> {
+  async cleanupSettledArtifacts(onSaveError?: (error: unknown) => void): Promise<void> {
     // Opt-in only: with the setting Off, every spawned native Pi session stays
     // in Pi's own store. On, a session is deleted only as part of the existing
     // removal of the artifact root that recorded it, and only after that root
@@ -6392,7 +6452,12 @@ export class BackgroundExecutionController {
           }
         }
       } else if (settled.length > 0) {
-        await this.save(group);
+        try {
+          await this.save(group);
+        } catch (error) {
+          if (!onSaveError) throw error;
+          onSaveError(error);
+        }
       }
     }
     if (kept.size > 0) {
@@ -7373,7 +7438,22 @@ export class BackgroundExecutionController {
       .slice(-RECENT_ACTIVITY_LIMIT);
   }
 
+  private recordShutdownFailure(error: unknown): void {
+    const state = this.shutdownFailureState;
+    if (!state) return;
+    if (!state.errors.includes(error)) state.errors.push(error);
+  }
+
   private async save(group: BackgroundExecutionGroup): Promise<PersistedGroupRevision> {
+    try {
+      return await this.saveGroup(group);
+    } catch (error) {
+      this.recordShutdownFailure(error);
+      throw error;
+    }
+  }
+
+  private async saveGroup(group: BackgroundExecutionGroup): Promise<PersistedGroupRevision> {
     if (this.groups.get(group.executionId) !== group) {
       throw new Error(`Execution ${group.executionId} was detached before it could be saved.`);
     }

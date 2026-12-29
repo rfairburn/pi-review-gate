@@ -355,27 +355,9 @@ internal class DefaultPeerByteChannel(
         }
     }
 
-    private suspend fun respondToPing(payload: ByteArray) {
-        val cost = payload.size + CONTROL_FRAME_OVERHEAD
-        if (!reservation.tryReserve(cost)) {
-            finalizeWith(WsFrameReader.CLOSE_ABNORMAL, "control queue bound")
-            return
-        }
-        val frame = OutboundFrame(
-            fin = true,
-            opcode = WsFrameCodec.OP_PONG,
-            payload = payload.copyOf(),
-            cost = cost,
-            admittedEpoch = sendGuard.epoch(),
-            messageGuard = PeerSendGuard.NONE,
-            admittedMessageEpoch = 0L,
-            completion = CompletableDeferred(),
-            control = true,
-        )
-        if (!enqueue(frame)) {
-            frame.releaseReservation(reservation)
-            finalizeWith(WsFrameReader.CLOSE_ABNORMAL, "control send failed")
-        }
+    private fun respondToPing(payload: ByteArray) {
+        val refusal = enqueueControlFrame(WsFrameCodec.OP_PONG, payload, copyPayload = true)
+        if (refusal != null) finalizeWith(WsFrameReader.CLOSE_ABNORMAL, refusal)
     }
 
     // --- writer -----------------------------------------------------------------
@@ -562,16 +544,24 @@ internal class DefaultPeerByteChannel(
     // --- teardown ---------------------------------------------------------------
 
     /**
-     * Queue one polite close reply through the shared writer, so it is ordered
+     * Queue one control frame through the shared writer, so it is ordered
      * against data frames and bounded by the same outbound accounting.
+     *
+     * [copyPayload] takes a defensive copy, only once its cost is reserved.
+     * Returns null when queued, otherwise why it was refused. A refused frame
+     * holds no reservation, and the caller decides whether that ends the channel.
      */
-    private fun enqueueControlFrame(opcode: Int, payload: ByteArray) {
+    private fun enqueueControlFrame(
+        opcode: Int,
+        payload: ByteArray,
+        copyPayload: Boolean = false,
+    ): String? {
         val cost = payload.size + CONTROL_FRAME_OVERHEAD
-        if (!reservation.tryReserve(cost)) return
+        if (!reservation.tryReserve(cost)) return "control queue bound"
         val frame = OutboundFrame(
             fin = true,
             opcode = opcode,
-            payload = payload,
+            payload = if (copyPayload) payload.copyOf() else payload,
             cost = cost,
             admittedEpoch = sendGuard.epoch(),
             messageGuard = PeerSendGuard.NONE,
@@ -579,7 +569,9 @@ internal class DefaultPeerByteChannel(
             completion = CompletableDeferred(),
             control = true,
         )
-        if (!enqueue(frame)) frame.releaseReservation(reservation)
+        if (enqueue(frame)) return null
+        frame.releaseReservation(reservation)
+        return "control send failed"
     }
 
     /**

@@ -1527,8 +1527,47 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     return creation === undefined || (creation === true ? this.#createWorkspaceNegotiated() : this.#cloneWorkspaceNegotiated());
   }
 
-  #createBindingIsLive(): boolean {
+  /**
+   * Whether this binding can still carry owner work. This deliberately does not
+   * require a subscription: create and control lanes can be live while ready.
+   */
+  #bindingIsLive(): boolean {
     return this.#state !== "finished" && !this.#fenced;
+  }
+
+  /** Live binding and current grant, re-proved after the synchronous callout. */
+  #bindingAuthorized(): boolean {
+    if (!this.#bindingIsLive()) return false;
+    if (!this.#authorized()) return false;
+    return this.#bindingIsLive();
+  }
+
+  /** The exact run of the current subscribed, unfenced lifetime. */
+  #runIsCurrent(hostRunId: string): boolean {
+    return this.#state === "subscribed" && !this.#fenced && this.#subscriptionRun === hostRunId;
+  }
+
+  /** Current run and binding grant, re-proved around one authorizer callout. */
+  #runAuthorized(hostRunId: string): boolean {
+    if (!this.#runIsCurrent(hostRunId)) return false;
+    if (!this.#bindingAuthorized()) return false;
+    return this.#runIsCurrent(hostRunId);
+  }
+
+  /** Exact run and subscription lifetime, without an authorization callout. */
+  #runGenerationIsCurrent(hostRunId: string, generation: number): boolean {
+    return this.#subscriptionGeneration === generation && this.#runIsCurrent(hostRunId);
+  }
+
+  /** Current run, grant, and exact subscription lifetime around one callout. */
+  #runGenerationAuthorized(hostRunId: string, generation: number): boolean {
+    if (!this.#runGenerationIsCurrent(hostRunId, generation)) return false;
+    if (!this.#runAuthorized(hostRunId)) return false;
+    return this.#runGenerationIsCurrent(hostRunId, generation);
+  }
+
+  #createBindingIsLive(): boolean {
+    return this.#bindingIsLive();
   }
 
   /**
@@ -1537,9 +1576,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    * teardown, or replacement that happens inside that callout fail closed.
    */
   #createStillAuthorized(): boolean {
-    if (!this.#createBindingIsLive()) return false;
-    if (!this.#authorized()) return false;
-    return this.#createBindingIsLive();
+    return this.#bindingAuthorized();
   }
 
   /**
@@ -1871,7 +1908,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    * subscription was retired, fails here instead of reaching a provider.
    */
   #nativeRunIsCurrent(hostRunId: string): boolean {
-    return this.#state === "subscribed" && !this.#fenced && this.#subscriptionRun === hostRunId;
+    return this.#runIsCurrent(hostRunId);
   }
 
   /**
@@ -1881,9 +1918,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    * teardown, or a run replacement that happens inside that callout fails closed.
    */
   #nativeCreateStillAuthorized(hostRunId: string): boolean {
-    if (!this.#createBindingIsLive() || !this.#nativeRunIsCurrent(hostRunId)) return false;
-    if (!this.#authorized()) return false;
-    return this.#createBindingIsLive() && this.#nativeRunIsCurrent(hostRunId);
+    return this.#runAuthorized(hostRunId);
   }
 
   /**
@@ -1894,9 +1929,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    * new subscription to the same run — never reaches the provider.
    */
   #nativeCreateStillInLifetime(hostRunId: string, generation: number): boolean {
-    if (this.#subscriptionGeneration !== generation) return false;
-    if (!this.#nativeCreateStillAuthorized(hostRunId)) return false;
-    return this.#subscriptionGeneration === generation;
+    return this.#runGenerationAuthorized(hostRunId, generation);
   }
 
   /**
@@ -2113,10 +2146,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   // ------------------------------------------------------------------- rename
 
   #renameStillAuthorized(hostRunId: string): boolean {
-    const current = (): boolean => this.#state === "subscribed" && !this.#fenced
-      && this.#subscriptionRun === hostRunId;
-    if (!current() || !this.#authorized()) return false;
-    return current(); // Re-prove lifecycle/run after the authorizer callout.
+    return this.#runAuthorized(hostRunId);
   }
 
   #onRenameRequest(frame: RosterBridgeRenameRequestFrame): void {
@@ -2179,10 +2209,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   }
 
   #nativeRenameStillAuthorized(hostRunId: string, generation: number): boolean {
-    const current = (): boolean => this.#state === "subscribed" && !this.#fenced
-      && this.#subscriptionRun === hostRunId && this.#subscriptionGeneration === generation;
-    if (!current() || !this.#authorized()) return false;
-    return current(); // Re-prove lifecycle/run/subscription after the authorizer callout.
+    return this.#runGenerationAuthorized(hostRunId, generation);
   }
 
   #nativeRenameSelectionCurrent(request: OwnerCodexRenameRequest): boolean {
@@ -2292,21 +2319,17 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    * no row, selection, focus, or native tuple is ever consulted.
    */
   #savedRunCurrent(hostRunId: string): boolean {
-    return this.#state === "subscribed" && !this.#fenced && this.#subscriptionRun === hostRunId;
+    return this.#runIsCurrent(hostRunId);
   }
 
   /** Binding live and authorized, re-proved after the injected authorizer callout. */
   #savedBindingAuthorized(): boolean {
-    if (!this.#createBindingIsLive()) return false;
-    if (!this.#authorized()) return false;
-    return this.#createBindingIsLive();
+    return this.#bindingAuthorized();
   }
 
   /** Transport, binding, and exact current-run re-proof, repeated after the callout. */
   #savedStillAuthorized(hostRunId: string): boolean {
-    if (!this.#savedRunCurrent(hostRunId)) return false;
-    if (!this.#savedBindingAuthorized()) return false;
-    return this.#savedRunCurrent(hostRunId);
+    return this.#runAuthorized(hostRunId);
   }
 
   /** The LIVE server delete exposure. Absent, non-`true`, or throwing means OFF. */
@@ -2958,21 +2981,17 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   }
 
   #reviewSettingsRunCurrent(hostRunId: string): boolean {
-    return this.#state === "subscribed" && !this.#fenced && this.#subscriptionRun === hostRunId;
+    return this.#runIsCurrent(hostRunId);
   }
 
   /** Binding live and authorized, re-proved after the injected authorizer callout. */
   #reviewSettingsBindingAuthorized(): boolean {
-    if (!this.#createBindingIsLive()) return false;
-    if (!this.#authorized()) return false;
-    return this.#createBindingIsLive();
+    return this.#bindingAuthorized();
   }
 
   /** Live run and binding grant, with both re-proved around owner callbacks. */
   #reviewSettingsRunAuthorized(hostRunId: string): boolean {
-    if (!this.#reviewSettingsRunCurrent(hostRunId)) return false;
-    if (!this.#reviewSettingsBindingAuthorized()) return false;
-    return this.#reviewSettingsRunCurrent(hostRunId);
+    return this.#runAuthorized(hostRunId);
   }
 
   /**
@@ -2982,11 +3001,13 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    * retained by the provider for a later publication point; it is never a lease.
    */
   #reviewSettingsStillAuthorized(hostRunId: string, generation: number): boolean {
+    // Keep the opt-in read and second binding proof between these lifetime
+    // checks. A same-run resubscribe during either callback must not skip them.
     if (this.#subscriptionGeneration !== generation) return false;
     if (!this.#reviewSettingsRunAuthorized(hostRunId)) return false;
     if (!this.#readReviewSettingsEnabled()) return false;
     if (!this.#reviewSettingsBindingAuthorized()) return false;
-    return this.#subscriptionGeneration === generation && this.#reviewSettingsRunCurrent(hostRunId);
+    return this.#runGenerationIsCurrent(hostRunId, generation);
   }
 
   /** The LIVE opt-in. Absent, non-`true`, or throwing means disabled. */

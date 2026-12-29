@@ -21,7 +21,7 @@ import {
   type WaveLineage,
 } from "./wave-commits";
 import { buildRecoveryCheckpoint } from "./recovery-checkpoint";
-import type { WaveIntegrationResult } from "./wave-integration";
+import type { WaveIntegrationResult, WaveIntegrationSuccess } from "./wave-integration";
 import { executeWaveLanding, inspectLandingRecoveryManifests, planWaveLanding, recoverLandingManifest, type LandingExecutionResult, type LandingPlan, type LandingRecoveryManifestInspection } from "./wave-landing";
 import { readWaveCaptureRecord, type WaveCaptureResult } from "./wave-repository";
 import { runWaveWorkerLifecycle, type WaveWorkerLifecycleResult } from "./wave-worker-lifecycle";
@@ -763,7 +763,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     artifactDir: record.artifactDir,
   });
 
-  const integration = await retryOperationStage<WaveIntegrationResult>(
+  const integration = await retryOperationStage<WaveIntegrationSuccess>(
     record,
     input.config,
     "integrating",
@@ -798,7 +798,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
     },
     input.signal,
   );
-  if (integration.status !== "integrated" || !integration.finalCommitSha) {
+  if (!integration.finalCommitSha) {
     record.state = "paused_recoverable";
     await writeOperationRecord(record);
     await publishContinuationManifest(join(waveRoot, "wave-manifest.json"), manifest, lifecycle, integration);
@@ -1504,7 +1504,7 @@ export async function reconcileAbandonedOperation(record: OperationRecord, waveR
   return record;
 }
 
-async function retryOperationStage<T extends WaveIntegrationResult | LandingExecutionResult>(
+async function retryOperationStage<T extends WaveIntegrationSuccess | LandingExecutionResult>(
   record: OperationRecord,
   config: ReviewGateConfig,
   stage: string,
@@ -1586,7 +1586,7 @@ async function publishContinuationManifest(
   path: string,
   manifest: WaveManifest,
   lifecycle: WaveWorkerLifecycleResult,
-  integration?: WaveIntegrationResult,
+  integration?: WaveIntegrationSuccess,
   landing?: LandingExecutionResult,
   conflictMaterialized = false,
 ): Promise<void> {
@@ -1629,34 +1629,14 @@ async function publishContinuationManifest(
     delete manifest.integrationRef;
     delete manifest.integrationFinalCommitSha;
     manifest.integrationWorktree = integration.worktree;
-    if (integration.status === "conflicted") {
-      manifest.integrationConflictingTaskId = integration.conflictingTaskId;
-      manifest.integrationConflictingCommitSha = integration.conflictingCommitSha;
-      manifest.integrationConflictingPaths = integration.conflictingPaths;
-      manifest.integrationGitDiagnostics = integration.gitDiagnostics;
-      manifest.integrationWorktree = integration.worktree;
-    } else if (integration.status === "integrated") {
-      manifest.integrationValidationStatus = integration.validationStatus;
-      manifest.integrationRef = integration.integratedRef;
-      manifest.integrationFinalCommitSha = integration.finalCommitSha;
-      manifest.integrationWorkerMappings = integration.workerMappings;
-    } else {
-      manifest.integrationValidationStatus = integration.validationStatus;
-      manifest.integrationRef = integration.integratedRef;
-      manifest.integrationFinalCommitSha = integration.baseCommitSha;
-      manifest.integrationWorkerMappings = integration.workerMappings;
-    }
+    manifest.integrationValidationStatus = integration.validationStatus;
+    manifest.integrationRef = integration.integratedRef;
+    manifest.integrationFinalCommitSha = integration.finalCommitSha;
+    manifest.integrationWorkerMappings = integration.workerMappings;
   }
+  // Landing follows integration, so the block above already cleared stale landing fields.
   if (landing) {
     manifest.landingStatus = landing.status;
-    delete manifest.landingAppliedPaths;
-    delete manifest.landingAlreadyAppliedPaths;
-    delete manifest.landingConflicts;
-    delete manifest.landingConflictMaterialized;
-    delete manifest.landingFailedAtPath;
-    delete manifest.landingFailureReason;
-    delete manifest.landingManifestPath;
-    delete manifest.landingRollbackError;
     if (landing.status === "landed") {
       manifest.landingAppliedPaths = landing.appliedPaths;
       manifest.landingAlreadyAppliedPaths = landing.alreadyAppliedPaths;

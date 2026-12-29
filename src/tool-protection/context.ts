@@ -656,12 +656,7 @@ const MAX_IDENTITY_FACT_CHARS = 256;
 
 function fact(value: string): string {
   if (value.length <= MAX_IDENTITY_FACT_CHARS) return value;
-  let end = MAX_IDENTITY_FACT_CHARS;
-  const code = value.charCodeAt(end - 1);
-  if (code >= 0xd800 && code <= 0xdbff && value.charCodeAt(end) >= 0xdc00 && value.charCodeAt(end) <= 0xdfff) {
-    end -= 1;
-  }
-  return value.slice(0, end);
+  return value.slice(0, safeCut(value, MAX_IDENTITY_FACT_CHARS));
 }
 
 /**

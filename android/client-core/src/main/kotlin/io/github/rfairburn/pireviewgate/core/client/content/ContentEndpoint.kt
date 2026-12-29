@@ -153,11 +153,8 @@ class ContentEndpoint(private val config: ContentEndpointConfig) {
 	private val pendingInputs = LinkedHashMap<String, PendingInput>()
 	private var nextInputOrdinal = 1L
 
-	private var copyHeaderId: String? = null
-	private var copyHeaderSource: NativeIoCopySource? = null
-	/** The policy generation the in-flight copy header was admitted under. */
-	private var copyHeaderPolicyGeneration: Long? = null
-	private var copyDiscardId: String? = null
+	/** The one in-flight copy header, or `null` when no copy is being assembled. */
+	private var copyHeader: CopyHeader? = null
 
 	private var nextEffectId = 1L
 	private val issuedEffects = LinkedHashMap<Long, IssuedEffect>()
@@ -204,6 +201,17 @@ class ContentEndpoint(private val config: ContentEndpointConfig) {
 				events,
 			)
 		}
+	}
+
+	/** One in-flight copy header, from its admission until its assembly ends. */
+	private class CopyHeader(
+		val copyId: String,
+		val source: NativeIoCopySource,
+		/** The policy generation this header was admitted under. */
+		val policyGeneration: Long,
+	) {
+		/** Withheld for good: its pages stay consumed and validated, but nothing is routed. */
+		var withheld = false
 	}
 
 	/** What one issued effect belongs to, so a reported phase can be routed truthfully. */
@@ -330,10 +338,7 @@ class ContentEndpoint(private val config: ContentEndpointConfig) {
 		clearSnapshot(ContentUnavailableReason.STOPPED, events)
 		transferAssembly.reset()
 		copyAssembly.reset()
-		copyHeaderId = null
-		copyHeaderSource = null
-		copyHeaderPolicyGeneration = null
-		copyDiscardId = null
+		copyHeader = null
 		disarmAllButStopAck()
 		sendDue.clear()
 		abortPendingInputs(events)
@@ -722,9 +727,7 @@ class ContentEndpoint(private val config: ContentEndpointConfig) {
 
 			ContentDeadlineKind.COPY_IDLE -> {
 				copyAssembly.reset()
-				copyHeaderId = null
-				copyHeaderSource = null
-				copyDiscardId = null
+				copyHeader = null
 				retire(ContentUnavailableReason.TRANSFER_FAILED)
 			}
 
@@ -864,10 +867,10 @@ class ContentEndpoint(private val config: ContentEndpointConfig) {
 		invalidatePendingInputs(ContentNotSentReason.POLICY_DISABLED, events)
 		// An in-flight copy header admitted under the previous generation is withheld for
 		// good: its pages stay consumed and validated, but nothing is routed.
-		val copyId = copyHeaderId
-		if (copyId != null && copyDiscardId == null) {
-			copyDiscardId = copyId
-			events += ContentEndpointEvent.CopyWithheld(copyId)
+		val header = copyHeader
+		if (header != null && !header.withheld) {
+			header.withheld = true
+			events += ContentEndpointEvent.CopyWithheld(header.copyId)
 		}
 		return step(emptyList(), events)
 	}
@@ -1142,21 +1145,17 @@ class ContentEndpoint(private val config: ContentEndpointConfig) {
 		}
 		// The header's exact source decides routability for this one assembly, so the
 		// header identity is the single discard slot's lifetime marker.
-		copyHeaderId = copyId
-		copyHeaderSource = source
-		copyHeaderPolicyGeneration = policy.generation
+		val header = CopyHeader(copyId, source, policy.generation)
+		copyHeader = header
 		if (!copyRoutable(source)) {
-			copyDiscardId = copyId
+			header.withheld = true
 			events += ContentEndpointEvent.CopyWithheld(copyId)
 		}
 	}
 
 	private fun deliverCopy(completed: AssembledCopy, events: MutableList<ContentEndpointEvent>): ContentEndpointStep {
-		val withheld = copyDiscardId != null
-		copyDiscardId = null
-		copyHeaderId = null
-		copyHeaderSource = null
-		copyHeaderPolicyGeneration = null
+		val withheld = copyHeader?.withheld == true
+		copyHeader = null
 		if (withheld) {
 			// The one withheld assembly just ended, so its slot is released without ever
 			// routing its data.
@@ -1198,7 +1197,7 @@ class ContentEndpoint(private val config: ContentEndpointConfig) {
 		if (!policy.enabled) return false
 		if (phase != ContentEndpointPhase.STREAMING) return false
 		// A header admitted under an older preference generation is withheld for good.
-		val headerGeneration = copyHeaderPolicyGeneration
+		val headerGeneration = copyHeader?.policyGeneration
 		if (headerGeneration != null && headerGeneration != policy.generation) return false
 		val snapshot = snapshot ?: return false
 		if (snapshot.meta.subscriptionId != subscriptionId ||
@@ -1216,13 +1215,12 @@ class ContentEndpoint(private val config: ContentEndpointConfig) {
 
 	/** Withhold the in-flight copy when a publication leaves that copy's header source. */
 	private fun withholdActiveCopy(snapshot: ContentSnapshot, events: MutableList<ContentEndpointEvent>) {
-		val copyId = copyHeaderId ?: return
-		val source = copyHeaderSource ?: return
-		if (copyDiscardId != null) return
+		val header = copyHeader ?: return
+		if (header.withheld) return
 		val current = snapshot.meta.inputSource as? OptionalNativeIoSource.Stated
-		if (current == null || !nativeIoSourceEquals(source, current.source)) {
-			copyDiscardId = copyId
-			events += ContentEndpointEvent.CopyWithheld(copyId)
+		if (current == null || !nativeIoSourceEquals(header.source, current.source)) {
+			header.withheld = true
+			events += ContentEndpointEvent.CopyWithheld(header.copyId)
 		}
 	}
 
@@ -1255,10 +1253,7 @@ class ContentEndpoint(private val config: ContentEndpointConfig) {
 		}
 		transferAssembly.reset()
 		copyAssembly.reset()
-		copyHeaderId = null
-		copyHeaderSource = null
-		copyHeaderPolicyGeneration = null
-		copyDiscardId = null
+		copyHeader = null
 		armedDeadlines.clear()
 		sendDue.clear()
 		// Every pending logical input ends now with its truthful invocation status, and

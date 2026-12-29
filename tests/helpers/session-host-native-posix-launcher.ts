@@ -24,7 +24,7 @@
  * dependency-injection seam, a substitute PTY handle, or a guessed PID.
  */
 import assert from "node:assert/strict";
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import {
@@ -49,8 +49,10 @@ import {
   EVENT_TIMEOUT_MS,
   KEYS,
   OUTER_ROWS,
+  OwnedPidExitWatcher,
   closeAcquiredWatchers,
   rollbackPtyStartup,
+  type ExitWatcherLaunch,
   type NativePtyHandle,
   type NativePtyModule,
   type PtyExit,
@@ -159,11 +161,6 @@ const STAGE_REQUIRED = [
   join("scripts", "pi-review-sessions.cjs"),
 ] as const;
 const BUILT_STAGE_DIRNAME = /^pi-review-gate-app-[0-9a-f]{32}$/;
-// The shared public kernel exit-watcher fixture (EVFILT_PROC/NOTE_EXIT on
-// macOS, pidfd/poll on Linux). It is referenced here by path so the canonical
-// pinned interpreter can run it under the confined environment; the fixture
-// itself is never modified or copied.
-const KERNEL_EXIT_WATCHER_FIXTURE = join(process.cwd(), "tests", "fixtures", "session-host-main-exit-watcher.py");
 const PROVIDER_ENV_PATTERN = /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|PROVIDER)/i;
 const PROVIDER_DIGEST_ENV = "PRG_SESSION_HOST_LAUNCHER_EXPECT_PROVIDER_DIGEST";
 
@@ -234,93 +231,16 @@ export function providerEnvironmentDigest(env: NodeJS.ProcessEnv): string {
 
 /**
  * Original public kernel incarnation watcher for one exact owned PID, reusing
- * the shared POSIX exit-watcher fixture but executed through the canonical
- * pinned interpreter under a confined environment (never the caller's HOME,
- * cache, or state). The process handle is retained from registration to the
- * exact observed exit; a bounded stop is only ever a failure-release action.
+ * the shared native-Main watcher but executed through the canonical pinned
+ * interpreter under a confined environment (never the caller's HOME, cache, or
+ * state). The launch is required and copied field by field, so this path can
+ * never fall back to the shared watcher's ambient default.
  */
-export class PosixKernelExitWatcher {
-  readonly pid: number;
-  readonly child: ChildProcessWithoutNullStreams;
-  private readonly signal = new ChangeSignal();
-  private stdoutBuffer = "";
-  private stderrTail = "";
-  private registered = false;
-  private watcherClosed = false;
-  private failure?: Error;
-  observedExit = false;
+export class PosixKernelExitWatcher extends OwnedPidExitWatcher {
+  declare readonly child: ChildProcessWithoutNullStreams;
 
-  constructor(pid: number, options: { readonly python: string; readonly env: NodeJS.ProcessEnv; readonly cwd: string }) {
-    this.pid = pid;
-    this.child = spawn(options.python, [KERNEL_EXIT_WATCHER_FIXTURE, String(pid)], {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    this.child.stdin.end();
-    this.child.stdout.setEncoding("utf8");
-    this.child.stderr.setEncoding("utf8");
-    this.child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
-    this.child.stderr.on("data", (chunk: string) => {
-      this.stderrTail = (this.stderrTail + chunk).slice(-1_000);
-    });
-    this.child.on("error", (error) => {
-      this.failure = new Error(`owned-PID exit observer could not start: ${error.message}`);
-      this.signal.notify();
-    });
-    this.child.on("close", (code, signal) => {
-      this.watcherClosed = true;
-      if (!this.observedExit && !this.failure) {
-        this.failure = new Error(`owned-PID exit observer closed (${code ?? "null"}/${signal ?? "none"}) without a kernel exit event${this.stderrTail ? `: ${this.stderrTail}` : ""}`);
-      }
-      this.signal.notify();
-    });
-  }
-
-  private onStdout(chunk: string): void {
-    this.stdoutBuffer += chunk;
-    while (true) {
-      const newline = this.stdoutBuffer.indexOf("\n");
-      if (newline < 0) break;
-      const line = this.stdoutBuffer.slice(0, newline).trim();
-      this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
-      if (line === "READY") this.registered = true;
-      else if (line === "EXIT") this.observedExit = true;
-      else if (line.startsWith("ERROR ")) this.failure = new Error(`owned-PID exit observer rejected registration: ${line.slice(6)}`);
-      else if (line) this.failure = new Error("owned-PID exit observer emitted an unexpected record");
-      this.signal.notify();
-    }
-  }
-
-  async waitUntilRegistered(timeoutMs: number): Promise<void> {
-    await this.signal.waitFor(() => this.registered || this.failure !== undefined || this.watcherClosed,
-      timeoutMs, `kernel exit observer registration for owned PID ${this.pid}`);
-    if (!this.registered) throw this.failure ?? new Error(`kernel exit observer closed before registering PID ${this.pid}`);
-  }
-
-  async waitForExit(timeoutMs: number): Promise<void> {
-    await this.signal.waitFor(() => this.observedExit || this.failure !== undefined || this.watcherClosed,
-      timeoutMs, `kernel-observed exit for owned PID ${this.pid}`);
-    if (!this.observedExit) throw this.failure ?? new Error(`kernel exit observer closed before PID ${this.pid} exited`);
-  }
-
-  async stop(timeoutMs = 3_000): Promise<boolean> {
-    if (this.watcherClosed) return true;
-    try { this.child.kill("SIGTERM"); } catch { /* this exact test-owned observer process only */ }
-    try {
-      await this.signal.waitFor(() => this.watcherClosed, timeoutMs,
-        `owned-PID exit observer ${this.pid} termination`);
-      return true;
-    } catch {
-      try { this.child.kill("SIGKILL"); } catch { /* bounded escalation to the same observer handle */ }
-      try {
-        await this.signal.waitFor(() => this.watcherClosed, timeoutMs,
-          `owned-PID exit observer ${this.pid} forced termination`);
-      } catch {
-        // A watcher whose close event never arrives is not confirmed settled.
-      }
-      return this.watcherClosed;
-    }
+  constructor(pid: number, options: ExitWatcherLaunch) {
+    super(pid, { python: options.python, cwd: options.cwd, env: options.env });
   }
 }
 

@@ -1,11 +1,16 @@
 /**
- * Pure row drawing, hit geometry, and menu-row helpers shared by the session-host
- * sidebar and the panes it hosts. No state, no I/O, and no import of the sidebar.
+ * Pure row drawing, wrapping, printable-key, hit geometry, and menu-row helpers
+ * shared by the session-host sidebar and the panes it hosts. No state, no I/O,
+ * and no import of the sidebar.
  */
-import { matchesKey, truncateToWidth, visibleWidth } from "pi-session-host-tui";
+import { decodeKittyPrintable, matchesKey, truncateToWidth, visibleWidth } from "pi-session-host-tui";
 
 import type { SessionHostFieldRender } from "./field-editor";
 import { asHostKeyId } from "./host-shortcuts";
+import { sanitizeBounded } from "./sidebar-text";
+
+/** Splits text into the grapheme clusters its wrapping keeps whole. */
+export const detailGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /**
  * One row of the Settings submenu, the Theme pane, or the Logging pane. All are host-owned
@@ -37,6 +42,22 @@ export function sameSettingsPaneRow(a: SettingsPaneRow, b: SettingsPaneRow): boo
  */
 export function matchesShiftTab(data: string): boolean {
   return matchesKey(data, asHostKeyId("shift+tab")) || data === "\x1b[Z";
+}
+
+/** Printable text of one chunk: Kitty CSI-u decoding or a single byte. */
+export function printableOf(data: string): string | undefined {
+  const kitty = decodeKittyPrintable(data);
+  if (kitty !== undefined) {
+    const sanitized = sanitizeBounded(kitty, 1);
+    return sanitized.length === 1 ? sanitized : undefined;
+  }
+  if (data.length === 1) {
+    const code = data.codePointAt(0) ?? 0;
+    if (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f)) {
+      return data;
+    }
+  }
+  return undefined;
 }
 
 /** Wraps one padded pane row with explicit SGR reset boundaries. */
@@ -88,6 +109,39 @@ export function wrapHintLines(segments: readonly string[], cols: number, separat
   }
   if (current !== "") lines.push(current);
   return lines.length > 0 ? lines : [""];
+}
+
+/** Word-wraps each sentence onto its own lines; undefined when a word cannot fit. */
+export function wrapSentenceLines(sentences: readonly string[], cols: number): string[] | undefined {
+  const lines: string[] = [];
+  for (const sentence of sentences) {
+    const wrapped = wrapHintLines([sentence], cols);
+    if (wrapped === undefined) return undefined;
+    lines.push(...wrapped);
+  }
+  return lines;
+}
+
+/** Wrap without clipping: undefined means the complete value cannot be shown. */
+export function wrapExactField(text: string, cols: number, maxLines: number): string[] | undefined {
+  if (cols < 1 || maxLines < 1) return undefined;
+  const lines: string[] = [];
+  let line = "";
+  let width = 0;
+  for (const grapheme of detailGraphemes.segment(text)) {
+    const graphemeWidth = visibleWidth(grapheme.segment);
+    if (graphemeWidth > cols) return undefined;
+    if (width + graphemeWidth > cols) {
+      lines.push(line);
+      if (lines.length >= maxLines) return undefined;
+      line = "";
+      width = 0;
+    }
+    line += grapheme.segment;
+    width += graphemeWidth;
+  }
+  lines.push(line);
+  return lines.length <= maxLines ? lines : undefined;
 }
 
 export function blankLines(count: number): string[] {

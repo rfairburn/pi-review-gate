@@ -177,7 +177,6 @@
 
 import {
   CURSOR_MARKER,
-  decodeKittyPrintable,
   getKeybindings,
   isKeyRelease,
   isKeyRepeat,
@@ -262,7 +261,6 @@ import {
   type TerminalDiagnosticsWarningView,
 } from "./terminal-diagnostics";
 import {
-  PEER_UI_STORAGE_OBJECT_NAMES,
   PEER_UI_STORAGE_OBJECTS,
   PEER_UI_STORAGE_REASONS,
   describePeerUiStorage,
@@ -288,15 +286,20 @@ import { isOwnerSavedWindowFacts, type OwnerSavedWindowFacts } from "./network/p
 import { isSavedRowRecovery, type SavedRowRecovery } from "./network/peer-recover";
 import { isNativeNameSelection, isOwnerCodexRenameRowStillCurrent } from "./network/peer-rename";
 import { LoggingPane, type DisplayedLoggingPane } from "./sidebar-logging-pane";
+import { PeerRepairPane } from "./sidebar-peer-repair-pane";
 import { ThemePane, type DisplayedThemePane } from "./sidebar-theme-pane";
 import {
   blankLines,
+  detailGraphemes,
   labeledFieldRows,
   matchesShiftTab,
+  printableOf,
   sameSettingsPaneRow,
   validHitGeometry,
+  wrapExactField,
   wrapHintLines,
   wrapRow,
+  wrapSentenceLines,
   type DisplayedSettingsRow,
   type SettingsPaneRow,
 } from "./sidebar-pane-support";
@@ -2752,30 +2755,6 @@ interface DisplayedPeerConsent {
 }
 
 /**
- * Frozen storage-repair confirmation target (Refs #494): the exact assessment
- * generation, platform, and fixed target statuses the dialog shows. A later
- * snapshot never retargets it; any difference ends it.
- */
-interface PeerRepairLatch {
-  readonly generation: number;
-  readonly platform: PeerUiStorage["platform"];
-  readonly targets: readonly PeerUiStorageTarget[];
-}
-
-/** The exact repair-confirmation candidate frame (same shape as consent). */
-interface DisplayedPeerRepair {
-  readonly identity: string;
-  readonly key: string;
-  readonly token: number;
-  readonly generation: number;
-  readonly choice: "repair" | "cancel";
-  readonly cols: number;
-  readonly rows: number;
-  readonly repairRow: number;
-  readonly cancelRow: number;
-}
-
-/**
  * Frozen remote-close target: the minimal owner identity a Close names plus the
  * bounded display labels of the card the operator actually saw. The labels are
  * UI text only; no comparison or authorization ever reads them.
@@ -3503,22 +3482,6 @@ function toggleDisplayName(key: string): string {
     .split("+")
     .map((part) => (/[a-z]/.test(part.charAt(0)) ? part.charAt(0).toUpperCase() + part.slice(1) : part))
     .join("+");
-}
-
-/** Printable text of one chunk: Kitty CSI-u decoding or a single byte. */
-function printableOf(data: string): string | undefined {
-  const kitty = decodeKittyPrintable(data);
-  if (kitty !== undefined) {
-    const sanitized = sanitizeBounded(kitty, 1);
-    return sanitized.length === 1 ? sanitized : undefined;
-  }
-  if (data.length === 1) {
-    const code = data.codePointAt(0) ?? 0;
-    if (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f)) {
-      return data;
-    }
-  }
-  return undefined;
 }
 
 /** Wrap one already-sanitized read-only row without dropping mount text. */
@@ -4831,17 +4794,8 @@ export class SidebarController {
   private peerConsentTokenSequence = 1;
   /** Bounded local notice shown inside the consent dialog (never a decision). */
   private peerConsentLocalNotice: string | undefined;
-  /** Frozen storage-repair confirmation target; never retargeted in place. */
-  private peerRepairLatch: PeerRepairLatch | undefined;
-  private peerRepairChoice: "repair" | "cancel" = "cancel";
-  /** Current candidate repair frame (latch + choice + geometry + control rows). */
-  private peerRepairDisplay: DisplayedPeerRepair | undefined;
-  /** True only while the last render drew this exact complete repair dialog. */
-  private peerRepairRendered = false;
-  /** Token Main reported as actually written; the ONLY repair authority. */
-  private peerRepairWrittenToken: number | undefined;
-  private peerRepairTokenSequence = 1;
-  private peerRepairLocalNotice: string | undefined;
+  /** The storage repair confirmation: its latch, choice, drawing, keys, and written receipt. */
+  private readonly peerRepairPane: PeerRepairPane;
   private savedQueryInput?: SidebarSavedQueryInput;
   private formField?: SessionHostTextField;
   /** The form field's drawn region from the last complete form render (#714). */
@@ -5377,6 +5331,7 @@ export class SidebarController {
     this.hostResourcesAvailable = options.hostResourcesAvailable ?? false;
     this.loggingSettings = this.settingsAvailable ? options.logging : undefined;
     this.shortcutPane = this.createShortcutPane();
+    this.peerRepairPane = this.createPeerRepairPane();
     this.loggingPane = this.createLoggingPane(options.loggingOverrides ?? {});
     this.themeId = options.theme === undefined ? DEFAULT_SIDEBAR_THEME : parseSidebarThemeId(options.theme);
     this.palette = sidebarPaletteFor(this.themeId);
@@ -5498,8 +5453,7 @@ export class SidebarController {
    * confirmation slot; it never authorizes a repair.
    */
   get peerRepairConfirmationActive(): boolean {
-    return this._visible && this._focus === "confirm" && this.confirmPurpose === "peer-repair"
-      && this.peerRepairLatch !== undefined;
+    return this.peerRepairPane.active;
   }
 
   /** Opaque token for the last fully rendered Saved-delete warning candidate. */
@@ -6918,12 +6872,7 @@ export class SidebarController {
       this.invalidatePeerConsentDisplay();
       this.peerConsentLocalNotice = "This request is no longer pending; no decision was sent";
     }
-    // A frozen repair confirmation whose assessment is no longer the one offered
-    // loses its frame and written proof; it is never retargeted to the new one.
-    if (this.peerRepairLatch !== undefined && !this.peerRepairStillOffered(this.peerRepairLatch)) {
-      this.invalidatePeerRepairDisplay();
-      this.peerRepairLocalNotice = "Network storage changed; no repair was requested. Close this and review it again";
-    }
+    this.peerRepairPane.reconcile();
     this.rebuildEntries();
     if (this.selectedEntryKey === ENTRY_SETTINGS_KEY && this.currentEntry() === undefined) {
       this.selectedEntryKey = undefined;
@@ -6978,9 +6927,7 @@ export class SidebarController {
     this.invalidatePeerConsentDisplay();
     this.peerConsentLatch = undefined;
     this.peerConsentLocalNotice = undefined;
-    this.peerRepairLatch = undefined;
-    this.peerRepairLocalNotice = undefined;
-    this.invalidatePeerRepairDisplay();
+    this.peerRepairPane.clear();
     this.invalidatePeerOptInDisplay();
     this.remoteCloseTarget = undefined;
     this.remoteCloseNotice = undefined;
@@ -7056,11 +7003,7 @@ export class SidebarController {
    * authorizes nothing by itself.
    */
   capturePeerRepairPresentation(): PeerStorageRepairPresentation | undefined {
-    const display = this.peerRepairDisplay;
-    if (display === undefined || display.choice !== "repair" || !this.isPeerRepairRenderCurrent(display.token)) {
-      return undefined;
-    }
-    return { generation: display.generation, renderToken: display.token };
+    return this.peerRepairPane.capturePresentation();
   }
 
   /**
@@ -7069,23 +7012,12 @@ export class SidebarController {
    * and still offered by the latest snapshot.
    */
   isPeerRepairRenderCurrent(token: number): boolean {
-    const display = this.peerRepairDisplay;
-    const latch = this.peerRepairLatch;
-    if (display === undefined || latch === undefined) return false;
-    if (token !== display.token || !this.peerRepairRendered) return false;
-    if (!this._visible || this._focus !== "confirm" || this.confirmPurpose !== "peer-repair") return false;
-    if (!this.peerRepairStillOffered(latch)) return false;
-    if (display.generation !== latch.generation || display.choice !== this.peerRepairChoice) return false;
-    return display.identity === this.peerRepairFrameIdentity(
-      latch, this.peerRepairChoice, display.cols, display.rows, display.repairRow, display.cancelRow,
-    );
+    return this.peerRepairPane.isRenderCurrent(token);
   }
 
   /** Trusted Main-only settlement of an actually written repair frame. */
   settlePeerRepairRender(token: number): boolean {
-    if (!this.isPeerRepairRenderCurrent(token)) return false;
-    this.peerRepairWrittenToken = token;
-    return true;
+    return this.peerRepairPane.settleRender(token);
   }
 
   /**
@@ -7161,9 +7093,7 @@ export class SidebarController {
 
   /** Revokes the repair candidate frame and any written proof. */
   invalidatePeerRepairDisplay(): void {
-    this.peerRepairDisplay = undefined;
-    this.peerRepairRendered = false;
-    this.peerRepairWrittenToken = undefined;
+    this.peerRepairPane.invalidateDisplay();
   }
 
   /**
@@ -8949,7 +8879,8 @@ export class SidebarController {
       }
       // Cancelling, never requesting: the whole Network pane closes with it.
       if (this.confirmPurpose === "peer-repair") {
-        this.dismissPeerRepairReview(false, undefined);
+        this.peerRepairPane.clear();
+        this.leavePeerRepairReview(false, undefined);
         return true;
       }
       return false;
@@ -9261,7 +9192,7 @@ export class SidebarController {
     // A fresh frame starts with no settled consent-dialog authority; only a
     // complete render of the exact dialog can re-establish a candidate token.
     this.peerConsentRendered = false;
-    this.peerRepairRendered = false;
+    this.peerRepairPane.beginFrame();
     // The remote-close dialog's written proof is re-established the same way:
     // only a complete render of the exact frozen target can mint/keep its token.
     this.remoteCloseRendered = false;
@@ -9300,7 +9231,7 @@ export class SidebarController {
     assertPaneDimension(cols, PANE_MAX_COLS, "cols");
     assertPaneDimension(rows, PANE_MAX_ROWS, "rows");
     this.peerConsentRendered = false;
-    this.peerRepairRendered = false;
+    this.peerRepairPane.beginFrame();
     this.remoteCloseRendered = false;
     this.invalidateSavedDeleteConfirmationDisplay();
     // A standalone roster render draws no form pane. The wide layout renders the
@@ -9362,7 +9293,7 @@ export class SidebarController {
     assertPaneDimension(cols, PANE_MAX_COLS, "cols");
     assertPaneDimension(rows, PANE_MAX_ROWS, "rows");
     this.peerConsentRendered = false;
-    this.peerRepairRendered = false;
+    this.peerRepairPane.beginFrame();
     this.remoteCloseRendered = false;
     this.invalidateSavedDeleteConfirmationDisplay();
     this.displayedSavedRows = undefined;
@@ -9427,7 +9358,7 @@ export class SidebarController {
     if (this.peerRepairConfirmationActive) {
       // The same wide hostConfirmation slot holds the storage-repair dialog.
       this.invalidateFormPanePresentations();
-      return this.renderPeerRepairPane(cols, rows);
+      return this.peerRepairPane.render(cols, rows);
     }
     if (this.formKind === "host-resources") {
       this.invalidateFormPanePresentations();
@@ -9483,7 +9414,7 @@ export class SidebarController {
     assertPaneDimension(cols, PANE_MAX_COLS, "cols");
     assertPaneDimension(rows, PANE_MAX_ROWS, "rows");
     this.peerConsentRendered = false;
-    this.peerRepairRendered = false;
+    this.peerRepairPane.beginFrame();
     this.remoteCloseRendered = false;
     this.invalidateSavedDeleteConfirmationDisplay();
     this.invalidateFormPanePresentations();
@@ -16895,7 +16826,7 @@ export class SidebarController {
       return;
     }
     if (this.confirmPurpose === "peer-repair") {
-      this.handlePeerRepairInput(data);
+      this.peerRepairPane.handleInput(data);
       return;
     }
     if (this.confirmPurpose === "peer-remove" || this.confirmPurpose === "peer-revoke") {
@@ -17319,31 +17250,21 @@ export class SidebarController {
 
   // --- Storage permission repair confirmation (Refs #494). ---
 
-  /**
-   * Whether the latest snapshot still offers exactly the frozen assessment:
-   * same generation, platform, and fixed target statuses. Anything else ends
-   * the latch; it is never retargeted to a newer offer.
-   */
-  private peerRepairStillOffered(latch: PeerRepairLatch): boolean {
-    const storage = this.peerUiSnapshot?.storage;
-    if (storage === undefined || storage === null) return false;
-    const repair = storage.repair;
-    return repair.state === "offered" && repair.generation === latch.generation
-      && storage.platform === latch.platform
-      && JSON.stringify(repair.targets) === JSON.stringify(latch.targets);
-  }
-
-  private peerRepairFrameIdentity(
-    latch: PeerRepairLatch,
-    choice: "repair" | "cancel",
-    cols: number,
-    rows: number,
-    repairRow: number,
-    cancelRow: number,
-  ): string {
-    return JSON.stringify([
-      latch.generation, latch.platform, JSON.stringify(latch.targets), choice, cols, rows, repairRow, cancelRow,
-    ]);
+  private createPeerRepairPane(): PeerRepairPane {
+    return new PeerRepairPane({
+      ownsConfirm: () => this._visible && this._focus === "confirm" && this.confirmPurpose === "peer-repair",
+      storage: () => this.peerUiSnapshot?.storage,
+      consumeHeldAction: (data) => this.consumeSavedActionClaim(data),
+      claimHeldAction: (data) => this.claimHeldAction(this.peerConsentActionMatcher(data)),
+      claimEscape: () => {
+        this.formEscapeClaimed = true;
+      },
+      returnToNetwork: (notice) => this.leavePeerRepairReview(true, notice),
+      emitRepair: (generation, renderToken) => this.emit({ type: "peer-storage-repair", generation, renderToken }),
+      invalidate: () => this.onInvalidate?.(),
+      paint: (role) => this.paint(role),
+      renderTooSmall: (cols, rows) => this.renderTooSmall(cols, rows),
+    });
   }
 
   /** Latches the offered assessment and opens its confirmation; sends nothing. */
@@ -17362,27 +17283,18 @@ export class SidebarController {
     this.peerConfirmDisplayed = false;
     this.peerRemoveTarget = undefined;
     this.peerRevokeTarget = undefined;
-    this.peerRepairLatch = Object.freeze({
-      generation: repair.generation,
-      platform: storage.platform,
-      targets: Object.freeze(repair.targets.map((target) => Object.freeze({ ...target }))),
-    });
-    this.peerRepairChoice = "cancel";
-    this.peerRepairLocalNotice = undefined;
-    this.invalidatePeerRepairDisplay();
+    this.peerRepairPane.open(storage.platform, repair);
     this.confirmPurpose = "peer-repair";
     this._focus = "confirm";
     this.onInvalidate?.();
   }
 
   /**
-   * Closes the confirmation without requesting anything. `returnToPane` keeps
-   * the Network pane open (keyboard cancel); otherwise the whole pane closes.
+   * Navigates away from a confirmation the pane already cleared; requests
+   * nothing. `returnToPane` keeps the Network pane open (keyboard cancel or a
+   * sent request); otherwise the whole pane closes.
    */
-  private dismissPeerRepairReview(returnToPane: boolean, notice: string | undefined): void {
-    this.peerRepairLatch = undefined;
-    this.peerRepairLocalNotice = undefined;
-    this.invalidatePeerRepairDisplay();
+  private leavePeerRepairReview(returnToPane: boolean, notice: string | undefined): void {
     this.confirmPurpose = "quit";
     if (returnToPane && this.peerUiSnapshot !== undefined) {
       this.formKind = "peer";
@@ -17394,176 +17306,6 @@ export class SidebarController {
       this._focus = "sidebar";
     }
     this.onInvalidate?.();
-  }
-
-  private peerRepairTargetText(target: PeerUiStorageTarget): string {
-    const name = PEER_UI_STORAGE_OBJECT_NAMES[target.target];
-    switch (target.status) {
-      case "repairable":
-        return target.reason === "extended-acl"
-          ? `- ${name}: granting ACL entry will be removed`
-          : `- ${name}: protection will be repaired`;
-      case "protected":
-        return `- ${name}: already protected, left unchanged`;
-      case "absent":
-        return `- ${name}: absent, not created`;
-      case "not-assessed":
-        return `- ${name}: not checked, left unchanged`;
-      default:
-        return `- ${name}: refused`;
-    }
-  }
-
-  /**
-   * The complete repair confirmation: fixed targets, protection rule, what is
-   * preserved and excluded, the prior-access warning, and the deliberate
-   * restart, plus Repair/Cancel. Nothing is ellipsized: a frame that cannot show
-   * all of it mints no token, so nothing partial can authorize a repair.
-   */
-  private renderPeerRepairPane(cols: number, rows: number): { lines: string[] } {
-    const tooSmall = (): { lines: string[] } => {
-      this.invalidatePeerRepairDisplay();
-      return this.renderTooSmall(cols, rows);
-    };
-    const latch = this.peerRepairLatch;
-    if (latch === undefined) return tooSmall();
-    const header = " Repair Network storage permissions? ";
-    const targetLines: string[] = [];
-    for (const target of latch.targets) {
-      const wrapped = wrapExactField(this.peerRepairTargetText(target), cols, 4);
-      if (wrapped === undefined) return tooSmall();
-      targetLines.push(...wrapped);
-    }
-    const intro = wrapSentenceLines([
-      "Only the protection of these existing items in the Pi agent directory changes:",
-    ], cols);
-    const body = wrapSentenceLines([
-      latch.platform === "windows"
-        ? "New protection: a protected access list for only your account, SYSTEM, and Administrators."
-        : "New protection: owner-only access for your account (directories 0700, files 0600) with no ACL entry granting another account.",
-      "Contents, the identity key, pins, receiving grants, saved settings, and destinations stay byte for byte; ownership is not changed.",
-      "The agent directory, its parent folders, and every other file are not touched; nothing is created, deleted, or swept.",
-      "Repair cannot undo earlier access: if another account could read these files, replace the identity key separately (see the manual identity replacement guide) and pair again.",
-      "Afterwards Network stays unavailable until you restart Pi; nothing hosts or connects by itself.",
-    ], cols);
-    const hintLines = wrapHintLines(["up/down choose", "enter apply", "esc cancel"], cols);
-    if (intro === undefined || body === undefined || hintLines === undefined || visibleWidth(header) > cols) {
-      return tooSmall();
-    }
-    const noticeLines = this.peerRepairLocalNotice === undefined
-      ? []
-      : wrapHintLines([`! ${this.peerRepairLocalNotice}`], cols) ?? [];
-    const bodyRows = 1 + intro.length + targetLines.length + body.length + noticeLines.length + 2 + hintLines.length;
-    if (bodyRows > rows) return tooSmall();
-
-    const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of intro) lines.push(wrapRow(line, cols));
-    for (const line of targetLines) lines.push(wrapRow(line, cols));
-    for (const line of body) lines.push(wrapRow(line, cols));
-    for (const line of noticeLines) lines.push(wrapRow(line, cols, this.paint("notice")));
-    const repairRow = lines.length;
-    lines.push(wrapRow(`${this.peerRepairChoice === "repair" ? "> " : "  "}Repair permissions`, cols,
-      this.peerRepairChoice === "repair" ? this.paint("selected") : undefined));
-    const cancelRow = lines.length;
-    lines.push(wrapRow(`${this.peerRepairChoice === "cancel" ? "> " : "  "}Cancel`, cols,
-      this.peerRepairChoice === "cancel" ? this.paint("selected") : undefined));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - hintLines.length)));
-    for (const line of hintLines) lines.push(wrapRow(line, cols));
-
-    if (!this.peerRepairStillOffered(latch)) {
-      // A frozen assessment the coordinator no longer offers names no token.
-      this.invalidatePeerRepairDisplay();
-      return { lines };
-    }
-    const frameIdentity = this.peerRepairFrameIdentity(latch, this.peerRepairChoice, cols, rows, repairRow, cancelRow);
-    const key = `${frameIdentity}\n${lines.join("\n")}`;
-    if (this.peerRepairDisplay !== undefined && this.peerRepairDisplay.key === key) {
-      this.peerRepairRendered = true;
-      return { lines };
-    }
-    const token = this.peerRepairTokenSequence++;
-    this.peerRepairDisplay = {
-      identity: frameIdentity,
-      key,
-      token,
-      generation: latch.generation,
-      choice: this.peerRepairChoice,
-      cols,
-      rows,
-      repairRow,
-      cancelRow,
-    };
-    this.peerRepairWrittenToken = undefined;
-    this.peerRepairRendered = true;
-    return { lines };
-  }
-
-  private handlePeerRepairInput(data: string): void {
-    if (this.consumeSavedActionClaim(data)) return;
-    // Only deliberate initial presses act; held repeats/releases never do.
-    if (isKeyRelease(data) || isKeyRepeat(data)) return;
-    if (matchesKey(data, "escape")) {
-      this.formEscapeClaimed = true;
-      this.dismissPeerRepairReview(true, "Repair cancelled; nothing was changed");
-      return;
-    }
-    if (matchesKey(data, "up") || matchesKey(data, "down") || matchesKey(data, "tab")) {
-      this.setPeerRepairChoice(this.peerRepairChoice === "repair" ? "cancel" : "repair");
-      return;
-    }
-    if (matchesKey(data, "enter")) {
-      this.applyPeerRepairChoice(data);
-      return;
-    }
-    const printable = printableOf(data);
-    if (printable === "y" || printable === "Y") {
-      this.setPeerRepairChoice("repair");
-      return;
-    }
-    if (printable === "n" || printable === "N") this.setPeerRepairChoice("cancel");
-  }
-
-  private setPeerRepairChoice(choice: "repair" | "cancel"): void {
-    if (this.peerRepairChoice === choice) return;
-    this.peerRepairChoice = choice;
-    this.invalidatePeerRepairDisplay();
-    this.peerRepairLocalNotice = choice === "repair"
-      ? "Repair chosen; apply becomes available once this frame is written"
-      : undefined;
-    this.onInvalidate?.();
-  }
-
-  /**
-   * Cancel closes the dialog and sends nothing. Repair emits one request only
-   * for the exact CURRENT frame Main already settled with an actual writer
-   * receipt; the held key is fenced so a repeat/release cannot send twice.
-   */
-  private applyPeerRepairChoice(data: string): void {
-    if (this.peerRepairChoice === "cancel") {
-      this.dismissPeerRepairReview(true, "Repair cancelled; nothing was changed");
-      return;
-    }
-    const display = this.peerRepairDisplay;
-    const latch = this.peerRepairLatch;
-    if (display === undefined || latch === undefined || !this.isPeerRepairRenderCurrent(display.token)) {
-      this.peerRepairLocalNotice = "No current dialog frame; no repair was requested";
-      this.onInvalidate?.();
-      return;
-    }
-    if (this.peerRepairWrittenToken !== display.token) {
-      this.peerRepairLocalNotice = "No written receipt for this frame yet; no repair was requested";
-      this.onInvalidate?.();
-      return;
-    }
-    const generation = latch.generation;
-    const renderToken = display.token;
-    this.claimHeldAction(this.peerConsentActionMatcher(data));
-    // Dispatch while this exact frame is still current: Main's synchronous
-    // guard rechecks the written frame during its onAction handling.
-    this.emit({ type: "peer-storage-repair", generation, renderToken });
-    if (this.peerRepairLatch === latch) {
-      this.dismissPeerRepairReview(true, "Repair requested; the coordinator reports the outcome");
-    }
   }
 
   /**
@@ -18957,9 +18699,7 @@ export class SidebarController {
     this.peerConsentLatch = undefined;
     this.peerConsentLocalNotice = undefined;
     this.invalidatePeerConsentDisplay();
-    this.peerRepairLatch = undefined;
-    this.peerRepairLocalNotice = undefined;
-    this.invalidatePeerRepairDisplay();
+    this.peerRepairPane.clear();
     this.peerConfirmDisplayed = false;
     this.peerRemoveTarget = undefined;
     this.peerRevokeTarget = undefined;
@@ -20705,12 +20445,12 @@ export class SidebarController {
 
   private renderConfirmPane(cols: number, rows: number): { lines: string[] } {
     this.peerConsentRendered = false;
-    this.peerRepairRendered = false;
+    this.peerRepairPane.beginFrame();
     if (this.confirmPurpose === "peer-consent") {
       return this.renderPeerConsentPane(cols, rows);
     }
     if (this.confirmPurpose === "peer-repair") {
-      return this.renderPeerRepairPane(cols, rows);
+      return this.peerRepairPane.render(cols, rows);
     }
     if (this.confirmPurpose === "peer-remove") {
       return this.renderPeerRemoveConfirmPane(cols, rows);
@@ -20942,19 +20682,6 @@ export class SidebarController {
  * rows, the last row carries an explicit truncation marker instead of silently
  * dropping text.
  */
-const detailGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
-/** Word-wraps each sentence onto its own lines; undefined when a word cannot fit. */
-function wrapSentenceLines(sentences: readonly string[], cols: number): string[] | undefined {
-  const lines: string[] = [];
-  for (const sentence of sentences) {
-    const wrapped = wrapHintLines([sentence], cols);
-    if (wrapped === undefined) return undefined;
-    lines.push(...wrapped);
-  }
-  return lines;
-}
-
 function wrapBoundedField(text: string, cols: number, maxLines: number): string[] {
   const lines: string[] = [];
   let current = "";
@@ -20987,28 +20714,6 @@ function wrapBoundedField(text: string, cols: number, maxLines: number): string[
   }
   while (lines.length < maxLines) lines.push("");
   return lines.slice(0, maxLines);
-}
-
-/** Wrap without clipping: undefined means the complete value cannot be shown. */
-function wrapExactField(text: string, cols: number, maxLines: number): string[] | undefined {
-  if (cols < 1 || maxLines < 1) return undefined;
-  const lines: string[] = [];
-  let line = "";
-  let width = 0;
-  for (const grapheme of detailGraphemes.segment(text)) {
-    const graphemeWidth = visibleWidth(grapheme.segment);
-    if (graphemeWidth > cols) return undefined;
-    if (width + graphemeWidth > cols) {
-      lines.push(line);
-      if (lines.length >= maxLines) return undefined;
-      line = "";
-      width = 0;
-    }
-    line += grapheme.segment;
-    width += graphemeWidth;
-  }
-  lines.push(line);
-  return lines.length <= maxLines ? lines : undefined;
 }
 
 function renderActivityLines(activity: readonly string[], cols: number): string[] {

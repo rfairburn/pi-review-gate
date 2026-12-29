@@ -461,6 +461,19 @@ export interface PresentationViewComponent {
   wantsKeyRelease?: boolean;
 }
 
+/** Forward only the handlers the inner view supplies, keeping it as their receiver. */
+export function forwardViewInput(inner: PresentationViewComponent, wrapper: PresentationViewComponent): void {
+  if (typeof inner.handleMouse === "function") {
+    wrapper.handleMouse = (event: unknown) => inner.handleMouse!(event);
+  }
+  if (typeof inner.handleInput === "function") {
+    wrapper.handleInput = (data: string) => inner.handleInput!(data);
+  }
+  if (inner.wantsKeyRelease === true) {
+    wrapper.wantsKeyRelease = true;
+  }
+}
+
 /**
  * Wraps a renderer's component so its first rendered line (the header)
  * carries exactly one native-style expansion hint, appended when it fits the
@@ -514,15 +527,7 @@ export function withExpansionHint(
   // MouseRegion (and any family-owned behavior) keeps working unchanged. When
   // the inner defines none, the wrapper defines none: clicks fall through to
   // the host's region, which toggles that one card.
-  if (typeof inner.handleMouse === "function") {
-    hinted.handleMouse = (event: unknown) => inner.handleMouse!(event);
-  }
-  if (typeof inner.handleInput === "function") {
-    hinted.handleInput = (data: string) => inner.handleInput!(data);
-  }
-  if (inner.wantsKeyRelease === true) {
-    hinted.wantsKeyRelease = true;
-  }
+  forwardViewInput(inner, hinted);
   return hinted;
 }
 

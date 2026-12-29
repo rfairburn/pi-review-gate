@@ -55,6 +55,7 @@ import {
   type PresentationRenderer,
   type PresentationTheme,
 } from "./presentation-expansion";
+import { forwardViewInput, type PresentationViewComponent } from "./presentation-hints";
 import { isRecord } from "./record-guard";
 
 /** Structural theme subset used by extension tool result renderers. */
@@ -292,13 +293,7 @@ function rowBackgroundAnsi(theme: unknown, result: unknown, options: unknown, co
  *  today; the constraint is one the native host renderers impose, not a new
  *  requirement this gate places on extension tools. */
 export function withReopenedRowBackground<T>(component: T, backgroundAnsi: string): T {
-  const inner = component as {
-    render(width: number): string[];
-    invalidate?(): void;
-    handleMouse?: (event: unknown) => unknown;
-    handleInput?: (data: string) => unknown;
-    wantsKeyRelease?: boolean;
-  };
+  const inner = component as PresentationViewComponent;
   const reopened: typeof inner = {
     render(width: number): string[] {
       return inner.render(width).map((line) =>
@@ -308,15 +303,7 @@ export function withReopenedRowBackground<T>(component: T, backgroundAnsi: strin
       inner.invalidate?.();
     },
   };
-  if (typeof inner.handleMouse === "function") {
-    reopened.handleMouse = (event: unknown) => inner.handleMouse!(event);
-  }
-  if (typeof inner.handleInput === "function") {
-    reopened.handleInput = (data: string) => inner.handleInput!(data);
-  }
-  if (inner.wantsKeyRelease === true) {
-    reopened.wantsKeyRelease = true;
-  }
+  forwardViewInput(inner, reopened);
   return reopened as T;
 }
 

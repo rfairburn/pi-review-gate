@@ -52,20 +52,16 @@ import {
   type DurableWriteHooks,
   type DurableWriteOptions,
 } from "../src/execution/durable-write";
+import { publicationHandleFaults, type PublicationHandleFaultPlan } from "./helpers/publication-handle-faults";
 
 type FspModule = Record<string, any>;
 type Facade = "atomicWrite" | "atomicWriteExclusive";
 
-interface InjectionPlan {
-  failWrite?: Error;
-  failSync?: Error;
-  failClose?: Error;
+interface InjectionPlan extends PublicationHandleFaultPlan {
   failRename?: Error;
   failLink?: Error;
   failUnlink?: Error;
   failDirOpen?: Error;
-  failDirSync?: Error;
-  failDirClose?: Error;
 }
 
 interface InjectionOutcome {
@@ -114,7 +110,7 @@ async function withInjectedFault(
   const linkBinding = realLink.bind(fsp);
   const unlinkBinding = realUnlink.bind(fsp);
   const mkdirBinding = realMkdir.bind(fsp);
-  const trackedHandles: Array<{ real: any; productionClosed: boolean }> = [];
+  const handles = publicationHandleFaults(plan, outcome.attempts, outcome.events);
 
   // Wrap the caller's hooks so their position in the publication order is
   // recorded in the same event stream as the filesystem calls.
@@ -142,32 +138,11 @@ async function withInjectedFault(
       outcome.attempts.push("open");
       const real = await openBinding(path, flags, mode);
       outcome.events.push("open");
-      const tracked = { real, productionClosed: false };
-      trackedHandles.push(tracked);
       return {
-        writeFile: async (data: unknown, encoding?: string) => {
-          outcome.attempts.push("write");
-          if (plan.failWrite) throw plan.failWrite;
-          await real.writeFile(data as any, encoding);
-          outcome.events.push("write");
-        },
+        ...handles.wrapStaged(real),
         chmod: async (chmodMode: number) => {
           outcome.chmodRequests.push(chmodMode);
           return real.chmod(chmodMode);
-        },
-        sync: async () => {
-          outcome.attempts.push("sync");
-          if (plan.failSync) throw plan.failSync;
-          await real.sync();
-          outcome.events.push("sync");
-        },
-        close: async () => {
-          outcome.attempts.push("close");
-          if (plan.failClose) throw plan.failClose;
-          const value = await real.close();
-          tracked.productionClosed = true;
-          outcome.events.push("close");
-          return value;
         },
       };
     }
@@ -175,30 +150,9 @@ async function withInjectedFault(
       outcome.dirPath = path;
       outcome.attempts.push("dir-open");
       if (plan.failDirOpen) throw plan.failDirOpen;
-      // Windows directory handles/fsync are not portable. On that host this
-      // tests call ordering and fault tolerance with a mock, not native fsync.
-      const real = process.platform === "win32"
-        ? { sync: async () => undefined, close: async () => undefined }
-        : await openBinding(path, flags, mode);
+      const directoryHandle = await handles.openDirectory(() => openBinding(path, flags, mode));
       outcome.events.push("dir-open");
-      const tracked = { real, productionClosed: false };
-      trackedHandles.push(tracked);
-      return {
-        sync: async () => {
-          outcome.attempts.push("dir-sync");
-          if (plan.failDirSync) throw plan.failDirSync;
-          await real.sync();
-          outcome.events.push("dir-sync");
-        },
-        close: async () => {
-          outcome.attempts.push("dir-close");
-          if (plan.failDirClose) throw plan.failDirClose;
-          const value = await real.close();
-          tracked.productionClosed = true;
-          outcome.events.push("dir-close");
-          return value;
-        },
-      };
+      return directoryHandle;
     }
     return openBinding(path, flags, mode);
   };
@@ -246,11 +200,7 @@ async function withInjectedFault(
     fsp.link = realLink;
     fsp.unlink = realUnlink;
     fsp.mkdir = realMkdir;
-    await Promise.all(trackedHandles.map((tracked) => {
-      if (tracked.productionClosed) return Promise.resolve();
-      tracked.productionClosed = true; // one genuine close attempt, success or not
-      return tracked.real.close().catch(() => undefined);
-    }));
+    await handles.closeRemaining();
   }
 }
 

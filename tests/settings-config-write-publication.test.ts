@@ -53,21 +53,17 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { ConfigWriteNotAuthorizedError, updateReviewGateConfig } from "../src/settings/persistence";
+import { publicationHandleFaults, type PublicationHandleFaultPlan } from "./helpers/publication-handle-faults";
 
 type FspModule = Record<string, any>;
 
-interface InjectionPlan {
-  failWrite?: Error;
+interface InjectionPlan extends PublicationHandleFaultPlan {
   failChmod?: Error;
-  failSync?: Error;
-  failClose?: Error;
   failRename?: Error;
   /** Fault for the failure-path cleanup unlink only. */
   failUnlink?: Error;
-  /** Faults for the post-rename parent-directory sync stage. */
+  /** Fault for opening the parent directory after the rename. */
   failDirOpen?: Error;
-  failDirSync?: Error;
-  failDirClose?: Error;
 }
 
 interface InjectionOutcome {
@@ -116,8 +112,7 @@ async function withInjectedFault(
   const openBinding = realOpen.bind(fsp);
   const renameBinding = realRename.bind(fsp);
   const unlinkBinding = realUnlink.bind(fsp);
-  /** Every real handle handed to production this run, for guaranteed close. */
-  const trackedHandles: Array<{ real: any; productionClosed: boolean }> = [];
+  const handles = publicationHandleFaults(plan, outcome.attempts, outcome.stages);
 
   fsp.open = async (path: string, flags: string | number, mode?: number) => {
     if (flags === "wx") {
@@ -127,15 +122,8 @@ async function withInjectedFault(
       outcome.openFlags = flags;
       outcome.openMode = mode;
       const real = await openBinding(path, flags, mode);
-      const tracked = { real, productionClosed: false };
-      trackedHandles.push(tracked);
       return {
-        writeFile: async (data: unknown, encoding?: string) => {
-          outcome.attempts.push("write");
-          if (plan.failWrite) throw plan.failWrite;
-          await real.writeFile(data as any, encoding);
-          outcome.stages.push("write");
-        },
+        ...handles.wrapStaged(real),
         chmod: async (chmodMode: number) => {
           outcome.attempts.push("chmod");
           // Observe what the create mode actually produced before the forced
@@ -153,49 +141,13 @@ async function withInjectedFault(
           await real.chmod(chmodMode);
           outcome.stages.push("chmod");
         },
-        sync: async () => {
-          outcome.attempts.push("sync");
-          if (plan.failSync) throw plan.failSync;
-          await real.sync();
-          outcome.stages.push("sync");
-        },
-        close: async () => {
-          outcome.attempts.push("close");
-          if (plan.failClose) throw plan.failClose;
-          const value = await real.close();
-          tracked.productionClosed = true;
-          outcome.stages.push("close");
-          return value;
-        },
       };
     }
     if (flags === "r" && path === directory) {
       // The post-rename parent-directory sync open.
       outcome.attempts.push("dir-open");
       if (plan.failDirOpen) throw plan.failDirOpen;
-      // Windows directory handles/fsync are not portable. On that host this
-      // tests call ordering and fault tolerance with a mock, not native fsync.
-      const real = process.platform === "win32"
-        ? { sync: async () => undefined, close: async () => undefined }
-        : await openBinding(path, flags, mode);
-      const tracked = { real, productionClosed: false };
-      trackedHandles.push(tracked);
-      return {
-        sync: async () => {
-          outcome.attempts.push("dir-sync");
-          if (plan.failDirSync) throw plan.failDirSync;
-          await real.sync();
-          outcome.stages.push("dir-sync");
-        },
-        close: async () => {
-          outcome.attempts.push("dir-close");
-          if (plan.failDirClose) throw plan.failDirClose;
-          const value = await real.close();
-          tracked.productionClosed = true;
-          outcome.stages.push("dir-close");
-          return value;
-        },
-      };
+      return handles.openDirectory(() => openBinding(path, flags, mode));
     }
     return openBinding(path, flags, mode);
   };
@@ -224,11 +176,7 @@ async function withInjectedFault(
     fsp.rename = realRename;
     fsp.unlink = realUnlink;
     crypto.randomUUID = realRandomUuid;
-    await Promise.all(trackedHandles.map((tracked) => {
-      if (tracked.productionClosed) return Promise.resolve();
-      tracked.productionClosed = true; // one genuine close attempt, success or not
-      return tracked.real.close().catch(() => undefined);
-    }));
+    await handles.closeRemaining();
   }
 }
 

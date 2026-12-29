@@ -4555,6 +4555,11 @@
       "triage": "c",
       "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
     },
+    "tests/usage.test.ts": {
+      "triage": "a",
+      "reason": "Reviewer output parsing and token totals are platform-neutral; the whole file runs beside the Windows reviewer adapter fixtures that report them (#1434).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/user-question-controller.test.ts": {
       "triage": "a",
       "reason": "The pending-question controller runs in memory with fake hosts and abort signals; no case depends on the platform.",

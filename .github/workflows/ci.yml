@@ -2263,9 +2263,10 @@ jobs:
         run: node --test dist-test/tests/cli-launch-preparation.test.js
       - name: Agentic reviewer adapters (native .cmd fixtures)
         # #833: the Pi reviewer adapter fixtures launch their real child on this
-        # native line through the host-admitted JS command seam.
+        # native line through the host-admitted JS command seam. usage.test
+        # covers the token totals those adapters report (#1434).
         timeout-minutes: 5
-        run: node --test dist-test/tests/agentic-reviewer-adapters.test.js dist-test/tests/pi-model-adapter.test.js
+        run: node --test dist-test/tests/agentic-reviewer-adapters.test.js dist-test/tests/pi-model-adapter.test.js dist-test/tests/usage.test.js
       - name: Windows atomic replacement and steering persistence
         timeout-minutes: 5
         run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^#823 " dist-test/tests/durable-write.test.js dist-test/tests/background-controller-steering.test.js

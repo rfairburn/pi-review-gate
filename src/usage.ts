@@ -300,11 +300,76 @@ export function extractReviewTextFromPiJsonl(stdout: string): PiJsonlReviewExtra
   return extractor.finish();
 }
 
+/**
+ * Totals one Pi JSON/RPC event stream, counting each model response once.
+ *
+ * `message_start` and `message_update` carry the open response's cumulative
+ * usage, `message_end` its final usage, and `turn_end` repeats that message.
+ * A stream cut off mid-response keeps the last snapshot of the open response.
+ * A tool result can carry the usage of model calls its tool made; Pi's own
+ * session totals include it, so its `message_end` counts too.
+ */
+class PiStreamUsage {
+  private settled: TokenUsage | undefined;
+  private open: TokenUsage | undefined;
+  private turnCounted = false;
+  /** Latest usage on a record that is not a Pi message event; used only when no message event has any. */
+  private other: TokenUsage | undefined;
+
+  observe(event: Record<string, unknown>): void {
+    const usage = parsePiUsage(event);
+    switch (event.type) {
+      case "turn_start":
+        this.turnCounted = false;
+        return;
+      case "message_start":
+        if (!isAssistantMessage(event.message)) return;
+        // A response that failed mid-stream can be followed by a new message without its own end.
+        this.settle(undefined);
+        this.turnCounted = false;
+        this.open = usage;
+        return;
+      case "message_update":
+        this.open = usage ?? this.open;
+        return;
+      case "message_end":
+        if (isRecord(event.message) && typeof event.message.role === "string" && event.message.role !== "assistant") {
+          this.settled = combineTokenUsage(this.settled, usage);
+        } else if (!this.turnCounted) {
+          // A repeated final in this response is a replay, not another response.
+          // A new turn_start or assistant message_start clears turnCounted.
+          this.settle(usage);
+        }
+        return;
+      case "turn_end":
+        // Only stands in for a `message_end` that never arrived. Keep the
+        // response counted after turn_end so a replay cannot count it again;
+        // a new turn_start or assistant message_start starts a fresh response.
+        if (!this.turnCounted) this.settle(usage);
+        return;
+      default:
+        this.other = usage ?? this.other;
+    }
+  }
+
+  total(): TokenUsage | undefined {
+    return combineTokenUsage(this.settled, this.open) ?? this.other;
+  }
+
+  private settle(final: TokenUsage | undefined): void {
+    const usage = final ?? this.open;
+    this.open = undefined;
+    if (!usage) return;
+    this.settled = combineTokenUsage(this.settled, usage);
+    this.turnCounted = true;
+  }
+}
+
 export class PiJsonlReviewExtractor {
   private finalText = "";
   private readonly currentDeltaText = new BoundedTextAccumulator(MAX_AGENT_TEXT_BYTES);
   private partialText = "";
-  private usage: TokenUsage | undefined;
+  private readonly usage = new PiStreamUsage();
   private terminalError = "";
   private sequence = 0;
   private readonly lifecycleEvents: PiLifecycleEvent[] = [];
@@ -336,7 +401,7 @@ export class PiJsonlReviewExtractor {
   result(): PiJsonlReviewExtraction {
     return {
       text: this.finalText || this.currentDeltaText.value || this.partialText,
-      usage: this.usage,
+      usage: this.usage.total(),
       terminalError: this.terminalError || undefined,
       lifecycle: {
         events: [...this.lifecycleEvents],
@@ -362,13 +427,10 @@ export class PiJsonlReviewExtractor {
       return;
     }
 
-    const parsedUsage = parsePiUsage(parsed);
-    if (parsedUsage) {
-      this.usage = parsedUsage;
-    }
     if (!isRecord(parsed)) {
       return;
     }
+    this.usage.observe(parsed);
 
     const terminalError = piStreamError(parsed);
     if (terminalError) {

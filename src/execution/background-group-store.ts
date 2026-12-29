@@ -27,7 +27,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { ScheduledTaskReviewOverride } from "../config";
 import { atomicWrite } from "./durable-write";
-import { executionPathKey, isExecutionPathPositivelyAbsent } from "./restore-reconciliation";
+import { executionPathKey, isExecutionPathPositivelyAbsent } from "./execution-path";
 import { deleteRecordedNativeSessions, nothingCleaned, type NativeSessionCleanup } from "./native-session-refs";
 import { normalizeWorkerReviewEvidencePolicy, workerReviewEvidenceScope } from "./review-evidence-policy";
 import {

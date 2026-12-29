@@ -740,7 +740,9 @@ test("retained launcher-stage proof is bound to the current prepared-stage produ
   // The grammar comes from the producer, not from memory: the shared build engine
   // still stages each generation under this prefix with a 16-byte hex suffix.
   const producer = readFileSync(join(process.cwd(), "scripts", "application-build.cjs"), "utf8");
-  assert.match(producer, /createOwnedStage\(\s*buildCacheRoot,\s*"pi-review-gate-app-",\s*crypto\.randomBytes\b/,
+  assert.match(producer, /const GENERATION_PREFIX = "pi-review-gate-app-";/,
+    "the producer's generation prefix matches the independent launcher proof");
+  assert.match(producer, /createOwnedStage\(\s*buildCacheRoot,\s*GENERATION_PREFIX,\s*crypto\.randomBytes\b/,
     "the shared producer still stages the application under the pi-review-gate-app- prefix");
   assert.match(producer, /randomBytes\(16\)\.toString\("hex"\)/,
     "the exclusive stage suffix is still 16 random bytes as 32 lowercase hex digits");

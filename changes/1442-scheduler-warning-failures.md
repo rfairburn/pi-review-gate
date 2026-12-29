@@ -8,6 +8,9 @@
     queue is checked, for example when another subtask finishes.
   - A scheduled task whose chosen worker was removed still fails when that
     result cannot be saved. The notice now says so, and the queue moves on.
+  - When the owner changes during invalid-pin handling, suppress the outgoing
+    owner's unsent notice while still finishing saves and wake cleanup. The
+    restored owner can still send its own notice.
   - A subtask whose session was closed while its warning was being shown is no
     longer started afterwards.
   - Reopening a session defers queued dispatch and scheduled-route invalidation

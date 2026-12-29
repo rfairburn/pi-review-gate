@@ -6629,7 +6629,11 @@ export class BackgroundExecutionController {
    * and nothing is re-routed, re-spawned, or retried. #1442: a save that fails
    * is reported in that notice and does not undo the failure.
    */
-  private async failScheduledRoute(queued: QueuedTask): Promise<void> {
+  private async failScheduledRoute(
+    queued: QueuedTask,
+    epoch: number,
+    restoreFinalOwner?: symbol,
+  ): Promise<void> {
     const resource = queued.group.scheduledWorkerResourceId!;
     const message = `Scheduled task ${queued.group.scheduledTaskId ?? queued.group.executionId} cannot run: pinned worker resource ${resource} no longer resolves in /review-settings. The due occurrence was skipped; fix the entry or its worker choice, and inspect the active tasks before re-dispatching.`;
     let failed = 0;
@@ -6660,11 +6664,21 @@ export class BackgroundExecutionController {
       failed += 1;
     }
     if (failed > 0) {
-      try {
-        const unsaved = saveError === undefined ? "" : ` This result could not be saved and may be reported again after a restart: ${saveError}`;
-        await this.input.notify?.([`review gate: ${message}${unsaved}`, ...runtimes].join("\n"));
-      } catch {
-        // Best-effort; the failure is already recorded on the task.
+      const unsaved = saveError === undefined ? "" : ` This result could not be saved and may be reported again after a restart: ${saveError}`;
+      // #1502: saves and wake suppression above must finish even when the
+      // owner changes. Only this not-yet-started notice is owner-bound. The
+      // final restore pump carries its own token; shutdown alone is not an
+      // owner change.
+      const noticeOwnerCurrent = this.detachEpoch === epoch
+        && this.detaching === 0
+        && this.groups.get(queued.group.executionId) === queued.group
+        && (this.activeOwnerRestore === undefined || this.activeOwnerRestore === restoreFinalOwner);
+      if (noticeOwnerCurrent) {
+        try {
+          await this.input.notify?.([`review gate: ${message}${unsaved}`, ...runtimes].join("\n"));
+        } catch {
+          // Best-effort; the failure is already recorded on the task.
+        }
       }
     }
   }
@@ -6763,7 +6777,7 @@ export class BackgroundExecutionController {
             // resource that no longer resolves fails closed instead of
             // queueing forever — each queued task gets one actionable failure.
             if (queued.group.scheduledWorkerResourceId !== undefined) {
-              await this.failScheduledRoute(queued);
+              await this.failScheduledRoute(queued, epoch, restoreFinalOwner);
               if (stopping()) return;
             }
             continue;

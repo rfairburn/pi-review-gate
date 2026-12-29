@@ -35,6 +35,7 @@ interface Fixture {
   hooks: {
     save?: (executionId: string | undefined) => void | Promise<void>;
     notify?: (message: string) => void | Promise<void>;
+    restoreReconciling?: () => void | Promise<void>;
   };
   start: (title: string, options?: { count?: number; pinned?: boolean }) => Promise<string>;
   settle: (title: string) => void;
@@ -77,7 +78,10 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
     state: createState(),
     cwd: () => root,
     notify: (message) => { notices.push(message); return hooks.notify?.(message); },
-    faults: { save: (context) => hooks.save?.(context.executionId) },
+    faults: {
+      save: (context) => hooks.save?.(context.executionId),
+      restoreReconciling: () => hooks.restoreReconciling?.(),
+    },
     lifecycleRunner: (_group, task, abort) => {
       const title = task.definition.title;
       launches.push(title);
@@ -568,3 +572,96 @@ test("#1442 restore defers scheduled-route invalidation until its final pump", a
     assert.deepEqual([fixture.leases(), fixture.reservations()], [0, 0]);
   });
 });
+
+for (const saveOutcome of ["saved", "rejected"] as const) {
+  test(`#1442 owner transition suppresses the old invalid-pin notice when ${saveOutcome} saves cross restore`, async () => {
+    await withFixture(async (fixture) => {
+      const { controller, config } = fixture;
+      await fixture.start("blocker");
+      await waitFor(() => fixture.launches.length === 1);
+      const scheduled = await fixture.start("S", { count: 2, pinned: true });
+      await fixture.start("B");
+      fixture.launches.length = 0;
+      fixture.notices.length = 0;
+      delete config.execution!.workerResources!.pinned;
+
+      const originalGroup = fixture.group(scheduled);
+      const snapshot = { waveRoots: [], bundles: [], groupRoots: [originalGroup.root] };
+      const internals = controller as unknown as {
+        pumping: boolean;
+        activityRestores: number;
+      };
+      const input = controller as unknown as {
+        input: { notify?: (message: string) => void | Promise<void> };
+      };
+      const releaseFirstSave = deferred();
+      const releaseReconciling = deferred();
+      const restoredNotices: string[] = [];
+      let firstSaveReached = false;
+      let reconcilingReached = false;
+      let oldSaves = 0;
+
+      fixture.hooks.save = async (executionId) => {
+        if (executionId !== scheduled) return;
+        const attached = controllerInternals(controller).groups.get(scheduled);
+        // The restore reads a fresh group object. Saves for that object belong
+        // to the restored owner and must remain allowed.
+        if (attached !== undefined && attached !== originalGroup) return;
+        oldSaves += 1;
+        if (oldSaves === 1) {
+          firstSaveReached = true;
+          await releaseFirstSave.promise;
+        }
+        if (saveOutcome === "rejected") throw new Error("injected save failure");
+      };
+      fixture.hooks.restoreReconciling = async () => {
+        reconcilingReached = true;
+        await releaseReconciling.promise;
+        // The final pump uses input.notify. Switch sinks only after the old
+        // pass has settled, so recipient assertions identify the actual owner.
+        input.input.notify = (message) => { restoredNotices.push(message); };
+      };
+      const invalidPinNotices = (messages: string[]): string[] =>
+        messages.filter((message) => message.includes("Scheduled task nightly cannot run"));
+      let restoring: Promise<unknown> | undefined;
+      try {
+        fixture.settle("blocker");
+        await waitFor(() => firstSaveReached, 5_000);
+        restoring = controller.restore(snapshot);
+        void restoring.catch(() => undefined);
+        releaseFirstSave.resolve();
+        await waitFor(() => reconcilingReached, 5_000);
+        await waitFor(() => !internals.pumping, 5_000);
+
+        assert.deepEqual(invalidPinNotices(fixture.notices), [],
+          "the outgoing owner must not receive an invalid-pin notice after the owner transition");
+        const stored = JSON.parse(await readFile(join(originalGroup.root, "execution.json"), "utf8")) as {
+          tasks: Array<{ state: string }>;
+        };
+        assert.deepEqual(stored.tasks.map((task) => task.state),
+          saveOutcome === "rejected" ? ["queued", "queued"] : ["failed", "failed"],
+          "the restore must observe the durable result of the old owner's saves");
+        assert.deepEqual(originalGroup.tasks.map((task) => task.state), ["failed", "failed"],
+          "both skipped tasks must finish their in-memory failure and housekeeping");
+
+        releaseReconciling.resolve();
+        await restoring;
+        await fixture.idle();
+
+        assert.deepEqual(invalidPinNotices(fixture.notices), []);
+        assert.equal(invalidPinNotices(restoredNotices).length, saveOutcome === "rejected" ? 1 : 0,
+          "only the restored owner may receive its own invalid-pin notice");
+        assert.deepEqual(fixture.launches, [], "owner handoff must not launch, reroute, or retry the skipped tasks");
+        const finalStored = JSON.parse(await readFile(join(originalGroup.root, "execution.json"), "utf8")) as {
+          tasks: Array<{ state: string }>;
+        };
+        assert.deepEqual(finalStored.tasks.map((task) => task.state), ["failed", "failed"],
+          "the restored owner must durably finish any tasks left queued by rejected old saves");
+      } finally {
+        releaseFirstSave.resolve();
+        releaseReconciling.resolve();
+        if (restoring) await restoring.catch(() => undefined);
+      }
+    });
+  });
+}

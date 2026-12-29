@@ -2531,6 +2531,14 @@ jobs:
           --test-name-pattern="^a pinned scheduled execute entry runs even when the global execute route is empty$"
           --test-name-pattern="^a pinned group\x27s derived config carries only the pin in its role route$"
           dist-test/tests/scheduled-runtime.test.js
+      - name: Scheduler warning and save failures (native)
+        # #1442: the real controller, queue and group store run natively, with
+        # only the worker replaced, so failed saves and notices are checked
+        # against the files Windows actually writes.
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          dist-test/tests/scheduler-warning-failures.test.js
       # #833: the native event-sink landing fixture launches its run-as-binary
       # JSONL child through the host Node executable on Windows, where a
       # shebang'd script is not an executable, while POSIX keeps the unchanged

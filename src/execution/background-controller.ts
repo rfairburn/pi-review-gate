@@ -616,6 +616,11 @@ function createHostActivitySource(): {
   };
 }
 
+interface QueuedTask {
+  group: BackgroundExecutionGroup;
+  task: BackgroundTaskRecord;
+}
+
 interface BackgroundControllerInput {
   pi: unknown;
   config: ReviewGateConfig;
@@ -1177,6 +1182,8 @@ export class BackgroundExecutionController {
   private readonly restoreOmittedSiblingGates = new Map<string, BackgroundConflictGate>();
   private pumping = false;
   private pumpRequested = false;
+  /** Exact restore whose final pump may be requested behind an active pass. */
+  private pumpRequestedRestore?: symbol;
   private scopedModels: string[] = [];
   /** #682: the validated, nonpersisted host-admitted Pi executable, or undefined. */
   private readonly admittedPiCommand: string | undefined;
@@ -3115,7 +3122,9 @@ export class BackgroundExecutionController {
       if (!restoreIsCurrent()) return;
     }
     this.signalActivityReadiness();
-    void this.pump();
+    // The final pump is the sole exception to the restore fence. Passing the
+    // exact owner token prevents a superseding restore from inheriting it.
+    void this.pump(ownerRestore);
     if (durabilityNoticeFailed) throw durabilityNoticeError;
   }
 
@@ -6570,6 +6579,7 @@ export class BackgroundExecutionController {
         this.reservedLaunches.clear();
         this.shuttingDown = false;
         this.pumpRequested = false;
+        this.pumpRequestedRestore = undefined;
         // #25 multi-target: release every outstanding root's block; the
         // persisted snapshot re-blocks each gate on restore.
         this.conflictGates.clear();
@@ -6616,12 +6626,18 @@ export class BackgroundExecutionController {
    * completion of skipped work. #465: this is a settings-caused invalidation
    * before any worker started, so it is reported to the USER only through the
    * existing local notify callback — never a model wake, message, or turn —
-   * and nothing is re-routed, re-spawned, or retried.
+   * and nothing is re-routed, re-spawned, or retried. #1442: a save that fails
+   * is reported in that notice and does not undo the failure.
    */
-  private async failScheduledRoute(queued: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord }): Promise<void> {
+  private async failScheduledRoute(
+    queued: QueuedTask,
+    epoch: number,
+    restoreFinalOwner?: symbol,
+  ): Promise<void> {
     const resource = queued.group.scheduledWorkerResourceId!;
     const message = `Scheduled task ${queued.group.scheduledTaskId ?? queued.group.executionId} cannot run: pinned worker resource ${resource} no longer resolves in /review-settings. The due occurrence was skipped; fix the entry or its worker choice, and inspect the active tasks before re-dispatching.`;
     let failed = 0;
+    let saveError: string | undefined;
     // #228: how long each skipped task was queued. More than one can be, once
     // tasks were added to the scheduled group.
     const runtimes: string[] = [];
@@ -6633,18 +6649,54 @@ export class BackgroundExecutionController {
       task.error = message;
       task.summary = message;
       this.addActivity(task, "scheduled_route_failure", message);
-      await this.save(queued.group);
+      try {
+        await this.save(queued.group);
+        // Each save stores the whole group, so it covers earlier failed saves.
+        saveError = undefined;
+      } catch (error) {
+        if (this.groups.get(queued.group.executionId) !== queued.group) return;
+        saveError = messageOf(error);
+        this.addActivity(task, "bookkeeping", `This failure could not be saved: ${saveError}`);
+      }
       // Wake housekeeping without delivery: a one-shot watch on this group
       // must not later carry the invalidation to the model either.
       this.wakes.suppressWake(task, "failure", { group: queued.group, task }, "notice");
       failed += 1;
     }
     if (failed > 0) {
-      try {
-        await this.input.notify?.([`review gate: ${message}`, ...runtimes].join("\n"));
-      } catch {
-        // Best-effort; the failure is already recorded durably.
+      const unsaved = saveError === undefined ? "" : ` This result could not be saved and may be reported again after a restart: ${saveError}`;
+      // #1502: saves and wake suppression above must finish even when the
+      // owner changes. Only this not-yet-started notice is owner-bound. The
+      // final restore pump carries its own token; shutdown alone is not an
+      // owner change.
+      const noticeOwnerCurrent = this.detachEpoch === epoch
+        && this.detaching === 0
+        && this.groups.get(queued.group.executionId) === queued.group
+        && (this.activeOwnerRestore === undefined || this.activeOwnerRestore === restoreFinalOwner);
+      if (noticeOwnerCurrent) {
+        try {
+          await this.input.notify?.([`review gate: ${message}${unsaved}`, ...runtimes].join("\n"));
+        } catch {
+          // Best-effort; the failure is already recorded on the task.
+        }
       }
+    }
+  }
+
+  /** Still attached, queued and without a worker, after any await in the scheduler. */
+  private awaitsDispatch({ group, task }: QueuedTask): boolean {
+    return this.groups.get(group.executionId) === group && task.state === "queued" && !this.hasAssignedWorker(task);
+  }
+
+  /** #1442: say why a task was passed over. Best effort: its save just failed. */
+  private async reportUnsavedDispatchWarning({ task }: QueuedTask, error: unknown): Promise<void> {
+    const message = `Task ${task.taskId} was not started and stays queued because its settings-change warning could not be saved: ${messageOf(error)}. It is considered again the next time queued tasks are checked, for example when another task finishes.`;
+    task.summary = message;
+    this.addActivity(task, "configuration", message);
+    try {
+      await this.input.notify?.(`review gate: ${message}`);
+    } catch {
+      // The task summary and activity already carry the report.
     }
   }
 
@@ -6686,18 +6738,38 @@ export class BackgroundExecutionController {
       .filter((run) => run.tasks.length > 0);
   }
 
-  private async pump(): Promise<void> {
-    if (this.shuttingDown) return;
+  private async pump(restoreFinalOwner?: symbol): Promise<void> {
+    if (this.shuttingDown || this.detaching > 0) return;
     if (this.pumping) {
       this.pumpRequested = true;
+      if (restoreFinalOwner !== undefined) this.pumpRequestedRestore = restoreFinalOwner;
       return;
     }
     this.pumping = true;
+    // #1442: tasks this pass left queued because their warning was not saved.
+    // A later pass considers them again; nothing schedules one for them.
+    const passedOver = new Set<BackgroundTaskRecord>();
+    const epoch = this.detachEpoch;
+    // A failure during shutdown, detach, or a restore owner handoff ends the
+    // pass. The final restore pump carries its exact owner token: it may run
+    // after the gates are installed, but a superseding restore remains fenced.
+    const stopping = () => this.shuttingDown || this.detaching > 0 || this.detachEpoch !== epoch
+      || (this.activeOwnerRestore !== undefined && this.activeOwnerRestore !== restoreFinalOwner);
+    const dispatchable = (
+      queued: QueuedTask,
+      pendingContinuation: BackgroundTaskRecord["pendingContinuation"],
+    ): boolean => !stopping()
+      && this.awaitsDispatch(queued)
+      && queued.task.pendingContinuation === pendingContinuation;
     try {
       const maxWorkers = this.workerLimit();
       while (this.occupiedWorkers() < maxWorkers) {
         let launched = false;
         for (const queued of this.queuedTasks()) {
+          // An earlier task in this list may have awaited.
+          if (passedOver.has(queued.task) || !this.awaitsDispatch(queued)) continue;
+          if (stopping()) return;
+          const pendingContinuation = queued.task.pendingContinuation;
           let route = this.routeForGroup(queued.group);
           if (route.length === 0) {
             // Issue #26: an ordinary group with no global route keeps the
@@ -6705,16 +6777,21 @@ export class BackgroundExecutionController {
             // resource that no longer resolves fails closed instead of
             // queueing forever — each queued task gets one actionable failure.
             if (queued.group.scheduledWorkerResourceId !== undefined) {
-              await this.failScheduledRoute(queued);
+              await this.failScheduledRoute(queued, epoch, restoreFinalOwner);
+              if (stopping()) return;
             }
             continue;
           }
-          const pendingContinuation = queued.task.pendingContinuation;
           const requiredEntry = pendingContinuation
             ? await continuationEntryId(queued.task).catch(() => undefined)
             // #673: a chosen model whose launch an application exit cut short.
             : queued.task.requestedModel !== undefined ? queued.task.executorEntryId : undefined;
-          // That lookup awaited: lease against the route and limits current now.
+          // That lookup awaited: re-check the owner and task before routing or
+          // acquiring a lease, including when the lookup succeeded.
+          if (!dispatchable(queued, pendingContinuation)) {
+            if (stopping()) return;
+            continue;
+          }
           if (pendingContinuation) route = this.routeForGroup(queued.group);
           if (this.occupiedWorkers() >= this.workerLimit()) break;
           const lease = requiredEntry && route.some((entry) => entry.entryId === requiredEntry)
@@ -6722,54 +6799,101 @@ export class BackgroundExecutionController {
             : this.pool.tryAcquireRoute(route);
           if (!lease) continue;
           this.workerReservations.add(lease);
-          const currentConfigDigest = configDigest(this.input.config);
-          const settingsChanged = Boolean(
-            queued.task.pendingContinuation
-            && queued.task.lastRuntimeConfigDigest
-            && queued.task.lastRuntimeConfigDigest !== currentConfigDigest,
-          );
-          const executorChanged = Boolean(requiredEntry && lease.entry.entryId !== requiredEntry);
-          if (settingsChanged || executorChanged) {
-            const warning = executorChanged && !pendingContinuation
-              ? `Current /review-settings no longer offer ${queued.task.requestedModel}, the model chosen for ${queued.task.taskId}; starting it with ${workerModelName(lease.entry.selection)} instead.`
-              : executorChanged
-              ? `Current /review-settings no longer selects prior executor ${requiredEntry}; restarting ${queued.task.taskId} with ${lease.entry.entryId} from its durable checkpoint may change behavior.`
-              : `Current /review-settings differ from the settings used by the prior ${queued.task.taskId} run; the restart will use the current values and may behave differently.`;
-            queued.task.summary = warning;
-            this.addActivity(queued.task, "configuration", warning);
-            try {
-              await this.save(queued.group);
-              await this.input.notify?.(`review gate: ${warning}`);
-            } catch (error) {
-              this.workerReservations.delete(lease);
-              lease.release();
-              throw error;
-            }
-          }
-          // Queue inspection and continuation routing can await. An interrupt
-          // may have terminalized this task or replaced its pending work while
-          // the scheduler was suspended; never launch the stale selection.
-          this.workerReservations.delete(lease);
-          if (
-            queued.task.state !== "queued"
-            || this.runtimes.has(queued.task.taskId)
-            || queued.task.pendingContinuation !== pendingContinuation
-          ) {
+          let leaseHeld = true;
+          const release = () => {
+            if (!leaseHeld) return;
+            leaseHeld = false;
+            this.workerReservations.delete(lease);
             lease.release();
-            continue;
+          };
+          try {
+            if (!dispatchable(queued, pendingContinuation)) {
+              if (stopping()) return;
+              continue;
+            }
+            const currentConfigDigest = configDigest(this.input.config);
+            const settingsChanged = Boolean(
+              queued.task.pendingContinuation
+              && queued.task.lastRuntimeConfigDigest
+              && queued.task.lastRuntimeConfigDigest !== currentConfigDigest,
+            );
+            const executorChanged = Boolean(requiredEntry && lease.entry.entryId !== requiredEntry);
+            if (settingsChanged || executorChanged) {
+              const warning = executorChanged && !pendingContinuation
+                ? `Current /review-settings no longer offer ${queued.task.requestedModel}, the model chosen for ${queued.task.taskId}; starting it with ${workerModelName(lease.entry.selection)} instead.`
+                : executorChanged
+                ? `Current /review-settings no longer selects prior executor ${requiredEntry}; restarting ${queued.task.taskId} with ${lease.entry.entryId} from its durable checkpoint may change behavior.`
+                : `Current /review-settings differ from the settings used by the prior ${queued.task.taskId} run; the restart will use the current values and may behave differently.`;
+              queued.task.summary = warning;
+              this.addActivity(queued.task, "configuration", warning);
+              // The warning must be durable before the task starts.
+              try {
+                await this.save(queued.group);
+              } catch (error) {
+                // Release before reporting so other eligible work can use the
+                // slot while this task is passed over for this pass.
+                release();
+                if (stopping()) return;
+                passedOver.add(queued.task);
+                if (dispatchable(queued, pendingContinuation)) {
+                  await this.reportUnsavedDispatchWarning(queued, error);
+                  if (stopping()) return;
+                }
+                continue;
+              }
+              // A successful save can cross a detach or shutdown too. Do not
+              // show a stale warning or carry the lease into another owner.
+              if (!dispatchable(queued, pendingContinuation)) {
+                if (stopping()) return;
+                continue;
+              }
+              // Showing it is best effort. Capture a failure until after the
+              // same owner/dispatchability check used for a successful display.
+              let displayFailed = false;
+              let displayError: unknown;
+              try {
+                await this.input.notify?.(`review gate: ${warning}`);
+              } catch (error) {
+                displayFailed = true;
+                displayError = error;
+              }
+              if (!dispatchable(queued, pendingContinuation)) {
+                if (stopping()) return;
+                continue;
+              }
+              if (displayFailed) {
+                this.addActivity(queued.task, "configuration", `The settings-change warning was saved but could not be shown: ${messageOf(displayError)}`);
+              }
+            }
+            // Every await above can have terminalized this task, replaced its
+            // pending work, or detached its group. Re-check immediately before
+            // transferring the lease to launch; the inner finally releases it
+            // on every other exit.
+            if (!dispatchable(queued, pendingContinuation)) {
+              if (stopping()) return;
+              continue;
+            }
+            this.workerReservations.delete(lease);
+            queued.task.lastRuntimeConfigDigest = currentConfigDigest;
+            this.launch(queued.group, queued.task, lease);
+            leaseHeld = false;
+            launched = true;
+            break;
+          } finally {
+            release();
           }
-          queued.task.lastRuntimeConfigDigest = currentConfigDigest;
-          this.launch(queued.group, queued.task, lease);
-          launched = true;
-          break;
         }
         if (!launched) break;
       }
     } finally {
       this.pumping = false;
-      if (this.pumpRequested && !this.shuttingDown) {
+      // A request that survives a completed detach belongs to the current
+      // owner: detach clears earlier ones. The new pass captures its own epoch.
+      if (this.pumpRequested && !this.shuttingDown && this.detaching === 0) {
+        const requestedRestore = this.pumpRequestedRestore ?? restoreFinalOwner;
         this.pumpRequested = false;
-        void this.pump();
+        this.pumpRequestedRestore = undefined;
+        void this.pump(requestedRestore);
       }
     }
   }
@@ -7366,7 +7490,7 @@ export class BackgroundExecutionController {
     }
   }
 
-  private queuedTasks(): Array<{ group: BackgroundExecutionGroup; task: BackgroundTaskRecord }> {
+  private queuedTasks(): QueuedTask[] {
     return [...this.activeTasks.values()].filter(({ task }) =>
       task.state === "queued" && !this.hasAssignedWorker(task));
   }

@@ -1,9 +1,7 @@
 package io.github.rfairburn.pireviewgate.core.client.application
 
 import io.github.rfairburn.pireviewgate.core.client.ui.CloseSessionDialog
-import io.github.rfairburn.pireviewgate.core.client.ui.HostConnectionState
 import io.github.rfairburn.pireviewgate.core.client.ui.HostUiState
-import io.github.rfairburn.pireviewgate.core.client.ui.RosterFreshness
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionActionTarget
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.UiActionProof
@@ -41,25 +39,20 @@ sealed interface CloseRowAdmission {
  */
 object CloseRowFence {
     fun current(host: HostUiState?, target: SessionActionTarget): CloseRowAdmission {
-        if (host == null || host.host.id != target.hostId) return CloseRowAdmission.Refused(CloseRowRefusal.HOST_ABSENT)
-        if (host.connection != HostConnectionState.CONNECTED) {
-            return CloseRowAdmission.Refused(CloseRowRefusal.DISCONNECTED)
+        val row = currentOwnerRow(host, target, RosterWire.CLOSE_CAPABILITY) {
+            return CloseRowAdmission.Refused(refusal(it))
         }
-        if (!host.capabilities.supports(RosterWire.CLOSE_CAPABILITY)) {
-            return CloseRowAdmission.Refused(CloseRowRefusal.CAPABILITY_UNSUPPORTED)
-        }
-        val roster = host.roster
-        if (roster == null || roster.freshness != RosterFreshness.CURRENT) {
-            return CloseRowAdmission.Refused(CloseRowRefusal.ROSTER_NOT_CURRENT)
-        }
-        if (roster.hostRunId != target.hostRunId) {
-            return CloseRowAdmission.Refused(CloseRowRefusal.RUN_CHANGED)
-        }
-        val row = roster.rows.firstOrNull {
-            it.hostId == target.hostId && it.hostRunId == target.hostRunId && it.rowId == target.rowId
-        } ?: return CloseRowAdmission.Refused(CloseRowRefusal.ROW_MISSING)
-        if (row.stale) return CloseRowAdmission.Refused(CloseRowRefusal.STALE)
         return CloseRowAdmission.Admitted(row)
+    }
+
+    private fun refusal(shared: OwnerRowRefusal): CloseRowRefusal = when (shared) {
+        OwnerRowRefusal.HOST_ABSENT -> CloseRowRefusal.HOST_ABSENT
+        OwnerRowRefusal.DISCONNECTED -> CloseRowRefusal.DISCONNECTED
+        OwnerRowRefusal.CAPABILITY_UNSUPPORTED -> CloseRowRefusal.CAPABILITY_UNSUPPORTED
+        OwnerRowRefusal.ROSTER_NOT_CURRENT -> CloseRowRefusal.ROSTER_NOT_CURRENT
+        OwnerRowRefusal.RUN_CHANGED -> CloseRowRefusal.RUN_CHANGED
+        OwnerRowRefusal.ROW_MISSING -> CloseRowRefusal.ROW_MISSING
+        OwnerRowRefusal.STALE -> CloseRowRefusal.STALE
     }
 
     /** The one current row this close target names, or `null` when it is not admissible. */

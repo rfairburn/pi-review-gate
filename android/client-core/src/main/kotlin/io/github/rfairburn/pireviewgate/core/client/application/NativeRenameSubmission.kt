@@ -5,11 +5,9 @@ import io.github.rfairburn.pireviewgate.core.client.roster.RosterOwnerOutcome
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterRequestResult
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterSendProof
 import io.github.rfairburn.pireviewgate.core.client.ui.ClientDialogs
-import io.github.rfairburn.pireviewgate.core.client.ui.HostConnectionState
 import io.github.rfairburn.pireviewgate.core.client.ui.HostUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.NativeRenameSessionDialog
 import io.github.rfairburn.pireviewgate.core.client.ui.NativeRenameTarget
-import io.github.rfairburn.pireviewgate.core.client.ui.RosterFreshness
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.UiActionProof
 import io.github.rfairburn.pireviewgate.core.client.ui.UiProofScreen
@@ -52,25 +50,9 @@ sealed interface NativeRenameRowAdmission {
  */
 object NativeRenameRowFence {
     fun current(host: HostUiState?, target: NativeRenameTarget): NativeRenameRowAdmission {
-        val base = target.base
-        if (host == null || host.host.id != base.hostId) return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.HOST_ABSENT)
-        if (host.connection != HostConnectionState.CONNECTED) {
-            return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.DISCONNECTED)
+        val row = currentOwnerRow(host, target.base, RosterWire.NATIVE_NAME_CAPABILITY, RosterWire.NATIVE_CAPABILITY) {
+            return NativeRenameRowAdmission.Refused(refusal(it))
         }
-        if (!host.capabilities.supports(RosterWire.NATIVE_NAME_CAPABILITY) ||
-            !host.capabilities.supports(RosterWire.NATIVE_CAPABILITY)
-        ) {
-            return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.CAPABILITY_UNSUPPORTED)
-        }
-        val roster = host.roster
-        if (roster == null || roster.freshness != RosterFreshness.CURRENT) {
-            return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.ROSTER_NOT_CURRENT)
-        }
-        if (roster.hostRunId != base.hostRunId) return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.RUN_CHANGED)
-        val row = roster.rows.firstOrNull {
-            it.hostId == base.hostId && it.hostRunId == base.hostRunId && it.rowId == base.rowId
-        } ?: return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.ROW_MISSING)
-        if (row.stale) return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.STALE)
         if (!row.backendReported) {
             return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NO_NATIVE_BACKEND)
         }
@@ -90,6 +72,16 @@ object NativeRenameRowFence {
             return NativeRenameRowAdmission.Refused(NativeRenameRowRefusal.NATIVE_NAME_SELECTION_CHANGED)
         }
         return NativeRenameRowAdmission.Admitted(row)
+    }
+
+    private fun refusal(shared: OwnerRowRefusal): NativeRenameRowRefusal = when (shared) {
+        OwnerRowRefusal.HOST_ABSENT -> NativeRenameRowRefusal.HOST_ABSENT
+        OwnerRowRefusal.DISCONNECTED -> NativeRenameRowRefusal.DISCONNECTED
+        OwnerRowRefusal.CAPABILITY_UNSUPPORTED -> NativeRenameRowRefusal.CAPABILITY_UNSUPPORTED
+        OwnerRowRefusal.ROSTER_NOT_CURRENT -> NativeRenameRowRefusal.ROSTER_NOT_CURRENT
+        OwnerRowRefusal.RUN_CHANGED -> NativeRenameRowRefusal.RUN_CHANGED
+        OwnerRowRefusal.ROW_MISSING -> NativeRenameRowRefusal.ROW_MISSING
+        OwnerRowRefusal.STALE -> NativeRenameRowRefusal.STALE
     }
 
     fun row(host: HostUiState?, target: NativeRenameTarget): SessionUiState? =

@@ -2,11 +2,9 @@ package io.github.rfairburn.pireviewgate.core.client.application
 
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterOwnerOutcome
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterRequestResult
-import io.github.rfairburn.pireviewgate.core.client.ui.HostConnectionState
 import io.github.rfairburn.pireviewgate.core.client.ui.HostUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.RenameSessionDialog
 import io.github.rfairburn.pireviewgate.core.client.ui.RenameTarget
-import io.github.rfairburn.pireviewgate.core.client.ui.RosterFreshness
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionActionTarget
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.UiActionProof
@@ -59,28 +57,24 @@ sealed interface RenameRowAdmission {
  */
 object RenameRowFence {
     fun current(host: HostUiState?, target: RenameTarget): RenameRowAdmission {
-        val base = target.base
-        if (host == null || host.host.id != base.hostId) return RenameRowAdmission.Refused(RenameRowRefusal.HOST_ABSENT)
-        if (host.connection != HostConnectionState.CONNECTED) {
-            return RenameRowAdmission.Refused(RenameRowRefusal.DISCONNECTED)
+        val row = currentOwnerRow(host, target.base, RosterWire.RENAME_CAPABILITY) {
+            return RenameRowAdmission.Refused(refusal(it))
         }
-        if (!host.capabilities.supports(RosterWire.RENAME_CAPABILITY)) {
-            return RenameRowAdmission.Refused(RenameRowRefusal.CAPABILITY_UNSUPPORTED)
-        }
-        val roster = host.roster
-        if (roster == null || roster.freshness != RosterFreshness.CURRENT) {
-            return RenameRowAdmission.Refused(RenameRowRefusal.ROSTER_NOT_CURRENT)
-        }
-        if (roster.hostRunId != base.hostRunId) return RenameRowAdmission.Refused(RenameRowRefusal.RUN_CHANGED)
-        val row = roster.rows.firstOrNull {
-            it.hostId == base.hostId && it.hostRunId == base.hostRunId && it.rowId == base.rowId
-        } ?: return RenameRowAdmission.Refused(RenameRowRefusal.ROW_MISSING)
-        if (row.stale) return RenameRowAdmission.Refused(RenameRowRefusal.STALE)
         val observed = row.metadata.nativeSession ?: return RenameRowAdmission.Refused(RenameRowRefusal.NO_NATIVE_CONVERSATION)
         if (observed.sessionId != target.expectedSessionId || observed.epoch != target.expectedSessionEpoch) {
             return RenameRowAdmission.Refused(RenameRowRefusal.NATIVE_TUPLE_CHANGED)
         }
         return RenameRowAdmission.Admitted(row)
+    }
+
+    private fun refusal(shared: OwnerRowRefusal): RenameRowRefusal = when (shared) {
+        OwnerRowRefusal.HOST_ABSENT -> RenameRowRefusal.HOST_ABSENT
+        OwnerRowRefusal.DISCONNECTED -> RenameRowRefusal.DISCONNECTED
+        OwnerRowRefusal.CAPABILITY_UNSUPPORTED -> RenameRowRefusal.CAPABILITY_UNSUPPORTED
+        OwnerRowRefusal.ROSTER_NOT_CURRENT -> RenameRowRefusal.ROSTER_NOT_CURRENT
+        OwnerRowRefusal.RUN_CHANGED -> RenameRowRefusal.RUN_CHANGED
+        OwnerRowRefusal.ROW_MISSING -> RenameRowRefusal.ROW_MISSING
+        OwnerRowRefusal.STALE -> RenameRowRefusal.STALE
     }
 
     /** The one current row this rename target names, or `null` when it is not admissible. */

@@ -174,10 +174,7 @@ export function externalAgentReferences(config: ReviewGateConfig, id: string, ex
 }
 
 export function guardExternalAgentReferences(opening: ReviewGateConfig, latest: ReviewGateConfig, id: string): void {
-  const resourceIds = Object.entries(resolvedWorkerCatalog(opening)).filter(([, r]) => r.selection.source === "external" && r.selection.id === id).map(([key]) => key);
-  if (!isDeepStrictEqual(externalAgentReferences(opening, id, resourceIds), externalAgentReferences(latest, id, resourceIds))) {
-    throw new Error("External worker references changed on disk. Reopen settings to review the rename/deletion cascade before saving.");
-  }
+  guardExternalAgentReferenceBaseline(captureExternalAgentReferenceBaseline(opening, id), latest, id);
 }
 
 /**

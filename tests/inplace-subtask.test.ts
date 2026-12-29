@@ -1265,19 +1265,6 @@ function isInsideTarget(directory: string, candidate: string): boolean {
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
 }
 
-async function waitForPathGone(path: string, timeoutMs = 10_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      await stat(path);
-      if (Date.now() > deadline) throw new Error("timed out waiting for path removal");
-      await new Promise((done) => setTimeout(done, 25));
-    } catch {
-      return;
-    }
-  }
-}
-
 test("a run-as-binary pass response that changes reviewed CONTENT is reported as unreviewed final evidence without another review", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "pi-review-inplace-confirm-"));
   const workspace = join(scratch, "workspace");
@@ -1558,6 +1545,7 @@ test("a workspace containing the system temp directory launches with artifacts s
   const previousTmpDir = process.env.TMPDIR;
   process.env.TMPDIR = smallTemp;
   let instance: BackgroundExecutionController | undefined;
+  let artifactDir: string | undefined;
   try {
     const workspace = await realpath(tmpdir());
     const payload = join(workspace, "made-in-temp.txt");
@@ -1590,27 +1578,21 @@ test("a workspace containing the system temp directory launches with artifacts s
     assert.equal(task.state, "reported", `temp workspace task settled at ${task.state}: ${task.error ?? ""} · last activity: ${task.activity.at(-1)?.message ?? ""}`);
     assert.equal(await readFile(payload, "utf8"), "written in the temp workspace\n");
     assert.ok(!isInsideTarget(workspace, task.artifactDir!), "the execution root is outside the selected temp workspace");
-    // Guarded cleanup accepts the relocated base and removes the root. Under a
-    // loaded host the settled task's save tail can race the removal; a bounded
-    // retry re-runs cleanup for the still-owned group and verifies removal.
-    const cleanupDeadline = Date.now() + 30_000;
-    for (;;) {
-      try {
-        await instance.cleanupSettledArtifacts();
-        await waitForPathGone(task.artifactDir!);
-        break;
-      } catch (error) {
-        const message = error instanceof Error ? `${error.message}` : String(error);
-        if (!/ENOTEMPTY|EBUSY/.test(message) || Date.now() > cleanupDeadline) throw error;
-        await new Promise((done) => setTimeout(done, 150));
-      }
-    }
+    artifactDir = task.artifactDir!;
   } finally {
-    restoreEnvSetting("TMPDIR", previousTmpDir);
-    await instance?.shutdown();
-    await instance?.detach();
-    await rm(scratch, { recursive: true, force: true });
+    try {
+      // Keep TMPDIR redirected: guarded cleanup must accept the relocated root
+      // through its recorded storage base, not the default temp root.
+      await instance?.shutdown();
+      await instance?.detach();
+    } finally {
+      restoreEnvSetting("TMPDIR", previousTmpDir);
+      await rm(scratch, { recursive: true, force: true });
+    }
   }
+  // Shutdown drains the final save before guarded cleanup. Check only after
+  // that awaited teardown so a late save cannot recreate the root.
+  assert.equal(existsSync(artifactDir!), false, "guarded cleanup removes the relocated execution root");
 });
 
 test("a review-error pause followed by continuation keeps distinct durable cycles and re-numbers the next cycle (finding-2)", async () => {

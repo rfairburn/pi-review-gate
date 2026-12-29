@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { createReviewBundle, stageNativeReviewBundle, syncReviewWindowArtifacts } from "../src/bundle";
+import { createPathSnapshot } from "../src/capture";
 import type { EvidenceBundle } from "../src/evidence";
 import type { ReviewExchangeContext } from "../src/state";
 
@@ -76,6 +77,48 @@ test("artifact publication keeps colliding sanitized paths distinct", async () =
     assert.equal(new Set(paths).size, 2);
     const contents = await Promise.all(paths.map((path: string) => readFile(join(bundle.invocationDir, path), "utf8")));
     assert.deepEqual(contents.sort(), ["equals", "plus"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a captured empty evidence baseline is stored while a missing one stays omitted", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-bundle-empty-baseline-"));
+  const original = Buffer.from("first\r\nsecond \u00e9\n", "utf8");
+  try {
+    await writeFile(join(dir, "empty.txt"), "");
+    await writeFile(join(dir, "nonempty.txt"), original);
+    const candidates = await Promise.all(["empty.txt", "missing.txt", "nonempty.txt"].map(async (path) => {
+      const baselineSnapshot = await createPathSnapshot(dir, path, { maxFileBytes: 1024, maxSnapshotBytes: 4096 });
+      const baseline = baselineSnapshot.exists ? "captured" as const : "missing" as const;
+      return { path, absolutePath: join(dir, path), sources: ["test"], baseline, baselineSnapshot };
+    }));
+    const evidence: EvidenceBundle = {
+      events: [],
+      toolObservabilityNotes: [],
+      toolObservationsTruncated: false,
+      reviewEvidenceNotes: [],
+      reviewEvidenceNotesTruncated: false,
+      toolObservationRevision: 0,
+      requiresReview: false,
+      finalAssistantSummaries: [],
+      acceptedReviewerQuestions: [],
+      changedCandidatePaths: [],
+      candidates,
+    };
+    const bundle = await createReviewBundle({
+      dir: join(dir, "bundle"), cwd: dir, request: "test", submittedChanges: [], patch: "", evidence,
+    });
+    const index = JSON.parse(await readFile(join(bundle.invocationDir, "artifacts", "index.json"), "utf8"));
+    const [empty, missing, nonempty, ...rest] = index.filter((entry: { kind: string }) => entry.kind === "evidence-baseline");
+    assert.deepEqual(rest, []);
+    assert.deepEqual(missing, { kind: "evidence-baseline", path: "missing.txt", artifactPath: "", omitted: "missing" });
+    for (const [row, path, bytes] of [[empty, "empty.txt", Buffer.alloc(0)], [nonempty, "nonempty.txt", original]] as const) {
+      assert.equal(row.path, path);
+      assert.equal(row.omitted, undefined);
+      assert.notEqual(row.artifactPath, "");
+      assert.deepEqual(await readFile(join(bundle.invocationDir, row.artifactPath)), bytes);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

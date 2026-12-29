@@ -532,12 +532,12 @@ async function writeReviewArtifacts(
     writeChangeContent("side-effect", change, index);
   }
   for (const candidate of evidence?.candidates ?? []) {
-    // A missing after snapshot gets no row; a missing or empty baseline is listed as omitted.
+    // A missing after snapshot gets no row; a baseline without content is listed as omitted.
     if (candidate.afterSnapshot?.content !== undefined) {
       index.addStored("evidence-after", candidate, candidate.afterSnapshot.content);
     }
     const snapshot = candidate.baselineSnapshot;
-    if (!snapshot?.content) {
+    if (snapshot?.content === undefined) {
       index.addOmitted("evidence-baseline", candidate.path, snapshot?.omittedReason ?? candidate.baseline);
     } else {
       index.addStored("evidence-baseline", candidate, snapshot.content);

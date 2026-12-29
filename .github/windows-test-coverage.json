@@ -470,6 +470,16 @@
         }
       ]
     },
+    "tests/bundle.test.ts": {
+      "triage": "a",
+      "reason": "Real empty, missing and nonempty files are captured and published as evidence baselines on the Windows filesystem. The file's other cases stay in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^a captured empty evidence baseline is stored while a missing one stays omitted$"]
+        }
+      ]
+    },
     "tests/capture-rejection-recovery.test.ts": {
       "triage": "a",
       "reason": "The typed receipt case needs a real Windows host: each rejection receipt compares captureRoot with strict equality against an independent git rev-parse --show-toplevel observation taken in the case's own repository, because Git for Windows reports the root in its own forward-slash spelling while realpath returns backslashes; the two spellings are proven to name one real directory and neither actual value is normalized. Its escaping ../outside-target refusal plants the real dangling relative file link behind the shared symlink capability gate, so only the locally observed Windows EPERM creation refusal skips that one block, and its deferred skip lands only after the cancellation control and every portable assertion in the case have run. The pure diagnostic-builder cases and the registered-tool recovery case, which skips on win32, stay in the Linux full suite.",

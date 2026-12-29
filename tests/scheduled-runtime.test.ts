@@ -48,6 +48,20 @@ test("cronMatchesLocalDate applies the Vixie day-of-month OR day-of-week rule", 
   assert.equal(cronMatchesLocalDate(monthRestricted, new Date(2025, 6, 15, 2, 30)), false);
 });
 
+test("cron day steps constrain both day fields when either starts with a wildcard", () => {
+  // February 1, 2026 is Sunday. Sample the first ten local midnights.
+  const dates = Array.from({ length: 10 }, (_, i) => new Date(2026, 1, i + 1));
+  const matches = (expression: string) => {
+    const cron = parseCronExpression(expression, "test");
+    return dates.filter((date) => cronMatchesLocalDate(cron, date)).map((date) => date.getDate());
+  };
+  assert.deepEqual(matches("0 0 */2 * *"), [1, 3, 5, 7, 9]);
+  assert.deepEqual(matches("0 0 * * */2"), [1, 3, 5, 7, 8, 10]);
+  assert.deepEqual(matches("0 0 */2 * mon"), [9]);
+  assert.deepEqual(matches("0 0 */2 * */2"), [1, 3, 5, 7]);
+  assert.deepEqual(matches("0 0 1 * mon"), [1, 2, 9]);
+});
+
 // ---------------------------------------------------------------------------
 // CronMinuteSampler: future-only, no catch-up, once per absolute minute, and
 // the DST behavior that falls out of sampling the wall clock.

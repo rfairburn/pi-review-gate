@@ -101,8 +101,8 @@ export function parseCronExpression(value: unknown, field: string): ParsedCronEx
  * Whether a local wall-clock instant matches a parsed expression, using the
  * standard Vixie day rule: when BOTH the day-of-month and day-of-week fields
  * are restricted (neither starts with `*`), the date matches when EITHER field
- * matches; otherwise every restricted field must match. This is pure calendar
- * matching over the host's local components — it never computes next/previous
+ * matches; otherwise both parsed sets must match, including wildcard steps.
+ * Matching uses the host's local components and never computes next/previous
  * fire times, so daylight-saving gaps and repeats fall out of how local wall
  * clock actually advances (see src/scheduling/dispatcher.ts).
  */
@@ -112,9 +112,7 @@ export function cronMatchesLocalDate(parsed: ParsedCronExpression, date: Date): 
   if (!parsed.months.includes(date.getMonth() + 1)) return false;
   const dayOfMonthMatches = parsed.daysOfMonth.includes(date.getDate());
   const dayOfWeekMatches = parsed.daysOfWeek.includes(date.getDay());
-  if (parsed.dayOfMonthStar && parsed.dayOfWeekStar) return true;
-  if (parsed.dayOfMonthStar) return dayOfWeekMatches;
-  if (parsed.dayOfWeekStar) return dayOfMonthMatches;
+  if (parsed.dayOfMonthStar || parsed.dayOfWeekStar) return dayOfMonthMatches && dayOfWeekMatches;
   return dayOfMonthMatches || dayOfWeekMatches;
 }
 

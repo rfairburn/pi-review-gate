@@ -49,6 +49,7 @@
 
 import {
   expandablePresentation,
+  isRenderableComponent,
   PRESENTATION_EXPANSION_MARKER,
   type PresentationRenderCallback,
   type PresentationRenderContext,
@@ -361,8 +362,7 @@ export function expandableResult<TTheme, TContext>(
     const component = render(result, options, theme, context);
     // A non-renderable value passes through exactly as before so the host's
     // own slot fallback still applies to it.
-    if (typeof component !== "object" || component === null
-      || typeof (component as { render?: unknown }).render !== "function") {
+    if (!isRenderableComponent(component)) {
       return component;
     }
     const backgroundAnsi = rowBackgroundAnsi(theme, result, options, context);

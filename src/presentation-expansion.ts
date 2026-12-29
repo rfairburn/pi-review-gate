@@ -337,7 +337,7 @@ function withDetailViewFailureNotice(
 }
 
 /** Host render slots must return a component with a render(width) method. */
-function isRenderableComponent(value: unknown): boolean {
+export function isRenderableComponent(value: unknown): boolean {
   return typeof value === "object" && value !== null
     && typeof (value as { render?: unknown }).render === "function";
 }

@@ -117,6 +117,7 @@
 import {
   expandablePresentation,
   isPresentationExpanded,
+  isRenderableComponent,
   markFullTextFallback,
   type PresentationRenderer,
 } from "./presentation-expansion";
@@ -381,11 +382,6 @@ function nativeCard(row: MessageComponent, theme: unknown): MessageComponent {
 }
 
 // ── Shared display helpers ───────────────────────────────────────────────────
-
-function isRenderableComponent(value: unknown): boolean {
-  return typeof value === "object" && value !== null
-    && typeof (value as { render?: unknown }).render === "function";
-}
 
 /**
  * The theme's bg() with the receiver preserved, returning the theme-token ANSI

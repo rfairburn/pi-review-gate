@@ -476,7 +476,16 @@ test("CHANGELOG.md is truthful pre-1.0 (per-build candidate policy)", () => {
     previousBody.trim().length > "## Previous builds".length,
     "Previous builds must not be empty",
   );
-  assert.ok(!/releases\.md/i.test(cl), "must not link a releases page that does not exist yet");
+  // Folded fragments can link to the repository's release guide via GitHub.
+  // Resolve those links against the checkout, not the live main branch.
+  const main = new URL("https://github.com/rfairburn/pi-review-gate/blob/main/");
+  for (const [, target] of cl.matchAll(/\]\(([^)\s]*releases\.md(?:[?#][^)\s]*)?)\)/gi)) {
+    const url = new URL(target, main);
+    if (!url.href.startsWith(main.href) || !/\/releases\.md$/i.test(url.pathname)) continue;
+    const page = decodeURIComponent(url.pathname.slice(main.pathname.length));
+    assert.ok(fs.statSync(path.join(repoRoot, page), { throwIfNoEntry: false })?.isFile(),
+      `CHANGELOG.md links to missing release documentation: ${target}`);
+  }
 });
 
 test("CONTRIBUTING.md states the public workflow and release summary", () => {

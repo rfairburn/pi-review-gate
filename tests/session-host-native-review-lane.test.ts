@@ -218,7 +218,7 @@ class SpyReviewHandle implements NativeReviewCoordinatorHandle {
     return this.verdict;
   }
 
-  noteToolActivity(sessionId: string, activity: { toolName: string }): void {
+  noteToolActivity(sessionId: string, activity: { toolName: string; completion?: "succeeded" | "failed" }): void {
     // Copy every forwarded field, so any extra classification fails the equality checks.
     this.activity.push({ sessionId, ...(activity as Record<string, unknown>) } as { sessionId: string; toolName: string });
   }
@@ -828,6 +828,7 @@ test("an owned Codex run's root tool activity reaches only its own review lane a
     context.emitRootToolActivity!("thread-1", "web-search");
     context.emitRootToolActivity!("", "command");
     // #754: every category is activity only; none is exempted as read-only.
+    // #1414: an item start has no outcome, so no completion is claimed for it.
     assert.deepEqual(harness.handles[0]!.activity, [
       { sessionId: "thread-1", toolName: "file-change" },
       { sessionId: "thread-1", toolName: "web-search" },
@@ -1072,12 +1073,13 @@ test("root Claude post-tool activity is noted as unclassified activity; child sc
     onEvent(hook({ hook_event_name: "PostToolUse", session_id: "s-1" }));
     onEvent(hook({ hook_event_name: "PostToolUse", tool_name: "Read" }));
     // #754: every root call is activity only, with no read-only classification.
+    // #1414: it carries the completion the provider's own event reported.
     assert.deepEqual(handle.activity, [
-      { sessionId: "s-1", toolName: "Read" },
-      { sessionId: "s-1", toolName: "Edit" },
-      { sessionId: "s-1", toolName: "Bash" },
-      { sessionId: "s-1", toolName: "mcp__server__thing" },
-      { sessionId: "s-1", toolName: "SomeNewTool" },
+      { sessionId: "s-1", toolName: "Read", completion: "succeeded" },
+      { sessionId: "s-1", toolName: "Edit", completion: "succeeded" },
+      { sessionId: "s-1", toolName: "Bash", completion: "failed" },
+      { sessionId: "s-1", toolName: "mcp__server__thing", completion: "succeeded" },
+      { sessionId: "s-1", toolName: "SomeNewTool", completion: "succeeded" },
     ]);
   });
 });

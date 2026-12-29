@@ -2377,6 +2377,37 @@ test("#1212 a repeated no-progress stop is not a cap: the next prompt keeps the 
   } finally { await f.dispose(); }
 });
 
+test("#1414 Pi correction progress ignores successful reads and counts failed reads, shell calls and writes", async () => {
+  for (const { name, input, isError, progress } of [
+    { name: "read", input: { path: "SCRIPT" }, isError: false, progress: false },
+    { name: "read", input: { path: "SCRIPT" }, isError: true, progress: true },
+    { name: "bash", input: { command: "git status" }, isError: false, progress: true },
+    { name: "write", input: { path: "SCRIPT", content: "FIRST_EDIT\n" }, isError: false, progress: true },
+  ]) {
+    const f = await fixture();
+    try {
+      let reviews = 0;
+      mock.method(GenericCliAdapter.prototype, "run", async (request: ModelAdapterRequest): Promise<ReviewResult> => {
+        reviews++;
+        return { reviewerId: request.id, verdict: "needs_changes", summary: "SAME", findings: [
+          { severity: "blocking", file: "SCRIPT", line: 1, issue: "SAME_FINDING", recommendation: "correct it" }] };
+      });
+      await f.start();
+      await f.writeScript("FIRST_EDIT\n");
+      await f.end();
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      const call = { toolCallId: "correction", toolName: name, input };
+      await trigger(f.rt.hooks, "tool_call", call, f.rt.ctx);
+      await trigger(f.rt.hooks, "tool_result", { ...call, content: [{ type: "text", text: "output" }], isError }, f.rt.ctx);
+      await f.end();
+      const label = `${name} isError=${isError}`;
+      assert.equal(reviews, 2, `${label}: still reviewed`);
+      assert.equal(f.rt.notices.some((notice) => /repeated changes requested with no new correction evidence/.test(notice)),
+        !progress, label);
+    } finally { await f.dispose(); }
+  }
+});
+
 // #803: releasing the unused settings checkpoint is warning-only; a failed
 // release never blocks the deferred transition or the owned review.
 for (const releaseOutcome of ["released", "release-failed"] as const) {

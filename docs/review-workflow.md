@@ -1096,6 +1096,13 @@ interactive prompts, not extension or RPC input, for this decision. A prompt
 does not reset a separate deferral for repeated feedback with no progress.
 Subtasks still stop at their own cap.
 
+That deferral stops automatic correction when a review repeats the same findings,
+the files are unchanged and the correction turn made no progress. A successful
+read or search is not progress in Pi or hosted Claude Code. A failed one is, and
+so are shell commands and writes. For hosted Codex, this check uses a signal sent
+when a tool starts, which carries no result, so every reported tool call counts
+as progress.
+
 ## User input during automatic review
 
 A user message takes priority whether you queue it or send it immediately.

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ChangedFile } from "./capture";
+import { isDiscoveryTool } from "./evidence";
 import type { ReviewFinding, ReviewResult } from "./schema";
 
 export interface CorrectionFeedbackMarker {
@@ -14,6 +15,12 @@ export interface CorrectionFeedbackFinding {
   file: string;
   line: number | null;
   text: string;
+}
+
+/** Successful discovery stays inspectable but is not correction progress. A
+ * failed discovery result, and every other tool event, is. */
+export function isCorrectionProgress(event: { toolName: string; isError?: boolean }): boolean {
+  return !isDiscoveryTool(event.toolName) || event.isError === true;
 }
 
 export function isRepeatedNoProgressFeedback(input: {

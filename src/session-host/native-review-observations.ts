@@ -376,6 +376,9 @@ export interface NativeReviewIntakeDelta {
   readonly version: 1;
   readonly mark: number;
   readonly activity: number;
+  /** #1414: the part of `activity` that was successful discovery; absent in
+   * older records and while there is none. */
+  readonly discovery?: number;
   readonly tracked: boolean;
   readonly structured: boolean;
   readonly toolOnly: boolean;
@@ -631,7 +634,7 @@ function applyObservationDelta(saved: Record<string, any>, delta: NativeReviewOb
 }
 
 const INTAKE_DELTA_KEYS: readonly string[] = [
-  "version", "mark", "activity", "tracked", "structured", "toolOnly", "captureFailed",
+  "version", "mark", "activity", "discovery", "tracked", "structured", "toolOnly", "captureFailed",
   "provisional", "disabled", "interrupted", "turns", "failures", "methodNotice", "observation",
 ];
 const INTAKE_REQUIRED_KEYS: readonly string[] = [
@@ -647,6 +650,7 @@ function readIntakeDelta(value: unknown): NativeReviewIntakeDelta {
   const mark = savedInteger(delta.mark, 0, Number.MAX_SAFE_INTEGER);
   const activity = savedInteger(delta.activity, 0, Number.MAX_SAFE_INTEGER);
   savedCheck(activity >= mark);
+  const discovery = delta.discovery === undefined ? undefined : savedInteger(delta.discovery, 0, activity);
   const tracked = savedBoolean(delta.tracked);
   const structured = savedBoolean(delta.structured);
   const toolOnly = savedBoolean(delta.toolOnly);
@@ -673,6 +677,7 @@ function readIntakeDelta(value: unknown): NativeReviewIntakeDelta {
   const observation = delta.observation === undefined ? undefined : readObservationDelta(delta.observation);
   return {
     version: 1, mark, activity, tracked, structured, toolOnly, captureFailed,
+    ...(discovery === undefined ? {} : { discovery }),
     ...(provisional === undefined ? {} : { provisional }),
     ...(disabled === undefined ? {} : { disabled }),
     ...(interrupted === undefined ? {} : { interrupted }),
@@ -689,7 +694,7 @@ function validateNativeIntakeBase(base: unknown): Record<string, unknown> {
   // launder a malformed base. Replay validates the arrays it uses; restore()
   // validates the complete observation body.
   readIntakeDelta({
-    version: intake.version, mark: intake.mark, activity: intake.activity, tracked: intake.tracked,
+    version: intake.version, mark: intake.mark, activity: intake.activity, discovery: intake.discovery, tracked: intake.tracked,
     structured: intake.structured, toolOnly: intake.toolOnly, captureFailed: intake.captureFailed,
     provisional: intake.provisional, disabled: intake.disabled, interrupted: intake.interrupted,
     turns: intake.turns, failures: intake.failures, methodNotice: intake.methodNotice,
@@ -707,6 +712,8 @@ function applyIntakeMetadata(next: Record<string, unknown>, delta: NativeReviewI
     failures: delta.failures.map(([kind, notice]) => [kind, notice] as [string, string]),
     methodNotice: delta.methodNotice,
   };
+  // The count never falls, so an omitted one is unchanged, not zero.
+  if (delta.discovery !== undefined) metadata.discovery = delta.discovery;
   if (delta.turns !== undefined) metadata.turns = [...delta.turns];
   Object.assign(next, metadata);
 }

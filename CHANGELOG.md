@@ -15,6 +15,68 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.408]
+
+- Give reviewers the earlier version of a file that was empty before a tool
+  changed it. The review bundle now stores a zero-byte baseline artifact instead
+  of listing the captured baseline as omitted. Missing and uncaptured baselines
+  are still listed as omitted.
+
+- Stop a failed review window update from overwriting its own retry. When one
+  exchange file can't be written, the update now waits for the writes it already
+  started, however slow, before it reports the original error. Previously a late
+  write could replace a file in an exchange the retry had already completed.
+
+- Record every row of a review bundle's `artifacts/index.json` through one
+  helper that stores the content, tracks its write and adds the row. Which
+  files are stored, listed as omitted or left out, and the index text itself,
+  are unchanged.
+
+- Remove unreachable integration cases from continuation manifest updates.
+
+  A continued subtask is pinned as a single accepted commit, so its integration
+  step either succeeds or throws. The private code now uses the success type
+  and no longer handles conflicted or no-change results, or clears the same
+  landing fields twice. Saved manifests, retries and landing behave as before.
+
+- Queue Android peer pongs and polite closes through one control-frame path, so
+  they share the same reservation, frame setup and release when refused. A pong
+  that can't be queued still ends the channel with the same reason, and a polite
+  close still ignores the refusal and stays bounded by its timeout.
+
+- Move the session host's Network storage repair confirmation into its own
+  module, with its frozen assessment, choice, drawing, keys and written-frame
+  receipt in one place. The sidebar still owns the Network snapshot, focus and
+  the repair request, and the dialog looks and behaves as before.
+
+- Share the call and result pairing key and the content-free path snapshot used
+  by the Primary before-and-after write checks. Both checks now use the same two
+  private helpers. Which writes count as unchanged, and how a failed snapshot is
+  handled, are the same as before.
+
+- Share the file-handle fault wrappers used by the durable-write publication and
+  settings config publication tests. Both suites now use one test helper to
+  inject write, sync and close failures, stand in for directory handles on
+  Windows, and close any real handle the writer left open. Each suite keeps its
+  own filesystem patching, chmod recording and assertions, and test names and
+  coverage are unchanged.
+
+- Move creation, ownership checks and removal of the native review checkpoint
+  directory out of the session host's instance manager into its own module.
+  The manager still decides when to prepare, hand over and remove it, and
+  review behavior is unchanged.
+
+- Correct the notes on which Windows jobs run the `application-command` tests.
+
+  The Windows coverage ledger and a CI comment said the symlink parent case
+  failed on Windows and was not scheduled there. The Windows shell job already
+  runs it, along with the base directory case. The Windows launcher job runs
+  only the base directory case. This changes descriptions only: the tests, their
+  filters and the CI jobs are the same as before.
+
+- Correct the Windows coverage ledger for 17 test files that already run in
+  Windows CI. Test selection and individual case skips are unchanged.
+
 ## [0.1.0-dev.407]
 
 - Run the native MCP, settings, message expansion and image terminal tests

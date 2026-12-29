@@ -389,8 +389,27 @@ export const OWNER_CREATE_WORKSPACE_MAX_CODEPOINTS = 2048;
 /** Derived, not tunable: 2048 legal code points can occupy at most 4 UTF-8 bytes each. */
 export const OWNER_CREATE_WORKSPACE_MAX_BYTES = OWNER_CREATE_WORKSPACE_MAX_CODEPOINTS * 4;
 
-/** The same single-line safety rule the New form applies to its path field. */
-const UNSAFE_WORKSPACE_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+/** Control and line-breaking characters, which single-line text never carries. */
+const UNSAFE_SINGLE_LINE_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+/**
+ * The single-line safety rule the New form applies to its path field, shared by
+ * workspace text and native target labels. Each caller passes its own code-point
+ * and UTF-8 byte bounds. The text is only checked, never trimmed or normalized.
+ */
+function isBoundedSingleLineText(value: unknown, maxCodePoints: number, maxBytes: number): value is string {
+	if (typeof value !== "string" || value.length === 0) return false;
+	if (UNSAFE_SINGLE_LINE_RE.test(value)) return false;
+	let codePoints = 0;
+	for (const character of value) {
+		const point = character.codePointAt(0);
+		// A lone surrogate survives the regex above but is not representable UTF-8.
+		if (point === undefined || (point >= 0xd800 && point <= 0xdfff)) return false;
+		codePoints += 1;
+		if (codePoints > maxCodePoints) return false;
+	}
+	return Buffer.byteLength(value, "utf8") <= maxBytes;
+}
 
 /**
  * True only for canonical workspace text this contract can carry: a non-empty
@@ -400,17 +419,7 @@ const UNSAFE_WORKSPACE_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
  * or truncated, and no path syntax is interpreted.
  */
 export function isOwnerCreateWorkspace(value: unknown): value is string {
-	if (typeof value !== "string" || value.length === 0) return false;
-	if (UNSAFE_WORKSPACE_RE.test(value)) return false;
-	let codePoints = 0;
-	for (const character of value) {
-		const point = character.codePointAt(0);
-		// A lone surrogate survives the regex above but is not representable UTF-8.
-		if (point === undefined || (point >= 0xd800 && point <= 0xdfff)) return false;
-		codePoints += 1;
-		if (codePoints > OWNER_CREATE_WORKSPACE_MAX_CODEPOINTS) return false;
-	}
-	return Buffer.byteLength(value, "utf8") <= OWNER_CREATE_WORKSPACE_MAX_BYTES;
+	return isBoundedSingleLineText(value, OWNER_CREATE_WORKSPACE_MAX_CODEPOINTS, OWNER_CREATE_WORKSPACE_MAX_BYTES);
 }
 
 /**
@@ -656,20 +665,8 @@ export const MAX_REMOTE_NATIVE_TARGET_LABEL_CHARS = 128;
 export const MAX_REMOTE_NATIVE_TARGET_LABEL_BYTES = MAX_REMOTE_NATIVE_TARGET_LABEL_CHARS * 4;
 
 /** A target label is bounded, non-empty, single-line display text. */
-const UNSAFE_LABEL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
-
 function isRemoteNativeTargetLabel(value: unknown): value is string {
-	if (typeof value !== "string" || value.length === 0) return false;
-	if (UNSAFE_LABEL_RE.test(value)) return false;
-	let codePoints = 0;
-	for (const character of value) {
-		const point = character.codePointAt(0);
-		// A lone surrogate survives the regex but is not representable UTF-8.
-		if (point === undefined || (point >= 0xd800 && point <= 0xdfff)) return false;
-		codePoints += 1;
-		if (codePoints > MAX_REMOTE_NATIVE_TARGET_LABEL_CHARS) return false;
-	}
-	return Buffer.byteLength(value, "utf8") <= MAX_REMOTE_NATIVE_TARGET_LABEL_BYTES;
+	return isBoundedSingleLineText(value, MAX_REMOTE_NATIVE_TARGET_LABEL_CHARS, MAX_REMOTE_NATIVE_TARGET_LABEL_BYTES);
 }
 
 /**

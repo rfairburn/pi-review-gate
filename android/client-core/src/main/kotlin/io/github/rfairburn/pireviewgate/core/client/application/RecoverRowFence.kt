@@ -1,8 +1,6 @@
 package io.github.rfairburn.pireviewgate.core.client.application
 
-import io.github.rfairburn.pireviewgate.core.client.ui.HostConnectionState
 import io.github.rfairburn.pireviewgate.core.client.ui.HostUiState
-import io.github.rfairburn.pireviewgate.core.client.ui.RosterFreshness
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionActionTarget
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionRecoveryNotice
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionRecoveryOutcome
@@ -42,22 +40,21 @@ sealed interface RecoverRowAdmission {
  */
 object RecoverRowFence {
     fun current(host: HostUiState?, target: SessionActionTarget): RecoverRowAdmission {
-        if (host == null || host.host.id != target.hostId) return refused(RecoverRowRefusal.HOST_ABSENT)
-        if (host.connection != HostConnectionState.CONNECTED) return refused(RecoverRowRefusal.DISCONNECTED)
-        if (!host.capabilities.supports(RosterWire.RECOVER_CAPABILITY)) {
-            return refused(RecoverRowRefusal.CAPABILITY_UNSUPPORTED)
+        val row = currentOwnerRow(host, target, RosterWire.RECOVER_CAPABILITY) {
+            return refused(refusal(it))
         }
-        val roster = host.roster
-        if (roster == null || roster.freshness != RosterFreshness.CURRENT) {
-            return refused(RecoverRowRefusal.ROSTER_NOT_CURRENT)
-        }
-        if (roster.hostRunId != target.hostRunId) return refused(RecoverRowRefusal.RUN_CHANGED)
-        val row = roster.rows.firstOrNull {
-            it.hostId == target.hostId && it.hostRunId == target.hostRunId && it.rowId == target.rowId
-        } ?: return refused(RecoverRowRefusal.ROW_MISSING)
-        if (row.stale) return refused(RecoverRowRefusal.STALE)
         val recovery = row.metadata.recovery ?: return refused(RecoverRowRefusal.NOT_OFFERED)
         return RecoverRowAdmission.Admitted(row, recovery)
+    }
+
+    private fun refusal(shared: OwnerRowRefusal): RecoverRowRefusal = when (shared) {
+        OwnerRowRefusal.HOST_ABSENT -> RecoverRowRefusal.HOST_ABSENT
+        OwnerRowRefusal.DISCONNECTED -> RecoverRowRefusal.DISCONNECTED
+        OwnerRowRefusal.CAPABILITY_UNSUPPORTED -> RecoverRowRefusal.CAPABILITY_UNSUPPORTED
+        OwnerRowRefusal.ROSTER_NOT_CURRENT -> RecoverRowRefusal.ROSTER_NOT_CURRENT
+        OwnerRowRefusal.RUN_CHANGED -> RecoverRowRefusal.RUN_CHANGED
+        OwnerRowRefusal.ROW_MISSING -> RecoverRowRefusal.ROW_MISSING
+        OwnerRowRefusal.STALE -> RecoverRowRefusal.STALE
     }
 
     private fun refused(reason: RecoverRowRefusal) = RecoverRowAdmission.Refused(reason)

@@ -2707,17 +2707,57 @@ export function buildSessionContentTransfer(options: {
 	});
 }
 
+/** Payload assembly for one open paged transfer of any family. */
+interface ChunkAssembly {
+	/** Append the next chunk in order, or throw a fixed code. */
+	append(chunk: { readonly index: number; readonly data: string }): void;
+	/** The whole payload; throws unless every declared chunk and byte arrived. */
+	take(): Buffer;
+}
+
+/**
+ * Assemble one declared payload. The caller has already validated and bounded
+ * `byteLength` and `chunkCount`, matches each frame to its own transfer, and
+ * must drop the transfer when either method throws.
+ *
+ * The payload is one contiguous buffer of exactly `byteLength`, allocated on the
+ * first accepted chunk. Chunk count therefore never multiplies retained objects:
+ * a declared 64 MiB transfer with millions of one-byte chunks still costs at
+ * most one buffer of the declared, already-bounded payload size.
+ */
+function createChunkAssembly(byteLength: number, chunkCount: number, bounds: SessionContentBounds): ChunkAssembly {
+	let buffer: Buffer | undefined;
+	let written = 0;
+	let nextIndex = 0;
+	return {
+		append: (chunk) => {
+			if (chunk.index !== nextIndex || chunk.index >= chunkCount) fail("transfer_failed");
+			const payload = readChunkPayload(chunk.data, bounds);
+			// Enforce the declared budget before allocating or copying anything.
+			if (written + payload.length > byteLength) fail("transfer_failed");
+			if (buffer === undefined) {
+				try {
+					buffer = Buffer.allocUnsafe(byteLength);
+				} catch {
+					// An allocation the platform refuses is a bounded failure, not a crash.
+					fail("transfer_failed");
+				}
+			}
+			payload.copy(buffer, written);
+			written += payload.length;
+			nextIndex += 1;
+		},
+		take: () => {
+			// Truncated, over-long, or chunk-count-inconsistent: never publish.
+			if (buffer === undefined || nextIndex !== chunkCount || written !== byteLength) fail("transfer_failed");
+			return buffer;
+		},
+	};
+}
+
 interface PartialTransfer {
 	readonly meta: SessionContentTransferMeta;
-	/**
-	 * One contiguous assembly buffer of exactly `meta.byteLength`, allocated on
-	 * the first accepted chunk. Chunk count therefore never multiplies retained
-	 * objects: a declared 64 MiB transfer with millions of one-byte chunks still
-	 * costs at most one buffer of the declared, already-bounded payload size.
-	 */
-	buffer: Buffer | undefined;
-	written: number;
-	nextIndex: number;
+	readonly chunks: ChunkAssembly;
 }
 
 /**
@@ -2730,8 +2770,8 @@ interface PartialTransfer {
  * and byte length; otherwise it returns undefined for non-transfer controls and
  * refuses (with a fixed code, after discarding the partial transfer) anything
  * malformed, out of order, foreign, or inconsistent. The completed viewport is
- * decoded from an immutable view of the single assembly buffer, so no second
- * copy of the payload is made. Retiring other subscriptions is the endpoint's
+ * decoded directly from the single assembly buffer, so no second copy of the
+ * payload is made. Retiring other subscriptions is the endpoint's
  * business, not this assembler's.
  */
 export interface SessionContentTransferAssembler {
@@ -2797,7 +2837,7 @@ export function createSessionContentTransferAssembler(
 					// Preserved exactly when the wire carried it; absent otherwise.
 					...(inputSource === undefined ? {} : { inputSource }),
 				});
-				partial = { meta, buffer: undefined, written: 0, nextIndex: 0 };
+				partial = { meta, chunks: createChunkAssembly(byteLength, chunkCount, bounds) };
 				return undefined;
 			}
 			if (frame.type === "content_chunk") {
@@ -2806,30 +2846,13 @@ export function createSessionContentTransferAssembler(
 					|| frame.transferId !== transfer.meta.transferId) {
 					refuse();
 				}
-				if (frame.index !== transfer.nextIndex || frame.index >= transfer.meta.chunkCount) refuse();
-				let payload: Buffer;
 				try {
-					payload = readChunkPayload(frame.data, bounds);
+					transfer.chunks.append(frame);
 				} catch (error) {
-					// A malformed or oversized chunk discards the whole partial transfer.
+					// Any refused chunk discards the whole partial transfer.
 					discard();
 					throw error;
 				}
-				// Enforce the declared budget before allocating or copying anything.
-				if (transfer.written + payload.length > transfer.meta.byteLength) refuse();
-				let buffer = transfer.buffer;
-				if (buffer === undefined) {
-					try {
-						buffer = Buffer.allocUnsafe(transfer.meta.byteLength);
-					} catch {
-						// An allocation the platform refuses is a bounded failure, not a crash.
-						refuse();
-					}
-					transfer.buffer = buffer;
-				}
-				payload.copy(buffer, transfer.written);
-				transfer.written += payload.length;
-				transfer.nextIndex += 1;
 				return undefined;
 			}
 			if (frame.type === "content_end") {
@@ -2839,14 +2862,10 @@ export function createSessionContentTransferAssembler(
 					|| frame.sequence !== transfer.meta.sequence) {
 					refuse();
 				}
-				if (transfer.nextIndex !== transfer.meta.chunkCount || transfer.written !== transfer.meta.byteLength) {
-					// Truncated, over-long, or chunk-count-inconsistent: never publish.
-					refuse();
-				}
-				const buffer = transfer.buffer;
+				// The transfer is over whether or not its payload is complete.
 				discard();
-				if (buffer === undefined) fail("transfer_failed");
-				const viewport = decodeSessionContentViewport(buffer.subarray(0, transfer.written), bounds);
+				const buffer = transfer.chunks.take();
+				const viewport = decodeSessionContentViewport(buffer, bounds);
 				if (viewport.cols !== transfer.meta.geometry.cols || viewport.rows !== transfer.meta.geometry.rows) {
 					fail("bad_frame");
 				}
@@ -3218,12 +3237,7 @@ interface PartialNativeInput {
 	readonly ordinal: number;
 	readonly source: NativeIoInputSource;
 	readonly inputModes: TerminalInputModes;
-	readonly byteLength: number;
-	readonly chunkCount: number;
-	/** One contiguous buffer of exactly `byteLength`, allocated on the first chunk. */
-	buffer: Buffer | undefined;
-	written: number;
-	nextIndex: number;
+	readonly chunks: ChunkAssembly;
 }
 
 /**
@@ -3315,11 +3329,7 @@ export function createNativeInputAssembler(
 					ordinal,
 					source,
 					inputModes,
-					byteLength,
-					chunkCount,
-					buffer: undefined,
-					written: 0,
-					nextIndex: 0,
+					chunks: createChunkAssembly(byteLength, chunkCount, bounds),
 				};
 				return undefined;
 			}
@@ -3328,30 +3338,13 @@ export function createNativeInputAssembler(
 				if (frame.subscriptionId !== transfer.subscriptionId || frame.inputId !== transfer.inputId) {
 					refuse();
 				}
-				if (frame.index !== transfer.nextIndex || frame.index >= transfer.chunkCount) refuse();
-				let payload: Buffer;
 				try {
-					payload = readChunkPayload(frame.data, bounds);
+					transfer.chunks.append(frame);
 				} catch (error) {
-					// A malformed or oversized chunk discards the whole partial transfer.
+					// Any refused chunk discards the whole partial transfer.
 					discard();
 					throw error;
 				}
-				// Enforce the declared payload budget before copying anything.
-				if (transfer.written + payload.length > transfer.byteLength) refuse();
-				let buffer = transfer.buffer;
-				if (buffer === undefined) {
-					try {
-						buffer = Buffer.allocUnsafe(transfer.byteLength);
-					} catch {
-						// An allocation the platform refuses is a bounded failure, not a crash.
-						return refuse();
-					}
-					transfer.buffer = buffer;
-				}
-				payload.copy(buffer, transfer.written);
-				transfer.written += payload.length;
-				transfer.nextIndex += 1;
 				return undefined;
 			}
 			if (frame.type === "input_end") {
@@ -3361,13 +3354,9 @@ export function createNativeInputAssembler(
 					|| frame.ordinal !== transfer.ordinal) {
 					refuse();
 				}
-				if (transfer.nextIndex !== transfer.chunkCount || transfer.written !== transfer.byteLength) {
-					// Truncated, over-long, or chunk-count-inconsistent: never publish.
-					refuse();
-				}
-				const buffer = transfer.buffer;
+				// The transfer is over whether or not its payload is complete.
 				discard();
-				if (buffer === undefined) fail("transfer_failed");
+				const buffer = transfer.chunks.take();
 				return complete(
 					transfer.subscriptionId,
 					transfer.inputId,
@@ -3411,11 +3400,7 @@ interface PartialNativeCopy {
 	readonly sequence: number;
 	readonly source: NativeIoCopySource;
 	readonly dispatchId: number;
-	readonly byteLength: number;
-	readonly chunkCount: number;
-	buffer: Buffer | undefined;
-	written: number;
-	nextIndex: number;
+	readonly chunks: ChunkAssembly;
 }
 
 /**
@@ -3491,11 +3476,7 @@ export function createNativeCopyAssembler(
 					sequence,
 					source,
 					dispatchId,
-					byteLength,
-					chunkCount,
-					buffer: undefined,
-					written: 0,
-					nextIndex: 0,
+					chunks: createChunkAssembly(byteLength, chunkCount, bounds),
 				};
 				return undefined;
 			}
@@ -3504,27 +3485,13 @@ export function createNativeCopyAssembler(
 				if (frame.subscriptionId !== transfer.subscriptionId || frame.copyId !== transfer.copyId) {
 					refuse();
 				}
-				if (frame.index !== transfer.nextIndex || frame.index >= transfer.chunkCount) refuse();
-				let payload: Buffer;
 				try {
-					payload = readChunkPayload(frame.data, bounds);
+					transfer.chunks.append(frame);
 				} catch (error) {
+					// Any refused chunk discards the whole partial transfer.
 					discard();
 					throw error;
 				}
-				if (transfer.written + payload.length > transfer.byteLength) refuse();
-				let buffer = transfer.buffer;
-				if (buffer === undefined) {
-					try {
-						buffer = Buffer.allocUnsafe(transfer.byteLength);
-					} catch {
-						return refuse();
-					}
-					transfer.buffer = buffer;
-				}
-				payload.copy(buffer, transfer.written);
-				transfer.written += payload.length;
-				transfer.nextIndex += 1;
 				return undefined;
 			}
 			if (frame.type === "copy_end") {
@@ -3534,13 +3501,9 @@ export function createNativeCopyAssembler(
 					|| frame.sequence !== transfer.sequence) {
 					refuse();
 				}
-				if (transfer.nextIndex !== transfer.chunkCount || transfer.written !== transfer.byteLength) {
-					// A partial, over-long, or reordered payload never yields an event.
-					refuse();
-				}
-				const buffer = transfer.buffer;
+				// The transfer is over whether or not its payload is complete.
 				discard();
-				if (buffer === undefined) fail("transfer_failed");
+				const buffer = transfer.chunks.take();
 				// The assembled payload must be the producer's canonical, UTF-8 text
 				// encoding before it can become a completed copy.
 				const encoded = readNativeCopyEncoded(decodeNativeIoText(buffer));

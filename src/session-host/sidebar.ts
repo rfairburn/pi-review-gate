@@ -222,18 +222,15 @@ import {
 import {
   isNativeCategoryUnsupported,
   observedForegroundAtRest,
-  readNativeStatusSupport,
   NATIVE_STATUS_NOT_APPLICABLE_TEXT,
   type NativeStatusSupportMap,
 } from "./native-status";
 import {
   nativeCallbackDeliveryCardValue,
-  readNativeCallbackDelivery,
   type NativeCallbackDeliveryState,
 } from "./native-callback-delivery-state";
 import {
   isNativeCliBackend,
-  isNativeCliTargetId,
   isNativeDisplayName,
   isSessionBackend,
   MAX_NATIVE_DISPLAY_NAME_CHARS,
@@ -244,7 +241,6 @@ import {
   type NativeCliBackend,
   type SessionBackend,
 } from "./session-backend";
-import { MAX_PEER_DESTINATIONS } from "./peer-destination-id";
 import { filterBySavedSearch } from "./saved-search";
 import { NO_MESSAGES_CAPTION } from "./saved-sessions";
 import {
@@ -261,8 +257,6 @@ import {
   type TerminalDiagnosticsWarningView,
 } from "./terminal-diagnostics";
 import {
-  PEER_UI_STORAGE_OBJECTS,
-  PEER_UI_STORAGE_REASONS,
   describePeerUiStorage,
   type PeerConsentPresentation,
   type PeerSavedUiAction,
@@ -270,23 +264,27 @@ import {
   type PeerUiAction,
   type PeerUiConsent,
   type PeerUiHost,
-  type PeerUiHostNativeCli,
-  type PeerUiHostSaved,
   type PeerUiSettings,
   type PeerUiSnapshot,
-  type PeerUiStorage,
-  type PeerUiStorageObject,
-  type PeerUiStorageProblem,
-  type PeerUiStorageReason,
-  type PeerUiStorageRepair,
-  type PeerUiStorageTarget,
   type PeerUiTrustedPeer,
 } from "./peer-ui-protocol";
 import { isOwnerSavedWindowFacts, type OwnerSavedWindowFacts } from "./network/peer-saved";
 import { isSavedRowRecovery, type SavedRowRecovery } from "./network/peer-recover";
 import { isNativeNameSelection, isOwnerCodexRenameRowStillCurrent } from "./network/peer-rename";
 import { LoggingPane, type DisplayedLoggingPane } from "./sidebar-logging-pane";
+import {
+  ITEM_LABEL_INPUT_MAX_CODEPOINTS,
+  LIFECYCLE_VALUES,
+  PEER_PORT_MAX,
+  callbackDeliveryOf,
+  copyCallbackDeliveryFields,
+  copyStatusSupportFields,
+  normalizeNativeCliTargets,
+  sanitizeCount,
+  type SidebarNativeCliTarget,
+} from "./sidebar-dto-fields";
 import { PeerRepairPane } from "./sidebar-peer-repair-pane";
+import { PEER_MAX_CONSENTS, copyPeerSnapshot, type SidebarPeerHost } from "./sidebar-peer-snapshot";
 import { ThemePane, type DisplayedThemePane } from "./sidebar-theme-pane";
 import {
   blankLines,
@@ -344,6 +342,8 @@ import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-co
 import { parseHostObservation, type HostObservation } from "./host-observation";
 import { hostResourceDisplayRows } from "./host-resources-view";
 import { countCodePoints, sanitizeBounded, sanitizeCellText } from "./sidebar-text";
+
+export type { SidebarNativeCliTarget } from "./sidebar-dto-fields";
 
 /** One roster row: a top-level snapshot of one host-owned instance. */
 export interface SidebarItem {
@@ -938,20 +938,6 @@ export interface SidebarSavedPickerPresentation {
 
 /** The completed owner window facts the sidebar accepts (the wire's `window` fact set). */
 export type SidebarRemoteSavedWindowFacts = Extract<OwnerSavedWindowFacts, { readonly kind: "window" }>;
-
-/**
- * One selectable native provider target the New form's Provider line can offer
- * (issue #277). Main derived it from the operator's already-normalized
- * review-gate configuration; the sidebar displays `label` and echoes `id` plus
- * `backend` back on a deliberate submission and never resolves, launches, or
- * reinterprets anything. `label` is a provider/target NAME only — never a
- * command, path, argument, or environment value.
- */
-export interface SidebarNativeCliTarget {
-  readonly id: string;
-  readonly backend: NativeCliBackend;
-  readonly label: string;
-}
 
 /**
  * Main's answer to one `new-form-native-refresh` request.
@@ -1972,41 +1958,6 @@ function nativeProviderScopeIdentityOf(
     (host.nativeCli?.targets ?? []).map((target) => [target.backend, target.id, target.label]),
     host.createSupported ?? null,
   ]);
-}
-
-/**
- * Sanitize the native provider targets Main supplied for this host. A malformed
- * entry (a backend outside the closed set, an id the manager itself would
- * refuse at create, or a blank label) is dropped rather than guessed, and a
- * duplicated id keeps only its first occurrence, so one drawn choice never
- * names two targets. The id rule is the manager's shared one, so the New form
- * never draws a provider choice that could only ever fail to start.
- *
- * Main supplies only its NEW-session projection here (#493: backend default
- * targets, never a named external worker profile) and refuses any other target
- * at its local New gate; this sanitizer stays the generic shape rule.
- */
-function normalizeNativeCliTargets(value: unknown): readonly SidebarNativeCliTarget[] {
-  if (!Array.isArray(value)) return [];
-  const targets: SidebarNativeCliTarget[] = [];
-  const seen = new Set<string>();
-  for (const entry of value) {
-    if (typeof entry !== "object" || entry === null) continue;
-    const record = entry as Record<string, unknown>;
-    if (!isNativeCliBackend(record.backend)) continue;
-    if (!isNativeCliTargetId(record.id)) continue;
-    if (seen.has(record.id)) continue;
-    const label = typeof record.label === "string"
-      ? sanitizeBounded(record.label, ITEM_LABEL_INPUT_MAX_CODEPOINTS).trim()
-      : "";
-    seen.add(record.id);
-    targets.push(Object.freeze({
-      id: record.id,
-      backend: record.backend,
-      label: label.length > 0 ? label : sessionBackendDisplayLabel(record.backend),
-    }));
-  }
-  return Object.freeze(targets);
 }
 
 /**
@@ -3297,7 +3248,6 @@ const REMOTE_SAVED_PAGE_ROWS = 32;
 const REMOTE_SAVED_MAX_WINDOW_ROWS = 4096;
 /** At most the current window and its neighbours are retained (no catalog accumulation). */
 const REMOTE_SAVED_MAX_WINDOWS = 3;
-const ITEM_LABEL_INPUT_MAX_CODEPOINTS = 400;
 const ERROR_TEXT_MAX_CODEPOINTS = 300;
 const OWNED_CODEX_RENAME_REFUSED_NOTICE = "Codex rename not sent; reopen Edit from the current row";
 const ROSTER_MIN_COLS = 12;
@@ -3352,18 +3302,12 @@ const DIAGNOSTICS_ENTRY_ROWS = 3;
  * roster notice; that notification surface grants no approval authority.
  */
 const PEER_CONSENT_ALERT_ROWS = 6;
-/** Bounded display copies of coordinator DTO lists (render is bounded anyway). */
-const PEER_MAX_HOSTS = MAX_PEER_DESTINATIONS;
-const PEER_MAX_TRUSTED_PEERS = 32;
-const PEER_MAX_CONSENTS = 8;
-const PEER_MAX_ROSTER_ROWS = 64;
 const PEER_LABEL_MAX_CODEPOINTS = 256;
 const PEER_ADDRESS_MAX_CODEPOINTS = 256;
 const PEER_FINGERPRINT_MAX_CODEPOINTS = 256;
 const PEER_ENDPOINT_MAX_CODEPOINTS = 512;
 /** Explicit listen-port text admitted locally; the coordinator revalidates. */
 const PEER_PORT_MIN = 1;
-const PEER_PORT_MAX = 65535;
 /**
  * Fresh-start listen suggestion shown as editable draft text
  * when a KNOWN settings snapshot has no saved listen address/port. It is a
@@ -3375,13 +3319,6 @@ const PEER_DEFAULT_LISTEN_HOST = "*";
 const PEER_DEFAULT_LISTEN_PORT = "8088";
 const DIAGNOSTICS_CLEARED_NOTICE = "Terminal warning cleared; the diagnostics log was kept";
 const ITEM_KEY_PREFIX = "item:";
-
-const LIFECYCLE_VALUES: ReadonlySet<string> = new Set([
-  "starting",
-  "alive",
-  "exited",
-  "error",
-]);
 
 const HOST_RESOURCE_ROW_MAX_CODEPOINTS = 2048;
 
@@ -3810,38 +3747,6 @@ function cardBackgroundText(item: SessionStatusFacts): string {
   return cardBackgroundSegments(item).map((segment) => `${segment.label}${segment.value}`).join(" | ");
 }
 
-/** Accepts only nonnegative safe integers; everything else is unknown. */
-function sanitizeCount(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-    ? Math.abs(value) // normalizes -0
-    : null;
-}
-
-/**
- * The declared per-category applicability one DTO carries, as a frozen map, or
- * honest absence. A malformed declaration is dropped rather than guessed, which
- * can only ever return the row to its legacy `unknown` rendering: a copy path can
- * never invent a not-applicable claim the owner did not state.
- */
-/**
- * #822: the row's callback-delivery state, or honest absence. A
- * malformed value is dropped rather than guessed; it can only hide the line.
- */
-function callbackDeliveryOf(value: unknown): NativeCallbackDeliveryState | undefined {
-  const read = readNativeCallbackDelivery(value);
-  return read.status === "valid" ? read.value : undefined;
-}
-
-function copyCallbackDeliveryFields(value: unknown): { callbackDelivery?: NativeCallbackDeliveryState } {
-  const state = callbackDeliveryOf(value);
-  return state === undefined ? {} : { callbackDelivery: state };
-}
-
-function copyStatusSupportFields(value: unknown): { statusSupport?: NativeStatusSupportMap } {
-  const read = readNativeStatusSupport(value);
-  return read.status === "declared" ? { statusSupport: read.support } : {};
-}
-
 /**
  * The existing card status facts one remote roster DTO exposes. This adapter is
  * the only seam between a remote row and the local card renderer: the same
@@ -4081,167 +3986,6 @@ function copyItem(item: SidebarItem): SidebarItem {
 }
 
 /**
- * Bounded defensive copies of the coordinator's display DTOs. Nothing here
- * performs IO, resolves paths, or invents facts: a malformed nested entry is
- * dropped instead of being coerced into a plausible one, and absent
- * observations stay unknown (`null`).
- */
-function displayObject(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null ? value as Record<string, unknown> : undefined;
-}
-
-function displayText(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function displayOptionalText(value: unknown): string | null | undefined {
-  if (value === null || value === undefined) return null;
-  return typeof value === "string" ? value : undefined;
-}
-
-function displayBoolean(value: unknown): boolean | undefined {
-  return typeof value === "boolean" ? value : undefined;
-}
-
-function displayObservation(value: unknown): boolean | null {
-  if (value === true) return true;
-  if (value === false) return false;
-  return null;
-}
-
-function displayNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function displayPersistence(value: unknown): "saved" | "unsaved" | "unknown" | undefined {
-  return value === "saved" || value === "unsaved" || value === "unknown" ? value : undefined;
-}
-
-function displayPort(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= PEER_PORT_MAX
-    ? value
-    : undefined;
-}
-
-function copyPeerSettings(value: unknown): PeerUiSettings | null {
-  if (value === null || value === undefined) return null;
-  const source = displayObject(value);
-  if (source === undefined) return null;
-  const hostingEnabled = displayBoolean(source.hostingEnabled);
-  const autoReconnect = displayBoolean(source.autoReconnect);
-  const bellEnabled = displayBoolean(source.bellEnabled);
-  const viewerNativeInputEnabled = displayBoolean(source.viewerNativeInputEnabled);
-  const remoteHistoryDeleteEnabled = displayBoolean(source.remoteHistoryDeleteEnabled);
-  // Optional owner opt-in: an older/test DTO that does not carry it is never
-  // treated as On, and its absence must not turn every other saved row unknown.
-  const remoteReviewSettingsEnabled = source.remoteReviewSettingsEnabled === undefined
-    ? undefined
-    : displayBoolean(source.remoteReviewSettingsEnabled);
-  // The Network opt-ins (#788) follow the same optional rule: absent or malformed
-  // stays absent (drawn unavailable, never On), and never unknowns other rows.
-  const bidirectionalSyncEnabled = displayBoolean(source.bidirectionalSyncEnabled);
-  const relayHostsEnabled = displayBoolean(source.relayHostsEnabled);
-  const allowHostRelay = displayBoolean(source.allowHostRelay);
-  const interSessionCommunicationEnabled = displayBoolean(source.interSessionCommunicationEnabled);
-  const bindHost = displayText(source.bindHost);
-  const bindPort = source.bindPort === null ? null : displayPort(source.bindPort);
-  // Every setting is a real boolean or the whole settings fact is unknown: a
-  // missing flag is never displayed (or acted on) as its default. The optional
-  // owner opt-in is deliberately excluded: an older DTO still shows every
-  // independent setting it really carried.
-  if (hostingEnabled === undefined || autoReconnect === undefined || bellEnabled === undefined
-    || viewerNativeInputEnabled === undefined || remoteHistoryDeleteEnabled === undefined
-    || bindHost === undefined || bindPort === undefined) return null;
-  return {
-    hostingEnabled,
-    bindHost,
-    bindPort,
-    autoReconnect,
-    bellEnabled,
-    viewerNativeInputEnabled,
-    remoteHistoryDeleteEnabled,
-    ...(remoteReviewSettingsEnabled === undefined ? {} : { remoteReviewSettingsEnabled }),
-    ...(bidirectionalSyncEnabled === undefined ? {} : { bidirectionalSyncEnabled }),
-    ...(relayHostsEnabled === undefined ? {} : { relayHostsEnabled }),
-    ...(allowHostRelay === undefined ? {} : { allowHostRelay }),
-    ...(interSessionCommunicationEnabled === undefined ? {} : { interSessionCommunicationEnabled }),
-  };
-}
-
-function copyPeerRosterRow(value: unknown): PeerRosterRow | null {
-  const source = displayObject(value);
-  if (source === undefined) return null;
-  const id = displayText(source.id);
-  const label = displayText(source.label);
-  const workspace = displayText(source.workspace);
-  const lifecycle = displayText(source.lifecycle);
-  const hasLiveProcess = displayBoolean(source.hasLiveProcess);
-  const inputSurface = displayBoolean(source.inputSurface);
-  if (id === undefined || id.length === 0 || label === undefined || workspace === undefined
-    || lifecycle === undefined || !LIFECYCLE_VALUES.has(lifecycle)
-    || hasLiveProcess === undefined || inputSurface === undefined) return null;
-  const nativeValue = displayObject(source.nativeSession);
-  const persistence = nativeValue === undefined ? undefined : displayPersistence(nativeValue.persistence);
-  const nativeSession = nativeValue === undefined ? null
-    : isValidNativeSessionId(displayText(nativeValue.sessionId) ?? "")
-      && Number.isSafeInteger(nativeValue.epoch) && (nativeValue.epoch as number) > 0
-      && typeof nativeValue.name === "string" && nativeValue.name.length > 0
-      ? {
-        sessionId: nativeValue.sessionId as string,
-        epoch: nativeValue.epoch as number,
-        name: nativeValue.name,
-        ...(persistence === undefined ? {} : { persistence }),
-      }
-      : null;
-  return {
-    id,
-    label,
-    workspace,
-    lifecycle: lifecycle as PeerRosterRow["lifecycle"],
-    hasLiveProcess,
-    busy: displayObservation(source.busy),
-    pendingInput: displayObservation(source.pendingInput),
-    inputSurface,
-    activity: Array.isArray(source.activity)
-      ? source.activity.filter((line): line is string => typeof line === "string")
-      : [],
-    nativeSession,
-    backgroundTasks: sanitizeCount(source.backgroundTasks),
-    backgroundShells: sanitizeCount(source.backgroundShells),
-    activeTasks: sanitizeCount(source.activeTasks),
-    activeShells: sanitizeCount(source.activeShells),
-    // The owner's typed backend identity, kept ONLY when the owner itself reported
-    // a native CLI backend for this row. Absence, `pi`, and any foreign value stay
-    // absent: a backend is never inferred from a caption, a native conversation, a
-    // missing status, or this host's own configuration.
-    ...(isNativeCliBackend(source.backend) ? { backend: source.backend } : {}),
-    ...(source.backend === "codex" && isNativeNameSelection(source.nativeNameSelection)
-      ? { nativeNameSelection: source.nativeNameSelection } : {}),
-    // The owner's own applicability declaration, kept only when the owner stated
-    // one. Absence stays absence, so a legacy owner's rows keep the unchanged
-    // unknown rendering, and nothing here ever declares a category unreportable on
-    // an owner's behalf.
-    ...copyStatusSupportFields(source.statusSupport),
-    // #822: the owner's callback-delivery state, only when it sent one.
-    ...copyCallbackDeliveryFields(source.callbackDelivery),
-    // #922: the recovery its owner confirmed, and the durable slot a recovered row keeps.
-    ...(isSavedRowRecovery(source.recovery) ? { recovery: source.recovery } : {}),
-    ...(displayText(source.rosterSlotId) ? { rosterSlotId: displayText(source.rosterSlotId) } : {}),
-    ...(displayNumber(source.exitCode) === undefined ? {} : { exitCode: displayNumber(source.exitCode) }),
-    ...(displayText(source.error) === undefined ? {} : { error: displayText(source.error) }),
-  };
-}
-
-/**
- * A copied host plus the optional owner-run identity the coordinator may report
- * alongside its roster projection. Older DTOs and fakes omit it; absence and
- * `null` both mean "not observed" and never a fabricated run identity.
- */
-type SidebarPeerHost = PeerUiHost & {
-  readonly roster: PeerUiHost["roster"] & { readonly hostRunId?: string | null };
-};
-
-/**
  * The exact opaque owner-run id the coordinator reported for this host's row
  * projection, read with a safe optional presence/type check so an older DTO or
  * a test fake stays backward compatible. The value is returned exactly as
@@ -4334,299 +4078,6 @@ const PEER_SCOPE_HELP_INDENT = "    ";
 /** Fixed scope-help variants for a Network pane row, or null when it has none. */
 function peerPaneRowScope(row: PeerPaneRow): readonly string[] | null {
   return isPeerOptInRowKind(row.kind) ? PEER_NETWORK_OPT_IN_TEXT[row.kind].scope : null;
-}
-
-function copyPeerHost(value: unknown): SidebarPeerHost | null {
-  const source = displayObject(value);
-  if (source === undefined) return null;
-  const id = displayText(source.id);
-  const label = displayText(source.label);
-  const host = displayText(source.host);
-  const port = displayPort(source.port);
-  const state = displayText(source.state);
-  const fingerprint = displayOptionalText(source.fingerprint);
-  const message = displayOptionalText(source.message);
-  const reconnectSuppressed = displayBoolean(source.reconnectSuppressed);
-  const previouslyConnected = displayBoolean(source.previouslyConnected);
-  const renameSupported = displayBoolean(source.renameSupported);
-  const rosterValue = displayObject(source.roster);
-  const rosterState = displayText(rosterValue?.state);
-  const backendReported = displayBoolean(rosterValue?.backendReported);
-  const rowsValue = rosterValue?.rows;
-  const rosterRun = displayOptionalText(rosterValue?.hostRunId);
-  // Optional Saved description: kept only when both facts are well formed. A
-  // missing or malformed value is "not supported", never a guessed capability.
-  const savedValue = displayObject(source.saved);
-  const savedSupported = displayBoolean(savedValue?.supported);
-  const savedDeleteExposed = savedValue?.deleteExposed === null
-    ? null
-    : displayBoolean(savedValue?.deleteExposed);
-  const saved: PeerUiHostSaved | undefined = savedSupported !== undefined && savedDeleteExposed !== undefined
-    ? { supported: savedSupported, deleteExposed: savedDeleteExposed }
-    : undefined;
-  // Optional native-lane description: kept only when BOTH facts are well formed.
-  // A missing or malformed value is "no native choice for this destination", never
-  // a guessed capability and never this host's own configured targets.
-  const nativeValue = displayObject(source.nativeCli);
-  const nativeSupported = displayBoolean(nativeValue?.supported);
-  let nativeCli: PeerUiHostNativeCli | undefined;
-  if (nativeValue !== undefined && nativeSupported !== undefined) {
-    const availability = nativeValue.availability === "probed" || nativeValue.availability === "unknown"
-      ? nativeValue.availability
-      : undefined;
-    nativeCli = {
-      supported: nativeSupported,
-      targets: nativeSupported ? normalizeNativeCliTargets(nativeValue.targets) : [],
-      // Kept only as one of its two closed values; anything else is absent (unknown).
-      ...(availability === undefined ? {} : { availability }),
-    };
-  }
-  // Optional descriptive blank Pi create support; absent or malformed stays absent.
-  const createSupported = displayBoolean(source.createSupported);
-  // Optional descriptive destination workspace-creation support (#493). Only a
-  // well-formed boolean is kept; absent or malformed stays absent, which every
-  // reader treats as NOT supported.
-  const createWorkspaceSupported = displayBoolean(source.createWorkspaceSupported);
-  // Optional descriptive destination Git-clone support (#857). Same rule: only
-  // a well-formed boolean is kept; absent or malformed means NOT supported.
-  const cloneWorkspaceSupported = displayBoolean(source.cloneWorkspaceSupported);
-  // Separate Codex rename capability. Nothing is ever inferred from the roster.
-  const nativeNameSupported = displayBoolean(source.nativeNameSupported);
-  // Preserve the same validated owner observation used by the negotiated
-  // roster. Malformed or absent observations remain unavailable, never zero.
-  const hostObservation = source.hostObservation === null
-    ? null
-    : source.hostObservation === undefined ? undefined : parseHostObservation(source.hostObservation) ?? null;
-  // Optional relay route label (#788): kept only as nonempty text. Display only.
-  const relayLabel = displayText(source.relayLabel);
-  if (id === undefined || id.length === 0 || label === undefined || host === undefined
-    || port === undefined || state === undefined
-    || fingerprint === undefined || message === undefined
-    || reconnectSuppressed === undefined || previouslyConnected === undefined
-    || rosterState === undefined) return null;
-  if (state !== "disconnected" && state !== "connecting" && state !== "pairing"
-    && state !== "connected" && state !== "retrying" && state !== "error") return null;
-  if (rosterState !== "never" && rosterState !== "current" && rosterState !== "stale") return null;
-  let rows: readonly PeerRosterRow[] | null = null;
-  if (rowsValue !== null && rowsValue !== undefined) {
-    if (!Array.isArray(rowsValue)) return null;
-    const accepted: PeerRosterRow[] = [];
-    for (const candidate of rowsValue.slice(0, PEER_MAX_ROSTER_ROWS)) {
-      const row = copyPeerRosterRow(candidate);
-      if (row !== null) accepted.push(row);
-    }
-    rows = accepted;
-  }
-  return {
-    id,
-    label,
-    host,
-    port,
-    state: state as PeerUiHost["state"],
-    fingerprint,
-    message,
-    reconnectSuppressed,
-    previouslyConnected,
-    roster: {
-      state: rosterState,
-      rows,
-      // Preserved only when the coordinator actually reports a nonempty run id.
-      ...(typeof rosterRun === "string" && rosterRun.length > 0 ? { hostRunId: rosterRun } : {}),
-      // Display only; absent or malformed stays absent, which means reported.
-      ...(backendReported === undefined ? {} : { backendReported }),
-    },
-    ...(saved === undefined ? {} : { saved }),
-    ...(renameSupported === undefined ? {} : { renameSupported }),
-    ...(createSupported === undefined ? {} : { createSupported }),
-    ...(createWorkspaceSupported === undefined ? {} : { createWorkspaceSupported }),
-    ...(cloneWorkspaceSupported === undefined ? {} : { cloneWorkspaceSupported }),
-    ...(nativeCli === undefined ? {} : { nativeCli }),
-    ...(nativeNameSupported === undefined ? {} : { nativeNameSupported }),
-    ...(hostObservation === undefined ? {} : { hostObservation }),
-    ...(relayLabel === undefined || relayLabel.length === 0 ? {} : { relayLabel }),
-  };
-}
-
-function copyPeerTrustedPeer(value: unknown): PeerUiTrustedPeer | null {
-  const source = displayObject(value);
-  if (source === undefined) return null;
-  const id = displayText(source.id);
-  const label = displayText(source.label);
-  const fingerprint = displayText(source.fingerprint);
-  const hasInboundGrant = displayBoolean(source.hasInboundGrant);
-  if (id === undefined || id.length === 0 || label === undefined
-    || fingerprint === undefined || hasInboundGrant === undefined) return null;
-  return { id, label, fingerprint, hasInboundGrant };
-}
-
-function copyPeerConsent(value: unknown): PeerUiConsent | null {
-  const source = displayObject(value);
-  if (source === undefined) return null;
-  const id = displayText(source.id);
-  const kind = displayText(source.kind);
-  const label = displayText(source.label);
-  const fingerprint = displayText(source.fingerprint);
-  const endpoint = displayOptionalText(source.endpoint);
-  const requestedAt = displayNumber(source.requestedAt);
-  const expiresAt = displayNumber(source.expiresAt);
-  if (id === undefined || id.length === 0 || label === undefined || fingerprint === undefined
-    || endpoint === undefined || requestedAt === undefined || expiresAt === undefined) return null;
-  if (kind !== "incoming" && kind !== "server-key") return null;
-  return { id, kind, label, fingerprint, endpoint, requestedAt, expiresAt };
-}
-
-function displayStorageReason(value: unknown): PeerUiStorageReason | null | undefined {
-  if (value === null) return null;
-  return typeof value === "string" && (PEER_UI_STORAGE_REASONS as readonly string[]).includes(value)
-    ? value as PeerUiStorageReason
-    : undefined;
-}
-
-function displayStorageObject(value: unknown): PeerUiStorageObject | null | undefined {
-  if (value === null) return null;
-  return typeof value === "string" && (PEER_UI_STORAGE_OBJECTS as readonly string[]).includes(value)
-    ? value as PeerUiStorageObject
-    : undefined;
-}
-
-/**
- * Validates the optional storage fact. Every field is a closed vocabulary: a
- * malformed repair description is never an offer, and a malformed fact is
- * dropped as a whole rather than half-shown.
- */
-function copyPeerStorage(value: unknown): PeerUiStorage | null {
-  const source = displayObject(value);
-  if (source === undefined) return null;
-  const platform = source.platform === "windows" || source.platform === "posix" ? source.platform : undefined;
-  if (platform === undefined || !Array.isArray(source.problems)) return null;
-  const problems: PeerUiStorageProblem[] = [];
-  for (const candidate of source.problems.slice(0, 8)) {
-    const problem = displayObject(candidate);
-    const store = problem?.store === "settings" || problem?.store === "trust" ? problem.store : undefined;
-    const reason = displayStorageReason(problem?.reason);
-    const object = displayStorageObject(problem?.object);
-    if (store === undefined || reason === undefined || object === undefined) return null;
-    problems.push({ store, reason, object });
-  }
-  const repairSource = displayObject(source.repair);
-  const state = displayText(repairSource?.state);
-  let repair: PeerUiStorageRepair;
-  switch (state) {
-    case "none":
-    case "unchecked":
-    case "unsupported":
-    case "nothing-to-repair":
-    case "busy":
-      repair = { state };
-      break;
-    case "blocked": {
-      const target = displayStorageObject(repairSource?.target);
-      const reason = displayStorageReason(repairSource?.reason);
-      if (target === undefined || target === null || reason === undefined) return null;
-      repair = { state, target, reason };
-      break;
-    }
-    case "offered": {
-      const generation = repairSource?.generation;
-      const targetsValue = repairSource?.targets;
-      if (typeof generation !== "number" || !Number.isSafeInteger(generation) || !Array.isArray(targetsValue)
-        || targetsValue.length !== PEER_UI_STORAGE_OBJECTS.length) return null;
-      const targets: PeerUiStorageTarget[] = [];
-      for (const [index, candidate] of targetsValue.entries()) {
-        const entry = displayObject(candidate);
-        const target = displayStorageObject(entry?.target);
-        const status = entry?.status;
-        const reason = displayStorageReason(entry?.reason);
-        // The fixed parent-first order is part of what the confirmation shows.
-        if (target !== PEER_UI_STORAGE_OBJECTS[index] || reason === undefined
-          || (status !== "absent" && status !== "protected" && status !== "repairable"
-            && status !== "refused" && status !== "not-assessed")) return null;
-        targets.push({ target, status, reason });
-      }
-      if (!targets.some((target) => target.status === "repairable")
-        || targets.some((target) => target.status === "refused")) return null;
-      repair = { state, generation, targets };
-      break;
-    }
-    case "restart-required": {
-      const outcome = repairSource?.outcome;
-      const prior = displayBoolean(repairSource?.priorExposurePossible);
-      if ((outcome !== "repaired" && outcome !== "partial") || prior === undefined) return null;
-      repair = { state, outcome, priorExposurePossible: prior };
-      break;
-    }
-    default:
-      return null;
-  }
-  return { platform, problems, repair };
-}
-
-function copyPeerList<T>(value: unknown, max: number, copy: (entry: unknown) => T | null): readonly T[] | null {
-  if (value === null || value === undefined) return null;
-  if (!Array.isArray(value)) return null;
-  const accepted: T[] = [];
-  for (const candidate of value.slice(0, max)) {
-    const item = copy(candidate);
-    if (item !== null) accepted.push(item);
-  }
-  return accepted;
-}
-
-/**
- * Validates and copies one attached network snapshot. A snapshot that is not
- * object-shaped is refused loudly; malformed nested rows are dropped so a
- * hostile or buggy producer cannot fabricate a host, grant, or request. A
- * `null` settings/hosts/trusted list stays `null` (unavailable/unknown), never
- * an empty list that would read as "none".
- */
-function copyPeerSnapshot(value: PeerUiSnapshot): PeerUiSnapshot {
-  const source = displayObject(value);
-  if (source === undefined) {
-    throw new Error("SidebarController.setPeerUiSnapshot expects a PeerUiSnapshot");
-  }
-  const revision = displayNumber(source.revision);
-  const status = displayText(source.status);
-  const listener = displayObject(source.listener);
-  const listenerState = displayText(listener?.state);
-  const listenerHost = displayOptionalText(listener?.host);
-  const listenerPort = listener?.port === null || listener?.port === undefined
-    ? null
-    : displayPort(listener?.port);
-  const listenerMessage = displayOptionalText(listener?.message);
-  const identityFingerprint = displayOptionalText(source.identityFingerprint);
-  const notice = displayOptionalText(source.notice);
-  if (revision === undefined || status === undefined
-    || (status !== "loading" && status !== "ready" && status !== "unavailable")
-    || listener === undefined || listenerState === undefined
-    || (listenerState !== "off" && listenerState !== "starting"
-      && listenerState !== "listening" && listenerState !== "error")
-    || listenerHost === undefined || listenerPort === undefined || listenerMessage === undefined
-    || identityFingerprint === undefined || notice === undefined) {
-    throw new Error("SidebarController.setPeerUiSnapshot expects a complete PeerUiSnapshot");
-  }
-  const storage = source.storage === null || source.storage === undefined ? null : copyPeerStorage(source.storage);
-  return {
-    revision,
-    status,
-    ...(storage === null ? {} : { storage }),
-    settings: copyPeerSettings(source.settings),
-    identityFingerprint,
-    listener: {
-      state: listenerState,
-      host: listenerHost,
-      port: listenerPort,
-      message: listenerMessage,
-    },
-    hosts: copyPeerList(source.hosts, PEER_MAX_HOSTS, copyPeerHost),
-    // Optional saved direct destinations (#788): kept only when the coordinator
-    // sent a real list; absent, null, or malformed means "hosts are the saved ones".
-    ...(Array.isArray(source.savedHosts)
-      ? { savedHosts: copyPeerList(source.savedHosts, PEER_MAX_HOSTS, copyPeerHost) ?? [] }
-      : {}),
-    trustedPeers: copyPeerList(source.trustedPeers, PEER_MAX_TRUSTED_PEERS, copyPeerTrustedPeer),
-    consents: copyPeerList(source.consents, PEER_MAX_CONSENTS, copyPeerConsent) ?? [],
-    notice,
-  };
 }
 
 function assertPaneDimension(value: number, max: number, label: "cols" | "rows"): void {

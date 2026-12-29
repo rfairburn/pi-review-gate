@@ -21,7 +21,7 @@ import { primaryEvidencePolicy, evidenceMethodNotice, latchPrimarySnapshotFallba
 import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor, snapshotFallbackWarning } from "./review-checkpoint-failure";
 import { sendPrimaryEvidenceWarning } from "./activation/primary-evidence";
 import { extractSignal, isEscapeTerminalInput, onTerminalInput, sendNotice, sendFollowUp, sendSteeringPrompt, createStatusTracker } from "./pi";
-import { reviewCancellationMessage, type ActiveReviewCancellation, type ReviewCancellationCoordinator } from "./review-cancellation";
+import { createCancellationNoticeLatches, reviewCancellationMessage, type ActiveReviewCancellation, type ReviewCancellationCoordinator } from "./review-cancellation";
 import { formatTokenUsage } from "./usage";
 import type { ReviewFinding, ReviewResult } from "./schema";
 import { recordReviewTransmissionPass, renderReviewTransmissionMessage, type ReviewTransmissionPass } from "./review-transmission-pass";
@@ -986,32 +986,17 @@ function createCommandReviewAbort(
   options: CommandReviewAbortOptions,
 ): { signal: AbortSignal; cleanup: () => void; acknowledgeCancellation: () => Promise<void>; notifyCancellation: () => Promise<void> } {
   const controller = new AbortController();
-  let cancellationNotice: Promise<void> | undefined;
-  let cancellationAcknowledgement: Promise<void> | undefined;
-  const acknowledgeCancellation = () => {
-    if (!options.isSessionActive()) {
-      return Promise.resolve();
-    }
-    if (!cancellationAcknowledgement) {
-      cancellationAcknowledgement = sendNotice(
-        ctx,
-        `review gate: cancelling ${options.describe()}; waiting for reviewer processes to stop`,
-      ).catch(() => undefined);
-    }
-    return cancellationAcknowledgement;
-  };
-  const notifyCancellation = () => {
-    if (!options.isSessionActive()) {
-      return Promise.resolve();
-    }
-    if (!cancellationNotice) {
-      cancellationNotice = options.settled.then(async () => {
-        if (!options.isSessionActive()) return;
-        await sendNotice(ctx, reviewCancellationMessage(options.kind, options.getResult()));
-      }).catch(() => undefined);
-    }
-    return cancellationNotice;
-  };
+  const cancellationNotices = createCancellationNoticeLatches({
+    isSessionActive: () => options.isSessionActive(),
+    settled: options.settled,
+    acknowledge: () => sendNotice(
+      ctx,
+      `review gate: cancelling ${options.describe()}; waiting for reviewer processes to stop`,
+    ),
+    complete: () => sendNotice(ctx, reviewCancellationMessage(options.kind, options.getResult())),
+  });
+  const acknowledgeCancellation = cancellationNotices.acknowledgeCancellation;
+  const notifyCancellation = cancellationNotices.notifyCancellation;
   const abortFromSession = () => {
     if (!controller.signal.aborted) controller.abort(sessionSignal?.reason ?? "session_shutdown");
   };

@@ -794,6 +794,34 @@ function errorView(
   });
 }
 
+/** Selects the collapsed card for every Shell tool, in a fixed order: a partial
+ *  result before any detail read, then the no-details fallbacks, the degraded
+ *  expanded fallback, and the error card. `body` lays out the tool's own card
+ *  and runs only when that card is rendered, at the content width. */
+function collapsedCardView(
+  tool: ShellToolName,
+  result: unknown,
+  options: unknown,
+  theme: ShellResultViewTheme,
+  context: unknown,
+  body: (details: Record<string, any>, width: number) => string[],
+): ShellResultComponent {
+  if (isRecord(options) && options.isPartial === true) return pendingView(tool, theme);
+  const details = shellDetails(result, tool);
+  const expanded = isRecord(options) && options.expanded === true;
+  if (!details) {
+    // #84: a model-stream failure that aborted this call before dispatch
+    // (the host synthetic result carries no details). Returns undefined
+    // whenever the context does not describe a stream failure.
+    const failure = streamFailureView(tool, result, theme, context, expanded);
+    if (failure) return failure;
+    return expanded ? legacyExpandedView(tool, result, theme) : legacyPreviewView(tool, result, theme);
+  }
+  if (expanded) return fullContentView(result, theme); // degraded detail-renderer fallback
+  if (isErrorResult(result, context)) return errorView(tool, result, theme);
+  return viewComponent((width) => body(details, width));
+}
+
 // ── ShellStart ──────────────────────────────────────────────────────────
 
 /** Collapsed #93 canonical example 1: identity, state, a bounded command
@@ -804,20 +832,7 @@ export function shellStartCollapsedView(
   theme: ShellResultViewTheme,
   context?: unknown,
 ): ShellResultComponent {
-  if (isRecord(options) && options.isPartial === true) return pendingView("ShellStart", theme);
-  const details = shellDetails(result, "ShellStart");
-  const expanded = isRecord(options) && options.expanded === true;
-  if (!details) {
-    // #84: a model-stream failure that aborted this call before dispatch
-    // (the host synthetic result carries no details). Returns undefined
-    // whenever the context does not describe a stream failure.
-    const failure = streamFailureView("ShellStart", result, theme, context, expanded);
-    if (failure) return failure;
-    return expanded ? legacyExpandedView("ShellStart", result, theme) : legacyPreviewView("ShellStart", result, theme);
-  }
-  if (expanded) return fullContentView(result, theme); // degraded detail-renderer fallback
-  if (isErrorResult(result, context)) return errorView("ShellStart", result, theme);
-  return viewComponent((width) => {
+  return collapsedCardView("ShellStart", result, options, theme, context, (details, width) => {
     const id = dString(details, "id", 64) ?? "?";
     const label = dString(details, "label", 80) ?? id;
     // State is recorded at call time; a legacy structured record without it
@@ -923,20 +938,7 @@ export function shellListCollapsedView(
   theme: ShellResultViewTheme,
   context?: unknown,
 ): ShellResultComponent {
-  if (isRecord(options) && options.isPartial === true) return pendingView("ShellList", theme);
-  const details = shellDetails(result, "ShellList");
-  const expanded = isRecord(options) && options.expanded === true;
-  if (!details) {
-    // #84: a model-stream failure that aborted this call before dispatch
-    // (the host synthetic result carries no details). Returns undefined
-    // whenever the context does not describe a stream failure.
-    const failure = streamFailureView("ShellList", result, theme, context, expanded);
-    if (failure) return failure;
-    return expanded ? legacyExpandedView("ShellList", result, theme) : legacyPreviewView("ShellList", result, theme);
-  }
-  if (expanded) return fullContentView(result, theme); // degraded detail-renderer fallback
-  if (isErrorResult(result, context)) return errorView("ShellList", result, theme);
-  return viewComponent((width) => {
+  return collapsedCardView("ShellList", result, options, theme, context, (details, width) => {
     const jobs = Array.isArray(details.jobs) ? details.jobs.filter(isRecord) : [];
     const lines = [
       ...wrap(theme.fg("toolTitle", `ShellList · ${jobs.length} job${jobs.length === 1 ? "" : "s"}`), width),
@@ -1096,20 +1098,7 @@ export function shellLogCollapsedView(
   theme: ShellResultViewTheme,
   context?: unknown,
 ): ShellResultComponent {
-  if (isRecord(options) && options.isPartial === true) return pendingView("ShellLog", theme);
-  const details = shellDetails(result, "ShellLog");
-  const expanded = isRecord(options) && options.expanded === true;
-  if (!details) {
-    // #84: a model-stream failure that aborted this call before dispatch
-    // (the host synthetic result carries no details). Returns undefined
-    // whenever the context does not describe a stream failure.
-    const failure = streamFailureView("ShellLog", result, theme, context, expanded);
-    if (failure) return failure;
-    return expanded ? legacyExpandedView("ShellLog", result, theme) : legacyPreviewView("ShellLog", result, theme);
-  }
-  if (expanded) return fullContentView(result, theme); // degraded detail-renderer fallback
-  if (isErrorResult(result, context)) return errorView("ShellLog", result, theme);
-  return viewComponent((width) => {
+  return collapsedCardView("ShellLog", result, options, theme, context, (details, width) => {
     const id = dString(details, "id", 64) ?? "?";
     const label = dString(details, "label", 80) ?? id;
     const status = dString(details, "status", 32);
@@ -1231,20 +1220,7 @@ export function shellSendCollapsedView(
   theme: ShellResultViewTheme,
   context?: unknown,
 ): ShellResultComponent {
-  if (isRecord(options) && options.isPartial === true) return pendingView("ShellSend", theme);
-  const details = shellDetails(result, "ShellSend");
-  const expanded = isRecord(options) && options.expanded === true;
-  if (!details) {
-    // #84: a model-stream failure that aborted this call before dispatch
-    // (the host synthetic result carries no details). Returns undefined
-    // whenever the context does not describe a stream failure.
-    const failure = streamFailureView("ShellSend", result, theme, context, expanded);
-    if (failure) return failure;
-    return expanded ? legacyExpandedView("ShellSend", result, theme) : legacyPreviewView("ShellSend", result, theme);
-  }
-  if (expanded) return fullContentView(result, theme); // degraded detail-renderer fallback
-  if (isErrorResult(result, context)) return errorView("ShellSend", result, theme);
-  return viewComponent((width) => {
+  return collapsedCardView("ShellSend", result, options, theme, context, (details, width) => {
     const id = dString(details, "id", 64) ?? "?";
     const bytes = dNumber(details, "bytes");
     const delivery = dString(details, "delivery", 16);
@@ -1323,20 +1299,7 @@ export function shellStopCollapsedView(
   theme: ShellResultViewTheme,
   context?: unknown,
 ): ShellResultComponent {
-  if (isRecord(options) && options.isPartial === true) return pendingView("ShellStop", theme);
-  const details = shellDetails(result, "ShellStop");
-  const expanded = isRecord(options) && options.expanded === true;
-  if (!details) {
-    // #84: a model-stream failure that aborted this call before dispatch
-    // (the host synthetic result carries no details). Returns undefined
-    // whenever the context does not describe a stream failure.
-    const failure = streamFailureView("ShellStop", result, theme, context, expanded);
-    if (failure) return failure;
-    return expanded ? legacyExpandedView("ShellStop", result, theme) : legacyPreviewView("ShellStop", result, theme);
-  }
-  if (expanded) return fullContentView(result, theme); // degraded detail-renderer fallback
-  if (isErrorResult(result, context)) return errorView("ShellStop", result, theme);
-  return viewComponent((width) => {
+  return collapsedCardView("ShellStop", result, options, theme, context, (details, width) => {
     const target = dString(details, "target", 80) ?? "?";
     const outcome = dString(details, "outcome", 32);
     const targets = Array.isArray(details.targets) ? details.targets.filter(isRecord) : [];

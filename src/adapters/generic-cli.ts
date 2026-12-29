@@ -1,6 +1,6 @@
 import type { GenericCliDeciderConfig } from "../config";
 import { parseReviewResult, type ReviewResult } from "../schema";
-import { processFailureResult, processTelemetry, reviewerArtifactPaths, reviewerEnv, runPromptProcess, writeReviewerProcessArtifacts } from "./process";
+import { applyProcessMetadata, processFailureResult, reviewerArtifactPaths, reviewerEnv, runPromptProcess, writeReviewerProcessArtifacts } from "./process";
 import type { ModelAdapter, ModelAdapterRequest } from "./types";
 
 export class GenericCliAdapter implements ModelAdapter {
@@ -30,9 +30,7 @@ export class GenericCliAdapter implements ModelAdapter {
     });
     if (failure) return failure;
     const result = parseReviewResult(req.id, output.stdout, artifacts.rawOutput);
-    result.telemetry = processTelemetry(output);
-    result.processSettlement = output.processSettlement;
-    result.diagnostic = output.terminationError;
+    applyProcessMetadata(result, output);
     return result;
   }
 }

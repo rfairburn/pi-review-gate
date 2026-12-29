@@ -6,6 +6,7 @@ import { parseReviewResult, type ReviewResult } from "../schema";
 import { extractReviewTextFromPiJsonl, PiJsonlReviewExtractor } from "../usage";
 import { PiJsonlActivityExtractor } from "../execution/progress";
 import {
+  applyProcessMetadata,
   processFailureResult,
   processTelemetry,
   reviewerArtifactPaths,
@@ -199,9 +200,7 @@ export class PiModelAdapter implements ModelAdapter {
 
     const result = parseReviewResult(req.id, extracted.text, artifacts.rawOutput);
     result.usage = extracted.usage;
-    result.telemetry = processTelemetry(output);
-    result.processSettlement = output.processSettlement;
-    result.diagnostic = output.terminationError;
+    applyProcessMetadata(result, output);
     return result;
   }
 }

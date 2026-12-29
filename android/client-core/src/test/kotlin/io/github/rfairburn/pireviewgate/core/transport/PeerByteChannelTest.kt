@@ -2,10 +2,12 @@ package io.github.rfairburn.pireviewgate.core.transport
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -587,6 +589,62 @@ class PeerByteChannelTest {
         assertEquals(WsFrameReader.CLOSE_ABNORMAL, close.code)
         assertTrue(fixture.connection.terminated)
         closing.await().getOrThrow()
+    }
+
+    @Test
+    fun `a ping whose pong exceeds the full outbound budget ends the channel`() = runBlocking(Dispatchers.IO) {
+        val fixture = Fixture(bounds = PeerTransportBounds.DEFAULT.copy(maxOutboundQueueBytes = 40))
+        fixture.connection.blockWrites()
+        val sender = async { runCatching { fixture.channel.send(payload(40, 0)) } }
+        // The blocked in-flight frame alone holds the whole budget.
+        assertTrue(fixture.connection.written.awaitAttempts(1))
+        assertEquals(40, fixture.channel.bufferedAmount)
+
+        fixture.connection.feed(TestSupport.serverFrame(WsFrameCodec.OP_PING, payload(8, 3)))
+
+        val close = withTimeout(5_000) { fixture.channel.closed.await() }
+        assertEquals(WsFrameReader.CLOSE_ABNORMAL, close.code)
+        assertEquals("control queue bound", close.reason)
+        assertTrue(fixture.connection.terminated)
+        sender.await()
+        // The refused pong never reached the socket.
+        assertEquals(1, fixture.connection.written.writeAttempts)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `a polite close refused by the full outbound budget still waits for its timeout`() = runTest {
+        val fixture = Fixture(
+            bounds = PeerTransportBounds.DEFAULT.copy(maxOutboundQueueBytes = 40, closeTimeoutMs = 250),
+        )
+        fixture.connection.blockWrites()
+        val sender = async(Dispatchers.IO) { runCatching { fixture.channel.send(payload(40, 0)) } }
+        assertTrue(fixture.connection.written.awaitAttempts(1))
+        assertEquals(40, fixture.channel.bufferedAmount)
+
+        // The close bound runs on this test's virtual clock, which only the calls
+        // below advance: nothing here suspends until the bound has elapsed.
+        val closing = launch { fixture.channel.close() }
+        testScheduler.runCurrent()
+        // The close frame was refused, not queued, and that alone ends nothing.
+        assertEquals(40, fixture.channel.bufferedAmount)
+        testScheduler.advanceTimeBy(249)
+        testScheduler.runCurrent()
+        assertTrue(!fixture.channel.closed.isCompleted)
+        assertTrue(!closing.isCompleted)
+        assertTrue(!fixture.connection.terminated)
+
+        testScheduler.advanceTimeBy(1)
+        testScheduler.runCurrent()
+        assertTrue(fixture.channel.closed.isCompleted)
+        val close = fixture.channel.closed.await()
+        assertEquals(WsFrameReader.CLOSE_ABNORMAL, close.code)
+        assertEquals("terminated", close.reason)
+        assertTrue(fixture.connection.terminated)
+        closing.join()
+        sender.await()
+        // The refused close frame never reached the socket.
+        assertEquals(1, fixture.connection.written.writeAttempts)
     }
 
     @Test

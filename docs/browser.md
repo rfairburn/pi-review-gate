@@ -309,20 +309,11 @@ close or shutdown. The session surface is bounded and semantic:
   owned tab (text only — no binary or image formats, no file paste, and no
   arbitrary native clipboard command). It requires
   `web.browserPermissions.modelClipboard` (default off; YOLO overrides) and
-  always follows the Browser interaction approval policy: while disabled it is
-  denied before any approval prompt with a precise error naming the disabled
-  permission. The manager issues a real per-origin Playwright permission grant
-  for the exact origin of the approved operation — never a context-wide or
-  cross-session capability — re-checks the live permission after approval. When
-  the permission is turned off, the manager clears every issued grant from live
-  sessions; if that engine clear cannot be confirmed, it fails the affected
-  session closed (tearing down its owned browser context so no retained grant
-  survives) and reports the unconfirmed revocation through the settings save
-  instead of claiming it applied. A clear that does not settle within the
-  browser cleanup deadline is likewise reported to the save as still in flight
-  (not confirmed applied), and the affected session is closed to contain any
-  retained grants, with the closure status reported through the save. Untrusted
-  page content cannot grant or toggle this capability. Headless Chromium
+  follows the browser interaction approval policy. Untrusted page content
+  cannot grant or toggle this capability. If disabling clipboard access cannot
+  be confirmed, the affected session closes and the settings save reports the
+  outcome. See [Browser approvals and permissions](browser-permissions.md)
+  for per-origin grants, revalidation and revocation. Headless Chromium
   operates on its per-instance virtual clipboard (writes do not reach the host
   pasteboard); headed desktop Chromium reaches the host system clipboard; each
   result reports which scope was used. Read text is bounded, returned as

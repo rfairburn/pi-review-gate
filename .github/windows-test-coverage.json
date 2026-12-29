@@ -28,7 +28,7 @@
     },
     "tests/application-command.test.ts": {
       "triage": "a",
-      "reason": "Windows discovery is driven with an injected \"win32\" argument, and the base-directory anchoring case additionally builds a host-real drive-qualified absolute .cmd outside the run directory on a Windows host, so an absolute request is proven natively never to consult the run directory or PATH instead of only against a literal POSIX decoy spelling. Only that case is scheduled: the separate symlink-parent case in this file remains a native Windows EPERM failure of its own and is not claimed here.",
+      "reason": "Windows discovery is driven with an injected \"win32\" argument, and the base-directory anchoring case additionally builds a host-real drive-qualified absolute .cmd outside the run directory on a Windows host, so an absolute request is proven natively never to consult the run directory or PATH instead of only against a literal POSIX decoy spelling. The windows-launcher job runs only that case. The windows-shell job runs it again together with the symlink-parent case, which checks that Windows collapses link/.. before following the symlink.",
       "nativeCases": ["the base directory anchors Windows relative discovery without rewriting absolute spellings"],
       "invocations": [
         { "job": "ci.yml#windows-launcher", "filter": ["^the base directory anchors Windows relative discovery without rewriting absolute spellings$"] },

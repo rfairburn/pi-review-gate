@@ -69,6 +69,50 @@ function fenceClose(line, open) {
   return match[1][0] === open.char && match[1].length >= open.length;
 }
 
+// Indexes, from line `from`, of every line outside code fences. Delimiter
+// lines belong to their fence, and an unclosed fence runs to the end. `from`
+// must itself be outside a fence.
+function* linesOutsideFences(lines, from = 0) {
+  let fence = null; // { char, length } while inside a code fence
+  for (let i = from; i < lines.length; i += 1) {
+    if (fence) {
+      if (fenceClose(lines[i], fence)) fence = null;
+      continue;
+    }
+    fence = fenceOpen(lines[i]);
+    if (!fence) yield i;
+  }
+}
+
+// Index of the first level-two heading outside fences from line `from`, or -1.
+function findLevelTwoHeading(lines, from = 0) {
+  for (const i of linesOutsideFences(lines, from)) {
+    if (/^## \S/.test(lines[i])) return i;
+  }
+  return -1;
+}
+
+// Build number of a well-formed build heading line, or null.
+function buildHeadingNumber(line) {
+  const match = line.match(BUILD_HEADING_RE);
+  return match ? Number(match[1]) : null;
+}
+
+// End (exclusive line index) of the section headed at line `start`: the next
+// level-two heading outside fences, or the end of the text.
+function sectionEnd(lines, start) {
+  const next = findLevelTwoHeading(lines, start + 1);
+  return next === -1 ? lines.length : next;
+}
+
+// Line span { start, end } of the first build-n section, or null when absent.
+function findBuildSectionSpan(lines, n) {
+  for (const start of linesOutsideFences(lines)) {
+    if (buildHeadingNumber(lines[start]) === n) return { start, end: sectionEnd(lines, start) };
+  }
+  return null;
+}
+
 function buildHeadingFor(n) {
   return `## [${devVersionFor(n)}]`;
 }
@@ -97,21 +141,9 @@ function parseChangelog(text) {
   const malformedHeadings = [];
   let hasUnreleased = false;
   let previousBuilds = 0;
-  let fence = null; // { char, length } while inside a code fence
 
-  const isH2 = (line) => /^## \S/.test(line);
-
-  for (let i = 0; i < lines.length; i += 1) {
+  for (const i of linesOutsideFences(lines)) {
     const line = lines[i];
-    if (fence) {
-      if (fenceClose(line, fence)) fence = null;
-      continue;
-    }
-    const open = fenceOpen(line);
-    if (open) {
-      fence = open;
-      continue;
-    }
     if (UNRELEASED_HEADING.test(line.trim())) {
       hasUnreleased = true;
       continue;
@@ -120,31 +152,11 @@ function parseChangelog(text) {
       previousBuilds += 1;
       continue;
     }
-    const match = line.match(BUILD_HEADING_RE);
-    if (match) {
-      // Section body runs until the next h2 outside fences (or EOF), with the
-      // same delimiter-aware fence tracking as the main loop.
-      let end = lines.length;
-      let sectionFence = null;
-      for (let j = i + 1; j < lines.length; j += 1) {
-        if (sectionFence) {
-          if (fenceClose(lines[j], sectionFence)) sectionFence = null;
-          continue;
-        }
-        const sectionOpen = fenceOpen(lines[j]);
-        if (sectionOpen) {
-          sectionFence = sectionOpen;
-          continue;
-        }
-        if (isH2(lines[j])) {
-          end = j;
-          break;
-        }
-      }
-      const body = lines.slice(i + 1, end);
+    const n = buildHeadingNumber(line);
+    if (n !== null) {
+      const body = lines.slice(i + 1, sectionEnd(lines, i));
       while (body.length > 0 && body[0].trim() === "") body.shift();
       while (body.length > 0 && body[body.length - 1].trim() === "") body.pop();
-      const n = Number(match[1]);
       numbered.push({ n, version: devVersionFor(n), headingLine: i + 1, content: body.join("\n") });
       continue;
     }
@@ -320,7 +332,12 @@ function renderLinkedChangesDetails({ tag, n, repository, target }) {
 module.exports = {
   ChangelogError,
   buildHeadingFor,
+  buildHeadingNumber,
   changelogSectionUrl,
+  fenceClose,
+  fenceOpen,
+  findBuildSectionSpan,
+  findLevelTwoHeading,
   renderLinkedChangesDetails,
   selfKeyedHeadingRegex,
   deriveReleaseNotes,

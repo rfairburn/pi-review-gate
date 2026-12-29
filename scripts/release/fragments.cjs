@@ -300,26 +300,10 @@ function isAncestor(ctx, ancestor, descendant) {
 // Fragment content rules
 // ---------------------------------------------------------------------------
 
-// Same delimiter-aware fence semantics as changelog.cjs, so a fragment's
-// structure is exactly what the changelog parser will see.
-function fenceOpen(line) {
-  const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-  if (!match) return null;
-  const char = match[1][0];
-  if (char === "`" && match[2].includes("`")) return null;
-  return { char, length: match[1].length };
-}
-
-function fenceClose(line, open) {
-  const match = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
-  if (!match) return false;
-  return match[1][0] === open.char && match[1].length >= open.length;
-}
-
 // New fragments close a fence only with ASCII spaces or tabs after the
 // delimiter: GitHub does not treat a delimiter followed by, for example, a
 // non-breaking space as a closing fence, while the lenient legacy parser
-// (\s*) would. Legacy changelog parsing is unchanged.
+// (\s*) would. Opening fences use the changelog parser's own rule.
 function strictFenceClose(line, open) {
   const match = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
   if (!match) return false;
@@ -438,7 +422,7 @@ function validateFragmentBytes(bytes) {
       } else {
         // The legacy changelog parser would close here even though GitHub
         // does not: the fold and the rendered changelog would disagree.
-        if (fenceClose(line, fence)) {
+        if (changelog.fenceClose(line, fence)) {
           problems.push(`${at}: ambiguous code fence close; only ASCII space or tab may follow the delimiter`);
         }
         if (line.trim() !== "") content = true;
@@ -447,7 +431,7 @@ function validateFragmentBytes(bytes) {
     }
     // Only column-one opening fences: an indented opener may belong to a list
     // item, whose fence a dedented line ends in GitHub Markdown.
-    const open = fenceOpen(line);
+    const open = changelog.fenceOpen(line);
     if (open && line[0] !== " ") {
       fence = open;
       fenceLine = index + 1;
@@ -578,24 +562,9 @@ function decodeChangelog(bytes) {
 // Section insertion (shared by the fold and the backport)
 // ---------------------------------------------------------------------------
 
-const BUILD_HEADING_RE = /^## \[0\.1\.0-dev\.([1-9][0-9]*)\]\s*$/;
-
-function findInsertionLine(lines) {
-  let fence = null;
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (fence) {
-      if (fenceClose(line, fence)) fence = null;
-      continue;
-    }
-    const open = fenceOpen(line);
-    if (open) {
-      fence = open;
-      continue;
-    }
-    if (/^## \S/.test(line)) return i;
-  }
-  return -1;
+// UTF-8 byte offset of the start of line `index` of LF-split text.
+function lineByteOffset(lines, index) {
+  return Buffer.byteLength(lines.slice(0, index).map((l) => `${l}\n`).join(""), "utf8");
 }
 
 function insertSection({ bytes, insertion, n, notesContent }) {
@@ -614,18 +583,18 @@ function insertSection({ bytes, insertion, n, notesContent }) {
     throw new ReleaseError(`${CHANGELOG_PATH} already has ${changelog.buildHeadingFor(claimed.n)} at line ${claimed.headingLine}; build ${changelog.devVersionFor(n)} must be newer than all numbered history`);
   }
   const lines = text.split("\n");
-  const index = findInsertionLine(lines);
+  const index = changelog.findLevelTwoHeading(lines);
   if (index === -1) {
     throw new ReleaseError(`${CHANGELOG_PATH} has no numbered history or Previous builds heading to insert before`);
   }
   const heading = lines[index];
-  if (!BUILD_HEADING_RE.test(heading) && heading.trim() !== "## Previous builds") {
+  if (changelog.buildHeadingNumber(heading) === null && heading.trim() !== "## Previous builds") {
     throw new ReleaseError(`${CHANGELOG_PATH} first level-two heading (line ${index + 1}) is not a numbered build or Previous builds heading; refusing an ambiguous fold`);
   }
   if (index > 0 && lines[index - 1].trim() !== "") {
     throw new ReleaseError(`${CHANGELOG_PATH} line ${index} before the numbered history must be blank`);
   }
-  const offset = Buffer.byteLength(lines.slice(0, index).map((l) => `${l}\n`).join(""), "utf8");
+  const offset = lineByteOffset(lines, index);
   const next = Buffer.concat([bytes.subarray(0, offset), insertion, bytes.subarray(offset)]);
   const nextText = decodeChangelog(next);
   let derived;
@@ -845,31 +814,10 @@ function backportState(ctx, fold, main) {
 // up to the next level-two heading outside fences, or EOF. Null when absent.
 function rawSectionSpan(bytes, n) {
   const lines = decodeChangelog(bytes).split("\n");
-  const offsetOf = (index) => Buffer.byteLength(lines.slice(0, index).map((l) => `${l}\n`).join(""), "utf8");
-  let fence = null;
-  let start = -1;
-  let end = lines.length;
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (fence) {
-      if (fenceClose(line, fence)) fence = null;
-      continue;
-    }
-    const open = fenceOpen(line);
-    if (open) {
-      fence = open;
-      continue;
-    }
-    if (start === -1) {
-      const match = line.match(BUILD_HEADING_RE);
-      if (match && Number(match[1]) === n) start = i;
-    } else if (/^## \S/.test(line)) {
-      end = i;
-      break;
-    }
-  }
-  if (start === -1) return null;
-  return bytes.subarray(offsetOf(start), end === lines.length ? bytes.length : offsetOf(end));
+  const span = changelog.findBuildSectionSpan(lines, n);
+  if (span === null) return null;
+  const end = span.end === lines.length ? bytes.length : lineByteOffset(lines, span.end);
+  return bytes.subarray(lineByteOffset(lines, span.start), end);
 }
 
 function classifyBackport(fold, state) {

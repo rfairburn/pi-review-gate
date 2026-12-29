@@ -15,6 +15,431 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.407]
+
+- Run the native MCP, settings, message expansion and image terminal tests
+  without Python. They share a typed terminal helper that confirms the program
+  it started has exited before the test ends.
+
+  `tests/test-pty.test.ts` covers the helper on Linux and Windows:
+  normal exit, a failure right after start, timeouts, and programs that ignore
+  hangup and termination signals.
+
+- Resolve the Cancel and Submit keys and their footer hints in one place for the
+  Logging menus and the native text fields, so a remapped key shows and works
+  the same in both.
+
+- Stop waiting forever for a Git process that does not exit after it is killed.
+  Review checkpoints, worker candidates, salvage, conflict merges and
+  continuation checks now give up after 60 seconds and report
+  `cleanup_unconfirmed`.
+  - The failed step is not retried beside a process that may still be running.
+    Folders it may still use are kept, with a few exceptions listed in the
+    recovery guide.
+  - Until such a process exits, worktrees of finished subtasks are kept, and a
+    session that closes keeps the folders of landed subtasks and names them.
+  - Salvage no longer misreads new files whose names start with `:`.
+  - Salvage commands now stop after 10 minutes and a conflict merge after 5
+    minutes. Neither had a limit before.
+
+- A theme or host shortcut that cannot be saved is now reported in plain words.
+
+  When the system refused the save, for example because another program had the
+  settings file open on Windows, the session host showed the raw system error
+  with private file paths. It now names the setting and says that the previous
+  one is still active. Messages that help you correct a setting are unchanged.
+
+- Fixed Host resources on desktop reporting a host change when refreshing a
+  directly connected host. Desktop and Android now label platform values such
+  as `darwin`, `linux` and `win32` as **OS family**.
+
+- The reviewer guide and workflow docs now explain how to search both tool
+  history indexes and the files they reference via `detailPath`.
+
+- Reviewer tool indexes store the original detail once when a compact JSON
+  or whitespace-folded preview can be derived from it. Distinct summaries
+  remain available alongside the detail across Pi, Claude Code and Codex.
+
+- Keep readable command output in reviewer evidence when terminal colours
+  are present. A discarded stream now has an omission notice on the result
+  instead of looking like empty output.
+
+- Share one fixture between the native backend and native question tests.
+
+  `tests/session-host-native-backend.test.ts` and
+  `tests/session-host-native-question.test.ts` each kept their own copy of the
+  prerequisite checks, synthetic environment, candidate staging, PTY
+  observation, and cleanup. Both now use
+  `tests/helpers/session-host-native-pty-fixture.ts`, so a fix there reaches
+  both. The test cases, their assertions and deadlines, and when they skip or
+  fail are unchanged.
+
+- Share the Claude durable attach-route code between the status, review and MCP
+  relays, so marker rules, bounded route reads and stdin limits have one
+  implementation. Relay behavior and timeouts are unchanged.
+
+- Fixed Network settings refusing every retry after a first save failed partway,
+  until the leftover `peer-preferences` directory was removed. Trying again now
+  saves into the directory the host already created and protected. A directory
+  that was replaced, linked, no longer private, or never confirmed as protected
+  is still refused.
+
+- Test the real parent checkpoint code after a subtask lands, instead of a copy
+  of it kept in the wave semantics tests.
+
+  The cases now check which landed changes leave the parent's review and which
+  parent edits stay in it, including when two subtasks land one after the other.
+  They also run on Windows.
+
+- Check the release job list against the CI workflow in tests. The existing
+  `the nine ordinary CI check names stay byte-identical` case now also compares
+  `CI_JOBS` in `scripts/release/branch-plan.cjs` with the job names rendered
+  from the workflow files, so renaming, adding, or dropping a CI job without
+  updating the release check fails the test instead of a later release.
+
+- Render and record review feedback through one shared path.
+
+  `/review-now`, automatic review and the native review coordinator now use the
+  same rendering and recording steps, and delegated workers use the same
+  rendering step. Each keeps its own checks and fallbacks, so review messages
+  and outcomes do not change. An unused combined helper is removed.
+
+- Stop repeated review corrections in hosted Claude Code when the last turn only
+  read files, as Pi already does.
+
+  When a review repeats the same findings and the files are unchanged, a
+  successful read or search no longer counts as correction progress. Failed
+  reads, shell commands and writes still do. Which turns are reviewed does not
+  change, and the unresolved findings are still delivered.
+
+  - For hosted Codex, this check uses a signal sent when a tool starts, which
+    carries no result, so every reported tool call still counts as progress.
+  - Pending reviews saved by an earlier build resume normally.
+
+- Make shutdown and interrupt cleanup survive rejected durable saves.
+
+  Shutdown now attempts every group save, signals and settles affected workers,
+  performs artifact cleanup and association publication, and then reports the
+  save failure. The session shutdown hook still persists session state and
+  detaches execution tools before surfacing that failure.
+
+  Interrupt still delivers the abort and verifies worker settlement after a
+  rejected prerequisite save, then reports that failure to the caller. An
+  unverified writer remains failed and unacknowledged, and merge-on-interrupt
+  remains blocked when the final state cannot be saved.
+  Added focused lifecycle regression tests and native Windows coverage. The
+  #1442 pump behavior and scheduler policy are unchanged.
+
+- Report a continued subtask's landing conflicts accurately. When a continuation
+  writes conflict markers into the source workspace, inspection now says so and
+  points to `SubtasksMarkClean`, as it does for an initial landing, instead of
+  claiming the source is unchanged. Landing and conflict resolution behave as
+  before.
+
+- Keep the launcher's record of prepared code correct when launches overlap.
+
+  When source files had only new timestamps, a launch could overwrite the record
+  of a newer build that another launch had just published. The newer build was
+  then listed under the older source, so a later start could rebuild needlessly
+  or run code that did not match the checkout. The newer record is now left
+  alone.
+
+  A launch that waited for another one could also report success with no prepared
+  code to run if the source changed during that wait. It now stops and asks you
+  to try again.
+
+- Stop the sidebar launch with an error when the selected managed Pi copy cannot
+  be marked as in use. Previously the launcher could silently start a different
+  Pi copy, or install a new one.
+
+  Unsupported or invalid Pi copies are still passed over as before.
+
+- Write every settings catalog entry through one shared helper. Config loading,
+  settings edits, saving, and scheduled image preparation each had their own
+  copy of the code that keeps IDs such as `__proto__` as ordinary entries.
+  Behavior is unchanged. A new test covers pasted images in scheduled tasks
+  with those IDs.
+
+- Use the current reviewer fields in the shipped example configs.
+
+  Seven files in `examples/` still selected reviewers with the legacy
+  `review.activeReviewers` field. They now set `review.primaryReviewers` and
+  `review.subtaskReviewers`, with the same reviewers in the same order for both
+  layers. Configs that still use the legacy field load as before. The
+  shipped-config test now also checks that every example stores both current
+  fields and not the legacy one.
+
+- Correct two outdated statements in the documentation.
+
+  The documentation index no longer says every merge publishes a prerelease;
+  it points to [Releases](https://github.com/rfairburn/pi-review-gate/blob/main/docs/releases.md)
+  for when builds are published. The delegated execution page no longer says
+  Claude research tasks are limited by a permission callback; it points to the
+  [Security model](https://github.com/rfairburn/pi-review-gate/blob/main/docs/security-model.md#read-only-enforcement)
+  for how read-only access is enforced. Nothing about how the software runs
+  has changed.
+
+- Extract viewer input ownership from the instance manager into a dedicated owner.
+
+  Viewer records, target and geometry decisions, input scopes, and clipboard
+  recipient selection now live in `viewer-input-owner.ts`; manager and owning-host
+  interfaces, PTY ownership, and freshness fences remain unchanged.
+
+- Replace the retired Android native host-caption rename flow with the Codex-only roster protocol.
+
+  Android now carries the owner-minted Codex selection through roster rows and
+  the edit form, negotiates `roster-codex-rename-v1` only beside
+  `roster-native-v1`, and sends the exact run, row, backend, and selection
+  fence. Only a confirmed `renamed` result closes the form. Refusal, unknown,
+  stale or missing selections, and non-Codex targets never fall back to the
+  retired caption flow; Pi rename remains a separate existing lane.
+
+- Keep the interactive browser tool names in one list that both tool
+  registration and result rendering use, so the two can't drift apart. Tool
+  names, order, availability and rendering are unchanged.
+
+  The registration tests in `tests/browser-render-registration.test.ts` now
+  compare that list with the tools actually registered, and check that each
+  one's failed result is labeled with its own name.
+
+- Keep reaped background-shell jobs from waking a replacement session.
+
+  Late output matches and close-driven exits from removed jobs are suppressed on
+  every shell route, including ordinary routes. Active jobs, including MSIX,
+  retain their existing wake delivery, and process/ownership cleanup is unchanged.
+
+- Let the host exit as soon as a stopped background job has settled. Each stop
+  left a four-second forced-stop timer running after the job was gone, so
+  closing a session right after a stop could wait for it. A process that ignores
+  the stop, or that outlives the job's shell, is still forced out as before.
+
+- Saving settings now checks worker and reviewer commands the way they are
+  started.
+
+  The check for `generic-cli` and `run-as-binary` commands used only the `PATH`
+  Pi was started with and accepted a directory as a program. It now uses the
+  `PATH` set for the agent and role, and accepts only executable files.
+
+  - On Windows, a `.exe` or `.com` program is found with or without its
+    extension. A `.cmd` or `.bat` file is rejected for these two adapters,
+    because they cannot start one.
+  - On Windows, Pi workers and reviewers need the `pi.exe` or `pi.cmd` file that
+    is actually started.
+  - A missing Claude Code or Codex CLI still gives a warning and does not block
+    saving. How workers and reviewers are started has not changed.
+
+- Release a waiting question when its session is replaced by one that cannot be
+  identified.
+
+  A new session without a usable identity left the previous session's pending
+  questions, notices, and waiting tool calls in memory, so a waiting call stayed
+  open until a later session started or ended. They are now dropped right away,
+  as with any other session change. A question whose run was already stopped
+  also no longer leaves its wait behind.
+
+- Move the session host's Logging settings pane into its own module, with its
+  draft, menus, keys, mouse targets and save request in one place. It looks and
+  behaves as before.
+
+- Removed the unused standalone chat-editor construction and theme code from
+  `src/host-editor.ts` and corrected comments that still named it as the owner
+  of embedded editors. The native editor bridge already provides the editor for
+  the `/review-settings` text fields and the question free-text row, so editing,
+  question input and keybindings work as before.
+
+- Require the shipped completion skill during release archive verification.
+
+  A synthetic archive missing only `skills/pi-review-gate-completion/SKILL.md`
+  previously passed `verifyTarball`, even though package smoke and launcher
+  provisioning already require it. The release check now rejects that archive;
+  package contents and publication gates are otherwise unchanged.
+
+- Count every model response in a Pi reviewer's token summary. A reviewer that
+  read files before answering was shown with only its last response's tokens
+  and cost, although the notice says "this pass".
+
+  Each response now counts once, however many streaming updates or replayed final
+  events repeat its usage, and a response cut off mid-stream counts at its last
+  reported usage. A new turn or assistant response still counts separately, even
+  when its text and usage are identical. Delegated Pi workers record their turn
+  usage the same way.
+
+- Share one Android controller test harness across the New Session tests.
+
+  Test-only: `CreateWorkspaceControllerComponentTest`,
+  `CloneWorkspaceControllerComponentTest` and
+  `NativeCreateControllerComponentTest` now take their controller setup,
+  teardown, synthetic registry and runtime observations, and refresh from
+  `WorkspaceControllerHarness` in its own file. Each test keeps its own hosts,
+  capabilities and assertions. Create and clone retain their 10-second runtime-close
+  timeout. Native-create overrides only the runtime-close step and still awaits close
+  without that timeout, as before the extraction.
+
+- Release body, asset naming, provenance checks, and release-branch notes
+  rendering now live in one shared release-records script, separate from the
+  code that creates tags, drafts, and uploads.
+
+  Release planning and published-release verification use it directly instead
+  of loading the publisher. Release contents, size limits, verification of
+  earlier releases, and release gates are unchanged.
+
+- Remove a duplicate copy of the "every path treats an unverifiable birth as a
+  possible live holder, never as staleness" test in
+  `tests/managed-generations.test.ts`, keeping one copy of every assertion.
+
+- Keep the same bounded UTF-8 prefix regardless of JSONL input chunk boundaries.
+  After a character is dropped, later input is still counted but cannot be
+  spliced into the retained text; `clear()` and `set()` still reset the
+  accumulator.
+
+  A new regression covers whole and split `ab🙂ignored` inputs, byte totals,
+  truncation, and reset behavior, with whole-file Windows coverage.
+
+- Match `/tree` branch switches to session reopening by seeding the destination
+  active branch for tool-protection evidence after reset and display restoration.
+
+  Previous-branch and live approval state stays cleared, audit bounds remain
+  unchanged, and restored approvals remain historical rather than authorization.
+
+- Keep ordinary async question answers on receiver-dependent hosts by preserving
+  the host when sending in idle and steering modes.
+
+  This matches notice-details delivery and prevents answers from being silently
+  dropped. Regression coverage checks both modes, exact content, and routing;
+  abort and waiter behavior is unchanged.
+
+- Keep starting queued subtasks when a warning about changed settings cannot be
+  saved or shown. Before, either failure stopped the whole queue and left an
+  unhandled error, even for unrelated subtasks.
+  - The warning is still saved before the subtask starts. If it was saved but
+    could not be shown, the subtask starts and its activity records the problem.
+  - If it could not be saved, the subtask stays queued and a notice says why.
+    Other subtasks start. The queued one is considered again the next time the
+    queue is checked, for example when another subtask finishes.
+  - A scheduled task whose chosen worker was removed still fails when that
+    result cannot be saved. The notice now says so, and the queue moves on.
+  - When the owner changes during invalid-pin handling, suppress the outgoing
+    owner's unsent notice while still finishing saves and wake cleanup. The
+    restored owner can still send its own notice.
+  - A subtask whose session was closed while its warning was being shown is no
+    longer started afterwards.
+  - Reopening a session defers queued dispatch and scheduled-route invalidation
+    until the saved conflict gates are installed; the restore's final pump still
+    performs the normal dispatch or invalidation.
+
+- Keep tool search and ApplyPatch results inside narrow panes when they contain
+  Chinese, Japanese or Korean text or emoji.
+
+  Rows are now measured in terminal cells the way Pi measures them, so a long
+  CJK query or a run of ✅ no longer produces rows wider than the pane. A
+  collapsed tool search still ends in an ellipsis on one line, expanded results
+  still show every character, and a joined emoji is split between rows only when
+  it is wider than a whole row.
+
+- Build recovery checkpoints through one shared helper so executor retries,
+  finished turns, and restart reconciliation use the same immutable refs and
+  NUL-safe changed-path inventories.
+
+  Caller-specific checkpoint IDs, normalization, timestamps, Git environments,
+  and the #1403 child-settlement behavior remain unchanged.
+
+- Read Windows PowerShell lookups through one set of rules, whether a lookup runs
+  synchronously or asynchronously.
+
+  The search order, the single retry after a timeout, and the error shown when
+  no PowerShell is found are unchanged.
+
+- Share the local due-time formatter between scheduled events and launch
+  notices, preserving exact timestamp text and distinct offsets for repeated
+  DST hours.
+
+- Extract native provider launch ownership from the instance manager into a
+  dedicated owner.
+
+  Startup prompt staging, the provider race and its cancellation, hook, MCP and
+  review lease adoption, the owned Codex backend's startup handoff, and their
+  cleanup now live in `native-provider-launch.ts`. Launch, Stop and cleanup
+  behavior is unchanged. The instance manager still owns row admission,
+  terminal processes, stopping, and status observation.
+
+  The owned Codex Stop test now also checks that a provider answering after the
+  Stop has its staged files released exactly once.
+
+- Retire in-flight terminal image decodes on every image clear.
+
+  `TerminalSurfaceView.clearImages` now advances the image decoder generation
+  before recycling retained state, including binding removal, contradictory
+  sources, zero grids, rejected layouts, detachment, and graphics-free frames
+  with no placements. `prepareImages` reuses that generation rather than
+  advancing it again. The Android instrumentation regression holds decodes
+  across these clear paths and verifies stale results are recycled without
+  occupying the bitmap budget.
+
+- ApplyPatch now uses one shared limit and clipping function for the requested
+  patch and per-operation diff previews in its result details. Behavior is
+  unchanged: previews keep the first 4000 characters, longer ones end with the
+  same truncation marker, and the full patch is still applied.
+
+  New tests cover previews at and just over the limit for successful calls,
+  failed calls and individual updates, and also run on Windows.
+
+- Share retained exact-name tool picker mechanics between denial and audit
+  settings without changing their policy or labels.
+
+  Both pickers now use the same row construction, Back navigation, search and
+  cursor retention, and toggle loop. Unavailable names remain reversible, the
+  discovery loader stays exempt, and an empty audit selection still rolls back
+  to its opening value.
+
+- Consolidate Pi and native CLI PTY adoption into one synchronous helper while
+  preserving reader settlement, exit guards, and terminal data handling.
+
+- Move the session host's Theme settings pane into its own module, with its
+  selection, drawn rows, pointer targets, pending save and rendering in one
+  place. It looks and behaves as before.
+
+- Restore Android component test compilation by adapting the native rename test
+  to the shared workspace controller harness. The rename assertions and app
+  behavior are unchanged.
+
+- Check that release documentation linked from the changelog exists instead
+  of rejecting links to the published release guide.
+
+- Deduplicate the shared captured stdout/stderr accounting in the Claude, Codex,
+  and Pi executor adapters while preserving output values, field order, and
+  lifecycle and termination-error behavior.
+
+- Read the Codex callback facts, operator-input, stop and handshake proofs in one
+  focused module, so a callback sender and its loss label share the same root
+  checks in the same order. Callback delivery, reasons and pauses are unchanged.
+
+- Synchronize the in-place temp-workspace cleanup test with controller shutdown
+  so artifact removal cannot race the final durable save.
+
+- Move the session host's Host shortcuts pane into its own module, with its
+  draft, field switching, validation and drawing in one place. The sidebar still
+  owns the active shortcuts and every save, and the pane looks and behaves as
+  before.
+
+- Move generic sidebar text sanitization and code-point counting into a pure
+  helper module without changing rendering or validation behavior.
+
+- Move the session host's pure activity, owned-count, and native-session
+  normalization helpers into `status-normalization.ts`, while preserving the
+  existing manager exports and status behavior.
+
+- Watch one background task without hearing about its siblings. `SubtasksWatch`
+  now accepts an optional `taskId`, in Pi and in Claude Code and Codex sidebar
+  sessions.
+
+  The checkpoint reports only that task, plus a count of the other active tasks.
+  Only that task's own events match or cancel the watch, so a sibling finishing
+  no longer ends it. Task watches run alongside each other and alongside a watch
+  on the whole execution.
+
+  Steering no longer cancels a watch. Previously, a steer that couldn't be
+  applied cancelled the execution's watch while its tasks kept running.
+
 ## [0.1.0-dev.406]
 
 - Keep tool history across review passes in Pi, Claude Code and Codex. Reviewers

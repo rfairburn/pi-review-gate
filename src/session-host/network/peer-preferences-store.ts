@@ -782,29 +782,7 @@ class PreferencesManager implements PeerPreferencesStore {
 			throw writeFailedFrom(error);
 		}
 		const creating = this.#model === null;
-		let directoryReceipt: FileReceipt;
-		if (creating && this.#directoryReceipt === undefined) {
-			try {
-				mkdirSync(this.#directory, { mode: 0o700 });
-			} catch (error) {
-				// An existing directory is never adopted as a first-save destination.
-				throw withPeerStorageDiagnostic(
-					writeFailed(),
-					(error as NodeJS.ErrnoException)?.code === "EEXIST" ? "changed" : "unreadable",
-					"peer-preferences",
-				);
-			}
-			try {
-				this.#protect(() => this.#permissions.protectCreatedDirectory(this.#directory), "peer-preferences", "session-host");
-			} catch (error) {
-				throw writeFailedFrom(error);
-			}
-			const created = lstatBig(this.#directory);
-			if (created === undefined || created.isSymbolicLink() || !created.isDirectory()) throw writeFailed();
-			directoryReceipt = { dev: created.dev, ino: created.ino };
-		} else {
-			directoryReceipt = this.#assertOwnedDirectory();
-		}
+		const directoryReceipt = creating ? this.#claimFirstSaveDirectory() : this.#assertOwnedDirectory();
 		if (!creating) this.#assertOwnedDestination();
 
 		const temporaryName = `${PEER_PREFERENCES_FILENAME}.tmp.${randomUUID()}`;
@@ -894,7 +872,6 @@ class PreferencesManager implements PeerPreferencesStore {
 			}
 			this.#protect(() => this.#permissions.assertPrivateFile(this.#path), "preferences-document");
 			syncDirectoryBestEffort(this.#directory);
-				this.#directoryReceipt = directoryReceipt;
 			this.#fileReceipt = { dev: published.dev, ino: published.ino };
 		} catch (error) {
 			if (fd !== undefined) {
@@ -922,6 +899,43 @@ class PreferencesManager implements PeerPreferencesStore {
 			fail: (reason) => withPeerStorageDiagnostic(writeFailed(), reason, "session-host"),
 			protect: (operation) => this.#protect(operation, "session-host"),
 		});
+	}
+
+	/**
+	 * The directory for a first save: created exclusively and protected here, or
+	 * the exact one this handle already created and protected for a first save
+	 * that failed before publication. Any other existing directory is refused
+	 * and never adopted.
+	 */
+	#claimFirstSaveDirectory(): FileReceipt {
+		try {
+			mkdirSync(this.#directory, { mode: 0o700 });
+		} catch (error) {
+			const retained = this.#directoryReceipt;
+			const exists = (error as NodeJS.ErrnoException)?.code === "EEXIST";
+			if (!exists || retained === undefined) {
+				throw withPeerStorageDiagnostic(writeFailed(), exists ? "changed" : "unreadable", "peer-preferences");
+			}
+			this.#assertDirectoryReceipt(retained);
+			try {
+				this.#protect(() => this.#permissions.assertPrivateDirectory(this.#directory), "peer-preferences");
+			} catch (refusal) {
+				throw writeFailedFrom(refusal);
+			}
+			return retained;
+		}
+		// A new directory: an earlier receipt no longer names it.
+		this.#directoryReceipt = undefined;
+		try {
+			this.#protect(() => this.#permissions.protectCreatedDirectory(this.#directory), "peer-preferences", "session-host");
+		} catch (error) {
+			throw writeFailedFrom(error);
+		}
+		const created = lstatBig(this.#directory);
+		if (created === undefined || created.isSymbolicLink() || !created.isDirectory()) throw writeFailed();
+		// Kept from here on, so a failure before publication leaves the handle usable.
+		this.#directoryReceipt = { dev: created.dev, ino: created.ino };
+		return this.#directoryReceipt;
 	}
 
 	#assertOwnedDirectory(): FileReceipt {

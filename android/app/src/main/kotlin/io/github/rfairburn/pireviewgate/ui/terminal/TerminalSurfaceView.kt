@@ -712,9 +712,9 @@ class TerminalSurfaceView @JvmOverloads constructor(
 	/** Close the image decode thread. The surface stays usable for text. */
 	fun release() {
 		retireInputProof()
+		clearImages()
 		imageDecoder?.close()
 		imageDecoder = null
-		clearImages()
 	}
 
 	/* -------------------------------------------------------------------- *
@@ -741,10 +741,10 @@ class TerminalSurfaceView @JvmOverloads constructor(
 		retireInputConnection()
 		clearMobileModifiersForTarget()
 		abandonTouchGesture()
+		clearImages()
 		imageDecoder?.close()
 		imageDecoder = null
 		retireCommit(InputUnavailableReason.DETACHED)
-		clearImages()
 		super.onDetachedFromWindow()
 	}
 
@@ -895,6 +895,7 @@ class TerminalSurfaceView @JvmOverloads constructor(
 			layout = null
 			geometry = null
 			receipt = null
+			clearImages()
 			invalidate()
 			return
 		}
@@ -1361,11 +1362,10 @@ class TerminalSurfaceView @JvmOverloads constructor(
 	private fun prepareImages(frame: TerminalFrame) {
 		clearImages()
 		val decoder = imageDecoder ?: return
+		val generation = imageGeneration
 		val graphics = frame.graphics ?: return
 		val cellGeometry = geometry ?: return
 		if (graphics.placements.isEmpty()) return
-		imageGeneration = decoder.nextGeneration()
-		val generation = imageGeneration
 		val byImageId = HashMap<String, TerminalGraphicsImage>()
 		for (image in graphics.images) byImageId[image.id] = image
 		// One decode per image id, sized to the largest visible placement that uses
@@ -1426,6 +1426,9 @@ class TerminalSurfaceView @JvmOverloads constructor(
 	}
 
 	private fun clearImages() {
+		// Every clear retires the old generation, even when the next frame has no
+		// graphics. prepareImages reuses the generation established here.
+		imageDecoder?.let { imageGeneration = it.nextGeneration() }
 		val hadPending = pendingImageIds.isNotEmpty()
 		for (decoded in decodedImages.values) decoded.bitmap.recycle()
 		decodedImages.clear()

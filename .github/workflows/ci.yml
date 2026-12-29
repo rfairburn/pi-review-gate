@@ -531,12 +531,12 @@ jobs:
           --test-name-pattern="^a direct roster that goes stale on an open connection recovers unless access was refused$"
           --test-name-pattern="^a callback pause reads as paused on a remote card and on a relayed card, and an outage as down$"
           dist-test/tests/session-host-peer-routing.test.js
-      # Issue #833: these twenty preference store cases run natively. The
+      # Issue #833: these twenty-two preference store cases run natively. The
       # absent-document, first-byte, dedicated-directory, failed-first-write,
-      # failed-replacement, symlinked-document and inter-session opt-in cases run
-      # the genuine Windows platform policy for every protection operation. The
-      # others are about the document's contents and check only object types there
-      # (issue 1182). The first-byte case also proves the saved file and
+      # no-longer-private retry, failed-replacement, symlinked-document and
+      # inter-session opt-in cases run the genuine Windows platform policy for
+      # every protection operation. The others are about the document's contents
+      # and check only object types there (issue 1182). The first-byte case also proves the saved file and
       # directory from their real security descriptors. The dedicated-directory
       # case proves its Windows refusals natively: a real protected store
       # missing only its document refuses with the document as the sole gap
@@ -558,7 +558,7 @@ jobs:
       # exact and \( \) escapes the literal parentheses. The list matches this
       # file's entry in .github/windows-test-coverage.json; its other cases keep
       # the POSIX test policy and stay in the Linux full suite.
-      - name: Peer preference store native protection policy (twenty exact cases)
+      - name: Peer preference store native protection policy (twenty-two exact cases)
         timeout-minutes: 8
         run: >-
           node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=360000
@@ -567,6 +567,8 @@ jobs:
           --test-name-pattern="^saving settings is independent of identity and the key/trust directory$"
           --test-name-pattern="^a dedicated directory without its document, or a non-private one, is unavailable$"
           --test-name-pattern="^a failed first write leaves no document and no protected temporary$"
+          --test-name-pattern="^a retried first save never adopts a directory or document it did not create \(#1409\)$"
+          --test-name-pattern="^a retried first save refuses its own directory once it is no longer private \(#1409\)$"
           --test-name-pattern="^a failed replacement keeps the committed document and the handle usable$"
           --test-name-pattern="^caller-built values are validated and bounded before any publication$"
           --test-name-pattern="^an otherwise valid legacy document without the optional flags reads them as their defaults, untouched$"
@@ -724,6 +726,8 @@ jobs:
           npm ci --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
+      - name: Tool protection tree evidence parity (native Windows)
+        run: node --test --test-name-pattern="^session_tree seeds the same bounded active-branch evidence as session_start$" dist-test/tests/tool-protection-admission.test.js
       - name: Tool protection override queue and nested Pi calls (Windows)
         timeout-minutes: 3
         env:
@@ -1238,6 +1242,7 @@ jobs:
         run: >-
           node --test
           --test-name-pattern="^tarball verification rejects unexpected and secret-shaped contents$"
+          --test-name-pattern="^tarball verification requires the completion skill$"
           dist-test/tests/release-package.test.js
       # #1283: these cases failed in the full native suite.
       - name: Windows release artifact build (Node 24)
@@ -2147,6 +2152,8 @@ jobs:
           dist-test/tests/settings.test.js
           dist-test/tests/session-state.test.js
           dist-test/tests/settings-persistence.test.js
+      - name: Settings command availability
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/settings-cli-availability.test.js
       - name: Pi peer replies in reviewer evidence
         run: node --test --test-name-pattern="^#1260 Pi receives a SessionSend reply" dist-test/tests/entrypoint-tool-only-evidence.test.js
       - name: Streaming subtask watches and worker messages
@@ -2266,6 +2273,9 @@ jobs:
       - name: Steering several subtasks in one call
         timeout-minutes: 5
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/multi-target-steer.test.js
+      - name: Bounded JSONL UTF-8 accumulator
+        timeout-minutes: 5
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/jsonl.test.js
       - name: Managed tool lane action guards
         timeout-minutes: 5
         run: >-
@@ -3189,6 +3199,11 @@ jobs:
           --test-name-pattern="^requested patch previews keep 4000 characters and clip longer patches on success and failure$"
           --test-name-pattern="^per-operation update previews keep 4000 characters and clip longer diffs$"
           dist-test/tests/apply-patch.test.js
+      # #1443: CJK and emoji rows of the tool_search and ApplyPatch result cards
+      # are measured in terminal cells and written to a real xterm buffer.
+      - name: Tool result cards fit wide text in narrow panes (native)
+        timeout-minutes: 3
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/tool-result-wide-text.test.js
       # #1207: real files replaced or swapped on NTFS while every file id is
       # substituted by one that rounds to the same JavaScript number.
       - name: Windows file identity beyond 2^53 (native)
@@ -3218,9 +3233,10 @@ jobs:
       # source before and after, a staged file with zero execute bits, and a
       # current mode on the unchanged prepared root, because chmod cannot
       # move those bits there; POSIX keeps its prepared transitions and exact
-      # execute-bit assertions. Exactly these four titles are declared for
-      # this file in .github/windows-test-coverage.json; the file's other
-      # cases stay in the Linux full suite.
+      # execute-bit assertions. #1417: the three recheck races also run here,
+      # with real lock files and a second launch in its own process. The titles
+      # below are declared for this file in .github/windows-test-coverage.json;
+      # the file's other cases stay in the Linux full suite.
       - name: Windows prepared-generation owning-chain alias refusals (Node 24)
         timeout-minutes: 5
         run: >-
@@ -3233,6 +3249,9 @@ jobs:
           --test-name-pattern="^malformed, oversized, symlinked, or escaping markers are misses$"
           --test-name-pattern="^DDGS readiness is marker-gated: validation runs only when the environment is missing or outdated$"
           --test-name-pattern="^a real update installs and compiles in an isolated generation, never in the live checkout$"
+          --test-name-pattern="^a touch-only refresh never rewrites a generation another launch published first$"
+          --test-name-pattern="^a touch-only refresh records the inputs seen under the preparation lock$"
+          --test-name-pattern="^a selection that stops being current after the preparation lock fails instead of reporting current$"
           dist-test/tests/prepare-application.test.js
       # #833: the artifact-root escape refusal now plants its outside tree with
       # the shared directory-link helper — a real Windows junction here, where
@@ -3287,6 +3306,8 @@ jobs:
           dist-test/tests/inplace-snapshot-noop.test.js
       - name: Shared review transmission (command and worker paths)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/review-transmission-pass.test.js
+      - name: Pending question controller
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/user-question-controller.test.js
       - name: Reviewer tool history and payload retrieval
         run: >-
           node --test

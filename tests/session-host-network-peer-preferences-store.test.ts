@@ -16,7 +16,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -521,6 +521,110 @@ test("a failed first write leaves no document and no protected temporary", (t) =
 	assert.equal(existsSync(preferencesPath(fixture)), false);
 	assert.deepEqual(readdirSync(preferencesDir(fixture)), []);
 	assert.equal(store.read(), null);
+
+	// Once the transient failure is gone, the same handle saves into the exact
+	// directory it created and protected (#1409).
+	const created = lstatSync(preferencesDir(fixture), { bigint: true });
+	policy.fail = null;
+	store.write(samplePreferences());
+	const reused = lstatSync(preferencesDir(fixture), { bigint: true });
+	assert.deepEqual([reused.dev, reused.ino], [created.dev, created.ino], "the retry reuses its own directory");
+	assert.equal(policy.calls.filter((call) => call.operation === "protectCreatedDirectory").length, 1);
+	assert.ok(policy.calls.some((call) => call.operation === "assertPrivateDirectory" && call.path === preferencesDir(fixture)),
+		"the retry proves its directory is still private");
+	assert.deepEqual(readdirSync(preferencesDir(fixture)), ["preferences.json"]);
+	const saved = store.read();
+	assert.equal(saved?.bellEnabled, false);
+	store.close();
+	const reopened = openStore(fixture, createPeerProtectionTestPolicy());
+	assert.deepEqual(reopened.read(), saved);
+	reopened.close();
+});
+
+/** Fail one first save after its directory was created and protected, then clear the failure. */
+function failFirstSave(
+	fixture: AgentDirFixture,
+	policy: PeerStateTestPolicy,
+	operation: "protectCreatedDirectory" | "protectCreatedFile" = "protectCreatedFile",
+): PeerPreferencesStore {
+	const store = openStore(fixture, policy);
+	policy.fail = (call) => call.operation === operation;
+	assert.throws(() => store.write(samplePreferences()), isPeerPreferencesError);
+	policy.fail = null;
+	assert.deepEqual(readdirSync(preferencesDir(fixture)), []);
+	return store;
+}
+
+function assertSaveRefused(store: PeerPreferencesStore, expected: PeerStorageDiagnostic | null, name: string): void {
+	let diagnostic: PeerStorageDiagnostic | null = null;
+	assert.throws(() => store.write(samplePreferences()), (error: unknown) => {
+		diagnostic = peerStorageDiagnostic(error);
+		return isPeerPreferencesError(error) && error.code === "PEER_PREFERENCES_WRITE_FAILED";
+	}, name);
+	assert.deepEqual(diagnostic, expected, name);
+}
+
+test("a retried first save never adopts a directory or document it did not create (#1409)", (t) => {
+	const changed: PeerStorageDiagnostic = { reason: "changed", object: "peer-preferences" };
+
+	const replaced = createAgentDirFixture(t);
+	let store = failFirstSave(replaced, createPeerCoordinatorTestPolicy());
+	const directory = preferencesDir(replaced);
+	// Moved aside, not removed, so the replacement cannot reuse its inode.
+	const aside = join(replaced.root, "aside");
+	renameSync(directory, aside);
+	mkdirSync(directory, { mode: 0o700 });
+	assertSaveRefused(store, changed, "a replacement directory");
+	assert.deepEqual(readdirSync(directory), [], "nothing is written into the replacement");
+	rmdirSync(directory);
+	// A junction needs no privilege on Windows; POSIX ignores the type.
+	symlinkSync(aside, directory, "junction");
+	assertSaveRefused(store, changed, "a link to its own directory");
+	assert.deepEqual(readdirSync(aside), [], "nothing is written through the link");
+	store.close();
+
+	const unprotected = createAgentDirFixture(t);
+	store = failFirstSave(unprotected, createPeerCoordinatorTestPolicy(), "protectCreatedDirectory");
+	assertSaveRefused(store, changed, "a directory whose protection was never confirmed");
+	assert.deepEqual(readdirSync(preferencesDir(unprotected)), []);
+	store.close();
+
+	const winner = createAgentDirFixture(t);
+	store = failFirstSave(winner, createPeerCoordinatorTestPolicy());
+	writeFileSync(preferencesPath(winner), "another writer", { mode: 0o600 });
+	assertSaveRefused(store, null, "a document that appeared meanwhile");
+	assert.equal(readFileSync(preferencesPath(winner), "utf8"), "another writer");
+	assert.deepEqual(readdirSync(preferencesDir(winner)), ["preferences.json"], "no temporary is left");
+	store.close();
+
+	// A removed directory is created again, exclusively, as on any first save.
+	const removed = createAgentDirFixture(t);
+	const removedPolicy = createPeerCoordinatorTestPolicy();
+	store = failFirstSave(removed, removedPolicy);
+	rmdirSync(preferencesDir(removed));
+	store.write(samplePreferences());
+	assert.equal(removedPolicy.calls.filter((call) => call.operation === "protectCreatedDirectory").length, 2);
+	assert.deepEqual(readdirSync(preferencesDir(removed)), ["preferences.json"]);
+	store.close();
+});
+
+test("a retried first save refuses its own directory once it is no longer private (#1409)", (t) => {
+	const fixture = createAgentDirFixture(t);
+	const store = failFirstSave(fixture, createPeerProtectionTestPolicy());
+	const directory = preferencesDir(fixture);
+	let restore = (): void => chmodSync(directory, 0o700);
+	if (process.platform === "win32") restore = refusePrivatePreferencesDirectory(fixture);
+	else chmodSync(directory, 0o755);
+	try {
+		assertSaveRefused(store, {
+			// The POSIX test policy refuses without a fixed reason of its own.
+			reason: process.platform === "win32" ? "unsafe-permissions" : "protection-unsupported",
+			object: "peer-preferences",
+		}, "a directory that is no longer private");
+		assert.deepEqual(readdirSync(directory), []);
+	} finally {
+		restore();
+	}
 	store.close();
 });
 

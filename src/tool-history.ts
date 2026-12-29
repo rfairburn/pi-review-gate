@@ -221,7 +221,8 @@ export function toolHistoryGuide(history: ToolHistory): string {
     `Tool history: ${rows} event(s) since the last completed assessment.`,
     ...(latest ? [`Latest index: \`${latest.index}\`.`] : []),
     "In `manifest.json` → `toolHistory.segments`, use only the first `toolSegmentCount` entries specified by this invocation's `evidence.json`. Paths are bundle-relative.",
-    "Search only those tool-events.json files by toolName, childAgentId, observationId, outcome, path or text. Read a page by line range (one event per line from line 2). Look up an exact event with e.g. `\"sequence\":42,`; follow relatedSequence to its other phase and detailPath for the full retained input or output. Search within that file for diagnostics.",
+    "Search those tool-events.json indexes by toolName, childAgentId, observationId, outcome or path. For text searches, include both those indexes and the files they reference via detailPath. The text may appear only in a referenced file.",
+    "Read a page by line range (one event per line from line 2). Look up an exact event with e.g. `\"sequence\":42,`; follow relatedSequence to its other phase and detailPath for the full retained input or output.",
     "If a result arrived after its call was indexed, search newer indexes for the call's number in relatedSequence.",
     "Calls and child launches do not prove success. detailIsSummary: summary holds detail. summaryFrom uses detail or detailPath: detail=verbatim, json=compact JSON, text=fold whitespace and trim; error: modes prepend 'error: '. Missing or truncated payloads are incomplete.",
   ].join("\n");

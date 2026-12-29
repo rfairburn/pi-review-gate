@@ -45,7 +45,7 @@ import {
   writeFileSync,
 } from "node:fs";
 
-import test, { after } from "node:test";
+import test, { after, type TestContext } from "node:test";
 
 const requireCjs = createRequire(join(process.cwd(), "tests", "prepare-application.test.ts"));
 
@@ -62,6 +62,7 @@ interface PrepareResult {
   mode: "current" | "prepared" | "failed";
   preparedRoot?: string;
   applicationMode?: string;
+  marker?: Record<string, unknown>;
   stateRoot?: string;
   status?: number;
   stage?: string;
@@ -888,6 +889,174 @@ test("concurrent callers run one producer and adopt its completed state", async 
   assert.equal(first.mode, "prepared");
   assert.equal(second.mode, "current");
   assert.equal(second.preparedRoot, first.preparedRoot);
+});
+
+/**
+ * Run `action` once, exactly when this process first tries to take the
+ * preparation lock: after its own selection was leased, before its recheck.
+ */
+function beforePreparationLock(t: TestContext, agentDir: string, action: () => void): void {
+  const fsModule = requireCjs("node:fs") as typeof import("node:fs");
+  const lockPath = join(prepare.applicationStateRoot(agentDir), "prepare.lock");
+  const link = fsModule.linkSync;
+  let ran = false;
+  t.mock.method(fsModule, "linkSync", (from: string, to: string) => {
+    if (!ran && to === lockPath) {
+      ran = true;
+      action();
+    }
+    link(from, to);
+  });
+}
+
+/** One complete launch in another process that publishes `stageRoot`, then exits. */
+function publishFromAnotherProcess(fixture: SourcePackageFixture, stageRoot: string): void {
+  const launched = spawnSync(process.execPath, ["-e", [
+    "const [modulePath, packageRoot, agentDir, root] = process.argv.slice(1);",
+    "require(modulePath).prepareApplication({",
+    "  packageRoot, agentDir, env: process.env,",
+    "  writeError: (text) => process.stderr.write(text),",
+    "  prepare: async () => ({ ok: true, status: 0, root }),",
+    "}).then((result) => { process.exitCode = result.mode === 'prepared' ? 0 : 1; });",
+  ].join("\n"), requireCjs.resolve("../scripts/prepare-application.cjs"), fixture.root, fixture.agentDir, stageRoot],
+  { encoding: "utf8", windowsHide: true, timeout: 120_000 });
+  assert.equal(launched.status, 0, `the concurrent launch failed: ${launched.error?.message ?? launched.stderr}`);
+}
+
+test("a touch-only refresh never rewrites a generation another launch published first", async (t) => {
+  const fixture = makeSourcePackage("refresh-new-generation");
+  const source = join(fixture.root, "src", "index.ts");
+  const original = readFileSync(source);
+  const first = await prepareWith(fixture);
+  first.lease?.release();
+  const later = new Date(Date.now() + 5_000);
+  utimesSync(source, later, later);
+
+  let published = "";
+  let publishedMarker = "";
+  beforePreparationLock(t, fixture.agentDir, () => {
+    writeFileSync(source, "export const value = 2;\n", "utf8");
+    const stage = fixture.createStage(fixture.agentDir);
+    assert.ok(stage.ok);
+    published = stage.root;
+    publishFromAnotherProcess(fixture, published);
+    publishedMarker = readFileSync(markerPath(fixture.agentDir), "utf8");
+  });
+  const launch = await prepareWith(fixture);
+
+  assert.notEqual(published, "", "the other launch ran between the selection and the recheck");
+  assert.equal(launch.mode, "current");
+  assert.equal(launch.preparedRoot, first.preparedRoot, "this launch keeps the generation it selected");
+  assert.equal(launch.marker?.preparedRoot, first.preparedRoot, "the returned marker names the leased generation");
+  const leased = prepare.leasedRoots(prepare.applicationStateRoot(fixture.agentDir)).roots;
+  assert.ok(leased.has(first.preparedRoot as string), "the lease names the returned generation");
+  assert.ok(existsSync(first.preparedRoot as string), "the leased generation survives the other launch's cleanup");
+  assert.equal(readFileSync(markerPath(fixture.agentDir), "utf8"), publishedMarker, "the newer marker is left alone");
+  launch.lease?.release();
+
+  // The new generation holds the edited code, so restoring the original source
+  // must be a miss rather than a match for it.
+  writeFileSync(source, original);
+  const status = prepare.applicationStatus({ packageRoot: fixture.root, agentDir: fixture.agentDir });
+  assert.equal(status.current, false, "the new generation is not current for the source it was not built from");
+  assert.equal(status.reason, "source-changed");
+});
+
+test("a touch-only refresh records the inputs seen under the preparation lock", async (t) => {
+  const fixture = makeSourcePackage("refresh-rechecked-inputs");
+  const source = join(fixture.root, "src", "index.ts");
+  const first = await prepareWith(fixture);
+  first.lease?.release();
+  const touch = (offsetMs: number): void => {
+    const time = new Date(Date.now() + offsetMs);
+    utimesSync(source, time, time);
+  };
+  touch(5_000);
+  beforePreparationLock(t, fixture.agentDir, () => touch(10_000));
+  const launch = await prepareWith(fixture);
+
+  assert.equal(launch.mode, "current");
+  assert.equal(launch.preparedRoot, first.preparedRoot);
+  assert.equal(fixture.prepareCalls, 1);
+  assert.deepEqual(launch.marker, JSON.parse(readFileSync(markerPath(fixture.agentDir), "utf8")));
+  const status = prepare.applicationStatus({ packageRoot: fixture.root, agentDir: fixture.agentDir });
+  assert.equal(status.current, true);
+  assert.equal(status.reusedPreparedRoot, false, "the next start needs no input checksum");
+  launch.lease?.release();
+});
+
+test("a selection that stops being current after the preparation lock fails instead of reporting current", async () => {
+  const fixture = makeSourcePackage("adopt-unavailable");
+  const source = join(fixture.root, "src", "index.ts");
+  const stateRoot = prepare.applicationStateRoot(fixture.agentDir);
+  let finishProducer: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { finishProducer = resolve; });
+  let producerStarted: (() => void) | undefined;
+  const started = new Promise<void>((resolve) => { producerStarted = resolve; });
+  const producer = prepare.prepareApplication({
+    packageRoot: fixture.root,
+    agentDir: fixture.agentDir,
+    env: process.env,
+    prepare: async ({ agentDir }: { agentDir: string }) => {
+      producerStarted?.();
+      await gate;
+      const stage = fixture.createStage(agentDir);
+      assert.ok(stage.ok);
+      return { ok: true, status: 0, root: stage.root };
+    },
+  });
+  await started;
+
+  let cleanupLock: { release(): void } | null = null;
+  let editedWhileWaiting = false;
+  let waiterPrepared = false;
+  const errors: string[] = [];
+  let waiting: (() => void) | undefined;
+  const waitingForProducer = new Promise<void>((resolve) => { waiting = resolve; });
+  const waiter = prepare.prepareApplication({
+    packageRoot: fixture.root,
+    agentDir: fixture.agentDir,
+    env: process.env,
+    writeError: (text: string) => { errors.push(text); },
+    onWait: () => waiting?.(),
+    onCoordinationWait: () => {
+      if (cleanupLock === null || editedWhileWaiting) return;
+      editedWhileWaiting = true;
+      writeFileSync(source, "export const value = 3;\n", "utf8");
+      cleanupLock.release();
+    },
+    prepare: async () => {
+      waiterPrepared = true;
+      return { ok: false, status: 9, stage: "install" };
+    },
+  });
+  await waitingForProducer;
+  finishProducer?.();
+  const prepared = await producer;
+  assert.equal(prepared.mode, "prepared");
+  // The waiter only polls on a timer, so this is held before its recheck. Its
+  // recheck then sees the producer's generation, and its selection has to wait.
+  cleanupLock = await prepare.__test.acquireLockFile(join(stateRoot, "cleanup.lock"), { waitMs: 0, pollMs: 10 });
+  assert.ok(cleanupLock);
+  const markerBefore = readFileSync(markerPath(fixture.agentDir), "utf8");
+  prepared.lease?.release();
+  const result = await waiter;
+
+  assert.equal(editedWhileWaiting, true, "the source changed between the recheck and the selection");
+  assert.equal(result.mode, "failed", "a launch without a selected generation is not current");
+  assert.equal(result.stage, "coordination");
+  assert.equal(result.status, 1);
+  assert.equal(result.lease, undefined);
+  assert.match(errors.join(""), /coordination is unavailable; try again/u);
+  assert.equal(waiterPrepared, false);
+  assert.equal(prepare.leasedRoots(stateRoot).roots.size, 0, "no lease is left behind");
+  assert.equal(readFileSync(markerPath(fixture.agentDir), "utf8"), markerBefore, "the published marker is left alone");
+  assert.equal(existsSync(join(stateRoot, "prepare.lock")), false);
+  assert.equal(existsSync(join(stateRoot, "cleanup.lock")), false);
+
+  const retried = await prepareWith(fixture);
+  assert.equal(retried.mode, "prepared", "trying again prepares the changed source");
+  retried.lease?.release();
 });
 
 test("a live consumer's lease protects its prepared generation from update cleanup", () => {

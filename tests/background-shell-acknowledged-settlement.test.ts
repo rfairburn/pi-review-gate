@@ -17,8 +17,10 @@
  * replacement session. The native Store PowerShell evidence lives in
  * background-shell-windows.test.ts.
  *
- * The settlement path is Windows-only in production (POSIX process groups
- * already cover descendants), so these cases skip elsewhere.
+ * The Store/MSIX settlement path is Windows-only in production (POSIX process
+ * groups already cover descendants), so those cases skip elsewhere. The
+ * ordinary-route session-wake regressions below use inert processes and run on
+ * every platform.
  */
 import { afterEach, after, describe, it } from "node:test";
 import { expect } from "./helpers/expect";
@@ -84,6 +86,57 @@ function fakeJob(id: string) {
   } as any;
   backgroundShellTest.registerJobForTests({ sendMessage: (message: unknown) => { sent.push(message); } } as never, job);
   return { job, proc, markerPath, sent };
+}
+
+/** A synthetic job with the real session hooks and stream handlers. This
+ * fixture has no Windows ownership record: ordinary-route wake isolation and
+ * the route-only live-MSIX guard need no process or filesystem I/O. */
+function fakeSessionJob(
+  id: string,
+  rules: { exit: boolean; match: string[] },
+  route: "ordinary" | "msix" = "ordinary",
+) {
+  const sent: unknown[] = [];
+  const handlers: Record<string, (...args: any[]) => unknown> = {};
+  const pi: any = {
+    registerTool: () => {},
+    on: (name: string, handler: (...args: any[]) => unknown) => { handlers[name] = handler; },
+    sendMessage: (message: unknown) => { sent.push(message); },
+  };
+  registerBackgroundShell(pi);
+  const proc = Object.assign(new EventEmitter(), {
+    stdin: new FakeStream(),
+    stdout: new FakeStream(),
+    stderr: new FakeStream(),
+    exitCode: null,
+    signalCode: null,
+  });
+  const job = {
+    id,
+    label: id,
+    command: "fixture",
+    proc,
+    buffer: new LineBuffer(),
+    matchers: compileMatchers(rules.match),
+    rules,
+    wake: { matchCount: 0, lastWakeAt: 0, stallNotified: false },
+    startedAt: Date.now(),
+    lastOutputAt: null,
+    exited: false,
+    pending: new PendingLineBuffer(),
+    ...(route === "msix" ? { shellRoute: route } : {}),
+  } as any;
+  backgroundShellTest.registerJobForTests(pi, job);
+  return {
+    job,
+    proc,
+    sent,
+    startNextSession: async () => {
+      const handler = handlers.session_start;
+      if (!handler) throw new Error("session_start handler was not registered");
+      await handler({ type: "session_start" }, { hasUI: false, ui: {} });
+    },
+  };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -370,6 +423,45 @@ describe("a reaped Store job keeps its acknowledgement watcher until verified se
     expect(proc.stdout.destroyed, "host pipe ends released").toBe(true);
     expect(backgroundShellTest.ownershipHeldForTests(job.id)).toBe(false);
     expect(sent.length, "no stale wake").toBe(0);
+  });
+});
+
+describe("reaped ordinary jobs do not wake a replacement session (#1426)", () => {
+  it("#1426 suppresses a late ordinary output match after session_start", async (t) => {
+    const { job, proc, sent, startNextSession } = fakeSessionJob("ordinary-reap-match", {
+      exit: false,
+      match: ["old-session-output"],
+    });
+    t.after(() => { proc.emit("close", 0, null); });
+    await startNextSession();
+    proc.stdout.emit("data", Buffer.from("old-session-output\n"));
+    expect(sent, "the replacement session received an old-job match").toEqual([]);
+    proc.emit("close", 0, null);
+    expect(job.exited).toBe(true);
+    expect(backgroundShellTest.ownershipHeldForTests(job.id)).toBe(false);
+  });
+
+  it("#1426 suppresses a close-driven ordinary exit wake after session_start", async (t) => {
+    const { job, proc, sent, startNextSession } = fakeSessionJob("ordinary-reap-close", {
+      exit: true,
+      match: [],
+    });
+    t.after(() => { proc.emit("close", 0, null); });
+    await startNextSession();
+    proc.emit("close", 0, null);
+    expect(job.exited).toBe(true);
+    expect(sent, "the replacement session received an old-job exit").toEqual([]);
+    expect(backgroundShellTest.ownershipHeldForTests(job.id)).toBe(false);
+  });
+
+  it("#1426 preserves a live MSIX match wake", (t) => {
+    const { proc, sent } = fakeSessionJob("live-msix-match", {
+      exit: false,
+      match: ["live-session-output"],
+    }, "msix");
+    t.after(() => { proc.emit("close", 0, null); });
+    proc.stdout.emit("data", Buffer.from("live-session-output\n"));
+    expect(sent.length).toBe(1);
   });
 });
 

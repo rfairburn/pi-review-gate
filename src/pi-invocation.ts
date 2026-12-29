@@ -287,14 +287,7 @@ export function resolvePiChildSpawn(
         "reinstall or rebuild pi-review-gate, or configure an explicit reviewer/executor command.",
     };
   }
-  // Windows environment variable names are case-insensitive, but a copied
-  // env object is not: Node preserves the original key casing (commonly
-  // `Path`), while the launcher helper reads only `env.PATH`. Normalize a
-  // PATH-spelling that differs in case so an installed Pi is not reported
-  // missing on Windows.
-  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path");
-  const resolverEnv = env.PATH === undefined && pathKey ? { ...env, PATH: env[pathKey] } : env;
-  const invocation = resolveSpawnSpec(command, argv, resolverEnv, platform);
+  const invocation = resolveSpawnSpec(command, argv, env, platform);
   if (!invocation.ok && invocation.kind === "missing") {
     return { ...invocation, error: missingPiDiagnostic() };
   }

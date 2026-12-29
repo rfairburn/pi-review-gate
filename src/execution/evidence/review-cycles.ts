@@ -100,6 +100,41 @@ function validateReviewCycleRecord(
   return value;
 }
 
+/** Records of one review source retained within the shared raw budget. */
+interface ReviewRetention {
+  readonly records: RawEvidenceRecord[];
+  readonly digests: Map<string, string>;
+  /** Records left out because the budget ran out. */
+  omitted: number;
+  retain(recordKey: string, kind: "review" | "lifecycle", content: string, at?: string): void;
+}
+
+/**
+ * Charges the budget for capped UTF-8 content while digesting the full
+ * content. The first record that does not fit exhausts the budget, so every
+ * later record is omitted too, even one that would fit.
+ */
+function reviewRetention(budget: RawRetentionBudget): ReviewRetention {
+  const retention: ReviewRetention = {
+    records: [],
+    digests: new Map(),
+    omitted: 0,
+    retain(recordKey, kind, content, at) {
+      const bounded = capped(content);
+      const bytes = Buffer.byteLength(bounded.content, "utf8");
+      if (budget.exhausted || budget.remainingBytes < bytes) {
+        budget.exhausted = true;
+        retention.omitted += 1;
+        return;
+      }
+      budget.remainingBytes -= bytes;
+      retention.records.push({ recordKey, kind, provenance: "reviewer_verdict", ...(at !== undefined ? { at } : {}), ...bounded });
+      retention.digests.set(recordKey, sha256HexOf(content));
+    },
+  };
+  return retention;
+}
+
 /** Indexes one durable review cycle record (reviews/<waveId>/cycle-NNNN.json). */
 export async function indexReviewCycleSource(
   artifactRoot: string,
@@ -111,22 +146,8 @@ export async function indexReviewCycleSource(
   const rel = join("reviews", waveName, cycleName);
   const sourceId = `review:${waveName}:${cycleName.replace(/\.json$/, "")}`;
   const unavailable: SubtaskEvidenceUnavailable[] = [];
-  const records: RawEvidenceRecord[] = [];
-  const digests = new Map<string, string>();
-  let omitted = 0;
-
-  const retain = (recordKey: string, kind: "review" | "lifecycle", at: string, content: string): void => {
-    const bounded = capped(content);
-    const bytes = Buffer.byteLength(bounded.content, "utf8");
-    if (budget.exhausted || budget.remainingBytes < bytes) {
-      budget.exhausted = true;
-      omitted += 1;
-      return;
-    }
-    budget.remainingBytes -= bytes;
-    records.push({ recordKey, kind, provenance: "reviewer_verdict", at, ...bounded });
-    digests.set(recordKey, sha256HexOf(content));
-  };
+  const retention = reviewRetention(budget);
+  const { records, digests } = retention;
 
   const base = {
     sourceId,
@@ -182,7 +203,7 @@ export async function indexReviewCycleSource(
   const attribution = isPlaceRecord ? record.attribution as Record<string, unknown> : undefined;
   const candidateRef = candidate?.ref;
   const candidateCommit = candidate?.commitSha;
-  retain("cycle", "lifecycle", at, compactJson({
+  retention.retain("cycle", "lifecycle", compactJson({
     source: "official_review",
     cycle: record.cycle,
     waveId: record.waveId,
@@ -200,7 +221,7 @@ export async function indexReviewCycleSource(
         changedSinceLaunch: attribution.changedSinceLaunch,
       },
     } : {}),
-  }));
+  }), at);
   for (const reviewer of record.reviewers as Array<Record<string, unknown>>) {
     const findings = (reviewer.findings as Array<Record<string, unknown>>).map((finding, index) => ({
       id: `F${index + 1}`,
@@ -210,7 +231,7 @@ export async function indexReviewCycleSource(
       issue: finding.issue,
       recommendation: finding.recommendation,
     }));
-    retain(`reviewer:${reviewer.reviewerId}`, "review", at, compactJson({
+    retention.retain(`reviewer:${reviewer.reviewerId}`, "review", compactJson({
       source: "official_review",
       cycle: record.cycle,
       waveId: record.waveId,
@@ -231,10 +252,10 @@ export async function indexReviewCycleSource(
       ...(typeof reviewer.guidance === "string" ? { guidance: reviewer.guidance } : {}),
       ...(reviewer.verdict === "error" && typeof reviewer.error === "string" ? { error: reviewer.error } : {}),
       findings,
-    }));
+    }), at);
   }
 
-  for (const item of omittedNote(sourceId, omitted)) unavailable.push(item);
+  for (const item of omittedNote(sourceId, retention.omitted)) unavailable.push(item);
   return finalizeSource({ ...base, orderKey: at, records, digests, stats: { recordsScanned: records.length, oversizedRecords: 0, skippedRecords: 0 } });
 }
 
@@ -284,22 +305,8 @@ export async function indexReviewCycleUnpublishedSource(
   const rel = join("reviews", waveName, markerName);
   const sourceId = `review:${waveName}:${markerName.replace(/\.json\.unpublished$/, "")}-unpublished`;
   const unavailable: SubtaskEvidenceUnavailable[] = [];
-  const records: RawEvidenceRecord[] = [];
-  const digests = new Map<string, string>();
-  let omitted = 0;
-
-  const retain = (recordKey: string, kind: "review" | "lifecycle", at: string, content: string): void => {
-    const bounded = capped(content);
-    const bytes = Buffer.byteLength(bounded.content, "utf8");
-    if (budget.exhausted || budget.remainingBytes < bytes) {
-      budget.exhausted = true;
-      omitted += 1;
-      return;
-    }
-    budget.remainingBytes -= bytes;
-    records.push({ recordKey, kind, provenance: "reviewer_verdict", at, ...bounded });
-    digests.set(recordKey, sha256HexOf(content));
-  };
+  const retention = reviewRetention(budget);
+  const { records, digests } = retention;
 
   const base = {
     sourceId,
@@ -354,7 +361,7 @@ export async function indexReviewCycleUnpublishedSource(
     reason: "unpublished",
     detail: `Review cycle ${String(marker.cycle)} (wave ${waveName}) completed but its durable record was never published; no findings are available for this cycle.`,
   });
-  retain("unpublished", "lifecycle", at, compactJson({
+  retention.retain("unpublished", "lifecycle", compactJson({
     source: "official_review",
     cycle: marker.cycle,
     waveId: marker.waveId,
@@ -364,9 +371,9 @@ export async function indexReviewCycleUnpublishedSource(
     completedAt: at,
     published: false,
     ...(typeof marker.reason === "string" ? { reason: marker.reason } : {}),
-  }));
+  }), at);
 
-  for (const item of omittedNote(sourceId, omitted)) unavailable.push(item);
+  for (const item of omittedNote(sourceId, retention.omitted)) unavailable.push(item);
   return finalizeSource({ ...base, orderKey: at, records, digests, stats: { recordsScanned: records.length, oversizedRecords: 0, skippedRecords: 0 } });
 }
 
@@ -385,31 +392,6 @@ export interface DurableReviewCycleMeta {
   completedAt: string;
 }
 
-function cycleMetaOf(source: IndexedSource): Omit<DurableReviewCycleMeta, "sourceId"> | undefined {
-  const record = source.records.find((candidate) => candidate.recordKey === "cycle");
-  if (!record) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(record.content);
-    if (!isRecord(parsed)
-      || !Number.isInteger(parsed.cycle)
-      || typeof parsed.waveId !== "string"
-      || !Number.isInteger(parsed.reviewSequence)
-      || typeof parsed.aggregate !== "string"
-      || typeof parsed.summary !== "string"
-      || typeof parsed.completedAt !== "string") return undefined;
-    return {
-      waveId: parsed.waveId,
-      cycle: parsed.cycle as number,
-      reviewSequence: parsed.reviewSequence as number,
-      aggregate: parsed.aggregate,
-      summary: parsed.summary,
-      completedAt: parsed.completedAt,
-    };
-  } catch {
-    return undefined;
-  }
-}
-
 /** Authoritative identity of a cycle that completed without a persisted record. */
 export interface UnpublishedReviewCycleMeta {
   waveId: string;
@@ -420,8 +402,9 @@ export interface UnpublishedReviewCycleMeta {
   completedAt: string;
 }
 
-function unpublishedMetaOf(source: IndexedSource): UnpublishedReviewCycleMeta | undefined {
-  const record = source.records.find((candidate) => candidate.recordKey === "unpublished");
+/** Cycle identity decoded from the first record of a source with the given key. */
+function decodeCycleMeta(source: IndexedSource, recordKey: "cycle" | "unpublished"): UnpublishedReviewCycleMeta | undefined {
+  const record = source.records.find((candidate) => candidate.recordKey === recordKey);
   if (!record) return undefined;
   try {
     const parsed: unknown = JSON.parse(record.content);
@@ -443,6 +426,14 @@ function unpublishedMetaOf(source: IndexedSource): UnpublishedReviewCycleMeta | 
   } catch {
     return undefined;
   }
+}
+
+function cycleMetaOf(source: IndexedSource): Omit<DurableReviewCycleMeta, "sourceId"> | undefined {
+  return decodeCycleMeta(source, "cycle");
+}
+
+function unpublishedMetaOf(source: IndexedSource): UnpublishedReviewCycleMeta | undefined {
+  return decodeCycleMeta(source, "unpublished");
 }
 
 /** Every completed-but-unpublished cycle with a validated authoritative marker. */
@@ -592,26 +583,13 @@ export function buildReviewSource(result: WaveResult | undefined, updatedAt: str
   const report = result?.taskResults?.[0]?.reviewReport;
   if (!report) return undefined;
   const sourceId = "report:result.json";
-  const records: RawEvidenceRecord[] = [];
-  const digests = new Map<string, string>();
   const unavailable: SubtaskEvidenceUnavailable[] = [];
-  let omitted = 0;
-  const retain = (recordKey: string, kind: "review" | "lifecycle", content: string): void => {
-    const bounded = capped(content);
-    const bytes = Buffer.byteLength(bounded.content, "utf8");
-    if (budget.exhausted || budget.remainingBytes < bytes) {
-      budget.exhausted = true;
-      omitted += 1;
-      return;
-    }
-    budget.remainingBytes -= bytes;
-    records.push({ recordKey, kind, provenance: "reviewer_verdict", ...bounded });
-    digests.set(recordKey, sha256HexOf(content));
-  };
+  const retention = reviewRetention(budget);
+  const { records, digests } = retention;
   const latestCycle = report.history.at(-1);
   for (const reviewer of (latestCycle?.reviewers ?? report.reviewers)) {
     const recordKey = `cycle:${latestCycle?.reviewSequence ?? report.latestReviewSequence}:${reviewer.reviewerId}`;
-    retain(recordKey, "review", compactJson({
+    retention.retain(recordKey, "review", compactJson({
       verdict: reviewer.verdict,
       summary: reviewer.summary,
       ...(reviewer.guidance ? { guidance: reviewer.guidance } : {}),
@@ -619,10 +597,10 @@ export function buildReviewSource(result: WaveResult | undefined, updatedAt: str
     }));
   }
   if (report.history.length > 1) {
-    retain("cycles", "lifecycle", `review history: ${report.history.map((cycle) => `cycle ${cycle.reviewSequence} ${cycle.aggregate}`).join("; ")}`);
+    retention.retain("cycles", "lifecycle", `review history: ${report.history.map((cycle) => `cycle ${cycle.reviewSequence} ${cycle.aggregate}`).join("; ")}`);
   }
   if (records.length === 0) return undefined;
-  for (const item of omittedNote(sourceId, omitted)) unavailable.push(item);
+  for (const item of omittedNote(sourceId, retention.omitted)) unavailable.push(item);
   return finalizeSource({
     sourceId,
     adapter: "record",

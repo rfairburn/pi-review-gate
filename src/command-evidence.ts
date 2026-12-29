@@ -19,6 +19,12 @@ export function omittedCommandStream(raw: string, stream: string): string {
 
 const UNSUPPORTED_CONTROLS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
 
+/** C0/C1 controls and DEL, except tab, line feed and carriage return.
+ * Use search, not test: a global regex keeps its position between tests. */
+export function hasUnsupportedControls(text: string): boolean {
+  return text.search(UNSUPPORTED_CONTROLS) !== -1;
+}
+
 /** Pi and worker recorders accepted mixed streams before formatting removal.
  * Drop individual residual controls there, not the surrounding diagnostics. */
 export function readableCommandText(raw: string, stream: string): string {
@@ -33,7 +39,7 @@ export function commandEvidenceText(raw: string, stream: string, onOmit: () => v
   const plain = stripCommandFormatting(raw);
   // A nonempty text block must stay selected. An empty replacement could
   // make the renderer fall back to unrelated structured result fields.
-  if ((plain || !raw) && plain.search(UNSUPPORTED_CONTROLS) === -1) return plain;
+  if ((plain || !raw) && !hasUnsupportedControls(plain)) return plain;
   onOmit();
   return omittedCommandStream(raw, stream);
 }

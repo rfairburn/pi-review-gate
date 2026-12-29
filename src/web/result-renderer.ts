@@ -54,33 +54,23 @@ interface ResponseRecord {
 type AcquisitionToolName = "WebFetch" | "BrowserExtract";
 
 interface AcquisitionRequestView {
-  original?: ResponseRecord;
-  retained?: ResponseRecord;
   requestedUrl?: string;
   effectiveUrl?: string;
   index?: number;
   indexSource?: "original" | "retained" | "response";
   maxChars?: number;
-  maxCharsSource?: "original" | "retained";
   refresh?: boolean;
-  refreshSource?: "original" | "retained";
   find?: string;
-  findSource?: "original" | "retained" | "response";
   columns?: string[];
   columnsSource?: "original" | "retained" | "response";
-  projectedColumns?: string[];
   provided?: ResponseRecord;
 }
 
 interface SearchRequestView {
-  original?: ResponseRecord;
-  retained?: ResponseRecord;
   query?: string;
-  querySource?: "original" | "retained" | "response";
   domain?: string;
   excludeDomains?: string[];
   maxResults?: number;
-  maxResultsSource?: "original" | "retained";
   region?: string;
   freshness?: string;
   executedQuery?: string;
@@ -734,19 +724,16 @@ function acquisitionRequest(value: unknown, context: unknown, response: Response
   const originalMaxChars = original && typeof original.maxChars === "number" ? original.maxChars : undefined;
   const retainedMaxChars = boundedInteger(retained?.maxChars);
   const maxChars = originalMaxChars ?? retainedMaxChars;
-  const maxCharsSource = originalMaxChars !== undefined ? "original" : retainedMaxChars !== undefined ? "retained" : undefined;
 
   const originalRefresh = original && typeof original.refresh === "boolean" ? original.refresh : undefined;
   const retainedRefresh = typeof retained?.refresh === "boolean" ? retained.refresh : undefined;
   const refresh = originalRefresh ?? retainedRefresh;
-  const refreshSource = originalRefresh !== undefined ? "original" : retainedRefresh !== undefined ? "retained" : undefined;
 
   const originalFind = original && typeof original.find === "string" ? visibleTerminalText(original.find) : undefined;
   const retainedFind = retainedString(retained, "find");
   const responseFindRecord = response?.find;
   const responseFind = isRecord(responseFindRecord) ? displayString(responseFindRecord.query) : undefined;
   const find = originalFind ?? retainedFind ?? responseFind;
-  const findSource = originalFind !== undefined ? "original" : retainedFind !== undefined ? "retained" : responseFind !== undefined ? "response" : undefined;
 
   const originalColumns = originalStringArray(original?.columns);
   const retainedColumns = stringArray(retained?.columns);
@@ -755,21 +742,15 @@ function acquisitionRequest(value: unknown, context: unknown, response: Response
   const columnsSource = originalColumns !== undefined ? "original" : retainedColumns.length > 0 ? "retained" : responseColumns.length > 0 ? "response" : undefined;
 
   return {
-    original,
-    retained,
     requestedUrl,
     effectiveUrl,
     index,
     indexSource,
     maxChars,
-    maxCharsSource,
     refresh,
-    refreshSource,
     find,
-    findSource,
     columns,
     columnsSource,
-    projectedColumns: responseColumns.length > 0 ? responseColumns : undefined,
     provided,
   };
 }
@@ -782,7 +763,6 @@ function searchRequest(value: unknown, context: unknown, response: ResponseRecor
   const retainedQuery = retainedString(retained, "query");
   const responseQuery = displayString(response?.query);
   const query = originalQuery ?? retainedQuery ?? responseQuery;
-  const querySource = originalQuery !== undefined ? "original" : retainedQuery !== undefined ? "retained" : responseQuery !== undefined ? "response" : undefined;
 
   const originalDomain = original && typeof original.domain === "string" ? visibleTerminalText(original.domain) : undefined;
   const retainedDomain = retainedString(retained, "domain");
@@ -796,7 +776,6 @@ function searchRequest(value: unknown, context: unknown, response: ResponseRecor
   const originalMax = original && typeof original.maxResults === "number" ? original.maxResults : undefined;
   const retainedMax = boundedInteger(retained?.maxResults);
   const maxResults = originalMax ?? retainedMax;
-  const maxResultsSource = originalMax !== undefined ? "original" : retainedMax !== undefined ? "retained" : undefined;
 
   const region = original && typeof original.region === "string"
     ? visibleTerminalText(original.region)
@@ -811,14 +790,10 @@ function searchRequest(value: unknown, context: unknown, response: ResponseRecor
     || undefined;
 
   return {
-    original,
-    retained,
     query,
-    querySource,
     domain,
     excludeDomains,
     maxResults,
-    maxResultsSource,
     region,
     freshness,
     executedQuery,

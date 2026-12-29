@@ -48,6 +48,7 @@ import {
 } from "../src/settings/command";
 import type { PersistedSaveBackend } from "../src/settings/persisted-save";
 import type { SettingsDraftStatus, UiContext } from "../src/settings/ui";
+import { createSettingsScriptedSelect } from "./helpers/settings-scripted-select";
 
 // ---------------------------------------------------------------------------
 // The host's one registration slot (what the session-host sidebar implements)
@@ -119,17 +120,16 @@ interface ScriptedRun {
 function scripted(steps: Array<string | undefined>, probe: DraftProbe | undefined, texts: Array<string | undefined> = []): ScriptedRun {
   const shown: Shown[] = [];
   const notices: ScriptedRun["notices"] = [];
-  let index = 0;
-  const ui: UiContext = {
-    select: async (title, options) => {
+  const selection = createSettingsScriptedSelect({
+    steps,
+    onShow: (title, options) => {
       shown.push({ title, options: [...options], dirty: probe?.dirty() ?? false });
-      assert.ok(index < steps.length, `unexpected extra selection (${title}): ${options.join(" | ")}`);
-      const step = steps[index++];
-      if (step === undefined) return undefined;
-      const match = options.find((option) => option === step) ?? options.find((option) => option.startsWith(step));
-      assert.ok(match !== undefined, `missing selection ${JSON.stringify(step)}: ${options.join(" | ")}`);
-      return match;
     },
+    unexpectedSelectionMessage: (title, options) => `unexpected extra selection (${title}): ${options.join(" | ")}`,
+    missingSelectionMessage: (step, options) => `missing selection ${JSON.stringify(step)}: ${options.join(" | ")}`,
+  });
+  const ui: UiContext = {
+    select: selection.select,
     editText: async (request) => {
       assert.ok(texts.length > 0, `unexpected text field: ${request.title}`);
       return texts.shift();
@@ -139,7 +139,7 @@ function scripted(steps: Array<string | undefined>, probe: DraftProbe | undefine
   // A host that watches the draft supplies its one registration slot on the
   // SAME per-UI context the transaction runs on (issue #723).
   if (probe !== undefined) ui.settingsDraftStatus = probe.port;
-  return { ui, shown, notices, remaining: () => steps.length - index };
+  return { ui, shown, notices, remaining: selection.remaining };
 }
 
 /** Every show whose title starts with `prefix`, in order. */

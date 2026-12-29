@@ -52,6 +52,10 @@ import {
 import type { SettingTextEditRequest } from "../src/settings/text-input";
 import { stagedToolProtectionSettings } from "../src/settings/tool-protection";
 import type { UiContext } from "../src/settings/ui";
+import {
+  createSettingsScriptedSelect,
+  type SettingsScriptedSelectStep,
+} from "./helpers/settings-scripted-select";
 
 /** A genuine minimal PNG (content sniffing only needs the signature). */
 const PNG_BYTES = Buffer.concat([
@@ -373,7 +377,7 @@ test("commit keeps the existing rollback and external-worker conflict policy", a
 // The persisted-only Save backend seam
 // ---------------------------------------------------------------------------
 
-type Step = string | undefined | { ctrlS: true };
+type Step = SettingsScriptedSelectStep;
 
 interface ScriptedUi {
   ui: UiContext;
@@ -385,21 +389,12 @@ interface ScriptedUi {
 function scriptedUi(steps: Step[], edits: Array<{ value: string | undefined; inserts?: string[] }> = []): ScriptedUi {
   const notices: Array<{ message: string; kind: string }> = [];
   const textRequests: SettingTextEditRequest[] = [];
-  let index = 0;
+  const selection = createSettingsScriptedSelect({
+    steps,
+    getSaveControl: () => ui.saveControl,
+  });
   const ui: UiContext = {
-    select: async (_title, options) => {
-      assert.ok(index < steps.length, `unexpected extra selection: ${options.join(" | ")}`);
-      const step = steps[index++];
-      if (step === undefined) return undefined;
-      if (typeof step === "object") {
-        assert.ok(ui.saveControl, "the settings transaction attaches a save control");
-        ui.saveControl.saveRequested = true;
-        return undefined;
-      }
-      const match = options.find((option) => option === step) ?? options.find((option) => option.startsWith(step));
-      assert.ok(match !== undefined, `missing selection ${step}: ${options.join(" | ")}`);
-      return match;
-    },
+    select: selection.select,
     editText: async (request) => {
       textRequests.push(request);
       const edit = edits.shift();

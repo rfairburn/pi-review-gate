@@ -50,6 +50,7 @@ import type { PersistedSaveBackend, StagedPersistedSave } from "../src/settings/
 import type { SettingTextEditRequest } from "../src/settings/text-input";
 import type { UiContext } from "../src/settings/ui";
 import { createTuiSettingsContext, KEY_ENTER, KEY_ESCAPE } from "./menu-tui-fakes";
+import { createSettingsScriptedSelect } from "./helpers/settings-scripted-select";
 
 /** The raw terminal Ctrl+S encoding. */
 const CTRL_S = "\x13";
@@ -81,17 +82,13 @@ function scripted(steps: Array<string | undefined>, texts: TextStep[] = []): Scr
   const shown: ScriptedRun["shown"] = [];
   const notices: ScriptedRun["notices"] = [];
   const textRequests: SettingTextEditRequest[] = [];
-  let index = 0;
+  const selection = createSettingsScriptedSelect({
+    steps,
+    onShow: (title, options) => { shown.push({ title, options: [...options] }); },
+    unexpectedSelectionMessage: (title, options) => `unexpected extra selection (${title}): ${options.join(" | ")}`,
+  });
   const ui: UiContext = {
-    select: async (title, options) => {
-      shown.push({ title, options: [...options] });
-      assert.ok(index < steps.length, `unexpected extra selection (${title}): ${options.join(" | ")}`);
-      const step = steps[index++];
-      if (step === undefined) return undefined;
-      const match = options.find((option) => option === step) ?? options.find((option) => option.startsWith(step));
-      assert.ok(match !== undefined, `missing selection ${step}: ${options.join(" | ")}`);
-      return match;
-    },
+    select: selection.select,
     editText: async (request) => {
       textRequests.push(request);
       const next = texts.shift();
@@ -102,7 +99,7 @@ function scripted(steps: Array<string | undefined>, texts: TextStep[] = []): Scr
     },
     notify: (message, type) => { notices.push({ message, type }); },
   };
-  return { ui, shown, notices, textRequests, remaining: () => steps.length - index };
+  return { ui, shown, notices, textRequests, remaining: selection.remaining };
 }
 
 interface Fixture {

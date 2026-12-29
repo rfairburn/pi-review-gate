@@ -489,6 +489,32 @@ function sequencePath(sequence: number): string {
   return String(sequence).padStart(4, "0");
 }
 
+interface ArtifactIndexRow {
+  kind: string;
+  path: string;
+  artifactPath: string;
+  omitted?: string;
+}
+
+/** The rows of one `artifacts/index.json` and the content writes they refer to. */
+class ArtifactIndex {
+  readonly rows: ArtifactIndexRow[] = [];
+  readonly writes: Array<Promise<void>> = [];
+
+  constructor(private readonly dir: string, private readonly store: BundleContentStore) {}
+
+  /** Takes the owner, not its path, so the path is read only after the content is stored. */
+  addStored(kind: string, owner: { path: string }, content: string | Uint8Array): void {
+    const { path: artifactPath, written } = this.store.put(content, this.dir);
+    this.writes.push(written);
+    this.rows.push({ kind, path: owner.path, artifactPath });
+  }
+
+  addOmitted(kind: string, path: string, omitted: string): void {
+    this.rows.push({ kind, path, artifactPath: "", omitted });
+  }
+}
+
 async function writeReviewArtifacts(
   dir: string,
   submittedChanges: ChangedFile[],
@@ -497,65 +523,41 @@ async function writeReviewArtifacts(
   store: BundleContentStore,
   work: BundleInitialization,
 ): Promise<void> {
-  const writes: Array<Promise<void>> = [];
-  const artifactIndex: Array<{ kind: string; path: string; artifactPath: string; omitted?: string }> = [];
+  const index = new ArtifactIndex(dir, store);
 
   for (const change of submittedChanges) {
-    writes.push(...writeChangeContent(dir, "submitted", change, artifactIndex, store));
+    writeChangeContent("submitted", change, index);
   }
   for (const change of sideEffectChanges) {
-    writes.push(...writeChangeContent(dir, "side-effect", change, artifactIndex, store));
+    writeChangeContent("side-effect", change, index);
   }
   for (const candidate of evidence?.candidates ?? []) {
+    // A missing after snapshot gets no row; a missing or empty baseline is listed as omitted.
     if (candidate.afterSnapshot?.content !== undefined) {
-      const { path: artifactPath, written } = store.put(candidate.afterSnapshot.content, dir);
-      writes.push(written);
-      artifactIndex.push({ kind: "evidence-after", path: candidate.path, artifactPath });
+      index.addStored("evidence-after", candidate, candidate.afterSnapshot.content);
     }
     const snapshot = candidate.baselineSnapshot;
     if (!snapshot?.content) {
-      artifactIndex.push({
-        kind: "evidence-baseline",
-        path: candidate.path,
-        artifactPath: "",
-        omitted: snapshot?.omittedReason ?? candidate.baseline,
-      });
-      continue;
+      index.addOmitted("evidence-baseline", candidate.path, snapshot?.omittedReason ?? candidate.baseline);
+    } else {
+      index.addStored("evidence-baseline", candidate, snapshot.content);
     }
-    const { path: artifactPath, written } = store.put(snapshot.content, dir);
-    writes.push(written);
-    artifactIndex.push({ kind: "evidence-baseline", path: candidate.path, artifactPath });
   }
 
-  writes.push(work.run(async () => {
+  index.writes.push(work.run(async () => {
     await work.mkdir(join(dir, "artifacts"), { recursive: true });
-    await work.writeFile(join(dir, "artifacts", "index.json"), JSON.stringify(artifactIndex, null, 2), "utf8");
+    await work.writeFile(join(dir, "artifacts", "index.json"), JSON.stringify(index.rows, null, 2), "utf8");
   }));
-  await Promise.all(writes);
+  await Promise.all(index.writes);
 }
 
-function writeChangeContent(
-  dir: string,
-  kind: "submitted" | "side-effect",
-  change: ChangedFile,
-  artifactIndex: Array<{ kind: string; path: string; artifactPath: string; omitted?: string }>,
-  store: BundleContentStore,
-): Array<Promise<void>> {
-  const writes: Array<Promise<void>> = [];
+function writeChangeContent(kind: "submitted" | "side-effect", change: ChangedFile, index: ArtifactIndex): void {
   for (const side of ["before", "after"] as const) {
     const content = side === "before" ? change.oldContent : change.newContent;
     if (content === undefined) {
-      artifactIndex.push({
-        kind: `${kind}-${side}`,
-        path: change.path,
-        artifactPath: "",
-        omitted: change.diffOmittedReason ?? "content_unavailable",
-      });
-      continue;
+      index.addOmitted(`${kind}-${side}`, change.path, change.diffOmittedReason ?? "content_unavailable");
+    } else {
+      index.addStored(`${kind}-${side}`, change, content);
     }
-    const { path: artifactPath, written } = store.put(content, dir);
-    writes.push(written);
-    artifactIndex.push({ kind: `${kind}-${side}`, path: change.path, artifactPath });
   }
-  return writes;
 }

@@ -25,6 +25,10 @@ import Module from "node:module";
 import { normalizeConfig, type OperatingMode, type ReviewGateConfig } from "../src/config";
 import type { UiContext } from "../src/settings/ui";
 import type { SettingTextEditRequest } from "../src/settings/text-input";
+import {
+  createSettingsScriptedSelect,
+  type SettingsScriptedSelectStep,
+} from "./helpers/settings-scripted-select";
 
 // Spies installed before the command module loads: every live-effect seam the
 // disk-only transaction must never reach, plus the validation and image
@@ -105,7 +109,7 @@ const { getPendingSessionDelta } = require("../src/settings/session-delta") as t
 const { editSettingText } = require("../src/settings/text-input") as typeof import("../src/settings/text-input");
 
 /** One scripted selection: an exact option, an option prefix, Escape (undefined), or Ctrl+S. */
-type Step = string | undefined | { ctrlS: true };
+type Step = SettingsScriptedSelectStep;
 
 interface ScriptedUi {
   ui: UiContext;
@@ -124,22 +128,13 @@ function scriptedUi(steps: Step[]): ScriptedUi {
   const shown: string[][] = [];
   const texts: string[] = [];
   const textRequests: SettingTextEditRequest[] = [];
-  let index = 0;
+  const selection = createSettingsScriptedSelect({
+    steps,
+    onShow: (_title, options) => { shown.push(options); },
+    getSaveControl: () => ui.saveControl,
+  });
   const ui: UiContext = {
-    select: async (_title, options) => {
-      shown.push(options);
-      assert.ok(index < steps.length, `unexpected extra selection: ${options.join(" | ")}`);
-      const step = steps[index++];
-      if (step === undefined) return undefined;
-      if (typeof step === "object") {
-        assert.ok(ui.saveControl, "the settings transaction attaches a save control");
-        ui.saveControl.saveRequested = true;
-        return undefined;
-      }
-      const match = options.find((option) => option === step) ?? options.find((option) => option.startsWith(step));
-      assert.ok(match !== undefined, `missing selection ${step}: ${options.join(" | ")}`);
-      return match;
-    },
+    select: selection.select,
     editText: async (request) => {
       textRequests.push(request);
       assert.ok(texts.length, "unexpected text field");
@@ -148,7 +143,7 @@ function scriptedUi(steps: Step[]): ScriptedUi {
     confirm: async () => false,
     notify: (message, kind) => { notices.push({ message, kind: kind ?? "info" }); },
   };
-  return { ui, notices, shown, texts, textRequests, remaining: () => steps.length - index };
+  return { ui, notices, shown, texts, textRequests, remaining: selection.remaining };
 }
 
 function assertNoErrors(notices: ScriptedUi["notices"]): void {

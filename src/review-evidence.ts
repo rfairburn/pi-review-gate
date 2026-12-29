@@ -201,6 +201,21 @@ export function markBlockedPrimaryOperation(state: EvidenceState, sequence: numb
   primaryBoundaryState(state).blockedCalls.add(sequence);
 }
 
+/** Pair a Primary tool-call hook with its tool-result hook. */
+function primaryOperationKey(input: { toolName: string; toolCallId?: string; exchangeSequence?: number }): string {
+  // Hosts provide a tool-call id. A legacy/synthetic host without one falls back
+  // to the tool name; sequential calls still pair correctly, while real parallel
+  // calls always carry the host id.
+  return input.toolCallId ?? `exchange:${input.exchangeSequence ?? "?"}:tool:${input.toolName}`;
+}
+
+/** Content-free state of one candidate path; a capture failure is unknown (undefined). */
+function primaryPathSnapshot(input: { cwd: string; config: ReviewGateConfig }, identity: string): Promise<FileSnapshot | undefined> {
+  return createPathSnapshot(input.cwd, identity, {
+    maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
+  }).then(withoutSnapshotContent).catch(() => undefined);
+}
+
 /** Capture the pre-operation candidate states at the Primary tool-call boundary.
  * Delivery is in-process before execution, but capture failures remain unknown
  * rather than affirmative evidence. */
@@ -209,10 +224,7 @@ export async function capturePrimaryOperationBoundary(input: {
   toolInput?: Record<string, unknown>; config: ReviewGateConfig; callSequence?: number;
 }): Promise<void> {
   const boundaries = primaryBoundaryState(input.state);
-  // Hosts provide a tool-call id. A legacy/synthetic host without one falls back
-  // to the tool name; sequential calls still pair correctly, while real parallel
-  // calls always carry the host id.
-  const key = input.toolCallId ?? `exchange:${input.exchangeSequence ?? "?"}:tool:${input.toolName}`;
+  const key = primaryOperationKey(input);
   const identities = new Set<string>();
   const candidates = extractCandidatePaths(input.toolName, input.toolInput);
   // An unchanged named output cannot establish the outcome of a different
@@ -225,9 +237,7 @@ export async function capturePrimaryOperationBoundary(input: {
   if (identities.size === 0) return;
   const snapshots = new Map<string, FileSnapshot | undefined>();
   for (const identity of identities) {
-    snapshots.set(identity, await createPathSnapshot(input.cwd, identity, {
-      maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
-    }).then(withoutSnapshotContent).catch(() => undefined));
+    snapshots.set(identity, await primaryPathSnapshot(input, identity));
   }
   boundaries.prestates.set(key, { callSequence: input.callSequence, snapshots });
 }
@@ -238,15 +248,13 @@ export async function settlePrimaryOperationBoundary(input: {
   config: ReviewGateConfig;
 }): Promise<void> {
   const boundaries = primaryBoundaryState(input.state);
-  const key = input.toolCallId ?? `exchange:${input.exchangeSequence ?? "?"}:tool:${input.toolName}`;
+  const key = primaryOperationKey(input);
   const pre = boundaries.prestates.get(key);
   if (!pre) return;
   boundaries.prestates.delete(key);
   for (const [identity, before] of pre.snapshots) {
     if (!before || (before.exists && before.sha256 === null)) return;
-    const after = await createPathSnapshot(input.cwd, identity, {
-      maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
-    }).then(withoutSnapshotContent).catch(() => undefined);
+    const after = await primaryPathSnapshot(input, identity);
     if (!after || (after.exists && after.sha256 === null) || compareFileSnapshots(before, after)) return;
   }
   if (pre.callSequence !== undefined) boundaries.unchangedCalls.add(pre.callSequence);

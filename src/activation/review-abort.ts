@@ -1,7 +1,7 @@
 import { isEscapeTerminalInput, onTerminalInput, sendNotice } from "../pi";
 import { routeForegroundEscape } from "../foreground-escape";
 import type { ReviewResult } from "../schema";
-import type { ActiveReviewCancellation, ReviewCancelReason, ReviewCancellationCoordinator } from "../review-cancellation";
+import { createCancellationNoticeLatches, type ActiveReviewCancellation, type ReviewCancelReason, type ReviewCancellationCoordinator } from "../review-cancellation";
 import { automaticReviewFailureNotice } from "../review-failure";
 import { type ReviewGateState } from "../state";
 
@@ -32,8 +32,6 @@ export function createReviewAbortController(input: {
 }): ReviewAbortHandle {
   const controller = new AbortController();
   let abortReason: ReviewAbortReason | undefined;
-  let cancellationNotice: Promise<void> | undefined;
-  let cancellationAcknowledgement: Promise<void> | undefined;
   let cleanedUp = false;
 
   const abortReview = (reason: ReviewAbortReason) => {
@@ -46,32 +44,24 @@ export function createReviewAbortController(input: {
       abortReason = reason;
     }
   };
-  const acknowledgeCancellation = () => {
-    if (!input.isSessionActive()) {
-      return Promise.resolve();
-    }
-    if (!cancellationAcknowledgement) {
-      cancellationAcknowledgement = sendNotice(
-        input.noticeTarget,
-        `review gate: cancelling ${input.describe()}; waiting for reviewer processes to stop`,
-      ).catch(() => undefined);
-    }
-    return cancellationAcknowledgement;
-  };
+  const cancellationNotices = createCancellationNoticeLatches({
+    isSessionActive: () => input.isSessionActive(),
+    settled: input.settled,
+    acknowledge: () => sendNotice(
+      input.noticeTarget,
+      `review gate: cancelling ${input.describe()}; waiting for reviewer processes to stop`,
+    ),
+    complete: () => sendNotice(
+      input.noticeTarget,
+      automaticReviewFailureNotice({ kind: "cancelled", result: input.getResult?.() }),
+    ),
+  });
+  const acknowledgeCancellation = cancellationNotices.acknowledgeCancellation;
   const notifyCancellation = () => {
     if (abortReason !== "escape" && abortReason !== "manual") {
       return Promise.resolve();
     }
-    if (!input.isSessionActive()) {
-      return Promise.resolve();
-    }
-    if (!cancellationNotice) {
-      cancellationNotice = input.settled.then(async () => {
-        if (!input.isSessionActive()) return;
-        await sendNotice(input.noticeTarget, automaticReviewFailureNotice({ kind: "cancelled", result: input.getResult?.() }));
-      }).catch(() => undefined);
-    }
-    return cancellationNotice;
+    return cancellationNotices.notifyCancellation();
   };
   const abortFromParent = () => abortReview("parent");
 

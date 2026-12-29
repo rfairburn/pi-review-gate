@@ -42,6 +42,39 @@ export interface ActiveReviewCancellation {
   notifyCancellation: () => Promise<void>;
 }
 
+/** Share only the once-only promise latches; callers retain notice policy and delivery. */
+export function createCancellationNoticeLatches(input: {
+  isSessionActive: () => boolean;
+  settled: Promise<void>;
+  acknowledge: () => Promise<void>;
+  complete: () => Promise<void>;
+}): Pick<ActiveReviewCancellation, "acknowledgeCancellation" | "notifyCancellation"> {
+  let cancellationNotice: Promise<void> | undefined;
+  let cancellationAcknowledgement: Promise<void> | undefined;
+  const acknowledgeCancellation = () => {
+    if (!input.isSessionActive()) {
+      return Promise.resolve();
+    }
+    if (!cancellationAcknowledgement) {
+      cancellationAcknowledgement = input.acknowledge().catch(() => undefined);
+    }
+    return cancellationAcknowledgement;
+  };
+  const notifyCancellation = () => {
+    if (!input.isSessionActive()) {
+      return Promise.resolve();
+    }
+    if (!cancellationNotice) {
+      cancellationNotice = input.settled.then(async () => {
+        if (!input.isSessionActive()) return;
+        await input.complete();
+      }).catch(() => undefined);
+    }
+    return cancellationNotice;
+  };
+  return { acknowledgeCancellation, notifyCancellation };
+}
+
 export interface ReviewCancellationCoordinator {
   register(handle: ActiveReviewCancellation): () => void;
   /** The most recently registered still-active review, if any. */

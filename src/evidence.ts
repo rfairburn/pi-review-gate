@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, resolve, sep } from "node:path";
 import { types } from "node:util";
-import { commandEvidenceText, readableCommandText } from "./command-evidence";
+import { commandEvidenceText, hasUnsupportedControls, readableCommandText } from "./command-evidence";
 import { discardOutput, shellWrites } from "./review-invocation";
 import {
   compareFileSnapshots,
@@ -1413,7 +1413,7 @@ function limitNativeEvidenceText(text: string, limit: number, budget: NativeEvid
 
 function isNativeEvidenceText(text: string): boolean {
   // Exclude control-bearing non-plain data, not ordinary multiline output.
-  return !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text);
+  return !hasUnsupportedControls(text);
 }
 
 function isNativeJsonRecord(value: unknown): value is Record<string, unknown> {

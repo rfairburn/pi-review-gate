@@ -1359,6 +1359,36 @@ async function runLifecycle(
   // candidate, claim those instructions and resume the same executor session.
   let candidate = initialResult.candidate!;
   let nextExecutorTurn = (initialResult.lastExecutorTurn ?? 1) + 1;
+  // Resume the session under the current assignment. Deliberately not async:
+  // callers await the evidence turn's own promise, with no extra hop before
+  // their steering flush.
+  const resumeExecutorTurn = (priorResult: WaveWorkerResult, feedback: string): Promise<WaveWorkerResult> =>
+    runEvidenceTurn(() => resumeWaveWorker({
+      taskId,
+      task,
+      capture,
+      worktree,
+      artifactDir,
+      config,
+      evidence: window.evidence,
+      sourceRoot: input.sourceRoot,
+      sourceRootAliases: input.sourceRootAliases,
+      priorResult,
+      feedback,
+      turn: nextExecutorTurn,
+      signal,
+      onUpdate: input.onUpdate,
+      onLiveControl: publishLiveControl,
+      executorAssignment: effectiveAssignment,
+      acquireFailover: input.acquireFailover,
+      admittedPiCommand: input.admittedPiCommand,
+    }));
+  // Follow the executor that served the settled turn. Callers advance only
+  // after the steering flush succeeds.
+  const advanceExecutorTurn = (settled: WaveWorkerResult): void => {
+    effectiveAssignment = settled.effectiveAssignment ?? effectiveAssignment;
+    nextExecutorTurn = (settled.lastExecutorTurn ?? nextExecutorTurn) + 1;
+  };
   for (;;) {
     let deferred: Array<{ instruction: string; instructionId: string }>;
     try {
@@ -1395,26 +1425,7 @@ async function runLifecycle(
     ].join("\n");
     let steeredResult: WaveWorkerResult;
     try {
-      steeredResult = await runEvidenceTurn(() => resumeWaveWorker({
-        taskId,
-        task,
-        capture,
-        worktree,
-        artifactDir,
-        config,
-        evidence: window.evidence,
-        sourceRoot: input.sourceRoot,
-        sourceRootAliases: input.sourceRootAliases,
-        priorResult: initialResult,
-        feedback,
-        turn: nextExecutorTurn,
-        signal,
-        onUpdate: input.onUpdate,
-        onLiveControl: publishLiveControl,
-        executorAssignment: effectiveAssignment,
-        acquireFailover: input.acquireFailover,
-        admittedPiCommand: input.admittedPiCommand,
-      }));
+      steeredResult = await resumeExecutorTurn(initialResult, feedback);
       await steeringEvidence.flush();
     } catch (error) {
       const result: WaveWorkerLifecycleResult = {
@@ -1431,8 +1442,7 @@ async function runLifecycle(
       await writeResult(resolvedArtifactDir, result);
       return result;
     }
-    effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
-    nextExecutorTurn = (steeredResult.lastExecutorTurn ?? nextExecutorTurn) + 1;
+    advanceExecutorTurn(steeredResult);
     // #754: `requiresReview` is a canonical-evidence fact in either evidence
     // method — a positive write observation (a known write even with
     // unchanged content, or an outside-root write) or an explicit safety
@@ -1794,26 +1804,7 @@ async function runLifecycle(
       ].join("\n");
       let steeredResult: WaveWorkerResult;
       try {
-        steeredResult = await runEvidenceTurn(() => resumeWaveWorker({
-          taskId,
-          task,
-          capture,
-          worktree,
-          artifactDir,
-          config,
-          evidence: window.evidence,
-          sourceRoot: input.sourceRoot,
-          sourceRootAliases: input.sourceRootAliases,
-          priorResult: currentResult,
-          feedback,
-          turn: nextExecutorTurn,
-          signal,
-          onUpdate: input.onUpdate,
-          onLiveControl: publishLiveControl,
-          executorAssignment: effectiveAssignment,
-          acquireFailover: input.acquireFailover,
-          admittedPiCommand: input.admittedPiCommand,
-        }));
+        steeredResult = await resumeExecutorTurn(currentResult, feedback);
         await steeringEvidence.flush();
       } catch (error) {
         const result: WaveWorkerLifecycleResult = {
@@ -1830,8 +1821,7 @@ async function runLifecycle(
         await writeResult(resolvedArtifactDir, result);
         return result;
       }
-      effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
-      nextExecutorTurn = (steeredResult.lastExecutorTurn ?? nextExecutorTurn) + 1;
+      advanceExecutorTurn(steeredResult);
       // #754: same canonical-evidence rule as the deferred-steering gate —
       // positive write observations (including outside-only writes) reach a
       // reviewer even when the steered turn leaves no in-tree delta in either
@@ -2066,26 +2056,7 @@ async function runLifecycle(
 
       let correctionResult: WaveWorkerResult;
       try {
-        correctionResult = await runEvidenceTurn(() => resumeWaveWorker({
-          taskId,
-          task,
-          capture,
-          worktree,
-          artifactDir,
-          config,
-          evidence: window.evidence,
-          sourceRoot: input.sourceRoot,
-          sourceRootAliases: input.sourceRootAliases,
-          priorResult: currentResult,
-          feedback,
-          turn: nextExecutorTurn,
-          signal,
-          onUpdate: input.onUpdate,
-          onLiveControl: publishLiveControl,
-          executorAssignment: effectiveAssignment,
-          acquireFailover: input.acquireFailover,
-          admittedPiCommand: input.admittedPiCommand,
-        }));
+        correctionResult = await resumeExecutorTurn(currentResult, feedback);
         await steeringEvidence.flush();
       } catch (error) {
         const result: WaveWorkerLifecycleResult = {
@@ -2103,8 +2074,7 @@ async function runLifecycle(
         return result;
       }
 
-      effectiveAssignment = correctionResult.effectiveAssignment ?? effectiveAssignment;
-      nextExecutorTurn = (correctionResult.lastExecutorTurn ?? nextExecutorTurn) + 1;
+      advanceExecutorTurn(correctionResult);
 
       // Handle correction result.
       if (correctionResult.status === "executor_error") {
@@ -2220,26 +2190,7 @@ async function runLifecycle(
 
     let confirmResult: WaveWorkerResult;
     try {
-      confirmResult = await runEvidenceTurn(() => resumeWaveWorker({
-        taskId,
-        task,
-        capture,
-        worktree,
-        artifactDir,
-        config,
-        evidence: window.evidence,
-        sourceRoot: input.sourceRoot,
-        sourceRootAliases: input.sourceRootAliases,
-        priorResult: currentResult,
-        feedback: passFeedback,
-        turn: nextExecutorTurn,
-        signal,
-        onUpdate: input.onUpdate,
-        onLiveControl: publishLiveControl,
-        executorAssignment: effectiveAssignment,
-        acquireFailover: input.acquireFailover,
-        admittedPiCommand: input.admittedPiCommand,
-      }));
+      confirmResult = await resumeExecutorTurn(currentResult, passFeedback);
       await steeringEvidence.flush();
     } catch (error) {
       // Confirmation executor threw — return executor_error without pinning.
@@ -2258,8 +2209,7 @@ async function runLifecycle(
       return result;
     }
 
-    effectiveAssignment = confirmResult.effectiveAssignment ?? effectiveAssignment;
-    nextExecutorTurn = (confirmResult.lastExecutorTurn ?? nextExecutorTurn) + 1;
+    advanceExecutorTurn(confirmResult);
 
     // Handle confirmation result.
     if (confirmResult.status === "cancelled") {

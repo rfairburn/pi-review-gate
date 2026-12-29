@@ -9,6 +9,7 @@ import {
   readSync,
   realpathSync,
   statSync,
+  type BigIntStats,
 } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -160,6 +161,12 @@ export type SavedSessionRefusalReason =
   | "malformed-header"
   | "workspace-unavailable"
   | "known-owned-duplicate";
+
+/** Refusals from the row checks that admission and deletion share. */
+type SavedSessionRowRefusalReason = Exclude<
+  SavedSessionRefusalReason,
+  "workspace-unavailable" | "known-owned-duplicate"
+>;
 
 export type SavedSessionAdmissionResult =
   | { status: "admitted"; admission: SavedSessionAdmission }
@@ -944,25 +951,6 @@ export function searchSavedSessions(
 }
 
 /**
- * Admit one exact catalog row as the deliberate per-child saved-session
- * selection. Fail-closed on every check; the result is an ephemeral branded
- * receipt (or a precise refusal reason), never a mutated user file:
- *
- * - The row must be a member of this exact catalog (no caller-fabricated
- *   rows), and the catalog must still hold the current query revision for its
- *   agent directory within its own freshness domain (default or scoped; a
- *   superseded or aborted completion cannot mint an admission).
- * - The file must still exist at the canonical path as a regular,
- *   non-symlink file inside `<agentDir>/sessions`, with a parseable
- *   first-line header whose id and cwd match the catalog row exactly
- *   (replacement or unknown content refuses; the bounded header read never
- *   copies the transcript).
- * - The recorded workspace must still be an existing directory; otherwise
- *   admission is disabled with a clear reason rather than inventing a cwd.
- * - Caller-supplied owned live sessions (ids/files) refuse known-owned
- *   duplicates; no external process discovery happens.
- */
-/**
  * Shared structural validation for a saved-session path, used by BOTH
  * admission and launch revalidation: the sessions root and the project
  * directory must remain real (non-symlink) directories, and the file must sit
@@ -973,7 +961,7 @@ export function searchSavedSessions(
 export function validateSavedSessionLocation(
   agentDir: string,
   file: string,
-): SavedSessionRefusalReason | undefined {
+): SavedSessionRowRefusalReason | undefined {
   const sessionsRoot = join(agentDir, SAVED_SESSIONS_DIRNAME);
   const relativeFile = relative(sessionsRoot, file);
   if (relativeFile.startsWith("..") || isAbsolute(relativeFile)) return "outside-sessions-root";
@@ -997,28 +985,29 @@ export function validateSavedSessionLocation(
   return undefined;
 }
 
-export function admitSavedSession(
+/**
+ * Recheck one catalog row against the live file for BOTH admission and
+ * deletion. The order is part of the contract: the first failing check names
+ * the refusal, and nothing later is read. The file is inspected once and its
+ * bounded header read once; callers use the returned values.
+ */
+function revalidateSavedSessionRow(
   catalog: SavedSessionCatalog,
   row: SavedSessionRow,
-  options: AdmitSavedSessionOptions = {},
-): SavedSessionAdmissionResult {
-  if (!isSavedSessionCatalog(catalog)) {
+):
+  | { status: "valid"; header: { id: string; cwd: string }; stats: BigIntStats }
+  | { status: "refused"; reason: SavedSessionRowRefusalReason } {
+  if (!isSavedSessionCatalog(catalog) || !catalog.rows.includes(row)) {
     return { status: "refused", reason: "unknown-row" };
   }
-  if (!catalog.rows.includes(row)) {
-    return { status: "refused", reason: "unknown-row" };
-  }
-  const currentRevision = currentCatalogRevision(catalog);
-  if (currentRevision !== catalog.revision) {
+  if (currentCatalogRevision(catalog) !== catalog.revision) {
     return { status: "refused", reason: "stale-catalog" };
   }
 
   // The sessions root and project directory must still be real directories
   // containing the file directly (shared with launch revalidation).
   const structureIssue = validateSavedSessionLocation(catalog.agentDir, row.file);
-  if (structureIssue !== undefined) {
-    return { status: "refused", reason: structureIssue };
-  }
+  if (structureIssue !== undefined) return { status: "refused", reason: structureIssue };
 
   let stats;
   try {
@@ -1031,7 +1020,7 @@ export function admitSavedSession(
 
   // The live file must still be the exact file observed when the row was
   // minted: a replacement with identical header bytes gets a new inode and is
-  // refused here, not admitted on header content alone.
+  // refused here, not accepted on header content alone.
   const observed = rowIdentity.get(row);
   if (observed === undefined) return { status: "refused", reason: "unknown-row" };
   if (stats.dev !== observed.dev || stats.ino !== observed.ino) {
@@ -1043,6 +1032,36 @@ export function admitSavedSession(
   if (header.id !== row.id || header.cwd !== row.cwd) {
     return { status: "refused", reason: "replaced-file" };
   }
+  return { status: "valid", header, stats };
+}
+
+/**
+ * Admit one exact catalog row as the deliberate per-child saved-session
+ * selection. Fail-closed on every check; the result is an ephemeral branded
+ * receipt (or a precise refusal reason), never a mutated user file:
+ *
+ * - The row must be a member of this exact catalog (no caller-fabricated
+ *   rows), and the catalog must still hold the current query revision for its
+ *   agent directory within its own freshness domain (default or scoped; a
+ *   superseded or aborted completion cannot mint an admission).
+ * - The file must still exist at the canonical path as a regular,
+ *   non-symlink file inside `<agentDir>/sessions`, with a parseable
+ *   first-line header whose id and cwd match the catalog row exactly
+ *   (replacement or unknown content refuses; the bounded header read never
+ *   copies the transcript).
+ * - The recorded workspace must still be an existing directory; otherwise
+ *   admission is disabled with a clear reason rather than inventing a cwd.
+ * - Caller-supplied owned live sessions (ids/files) refuse known-owned
+ *   duplicates; no external process discovery happens.
+ */
+export function admitSavedSession(
+  catalog: SavedSessionCatalog,
+  row: SavedSessionRow,
+  options: AdmitSavedSessionOptions = {},
+): SavedSessionAdmissionResult {
+  const revalidated = revalidateSavedSessionRow(catalog, row);
+  if (revalidated.status === "refused") return revalidated;
+  const { header, stats } = revalidated;
 
   // The header cwd must be absolute and still an existing directory; its
   // canonical form is bound to the admission so launch can require the same
@@ -1098,27 +1117,8 @@ export function validateSavedSessionDeletion(
   row: SavedSessionRow,
   options: ValidateSavedSessionDeletionOptions = {},
 ): SavedSessionDeletionRefusalReason | undefined {
-  if (!isSavedSessionCatalog(catalog) || !catalog.rows.includes(row)) return "unknown-row";
-  if (currentCatalogRevision(catalog) !== catalog.revision) return "stale-catalog";
-
-  const structureIssue = validateSavedSessionLocation(catalog.agentDir, row.file);
-  if (structureIssue !== undefined) return structureIssue === "workspace-unavailable" ? "unknown-row" : structureIssue;
-
-  let stats;
-  try {
-    stats = lstatSync(row.file, { bigint: true });
-  } catch {
-    return "missing-file";
-  }
-  if (stats.isSymbolicLink()) return "symlink-file";
-  if (!stats.isFile()) return "not-a-regular-file";
-  const observed = rowIdentity.get(row);
-  if (observed === undefined) return "unknown-row";
-  if (stats.dev !== observed.dev || stats.ino !== observed.ino) return "replaced-file";
-
-  const header = readSavedSessionHeader(row.file);
-  if (header === undefined) return "malformed-header";
-  if (header.id !== row.id || header.cwd !== row.cwd) return "replaced-file";
+  const revalidated = revalidateSavedSessionRow(catalog, row);
+  if (revalidated.status === "refused") return revalidated.reason;
 
   let sawHistoricalId = false;
   let sawCurrentBinding = false;

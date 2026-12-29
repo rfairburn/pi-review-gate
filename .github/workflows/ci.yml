@@ -389,10 +389,11 @@ jobs:
       # host-real Windows artifact their own case names, so each is proven on a
       # real Windows runner rather than only through an injected platform seam.
       # The config-path file runs whole; the application-command file runs only
-      # the drive-qualified case named below, because its separate symlink-parent
-      # case is a native Windows EPERM failure of its own and stays in the Linux
-      # full suite. That filter anchors the exact case title with ^ and $, so a
-      # future title that merely contains this text can never join the step.
+      # the drive-qualified case named below. Its separate symlink-parent case
+      # runs natively in the windows-shell job, in the "Windows
+      # application-command symlink parent anchoring" step. The filter
+      # below anchors the exact case title with ^ and $, so a future title that
+      # merely contains this text can never join this step.
       - name: Windows config discovery native dangling-link fixture
         run: node --test dist-test/tests/config-path.test.js
       - name: Windows drive-qualified application command anchoring

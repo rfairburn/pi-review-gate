@@ -3313,6 +3313,12 @@ jobs:
           --test-name-pattern="^a native no-review exchange publishes only new content and stages nothing for a completed one$"
           --test-name-pattern="^an interrupted or damaged content write is never referenced by a later pass$"
           dist-test/tests/bundle-initialization.test.js
+      - name: Windows empty evidence baseline artifact (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^a captured empty evidence baseline is stored while a missing one stays omitted$"
+          dist-test/tests/bundle.test.js
       - name: InPlace foreground child writes after a pass
         run: >-
           node --test

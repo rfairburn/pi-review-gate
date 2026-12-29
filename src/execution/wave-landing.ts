@@ -652,6 +652,58 @@ function sourceContentMatchesBlob(
   return blobId !== undefined && (current.blobId === blobId || canonical === blobId);
 }
 
+type LandingClassification =
+  | { action: "apply" | "already_applied" }
+  /** `diverged`: a modified path whose source is neither the base nor the result. */
+  | { action: "conflict"; reason: string; diverged?: true };
+
+/**
+ * Classify one observed source state against its base and result tree entries.
+ * `canonical` can prove the base; `resultCanonical` is null when a pending rule
+ * change means the observed conversion cannot prove the result.
+ */
+function classifyLandingPath(
+  base: TreeEntry | null,
+  result: TreeEntry | null,
+  current: SourceState | null,
+  canonical: string | null | undefined,
+  resultCanonical: string | null | undefined,
+): LandingClassification {
+  if (current === null) {
+    if (base === null) return { action: "apply" };
+    if (result === null) return { action: "already_applied" };
+    return { action: "conflict", reason: "File exists in base and result but is absent on source filesystem." };
+  }
+  if (base === null) {
+    // The delta read refuses a record with no object on either side, so an
+    // addition always carries its result identity.
+    return current.mode === result!.mode && sourceContentMatchesBlob(current, result!.blobId, resultCanonical)
+      ? { action: "already_applied" }
+      : { action: "conflict", reason: "Newly created path already exists on source filesystem." };
+  }
+  const matchesBaseContent = sourceContentMatchesBlob(current, base.blobId, canonical);
+  if (result === null) {
+    return current.mode === base.mode && matchesBaseContent
+      ? { action: "apply" }
+      : { action: "conflict", reason: "File is deleted by the wave but locally modified on source." };
+  }
+  // A modification checks the result first: a source that matches both sides is
+  // already applied and must not be rewritten.
+  const matchesResultContent = sourceContentMatchesBlob(current, result.blobId, resultCanonical);
+  if (matchesResultContent && current.mode === result.mode) return { action: "already_applied" };
+  if (matchesBaseContent && current.mode === base.mode) return { action: "apply" };
+  const reasons: string[] = [];
+  if (!matchesBaseContent) reasons.push("content differs from base");
+  if (current.mode !== base.mode) reasons.push("mode differs from base");
+  if (!matchesResultContent) reasons.push("content differs from result");
+  if (current.mode !== result.mode) reasons.push("mode differs from result");
+  return {
+    action: "conflict",
+    diverged: true,
+    reason: `Source state differs from both base and result: ${reasons.join(", ")}.`,
+  };
+}
+
 export function changesGoverningAttrs(path: string, changed: ReadonlySet<string>): boolean {
   if (changed.has(".gitattributes")) return true;
   for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", slash + 1)) {
@@ -941,106 +993,23 @@ export async function planWaveLanding(
     // could change in the same transaction (e.g. eol=crlf becoming -text).
     const resultCanonical = configuredRuleChanges || changesGoverningAttrs(path, pending) ? null : canonical;
 
-    // ── Classify the path ──
-    let action: LandingAction;
-    let conflictReason: string | undefined;
-
-    if (current === null) {
-      // File does not exist on source filesystem.
-      if (baseEntry === null) {
-        // Base: absent, Result: present → new file, source doesn't have it → apply.
-        action = "apply";
-      } else {
-        // Base: present, Result: absent → delete, source doesn't have it → already deleted → already_applied.
-        // Base: present, Result: present → modify, source doesn't have it → already deleted → conflict.
-        if (resultEntry === null) {
-          action = "already_applied";
-        } else {
-          action = "conflict";
-          conflictReason = "File exists in base and result but is absent on source filesystem.";
-        }
-      }
-    } else {
-      // File exists on source filesystem.
-      if (baseEntry === null) {
-        // Base: absent, Result: present → new file.
-        // The delta read refuses a record with no object on either side, so an
-        // addition always carries its result identity.
-        // Source has the file → check if it matches the result.
-        const currentMatchesResult =
-          current.mode === resultEntry!.mode
-          && sourceContentMatchesBlob(current, resultEntry!.blobId, resultCanonical);
-        if (currentMatchesResult) {
-          // Source has the exact result content → already applied.
-          action = "already_applied";
-        } else {
-          // Source has different content → newly created path collision.
-          action = "conflict";
-          conflictReason = "Newly created path already exists on source filesystem.";
-        }
-      } else if (resultEntry === null) {
-        // Base: present, Result: absent → delete.
-        // Source has the file → check if it matches base before deleting.
-        const currentMatchesBase =
-          current.mode === baseEntry!.mode
-          && sourceContentMatchesBlob(current, baseEntry!.blobId, canonical);
-        if (currentMatchesBase) {
-          // Source matches base → safe to delete.
-          action = "apply";
-        } else {
-          // Source differs from base → locally modified file that wave deletes → conflict.
-          action = "conflict";
-          conflictReason = "File is deleted by the wave but locally modified on source.";
-        }
-      } else {
-        // Base: present, Result: present → modify or mode change.
-        // Compare current to base and result.
-        const matchesBaseContent = sourceContentMatchesBlob(current, baseEntry.blobId, canonical);
-        const matchesResultContent = sourceContentMatchesBlob(current, resultEntry.blobId, resultCanonical);
-        const currentMatchesBase = matchesBaseContent && current.mode === baseEntry.mode;
-        const currentMatchesResult = matchesResultContent && current.mode === resultEntry.mode;
-
-        if (currentMatchesResult) {
-          // Current == result → already applied → no-op.
-          action = "already_applied";
-        } else if (currentMatchesBase) {
-          // Current == base → safe to apply.
-          action = "apply";
-        } else {
-          // Current differs from both base and result → conflict.
-          const reasons: string[] = [];
-          if (!matchesBaseContent) {
-            reasons.push("content differs from base");
-          }
-          if (current.mode !== baseEntry.mode) {
-            reasons.push("mode differs from base");
-          }
-          if (!matchesResultContent) {
-            reasons.push("content differs from result");
-          }
-          if (current.mode !== resultEntry.mode) {
-            reasons.push("mode differs from result");
-          }
-          action = "conflict";
-          conflictReason = `Source state differs from both base and result: ${reasons.join(", ")}.`;
-        }
-      }
-    }
+    const classification = classifyLandingPath(baseEntry, resultEntry, current, canonical, resultCanonical);
+    const { action } = classification;
 
     const landingPath: LandingPath = {
       path,
       action,
       base: baseEntry,
       result: resultEntry,
-      conflictReason,
+      conflictReason: classification.action === "conflict" ? classification.reason : undefined,
       ...(action === "apply" ? {
         applySource: current && { blobId: current.blobId, mode: current.mode },
       } : {}),
     };
     paths.push(landingPath);
 
-    if (action === "conflict") {
-      conflicts.push({ path, reason: conflictReason! });
+    if (classification.action === "conflict") {
+      conflicts.push({ path, reason: classification.reason });
     } else if (action === "apply") {
       changedPathsList.push(path);
     }
@@ -1407,71 +1376,17 @@ export async function executeWaveLanding(
 
     // Re-classify.
     if (current) pinnedRawState.set(lp.path, { blobId: current.blobId, mode: current.mode });
-    if (lp.result === null) {
-      // Deletion.
-      if (current === null) {
-        // Already deleted — no-op.
-        revalidatedAlreadyApplied.push(lp);
-        continue;
-      }
-      if (current.mode !== lp.base!.mode
-        || !sourceContentMatchesBlob(current, lp.base!.blobId, canonical)) {
-        return {
-          status: "conflicted",
-          conflicts: [{
-            path: lp.path,
-            reason: "File is deleted by the wave but locally modified on source.",
-          }],
-        };
-      }
-      revalidatedApply.push(lp);
-    } else if (lp.base === null) {
-      // Addition.
-      if (current !== null) {
-        if (current.mode === lp.result.mode
-          && sourceContentMatchesBlob(current, lp.result.blobId, resultCanonical)) {
-          // Already applied.
-          revalidatedAlreadyApplied.push(lp);
-          continue;
-        }
-        return {
-          status: "conflicted",
-          conflicts: [{
-            path: lp.path,
-            reason: "Newly created path already exists on source filesystem.",
-          }],
-        };
-      }
-      revalidatedApply.push(lp);
-    } else {
-      // Modification.
-      if (current === null) {
-        return {
-          status: "conflicted",
-          conflicts: [{
-            path: lp.path,
-            reason: "File exists in base and result but is absent on source filesystem.",
-          }],
-        };
-      }
-      if (current.mode === lp.result.mode
-        && sourceContentMatchesBlob(current, lp.result.blobId, resultCanonical)) {
-        // Already applied.
-        revalidatedAlreadyApplied.push(lp);
-        continue;
-      }
-      if (current.mode !== lp.base.mode
-        || !sourceContentMatchesBlob(current, lp.base.blobId, canonical)) {
-        return {
-          status: "conflicted",
-          conflicts: [{
-            path: lp.path,
-            reason: "Source state differs from base.",
-          }],
-        };
-      }
-      revalidatedApply.push(lp);
+    const classification = classifyLandingPath(lp.base, lp.result, current, canonical, resultCanonical);
+    if (classification.action === "conflict") {
+      return {
+        status: "conflicted",
+        conflicts: [{
+          path: lp.path,
+          reason: classification.diverged ? "Source state differs from base." : classification.reason,
+        }],
+      };
     }
+    (classification.action === "apply" ? revalidatedApply : revalidatedAlreadyApplied).push(lp);
   }
 
   const effectiveApplyPaths = revalidatedApply;

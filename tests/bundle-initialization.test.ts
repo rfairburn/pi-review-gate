@@ -499,6 +499,49 @@ test("a native no-review exchange publishes only new content and stages nothing 
   });
 });
 
+test("a failed window sync settles its started writes before a retry can seal the exchange", async () => {
+  await fixture(async ({ patch, parent, neighbor }) => {
+    const gate = deferred();
+    const held = deferred();
+    const failure = new Error("submitted patch failed");
+    const dir = join(neighbor, "exchanges", "0001");
+    const summary = join(dir, "assistant-summary.md");
+    const sync = (text: string) => syncReviewWindowArtifacts({
+      dir: neighbor, cwd: parent, currentReviewSequence: 1, exchanges: [{ ...exchange(), assistantSummaries: [text] }],
+    });
+    let firstAttempt = true;
+    let lateWriteCompleted = false;
+    patch(mutableFsp, "writeFile", async (path: string, ...args: unknown[]) => {
+      if (firstAttempt && path === join(dir, "submitted.patch")) throw failure;
+      if (!firstAttempt || path !== summary) return (real.writeFile as Function)(path, ...args);
+      held.resolve();
+      await gate.promise;
+      await (real.writeFile as Function)(path, ...args);
+      lateWriteCompleted = true;
+    });
+    let finished = false;
+    const observed = sync("old").then(() => assert.fail("expected failure"), (error) => {
+      finished = true;
+      assert.equal(error, failure);
+    });
+    try {
+      await within(held.promise);
+      // The patch write has already failed. Its rejection needs only microtasks to reach the caller.
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      assert.equal(finished, false, "the held write keeps the failed sync pending");
+      assert.equal(fs.existsSync(summary), false);
+    } finally { gate.resolve(); await observed; }
+    assert.equal(lateWriteCompleted, true, "the failure is reported only after the held write lands");
+    assert.equal(await fsp.readFile(summary, "utf8"), "old");
+    assert.equal(fs.existsSync(join(dir, ".complete")), false);
+
+    firstAttempt = false;
+    await sync("new");
+    assert.equal(await fsp.readFile(summary, "utf8"), "new");
+    assert.ok(fs.existsSync(join(dir, ".complete")));
+  });
+});
+
 test("an interrupted or damaged content write is never referenced by a later pass", async () => {
   await fixture(async ({ input, patch, neighbor }) => {
     const review = { ...input, dir: neighbor, submittedChanges: [change(LARGE, EDIT_1)] };

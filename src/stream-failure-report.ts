@@ -528,20 +528,16 @@ export function observeAgentEnd(_event: unknown): void {
   }
 }
 
-/** Tool call ids and toolResult ids already present in a context build. */
-function contextCallIds(messages: unknown[]): { calls: Set<string>; results: Set<string> } {
-  const calls = new Set<string>();
+/** Tool result ids already present in a context build. */
+function contextResultIds(messages: unknown[]): Set<string> {
   const results = new Set<string>();
   for (const message of messages) {
     if (!isRecord(message)) continue;
     if (message.role === "toolResult" && typeof message.toolCallId === "string") {
       results.add(message.toolCallId);
-      continue;
     }
-    if (message.role !== "assistant") continue;
-    for (const call of toolCallsOf(message)) calls.add(call.id);
   }
-  return { calls, results };
+  return results;
 }
 
 function noteAttemptSection(record: StreamFailureRecord): string {
@@ -586,7 +582,7 @@ function noteAttemptSection(record: StreamFailureRecord): string {
 export function observeContextBuild(event: unknown): { messages: unknown[] } | undefined {
   const messages = isRecord(event) && Array.isArray(event.messages) ? event.messages : undefined;
   if (!messages || messages.length === 0) return undefined;
-  const { results } = contextCallIds(messages);
+  const results = contextResultIds(messages);
   if (results.size > 0) {
     for (const id of results) records.delete(id);
   }

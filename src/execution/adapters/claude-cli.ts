@@ -31,6 +31,7 @@ import { hasWithheldSessionSpawnCreation, isSessionSpawnToolName, SESSION_SPAWN_
 import { SAFE_CLONE_NOTICES } from "../../session-host/workspace-creation";
 import { currentWatchObserver, type WatchObserver } from "../watch-events";
 import { parseWorkerMessage, WORKER_MESSAGE_DESCRIPTION, WORKER_MESSAGE_SUBMITTED, WORKER_MESSAGE_TOOL_NAME } from "../worker-message";
+import { capturedOutputAccounting } from "./output-accounting";
 
 const dynamicImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<typeof import("@anthropic-ai/claude-agent-sdk")>;
 
@@ -811,16 +812,7 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
       : undefined;
     const code = protocolFailure || resultError || steerDeliveryFailure || terminationDiagnostic ? 1 : 0;
     const output: ProcessRunResult = {
-      stdout: stdout.value,
-      stderr: stderr.value,
-      stdoutTruncated: stdout.truncated,
-      stderrTruncated: stderr.truncated,
-      stdoutBytes: stdout.bytes,
-      stderrBytes: stderr.bytes,
-      streamEvents: stdout.value.split("\n").filter(Boolean).length,
-      toolCalls: 0,
-      toolResultBytes: 0,
-      compactions: 0,
+      ...capturedOutputAccounting(stdout, stderr),
       code,
       timedOut,
       aborted: aborted || interruptedByControl,

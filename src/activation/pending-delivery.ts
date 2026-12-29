@@ -169,7 +169,7 @@ export async function recoverPendingModelDeliveries(input: {
 function splitReleasableQueuedInputs(state: ReviewGateState): { releasable: number; unreleasable: number } {
   const activeByMessage = new Map<string, number>();
   for (const delivery of state.pendingModelDeliveries) {
-    if (delivery.kind === "queued_user_input" && delivery.status !== "delivered" && delivery.status !== "cancelled") {
+    if (isActiveQueuedUserInput(delivery)) {
       activeByMessage.set(delivery.message, (activeByMessage.get(delivery.message) ?? 0) + 1);
     }
   }
@@ -182,6 +182,12 @@ function splitReleasableQueuedInputs(state: ReviewGateState): { releasable: numb
     }
   }
   return { releasable, unreleasable: state.queuedUserInputsDuringReview.length - releasable };
+}
+
+function isActiveQueuedUserInput(delivery: PendingModelDelivery): boolean {
+  return delivery.kind === "queued_user_input"
+    && delivery.status !== "delivered"
+    && delivery.status !== "cancelled";
 }
 
 export async function releaseQueuedUserInputs(
@@ -208,8 +214,7 @@ export async function releaseQueuedUserInputs(
       );
     }
   }
-  for (const delivery of state.pendingModelDeliveries.filter((candidate) =>
-    candidate.kind === "queued_user_input" && candidate.status !== "delivered" && candidate.status !== "cancelled")) {
+  for (const delivery of state.pendingModelDeliveries.filter(isActiveQueuedUserInput)) {
     if (!isSessionActive()) return;
     rememberUserRequest(state, delivery.message);
     try {

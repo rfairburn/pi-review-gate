@@ -28,7 +28,7 @@
  *   totals), never silently dropped.
  */
 
-import { auditRepository, EMPTY_TREE_SHA, GitReadError, pinRevision, resolveRepoRoot, runGit, runGitBytePrefix, runGitPagedLines, snapshotToken } from "./git";
+import { auditRepository, EMPTY_TREE_SHA, GitReadError, pinRevision, resolveRepoRoot, runGit, runGitBytePrefix, runGitPagedLines, snapshotToken, type GitPagedLinesResult } from "./git";
 import { isRecord } from "../record-guard";
 
 // ---------------------------------------------------------------------------
@@ -790,6 +790,33 @@ function clipText(value: string, max: number): string {
   return `${value.slice(0, Math.max(0, max - 20))}\n[... ${value.length - max} more char(s) truncated ...]`;
 }
 
+function shapePatchPage(
+  header: string[],
+  page: GitPagedLinesResult,
+  index: number,
+  maxChars: number,
+  details: Record<string, unknown>,
+): GitReadResult {
+  const hunks = page.lines
+    .map((line, i) => (line.startsWith("@@") ? { line: index + i, header: clipText(line, 200) } : undefined))
+    .filter((value): value is { line: number; header: string } => value !== undefined);
+  const text = [
+    ...header,
+    ...page.lines,
+    page.nextLine !== null ? `nextIndex=${page.nextLine} · continue with the same from/to/file and index=${page.nextLine}` : "end of patch",
+  ].join("\n");
+  return {
+    text: clipText(text, maxChars + 512),
+    details: {
+      ...details,
+      patchLinesReturned: page.lines.length,
+      nextIndex: page.nextLine,
+      hunks,
+    },
+    isError: false,
+  };
+}
+
 function shortBytes(bytes: number | null): string {
   if (bytes === null) return "?";
   if (bytes < 1024) return `${bytes} B`;
@@ -1258,27 +1285,20 @@ export class GitReadEngine {
         skipLines: params.index,
         maxChars: params.maxChars,
       });
-      const hunks = page.lines
-        .map((line, i) => (line.startsWith("@@") ? { line: params.index + i, header: clipText(line, 200) } : undefined))
-        .filter((value): value is { line: number; header: string } => value !== undefined);
-      const text = [
-        `GitRead show ${sha} · file ${params.file}`,
-        `repo ${root} · pinned rev ${describePinned(pinned)} · ${basisNote}`,
-        page.lines.length === 0 ? "(no changes to this file in that basis)" : "",
-        ...page.lines,
-        page.nextLine !== null ? `nextIndex=${page.nextLine} · continue with the same from/to/file and index=${page.nextLine}` : "end of patch",
-      ].join("\n");
-      return {
-        text: clipText(text, params.maxChars + 512),
-        details: {
+      return shapePatchPage(
+        [
+          `GitRead show ${sha} · file ${params.file}`,
+          `repo ${root} · pinned rev ${describePinned(pinned)} · ${basisNote}`,
+          page.lines.length === 0 ? "(no changes to this file in that basis)" : "",
+        ],
+        page,
+        params.index,
+        params.maxChars,
+        {
           action: "show", file: params.file, ...acquisition,
           diffBasis: { base, note: basisNote },
-          patchLinesReturned: page.lines.length,
-          nextIndex: page.nextLine,
-          hunks,
         },
-        isError: false,
-      };
+      );
     }
 
     // Inventory view.
@@ -1343,26 +1363,19 @@ export class GitReadEngine {
         skipLines: params.index,
         maxChars: params.maxChars,
       });
-      const hunks = page.lines
-        .map((line, i) => (line.startsWith("@@") ? { line: params.index + i, header: clipText(line, 200) } : undefined))
-        .filter((value): value is { line: number; header: string } => value !== undefined);
-      const text = [
-        `GitRead diff ${from} → ${to} · file ${params.file}`,
-        `repo ${root} · pinned from ${from} · to ${to}`,
-        page.lines.length === 0 ? "(no changes to this file between these revisions)" : "",
-        ...page.lines,
-        page.nextLine !== null ? `nextIndex=${page.nextLine} · continue with the same from/to/file and index=${page.nextLine}` : "end of patch",
-      ].join("\n");
-      return {
-        text: clipText(text, params.maxChars + 512),
-        details: {
+      return shapePatchPage(
+        [
+          `GitRead diff ${from} → ${to} · file ${params.file}`,
+          `repo ${root} · pinned from ${from} · to ${to}`,
+          page.lines.length === 0 ? "(no changes to this file between these revisions)" : "",
+        ],
+        page,
+        params.index,
+        params.maxChars,
+        {
           action: "diff", file: params.file, ...acquisition,
-          patchLinesReturned: page.lines.length,
-          nextIndex: page.nextLine,
-          hunks,
         },
-        isError: false,
-      };
+      );
     }
 
     const [nameOut, numOut] = await Promise.all([

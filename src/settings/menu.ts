@@ -502,8 +502,7 @@ export function fitMenuListViewport(
 ): void {
   const bound = menuRenderBound(maxRows);
   if (bound === undefined) return;
-  let used = 0;
-  for (const part of chrome) used += menuPartRows(part, width).length;
+  const used = menuPartsRowCount(chrome, width);
   viewport.fit(bound - used);
 }
 
@@ -521,6 +520,13 @@ export function menuPartRows(component: unknown, width: number): readonly string
   } catch {
     return [];
   }
+}
+
+/** Total rendered rows of the given menu parts, each rendered once in order. */
+function menuPartsRowCount(parts: readonly unknown[], width: number): number {
+  let rows = 0;
+  for (const part of parts) rows += menuPartRows(part, width).length;
+  return rows;
 }
 
 /** The pi-tui Input surface the search-capable picker drives (issue #463). */
@@ -912,8 +918,7 @@ function customSelect(ui: RetainedUi, host: MenuTuiHost, input: RetainedSelectIn
         // The list's rows start after every part stacked above it, measured at
         // THIS width: the pointer bounds then follow a wrapped title instead of
         // assuming one row (#723).
-        let aboveRows = 0;
-        for (const part of aboveList) aboveRows += menuPartRows(part, width).length;
+        const aboveRows = menuPartsRowCount(aboveList, width);
         listPointer.track(width, aboveRows);
         return container.render(width);
       },

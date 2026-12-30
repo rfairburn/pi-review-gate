@@ -146,6 +146,46 @@ export class WebToolManager {
     registerProcessExitCleanup(this.browserCache);
   }
 
+  /**
+   * Validate the page arguments WebFetch and BrowserExtract share, and build the
+   * reported request details and the cache request from them. The output limit is
+   * read from the live config on every call, only after url and index validate.
+   */
+  private pageRequest(params: Record<string, unknown>, acquisition?: string) {
+    const url = requiredString(params.url, "url");
+    const index = boundedInteger(params.index, 0, Number.MAX_SAFE_INTEGER, 0, "index");
+    const maxChars = boundedInteger(params.maxChars, 1_000, this.webConfig.fetch.maxOutputChars, this.webConfig.fetch.maxOutputChars, "maxChars");
+    const refresh = optionalBoolean(params.refresh, false, "refresh");
+    const find = optionalString(params.find);
+    const columns = columnsArgumentOf(params);
+    return {
+      details: {
+        url,
+        index,
+        maxChars,
+        refresh,
+        ...(acquisition ? { acquisition } : {}),
+        ...(find ? { find } : {}),
+        ...(columns ? { columns: [...columns] } : {}),
+        provided: {
+          index: Object.prototype.hasOwnProperty.call(params, "index"),
+          maxChars: Object.prototype.hasOwnProperty.call(params, "maxChars"),
+          refresh: Object.prototype.hasOwnProperty.call(params, "refresh"),
+          find: Object.prototype.hasOwnProperty.call(params, "find"),
+          columns: Object.prototype.hasOwnProperty.call(params, "columns"),
+        },
+      },
+      request: {
+        url,
+        index,
+        maxChars,
+        refresh,
+        ...(find ? { find } : {}),
+        ...(columns ? { columns } : {}),
+      },
+    };
+  }
+
   register(): void {
     if (this.registered || !this.webConfig.enabled) return;
     this.pi.registerTool({
@@ -236,36 +276,9 @@ export class WebToolManager {
       execute: async (_id, params, signal) => {
         let requestDetails: Record<string, unknown> | undefined;
         try {
-          const url = requiredString(params.url, "url");
-          const index = boundedInteger(params.index, 0, Number.MAX_SAFE_INTEGER, 0, "index");
-          const maxChars = boundedInteger(params.maxChars, 1_000, this.webConfig.fetch.maxOutputChars, this.webConfig.fetch.maxOutputChars, "maxChars");
-          const refresh = optionalBoolean(params.refresh, false, "refresh");
-          const find = optionalString(params.find);
-          const columns = columnsArgumentOf(params);
-          requestDetails = {
-            url,
-            index,
-            maxChars,
-            refresh,
-            ...(find ? { find } : {}),
-            ...(columns ? { columns: [...columns] } : {}),
-            provided: {
-              index: Object.prototype.hasOwnProperty.call(params, "index"),
-              maxChars: Object.prototype.hasOwnProperty.call(params, "maxChars"),
-              refresh: Object.prototype.hasOwnProperty.call(params, "refresh"),
-              find: Object.prototype.hasOwnProperty.call(params, "find"),
-              columns: Object.prototype.hasOwnProperty.call(params, "columns"),
-            },
-          };
-          const fetched = await this.cache.fetch({
-            url,
-            index,
-            maxChars,
-            refresh,
-            ...(find ? { find } : {}),
-            ...(columns ? { columns } : {}),
-            signal,
-          });
+          const page = this.pageRequest(params);
+          requestDetails = page.details;
+          const fetched = await this.cache.fetch({ ...page.request, signal });
           return textResult(formatPage(fetched, "WebFetch", "Fetched"), { response: fetched, request: requestDetails });
         } catch (error) {
           const denied = error instanceof UrlBlocklistDeniedError;
@@ -294,37 +307,9 @@ export class WebToolManager {
       execute: async (_id, params, signal) => {
         let requestDetails: Record<string, unknown> | undefined;
         try {
-          const url = requiredString(params.url, "url");
-          const index = boundedInteger(params.index, 0, Number.MAX_SAFE_INTEGER, 0, "index");
-          const maxChars = boundedInteger(params.maxChars, 1_000, this.webConfig.fetch.maxOutputChars, this.webConfig.fetch.maxOutputChars, "maxChars");
-          const refresh = optionalBoolean(params.refresh, false, "refresh");
-          const find = optionalString(params.find);
-          const columns = columnsArgumentOf(params);
-          requestDetails = {
-            url,
-            index,
-            maxChars,
-            refresh,
-            acquisition: "rendered browser page",
-            ...(find ? { find } : {}),
-            ...(columns ? { columns: [...columns] } : {}),
-            provided: {
-              index: Object.prototype.hasOwnProperty.call(params, "index"),
-              maxChars: Object.prototype.hasOwnProperty.call(params, "maxChars"),
-              refresh: Object.prototype.hasOwnProperty.call(params, "refresh"),
-              find: Object.prototype.hasOwnProperty.call(params, "find"),
-              columns: Object.prototype.hasOwnProperty.call(params, "columns"),
-            },
-          };
-          const rendered = await this.browserCache.fetch({
-            url,
-            index,
-            maxChars,
-            refresh,
-            ...(find ? { find } : {}),
-            ...(columns ? { columns } : {}),
-            signal,
-          });
+          const page = this.pageRequest(params, "rendered browser page");
+          requestDetails = page.details;
+          const rendered = await this.browserCache.fetch({ ...page.request, signal });
           return textResult(formatPage(rendered, "BrowserExtract", "Rendered"), { response: rendered, request: requestDetails });
         } catch (error) {
           const denied = error instanceof UrlBlocklistDeniedError;

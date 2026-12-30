@@ -218,6 +218,7 @@ import {
   createSavedCatalogFreshnessScope,
   type SavedCatalogFreshnessScope,
   type SavedSessionCatalog,
+  type SavedSessionRow,
   type SavedSessionDeletionRefusalReason,
   type SavedSessionRefusalReason,
 } from "./saved-sessions";
@@ -255,6 +256,7 @@ import {
   type SidebarRemoteEditRow,
   type SidebarRemoteNativeEditRow,
   type SidebarSavedPickerPresentation,
+  type SidebarSavedRow,
   type SidebarScrollDirection,
 } from "./sidebar";
 import type { TerminalFrame, TerminalInputModes, TerminalMouseReportingRequest } from "./terminal-surface";
@@ -1652,6 +1654,11 @@ function stableNodeVersion(version: string): boolean {
 
 function sidebarFocus(focus: SidebarController["focus"]): HostFocus {
   return focus;
+}
+
+/** Copy catalog rows into the Saved picker's closed display DTO, preserving order. */
+function savedPickerRows(rows: readonly SavedSessionRow[]): SidebarSavedRow[] {
+  return rows.map((row) => ({ id: row.id, file: row.file, caption: row.caption, cwd: row.cwd }));
 }
 
 /** Truthful, bounded picker notices for each admission refusal reason. */
@@ -7508,7 +7515,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         const filtered = searchSavedSessions(catalog, activeSidebar.savedQuery);
         const accepted = activeSidebar.completeSavedList(
           requestId,
-          filtered.map((row) => ({ id: row.id, file: row.file, caption: row.caption, cwd: row.cwd })),
+          savedPickerRows(filtered),
           catalog.issueCount,
           pickerId,
         );
@@ -11297,7 +11304,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         activeSidebar.completeSavedSearch(
           action.pickerId,
           action.revision,
-          filtered.map((row) => ({ id: row.id, file: row.file, caption: row.caption, cwd: row.cwd })),
+          savedPickerRows(filtered),
         );
         scheduleRedraw();
         return;

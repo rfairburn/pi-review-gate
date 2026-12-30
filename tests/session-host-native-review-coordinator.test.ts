@@ -568,6 +568,10 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   return harness;
 }
 
+function selectEvidence(harness: Harness, evidence: NonNullable<ReviewGateConfig["review"]>["evidence"]): void {
+  harness.config = { ...harness.config, review: { ...harness.config.review!, evidence } };
+}
+
 function readText(path: string): Promise<string> {
   return fs.promises.readFile(path, "utf8");
 }
@@ -859,7 +863,7 @@ function codexFileChange(sessionId: string, toolId: string, files: readonly stri
 
 for (const primaryToolOnly of [false, true]) test(`#316: a same-pass write needs its own admitted evidence (Tools only: ${primaryToolOnly})`, async () => {
   const harness = await createHarness({ backend: "claude", git: false });
-  harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly } } };
+  selectEvidence(harness, { primaryToolOnly });
   const { coordinator, workspace } = harness;
   const outside = join(dirname(workspace), "outside-target.ts");
   const write = (content: string) => ({ file_path: "index.ts", content });
@@ -1073,7 +1077,7 @@ test("#1260: a long session's early failure and later passing correction are bot
     return { ...rest, call: call!, result: { ...result!, isError } };
   };
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+    selectEvidence(harness, { primaryToolOnly: true });
     await harness.setMode("needs_changes");
     await send(ups(id));
     coordinator.noteToolObservation(check("failed-check", true));
@@ -1174,7 +1178,7 @@ for (const failurePoint of ["arm", "settlement"] as const) {
       write("next", "next window write");
       await assertToolMethodBundle((await observationBundle(await send(stop(id), "next"))).invocation, "tool-only-fallback");
       assert.deepEqual(await send(response, "next"), { action: "allow" });
-      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+      selectEvidence(harness, { snapshotFailureFallback: false });
       assert.deepEqual(await send(ups(id), "off"), { action: "allow" });
       assert.equal((await harness.records()).length, 1, "fallback Off ignores the previous session latch");
       assert.equal(await harness.calls(), 3);
@@ -1194,7 +1198,7 @@ for (const failure of ["rejection", "record publication"] as const) {
         observationCut("claude", request, "root"), newAbortSignal().signal, true);
       const reject = new Error("fixture initial capture failure");
       try {
-        harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } } };
+        selectEvidence(harness, { snapshotFailureFallback: fallback });
         const renameFile = fs.promises.rename;
         let injectedRenames = 0;
         if (failure === "rejection") {
@@ -1246,10 +1250,6 @@ const METHOD_RESET = /WARNING: Primary evidence method changed: Tools \+ workspa
 const METHOD_REBASE = /Primary evidence method changed: Tools only → Tools \+ workspace changes\. Existing tool evidence was retained and a NEW snapshot baseline established/g;
 const occurrences = (messages: readonly (string | undefined)[], pattern: RegExp): number =>
   (messages.join("\n").match(pattern) ?? []).length;
-
-function selectEvidence(harness: Harness, evidence: NonNullable<ReviewGateConfig["review"]>["evidence"]): void {
-  harness.config = { ...harness.config, review: { ...harness.config.review!, evidence } };
-}
 
 async function saveEvidenceSettings(harness: Harness): Promise<readonly string[]> {
   return harness.coordinator.onEvidenceSettingsSaved(harness.config);
@@ -1754,7 +1754,7 @@ for (const backend of ["claude", "codex"] as const) {
       let undo: (() => Promise<void>) | undefined;
       try {
         if (method === "Tools only") {
-          harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+          selectEvidence(harness, { primaryToolOnly: true });
         }
         if (method === "prompt fallback") undo = await breakCapture(harness);
         await send(ups(id));
@@ -1782,7 +1782,7 @@ for (const backend of ["claude", "codex"] as const) {
       const harness = await createHarness({ backend, git: false });
       try {
         if (point === "configured Tools only") {
-          harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+          selectEvidence(harness, { primaryToolOnly: true });
         }
         for (const turn of ["chat", "bare activity", "unrecognized command"] as const) {
           const id = `no-work-${turn.replace(" ", "-")}`;
@@ -1839,7 +1839,7 @@ for (const backend of ["claude", "codex"] as const) {
       const send = (request: NativeReviewRequest, turn: string, signal = newAbortSignal().signal) =>
         harness.coordinator.onReviewRequest(observationCut(backend, request, turn), signal, true);
       try {
-        if (method === "Tools only") harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+        if (method === "Tools only") selectEvidence(harness, { primaryToolOnly: true });
         await send(ups(id), "root");
         // No activity callback, result or workspace delta can rescue a lost call.
         harness.coordinator.noteToolObservation(hostedWrite(backend, id, "pending", true));
@@ -1918,7 +1918,7 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
     const id = "hosted-child-review";
     const childAgentId = "native-child";
     if (method === "Tools only") {
-      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+      selectEvidence(harness, { primaryToolOnly: true });
     }
     const send = (request: NativeReviewRequest) =>
       harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
@@ -2033,7 +2033,7 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
   const open = async (options: HarnessOptions = {}) => {
     const harness = await createHarness({ backend, git: false, ...options });
     if (method === "Tools only") {
-      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+      selectEvidence(harness, { primaryToolOnly: true });
     }
     const id = "attributed";
     return {
@@ -2301,7 +2301,7 @@ for (const earlierRetry of [false, true]) {
       harness.coordinator.noteToolActivity(id, { toolName: "Write" });
     };
     try {
-      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+      selectEvidence(harness, { primaryToolOnly: true });
       harness.background = async () => {
         await census.seam();
         return { state: "idle" };
@@ -2465,7 +2465,7 @@ test("#772 phase 2: a call-only post-pass exchange earns its own Tools only revi
     harness.coordinator.noteToolActivity(id, { toolName: "Write" });
   };
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+    selectEvidence(harness, { primaryToolOnly: true });
     await send(ups(id));
     note("root", "reviewed write");
     const first = await observationBundle(await send(stop(id)));
@@ -2518,7 +2518,7 @@ for (const scenario of ["read-only", "no tools", "gap and duplicate status", "wr
     const send = (request: NativeReviewRequest, turnId = "root", signal = newAbortSignal().signal) =>
       coordinator.onReviewRequest(observationCut("claude", request, turnId), signal, true);
     try {
-      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+      selectEvidence(harness, { primaryToolOnly: true });
       assert.deepEqual(await send(ups(id)), { action: "allow" });
       assert.deepEqual(await harness.records(), []);
       const pair = observation(id, "root", "tool", "captured");
@@ -2932,7 +2932,7 @@ test("#772: an exact gap note does not follow a fresh turn in the same retained 
   const session = "session-gap-fresh-exchange";
   const send = (event: NativeReviewRequest, turn: string) => coordinator.onReviewRequest(observationCut("codex", event, turn), newAbortSignal().signal);
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     await send(ups(session), "original");
     coordinator.noteToolObservation(observation(session, "original", "item", "original"));
     coordinator.noteToolObservationGap(session, "original");
@@ -2962,7 +2962,7 @@ test("#772: a fresh prompt after a pass retains matching evidence in an independ
   const session = "session-observed-snapshot-only";
   const send = (event: NativeReviewRequest, promptId: string) => harness.coordinator.onReviewRequest({ ...event, promptId }, newAbortSignal().signal);
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     await send(ups(session), "original");
     await writeFile(join(harness.workspace, "index.ts"), "first review\n");
     harness.coordinator.noteToolActivity(session, { toolName: "Write" });
@@ -3900,7 +3900,7 @@ test("fallback Off: an eligible capture failure warns at each failing prompt and
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     undo = await breakCapture(harness);
     // The second prompt arrives while the first prompt's window is still open, so
     // it never re-attempts the capture that window already failed — and it still
@@ -3937,7 +3937,7 @@ test("fallback Off: a snapshot failure at settlement warns at each failing Stop 
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     await harness.coordinator.onReviewRequest(ups("session-settle-fallback-off"), newAbortSignal().signal);
     assert.equal((await harness.records()).length, 1, "the prompt armed normally");
     undo = await breakCapture(harness);
@@ -3978,7 +3978,7 @@ test("a window that never armed closes at its Stop, so the next prompt opens a f
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     undo = await breakCapture(harness);
     const failed = await harness.coordinator.onReviewRequest(ups("session-close-unarmed", "the first request"), newAbortSignal().signal);
     assert.match(failed.userMessage ?? "", /snapshot could not be captured/, "the failed arm still warns");
@@ -4024,7 +4024,7 @@ test("a prompt never captures into a window whose arm already failed", async () 
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     undo = await breakCapture(harness);
     const first = await harness.coordinator.onReviewRequest(ups("session-disabled-window", "first"), newAbortSignal().signal);
     assert.match(first.userMessage ?? "", /snapshot could not be captured/);
@@ -4064,7 +4064,7 @@ test("a disabled window still gives the notice its current settings call for", a
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     undo = await breakCapture(harness);
     const first = await harness.coordinator.onReviewRequest(ups("session-disabled-notice", "first"), newAbortSignal().signal);
     assert.match(first.userMessage ?? "", /snapshot could not be captured/, "the failed arm warned about the fallback");
@@ -4072,7 +4072,7 @@ test("a disabled window still gives the notice its current settings call for", a
 
     // The user now selects Tools only, and no prompt of this window has ever said
     // that a native row cannot be reviewed that way.
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+    selectEvidence(harness, { primaryToolOnly: true });
     const second = await harness.coordinator.onReviewRequest(ups("session-disabled-notice", "second"), newAbortSignal().signal);
     assert.match(second.userMessage ?? "", /Tools only, which cannot see a hosted native session's tool calls/,
       "the Tools-only notice is not swallowed by the disabled window");
@@ -4091,7 +4091,7 @@ test("a disabled window keeps the capture failure it failed for across settings 
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     undo = await breakCapture(harness);
     const first = await harness.coordinator.onReviewRequest(ups("session-disabled-fallback", "first"), newAbortSignal().signal);
     assert.match(first.userMessage ?? "", /Review disabled for this turn/, "fallback Off warned at this prompt");
@@ -4101,10 +4101,7 @@ test("a disabled window keeps the capture failure it failed for across settings 
     // and it must not erase the fact that this window failed its snapshot: nothing
     // in a disabled window retries the capture, so no later prompt can honestly
     // report a different reason.
-    harness.config = {
-      ...harness.config,
-      review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false, primaryToolOnly: true } },
-    };
+    selectEvidence(harness, { snapshotFailureFallback: false, primaryToolOnly: true });
     const second = await harness.coordinator.onReviewRequest(ups("session-disabled-fallback", "second"), newAbortSignal().signal);
     assert.match(second.userMessage ?? "", /Tools only, which cannot see a hosted native session's tool calls/,
       "the Tools-only notice follows the current settings");
@@ -4112,7 +4109,7 @@ test("a disabled window keeps the capture failure it failed for across settings 
 
     // Back to snapshots with the fallback On, before any Stop. The conversation has
     // still never been told what that means while snapshots keep failing.
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: true } } };
+    selectEvidence(harness, { snapshotFailureFallback: true });
     const third = await harness.coordinator.onReviewRequest(ups("session-disabled-fallback", "third"), newAbortSignal().signal);
     assert.match(third.userMessage ?? "", /review remains disabled for this window.*when a new review window opens/,
       "the conversation's first fallback-On notice survives the Tools-only prompt, and names the retry boundary that applies");
@@ -4219,10 +4216,7 @@ test("a baseline capture that cannot fall back warns, disables the window, and n
     // setting. And a refusal is not a fallback: no Tools only basis is armed, no
     // reviewer runs, and nothing is ever reported as reviewed.
     for (const fallback of [true, false]) {
-      harness.config = {
-        ...harness.config,
-        review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } },
-      };
+      selectEvidence(harness, { snapshotFailureFallback: fallback });
       const id = `session-capture-refused-${fallback ? "on" : "off"}`;
       const verdict = await harness.coordinator.onReviewRequest(ups(id), newAbortSignal().signal);
       assert.equal(verdict.action, "allow", `the turn continues with the fallback ${fallback ? "On" : "Off"}`);
@@ -4255,7 +4249,7 @@ test("a baseline capture that cannot fall back warns, disables the window, and n
 test("configured Tools only arms nothing, says once that these turns are not reviewed, and reviews nothing", async () => {
   const harness = await createHarness();
   try {
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+    selectEvidence(harness, { primaryToolOnly: true });
     const armed = await harness.coordinator.onReviewRequest(ups("session-toolonly"), newAbortSignal().signal);
     assert.equal(armed.action, "allow");
     assert.match(armed.userMessage ?? "", /Tools only, which cannot see a hosted native session's tool calls/);
@@ -4294,7 +4288,7 @@ test("switching to configured Tools only after arming is not a snapshot failure"
     assert.equal((await harness.records()).length, 1, "the baseline captured normally");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     harness.coordinator.noteToolActivity(id, { toolName: "Write" });
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+    selectEvidence(harness, { primaryToolOnly: true });
     const stopped = await harness.coordinator.onReviewRequest(stop(id), newAbortSignal().signal);
     assert.equal(stopped.action, "allow");
     // #1215: the Stop that first sees the outside change applies and discloses the explicit reset.
@@ -5399,7 +5393,7 @@ for (const primaryToolOnly of [true, false]) test(`#1220 Codex: an accepted stee
   const send = (request: NativeReviewRequest) => h.coordinator.onReviewRequest(
     observationCut("codex", request, "root"), newAbortSignal().signal, scope);
   try {
-    h.config = { ...h.config, review: { ...h.config.review, evidence: { primaryToolOnly } } };
+    selectEvidence(h, { primaryToolOnly });
     await send(ups(id, "first request A"));
     await writeFile(join(h.workspace, "index.ts"), "after A\n");
     reportWrite(h, id, "root", "write-A");
@@ -5433,7 +5427,7 @@ for (const primaryToolOnly of [true, false]) for (const confirmed of [true, fals
     const send = (request: NativeReviewRequest, turn = "P1") => h.coordinator.onReviewRequest(
       observationCut("claude", request, turn), newAbortSignal().signal, true);
     try {
-      h.config = { ...h.config, review: { ...h.config.review, evidence: { primaryToolOnly } } };
+      selectEvidence(h, { primaryToolOnly });
       await send(ups(id, "first request A"));
       await writeFile(join(h.workspace, "index.ts"), "after A\n");
       reportWrite(h, id, "P1", "write-A");
@@ -7279,7 +7273,7 @@ test("#803 fallback Off: a pass survives a release that failed, and the cleanup 
   try {
     // Fallback Off, read live by both turns: an unrelated setting must not
     // swallow or reshape this disclosure.
-    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     await harness.coordinator.onReviewRequest({ ...ups("session-retain-codex"), backend: "codex" }, newAbortSignal().signal);
     baselineRecord = (await harness.records())[0]!;
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
@@ -8106,7 +8100,7 @@ for (const backend of ["claude", "codex"] as const) {
       const harness = await createHarness({ backend });
       try {
         if (snapshotFailureFallback !== undefined) {
-          harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback } } };
+          selectEvidence(harness, { snapshotFailureFallback });
         }
         const send = await armed(harness, `race-${backend}`);
         const hook = newAbortSignal();
@@ -8720,10 +8714,7 @@ for (const backend of ["claude", "codex"] as const) {
       const wire = (event: NativeReviewRequest): NativeReviewRequest => ({ ...event, backend });
       let undo: (() => Promise<void>) | undefined;
       try {
-        harness.config = {
-          ...harness.config,
-          review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } },
-        };
+        selectEvidence(harness, { snapshotFailureFallback: false });
         if (failurePoint === "prompt") undo = await breakCapture(harness);
         const armed = await harness.coordinator.onReviewRequest(wire(ups(id)), newAbortSignal().signal);
         assert.equal(armed.action, "allow", "never blocked: the turn continues unreviewed");
@@ -8778,10 +8769,7 @@ test("#803: a pending fallback window keeps its capture-failure marker across an
     reportWrite(harness, "session-marker-toggle");
 
     // The setting is switched Off BEFORE the first qualifying `Stop`.
-    harness.config = {
-      ...harness.config,
-      review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } },
-    };
+    selectEvidence(harness, { snapshotFailureFallback: false });
     for (const attempt of [1, 2]) {
       const stopped = await harness.coordinator.onReviewRequest(
         observationCut("claude", stop("session-marker-toggle", "I changed index.ts."), "turn-1"),
@@ -8810,10 +8798,7 @@ test("#803: a pending fallback window keeps its capture-failure marker across an
 
     // Back On, the SAME window's still-pending edit gets the disclosed
     // context-only review it was promised at its prompt.
-    harness.config = {
-      ...harness.config,
-      review: { ...harness.config.review!, evidence: { snapshotFailureFallback: true } },
-    };
+    selectEvidence(harness, { snapshotFailureFallback: true });
     const reviewed = await harness.coordinator.onReviewRequest(
       observationCut("claude", stop("session-marker-toggle", "I changed index.ts."), "turn-1"),
       newAbortSignal().signal,
@@ -9002,7 +8987,7 @@ for (const snapshotFailureFallback of [false, true]) {
     const session = `session-git-loss-warning-${fallback}`;
     const moved = join(harness.root, "saved-git-metadata");
     try {
-      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback } } };
+      selectEvidence(harness, { snapshotFailureFallback });
       await harness.coordinator.onReviewRequest(observationCut("claude", ups(session), "turn-1"), newAbortSignal().signal);
       assert.deepEqual(await harness.records(), [], "a Git workspace pins a checkpoint, it never writes a raw record");
       await rename(join(harness.workspace, ".git"), moved);
@@ -10537,10 +10522,7 @@ for (const backend of ["claude", "codex"] as const) {
         const sessionId = `session-hook-${backend}-${fallback ? "on" : "off"}-${failurePoint}`;
         let undo: (() => Promise<void>) | undefined;
         try {
-          harness.config = {
-            ...harness.config,
-            review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } },
-          };
+          selectEvidence(harness, { snapshotFailureFallback: fallback });
           const registration = await makeReviewSource(backend, harness.coordinator);
           if (failurePoint === "prompt") undo = await breakCapture(harness);
 
@@ -10630,10 +10612,7 @@ for (const backend of ["claude", "codex"] as const) {
       const harness = await createHarness({ backend, git: false });
       const wire = (event: NativeReviewRequest): NativeReviewRequest => observationCut(backend, event, "turn-1");
       try {
-        harness.config = {
-          ...harness.config,
-          review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } },
-        };
+        selectEvidence(harness, { snapshotFailureFallback: fallback });
         await harness.coordinator.onReviewRequest(wire(ups(sessionId)), newAbortSignal().signal);
         const record = await damageBaselineRecord(harness);
         await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
@@ -10894,10 +10873,7 @@ for (const fallback of [true, false]) {
       },
     });
     try {
-      harness.config = {
-        ...harness.config,
-        review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } },
-      };
+      selectEvidence(harness, { snapshotFailureFallback: fallback });
       await harness.coordinator.onReviewRequest(ups(sessionId), newAbortSignal().signal);
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
       harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
@@ -11180,7 +11156,7 @@ for (const backend of ["claude", "codex"] as const) {
     let second: Harness | undefined;
     try {
       first = await createHarness({ backend, recovery, git: false });
-      first.config = { ...first.config, review: { ...first.config.review!, evidence: { primaryToolOnly: true } } };
+      selectEvidence(first, { primaryToolOnly: true });
       await first.setMode("pass");
       const sendFirst = recoverySender(first, backend);
       assert.deepEqual(await sendFirst(withProvider(backend, ups(sessionId, "TOOLS-ONLY-PENDING-REQUEST"))), { action: "allow" });
@@ -11192,7 +11168,7 @@ for (const backend of ["claude", "codex"] as const) {
       await rm(oldCheckpointAgentDir, { recursive: true, force: true });
 
       second = await createHarness({ backend, workspace, recovery, git: false });
-      second.config = { ...second.config, review: { ...second.config.review!, evidence: { primaryToolOnly: true } } };
+      selectEvidence(second, { primaryToolOnly: true });
       await second.setMode("pass");
       const sendSecond = recoverySender(second, backend);
       const verdict = await sendSecond(withProvider(backend, stop(sessionId, "TOOLS-ONLY-DONE")));
@@ -11228,7 +11204,7 @@ for (const backend of ["claude", "codex"] as const) {
     let second: Harness | undefined;
     try {
       first = await createHarness({ backend, recovery, git: false });
-      first.config = { ...first.config, review: { ...first.config.review!, evidence: { primaryToolOnly: true } } };
+      selectEvidence(first, { primaryToolOnly: true });
       await first.setMode("needs_changes");
       const sendFirst = recoverySender(first, backend);
       await sendFirst(withProvider(backend, ups(sessionId)));
@@ -11264,7 +11240,7 @@ for (const backend of ["claude", "codex"] as const) {
       await rm(agentDir, { recursive: true, force: true });
 
       second = await createHarness({ backend, workspace, recovery, git: false });
-      second.config = { ...second.config, review: { ...second.config.review!, evidence: { primaryToolOnly: true } } };
+      selectEvidence(second, { primaryToolOnly: true });
       await second.setMode("pass");
       const verdict = await recoverySender(second, backend)({ ...withProvider(backend, stop(sessionId)), stopHookActive: true });
       const { evidence } = await observationBundle(verdict, "0002");
@@ -11524,7 +11500,7 @@ for (const backend of ["claude", "codex"] as const) {
       let second: Harness | undefined;
       try {
         first = await createHarness({ backend, recovery, git: false });
-        first.config = { ...first.config, review: { ...first.config.review!, evidence: { snapshotFailureFallback: fallback } } };
+        selectEvidence(first, { snapshotFailureFallback: fallback });
         await first.setMode("pass");
         const sendFirst = (request: NativeReviewRequest, turnId = "turn-1") =>
           first!.coordinator.onReviewRequest(observationCut(backend, request, turnId), newAbortSignal().signal);
@@ -11544,7 +11520,7 @@ for (const backend of ["claude", "codex"] as const) {
         }
 
         second = await createHarness({ backend, workspace, recovery, git: false });
-        second.config = { ...second.config, review: { ...second.config.review!, evidence: { snapshotFailureFallback: fallback } } };
+        selectEvidence(second, { snapshotFailureFallback: fallback });
         await second.setMode("pass");
         const sendSecond = (request: NativeReviewRequest, turnId = "turn-2") =>
           second!.coordinator.onReviewRequest(observationCut(backend, request, turnId), newAbortSignal().signal);

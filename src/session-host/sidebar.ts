@@ -185,7 +185,6 @@ import {
   type KeyId,
   matchesKey,
   parseKey,
-  sliceByColumn,
   truncateToWidth,
   TUI_KEYBINDINGS,
   visibleWidth,
@@ -340,7 +339,7 @@ import type { SettingTextEditRequest } from "../settings/text-input";
 import type { UiContext } from "../settings/ui";
 import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
 import { parseHostObservation, type HostObservation } from "./host-observation";
-import { hostResourceDisplayRows } from "./host-resources-view";
+import { formatHostResourceRows, wrapHostResourceRow } from "./host-resources-view";
 import { countCodePoints, sanitizeBounded, sanitizeCellText } from "./sidebar-text";
 
 export type { SidebarNativeCliTarget } from "./sidebar-dto-fields";
@@ -3320,16 +3319,6 @@ const PEER_DEFAULT_LISTEN_PORT = "8088";
 const DIAGNOSTICS_CLEARED_NOTICE = "Terminal warning cleared; the diagnostics log was kept";
 const ITEM_KEY_PREFIX = "item:";
 
-const HOST_RESOURCE_ROW_MAX_CODEPOINTS = 2048;
-
-/** Never turn changed or overlong observation text into a false partial path. */
-function sanitizeHostResourceRow(value: string): string {
-  const sanitized = sanitizeCellText(value);
-  return sanitized !== value || [...sanitized].length > HOST_RESOURCE_ROW_MAX_CODEPOINTS
-    ? "! Resource row unavailable: text was changed or too long"
-    : sanitized;
-}
-
 type KeyEventType = "press" | "repeat" | "release";
 
 /** Exact, modifier-aware fallback for parameterized function-key CSI packets. */
@@ -3419,23 +3408,6 @@ function toggleDisplayName(key: string): string {
     .split("+")
     .map((part) => (/[a-z]/.test(part.charAt(0)) ? part.charAt(0).toUpperCase() + part.slice(1) : part))
     .join("+");
-}
-
-/** Wrap one already-sanitized read-only row without dropping mount text. */
-function wrapHostResourceRow(text: string, cols: number): string[] | undefined {
-  if (text === "") return [""];
-  const total = visibleWidth(text);
-  const lines: string[] = [];
-  let column = 0;
-  while (column < total) {
-    const part = sliceByColumn(text, column, cols, true);
-    if (part === "") return undefined;
-    const width = visibleWidth(part);
-    if (width <= 0) return undefined;
-    lines.push(part);
-    column += width;
-  }
-  return lines.length > 0 ? lines : [""];
 }
 
 /**
@@ -8723,7 +8695,7 @@ export class SidebarController {
     if (footerLines === undefined || identityLines === undefined || visibleWidth(" Host resources ") > cols) {
       return this.renderTooSmall(cols, rows);
     }
-    const wrapped = this.hostResourceWrappedRows(view, cols);
+    const wrapped = formatHostResourceRows(view, cols);
     if (wrapped === undefined) return this.renderTooSmall(cols, rows);
     const listRows = rows - 1 - identityLines.length - footerLines.length;
     if (listRows < 1) return this.renderTooSmall(cols, rows);
@@ -13076,25 +13048,6 @@ export class SidebarController {
     this.onInvalidate?.();
   }
 
-  /** The rows shared by the old plain renderer and the targeted screen. */
-  private hostResourceWrappedRows(view: HostResourcesView, cols: number): string[] | undefined {
-    // Even while loading/failing, absent facts remain explicitly unavailable;
-    // no fallback zero or stale cached measurement is invented.
-    const detailRows = hostResourceDisplayRows(view.status === "ready" ? view.observation : null);
-    const logicalRows = [
-      ...(view.status === "loading" ? ["Observing host resources…"] : []),
-      ...(view.status === "error" ? [`! ${view.error ?? "Host observation unavailable"}`] : []),
-      ...detailRows,
-    ];
-    const wrapped: string[] = [];
-    for (const row of logicalRows) {
-      const parts = wrapHostResourceRow(sanitizeHostResourceRow(row), cols);
-      if (parts === undefined) return undefined;
-      wrapped.push(...parts);
-    }
-    return wrapped;
-  }
-
   private hostResourcesTransactionActive(session: ReviewSettingsSession): boolean {
     return this.hostResourcesTransaction && this.reviewSettingsSession === session
       && !session.closed && !session.lifetime.signal.aborted
@@ -13233,7 +13186,7 @@ export class SidebarController {
           viewport.fit(1);
           const hostLines = viewport.component.render(width);
           pointer.track(width, 0);
-          const wrapped = this.hostResourceWrappedRows(view, width);
+          const wrapped = formatHostResourceRows(view, width);
           if (wrapped === undefined) {
             region = undefined;
             return hostLines;

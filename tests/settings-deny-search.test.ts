@@ -58,6 +58,7 @@ import {
   retainedDenySelect,
   type DenyPickerRow,
 } from "../src/settings/deny-picker";
+import type { TextFieldMouseEvent, TextFieldMouseResult } from "../src/text-field-mouse";
 import {
   filterBySavedSearch,
   matchSavedSearchText,
@@ -184,8 +185,12 @@ interface DriveResult {
   /** Raw frames: the initial render, then one render after every key. */
   frames: string[][];
   picked: { key: string | undefined; query: string };
-  /** The live component, for post-settle focus/render probes. */
-  component: { render(width: number): string[]; focused?: boolean };
+  /** The live component, for focus, render, and pointer probes. */
+  component: {
+    render(width: number): string[];
+    focused?: boolean;
+    handleMouse?(event: TextFieldMouseEvent): TextFieldMouseResult | undefined;
+  };
 }
 
 /**
@@ -207,6 +212,8 @@ async function drivePicker(
     host?: MenuTuiHost;
     width?: number;
     saveControl?: SettingsSaveControl;
+    /** Observe the live component after one scripted input, before the next. */
+    afterInput?: (index: number, component: DriveResult["component"]) => void;
   } = {},
 ): Promise<DriveResult> {
   const frames: string[][] = [];
@@ -244,6 +251,7 @@ async function drivePicker(
           }
           shown.handleInput(key);
           frames.push(shown.render(width));
+          options.afterInput?.(index, shown);
         }
         if (!settled) {
           failures.push("the scripted keys did not settle the picker");
@@ -651,6 +659,58 @@ test("a bracketed paste is opaque query text, even when split across chunks", { 
   assert.deepEqual(toolNamesOf(split.frames[4]!), INVENTORY_NAMES.filter((name) => name.startsWith("mcp__delta__")));
   assert.deepEqual(split.picked, { key: "tool:mcp__delta__read_0", query: "mcp__delta" });
   assert.equal(saveControl.saveRequested, false);
+
+  // Split either the first end marker or the second start marker. Enter and
+  // Ctrl+S inside the second paste must not act on the picker.
+  for (const boundary of [
+    ["first\x1b[20", `1~${PASTE_START}second`],
+    [`first${PASTE_END}\x1b[20`, "0~second"],
+  ]) {
+    const chunks = [PASTE_START, ...boundary, KEY_ENTER, CTRL_S, PASTE_END];
+    const expected = new PinnedInput();
+    for (const chunk of chunks) expected.handleInput(chunk);
+    const result = await drivePicker([...chunks, KEY_ESCAPE], { host, saveControl });
+    assert.equal(saveControl.saveRequested, false, "a pasted Ctrl+S in the second paste never saves");
+    assert.deepEqual(result.picked, { key: undefined, query: expected.getValue() },
+      "split markers preserve ownership and a fresh Escape still cancels");
+  }
+
+  // Two complete pastes in one chunk must leave no paste ownership behind.
+  // In particular, the next fresh Escape is an action, not more query text.
+  const consecutivePaste = `${PASTE_START}alpha${PASTE_END}${PASTE_START}beta\r${PASTE_END}`;
+  const consecutiveReference = new PinnedInput();
+  consecutiveReference.handleInput(consecutivePaste);
+  let mouseProbed = false;
+  let mouseResult: TextFieldMouseResult | undefined;
+  const consecutive = await drivePicker([consecutivePaste, KEY_ESCAPE], {
+    host: { ...pinnedRealHost(), matchesCtrlS: (data: string) => matchesKey(data, Key.ctrl("s")) },
+    saveControl,
+    afterInput(index, component) {
+      if (index !== 0) return;
+      const frame = component.render(80);
+      const queryRow = frame.findIndex((line) => stripAnsi(line).startsWith(">"));
+      if (queryRow < 0) return;
+      mouseProbed = true;
+      mouseResult = component.handleMouse?.({
+        type: "press",
+        button: "left",
+        x: 3,
+        y: queryRow,
+        screenX: 3,
+        screenY: queryRow,
+        width: 80,
+        height: frame.length,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      });
+    },
+  });
+  assert.equal(mouseProbed, true, "the consecutive-paste probe reached the live query row");
+  assert.equal(mouseResult?.handled, true, "mouse routing recovers after consecutive pastes");
+  assert.equal(saveControl.saveRequested, false, "pasted controls in either paste never save");
+  assert.deepEqual(consecutive.picked, { key: undefined, query: consecutiveReference.getValue() },
+    "both pastes stay opaque and the following Escape cancels");
 });
 
 test("held keys never replay host actions while navigation and editing repeat", { timeout: TEST_TIMEOUT_MS }, async () => {

@@ -533,22 +533,36 @@ function fakeBuildArtifacts(eligibility: Eligibility) {
   };
 }
 
-function seedOwnedDraft(github: MockGithub, repo: SyntheticRepo, releaseId: number) {
+// Seed the b2 tag, then an asset-free draft. The body decides ownership, so
+// every caller states it.
+function seedDraft(
+  github: MockGithub,
+  repo: SyntheticRepo,
+  releaseId: number,
+  draft: Pick<MockRelease, "body"> & Partial<Pick<MockRelease, "tag_name" | "target_commitish" | "name" | "html_url">>,
+) {
   github.tags.set("refs/tags/b2", repo.mergeCommit);
   github.releases.set(releaseId, {
     id: releaseId,
-    tag_name: "b2",
-    // Old-style draft created before the identity fix: target_commitish fell
-    // back to GitHub's default branch.
-    target_commitish: "main",
-    name: "b2",
-    body: publish.releaseBody(eligibilityFor(repo), undefined),
+    tag_name: draft.tag_name ?? "b2",
+    target_commitish: draft.target_commitish ?? "main",
+    name: draft.name ?? "b2",
+    body: draft.body,
     draft: true,
     prerelease: true,
     make_latest: "false",
     assets: [],
-    html_url: "https://example.com/draft",
+    html_url: draft.html_url ?? "https://example.com/draft",
     upload_url: `${UPLOADS_BASE}/releases/${releaseId}/assets?name={name}&label={label}`,
+  });
+}
+
+function seedOwnedDraft(github: MockGithub, repo: SyntheticRepo, releaseId: number) {
+  seedDraft(github, repo, releaseId, {
+    // Old-style draft created before the identity fix: target_commitish fell
+    // back to GitHub's default branch.
+    target_commitish: "main",
+    body: publish.releaseBody(eligibilityFor(repo), undefined),
   });
 }
 
@@ -758,21 +772,7 @@ test("unowned draft fails closed without modification", async () => {
   const repo = makeRepo();
   const github = new MockGithub();
   try {
-    github.tags.set("refs/tags/b2", repo.mergeCommit);
-    const releaseId = 93;
-    github.releases.set(releaseId, {
-      id: releaseId,
-      tag_name: "b2",
-      target_commitish: "main",
-      name: "b2",
-      body: "some other builder's draft",
-      draft: true,
-      prerelease: true,
-      make_latest: "false",
-      assets: [],
-      html_url: "https://example.com/draft",
-      upload_url: `${UPLOADS_BASE}/releases/${releaseId}/assets?name={name}&label={label}`,
-    });
+    seedDraft(github, repo, 93, { body: "some other builder's draft" });
     const before = JSON.stringify(github.releaseByTag("b2"));
     await assert.rejects(publishWith(repo, github), /not owned by this builder/);
     assert.equal(JSON.stringify(github.releaseByTag("b2")), before);
@@ -1215,20 +1215,11 @@ test("orphaned owned draft with detached tag identity fails closed without creat
     // carrying the exact b2 ownership marker in its body, but stored under a
     // synthetic untagged tag_name. Tag-based discovery cannot see it; a
     // retry that blindly created a new draft would duplicate it.
-    github.tags.set("refs/tags/b2", repo.mergeCommit);
-    const releaseId = 99;
-    github.releases.set(releaseId, {
-      id: releaseId,
+    seedDraft(github, repo, 99, {
       tag_name: github.syntheticUntaggedTagName,
-      target_commitish: "main",
       name: "b2 (pi-review-gate 0.1.0-dev.2)",
       body: publish.releaseBody(eligibilityFor(repo), undefined),
-      draft: true,
-      prerelease: true,
-      make_latest: "false",
-      assets: [],
       html_url: "https://example.com/orphan-draft",
-      upload_url: `${UPLOADS_BASE}/releases/${releaseId}/assets?name={name}&label={label}`,
     });
     await assert.rejects(
       publishWith(repo, github),
@@ -1562,20 +1553,7 @@ test("a draft whose authoritative provenance has an incompatible schema is not o
       ),
       "```",
     ].join("\n") + "\n";
-    github.tags.set("refs/tags/b2", repo.mergeCommit);
-    github.releases.set(42, {
-      id: 42,
-      tag_name: "b2",
-      target_commitish: repo.mergeCommit,
-      name: "b2",
-      body,
-      draft: true,
-      prerelease: true,
-      make_latest: "false",
-      assets: [],
-      html_url: "https://example.com/draft",
-      upload_url: `${UPLOADS_BASE}/releases/42/assets?name={name}&label={label}`,
-    });
+    seedDraft(github, repo, 42, { target_commitish: repo.mergeCommit, body });
     await assert.rejects(publishWith(repo, github), /not owned by this builder/);
     // Untouched: no writes at all, body byte-identical.
     const writes = github.requests.filter((request) => request.method !== "GET");

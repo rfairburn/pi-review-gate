@@ -1095,48 +1095,16 @@ private val FRAME_KEYS: Map<String, Set<String>> = mapOf(
 	"copy_end" to setOf("type", "subscriptionId", "copyId", "sequence"),
 )
 
-private val REQUIRED_KEYS: Map<String, Set<String>> = mapOf(
-	"hello" to setOf("service", "major", "minor", "capabilities"),
-	"hello_ack" to setOf("service", "major", "minor", "capabilities"),
-	"subscribe" to setOf("subscriptionId", "hostRunId", "sessionId", "cols", "rows"),
-	"subscribed" to setOf("subscriptionId", "sessionId", "hostRunId"),
-	"resize" to setOf("subscriptionId", "cols", "rows"),
-	"unsubscribe" to setOf("subscriptionId"),
-	"unsubscribed" to setOf("subscriptionId"),
-	"end" to setOf("subscriptionId", "code"),
-	"error" to setOf("code"),
-	"content_begin" to setOf(
-		"subscriptionId",
-		"transferId",
-		"hostRunId",
-		"sessionId",
-		"nativeSession",
-		"sequence",
-		"geometry",
-		"inputModes",
-		"byteLength",
-		"chunkCount",
-	),
-	"content_chunk" to setOf("subscriptionId", "transferId", "index", "data"),
-	"content_end" to setOf("subscriptionId", "transferId", "sequence"),
-	"input" to setOf("subscriptionId", "inputId", "ordinal", "source", "inputModes", "kind", "data"),
-	"input_begin" to setOf(
-		"subscriptionId",
-		"inputId",
-		"ordinal",
-		"source",
-		"inputModes",
-		"kind",
-		"byteLength",
-		"chunkCount",
-	),
-	"input_chunk" to setOf("subscriptionId", "inputId", "index", "data"),
-	"input_end" to setOf("subscriptionId", "inputId", "ordinal"),
-	"copy" to setOf("subscriptionId", "copyId", "sequence", "source", "dispatchId", "event"),
-	"copy_begin" to setOf("subscriptionId", "copyId", "sequence", "source", "dispatchId", "byteLength", "chunkCount"),
-	"copy_chunk" to setOf("subscriptionId", "copyId", "index", "data"),
-	"copy_end" to setOf("subscriptionId", "copyId", "sequence"),
+/** The only keys a frame may leave out. */
+private val OPTIONAL_KEYS: Map<String, Set<String>> = mapOf(
+	"error" to setOf("subscriptionId"),
+	"content_begin" to setOf("inputSource"),
 )
+
+/** Every other key is required; [buildFrame] has already read `type` before it checks these. */
+private val REQUIRED_KEYS: Map<String, Set<String>> = FRAME_KEYS.mapValues { (type, keys) ->
+	keys - "type" - OPTIONAL_KEYS[type].orEmpty()
+}
 
 /**
  * Build one validated frame from one parsed JSON object. Unknown keys (including

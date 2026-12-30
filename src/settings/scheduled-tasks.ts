@@ -563,22 +563,30 @@ export function expandScheduledTaskWorkspaces(catalog: ScheduledTaskCatalog): Sc
 }
 
 /**
- * Save-time validation for the staged scheduled-task catalog. Every entry
- * must be complete and consistent: a real cron expression, non-empty
- * instructions, an existing authorized workspace directory for the subtask
- * destination (a leading `~`/`~/...` is already expanded to its absolute home
- * path by the save boundary; an orchestrator-turn entry never dispatches into
- * a workspace, so it saves without one), a worker override that resolves in
- * the independent catalog (research-capable for research tasks), and a
- * task-local reviewer set that resolves like any global one.
+ * Why a subtask entry's pinned worker cannot serve it, or undefined when it can
+ * (or when nothing is pinned or dispatched to a worker). This ignores `enabled`:
+ * each caller decides which entries to check and words its own message.
  */
-function unservablePinReason(entry: ScheduledTaskEntryConfig, workerResources: WorkerResourceCatalog, config: ReviewGateConfig): string | undefined {
+function unservablePin(
+  entry: ScheduledTaskEntryConfig,
+  workerResources: WorkerResourceCatalog,
+  config: ReviewGateConfig,
+): "missing" | "not-research-capable" | undefined {
   if ((entry.destination ?? "subtask") !== "subtask" || entry.workerResourceId === undefined) return undefined;
-  const resource = Object.prototype.hasOwnProperty.call(workerResources, entry.workerResourceId)
-    ? workerResources[entry.workerResourceId]
+  return pinnedWorkerProblem(entry, workerResources, config);
+}
+
+/** Both callers have already checked the destination and presence of a pin. */
+function pinnedWorkerProblem(
+  entry: ScheduledTaskEntryConfig,
+  workerResources: WorkerResourceCatalog,
+  config: ReviewGateConfig,
+): "missing" | "not-research-capable" | undefined {
+  const resource = Object.prototype.hasOwnProperty.call(workerResources, entry.workerResourceId!)
+    ? workerResources[entry.workerResourceId!]
     : undefined;
-  if (!resource) return "no longer exists";
-  return entry.kind === "research" && !workerResourceSupportsResearch(config, resource.selection) ? "cannot run research tasks" : undefined;
+  if (!resource) return "missing";
+  return entry.kind === "research" && !workerResourceSupportsResearch(config, resource.selection) ? "not-research-capable" : undefined;
 }
 
 /**
@@ -613,8 +621,9 @@ export function disableUnservableScheduledTasks(
   let next: ScheduledTaskCatalog | undefined;
   for (const [id, entry] of Object.entries(catalog)) {
     if (!entry.enabled) continue;
-    const reason = unservablePinReason(entry, workerResources, config);
-    if (!reason || unservablePinReason(entry, liveResources, live) !== undefined) continue;
+    const problem = unservablePin(entry, workerResources, config);
+    if (!problem || unservablePin(entry, liveResources, live) !== undefined) continue;
+    const reason = problem === "missing" ? "no longer exists" : "cannot run research tasks";
     next ??= { ...catalog };
     setCatalogKey(next, id, { ...entry, enabled: false });
     disabledTaskIds.push(id);
@@ -623,6 +632,16 @@ export function disableUnservableScheduledTasks(
   return { catalog: next ?? catalog, warnings, disabledTaskIds };
 }
 
+/**
+ * Save-time validation for the staged scheduled-task catalog. Every entry
+ * must be complete and consistent: a real cron expression, non-empty
+ * instructions, an existing authorized workspace directory for the subtask
+ * destination (a leading `~`/`~/...` is already expanded to its absolute home
+ * path by the save boundary; an orchestrator-turn entry never dispatches into
+ * a workspace, so it saves without one), a worker override that resolves in
+ * the independent catalog (research-capable for research tasks), and a
+ * task-local reviewer set that resolves like any global one.
+ */
 export async function validateScheduledTasks(
   catalog: ScheduledTaskCatalog,
   workerResources: WorkerResourceCatalog,
@@ -655,15 +674,10 @@ export async function validateScheduledTasks(
     }
     // A disabled entry never dispatches; it may keep an unresolvable pin
     // (#465) until the user chooses an available worker and enables it.
-    if (entry.workerResourceId !== undefined && entry.enabled) {
-      const resource = Object.prototype.hasOwnProperty.call(workerResources, entry.workerResourceId)
-        ? workerResources[entry.workerResourceId]
-        : undefined;
-      if (!resource) return `Scheduled task ${id} references missing worker resource: ${entry.workerResourceId}`;
-      if (entry.kind === "research" && !workerResourceSupportsResearch(config, resource.selection)) {
-        return `Scheduled task ${id} worker resource is not research-capable: ${entry.workerResourceId}`;
-      }
-    }
+    const problem = entry.workerResourceId !== undefined && entry.enabled
+      ? pinnedWorkerProblem(entry, workerResources, config) : undefined;
+    if (problem === "missing") return `Scheduled task ${id} references missing worker resource: ${entry.workerResourceId}`;
+    if (problem === "not-research-capable") return `Scheduled task ${id} worker resource is not research-capable: ${entry.workerResourceId}`;
     if (entry.review?.mode === "selected") {
       if (entry.review.reviewers.length === 0) {
         return `Scheduled task ${id} review override selects no reviewers; choose Inherit or Off`;

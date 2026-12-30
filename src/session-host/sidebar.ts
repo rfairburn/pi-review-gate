@@ -17715,46 +17715,55 @@ export class SidebarController {
 
   private renderPeerRemoveConfirmPane(cols: number, rows: number): { lines: string[] } {
     this.peerConfirmDisplayed = false;
-    const target = this.peerRemoveTarget;
-    const header = " Remove destination? ";
-    const hints = wrapHintLines(["enter/y = remove", "esc/n = cancel"], cols);
-    const warnings = wrapHintLines([
-      "The saved destination and its local remembered key are forgotten.",
-      "The other host's receiving grant and its sessions are not changed.",
-    ], cols);
-    if (target === undefined || hints === undefined || warnings === undefined || visibleWidth(header) > cols) {
-      return this.renderTooSmall(cols, rows);
-    }
-    const nameLines = wrapExactField(`name: ${target.label}`, cols, 4);
-    const endpointLines = wrapExactField(`destination: ${target.endpoint}`, cols, 4);
-    if (nameLines === undefined || endpointLines === undefined) return this.renderTooSmall(cols, rows);
-    const targetLines = [...nameLines, ...endpointLines];
-    if (1 + targetLines.length + warnings.length + hints.length > rows) return this.renderTooSmall(cols, rows);
-    const lines = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of targetLines) lines.push(wrapRow(line, cols));
-    for (const line of warnings) lines.push(wrapRow(line, cols));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - hints.length)));
-    for (const line of hints) lines.push(wrapRow(line, cols));
-    this.peerConfirmDisplayed = true;
-    return { lines };
+    return this.renderPeerConfirmPane(
+      cols,
+      rows,
+      this.peerRemoveTarget,
+      (target) => `destination: ${target.endpoint}`,
+      " Remove destination? ",
+      ["enter/y = remove", "esc/n = cancel"],
+      [
+        "The saved destination and its local remembered key are forgotten.",
+        "The other host's receiving grant and its sessions are not changed.",
+      ],
+    );
   }
 
   private renderPeerRevokeConfirmPane(cols: number, rows: number): { lines: string[] } {
     this.peerConfirmDisplayed = false;
-    const target = this.peerRevokeTarget;
-    const header = " Revoke receiving permission? ";
-    const hints = wrapHintLines(["enter/y = revoke", "esc/n = cancel"], cols);
-    const warnings = wrapHintLines([
-      "This host may no longer connect here until it is approved again.",
-      "No session is stopped and the opposite direction is unchanged.",
-    ], cols);
+    return this.renderPeerConfirmPane(
+      cols,
+      rows,
+      this.peerRevokeTarget,
+      (target) => `key: ${target.fingerprint}`,
+      " Revoke receiving permission? ",
+      ["enter/y = revoke", "esc/n = cancel"],
+      [
+        "This host may no longer connect here until it is approved again.",
+        "No session is stopped and the opposite direction is unchanged.",
+      ],
+    );
+  }
+
+  /** Shared remove/revoke layout; only a complete frame enables confirmation. */
+  private renderPeerConfirmPane<T extends { readonly label: string }>(
+    cols: number,
+    rows: number,
+    target: T | undefined,
+    detail: (target: T) => string,
+    header: string,
+    hintSegments: readonly string[],
+    warningSegments: readonly string[],
+  ): { lines: string[] } {
+    const hints = wrapHintLines(hintSegments, cols);
+    const warnings = wrapHintLines(warningSegments, cols);
     if (target === undefined || hints === undefined || warnings === undefined || visibleWidth(header) > cols) {
       return this.renderTooSmall(cols, rows);
     }
     const nameLines = wrapExactField(`name: ${target.label}`, cols, 4);
-    const keyLines = wrapExactField(`key: ${target.fingerprint}`, cols, 4);
-    if (nameLines === undefined || keyLines === undefined) return this.renderTooSmall(cols, rows);
-    const targetLines = [...nameLines, ...keyLines];
+    const detailLines = wrapExactField(detail(target), cols, 4);
+    if (nameLines === undefined || detailLines === undefined) return this.renderTooSmall(cols, rows);
+    const targetLines = [...nameLines, ...detailLines];
     if (1 + targetLines.length + warnings.length + hints.length > rows) return this.renderTooSmall(cols, rows);
     const lines = [wrapRow(header, cols, this.paint("header"))];
     for (const line of targetLines) lines.push(wrapRow(line, cols));

@@ -1,1 +1,0 @@
-- Use the session reporter’s existing busy status mapping when an agent starts. The reporter still shows `Working` immediately without probing for idleness.

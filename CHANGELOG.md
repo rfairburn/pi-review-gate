@@ -15,6 +15,390 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.409]
+
+- Clarify which folders shutdown keeps when Git is still running and where to find the retained folder path after a stalled workspace capture.
+
+- Show the total number of sessions across hosts in the sidebar title. With
+  remote sessions listed, `Sessions (3)` becomes
+  `Sessions (3 local, 8 total)`. The total leaves out remote sessions marked
+  `[stale]` and counts cards scrolled out of view. The cards themselves are
+  unchanged.
+
+- Honor wildcard steps in scheduled tasks’ day-of-month and day-of-week fields.
+  For example, `0 0 */2 * *` now runs on odd-numbered dates instead of every
+  night. Existing schedules with day steps may run less often.
+
+- Stop retrying without pause when an abandoned application lock cannot be
+  removed. If the system refuses the removal, as Windows can while another
+  program has the file open, the launcher now waits between attempts and gives up
+  at its normal time limit. An abandoned lock that can be removed is still taken
+  over immediately.
+
+- Report fresh landing conflicts with the same materialization outcome in the
+  settled result and durable manifest.
+
+  When the conflict callback confirms that markers and clean paths were written,
+  `result.landing.conflictMaterialized` is now `true`; when nothing was written,
+  the flag stays absent. Conflict detection, writes, and resolution are unchanged.
+
+- Detect Android native catalog changes from the published roster projection.
+
+  The roster endpoint kept a second copy of the last published catalog only to
+  decide when its scope advances. It now compares against the projection itself.
+  Withdrawing and re-advertising a catalog still starts a new scope each time,
+  so an older queued create stays refused; an unchanged catalog on a later
+  revision keeps its scope.
+
+- Derive required Android content-frame keys from the allowed-key table.
+
+  The reader listed every frame's keys twice, once as allowed and once as
+  required. Required keys now come from the allowed keys, leaving out only
+  `type`, which is read first, and the two optional keys: `subscriptionId` on
+  `error` and `inputSource` on `content_begin`. Accepted and refused frames are
+  unchanged.
+
+- Simplify Android content-channel staging without changing connection behavior.
+
+  Refusals now return directly from the registry's inline lock, and one non-null
+  ready value carries the transport, a single RESUME plan, and its send guard.
+  This removes nullable assertions and duplicate plan construction while keeping
+  refusal precedence, identity reads, rechecks, listener delivery, and cleanup.
+
+- Keep the Android content endpoint's in-flight copy header in one record.
+
+  The copy id, source, policy generation, and withheld state were four parallel
+  nullable fields that had to be set and cleared together. They now start and
+  end as one value. Copy delivery, withholding, deadlines, and replay refusal
+  are unchanged.
+
+- Extract shared Android driver request helpers while preserving lane-specific races.
+
+  Roster and selected-content lanes now use internal helpers for sending against
+  driver completion and awaiting replies against completion. Phase checks, selected
+  driver re-reads, reply types, STOPPED versus null failures, cancellation scope,
+  select ordering, endpoint ordering, and teardown remain unchanged.
+
+- Check the current session row for Android Close, Resume/Retry, Rename, and
+  Codex rename in one shared place instead of four identical copies. Each action
+  keeps its own refusal reasons and extra checks, and reports the same first
+  refusal as before.
+
+- Declare each Android roster frame schema's keys once instead of repeating
+  allowed and required key lists.
+
+  Schema lookup, allowed/required key checks, optional exceptions, schema order,
+  refusal behavior, and wire encoding are unchanged.
+
+- Define the recorded application-input stat fields once for the source index.
+
+  Recording, marker validation, and the unchanged-input check now read the same
+  ordered file and directory field lists. Record contents, digests, and reuse
+  decisions are unchanged.
+
+- Commit session status in the session-host broker through one shared step for
+  pushed frames, late activity replies, and pending activity replies. Each path
+  keeps its own admission checks, sequence check, and settlement order, and a
+  host callback that throws is still contained.
+
+- Move the BrowserSnapshot ref conversion out of the browser session manager and
+  into the semantic inspection module, next to the parser it uses. Snapshot
+  text, ref handles, size limits, and which refs stay usable are unchanged.
+
+- Build the BrowserWait condition details in one shared place for completed and
+  unavailable results. The displayed fields, wording, order, and styling are
+  unchanged.
+
+- Let the preparation authority take runtime/build directory names and the
+  generation prefix from the shared build engine.
+
+  Staging and recognition now use the same prefix. The accepted names,
+  publication rules and ownership checks are unchanged.
+
+- Share the cancellation acknowledgement and completion promise latches between
+  automatic and command-driven reviews while preserving notice timing, wording,
+  session guards and delivery behavior.
+
+- Use one set of code fence, heading and section scanning helpers for changelog
+  parsing, release folds and backport checks, instead of separate copies.
+  Accepted changelogs and fragments, error messages and their order, inserted
+  bytes and the release gates are unchanged.
+
+- Decode Claude transcript rows and their byte positions in one shared place for
+  the title read and the main transcript scan, instead of two identical loops.
+  Titles, membership, malformed-row handling, and read limits are unchanged.
+
+- Share one Claude SDK replay fixture across three executor adapter tests.
+
+  Test-only: the tool-observation, invalid-parent scope-gap, and structured
+  non-media result cases in `tests/executor-adapters.test.ts` now build their
+  adapter through one file-local helper instead of three identical stubs. Each
+  test still gets a fresh query and adapter, and its messages and assertions
+  are unchanged.
+
+- Point the browser guide to the permissions guide for clipboard grant and
+  revocation details, keeping clipboard scope and safety warnings with the tool.
+
+- Move the bounded Codex root item projection out of the native Codex TUI relay
+  into its own module. The relay keeps sockets, authentication, the metadata tap,
+  and request correlation, and still exports the same names. Item limits,
+  clipping, redaction, and captured payloads are unchanged.
+
+- Assemble chunked viewport, native input, and native copy payloads with one
+  shared internal buffer owner instead of three identical copies. Each kind of
+  transfer keeps its own header checks and replay rules, and the same transfers
+  are accepted or refused with the same error codes as before.
+
+- Share the release publisher's refusal to duplicate a detached owned draft.
+
+  Release-branch and legacy publishing now use one private check for the same
+  diagnostic. Release branches still refuse before reserving a tag, and legacy
+  publishing still refuses after ensuring its tag and before creating a draft.
+
+- Derive a queued task's dispatch state in one place for inspection, tool cards,
+  and the scheduling counts. A queued task with a reserved launch or a runtime is
+  still reported as starting, any other queued task as waiting for capacity, and
+  dispatch order and stored records are unchanged.
+
+- Use one shared check for unsupported control characters in captured command
+  output and native tool evidence, so the two can't drift apart. Which text is
+  kept, stripped or omitted is unchanged.
+
+- Move execution path identity and positive-absence checks into a neutral leaf
+  module so durable storage no longer loads restore policy.
+
+  The original restore exports remain available for compatibility, while ENOENT,
+  ancestor, and symlink semantics are unchanged.
+
+- Route the external-agent reference guard through the shared pre-cascade
+  baseline helpers, removing duplicated comparison logic while preserving
+  resource IDs, deep equality, and the exact conflict error.
+
+- Share failed spawned-child listener cleanup between the native CLI and Pi
+  launch paths in `src/session-host/instances.ts`, preserving fallback exit
+  registration, disposal order, contained errors, and fail-closed ownership.
+
+- Consolidate Git blob object ID hashing in one shared leaf helper.
+
+  Checkpoint records and wave landing now use the same in-memory implementation
+  for SHA-1 and SHA-256 repositories. Streaming hashes, file-read budgets,
+  object-format selection, and landing behavior remain unchanged.
+
+- Share GitRead per-file patch page shaping without changing patch output.
+
+  The `show(file)` and `diff(file)` paths now use one pure helper for hunk
+  metadata, text clipping, and continuation details while retaining their
+  existing execution, headers, diff basis, and error behavior.
+
+- Move host-resource row projection, sanitization, and wrapping into the pure
+  host-resources view formatter without changing sidebar rendering behavior.
+
+- Use the same Unicode boundary check for tool protection identity fields and
+  quoted text. Identity fields still stop at 256 UTF-16 code units or just
+  before a character that would cross that limit.
+
+- Share how in-place execution settles a resumed turn that did not complete.
+  Deferred steering, steering that interrupts a review, and corrections now build
+  the cancelled, timed-out, or failed result in one place. Statuses, summaries,
+  and recorded fields are unchanged.
+
+- Move task evidence assembly for `SubtasksInspect` beside its evidence reads.
+
+  The background controller still resolves the task and its artifact directory.
+  Root checks, operation-record refusals, live task fields, and results are
+  unchanged.
+
+- Share one kernel exit watcher between the native Main and POSIX launcher test
+  harnesses instead of keeping two copies of the same state machine. The
+  launcher harness still requires its pinned interpreter, working directory, and
+  confined environment; registration, exit and error handling, deadlines, and
+  stop escalation are unchanged.
+
+- Share one path classification between planning a wave landing and rechecking it
+  before writing. Both steps still observe the source separately, and conflict
+  messages, line-ending equivalence, and write checks are unchanged.
+
+- Share the session host's seven status fields between registrar updates and
+  sidebar rows while preserving their values, order, nullish defaults, and
+  separate activity handling.
+
+- Share one evidence-settings fixture across the native review coordinator tests.
+
+  Test-only: `selectEvidence` moves unchanged into the test file's shared
+  harness section and replaces the equivalent inline config updates, including
+  the restart-recovery fixtures. Updates that also change other settings or
+  start from a different config stay inline. Test names, assertions, and
+  reviewed behavior are unchanged.
+
+- Share common native IO fixture construction between `openInputCase` and
+  `openRedrawCase`, and reuse it for equivalent inline native IO setup.
+
+  Test-only: `tests/session-host-network-session-content-host.test.ts` builds
+  fresh row-a fixtures through one helper while preserving each test's setup
+  order, geometry, modes, optional bounds and authorization, teardown,
+  assertions, test names, and behavior. Fixtures with shared, preconfigured,
+  timed, custom-host, or multi-row setup stay inline.
+
+- Extract a shared synchronous environment copy for native version probes.
+
+  Windows and POSIX keep their separate probe composition while sharing removal
+  of bootstrap and prepared hook/review markers without mutating the launch
+  environment.
+
+- Build WebFetch and BrowserExtract page requests in one shared place instead of
+  two identical copies. Argument validation, reported request details, and what
+  each tool asks its page cache for are unchanged.
+
+- Share the Network remove and revoke confirmation layout without changing its
+  target-specific text, wrapping, or confirmation eligibility.
+
+  The two panes now use one private formatter while retaining their distinct
+  frozen targets, warnings, hints, geometry fallbacks, and Enter/y behavior.
+
+- Check workspace text and native target labels in session Create requests with
+  one shared single-line text rule instead of two identical copies. Each keeps
+  its own character and byte limits, and the same text is accepted or refused as
+  before.
+
+- Share one live viewer guard across the peer coordinator's descriptive support
+  facts.
+
+  Native naming, blank Pi create, workspace create, and rename repeated the same
+  connection checks and capability read. They now use one internal helper. Check
+  order, live reads, treating a failed read as unsupported, and the extra clone
+  prerequisite are unchanged.
+
+- Leave the Windows `Path` spelling lookup for Pi child launches to the packaged
+  launcher helper, which already finds `PATH` in any letter case. The extension
+  no longer copies the environment to do the same thing first. Which Pi is
+  found, the error when it is missing, and custom commands are unchanged.
+
+- Share one waiter queue implementation between Pi's two settlement counts.
+
+  The wake-hint count and the final-settlement count each kept their own copy
+  of the wait, release, and failure code. Both now use the same mechanism while
+  staying independent. Event meanings, guard order, error messages, waiter
+  order, and teardown are unchanged.
+
+- Keep each pending-question popup row's text, clickable item, and editor row
+  together through wrapping, scrolling, and framing instead of matching
+  separate arrays by position. Popup layout, scrolling, and pointer behavior
+  are unchanged.
+
+- Use the tool inventory’s codemode name in duplicate-call preflight so both recognize the same tool.
+
+- Share the active queued-user-input predicate between notice counts and release
+  processing so both paths select the same non-terminal deliveries without
+  changing ordering or ledger behavior.
+
+- Share the synthetic Android release test tool output, signing certificate
+  constant and three Android assets through shared fixture helpers. `release-branch-publish.test.ts`
+  and `release-publish.test.ts` keep their build numbers, signing labels,
+  checksums, asset bytes, provenance formatting and assertions unchanged.
+
+- Share the existing renderable-component predicate across presentation,
+  message, and tool-result expansion adapters.
+
+  This behavior-preserving refactor keeps non-renderable values on their
+  existing fallback paths and leaves expansion state, hints, and backgrounds
+  unchanged.
+
+- Use the session reporter’s existing busy status mapping when an agent starts. The reporter still shows `Working` immediately without probing for idleness.
+
+- Share the Subtasks result renderers' operation names, dispatch projection,
+  and request/control matching in one renderer-neutral helper module.
+
+  This is a behavior-preserving refactor: collapsed and expanded display,
+  redaction, clipping, and fallback rules remain unchanged.
+
+- Resume a delegated executor through one shared path for deferred steering,
+  review steering, corrections and pass confirmation. Each still follows a
+  failover successor, numbers its turns and reports failures as before.
+
+- Retain review cycle records, publication-failure markers and final review
+  reports as subtask evidence through one budget helper, and read cycle
+  identity through one decoder. Which records are kept or counted as omitted,
+  their digests and order, and every refusal note are unchanged.
+
+- Centralize successful reviewer process metadata decoration across the four reviewer
+  adapters as a behavior-preserving refactor, retaining result identity, optional
+  fields, and diagnostic precedence.
+
+- Share create-slot admission and acquisition across the roster bridge viewer's
+  Pi, session-spawn, and native create requests.
+
+  All three share the busy and limit checks, pending slot and deadline.
+  Spawn still serializes its request and obtains its ID before spending a
+  request number. Send checks, clone deadlines and results are unchanged.
+
+- Unify roster bridge binding, run, and subscription-lifetime authorization guards.
+
+  Create, rename, Saved, and Review-settings lanes keep their existing admission
+  and reply boundaries while sharing the same live-state proofs.
+
+- Share one Saved picker catalog-row DTO projection between initial listing and
+  search so the paths cannot drift; fresh objects, fields, and result order stay
+  unchanged.
+
+- Check a saved conversation through one shared helper before resuming or
+  deleting it, so the two paths cannot drift apart. Refusal reasons and their
+  order are unchanged. Resuming still requires the recorded workspace to exist;
+  deleting does not.
+
+- Share one rule for whether a scheduled task's pinned worker can run it.
+
+  Automatic disabling and Save validation each checked for a missing worker or
+  one that cannot run research. Both now use the same check. Which tasks are
+  disabled or rejected, the order of errors, and all messages are unchanged.
+
+- Move the latest-disk catalog merges and post-validation reference checks of a
+  settings Save out of `persistReviewSettings` into named synchronous functions
+  in their own module. What a Save merges, preserves, refuses, and writes is
+  unchanged.
+
+- Share the scripted plain-selector driver across the four settings
+  transaction suites, keeping each suite's UI setup, fixtures, probes, and
+  assertions intact while preserving its existing failure text, show-capture
+  timing, option-list aliasing, and Ctrl+S latch behavior.
+
+- Give the settings menu's save warnings one shared order.
+
+  Applying for the session, saving to disk, and saving from a session each
+  listed validation, schedule-disable, and tool-protection warnings by hand.
+  They now read them through one internal helper. Notice order, levels, text,
+  repeated warnings, and the closing disk-save notice are unchanged.
+
+- Choose the collapsed `ShellStart`, `ShellList`, `ShellLog`, `ShellSend` and
+  `ShellStop` card through one shared helper instead of five identical copies.
+  Partial, missing-detail, stream-failure and error results show the same cards
+  as before, and each tool keeps its own layout.
+
+- Move the session host sidebar's defensive copy of the Network snapshot into
+  its own module, with the field rules it shares with local roster rows in a
+  second one. The same snapshots are accepted, trimmed or refused, and the
+  sidebar looks and behaves as before.
+
+- Simplify stream-failure context scanning to collect only actual tool result IDs,
+  removing the unused assistant-call set while preserving result suppression,
+  deduplication, and diagnostic warnings.
+
+- Share mouse, keyboard and key-release forwarding between expansion hints
+  and tool row backgrounds. Wrapping a view still leaves unhandled events
+  available to the host.
+
+- Build the per-task results for a running wave's manifest in one place instead
+  of three copies. The manifest is still written when a worker starts, on
+  executing, reviewing and correcting updates, and when a worker settles, and
+  its contents are unchanged.
+
+- Remove unused request metadata from the web result renderer. Search and
+  page details still use the same request and response values in the same order.
+
+- Give the worker priority editor's working route one private owner in
+  `src/settings/workers.ts`. Add, reasoning, move, exclude, and Back now go
+  through it instead of each changing and staging the route in the menu loop.
+  What is staged, and when, is the same as before.
+
 ## [0.1.0-dev.408]
 
 - Give reviewers the earlier version of a file that was empty before a tool

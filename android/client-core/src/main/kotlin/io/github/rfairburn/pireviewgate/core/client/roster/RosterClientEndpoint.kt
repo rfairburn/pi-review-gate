@@ -156,8 +156,7 @@ public class RosterClientEndpoint(
     private var renameSequence = 0L
     private var pendingNativeRename: PendingNativeRename? = null
     private var nativeRenameSequence = 0L
-    /** Effective catalog last published; only a real change advances the scope. */
-    private var nativeCatalogState: List<NativeCliTarget>? = null
+    /** Advances only when the published projection's effective catalog really changes. */
     private var nativeCatalogEpoch = 0L
     private var pendingSaved: PendingSaved? = null
     private var savedSequence = 0L
@@ -2774,11 +2773,10 @@ public class RosterClientEndpoint(
         // previous owner run's provider choice selectable.
         val nextCatalog = if (state == RosterProjectionState.CURRENT) nativeCliTargets else null
         val nextObservation = if (state == RosterProjectionState.CURRENT) hostObservation else null
-        if (nextCatalog != nativeCatalogState) {
+        if (nextCatalog != previous.nativeCliTargets) {
             // One lifetime per effective catalog observation. Withdrawal and
             // re-advertisement are two changes, so an older queued create cannot
             // revive when the same pair reappears.
-            nativeCatalogState = nextCatalog
             nativeCatalogEpoch += 1L
         }
         val nextScope = if (nextCatalog == null || nextRun == null) {

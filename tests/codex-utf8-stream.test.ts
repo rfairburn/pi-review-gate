@@ -1269,14 +1269,14 @@ function framingChildSource(): string {
   ].join("\n");
 }
 
-/** Scoped observation of the adapter's newline-search workload: counts characters examined by String.prototype.indexOf("\n") calls made directly from the Codex adapter module, and nothing else. Installed only for one run in this per-file test process (top-level tests run sequentially) and always restored. */
+/** Scoped observation of the adapter's newline-search workload: counts characters examined by String.prototype.indexOf("\n") calls made directly from the Codex adapter or its app-server RPC module, and nothing else. Installed only for one run in this per-file test process (top-level tests run sequentially) and always restored. */
 interface NewlineSearchProbe {
   calls: number;
   examined: number;
   restore(): void;
 }
 
-const ADAPTER_MODULE_FRAME = /[\\/]execution[\\/]adapters[\\/]codex-cli\.(?:js|ts):\d+:\d+\)?$/;
+const ADAPTER_MODULE_FRAME = /[\\/]execution[\\/]adapters[\\/]codex-(?:cli|app-server-rpc)\.(?:js|ts):\d+:\d+\)?$/;
 
 function installAdapterNewlineSearchProbe(): NewlineSearchProbe {
   const original = String.prototype.indexOf;

@@ -175,12 +175,16 @@ async function until(predicate: () => boolean, timeoutMs = 1_000): Promise<void>
   }
 }
 
+function schedulerFixtureSwitchState() {
+  resetSchedulerRuntimeForTests();
+  delete process.env.PI_REVIEW_GATE_SCHEDULER;
+  return getSchedulerRuntime();
+}
+
 function runtimeFixture() {
   let nowMs = 1_700_000_000 * MINUTE;
   const clock = () => nowMs;
-  resetSchedulerRuntimeForTests();
-  delete process.env.PI_REVIEW_GATE_SCHEDULER;
-  const switchState = getSchedulerRuntime();
+  const switchState = schedulerFixtureSwitchState();
   const catalog: ScheduledTaskCatalog = {
     every: { name: "Every minute", cron: "* * * * *", enabled: true, kind: "execute", instructions: "do the thing", workspace: "/tmp/ws" },
   };
@@ -326,9 +330,7 @@ interface DueCall {
 function dispatchFixture(options: { entries?: string[]; failing?: ReadonlySet<string> } = {}) {
   const ids = options.entries ?? ["slow", "fast"];
   let nowMs = DUE_BASE;
-  resetSchedulerRuntimeForTests();
-  delete process.env.PI_REVIEW_GATE_SCHEDULER;
-  const switchState = getSchedulerRuntime();
+  const switchState = schedulerFixtureSwitchState();
   const catalog: ScheduledTaskCatalog = {};
   for (const id of ids) {
     catalog[id] = { name: `Entry ${id}`, cron: "* * * * *", enabled: true, kind: "execute", instructions: `do ${id}`, workspace: "/tmp/ws" };
@@ -558,9 +560,7 @@ function inFlightMap(runtime: ScheduledTaskRuntime): Map<string, Promise<void>> 
  */
 function overlapFixture() {
   let nowMs = DUE_BASE;
-  resetSchedulerRuntimeForTests();
-  delete process.env.PI_REVIEW_GATE_SCHEDULER;
-  const switchState = getSchedulerRuntime();
+  const switchState = schedulerFixtureSwitchState();
   const catalog: ScheduledTaskCatalog = {
     solo: { name: "Solo", cron: "* * * * *", enabled: true, kind: "execute", instructions: "do solo", workspace: "/tmp/ws" },
   };

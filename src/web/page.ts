@@ -307,39 +307,7 @@ export function extractWebPage(html: string, url: string): ExtractedWebPage {
     }
   }
 
-  const tables: WebTableDescriptor[] = [];
-  // Bounded traversal: never materializes a collection proportional to the
-  // document's table count.
-  const tableElements = collectBoundedElements(document, "table", MAX_TABLES);
-  for (const element of tableElements.elements) {
-    const table = tableData(element, tables.length + 1);
-    if (!table || table.rows.length < 2 || table.columns < 2) continue;
-    const start = blocks.length;
-    const markdownNotes = [...table.truncationNotes];
-    const chunks = tableMarkdownChunks(table.label, table.headers, table.rows, MAX_BLOCK_CHARS, markdownNotes);
-    for (const chunk of chunks) {
-      blocks.push({
-        index: blocks.length,
-        kind: "table",
-        markdown: chunk.markdown,
-        tableId: table.id,
-        tableLabel: table.label,
-        tableHeaders: table.headers,
-        tableRows: chunk.rows,
-      });
-    }
-    const truncated = [...new Set(markdownNotes)];
-    tables.push({
-      id: table.id,
-      label: table.label,
-      index: start,
-      endIndex: blocks.length - 1,
-      rows: table.rows.length,
-      columns: table.columns,
-      headers: table.headers,
-      ...(truncated.length > 0 ? { truncated: true, truncationNotes: truncated } : {}),
-    });
-  }
+  const tables = appendTableBlocks(document, blocks);
   dynamicContentReasons.push(...extractionDynamicReasons(blocks, scriptSignals));
   if (blocks.length === 0 && dynamicContentReasons.length === 0) {
     // Rooted but content-less documents (empty body, style/SVG-only, ...)
@@ -567,6 +535,43 @@ interface ParsedTable {
   rows: string[][];
   columns: number;
   truncationNotes: string[];
+}
+
+function appendTableBlocks(document: Document, blocks: WebPageBlock[]): WebTableDescriptor[] {
+  const tables: WebTableDescriptor[] = [];
+  // Bounded traversal: never materializes a collection proportional to the
+  // document's table count.
+  const tableElements = collectBoundedElements(document, "table", MAX_TABLES);
+  for (const element of tableElements.elements) {
+    const table = tableData(element, tables.length + 1);
+    if (!table || table.rows.length < 2 || table.columns < 2) continue;
+    const start = blocks.length;
+    const markdownNotes = [...table.truncationNotes];
+    const chunks = tableMarkdownChunks(table.label, table.headers, table.rows, MAX_BLOCK_CHARS, markdownNotes);
+    for (const chunk of chunks) {
+      blocks.push({
+        index: blocks.length,
+        kind: "table",
+        markdown: chunk.markdown,
+        tableId: table.id,
+        tableLabel: table.label,
+        tableHeaders: table.headers,
+        tableRows: chunk.rows,
+      });
+    }
+    const truncated = [...new Set(markdownNotes)];
+    tables.push({
+      id: table.id,
+      label: table.label,
+      index: start,
+      endIndex: blocks.length - 1,
+      rows: table.rows.length,
+      columns: table.columns,
+      headers: table.headers,
+      ...(truncated.length > 0 ? { truncated: true, truncationNotes: truncated } : {}),
+    });
+  }
+  return tables;
 }
 
 function tableData(table: Element, ordinal: number): ParsedTable | undefined {

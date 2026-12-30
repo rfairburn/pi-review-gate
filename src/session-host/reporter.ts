@@ -3061,8 +3061,7 @@ function createReporter(
 
   registerHook(pi, "agent_start", safe(() => {
     if (!active) return;
-    busy = true;
-    activity = ["Working"];
+    applyReadiness("busy");
     emit();
   }));
 

@@ -73,7 +73,7 @@
  * change is `unknown`, never a false "nothing was sent". Copies are assembled
  * atomically by the protocol helper, are delivered only to this endpoint's own
  * callback while the copy's exact source is still current, and are otherwise
- * discarded (one discard slot) without resets that would revive partial data.
+ * withheld for the rest of the assembly without resets that would revive partial data.
  * Nothing here reads the OS clipboard, emits OSC 52, or writes a PTY.
  */
 
@@ -417,6 +417,13 @@ interface PendingInput {
 	abort(): void;
 }
 
+/** The one native copy being consumed, from its admitted header until it ends. */
+interface ActiveCopy {
+	readonly source: NativeIoCopySource;
+	/** Set once the source is not current, and never cleared for this copy. */
+	withheld: boolean;
+}
+
 type InputFrameOutcome =
 	| { readonly outcome: "written" }
 	| { readonly outcome: "blocked"; readonly reason: NativeInputNotSentReason }
@@ -549,11 +556,8 @@ class ContentViewerBinding implements SessionContentViewer {
 	readonly #copyAssembler: NativeCopyAssembler;
 	/** Independent copy-assembly deadline; never the viewport idle deadline. */
 	#copyIdleTimer: NodeJS.Timeout | null = null;
-	/** The one copy currently being consumed but withheld because its source is not current. */
-	#copyDiscardId: string | null = null;
-	/** The paged copy whose header was admitted, until its assembly completes. */
-	#copyHeaderId: string | null = null;
-	#copyHeaderSource: NativeIoCopySource | null = null;
+	/** The one copy whose header was admitted, until its assembly completes or is reset. */
+	#activeCopy: ActiveCopy | null = null;
 	/** Ordered logical input operations; one operation's frames never interleave. */
 	#inputTail: Promise<void> = Promise.resolve();
 	readonly #pendingInputs = new Set<PendingInput>();
@@ -787,9 +791,7 @@ class ContentViewerBinding implements SessionContentViewer {
 		this.#clearIdleTimer();
 		this.#assembler.reset();
 		this.#copyAssembler.reset();
-		this.#copyDiscardId = null;
-		this.#copyHeaderId = null;
-		this.#copyHeaderSource = null;
+		this.#activeCopy = null;
 		this.#clearCopyTimer();
 		// Every pending logical input ends now with its truthful invocation status.
 		this.#abortPendingInputs();
@@ -858,9 +860,7 @@ class ContentViewerBinding implements SessionContentViewer {
 		this.#clearIdleTimer();
 		this.#assembler.reset();
 		this.#copyAssembler.reset();
-		this.#copyDiscardId = null;
-		this.#copyHeaderId = null;
-		this.#copyHeaderSource = null;
+		this.#activeCopy = null;
 		this.#clearCopyTimer();
 		// No pending input may be left dangling or keep a slot after retirement.
 		this.#abortPendingInputs();
@@ -1242,17 +1242,16 @@ class ContentViewerBinding implements SessionContentViewer {
 
 	/**
 	 * Withhold the copy assembly that is currently being consumed when a publication
-	 * leaves that copy's exact header source. The single discard slot is retained until
-	 * the assembly ends, so its remaining pages are still consumed (and validated) but
+	 * leaves that copy's exact header source. The mark is never cleared while the
+	 * assembly lasts, so its remaining pages are still consumed (and validated) but
 	 * never routed.
 	 */
 	#withholdActiveCopy(snapshot: SessionContentSnapshot): void {
-		const copyId = this.#copyHeaderId;
-		const source = this.#copyHeaderSource;
-		if (copyId === null || source === null) return;
+		const copy = this.#activeCopy;
+		if (copy === null) return;
 		const current = snapshot.meta.inputSource;
-		if (current === undefined || current === null || !nativeIoSourceEquals(source, current)) {
-			this.#copyDiscardId = copyId;
+		if (current === undefined || current === null || !nativeIoSourceEquals(copy.source, current)) {
+			copy.withheld = true;
 		}
 	}
 
@@ -1502,11 +1501,8 @@ class ContentViewerBinding implements SessionContentViewer {
 				return;
 			}
 			// The header's exact source decides routability for this one assembly. Only one
-			// copy is ever consumed at a time, so the header identity is the discard slot's
-			// lifetime marker.
-			this.#copyHeaderId = frame.copyId;
-			this.#copyHeaderSource = source;
-			this.#copyDiscardId = this.#copyRoutable(source) ? null : frame.copyId;
+			// copy is ever consumed at a time, so one record covers its whole lifetime.
+			this.#activeCopy = { source, withheld: !this.#copyRoutable(source) };
 		}
 		// The assembler enforces the exact subscription/copy tuple, contiguous chunk
 		// order, declared length, canonical text, one assembly, and the per-binding
@@ -1538,13 +1534,11 @@ class ContentViewerBinding implements SessionContentViewer {
 	}
 
 	#deliverCopy(copy: NativeIoCompletedCopy): void {
-		const withheld = this.#copyDiscardId !== null;
-		this.#copyDiscardId = null;
-		this.#copyHeaderId = null;
-		this.#copyHeaderSource = null;
+		const withheld = this.#activeCopy?.withheld === true;
+		this.#activeCopy = null;
 		if (withheld) {
 			// The one withheld assembly just ended (the helper allows exactly one), so its
-			// slot is released without ever routing its data.
+			// record is released without ever routing its data.
 			return;
 		}
 		// Completed data is re-checked, not just the header: a source change while
@@ -1571,9 +1565,7 @@ class ContentViewerBinding implements SessionContentViewer {
 			// An incomplete copy fails the current channel closed; nothing is retried
 			// and nothing remote is stopped.
 			this.#copyAssembler.reset();
-			this.#copyDiscardId = null;
-			this.#copyHeaderId = null;
-			this.#copyHeaderSource = null;
+			this.#activeCopy = null;
 			void this.#retire({ readyError: "transfer-failed", diagnostic: "content_rejected" });
 		});
 	}

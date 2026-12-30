@@ -36,6 +36,13 @@ const fakePiSettlementReceipt = [
   "const crypto=require('node:crypto');let ackGeneration=0;",
   "const ack=()=>{ackGeneration++;const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sessionId,childId,ackGeneration,pid])).digest('base64url');const receipt={version,sessionId,childId,settlement:ackGeneration,pid,mac};fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});" + RENAME_INTO_PLACE_SOURCE + "(fs,temporary,target);};",
 ];
+
+// Write an executable Node script: the shebang, then the given source lines.
+async function writeNodeScript(path: string, lines: readonly string[]): Promise<void> {
+  await writeFile(path, ["#!/usr/bin/env node", ...lines].join("\n"), "utf8");
+  await chmod(path, 0o755);
+}
+
 // #833: native Windows cannot spawn the shebang `.cjs` fake RPC children
 // directly (the real spawn fails with EFTYPE), so on win32 those children
 // launch through the host Node executable via the same host-admitted launch
@@ -361,8 +368,7 @@ test("Pi executor child loads the review-gate extension in executor role without
     const capture = join(root, "capture.json");
     const command = join(root, "env-capture-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -375,8 +381,7 @@ test("Pi executor child loads the review-gate extension in executor role without
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:'research complete'}});",
       "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const previousDisabled = process.env.PI_REVIEW_GATE_DISABLED;
     const previousExtraExtensions = process.env.PI_EXTRA_EXTENSIONS;
     // Simulate a parent context where the review gate is disabled and extra
@@ -447,8 +452,7 @@ test("Pi executor launches research workers with authorized native discovery act
     const environmentCapture = join(root, "environment.json");
     const command = join(root, "discovery-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -461,8 +465,7 @@ test("Pi executor launches research workers with authorized native discovery act
       "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:'research complete'}});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const adapter = new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command) });
     const result = await adapter.run({
       cwd: root,
@@ -509,8 +512,7 @@ test("Pi executor fails closed when agent_end and process lifetime provide no tr
     const artifactDir = join(root, "artifacts");
     const command = join(root, "unacknowledged-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "let input='';process.stdin.setEncoding('utf8');const out=(v)=>console.log(JSON.stringify(v));",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
@@ -518,8 +520,7 @@ test("Pi executor fails closed when agent_end and process lifetime provide no tr
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:'untrusted completion claim'}});",
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const result = await new PiExecutorAdapter({
       model: "provider/model",
       ...piFakeRpcLaunch(command),
@@ -551,8 +552,7 @@ test("Pi executor does not turn child termination into successful completion", {
     const artifactDir = join(root, "artifacts");
     const command = join(root, "terminated-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -561,8 +561,7 @@ test("Pi executor does not turn child termination into successful completion", {
       "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});setImmediate(()=>process.kill(process.pid,'SIGTERM'));}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const result = await new PiExecutorAdapter({
       model: "provider/model",
       command,
@@ -592,8 +591,7 @@ test("Pi executor contains a late RPC write after the child closed its stdin and
     const artifactDir = join(root, "artifacts");
     const command = join(root, "late-write-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -610,8 +608,7 @@ test("Pi executor contains a late RPC write after the child closed its stdin and
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "}});",
       "setInterval(()=>{},1000);",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const exits: Array<{ pid: number; code: number | null; signal: string | null }> = [];
     const result = await new PiExecutorAdapter({
       model: "provider/model",
@@ -704,8 +701,7 @@ test("Pi executor fails the shutdown/settlement race when the child exits zero b
     const artifactDir = join(root, "artifacts");
     const command = join(root, "zero-exit-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "let input='';process.stdin.setEncoding('utf8');const out=(v)=>console.log(JSON.stringify(v));",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
@@ -717,8 +713,7 @@ test("Pi executor fails the shutdown/settlement race when the child exits zero b
       "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});process.exit(0);}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const exits: Array<{ pid: number; code: number | null; signal: string | null }> = [];
     const started = Date.now();
     const result = await new PiExecutorAdapter({
@@ -756,8 +751,7 @@ test("Pi executor fails a final-response/shutdown race when the child exits zero
     const artifactDir = join(root, "artifacts");
     const command = join(root, "zero-exit-final-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -774,8 +768,7 @@ test("Pi executor fails a final-response/shutdown race when the child exits zero
       // prompt; the child only dies on the settlement read after agent_end.
       "else if(c.type==='get_state'){out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});if(++stateReads>1){fs.closeSync(0);process.exit(0);}}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const exits: Array<{ pid: number; code: number | null; signal: string | null }> = [];
     const result = await new PiExecutorAdapter({
       model: "provider/model",
@@ -820,12 +813,10 @@ test("Pi executor settles from a real child close that lands while durable PID p
     // Synthetic failing child: no model and no protocol — it exits 3 as fast
     // as the runtime allows, so its real 'close' can land while the parent is
     // still awaiting durable PID persistence (onProcessStart).
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "process.exit(3);",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
 
     const started = Date.now();
     const now = () => Date.now() - started;
@@ -915,8 +906,7 @@ test("Pi executor preserves an argumentless startup rejection after a zero-exit 
     const artifactDir = join(root, "artifacts");
     const command = join(root, "startup-exit-zero.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, ["#!/usr/bin/env node", "process.exit(0);"].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    await writeNodeScript(command, ["process.exit(0);"]);
 
     const started = Date.now();
     const now = () => Date.now() - started;
@@ -987,8 +977,7 @@ test("Pi compaction rejects an argumentless startup failure without prompting th
     const exitPath = join(root, "compaction-exit");
     const promptPath = join(root, "resumed-prompt");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       `const [launchCountPath,readyPath,exitPath,promptPath]=${JSON.stringify([launchCountPath, readyPath, exitPath, promptPath])};`,
@@ -996,8 +985,7 @@ test("Pi compaction rejects an argumentless startup failure without prompting th
       "process.on('SIGTERM',()=>{fs.writeFileSync(exitPath,String(count)+':0');process.exit(0)});",
       "process.stdin.on('data',chunk=>{fs.appendFileSync(promptPath,String(count)+':'+chunk);if(count>1)process.exit(0)});process.stdin.resume();",
       "if(count===1)fs.writeFileSync(readyPath,'ready');setInterval(()=>{},1000);",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
 
     let startCalls = 0;
     const exits: Array<{ code: number | null; signal: NodeJS.Signals | null }> = [];
@@ -1039,15 +1027,13 @@ test("Pi executor aborts startup while async identity persistence is pending and
     const promptPath = join(root, "prompt-received");
     const readyPath = join(root, "child-ready");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       `const exitPath=${JSON.stringify(exitPath)};const promptPath=${JSON.stringify(promptPath)};const readyPath=${JSON.stringify(readyPath)};`,
       "process.on('SIGTERM',()=>{fs.writeFileSync(exitPath,'23');process.exit(23)});",
       "process.stdin.on('data',()=>fs.writeFileSync(promptPath,'yes'));process.stdin.resume();fs.writeFileSync(readyPath,'ready');setInterval(()=>{},1000);",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
 
     const controller = new AbortController();
     let announceStart!: () => void;
@@ -1139,14 +1125,12 @@ test("Pi executor with an already-aborted signal never sends a startup prompt", 
     const command = join(root, "startup.cjs");
     const promptPath = join(root, "prompt-received");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       `const promptPath=${JSON.stringify(promptPath)};`,
       "process.stdin.on('data',()=>fs.writeFileSync(promptPath,'yes'));process.stdin.resume();setInterval(()=>{},1000);",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
 
     const controller = new AbortController();
     controller.abort();
@@ -1186,15 +1170,13 @@ test("Pi executor terminates a child after async start-persistence rejection wit
     const artifactDir = join(root, "artifacts");
     const command = join(root, "startup.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       `const exitPath=${JSON.stringify(exitPath)};const promptPath=${JSON.stringify(promptPath)};const stopPath=${JSON.stringify(stopPath)};const readyPath=${JSON.stringify(readyPath)};`,
       "process.on('SIGTERM',()=>{fs.writeFileSync(exitPath,'23');process.exit(23)});",
       "process.stdin.on('data',()=>fs.writeFileSync(promptPath,'yes'));process.stdin.resume();fs.writeFileSync(readyPath,'ready');setInterval(()=>{if(fs.existsSync(stopPath)){fs.writeFileSync(exitPath,'cooperative-stop');process.exit(0)}},20);",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
 
     let rootExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
     let promptDelivered = false;
@@ -1248,15 +1230,13 @@ test("Pi executor bounds a never-settling startup callback at the model deadline
     const promptPath = join(root, "prompt-received");
     const readyPath = join(root, "child-ready");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       `const exitPath=${JSON.stringify(exitPath)};const promptPath=${JSON.stringify(promptPath)};const readyPath=${JSON.stringify(readyPath)};`,
       "process.on('SIGTERM',()=>{fs.writeFileSync(exitPath,'23');process.exit(23)});",
       "process.stdin.on('data',()=>fs.writeFileSync(promptPath,'yes'));process.stdin.resume();fs.writeFileSync(readyPath,'ready');setInterval(()=>{},1000);",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
 
     let announceStart!: () => void;
     const startEntered = new Promise<void>((resolvePromise) => { announceStart = resolvePromise; });
@@ -1326,8 +1306,7 @@ test("Pi executor does not mask a terminal cleanup hook error behind a valid liv
   const root = await mkdtemp(join(tmpdir(), "pi-terminal-cleanup-"));
   try {
     const command = join(root, "rpc.cjs");
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -1336,8 +1315,7 @@ test("Pi executor does not mask a terminal cleanup hook error behind a valid liv
       "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "else out({type:'response',id:c.id,success:true,data:c.type==='get_state'?nativeState({isStreaming:false,pendingMessageCount:0}):{text:'done'}});}});",
       "process.stdin.on('end',()=>out({type:'extension_error',event:'session_shutdown',error:'closure unconfirmed'}));",
-    ].join("\n"));
-    await chmod(command, 0o755);
+    ]);
     const result = await new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command), timeoutMs: 2_000 }).run({
       cwd: root, prompt: "finish", artifactDir: root, turn: 1,
       executorToolCatalog: {
@@ -1359,8 +1337,7 @@ test("Pi executor bounds a never-settling terminal exit callback and does not re
   const root = await mkdtemp(join(tmpdir(), "pi-terminal-lifecycle-pending-"));
   try {
     const command = join(root, "rpc.cjs");
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -1369,8 +1346,7 @@ test("Pi executor bounds a never-settling terminal exit callback and does not re
       "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "else out({type:'response',id:c.id,success:true,data:c.type==='get_state'?nativeState({isStreaming:false,pendingMessageCount:0}):{text:'done'}});}});",
       "process.stdin.on('end',()=>process.exit(0));",
-    ].join("\n"));
-    await chmod(command, 0o755);
+    ]);
 
     let exitStatus: { code: number | null; signal: NodeJS.Signals | null } | undefined;
     const startedAt = Date.now();
@@ -1413,8 +1389,7 @@ for (const cleanup of ["delayed", "stalled"] as const) {
     try {
       const command = join(root, "rpc.cjs");
       const marker = join(root, "cleanup.json");
-      await writeFile(command, [
-        "#!/usr/bin/env node",
+      await writeNodeScript(command, [
         NATIVE_SESSION_STATE,
         "const fs=require('node:fs');",
         ...fakePiSettlementReceipt,
@@ -1429,8 +1404,7 @@ for (const cleanup of ["delayed", "stalled"] as const) {
           ? "setTimeout(()=>fs.writeFileSync(marker,JSON.stringify({state:'complete',elapsed:Date.now()-cleanupStarted})),2500);"
           : "setInterval(()=>{},1000);",
         "});",
-      ].join("\n"));
-      await chmod(command, 0o755);
+      ]);
       const result = await new PiExecutorAdapter({ model: "provider/model", command, timeoutMs: 2_000 }).run({
         cwd: root, prompt: "finish", artifactDir: root, turn: 1,
         executorToolCatalog: {
@@ -1464,8 +1438,7 @@ test("Pi executor waits from agent_end through delayed child agent_settled ackno
     const artifactDir = join(root, "artifacts");
     const command = join(root, "delayed-settlement-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -1475,8 +1448,7 @@ test("Pi executor waits from agent_end through delayed child agent_settled ackno
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:!settled,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:'settled after cleanup'}});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const started = Date.now();
     const result = await new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command), timeoutMs: 2_000 }).run({
       cwd: root,
@@ -1502,8 +1474,7 @@ test("Pi executor does not count retry agent_end events as settlement generation
     const artifactDir = join(root, "artifacts");
     const command = join(root, "retry-settlement-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -1513,8 +1484,7 @@ test("Pi executor does not count retry agent_end events as settlement generation
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:!settled,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:'retry settled once'}});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const result = await new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command), timeoutMs: 2_000 }).run({
       cwd: root,
       prompt: "retry before settlement",
@@ -1538,8 +1508,7 @@ test("Pi executor follows trusted generations across an autonomous settlement", 
     const artifactDir = join(root, "artifacts");
     const command = join(root, "autonomous-settlement-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');",
       ...fakePiSettlementReceipt,
@@ -1549,8 +1518,7 @@ test("Pi executor follows trusted generations across an autonomous settlement", 
       "else if(c.type==='get_state'){out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:pending?1:0})});if(pending&&!autoScheduled){autoScheduled=true;setTimeout(()=>{pending=false;out({type:'agent_end'});ack();out({type:'agent_settled'});},25);}}",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:'autonomous final settlement'}});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const result = await new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command), timeoutMs: 2_000 }).run({
       cwd: root,
       prompt: "allow autonomous completion",
@@ -1576,8 +1544,7 @@ test("Pi executor uses acknowledged RPC steering and a durable session", async (
     const environmentCapture = join(root, "environment.json");
     const command = join(root, "little-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       `const fs=require('node:fs'); fs.writeFileSync(${JSON.stringify(capture)},JSON.stringify(process.argv.slice(2)));`,
       ...fakePiSettlementReceipt,
@@ -1590,8 +1557,7 @@ test("Pi executor uses acknowledged RPC steering and a durable session", async (
       "else if(c.type==='get_last_assistant_text')console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,data:{text:'pi complete'}}));",
       "else if(c.type==='abort'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'abort',success:true}));console.log(JSON.stringify({type:'agent_end'}));ack();console.log(JSON.stringify({type:'agent_settled'}));}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new PiExecutorAdapter({
@@ -1656,8 +1622,7 @@ test("Pi stays alive for ShellStart work and accepts steering while its agent is
     const capture = join(root, "prompts.jsonl");
     const command = join(root, "little-background-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let bg;let prompts=0;process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -1670,8 +1635,7 @@ test("Pi stays alive for ShellStart work and accepts steering while its agent is
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:'final inspection complete'}});",
       "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const updates: string[] = [];
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
@@ -1720,8 +1684,7 @@ test("Pi executor interrupts the active turn and delivers steering to the same s
     const commands = join(root, "commands.log");
     const command = join(root, "little-steer-interrupt-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');let input='';let streaming=false;let lastText='';let prompts=0;process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -1732,8 +1695,7 @@ test("Pi executor interrupts the active turn and delivers steering to the same s
       "else if(c.type==='get_last_assistant_text')console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,data:{text:lastText}}));",
       "else if(c.type==='abort'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'abort',success:true}));console.log(JSON.stringify({type:'agent_end'}));ack();console.log(JSON.stringify({type:'agent_settled'}));}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new PiExecutorAdapter({
@@ -1783,8 +1745,7 @@ test("Pi executor acknowledges interrupt steering before the replacement settles
     const commands = join(root, "commands.log");
     const command = join(root, "little-steer-ack-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');let input='';let streaming=false;let lastText='';let prompts=0;process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -1796,8 +1757,7 @@ test("Pi executor acknowledges interrupt steering before the replacement settles
       "else if(c.type==='get_last_assistant_text')console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,data:{text:lastText}}));",
       "else if(c.type==='abort'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'abort',success:true}));console.log(JSON.stringify({type:'agent_end'}));ack();console.log(JSON.stringify({type:'agent_settled'}));}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new PiExecutorAdapter({
@@ -1862,8 +1822,7 @@ test("Pi executor interrupt steering without an active turn reports no interrupt
     const commands = join(root, "commands.log");
     const command = join(root, "little-steer-idle-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let bg;let prompts=0;process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -1876,8 +1835,7 @@ test("Pi executor interrupt steering without an active turn reports no interrupt
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:'final inspection complete'}});",
       "else if(c.type==='abort'){out({type:'response',id:c.id,command:'abort',success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const updates: string[] = [];
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
@@ -1927,8 +1885,7 @@ test("Codex research executor preserves the full allowed catalog with app-server
     const capture = join(root, "capture.jsonl");
     const command = join(root, "codex-app-server.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs'); let input=''; process.stdin.setEncoding('utf8');",
       `const capture=${JSON.stringify(capture)};`,
@@ -1939,8 +1896,7 @@ test("Codex research executor preserves the full allowed catalog with app-server
       "else if(c.method==='turn/steer'){console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{turnId:'turn-1'}}));console.log(JSON.stringify({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'codex complete'}}}));console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-1',status:'completed'}}}));}",
       "else if(c.method==='turn/interrupt')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{}}));",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     // #833: on win32 only, this exact owned fixture relaunches through the
     // host Node executable; the adapter still guards its argv and dispatches
     // it to the real child. POSIX keeps the direct shebang launch.
@@ -1996,8 +1952,7 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
     const command = join(root, "codex-observations.cjs");
     await mkdir(artifactDir);
     const externalPath = "/tmp/codex-observed-outside.txt";
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "let input='';process.stdin.setEncoding('utf8');const send=(value)=>{if(value.method==='item/started'||value.method==='item/completed')value.params={...value.params,threadId:'thread-observe',turnId:'turn-observe'};console.log(JSON.stringify(value));};",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c.id)continue;",
@@ -2011,8 +1966,7 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       for(const [id,status,error] of [['mcp-ok','completed',null],['mcp-bad','completed',{message:'refused'}]]) send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'mcpToolCall',id,tool:'read',status,result:null,error}}});
       send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'codex completed'}}});send({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-observe',turn:{id:'turn-observe',status:'completed'}}});}`,
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const observations: ExecutorToolObservation[] = [];
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const result = await adapter.run({
@@ -2060,8 +2014,7 @@ test("Codex app-server preserves a turn delivered in one stdout chunk", async ()
     const command = join(root, "codex-single-chunk.cjs");
     await mkdir(artifactDir);
     const commandItem = { type: "commandExecution", id: "cmd-single", command: "printf ok", status: "completed", exit_code: 0, aggregated_output: "ok" };
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "let input='';process.stdin.setEncoding('utf8');const nl=String.fromCharCode(10);",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf(nl);if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c.id)continue;",
@@ -2069,8 +2022,7 @@ test("Codex app-server preserves a turn delivered in one stdout chunk", async ()
       "else if(c.method==='thread/start')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{thread:{id:'thread-single'}}}));",
       `else if(c.method==='turn/start'){const reply={jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-single'}}};const item=${JSON.stringify(commandItem)};const lines=[reply,{jsonrpc:'2.0',method:'item/started',params:{threadId:'thread-single',turnId:'turn-single',item}},{jsonrpc:'2.0',method:'item/completed',params:{threadId:'thread-single',turnId:'turn-single',item}},{jsonrpc:'2.0',method:'item/completed',params:{threadId:'thread-single',turnId:'turn-single',item:{type:'agentMessage',text:'single chunk'}}},{jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-single',turn:{id:'turn-single',status:'completed'}}}];process.stdout.write(lines.map(value=>JSON.stringify(value)).join(nl)+nl);}`,
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const observations: ExecutorToolObservation[] = [];
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const result = await adapter.run({
@@ -2396,8 +2348,7 @@ test("Codex terminal interrupt requires native confirmation and actual child clo
     const artifactDir = join(root, "artifacts");
     const command = join(root, "codex-interrupt.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "process.on('SIGTERM',()=>setTimeout(()=>process.exit(0),100));setTimeout(()=>process.exit(94),5000);",
       "let input='';process.stdin.setEncoding('utf8');",
@@ -2407,8 +2358,7 @@ test("Codex terminal interrupt requires native confirmation and actual child clo
       "else if(c.method==='turn/start')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-i'}}}));",
       "else if(c.method==='turn/interrupt'){console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{}}));setTimeout(()=>console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-i',turn:{id:'turn-i',status:'interrupted'}}})),40);}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
@@ -2438,8 +2388,7 @@ test("Codex executor interrupts the active turn and starts a steered turn on the
     const capture = join(root, "capture.jsonl");
     const command = join(root, "codex-steer-interrupt.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');let input='';process.stdin.setEncoding('utf8');",
       `const capture=${JSON.stringify(capture)};`,
@@ -2449,8 +2398,7 @@ test("Codex executor interrupts the active turn and starts a steered turn on the
       "else if(c.method==='turn/start'){const id=c.params.input[0].text==='steer the active turn'?'turn-2':'turn-1';console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{turn:{id}}}));if(id==='turn-2'){console.log(JSON.stringify({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'codex steered'}}}));console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-2',status:'completed'}}}));}}",
       "else if(c.method==='turn/interrupt'){console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{}}));setTimeout(()=>console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-1',turn:{id:c.params.turnId,status:'interrupted'}}})),40);}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
@@ -2492,8 +2440,7 @@ test("Codex executor surfaces a failed steered replacement turn in the task resu
     const artifactDir = join(root, "artifacts");
     const command = join(root, "codex-steer-fail.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "let input='';process.stdin.setEncoding('utf8');",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c.id)continue;",
@@ -2502,8 +2449,7 @@ test("Codex executor surfaces a failed steered replacement turn in the task resu
       "else if(c.method==='turn/start'){const id=c.params.input[0].text==='steer the active turn'?'turn-2':'turn-1';console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{turn:{id}}}));if(id==='turn-2')console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-2',status:'failed'}}}));}",
       "else if(c.method==='turn/interrupt'){console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{}}));setTimeout(()=>console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-1',turn:{id:c.params.turnId,status:'interrupted'}}})),40);}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
@@ -2535,8 +2481,7 @@ test("Codex executor acknowledges interrupt steering before the replacement comp
     const capture = join(root, "capture.jsonl");
     const command = join(root, "codex-steer-ack.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');let input='';process.stdin.setEncoding('utf8');let starts=0;",
       `const capture=${JSON.stringify(capture)};`,
@@ -2547,8 +2492,7 @@ test("Codex executor acknowledges interrupt steering before the replacement comp
       "else if(c.method==='turn/steer')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{turnId:c.params.expectedTurnId}}));",
       "else if(c.method==='turn/interrupt'){console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{}}));setTimeout(()=>console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-1',turn:{id:c.params.turnId,status:'interrupted'}}})),40);}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
@@ -2609,8 +2553,7 @@ test("Codex executor reports a rejected replacement turn start as a failed steer
     const artifactDir = join(root, "artifacts");
     const command = join(root, "codex-steer-startfail.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "let input='';process.stdin.setEncoding('utf8');let firstStart=true;",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c.id)continue;",
@@ -2619,8 +2562,7 @@ test("Codex executor reports a rejected replacement turn start as a failed steer
       "else if(c.method==='turn/start'){if(firstStart){firstStart=false;console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-1'}}}));}else{console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,error:{code:-32600,message:'turn/start rejected: synthetic transport failure'}}));}}",
       "else if(c.method==='turn/interrupt'){console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{}}));setTimeout(()=>console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-1',turn:{id:c.params.turnId,status:'interrupted'}}})),40);}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
@@ -2787,8 +2729,7 @@ test("Codex research executor retains safe model reasoning configuration", async
     const artifactDir = join(root, "artifacts");
     const command = join(root, "codex-safe-config.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "let input='';process.stdin.setEncoding('utf8');",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c.id)continue;",
@@ -2796,8 +2737,7 @@ test("Codex research executor retains safe model reasoning configuration", async
       "else if(c.method==='thread/start')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{thread:{id:'thread-safe'}}}));",
       "else if(c.method==='turn/start'){console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-safe'}}}));console.log(JSON.stringify({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'done'}}}));console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-safe',turn:{id:'turn-safe',status:'completed'}}}));}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     // #833: the seam verifies the guarded -c configuration plus app-server
     // argv reaches the real child dispatch before relaunching this exact
     // owned fixture through the host Node executable on win32 only.
@@ -3879,8 +3819,7 @@ async function expectPi971ReceiptEvidenceRefused(kind: "forged" | "foreign-child
     const artifactDir = join(root, "artifacts");
     const command = join(root, "pi971-bad-receipt-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');const crypto=require('node:crypto');",
       `const KIND=${JSON.stringify(kind)};`,
@@ -3893,8 +3832,7 @@ async function expectPi971ReceiptEvidenceRefused(kind: "forged" | "foreign-child
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:last}});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     run = new PiExecutorAdapter({
       model: "provider/model",
       admittedCommand: command,
@@ -3942,8 +3880,7 @@ test("Pi executor inspects once after the last staggered background job clears",
     const capture = join(root, "prompts.jsonl");
     const command = join(root, "staggered-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let prompts=0;let text='';process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -3957,8 +3894,7 @@ test("Pi executor inspects once after the last staggered background job clears",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
       "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const updates: string[] = [];
     // The admitted launch route is used so this child runs on Windows too;
     // spawning a `.cjs` path directly is refused there.
@@ -4045,8 +3981,7 @@ async function observePi971DelayedProbeSettlement(wake: boolean): Promise<Pi971D
     const capture = join(root, "prompts.jsonl");
     const command = join(root, "blocked-settlement-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');let input='';let prompts=0;let text='';let probes=0;let held=null;process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -4085,8 +4020,7 @@ async function observePi971DelayedProbeSettlement(wake: boolean): Promise<Pi971D
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
       "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const updates: string[] = [];
     // The admitted launch route is used so this child runs on Windows too;
     // spawning a `.cjs` path directly is refused there.
@@ -4175,8 +4109,7 @@ test("Pi executor shares one abort settlement between the run and an explicit in
     const artifactDir = join(root, "artifacts");
     const command = join(root, "shared-abort-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');let input='';let streaming=false;let text='';let heldAbort=null;process.stdin.setEncoding('utf8');",
       "setTimeout(()=>process.exit(1),15_000).unref();",
@@ -4194,11 +4127,11 @@ test("Pi executor shares one abort settlement between the run and an explicit in
       // been served. No further lifecycle event follows the settlement, so the
       // abort's settlement is the only evidence either caller can use.
       "else if(c.type==='abort'){heldAbort=c;streaming=false;text='interrupted';out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'interrupted'}]}});out({type:'turn_end'});ack();out({type:'agent_settled'});}",
-      "else if(c.type==='get_state'){out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:streaming,pendingMessageCount:0})});if(heldAbort){const answered=heldAbort;heldAbort=null;out({type:'response',id:answered.id,command:'abort',success:true});}}",,
+      "else if(c.type==='get_state'){out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:streaming,pendingMessageCount:0})});if(heldAbort){const answered=heldAbort;heldAbort=null;out({type:'response',id:answered.id,command:'abort',success:true});}}",
+      "",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const updates: string[] = [];
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
@@ -4267,8 +4200,7 @@ test("Pi executor hands off a wake turn that settled before readiness noticed id
     const capture = join(root, "prompts.jsonl");
     const command = join(root, "wake-before-poll-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let prompts=0;let text='';process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -4282,8 +4214,7 @@ test("Pi executor hands off a wake turn that settled before readiness noticed id
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
       "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const updates: string[] = [];
     // The admitted launch route is used so this child runs on Windows too;
     // spawning a `.cjs` path directly is refused there.
@@ -4329,8 +4260,7 @@ test("Pi executor keeps live-job deadline semantics when a wake hint and its rec
     const artifactDir = join(root, "artifacts");
     const command = join(root, "split-hint-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let text='';process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -4345,8 +4275,7 @@ test("Pi executor keeps live-job deadline semantics when a wake hint and its rec
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
       "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const updates: string[] = [];
     // The nominal model deadline is far shorter than the live job, which is the
     // existing suspended-free deadline behaviour this case must not change.
@@ -4400,8 +4329,7 @@ test("Pi executor cancels a held interruption without waiting for the model dead
     const artifactDir = join(root, "artifacts");
     const command = join(root, "held-interrupt-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');let input='';process.stdin.setEncoding('utf8');",
       "setTimeout(()=>process.exit(1),15_000).unref();",
@@ -4413,8 +4341,7 @@ test("Pi executor cancels a held interruption without waiting for the model dead
       // no response, no settlement, and no lifecycle end ever follows.
       "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:true,pendingMessageCount:0})});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     // The model deadline is far beyond what this teardown may take, so a hold
@@ -4467,8 +4394,7 @@ test("Pi executor follows the moving model deadline when a receipt claim starts 
     const artifactDir = join(root, "artifacts");
     const command = join(root, "claim-deadline-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let text='';process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -4483,8 +4409,7 @@ test("Pi executor follows the moving model deadline when a receipt claim starts 
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
       "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     // No explicit settlement cap: the effective model deadline governs, and it
     // is extended by the live job.
     const adapter = new PiExecutorAdapter({
@@ -4528,8 +4453,7 @@ test("Pi executor re-runs a fallback inspection that interrupt-steering supersed
     const capture = join(root, "prompts.jsonl");
     const command = join(root, "superseded-inspection-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let prompts=0;let streaming=false;let text='';process.stdin.setEncoding('utf8');",
       ...fakePiSettlementReceipt,
@@ -4556,8 +4480,7 @@ test("Pi executor re-runs a fallback inspection that interrupt-steering supersed
       "else if(c.type==='abort'){settle('aborted answer');out({type:'response',id:c.id,command:c.type,success:true});}",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const updates: string[] = [];
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
@@ -4612,8 +4535,7 @@ test("Pi executor reports a model timeout when the receipt poll expires between 
     const artifactDir = join(root, "artifacts");
     const command = join(root, "poll-expiry-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "let input='';process.stdin.setEncoding('utf8');",
       "setTimeout(()=>process.exit(1),10_000).unref();",
@@ -4626,8 +4548,7 @@ test("Pi executor reports a model timeout when the receipt poll expires between 
       "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:''}});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     // With a 1,120 ms model deadline the timer interval is 250 ms, so the
     // deadline falls between two ticks and the poll sees it first.
     const adapter = new PiExecutorAdapter({
@@ -4669,8 +4590,7 @@ test("Pi executor stops receipt polling when an interruption tears the child dow
     const artifactDir = join(root, "artifacts");
     const command = join(root, "poll-teardown-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let streaming=false;let stateReads=0;let text='';process.stdin.setEncoding('utf8');",
       "setTimeout(()=>process.exit(1),20_000).unref();",
@@ -4690,8 +4610,7 @@ test("Pi executor stops receipt polling when an interruption tears the child dow
       "else if(c.type==='abort'){streaming=false;out({type:'agent_end'});out({type:'response',id:c.id,command:c.type,success:true});}",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     const updates: string[] = [];
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
@@ -4747,8 +4666,7 @@ test("Pi executor stops a receipt poll when an idle interruption shuts the child
     const textProbe = join(root, "final-text-was-requested");
     const command = join(root, "idle-interrupt-poll-rpc.cjs");
     await mkdir(artifactDir);
-    await writeFile(command, [
-      "#!/usr/bin/env node",
+    await writeNodeScript(command, [
       NATIVE_SESSION_STATE,
       "const fs=require('node:fs');let input='';process.stdin.setEncoding('utf8');",
       "setTimeout(()=>process.exit(1),20_000).unref();",
@@ -4762,8 +4680,7 @@ test("Pi executor stops a receipt poll when an idle interruption shuts the child
       "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text'){fs.appendFileSync(textProbe,'x');out({type:'response',id:c.id,command:c.type,success:true,data:{text:'stale'}});}",
       "}});",
-    ].join("\n"), "utf8");
-    await chmod(command, 0o755);
+    ]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new PiExecutorAdapter({

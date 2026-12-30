@@ -3,10 +3,12 @@ import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { WaveCaptureResult } from "./wave-repository";
 import { boundKilledChild, settleReadOnlyChild, settleWritingChild } from "../capture";
 import { isCleanupUnconfirmed, KILLED_CHILD_SETTLE_MS, killedChildUnconfirmed, trackKilledChild, unlessUnconfirmed } from "../checkpoint/errors";
+import { utf8Prefix } from "../jsonl";
 import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
@@ -1086,9 +1088,8 @@ async function acquireCandidateReviewPatch(
     };
   }
 
-  // Truncate the patch to maxPatchBytes using byte-aware, UTF-8-safe slicing.
-  const buf = Buffer.from(fullDiff, "utf8");
-  const truncatedPatch = utf8SafePrefix(buf, maxPatchBytes).toString("utf8");
+  // Bytes that are not valid UTF-8 grow when decoded, so apply the cap again.
+  const truncatedPatch = utf8Prefix(fullDiff, maxPatchBytes);
   const omitted = changedPaths.map((path) => ({
     path,
     reason: "truncated_by_max_patch_bytes",
@@ -1102,25 +1103,6 @@ async function acquireCandidateReviewPatch(
     omitted,
     totalBytes,
   };
-}
-
-/**
- * Return a sub-buffer of `buf` limited to `maxBytes` bytes, trimmed to the
- * last complete UTF-8 sequence so we never emit a replacement character.
- */
-function utf8SafePrefix(buf: Buffer, maxBytes: number): Buffer {
-  if (buf.length <= maxBytes) return buf;
-  let end = maxBytes;
-  // Walk back from the cut point past continuation bytes (0b10xxxxxx = 0x80..0xBF).
-  while (end > 0 && (buf[end - 1] & 0xC0) === 0x80) {
-    end -= 1;
-  }
-  // If the last byte is now a lead byte (0xC0..0xF7), the sequence is
-  // incomplete; drop it so we never emit a replacement character.
-  if (end > 0 && (buf[end - 1] & 0xC0) === 0xC0) {
-    end -= 1;
-  }
-  return buf.subarray(0, end);
 }
 
 const GIT_DIFF_TIMEOUT_MS = 30_000;
@@ -1215,7 +1197,12 @@ export async function collectGitDiffBounded(
         // signal failures blocking rather than guessing fallback eligibility.
         reject(new Error(`git ${args.join(" ")} exited with code ${code} signal ${exitSignal}`));
       } else {
-        const patch = chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : "";
+        const retained = Buffer.concat(chunks);
+        // The cap can cut a character in half. StringDecoder.write leaves such
+        // an incomplete tail out, where toString would turn it into U+FFFD.
+        const patch = totalBytes > maxBytes
+          ? new StringDecoder("utf8").write(retained)
+          : retained.toString("utf8");
         resolve({ patch, totalBytes });
       }
     });

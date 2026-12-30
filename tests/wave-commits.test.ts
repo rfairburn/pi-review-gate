@@ -911,33 +911,36 @@ test("wave-commits — buildCandidateReviewPatch truncates multi-byte UTF-8 safe
     const { capture } = await setupCapture(artifactDir);
     const worker = await createWorkerWorktree(capture, "task-patch-utf8");
 
-    // Create a file with multi-byte UTF-8 content (é = 0xC3 0xA9, € = 0xE2 0x82 0xAC).
-    const content = "hello\né\nworld\n€\n";
-    await writeFile(join(worker.worktreeRoot, "utf8.txt"), content, "utf8");
+    // One character of each multi-byte length, plus a literal U+FFFD that must
+    // survive like any other character.
+    const characters = ["é", "€", "\uFFFD", "😀"];
+    await writeFile(join(worker.worktreeRoot, "utf8.txt"), `hello\n${characters.join("\n")}\nworld\n`, "utf8");
     const result = await normalizeCandidate(capture, worker.worktreeRoot, "task-patch-utf8", "Add UTF-8 file");
+    const build = (limit: number) => buildCandidateReviewPatch(
+      capture.repositoryPath, capture.baseCommit, result.commitSha, limit);
 
-    // Use a small maxPatchBytes that will cut inside a multi-byte sequence.
-    // Try several boundaries to find one that triggers the issue.
-    for (const limit of [30, 35, 40, 45, 50, 55, 60]) {
-      const patch = await buildCandidateReviewPatch(
-        capture.repositoryPath,
-        capture.baseCommit,
-        result.commitSha,
-        limit,
-      );
+    const full = await build(1_000_000);
+    const fullBytes = Buffer.from(full.patch, "utf8");
+    assert.equal(full.truncated, false);
+    assert.equal(full.totalBytes, fullBytes.length);
 
-      // The truncated patch must not contain U+FFFD (replacement character).
-      assert.ok(
-        !patch.patch.includes("\uFFFD"),
-        `patch at limit ${limit} must not contain replacement character`,
-      );
-
-      // The truncated patch must not exceed maxPatchBytes in bytes.
-      const patchBytes = Buffer.byteLength(patch.patch, "utf8");
-      assert.ok(
-        patchBytes <= limit,
-        `patch at limit ${limit} must not exceed maxPatchBytes (got ${patchBytes})`,
-      );
+    // Take the offsets from the real diff, then cut before, at every byte
+    // inside, and immediately after each character.
+    for (const character of characters) {
+      const start = fullBytes.indexOf(character);
+      const end = start + Buffer.byteLength(character);
+      assert.ok(start > 0, `diff must contain ${character}`);
+      for (let limit = start; limit <= end; limit += 1) {
+        const patch = await build(limit);
+        const label = `${character} cut at byte ${limit} of ${start}-${end}`;
+        const expected = fullBytes.subarray(0, limit === end ? end : start).toString("utf8");
+        assert.equal(patch.patch, expected, label);
+        assert.ok(Buffer.byteLength(patch.patch) <= limit, label);
+        assert.equal(patch.truncated, true, label);
+        assert.equal(patch.totalBytes, fullBytes.length, label);
+        assert.deepEqual(patch.changedPaths, ["utf8.txt"], label);
+        assert.deepEqual(patch.omitted, [{ path: "utf8.txt", reason: "truncated_by_max_patch_bytes" }], label);
+      }
     }
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);

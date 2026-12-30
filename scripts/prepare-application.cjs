@@ -420,6 +420,38 @@ function preparedRootIsSafe(preparedRoot, expectedParent) {
 // ---------------------------------------------------------------------------
 
 /**
+ * The stat fields a source index records for each application input, in record
+ * order, with their encoding. Recording, validation, and the metadata check all
+ * read these lists. Files also record their size.
+ */
+const INPUT_DIRECTORY_STAT_FIELDS = [
+  ["mtimeNs", (stats) => stats.mtimeNs.toString()],
+  ["ctimeNs", (stats) => stats.ctimeNs.toString()],
+  ["ino", (stats, identity = stats) => identity.ino.toString()],
+  ["dev", (stats) => stats.dev.toString()],
+  ["mode", (stats) => Number(stats.mode & 0o777n).toString()],
+];
+const INPUT_FILE_STAT_FIELDS = [
+  ["size", (stats) => stats.size.toString()],
+  ...INPUT_DIRECTORY_STAT_FIELDS,
+];
+
+function inputStatRecord(relative, stats, fields, identity = stats) {
+  const record = { path: relative };
+  for (const [name, encode] of fields) record[name] = encode(stats, identity);
+  return record;
+}
+
+function validInputStatRecord(entry, fields) {
+  return isPlainObject(entry) && validIndexPath(entry.path)
+    && fields.every(([name]) => isPositiveIntegerString(entry[name]));
+}
+
+function inputStatsMatch(stats, entry, fields) {
+  return fields.every(([name, encode]) => encode(stats) === entry[name]);
+}
+
+/**
  * Walk exactly the application inputs once, bounded, and return both the
  * metadata index (for cheap later change detection) and a content digest (to
  * tell a real edit from a metadata-only touch). Symlinks and special files are
@@ -474,15 +506,7 @@ function computeInputIdentity(packageRoot, testHooks) {
       if (after.size !== opened.size || after.mtimeNs !== opened.mtimeNs) {
         throw new Error("application input changed while it was read");
       }
-      files.push({
-        path: relative,
-        size: before.size.toString(),
-        mtimeNs: before.mtimeNs.toString(),
-        ctimeNs: before.ctimeNs.toString(),
-        ino: before.ino.toString(),
-        dev: before.dev.toString(),
-        mode: Number(before.mode & 0o777n).toString(),
-      });
+      files.push(inputStatRecord(relative, before, INPUT_FILE_STAT_FIELDS));
       // Executable bits are part of the staged input identity: staging preserves
       // them, so a chmod-only change must produce a new generation rather than a
       // touch-only reuse of the previous staged modes.
@@ -503,14 +527,8 @@ function computeInputIdentity(packageRoot, testHooks) {
     checkBounds();
     const before = build.identityOfDirectory(directory);
     const stats = fs.lstatSync(directory, { bigint: true });
-    directories.push({
-      path: relative,
-      mtimeNs: stats.mtimeNs.toString(),
-      ctimeNs: stats.ctimeNs.toString(),
-      ino: before.ino.toString(),
-      dev: stats.dev.toString(),
-      mode: Number(stats.mode & 0o777n).toString(),
-    });
+    // Keep the inode observed before the visit, not the later directory stat's.
+    directories.push(inputStatRecord(relative, stats, INPUT_DIRECTORY_STAT_FIELDS, before));
     addEntry({ path: relative, type: "dir" });
     let handle;
     try {
@@ -573,16 +591,10 @@ function validateInputIndex(index) {
   if (!isPlainObject(index) || !Array.isArray(index.files) || !Array.isArray(index.directories)) return false;
   if (index.files.length > MAX_INPUT_FILES || index.directories.length > MAX_INPUT_FILES) return false;
   for (const entry of index.files) {
-    if (!isPlainObject(entry) || !validIndexPath(entry.path)) return false;
-    for (const field of ["size", "mtimeNs", "ctimeNs", "ino", "dev", "mode"]) {
-      if (!isPositiveIntegerString(entry[field])) return false;
-    }
+    if (!validInputStatRecord(entry, INPUT_FILE_STAT_FIELDS)) return false;
   }
   for (const entry of index.directories) {
-    if (!isPlainObject(entry) || !validIndexPath(entry.path)) return false;
-    for (const field of ["mtimeNs", "ctimeNs", "ino", "dev", "mode"]) {
-      if (!isPositiveIntegerString(entry[field])) return false;
-    }
+    if (!validInputStatRecord(entry, INPUT_DIRECTORY_STAT_FIELDS)) return false;
   }
   return true;
 }
@@ -605,12 +617,7 @@ function inputMetadataIsUnchanged(packageRoot, index) {
       return false;
     }
     if (!stats.isFile() || stats.isSymbolicLink()) return false;
-    if (stats.size.toString() !== entry.size
-      || stats.mtimeNs.toString() !== entry.mtimeNs
-      || stats.ctimeNs.toString() !== entry.ctimeNs
-      || stats.ino.toString() !== entry.ino
-      || stats.dev.toString() !== entry.dev
-      || Number(stats.mode & 0o777n).toString() !== entry.mode) return false;
+    if (!inputStatsMatch(stats, entry, INPUT_FILE_STAT_FIELDS)) return false;
   }
   for (const entry of index.directories) {
     let stats;
@@ -620,11 +627,7 @@ function inputMetadataIsUnchanged(packageRoot, index) {
       return false;
     }
     if (!stats.isDirectory() || stats.isSymbolicLink()) return false;
-    if (stats.mtimeNs.toString() !== entry.mtimeNs
-      || stats.ctimeNs.toString() !== entry.ctimeNs
-      || stats.ino.toString() !== entry.ino
-      || stats.dev.toString() !== entry.dev
-      || Number(stats.mode & 0o777n).toString() !== entry.mode) return false;
+    if (!inputStatsMatch(stats, entry, INPUT_DIRECTORY_STAT_FIELDS)) return false;
   }
   return true;
 }

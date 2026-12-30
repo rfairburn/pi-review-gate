@@ -7,7 +7,6 @@
  * dependency-free module and are re-exported here unchanged.
  */
 
-import { createHash } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 
 import { isStoredFileId, sameFileId, type FileId } from "../exact-file-stat";
@@ -179,14 +178,7 @@ export function sameStatIdentity(actual: StatIdentity, expected: StatIdentity): 
     && actual.mode === expected.mode;
 }
 
-/** Exact Git blob object id for raw bytes under the repository's format. */
-export function blobObjectId(objectFormat: GitCheckpointObjectFormat, bytes: Buffer): string {
-  const hash = createHash(objectFormat);
-  hash.update(`blob ${bytes.length}`);
-  hash.update("\0");
-  hash.update(bytes);
-  return hash.digest("hex");
-}
+export { blobObjectId } from "../git-blob";
 
 // ── Record encode/decode (malformed pins fail closed) ────────────────────────
 

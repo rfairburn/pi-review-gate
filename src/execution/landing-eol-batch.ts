@@ -33,6 +33,7 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { boundKilledChild } from "../capture";
 import { isCleanupUnconfirmed, settleAll, withKeptFolder, type GitCheckpointError } from "../checkpoint/errors";
+import { blobObjectId } from "../git-blob";
 import type { CheckoutEolConfig } from "./checkout-eol-config";
 
 export type { CheckoutEolConfig } from "./checkout-eol-config";
@@ -164,11 +165,6 @@ const MAX_ATTR_BYTES = 256 * 1024;
  */
 const argvCost = (value: string): number => Buffer.byteLength(value, "utf8") + 16;
 
-/** The blob id Git would give these bytes in a repository of this format. */
-function blobId(bytes: Buffer, format: "sha1" | "sha256"): string {
-  return createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
-}
-
 /**
  * Scan one scratch output file without following symlinks: its size, its blob
  * id, and whether it carries a NUL byte. Everything needed to trust a rendering,
@@ -286,7 +282,7 @@ function readableBlobs(stdout: Buffer, format: "sha1" | "sha256"): Map<string, B
     const size = Number(sizeText);
     if (!Number.isSafeInteger(size) || size < 0 || pos + size >= stdout.length || stdout[pos + size] !== 10) break;
     const bytes = stdout.subarray(pos, pos + size);
-    if (size <= MAX_ATTR_BYTES && blobId(bytes, format) === oid) readable.set(oid, Buffer.from(bytes));
+    if (size <= MAX_ATTR_BYTES && blobObjectId(format, bytes) === oid) readable.set(oid, Buffer.from(bytes));
     pos += size + 1;
   }
   return readable;
@@ -987,7 +983,7 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
       } else {
         // Unchanged: the worktree copy governs, exactly as Git reads it today.
         const bytes = await readWorktreeAttr(path);
-        if (bytes === null || blobId(bytes, format) !== worktree) unresolved.add(path);
+        if (bytes === null || blobObjectId(format, bytes) !== worktree) unresolved.add(path);
         else content.set(path, bytes);
       }
     }
@@ -1450,7 +1446,7 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
       }
       if (separators.size > 0) {
         const lf = Buffer.from("\n");
-        const oid = blobId(lf, scratch.format);
+        const oid = blobObjectId(scratch.format, lf);
         const stored = await scratchRun(scratch, indexFile, stores, ["hash-object", "-w", "--stdin"], lf);
         if (!stored.ok || stored.stdout.toString("ascii").trim() !== oid) return declinedAll("batch-failed");
         for (const [rule, name] of separators) {
@@ -1495,8 +1491,10 @@ export function createLandingEolBatch(options: LandingEolBatchOptions): LandingE
       if (!(await scratchRun(scratch, indexFile, stores, ["checkout-index", "-z", "--stdin", "-f"],
         nulList([...runnable.map((request) => request.synth), ...separators.values()]))).ok) return declinedAll("batch-failed");
       const crlfRules = new Set<EolRule>();
-      const lfOid = blobId(Buffer.from("\n"), scratch.format);
-      const crlfOid = blobId(Buffer.from("\r\n"), scratch.format);
+      const lfBytes = Buffer.from("\n");
+      const lfOid = blobObjectId(scratch.format, lfBytes);
+      const crlfBytes = Buffer.from("\r\n");
+      const crlfOid = blobObjectId(scratch.format, crlfBytes);
       for (const [rule, name] of separators) {
         const probe = await scanFile(join(scratch.root, name), scratch.format);
         if (!probe.ok || (probe.oid !== lfOid && probe.oid !== crlfOid)) return declinedAll("batch-failed");

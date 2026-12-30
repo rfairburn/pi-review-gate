@@ -1249,6 +1249,15 @@ export function repairPeerStorageProtection(
 	return repairPlan(plan(options, probe), probe, () => plan(options, probe).targets);
 }
 
+/** Outcome of a target this call does not attempt to repair, by its assessed status. */
+const PASSIVE_OUTCOMES: Readonly<Record<PeerStorageTargetStatus, PeerStorageRepairTargetOutcome>> = {
+	absent: "absent",
+	protected: "already-protected",
+	repairable: "not-attempted",
+	refused: "refused",
+	"not-assessed": "not-assessed",
+};
+
 function repairPlan(
 	planned: { targets: PlannedTarget[] },
 	probe: PeerStorageRemediationProbe,
@@ -1260,16 +1269,7 @@ function repairPlan(
 	const blocked = assessments.some((target) => target.status === "refused");
 	const passive = (target: PlannedTarget): PeerStorageRepairTargetResult => {
 		const { status, reason } = target.assessment;
-		const outcome: PeerStorageRepairTargetOutcome = status === "absent"
-			? "absent"
-			: status === "protected"
-				? "already-protected"
-				: status === "refused"
-					? "refused"
-					: status === "not-assessed"
-						? "not-assessed"
-						: "not-attempted";
-		return Object.freeze({ target: target.spec.target, outcome, reason });
+		return Object.freeze({ target: target.spec.target, outcome: PASSIVE_OUTCOMES[status], reason });
 	};
 	if (blocked || !priorExposurePossible) {
 		return Object.freeze({
@@ -1290,7 +1290,7 @@ function repairPlan(
 			continue;
 		}
 		if (stopped) {
-			results.push(Object.freeze({ target: target.spec.target, outcome: "not-attempted", reason: target.assessment.reason }));
+			results.push(passive(target));
 			allVerified = false;
 			continue;
 		}

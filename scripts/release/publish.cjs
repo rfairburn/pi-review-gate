@@ -262,6 +262,15 @@ async function findOrphanedOwnedDraft({ api, eligibility }) {
   ) ?? null;
 }
 
+// Refuse to continue when the lookup above found a detached owned draft.
+// Callers await the lookup themselves, so each contract keeps its own ordering.
+function refuseDetachedOwnedDraft(orphan, eligibility) {
+  if (!orphan) return;
+  throw new ReleaseError(
+    `an owned draft carrying the exact ${eligibility.tag} identity marker exists (release id ${orphan.id}) but its API tag_name is ${JSON.stringify(orphan.tag_name)} (detached draft identity); refusing to create a duplicate draft; operator recovery required; failing closed`,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Assets
 // ---------------------------------------------------------------------------
@@ -763,12 +772,7 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
       throw new ReleaseError("owned draft carries asset(s) outside the six-asset contract; refusing to sync or publish; operator review required; failing closed");
     }
     if (!existing) {
-      const orphan = await findOrphanedOwnedDraft({ api, eligibility });
-      if (orphan) {
-        throw new ReleaseError(
-          `an owned draft carrying the exact ${eligibility.tag} identity marker exists (release id ${orphan.id}) but its API tag_name is ${JSON.stringify(orphan.tag_name)} (detached draft identity); refusing to create a duplicate draft; operator recovery required; failing closed`,
-        );
-      }
+      refuseDetachedOwnedDraft(await findOrphanedOwnedDraft({ api, eligibility }), eligibility);
       if (await api.getTag(`refs/tags/${eligibility.tag}`)) {
         throw new ReleaseError(
           `tag ${eligibility.tag} already exists without an owned draft for this exact fold; refusing to adopt an unproven reservation; operator recovery required; failing closed`,
@@ -785,12 +789,7 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
     // marker but detached from its tag (e.g. GitHub `untagged-…` tag_name)
     // must be recovered or removed by an explicit operator action, never
     // papered over with a duplicate draft.
-    const orphan = await findOrphanedOwnedDraft({ api, eligibility });
-    if (orphan) {
-      throw new ReleaseError(
-        `an owned draft carrying the exact ${eligibility.tag} identity marker exists (release id ${orphan.id}) but its API tag_name is ${JSON.stringify(orphan.tag_name)} (detached draft identity); refusing to create a duplicate draft; operator recovery required; failing closed`,
-      );
-    }
+    refuseDetachedOwnedDraft(await findOrphanedOwnedDraft({ api, eligibility }), eligibility);
   }
 
   let release;

@@ -352,9 +352,22 @@ export async function rollbackPtyStartup(
   }
 }
 
+/** How a kernel exit watcher process is started. Every field is explicit. */
+export interface ExitWatcherLaunch {
+  readonly python: string;
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+}
+
+/**
+ * Kernel exit observer for one exact owned PID, running the shared POSIX
+ * exit-watcher fixture. The observer's process handle is retained from
+ * registration to the observed exit; `stop` only ever signals that observer.
+ * Without an explicit launch it uses `python3` under a PATH-only environment.
+ */
 export class OwnedPidExitWatcher {
   readonly pid: number;
-  private readonly child: ChildProcessWithoutNullStreams;
+  protected readonly child: ChildProcessWithoutNullStreams;
   private readonly signal = new ChangeSignal();
   private stdoutBuffer = "";
   private stderrTail = "";
@@ -363,11 +376,15 @@ export class OwnedPidExitWatcher {
   private failure?: Error;
   observedExit = false;
 
-  constructor(pid: number) {
+  constructor(pid: number, launch: ExitWatcherLaunch = {
+    python: "python3",
+    cwd: process.cwd(),
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+  }) {
     this.pid = pid;
-    this.child = spawn("python3", [EXIT_WATCHER_FIXTURE, String(pid)], {
-      cwd: process.cwd(),
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    this.child = spawn(launch.python, [EXIT_WATCHER_FIXTURE, String(pid)], {
+      cwd: launch.cwd,
+      env: launch.env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child.stdin.end();

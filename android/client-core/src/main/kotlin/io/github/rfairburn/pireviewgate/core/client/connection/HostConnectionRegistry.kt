@@ -983,23 +983,23 @@ public class HostConnectionRegistry(
      * reader belongs to the caller.
      */
     public suspend fun openContentChannel(hostId: HostId): HostContentChannelResult {
-        val staged = synchronized(lock) sync@{
-            if (closed) return@sync null
+        val (transport, plan, guard) = synchronized(lock) {
+            if (closed) return HostContentChannelResult.Refused(HostCommandRefusal.NOT_RUNNING)
             val runtime = runtimes[hostId]
-                ?: return@sync StagedContent.refused(HostCommandRefusal.UNKNOWN_HOST)
+                ?: return HostContentChannelResult.Refused(HostCommandRefusal.UNKNOWN_HOST)
             if (runtime.phase != HostConnectionPhase.CONNECTED || runtime.appChannel == null) {
-                return@sync StagedContent.refused(HostCommandRefusal.NOT_CONNECTED, runtime.reason)
+                return HostContentChannelResult.Refused(HostCommandRefusal.NOT_CONNECTED, runtime.reason)
             }
             if (!foreground) {
-                return@sync StagedContent.refused(HostCommandRefusal.NOT_CONNECTED, HostConnectionReason.BACKGROUND)
+                return HostContentChannelResult.Refused(
+                    HostCommandRefusal.NOT_CONNECTED,
+                    HostConnectionReason.BACKGROUND,
+                )
             }
             val transport = runtime.transport
-                ?: return@sync StagedContent.refused(HostCommandRefusal.NOT_CONNECTED, runtime.reason)
-            StagedContent.ready(transport, planFor(runtime, AttemptMode.RESUME), sendGuard(planFor(runtime, AttemptMode.RESUME)))
-        }
-        if (staged == null) return HostContentChannelResult.Refused(HostCommandRefusal.NOT_RUNNING)
-        if (staged.refusal != null) {
-            return HostContentChannelResult.Refused(staged.refusal, staged.connectionReason)
+                ?: return HostContentChannelResult.Refused(HostCommandRefusal.NOT_CONNECTED, runtime.reason)
+            val plan = planFor(runtime, AttemptMode.RESUME)
+            ContentChannelReady(transport, plan, sendGuard(plan))
         }
 
         val identity = try {
@@ -1011,15 +1011,14 @@ public class HostConnectionRegistry(
             )
         }
 
-        val plan = staged.plan!!
         val channel = try {
-            staged.transport!!.open(
+            transport.open(
                 endpoint = PeerEndpoint(plan.endpoint.host, plan.endpoint.port),
                 lane = PeerAppLane.CONTENT,
                 identity = identity,
                 trust = trustSource(plan),
                 admission = connectedGate(plan),
-                sendGuard = staged.guard!!,
+                sendGuard = guard,
             )
         } catch (failure: PeerTransportException) {
             return HostContentChannelResult.Refused(HostCommandRefusal.NOT_CONNECTED, reasonForTransport(failure.code))
@@ -1029,7 +1028,7 @@ public class HostConnectionRegistry(
 
         val accepted = synchronized(lock) sync@{
             val runtime = runtimes[hostId]
-            if (runtime == null || runtime.epoch != plan.epoch || !foreground || runtime.transport !== staged.transport) {
+            if (runtime == null || runtime.epoch != plan.epoch || !foreground || runtime.transport !== transport) {
                 null
             } else {
                 runtime.contentChannels += channel
@@ -1145,21 +1144,11 @@ public class HostConnectionRegistry(
         ) : Prepared
     }
 
-    private class StagedContent(
-        val transport: HostTransport?,
-        val plan: AttemptPlan?,
-        val guard: PeerSendGuard?,
-        val refusal: HostCommandRefusal?,
-        val connectionReason: HostConnectionReason,
-    ) {
-        companion object {
-            fun ready(transport: HostTransport, plan: AttemptPlan, guard: PeerSendGuard) =
-                StagedContent(transport, plan, guard, null, HostConnectionReason.NONE)
-
-            fun refused(reason: HostCommandRefusal, connection: HostConnectionReason = HostConnectionReason.NONE) =
-                StagedContent(null, null, null, reason, connection)
-        }
-    }
+    private data class ContentChannelReady(
+        val transport: HostTransport,
+        val plan: AttemptPlan,
+        val guard: PeerSendGuard,
+    )
 
     private class AttemptWatch {
         @Volatile

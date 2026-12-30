@@ -310,6 +310,59 @@ function enrollResourceInRoleRoutes(
   }
 }
 
+/**
+ * The working copy of one role route while its editor is open. It owns the
+ * three versions of the route — as STORED, as reconciled at OPENING, and the
+ * WORKING one — and decides which is staged. `route` is one live array for the
+ * whole visit: the menu reads it, and only the actions below change it. Each
+ * accepted action publishes before it returns, so the shared draft holds the
+ * edit before the screen redraws (issue #723).
+ */
+function openWorkingRoute(
+  routeSlot: DraftSlot<WorkerRouteEntry[]>,
+  resources: WorkerResourceCatalog,
+  preserveStoredRoutes: boolean,
+) {
+  const storedRoute = routeSlot.get().map((entry) => ({ ...entry }));
+  const route = reconcileWorkerRoute(storedRoute.map((entry) => ({ ...entry })), resources);
+  // If the visit leaves the route equal to this, nothing about it was edited.
+  const openingRoute = route.map((entry) => ({ ...entry }));
+  const stage = (keepStoredWhenUnchanged: boolean): void => {
+    routeSlot.set(keepStoredWhenUnchanged && sameRouteEntries(route, openingRoute) ? storedRoute : route);
+  };
+  // Whenever an action returns the route to how it opened, the STORED route is
+  // staged, so an edit the operator undoes (Add then Exclude) never leaves
+  // behind a phantom staged change — for every caller, target-controlled or not
+  // (issue #723).
+  const publish = (): void => stage(true);
+  return {
+    route: route as readonly WorkerRouteEntry[],
+    /** An explicit Add takes slot 1 (issue #370); existing entries keep their order and reasoning. */
+    add(entry: WorkerRouteEntry): void {
+      route.unshift(entry);
+      publish();
+    },
+    setThinking(entry: WorkerRouteEntry, thinkingLevel: WorkerRouteEntry["thinkingLevel"]): void {
+      entry.thinkingLevel = thinkingLevel;
+      publish();
+    },
+    /** Swap two neighboring entries. */
+    move(from: number, to: number): void {
+      [route[from], route[to]] = [route[to]!, route[from]!];
+      publish();
+    },
+    exclude(index: number): void {
+      route.splice(index, 1);
+      publish();
+    },
+    /**
+     * Leaving the editor: only the target-switch opt-in keeps the stored route
+     * on an unchanged visit; every other caller adopts the reconciled route.
+     */
+    publishOnExit: (): void => stage(preserveStoredRoutes),
+  };
+}
+
 export async function selectWorkerRoute(
   ui: UiContext,
   title: string,
@@ -341,25 +394,8 @@ export async function selectWorkerRoute(
    */
   preserveStoredRoutes = false,
 ): Promise<void> {
-  const storedRoute = routeSlot.get().map((entry) => ({ ...entry }));
-  let route = reconcileWorkerRoute(storedRoute.map((entry) => ({ ...entry })), resources);
-  // The route as reconciled when the editor opened: if the visit leaves it
-  // unchanged, nothing about this route was edited.
-  const openingRoute = route.map((entry) => ({ ...entry }));
-  // Publish the working route on the shared holder after an accepted action,
-  // while the editor is still drawn: whenever the visit matches the route as it
-  // opened, the STORED route stays staged, so an edit the operator undoes (Add
-  // then Exclude) never leaves behind a phantom staged change — for every
-  // caller, target-controlled or not (issue #723).
-  const publish = (): void => {
-    routeSlot.set(sameRouteEntries(route, openingRoute) ? storedRoute : route);
-  };
-  // Leaving the editor keeps its existing boundary: only the target-switch
-  // opt-in keeps the stored route on an unchanged visit; every other caller
-  // adopts the reconciled route at Back, exactly as before.
-  const publishOnExit = (): void => {
-    routeSlot.set(preserveStoredRoutes && sameRouteEntries(route, openingRoute) ? storedRoute : route);
-  };
+  const working = openWorkingRoute(routeSlot, resources, preserveStoredRoutes);
+  const { route } = working;
   // Caller-local last selection for this loop only: entry keys are the stable
   // resource ids, so the edited entry stays highlighted when the list re-shows
   // after an add, exclude, or move (issue #140).
@@ -376,7 +412,7 @@ export async function selectWorkerRoute(
       initialKey: lastKey,
     });
     if (!choice || choice === "back") {
-      publishOnExit();
+      working.publishOnExit();
       return;
     }
     lastKey = choice;
@@ -392,15 +428,12 @@ export async function selectWorkerRoute(
         const modelChoice = selection.source === "pi"
           ? scoped.find((candidate) => candidate.model === selection.model)
           : undefined;
-        // An explicit Add inserts the new entry at slot 1 (issue #370);
-        // existing entries keep their order and reasoning.
-        route.unshift({
+        working.add({
           resourceId: key,
           thinkingLevel: selection.source === "pi" && modelChoice
             ? effectiveThinkingLevel(selection.thinkingLevel, modelChoice)
             : undefined,
         });
-        publish();
       }
       continue;
     }
@@ -441,21 +474,17 @@ export async function selectWorkerRoute(
           // A no-op edit never materializes the displayed level: the entry keeps
           // exactly the representation it had (including an omitted level).
           if (!preserveCurrentThinking || next !== current) {
-            entry.thinkingLevel = next;
-            publish();
+            working.setThinking(entry, next);
           }
         }
       } else if (edit === "moveUp" && index > 0) {
-        [route[index - 1], route[index]] = [route[index]!, route[index - 1]!];
+        working.move(index - 1, index);
         index -= 1;
-        publish();
       } else if (edit === "moveDown" && index < route.length - 1) {
-        [route[index], route[index + 1]] = [route[index + 1]!, route[index]!];
+        working.move(index, index + 1);
         index += 1;
-        publish();
       } else if (edit === "exclude") {
-        route.splice(index, 1);
-        publish();
+        working.exclude(index);
         break;
       }
     }

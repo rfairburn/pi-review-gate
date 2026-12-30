@@ -174,6 +174,37 @@ async function snapshotWorktree(dir: string, prefix = ""): Promise<Map<string, W
   return out;
 }
 
+/**
+ * Child script: decode the compact descriptor file, load its checkpoint, and
+ * write the loaded record's encoded bytes to the result file.
+ */
+const DESCRIPTOR_RELOAD_SCRIPT = [
+  "const m = require(process.argv[1]);",
+  "const fs = require('fs');",
+  "(async () => {",
+  "  const descriptor = m.decodeGitCheckpointDescriptor(fs.readFileSync(process.argv[2], 'utf8'));",
+  "  const loaded = await m.loadGitCheckpoint(process.argv[3], descriptor);",
+  "  if (loaded.status !== 'ok') { fs.writeFileSync(process.argv[4], JSON.stringify(loaded)); process.exit(1); }",
+  "  fs.writeFileSync(process.argv[4], loaded.value.encoded);",
+  "})().catch((e) => { console.error(e); process.exit(2); });",
+].join("\n");
+
+/**
+ * Run `childScript` in its own fresh Node process and return its exit status.
+ * The script receives the compiled checkpoint module path, `inputFile`, `repo`,
+ * and `resultFile` as `process.argv[1]` through `process.argv[4]`.
+ */
+function runFreshCheckpointProcess(childScript: string, inputFile: string, repo: string, resultFile: string): number {
+  const modulePath = join(__dirname, "..", "src", "git-checkpoint.js");
+  try {
+    execFileSync(process.execPath, ["-e", childScript, modulePath, inputFile, repo, resultFile], { stdio: "pipe" });
+    return 0;
+  } catch (error) {
+    const err = error as { code?: number | string };
+    return typeof err.code === "number" ? err.code : 1;
+  }
+}
+
 let tmpCount = 0;
 const tmpDirs: string[] = [];
 
@@ -470,7 +501,6 @@ test("the pin keeps the armed base alive after HEAD moves, gc --prune=now, and a
   // the persisted record must still pass the pin and generation gates and
   // reconstruct the exact armed baseline bytes in its comparison — the
   // checkpoint is usable after the restart, not merely decodable.
-  const modulePath = join(__dirname, "..", "src", "git-checkpoint.js");
   const resultFile = join(await mkTmp(), "result.json");
   const childScript = [
     "const m = require(process.argv[1]);",
@@ -486,13 +516,7 @@ test("the pin keeps the armed base alive after HEAD moves, gc --prune=now, and a
     "  }));",
     "})().catch((e) => { console.error(e); process.exit(2); });",
   ].join("\n");
-  let childCode = 0;
-  try {
-    execFileSync(process.execPath, ["-e", childScript, modulePath, recordFile, repo, resultFile], { stdio: "pipe" });
-  } catch (error) {
-    const err = error as { code?: number | string };
-    childCode = typeof err.code === "number" ? err.code : 1;
-  }
+  const childCode = runFreshCheckpointProcess(childScript, recordFile, repo, resultFile);
   assert.equal(childCode, 0, `fresh-process record comparison failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
 
   // The persisted checkpoint still reconstructs its exact baseline after
@@ -2344,24 +2368,7 @@ test("Git-normalized tracked deltas and raw untracked bytes survive restart", as
   const descriptorFile = join(await mkTmp(), "descriptor.json");
   await writeFile(descriptorFile, encodeGitCheckpointDescriptor(arm.value.descriptor));
   const resultFile = join(await mkTmp(), "result.json");
-  const modulePath = join(__dirname, "..", "src", "git-checkpoint.js");
-  const childScript = [
-    "const m = require(process.argv[1]);",
-    "const fs = require('fs');",
-    "(async () => {",
-    "  const descriptor = m.decodeGitCheckpointDescriptor(fs.readFileSync(process.argv[2], 'utf8'));",
-    "  const loaded = await m.loadGitCheckpoint(process.argv[3], descriptor);",
-    "  if (loaded.status !== 'ok') { fs.writeFileSync(process.argv[4], JSON.stringify(loaded)); process.exit(1); }",
-    "  fs.writeFileSync(process.argv[4], loaded.value.encoded);",
-    "})().catch((e) => { console.error(e); process.exit(2); });",
-  ].join("\n");
-  let childCode = 0;
-  try {
-    execFileSync(process.execPath, ["-e", childScript, modulePath, descriptorFile, repo, resultFile], { stdio: "pipe" });
-  } catch (error) {
-    const err = error as { code?: number | string };
-    childCode = typeof err.code === "number" ? err.code : 1;
-  }
+  const childCode = runFreshCheckpointProcess(DESCRIPTOR_RELOAD_SCRIPT, descriptorFile, repo, resultFile);
   assert.equal(childCode, 0, `fresh-process reload failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
   assert.equal(await readFile(resultFile, "utf8"), arm.value.encoded,
     "a fresh process reloads the durable record byte-identically");
@@ -2773,25 +2780,8 @@ test("fresh process loads the exact record from the descriptor after HEAD move a
   // FRESH node process: descriptor → loadGitCheckpoint, nothing else. The
   // full record never crosses the process boundary as a file; the child
   // echoes the loaded bytes so the parent can prove exactness.
-  const modulePath = join(__dirname, "..", "src", "git-checkpoint.js");
   const resultFile = join(await mkTmp(), "result.json");
-  const childScript = [
-    "const m = require(process.argv[1]);",
-    "const fs = require('fs');",
-    "(async () => {",
-    "  const descriptor = m.decodeGitCheckpointDescriptor(fs.readFileSync(process.argv[2], 'utf8'));",
-    "  const loaded = await m.loadGitCheckpoint(process.argv[3], descriptor);",
-    "  if (loaded.status !== 'ok') { fs.writeFileSync(process.argv[4], JSON.stringify(loaded)); process.exit(1); }",
-    "  fs.writeFileSync(process.argv[4], loaded.value.encoded);",
-    "})().catch((e) => { console.error(e); process.exit(2); });",
-  ].join("\n");
-  let childCode = 0;
-  try {
-    execFileSync(process.execPath, ["-e", childScript, modulePath, sidecarFile, repo, resultFile], { stdio: "pipe" });
-  } catch (error) {
-    const err = error as { code?: number | string };
-    childCode = typeof err.code === "number" ? err.code : 1;
-  }
+  const childCode = runFreshCheckpointProcess(DESCRIPTOR_RELOAD_SCRIPT, sidecarFile, repo, resultFile);
   assert.equal(childCode, 0, `fresh-process descriptor load failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
 
   // Exact reload: the record the fresh process reconstructed from the
@@ -3520,7 +3510,6 @@ test("selective descriptor loads exact selected binary and symlink state after H
   // selected raw bytes, file mode, and symlink target — the state a
   // reload publishes. The record is inspected through the strict decoder,
   // so these are the durable bytes, not live-worktree observations.
-  const modulePath = join(__dirname, "..", "src", "git-checkpoint.js");
   const childScript = [
     "const m = require(process.argv[1]);",
     "const fs = require('fs');",
@@ -3531,13 +3520,7 @@ test("selective descriptor loads exact selected binary and symlink state after H
     "  fs.writeFileSync(process.argv[4], loaded.value.encoded);",
     "})().catch((error) => { console.error(error); process.exit(2); });",
   ].join("\n");
-  let childCode = 0;
-  try {
-    execFileSync(process.execPath, ["-e", childScript, modulePath, descriptorFile, repo, resultFile], { stdio: "pipe" });
-  } catch (error) {
-    const err = error as { code?: number | string };
-    childCode = typeof err.code === "number" ? err.code : 1;
-  }
+  const childCode = runFreshCheckpointProcess(childScript, descriptorFile, repo, resultFile);
   assert.equal(childCode, 0, `fresh descriptor load failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
   const reloaded = decodeGitCheckpointRecord(await readFile(resultFile, "utf8"));
   const blobEntry = reloaded.untracked.find((entry) => entry.path === "landed/blob.bin");

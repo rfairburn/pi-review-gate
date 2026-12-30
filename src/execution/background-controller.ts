@@ -3745,6 +3745,11 @@ export class BackgroundExecutionController {
     return this.runtimes.has(task.taskId) || this.reservedLaunches.has(task.taskId);
   }
 
+  private queuedDispatchState(task: BackgroundTaskRecord): "assigned_starting" | "waiting_for_capacity" | undefined {
+    if (task.state !== "queued") return undefined;
+    return this.hasAssignedWorker(task) ? "assigned_starting" : "waiting_for_capacity";
+  }
+
   inspect(executionId?: string, taskId?: string, offset?: number, lines?: number): BackgroundInspection {
     const group = this.resolveGroup(executionId);
     const selected = taskId ? group.tasks.filter((task) => task.taskId === taskId) : group.tasks;
@@ -3919,9 +3924,7 @@ export class BackgroundExecutionController {
       tasks: selected.map((task) => ({
         ...cloneTask(task),
         timing: taskTiming(task),
-        dispatchState: task.state === "queued"
-          ? this.hasAssignedWorker(task) ? "assigned_starting" : "waiting_for_capacity"
-          : undefined,
+        dispatchState: this.queuedDispatchState(task),
         activity: task.activity.slice(offset === undefined ? Math.max(0, task.activity.length - count) : from, offset === undefined ? undefined : from + count),
         artifactDir: this.durableArtifactDirOf(group, task),
         liveControl: this.runtimes.get(task.taskId)?.control
@@ -3985,9 +3988,7 @@ export class BackgroundExecutionController {
       tasks: group.tasks.map((task) => ({
         taskId: task.taskId,
         state: task.state,
-        dispatchState: task.state === "queued"
-          ? this.hasAssignedWorker(task) ? "assigned_starting" : "waiting_for_capacity"
-          : undefined,
+        dispatchState: this.queuedDispatchState(task),
         initialDispatch: task.initialDispatch,
         dispatch: task.dispatch,
       })),
@@ -7512,8 +7513,8 @@ export class BackgroundExecutionController {
       availableWorkerSlots,
       availablePoolSlots: pool.availableSlots,
       estimatedImmediatelyAvailableSlots: Math.min(availableWorkerSlots, pool.availableSlots),
-      dispatchPending: group.tasks.filter((task) => task.state === "queued" && !this.hasAssignedWorker(task)).length,
-      dispatchAssigned: group.tasks.filter((task) => task.state === "queued" && this.hasAssignedWorker(task)).length,
+      dispatchPending: group.tasks.filter((task) => this.queuedDispatchState(task) === "waiting_for_capacity").length,
+      dispatchAssigned: group.tasks.filter((task) => this.queuedDispatchState(task) === "assigned_starting").length,
       globallyDispatchPending: this.queuedTasks().length,
     };
   }

@@ -426,6 +426,11 @@ for (const continued of [false, true]) {
       assert.equal(manifest.landingStatus, "conflicted");
       assert.match(inspection.manifest.sourceWorkspace.guidance, /source workspace remains unchanged/);
       assert.equal(manifest.landingConflictMaterialized, undefined);
+      if (!continued) {
+        const landing = scenario.controller.inspect(scenario.started.executionId, scenario.taskId).tasks[0]!.result?.landing;
+        assert.equal(landing?.status, "conflicted");
+        assert.equal(landing?.conflictMaterialized, undefined, "no callback confirmed materialization when the source was unchanged");
+      }
     });
   });
 }

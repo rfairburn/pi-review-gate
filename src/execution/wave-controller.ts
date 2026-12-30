@@ -1643,16 +1643,17 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       activity: [landingConflictMessage],
     });
 
+    const conflictedLandingOutcome: WaveLandingOutcome = {
+      status: "conflicted",
+      conflicts: landingPlan.conflicts,
+      ...(conflictMaterialized ? { conflictMaterialized: true } : {}),
+    };
     await queueManifestWrite(buildManifest(
       waveId, "completed", capture, taskResultsArray,
       integrationResult.status,
       "conflicted",
       integrationOutcome,
-      {
-        status: "conflicted",
-        conflicts: landingPlan.conflicts,
-        ...(conflictMaterialized ? { conflictMaterialized: true } : {}),
-      },
+      conflictedLandingOutcome,
       handles,
       taskExecutorInfo,
       taskReviewCycles,
@@ -1669,10 +1670,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       phase: "completed",
       taskResults: taskResultsArray,
       integration: integrationOutcome,
-      landing: {
-        status: "conflicted",
-        conflicts: landingPlan.conflicts,
-      },
+      landing: conflictedLandingOutcome,
     };
   }
 

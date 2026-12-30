@@ -146,6 +146,19 @@ test("D1 — a materialized text conflict is recorded as materialized, not uncha
     const manifest = await readManifest(waveRoot);
     assert.equal(manifest.landingConflictMaterialized, true, "a materialized conflict must be recorded as materialized in the durable manifest");
 
+    // The task state becomes conflicted inside the callback, before executeWave
+    // returns. Wait for the final result rather than reading that earlier state.
+    await waitUntil(
+      () => {
+        const result = controller.inspect(group.executionId).tasks[0]?.result;
+        return result?.phase === "completed" && result.landing?.status === "conflicted";
+      },
+      "the settled conflicted landing result",
+    );
+    const settledLanding = controller.inspect(group.executionId).tasks[0]!.result!.landing!;
+    assert.equal(settledLanding.conflictMaterialized, true, "the settled result must report the same materialized conflict as the manifest");
+    assert.deepEqual(settledLanding.conflicts, manifest.landingConflicts);
+
     // D1 progress half: the durable activity log records that conflicts were
     // materialized (the truthful counterpart to the old false "unchanged" claim),
     // not only the manifest flag. The conflicted-phase line is written by the

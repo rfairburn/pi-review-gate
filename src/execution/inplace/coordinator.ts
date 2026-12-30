@@ -877,6 +877,36 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
     return toolAttribution();
   };
 
+  // Settle a resumed turn that did not complete. Cancellation, including an
+  // abort that arrived during the turn, takes precedence over timeout and error.
+  const settleUnsuccessfulTurn = (
+    turn: InPlaceWorkerResult,
+    fallbackSummary: string,
+    changedSinceLaunch: () => InPlaceLifecycleResult["changedSinceLaunch"],
+  ) => {
+    const status: InPlaceLifecycleStatus =
+      turn.status === "cancelled" || signal?.aborted ? "cancelled"
+        : turn.status === "timeout" ? "timeout" : "executor_error";
+    return settleInPlace(input, {
+      status,
+      taskId,
+      title: task.title,
+      summary: turn.summary ?? fallbackSummary,
+      adapter: turn.adapter,
+      model: turn.model,
+      usage: turn.usage,
+      error: turn.error,
+      workspaceRoot,
+      baseline,
+      changedSinceLaunch: changedSinceLaunch(),
+      reviewCycles,
+      artifactDir: resolvedArtifactDir,
+      operationRecord: turn.operationRecord,
+      lastExecutorTurn,
+      session: turn.session,
+    });
+  };
+
   // Attribution so far; refreshed after every executor turn.
   let attribution = await baselineFor();
   await noteSnapshotTurnDelta(firstTurnDeltaBefore, attribution);
@@ -908,27 +938,11 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
         });
         lastExecutorTurn = resumed.lastExecutorTurn ?? lastExecutorTurn + 1;
         if (resumed.status !== "completed") {
-          const status: InPlaceLifecycleStatus =
-            resumed.status === "cancelled" || signal?.aborted ? "cancelled"
-              : resumed.status === "timeout" ? "timeout" : "executor_error";
-          return await settleInPlace(input, {
-            status,
-            taskId,
-            title: task.title,
-            summary: resumed.summary ?? "Deferred-steering executor failed.",
-            adapter: resumed.adapter,
-            model: resumed.model,
-            usage: resumed.usage,
-            error: resumed.error,
-            workspaceRoot,
-            baseline,
-            changedSinceLaunch: attribution.changes.map((change) => ({ status: change.status, path: change.path })),
-            reviewCycles,
-            artifactDir: resolvedArtifactDir,
-            operationRecord: resumed.operationRecord,
-            lastExecutorTurn,
-            session: resumed.session,
-          });
+          return await settleUnsuccessfulTurn(
+            resumed,
+            "Deferred-steering executor failed.",
+            () => attribution.changes.map((change) => ({ status: change.status, path: change.path })),
+          );
         }
         currentResult = resumed;
         passResponseFinal = false; // Newer instructions are new work, not the final pass response.
@@ -1364,27 +1378,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       });
       lastExecutorTurn = steered.lastExecutorTurn ?? lastExecutorTurn + 1;
       if (steered.status !== "completed") {
-        const status: InPlaceLifecycleStatus =
-          steered.status === "cancelled" || signal?.aborted ? "cancelled"
-            : steered.status === "timeout" ? "timeout" : "executor_error";
-        return await settleInPlace(input, {
-          status,
-          taskId,
-          title: task.title,
-          summary: steered.summary ?? "Steered executor failed.",
-          adapter: steered.adapter,
-          model: steered.model,
-          usage: steered.usage,
-          error: steered.error,
-          workspaceRoot,
-          baseline,
-          changedSinceLaunch: changedPaths,
-          reviewCycles,
-          artifactDir: resolvedArtifactDir,
-          operationRecord: steered.operationRecord,
-          lastExecutorTurn,
-          session: steered.session,
-        });
+        return await settleUnsuccessfulTurn(steered, "Steered executor failed.", () => changedPaths);
       }
       currentResult = steered;
       passResponseFinal = false;
@@ -1574,27 +1568,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       });
       lastExecutorTurn = corrected.lastExecutorTurn ?? lastExecutorTurn + 1;
       if (corrected.status !== "completed") {
-        const status: InPlaceLifecycleStatus =
-          corrected.status === "cancelled" || signal?.aborted ? "cancelled"
-            : corrected.status === "timeout" ? "timeout" : "executor_error";
-        return await settleInPlace(input, {
-          status,
-          taskId,
-          title: task.title,
-          summary: corrected.summary ?? "Correction executor failed.",
-          adapter: corrected.adapter,
-          model: corrected.model,
-          usage: corrected.usage,
-          error: corrected.error,
-          workspaceRoot,
-          baseline,
-          changedSinceLaunch: changedPaths,
-          reviewCycles,
-          artifactDir: resolvedArtifactDir,
-          operationRecord: corrected.operationRecord,
-          lastExecutorTurn,
-          session: corrected.session,
-        });
+        return await settleUnsuccessfulTurn(corrected, "Correction executor failed.", () => changedPaths);
       }
       currentResult = corrected;
       attribution = await baselineFor();

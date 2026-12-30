@@ -113,6 +113,21 @@ interface RegisterSettingsInput {
   getAuditedToolChoices?: () => readonly { name: string; description?: string }[];
 }
 
+/**
+ * The one order in which an apply or Save reports its warnings: validation,
+ * then schedule disables, then tool protection. Duplicates are kept. Each group
+ * is read only when the previous one is exhausted, so a caller that awaits a
+ * notice between warnings still sees the later groups as they are by then.
+ */
+function* orderedSaveWarnings(
+  validationWarnings: Iterable<string> | undefined,
+  groups: Pick<PreparedPersistedSave, "scheduleDisableWarnings" | "toolProtectionWarnings">,
+): Generator<string, void, undefined> {
+  yield* validationWarnings ?? [];
+  yield* groups.scheduleDisableWarnings;
+  yield* groups.toolProtectionWarnings;
+}
+
 export function registerReviewSettings(input: RegisterSettingsInput): void {
   if (!isRecord(input.pi) || typeof input.pi.registerCommand !== "function") return;
   // Session reset (/new, /resume, quit/fork) fires session_shutdown before the
@@ -997,9 +1012,7 @@ async function runSettingsMenu(
     await transaction.host.onSaved?.(input.config, previousMode, { ui: input.ui });
     const changes = primaryReviewStatus(effectiveReview, input.config, "session");
     await notify(input.ui, ["Review settings applied for this session (not saved to disk).", changes].filter(Boolean).join(" "), "info");
-    for (const warning of staged.validationPolicy.warnings ?? []) await notify(input.ui, warning, "warning");
-    for (const warning of staged.scheduleDisableWarnings) await notify(input.ui, warning, "warning");
-    for (const warning of staged.toolProtectionWarnings) await notify(input.ui, warning, "warning");
+    for (const warning of orderedSaveWarnings(staged.validationPolicy.warnings, staged)) await notify(input.ui, warning, "warning");
     // The hotkey binding itself is captured by Pi at extension load, so a
     // changed key needs the documented /reload (same as keybindings.json).
     if (draft.modeCycleShortcut !== previousModeCycleShortcut) {
@@ -1329,19 +1342,18 @@ async function runSettingsMenu(
       // own effective settings; configs read from disk afterwards see this.
       const changes = primaryReviewStatus(effectiveReview, result.config, "disk", transaction.nativeReviewHooks);
       await notify(input.ui, `Review settings saved to disk. ${changes || "Running Pi sessions keep their current settings. Hosted sessions use saved settings at their next review hook."}`, "info");
-      for (const warning of result.warnings) await notify(input.ui, warning, "warning");
-      for (const warning of result.scheduleDisableWarnings) await notify(input.ui, warning, "warning");
-      for (const warning of result.toolProtectionWarnings) await notify(input.ui, warning, "warning");
+      for (const warning of orderedSaveWarnings(result.warnings, result)) await notify(input.ui, warning, "warning");
       // #1215: last, and carrying this save's other warnings, because the Settings
       // menu keeps only a finished open's last notice. Compared from the staged
       // selection: a remote owner returns no config.
       const toolsOnly = stagedSave.selection.evidence?.primaryToolOnly;
       if (toolsOnly !== undefined && toolsOnly !== effectiveReviewEvidenceSettings(input.config).primaryToolOnly) {
-        const carried = [...result.warnings, ...result.scheduleDisableWarnings, ...result.toolProtectionWarnings];
+        const carried = [...orderedSaveWarnings(result.warnings, result)];
         const receipt = toolsOnly ? PRIMARY_TOOLS_ONLY_SAVED : PRIMARY_WORKSPACE_CHANGES_SAVED;
         await notify(input.ui, [receipt, changes, ...carried].filter(Boolean).join(" "), toolsOnly || carried.length > 0 ? "warning" : "info");
-      } else if (changes && (result.warnings.length || result.scheduleDisableWarnings.length || result.toolProtectionWarnings.length)) {
-        await notify(input.ui, [changes, ...result.warnings, ...result.scheduleDisableWarnings, ...result.toolProtectionWarnings].join(" "), "warning");
+      } else if (changes) {
+        const carried = [...orderedSaveWarnings(result.warnings, result)];
+        if (carried.length > 0) await notify(input.ui, [changes, ...carried].join(" "), "warning");
       }
       return { kind: "saved", config: result.config };
     }
@@ -1388,9 +1400,7 @@ async function runSettingsMenu(
     await transaction.host.onSaved?.(input.config, previousMode, { ui: input.ui });
     const changes = primaryReviewStatus(effectiveReview, input.config, "both");
     await notify(input.ui, ["Review settings saved.", changes].filter(Boolean).join(" "), "info");
-    for (const warning of staged.validationPolicy.warnings ?? []) await notify(input.ui, warning, "warning");
-    for (const warning of staged.scheduleDisableWarnings) await notify(input.ui, warning, "warning");
-    for (const warning of staged.toolProtectionWarnings) await notify(input.ui, warning, "warning");
+    for (const warning of orderedSaveWarnings(staged.validationPolicy.warnings, staged)) await notify(input.ui, warning, "warning");
     // The hotkey binding itself is captured by Pi at extension load, so a
     // changed key needs the documented /reload (same as keybindings.json);
     // the persisted mode change itself never needs a reload.

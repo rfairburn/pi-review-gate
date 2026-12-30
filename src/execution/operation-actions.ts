@@ -132,6 +132,14 @@ async function strictContinuationStateRefusal(record: OperationRecord): Promise<
   return incompleteWorktreeRefusal(record);
 }
 
+/** A finished wave with no usable ownership lease, so the missing lease does not mean a controller is still active. */
+function isLegacyTerminalWave(
+  ownership: Awaited<ReturnType<typeof inspectWaveOwner>>,
+  manifest: WaveManifest,
+): boolean {
+  return !ownership.lease && ["completed", "aborted"].includes(manifest.phase);
+}
+
 /** `liveGit` names a Git child that may still be live, beside which the checkpoint is not checked. */
 export async function inspectOperation(bundle: ReattachmentBundle, liveGit?: string): Promise<OperationInspection> {
   const { waveRoot, manifest, record } = await resolveOperation(bundle);
@@ -140,7 +148,7 @@ export async function inspectOperation(bundle: ReattachmentBundle, liveGit?: str
   const landingRecoveryManifests = await inspectLandingRecoveryManifests(waveRoot);
   const activeLandingRecovery = landingRecoveryManifests.some((recovery) =>
     recovery.state === "in_progress" || recovery.state === "recovery_required" || !recovery.verified);
-  const legacyTerminalWave = !waveOwnership.lease && ["completed", "aborted"].includes(manifest.phase);
+  const legacyTerminalWave = isLegacyTerminalWave(waveOwnership, manifest);
   const waveProcessAlive = waveOwnership.processAlive && !legacyTerminalWave;
   const activeState = ["running", "compacting", "retrying"].includes(record.state);
   const checkpointVerification: OperationInspection["checkpointVerification"] = liveGit
@@ -297,7 +305,7 @@ export async function inspectWaveRoot(inputWaveRoot: string): Promise<{
   const manifest = JSON.parse(await readFile(join(waveRoot, "wave-manifest.json"), "utf8")) as WaveManifest;
   if (manifest.version !== 1 || typeof manifest.waveId !== "string") throw new Error("Invalid wave manifest.");
   const ownership = await inspectWaveOwner(waveRoot);
-  const legacyTerminalWave = !ownership.lease && ["completed", "aborted"].includes(manifest.phase);
+  const legacyTerminalWave = isLegacyTerminalWave(ownership, manifest);
   const controllerMayBeActive = ownership.processAlive && !legacyTerminalWave;
   const bundles = await reattachmentBundlesForWave(waveRoot);
   const landingRecoveryManifests = await inspectLandingRecoveryManifests(waveRoot);
@@ -437,7 +445,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   }
   const ownership = operationOwnershipStatus(record);
   const waveOwnership = await inspectWaveOwner(waveRoot);
-  const legacyTerminalWave = !waveOwnership.lease && ["completed", "aborted"].includes(manifest.phase);
+  const legacyTerminalWave = isLegacyTerminalWave(waveOwnership, manifest);
   if (waveOwnership.processAlive && !legacyTerminalWave) {
     throw new Error(`Wave still has a live or uncertain controller. ${waveOwnership.message} Inspect again before continuing.`);
   }

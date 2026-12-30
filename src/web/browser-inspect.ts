@@ -2,11 +2,11 @@
  * Issue #46 browser responsibility decomposition: the single authoritative
  * home for semantic inspection — the bounded semantic detail reader used by
  * BrowserInspect, its fixed computed-role allowlists and sanitization, and
- * the ARIA snapshot-root parser that produces the captured semantics stored
- * per opaque ref. All page reads stay inside Playwright's own isolated
- * accessibility/utility engines (including the fixed accessible-description
- * assertion bridge); nothing here evaluates page-world JavaScript and every
- * malformed or unsupported read fails closed.
+ * the ARIA snapshot ref conversion and root parser that produce the captured
+ * semantics stored per opaque ref. All page reads stay inside Playwright's
+ * own isolated accessibility/utility engines (including the fixed
+ * accessible-description assertion bridge); nothing here evaluates page-world
+ * JavaScript and every malformed or unsupported read fails closed.
  */
 import type { Locator, Page } from "playwright";
 import { boundedUntrustedText, diagnosticPublicOrigin } from "./browser-diagnostics.js";
@@ -242,6 +242,41 @@ export function parseAriaRoot(snapshot: string): CapturedAriaSemantic {
     selected: /\[selected\]/u.test(first) ? true : /\[selected=false\]/u.test(first) ? false : null,
     focused: /\[active\]/u.test(first),
   };
+}
+
+/**
+ * Replace every Playwright ref in a raw ARIA snapshot with an opaque one and
+ * collect the refs that stay within the first `limit` transformed characters.
+ * `mintOpaqueRef` runs exactly once per match, in document order, including
+ * for malformed or out-of-bounds refs.
+ */
+export function convertAriaSnapshotRefs(
+  raw: string,
+  limit: number,
+  mintOpaqueRef: () => string,
+): { text: string; refs: Map<string, { playwrightRef: string; semantic: CapturedAriaSemantic }> } {
+  const refs = new Map<string, { playwrightRef: string; semantic: CapturedAriaSemantic }>();
+  let transformedDelta = 0;
+  const text = raw.replace(/\[ref=([^\]\r\n]+)\]/g, (match, playwrightRef: string, rawOffset: number) => {
+    const opaqueRef = mintOpaqueRef();
+    const replacement = `[ref=${opaqueRef}]`;
+    const transformedStart = rawOffset + transformedDelta;
+    transformedDelta += replacement.length - match.length;
+    // Never retain refs beyond the bounded model-visible output. This
+    // keeps the per-session capability map bounded even if Playwright
+    // produces a very large semantic tree.
+    if (transformedStart + replacement.length <= limit && /^(?:f\d+)?e\d+$/.test(playwrightRef)) {
+      const lineStart = raw.lastIndexOf("\n", rawOffset) + 1;
+      const nextLine = raw.indexOf("\n", rawOffset);
+      const lineEnd = nextLine < 0 ? raw.length : nextLine;
+      // Keep computed semantics, never the raw line or any value text
+      // that may follow its structural metadata.
+      const semantic = parseAriaRoot(raw.slice(lineStart, Math.min(lineEnd, lineStart + 2_048)));
+      refs.set(opaqueRef, { playwrightRef, semantic });
+    }
+    return replacement;
+  });
+  return { text, refs };
 }
 
 function ariaBoolean(value: string | null): boolean | null {

@@ -1374,6 +1374,54 @@ class ViewerBinding implements RosterBridgeViewer {
     return this.#controlRefusalReason() === null ? null : { kind: "not-sent", reason: "not-ready" };
   }
 
+  /** Why the one shared create slot cannot be taken now, or null: busy before exhausted. */
+  #createSlotRefusal(): PeerCreateResult | null {
+    if (this.#pendingCreate !== null) return { kind: "not-sent", reason: "busy" };
+    // The scalar is exhausted: nothing further may be submitted on this channel.
+    if (this.#createSequence >= Number.MAX_SAFE_INTEGER) return { kind: "not-sent", reason: "limit" };
+    return null;
+  }
+
+  /**
+   * Take the one create slot every create lane shares, synchronously after
+   * {@link #createSlotRefusal} answered null: the next number, the pending record,
+   * and its deadline. `result` resolves once, when that record settles.
+   */
+  #acquireCreateSlot(
+    resultType: "create_result" | "create_native_result",
+    request: { readonly hostRunId: string },
+    creation: ReadCreation,
+  ): { readonly pending: PendingCreate; readonly result: Promise<PeerCreateResult> } {
+    // Advanced now and never rewound: this attempt owns its number even if its
+    // write is refused or the request later times out, so no later attempt can
+    // reuse it and no owner can mistake it for the one already seen.
+    const sequence = this.#createSequence + 1;
+    this.#createSequence = sequence;
+    const requestId = randomUUID();
+    const outcome = deferred<PeerCreateResult>();
+    const pending: PendingCreate = {
+      requestId,
+      hostRunId: request.hostRunId,
+      sequence,
+      resultType,
+      clone: typeof creation === "object",
+      settle: (result) => outcome.resolve(result),
+      timer: null,
+    };
+    this.#installPendingCreate(pending);
+    return { pending, result: outcome.promise };
+  }
+
+  #installPendingCreate(pending: PendingCreate): void {
+    this.#pendingCreate = pending;
+    pending.timer = this.#arm(null, this.#createDeadline(pending.clone), () => {
+      pending.timer = null;
+      // A silent owner is unobservable, not "never happened": a child may already
+      // exist, and nothing is re-sent, cancelled, or replayed on its behalf.
+      this.#settleCreate(pending, { kind: "unknown" });
+    });
+  }
+
   /**
    * One owner answer, matched only by the request id THIS side generated. An
    * unsolicited, duplicated, foreign, or already-timed-out reply resolves nothing
@@ -1443,34 +1491,9 @@ class ViewerBinding implements RosterBridgeViewer {
     if (!this.#creationSupported(creation)) {
       return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
     }
-    if (this.#pendingCreate !== null) return Promise.resolve({ kind: "not-sent", reason: "busy" });
-    if (this.#createSequence >= Number.MAX_SAFE_INTEGER) {
-      // The scalar is exhausted: nothing further may be submitted on this channel.
-      return Promise.resolve({ kind: "not-sent", reason: "limit" });
-    }
-    const sequence = this.#createSequence + 1;
-    // Advanced now and never rewound: this attempt owns its number even if the
-    // write below is refused or the request later times out, so no later attempt
-    // can reuse it and no owner can mistake it for the one already seen.
-    this.#createSequence = sequence;
-    const requestId = randomUUID();
-    const outcome = deferred<PeerCreateResult>();
-    const pending: PendingCreate = {
-      requestId,
-      hostRunId: request.hostRunId,
-      sequence,
-      resultType: "create_result",
-      clone: typeof creation === "object",
-      settle: (result) => outcome.resolve(result),
-      timer: null,
-    };
-    this.#pendingCreate = pending;
-    pending.timer = this.#arm(null, this.#createDeadline(pending.clone), () => {
-      pending.timer = null;
-      // A silent owner is unobservable, not "never happened": a child may already
-      // exist, and nothing is re-sent, cancelled, or replayed on its behalf.
-      this.#settleCreate(pending, { kind: "unknown" });
-    });
+    const slotRefusal = this.#createSlotRefusal();
+    if (slotRefusal !== null) return Promise.resolve(slotRefusal);
+    const { pending, result } = this.#acquireCreateSlot("create_result", request, creation);
     const stillCurrent = options.stillCurrent;
     // The lifetime latch: this exact create must still be outstanding, this viewer
     // must not have stopped or failed, and the caller's own written-form fence
@@ -1493,10 +1516,10 @@ class ViewerBinding implements RosterBridgeViewer {
     };
     void this.#queueSend({
       type: "create_request",
-      requestId,
+      requestId: pending.requestId,
       hostRunId: request.hostRunId,
       workspace: request.workspace,
-      sequence,
+      sequence: pending.sequence,
       // Emitted only as `true` or the exact clone copy: a noncreating request keeps
       // the legacy bytes.
       ...(creation === undefined ? {} : { createWorkspace: creation }),
@@ -1511,7 +1534,7 @@ class ViewerBinding implements RosterBridgeViewer {
       // it, so no outcome is established either way.
       this.#settleCreate(pending, { kind: "unknown" });
     });
-    return outcome.promise;
+    return result;
   }
 
   /** Stream one fragment at a time through the existing ordered control writer.
@@ -1535,11 +1558,13 @@ class ViewerBinding implements RosterBridgeViewer {
     const runCurrent = (): boolean => this.#projection.state === "current"
       && this.#projection.hostRunId === captured.hostRunId;
     if (!runCurrent()) return Promise.resolve({ kind: "not-sent", reason: "target-unavailable" });
-    if (this.#pendingCreate !== null) return Promise.resolve({ kind: "not-sent", reason: "busy" });
-    if (this.#createSequence >= Number.MAX_SAFE_INTEGER) return Promise.resolve({ kind: "not-sent", reason: "limit" });
+    const slotRefusal = this.#createSlotRefusal();
+    if (slotRefusal !== null) return Promise.resolve(slotRefusal);
+    // Serialized before the slot is acquired: a failure here consumes no number.
     let payload: Buffer;
     try { payload = Buffer.from(JSON.stringify(captured), "utf8"); }
     catch { return Promise.resolve({ kind: "not-sent", reason: "invalid-request" }); }
+    // Spawn obtains its request ID before spending a sequence number.
     const outcome = deferred<PeerCreateResult>();
     const pending: PendingCreate = {
       requestId: randomUUID(), hostRunId: captured.hostRunId,
@@ -1547,11 +1572,8 @@ class ViewerBinding implements RosterBridgeViewer {
       clone: typeof creation === "object",
       settle: result => outcome.resolve(result), timer: null,
     };
-    this.#pendingCreate = pending;
-    pending.timer = this.#arm(null, this.#createDeadline(pending.clone), () => {
-      pending.timer = null;
-      this.#settleCreate(pending, { kind: "unknown" });
-    });
+    this.#installPendingCreate(pending);
+    const result = outcome.promise;
     const sendLifetimeCurrent = (): boolean => this.#pendingCreate === pending && !this.#stopRequested
       && this.#state !== "detached" && this.#state !== "failed";
     const gate: ViewerSendGate = () => {
@@ -1589,7 +1611,7 @@ class ViewerBinding implements RosterBridgeViewer {
       }
       await send({ type: "spawn_end", requestId: pending.requestId, chunks });
     })().catch(() => this.#settleCreate(pending, { kind: "unknown" }));
-    return outcome.promise;
+    return result;
   }
 
   /** True only for a CURRENT complete observation of the exact run and target.
@@ -1644,32 +1666,9 @@ class ViewerBinding implements RosterBridgeViewer {
     if (!this.#nativeTargetAdvertised(request)) {
       return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
     }
-    if (this.#pendingCreate !== null) return Promise.resolve({ kind: "not-sent", reason: "busy" });
-    if (this.#createSequence >= Number.MAX_SAFE_INTEGER) {
-      return Promise.resolve({ kind: "not-sent", reason: "limit" });
-    }
-    const sequence = this.#createSequence + 1;
-    // Advanced now and never rewound, on the counter the Pi create shares: this
-    // attempt owns its number even if the write is refused or the request times out.
-    this.#createSequence = sequence;
-    const requestId = randomUUID();
-    const outcome = deferred<PeerCreateResult>();
-    const pending: PendingCreate = {
-      requestId,
-      hostRunId: request.hostRunId,
-      sequence,
-      resultType: "create_native_result",
-      clone: typeof creation === "object",
-      settle: (result) => outcome.resolve(result),
-      timer: null,
-    };
-    this.#pendingCreate = pending;
-    pending.timer = this.#arm(null, this.#createDeadline(pending.clone), () => {
-      pending.timer = null;
-      // A silent owner is unobservable, not "never happened": a child may already
-      // exist, and nothing is re-sent, cancelled, or replayed on its behalf.
-      this.#settleCreate(pending, { kind: "unknown" });
-    });
+    const slotRefusal = this.#createSlotRefusal();
+    if (slotRefusal !== null) return Promise.resolve(slotRefusal);
+    const { pending, result } = this.#acquireCreateSlot("create_native_result", request, creation);
     const stillCurrent = options.stillCurrent;
     const gate: ViewerSendGate = () => {
       if (this.#stopRequested || this.#state === "detached" || this.#state === "failed") {
@@ -1692,12 +1691,12 @@ class ViewerBinding implements RosterBridgeViewer {
     };
     void this.#queueSend({
       type: "create_native_request",
-      requestId,
+      requestId: pending.requestId,
       hostRunId: request.hostRunId,
       workspace: request.workspace,
       backend: request.backend,
       targetId: request.targetId,
-      sequence,
+      sequence: pending.sequence,
       ...(creation === undefined ? {} : { createWorkspace: creation }),
     }, gate).then((written) => {
       if (written.ok) return;
@@ -1710,7 +1709,7 @@ class ViewerBinding implements RosterBridgeViewer {
       // it, so no outcome is established either way.
       this.#settleCreate(pending, { kind: "unknown" });
     });
-    return outcome.promise;
+    return result;
   }
 
   /**

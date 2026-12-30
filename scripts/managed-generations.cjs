@@ -301,18 +301,13 @@ function generationIsInProgress(root) {
     }
     const record = parseOwnerRecord(readLockOwner(file));
     if (record) {
-      const pid = record.pid;
       if (ownerRecordIsCurrent(record, before)) return true;
       break;
     }
     sleep(25);
   }
-  try {
-    const stat = fs.lstatSync(file, { bigint: true });
-    if (stat.isFile() && !stat.isSymbolicLink()) fs.unlinkSync(file);
-  } catch {
-    // A replaced or unreadable marker remains; the generation is still counted.
-  }
+  // A replaced or unreadable marker remains; the generation is still counted.
+  clearMarker(root);
   return false;
 }
 

@@ -25,13 +25,13 @@
 
 export function applyDiff(input: string, diff: string): string {
   const diffLines = normalizeDiffLines(diff);
-  const { chunks } = parseUpdateDiff(diffLines, input);
+  const chunks = parseUpdateDiff(diffLines, input);
   return applyChunks(input, chunks);
 }
 
 type Chunk = { origIndex: number; delLines: string[]; insLines: string[] };
 
-type ParserState = { lines: string[]; index: number; fuzz: number };
+type ParserState = { lines: string[]; index: number };
 
 const END_PATCH = "*** End Patch";
 const END_FILE = "*** End of File";
@@ -65,11 +65,10 @@ function readStr(state: ParserState, prefix: string): string {
   return "";
 }
 
-function parseUpdateDiff(lines: string[], input: string): { chunks: Chunk[]; fuzz: number } {
+function parseUpdateDiff(lines: string[], input: string): Chunk[] {
   const parser: ParserState = {
     lines: [...lines, END_PATCH],
     index: 0,
-    fuzz: 0,
   };
   const inputLines = input.split("\n");
   const chunks: Chunk[] = [];
@@ -84,12 +83,12 @@ function parseUpdateDiff(lines: string[], input: string): { chunks: Chunk[]; fuz
 
     const requireAnchorMatch = anchorCount > 1;
     for (const [index, anchor] of anchors.entries()) {
-      cursor = advanceCursorToAnchor(anchor, inputLines, cursor, parser, requireAnchorMatch, index > 0);
+      cursor = advanceCursorToAnchor(anchor, inputLines, cursor, requireAnchorMatch, index > 0);
     }
 
     const { nextContext, sectionChunks, endIndex, eof } = readSection(parser.lines, parser.index);
     const nextContextText = nextContext.join("\n");
-    const { newIndex, fuzz } = findContext(inputLines, nextContext, cursor, eof);
+    const newIndex = findContext(inputLines, nextContext, cursor, eof);
 
     if (newIndex === -1) {
       if (eof) {
@@ -98,7 +97,6 @@ function parseUpdateDiff(lines: string[], input: string): { chunks: Chunk[]; fuz
       throw new Error(`Invalid Context ${cursor}:\n${nextContextText}`);
     }
 
-    parser.fuzz += fuzz;
     for (const ch of sectionChunks) {
       chunks.push({ ...ch, origIndex: ch.origIndex + newIndex });
     }
@@ -107,7 +105,7 @@ function parseUpdateDiff(lines: string[], input: string): { chunks: Chunk[]; fuz
     parser.index = endIndex;
   }
 
-  return { chunks, fuzz: parser.fuzz };
+  return chunks;
 }
 
 function readAnchors(parser: ParserState): { anchors: string[]; anchorCount: number } {
@@ -137,7 +135,6 @@ function advanceCursorToAnchor(
   anchor: string,
   inputLines: string[],
   cursor: number,
-  parser: ParserState,
   requireMatch = false,
   forceForwardSearch = false,
 ): number {
@@ -167,7 +164,6 @@ function advanceCursorToAnchor(
       for (let i = cursor; i < inputLines.length; i += 1) {
         if (inputLines[i].trim() === anchor.trim()) {
           cursor = i + 1;
-          parser.fuzz += 1;
           found = true;
           break;
         }
@@ -273,34 +269,33 @@ function readSection(lines: string[], startIndex: number): {
   return { nextContext: context, sectionChunks, endIndex: index, eof: false };
 }
 
-function findContext(lines: string[], context: string[], start: number, eof: boolean): { newIndex: number; fuzz: number } {
+function findContext(lines: string[], context: string[], start: number, eof: boolean): number {
   if (eof) {
     const searchLines = lines.length > 1 && lines[lines.length - 1] === "" ? lines.slice(0, -1) : lines;
     const endStart = Math.max(0, searchLines.length - context.length);
     const endMatch = findContextCore(searchLines, context, endStart);
-    if (endMatch.newIndex !== -1) return endMatch;
-    const fallback = findContextCore(searchLines, context, Math.min(start, searchLines.length));
-    return { newIndex: fallback.newIndex, fuzz: fallback.fuzz + 10000 };
+    if (endMatch !== -1) return endMatch;
+    return findContextCore(searchLines, context, Math.min(start, searchLines.length));
   }
   return findContextCore(lines, context, start);
 }
 
-function findContextCore(lines: string[], context: string[], start: number): { newIndex: number; fuzz: number } {
+function findContextCore(lines: string[], context: string[], start: number): number {
   if (!context.length) {
-    return { newIndex: start, fuzz: 0 };
+    return start;
   }
 
   for (let i = start; i < lines.length; i += 1) {
-    if (equalsSlice(lines, context, i, (s) => s)) return { newIndex: i, fuzz: 0 };
+    if (equalsSlice(lines, context, i, (s) => s)) return i;
   }
   for (let i = start; i < lines.length; i += 1) {
-    if (equalsSlice(lines, context, i, (s) => s.trimEnd())) return { newIndex: i, fuzz: 1 };
+    if (equalsSlice(lines, context, i, (s) => s.trimEnd())) return i;
   }
   for (let i = start; i < lines.length; i += 1) {
-    if (equalsSlice(lines, context, i, (s) => s.trim())) return { newIndex: i, fuzz: 100 };
+    if (equalsSlice(lines, context, i, (s) => s.trim())) return i;
   }
 
-  return { newIndex: -1, fuzz: 0 };
+  return -1;
 }
 
 function equalsSlice(source: string[], target: string[], start: number, mapFn: (value: string) => string): boolean {

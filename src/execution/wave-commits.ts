@@ -466,26 +466,26 @@ async function assertUnderWaveRoot(path: string, waveRoot: string): Promise<void
 
 // ── git helpers ──────────────────────────────────────────────────────────────
 
-async function gitCmd(args: string[], cwd: string, envOverrides: Record<string, string> = {}): Promise<void> {
+async function gitCmd(args: string[], cwd: string): Promise<void> {
   await settleWritingChild(execFileAsync(
     "git",
     args,
     {
       cwd,
-      env: { ...process.env, ...GIT_ENV, ...envOverrides },
+      env: { ...process.env, ...GIT_ENV },
       timeout: 30_000,
     },
   ));
 }
 
-async function gitOut(args: string[], cwd: string, envOverrides: Record<string, string> = {}): Promise<string> {
+async function gitOut(args: string[], cwd: string): Promise<string> {
   // Some callers write, such as `write-tree`.
   const { stdout } = await settleWritingChild(execFileAsync(
     "git",
     args,
     {
       cwd,
-      env: { ...process.env, ...GIT_ENV, ...envOverrides },
+      env: { ...process.env, ...GIT_ENV },
       timeout: 30_000,
     },
   ));

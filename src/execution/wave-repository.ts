@@ -804,12 +804,7 @@ async function gitNulList(
     ? [cmd, "-z", ...args]
     : [cmd, ...args, "-z"];
 
-  const { stdout } = await settleReadOnlyChild(execFileAsync(
-    "git",
-    orderedArgs,
-    { cwd, env: { ...process.env, ...GIT_ENV }, timeout: 15_000, maxBuffer: 64 * 1024 * 1024, signal },
-  ));
-  return stdout.split("\0").filter(Boolean).map(normalizeRelative);
+  return gitNulOutput(orderedArgs, cwd, { ...process.env, ...GIT_ENV }, signal, 15_000);
 }
 
 /** Remove git-metadata paths and return a sorted unique list. */
@@ -1888,11 +1883,12 @@ async function gitNulOutput(
   cwd: string,
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  timeout = 30_000,
 ): Promise<string[]> {
   const { stdout } = await settleReadOnlyChild(execFileAsync("git", args, {
     cwd,
     env,
-    timeout: 30_000,
+    timeout,
     maxBuffer: 64 * 1024 * 1024,
     signal,
   }));

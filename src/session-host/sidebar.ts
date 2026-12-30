@@ -18511,8 +18511,23 @@ export class SidebarController {
     return { lines, tooSmall: true };
   }
 
+  /**
+   * The Sessions title. With remote cards in the roster it also shows a total:
+   * local sessions plus remote ones not marked `[stale]`. It counts every entry,
+   * not the drawn window. A pane too narrow for the total keeps the local count.
+   */
+  private rosterHeader(cols: number): string {
+    const local = this.rowStore.length;
+    const localOnly = ` Sessions (${local}) `;
+    const remotes = this.entries.filter((entry) => entry.kind === "remote");
+    if (remotes.length === 0) return localOnly;
+    const total = local + remotes.filter((entry) => entry.remote?.rosterState === "current").length;
+    const header = ` Sessions (${local} local, ${total} total) `;
+    return visibleWidth(header) <= cols ? header : localOnly;
+  }
+
   private renderRosterPane(cols: number, rows: number): { lines: string[] } {
-    const header = ` Sessions (${this.rowStore.length}) `;
+    const header = this.rosterHeader(cols);
     // While the keyboard move mode owns the roster its hints replace the row
     // actions it deliberately does not act on, so the operator always sees what
     // the keys in front of them do. Nothing else about the pane changes.

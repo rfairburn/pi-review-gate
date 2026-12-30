@@ -2107,6 +2107,12 @@ metadata exactly as before; this is a readability change to the left card only. 
 details, selection, Enter and drawn-click actions, and activity-only collapse are
 unchanged.
 
+**Session counts.** The left list's title counts this host's sessions, for example
+`Sessions (3)`. When remote cards are listed it also shows a total, for example
+`Sessions (3 local, 8 total)`. The total is the local sessions plus the remote ones
+not marked `[stale]`, including cards scrolled out of view. A pane too narrow for
+both counts shows only the local one.
+
 **Settings and trust storage.** Hosting intent, the Auto and bell settings, the
 viewer-side **Remote input/copy** setting, the owner-side **Allow remote history
 deletion** policy, and saved destinations are kept in a protected preferences

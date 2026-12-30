@@ -222,7 +222,7 @@ test("a remote-only roster saves and reloads the host's own theme with no local 
     assert.equal(manager.createOptions.length, 0, "no session manager create was ever asked for");
     assert.equal(manager.spawnCount, 0, "no child was ever started");
     assert.equal(manager.writes.length, 0, "nothing was ever written to a child");
-    assert.match(frameText(harness), /Sessions \(0\)/, "the local roster count stays honest");
+    assert.match(frameText(harness), /Sessions \(0 local, 2 total\)/, "the local roster count stays honest");
     assert.equal(frameLines(harness).filter((line) => line.includes("> Network")
       || line.includes("> Host shortcuts")).length, 0,
     "#613: Network and Host shortcuts are Settings submenus, never roster rows");
@@ -348,7 +348,7 @@ test("a remote-only roster saves and reloads the host's own theme with no local 
       assert.equal(secondCodes.has(sidebarPaletteFor("dark").header), false);
       assert.deepEqual(remoteProjection(second.harness), projected,
         "the reloaded roster is the same remote-only projection");
-      assert.match(frameText(second.harness), /Sessions \(0\)/);
+      assert.match(frameText(second.harness), /Sessions \(0 local, 2 total\)/);
       assert.equal(secondManager.views.length, 0, "the reloaded host started no local child");
       assert.equal(secondManager.createOptions.length, 0);
       assert.equal(secondManager.spawnCount, 0);

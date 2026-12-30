@@ -980,6 +980,9 @@ jobs:
         run: >-
           node --test --test-name-pattern="Host resources"
           dist-test/tests/session-host-sidebar.test.js
+      - name: Remote session cards and the Sessions header counts
+        timeout-minutes: 3
+        run: node --test dist-test/tests/session-host-remote-roster-sidebar.test.js
       # #833: two clone/workspace cases plus four native-CLI stop-ladder and
       # missing-workspace cases from session-host-native-cli-instances.test.ts
       # run natively on this Windows runner. The three-backends case asserts

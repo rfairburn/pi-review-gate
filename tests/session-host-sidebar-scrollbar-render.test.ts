@@ -289,7 +289,7 @@ test("an overflowing mixed local/remote roster draws one contiguous lane in the 
   // The lane sits in the last column of the roster pane and nowhere else.
   assert.equal(trackTop, 1, "the lane starts on the first list row, directly under the roster header");
   const headerRow = texts[0];
-  assert.match(headerRow.trim(), /^Sessions \(\d+\)$/, "row 0 is the roster header");
+  assert.match(headerRow.trim(), /^Sessions \(\d+ local, \d+ total\)$/, "row 0 is the roster header");
   assert.ok(lane[0] === undefined, "the header row carries no lane cell");
   for (let row = trackBottom + 1; row < rows; row += 1) {
     assert.equal(lane[row], undefined, `row ${row} (${JSON.stringify(texts[row])}) is not a list row and gets no lane cell`);

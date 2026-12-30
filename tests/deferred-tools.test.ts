@@ -3295,64 +3295,46 @@ test("late registration captures the bundled-factory schema when no live builtin
 // compatibility failure: session-start registration must reject and NO
 // fallback descriptor may be registered (the incompatible fallback would fail
 // Pi's identity-based recognition and restore the false discovery warning).
-test("a resolved host without a loadable bundled SDK entry fails explicitly instead of falling back (#279)", async () => {
-  const host = await syntheticPiHost(undefined);
+async function assertResolvedHostFailsWithoutFallback(source: string | undefined, expected: RegExp): Promise<void> {
+  const host = await syntheticPiHost(source);
   try {
     const fixture = hostFixture();
     const manager = new DeferredToolManager(fixture.pi);
     await assert.rejects(underSyntheticHost(host.entryFile, () => manager.registerWithNativeSchema()),
-      /bundled SDK entry could not be loaded/);
+      expected);
     assert.equal(fixture.definitions.some((definition) => definition.name === "tool_search"), false,
       "no fallback descriptor is registered on a resolved host");
   } finally {
     await rm(host.root, { recursive: true, force: true });
   }
+}
+
+test("a resolved host without a loadable bundled SDK entry fails explicitly instead of falling back (#279)", async () => {
+  await assertResolvedHostFailsWithoutFallback(
+    undefined,
+    /bundled SDK entry could not be loaded/,
+  );
 });
 
 test("a resolved host whose bundled factory is missing fails explicitly instead of falling back (#279)", async () => {
-  const host = await syntheticPiHost("module.exports = {};\n");
-  try {
-    const fixture = hostFixture();
-    const manager = new DeferredToolManager(fixture.pi);
-    await assert.rejects(underSyntheticHost(host.entryFile, () => manager.registerWithNativeSchema()),
-      /exports no createToolSearchExtension factory/);
-    assert.equal(fixture.definitions.some((definition) => definition.name === "tool_search"), false,
-      "no fallback descriptor is registered on a resolved host");
-  } finally {
-    await rm(host.root, { recursive: true, force: true });
-  }
+  await assertResolvedHostFailsWithoutFallback(
+    "module.exports = {};\n",
+    /exports no createToolSearchExtension factory/,
+  );
 });
 
 test("a resolved host whose tool-search factory throws fails explicitly instead of falling back (#279)", async () => {
-  const host = await syntheticPiHost(
+  await assertResolvedHostFailsWithoutFallback(
     "module.exports = { createToolSearchExtension: () => { throw new Error('synthetic factory failure'); } };\n",
+    /tool-search factory threw: synthetic factory failure/,
   );
-  try {
-    const fixture = hostFixture();
-    const manager = new DeferredToolManager(fixture.pi);
-    await assert.rejects(underSyntheticHost(host.entryFile, () => manager.registerWithNativeSchema()),
-      /tool-search factory threw: synthetic factory failure/);
-    assert.equal(fixture.definitions.some((definition) => definition.name === "tool_search"), false,
-      "no fallback descriptor is registered on a resolved host");
-  } finally {
-    await rm(host.root, { recursive: true, force: true });
-  }
 });
 
 test("a resolved host whose factory registers no valid parameters schema fails explicitly instead of falling back (#279)", async () => {
-  const host = await syntheticPiHost(
+  await assertResolvedHostFailsWithoutFallback(
     "module.exports = { createToolSearchExtension: () => (api) => api.registerTool({ name: 'tool_search' }) };\n",
+    /registered no valid parameters schema/,
   );
-  try {
-    const fixture = hostFixture();
-    const manager = new DeferredToolManager(fixture.pi);
-    await assert.rejects(underSyntheticHost(host.entryFile, () => manager.registerWithNativeSchema()),
-      /registered no valid parameters schema/);
-    assert.equal(fixture.definitions.some((definition) => definition.name === "tool_search"), false,
-      "no fallback descriptor is registered on a resolved host");
-  } finally {
-    await rm(host.root, { recursive: true, force: true });
-  }
 });
 
 test("late registration keeps the local fallback schema when no running host resolves (#279)", async () => {

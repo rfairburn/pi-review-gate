@@ -34,7 +34,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -242,10 +241,11 @@ internal class SelectedContentLane(
         }
         // Raced against the driver's completion: a request that reaches a driver about to
         // break out — behind a channel-end notice, say — finishes instead of parking here.
-        return select {
-            reply.onAwait { it }
-            owner.onJoin { ContentInputAdmission.Refused(ContentNotSentReason.STOPPED) }
-        }
+        return awaitDriverReply<ContentInputAdmission>(
+            owner,
+            reply,
+            { ContentInputAdmission.Refused(ContentNotSentReason.STOPPED) },
+        )
     }
 
     suspend fun resize(cols: Int, rows: Int) {
@@ -322,29 +322,19 @@ internal class SelectedContentLane(
         val owner = driver ?: return null
         val reply = CompletableDeferred<ContentEndpointStep>()
         if (!deliver(ContentSignal.Call(action, reply))) return null
-        return select {
-            reply.onAwait { it }
-            owner.onJoin { null }
-        }
+        return awaitDriverReply<ContentEndpointStep?>(
+            owner,
+            reply,
+            { null },
+        )
     }
 
     /** True when the driver took this request. A closed queue means the lane is ending. */
-    private suspend fun deliver(request: ContentSignal): Boolean = try {
-        val owner = driver
-        if (owner == null) {
-            false
-        } else {
-            // A queue the driver will never drain again is refused, not waited on.
-            select {
-                owner.onJoin { false }
-                signals.onSend(request) { channel -> !channel.isClosedForSend }
-            }
-        }
-    } catch (cancellation: CancellationException) {
-        throw cancellation
-    } catch (ignored: Throwable) {
-        false
-    }
+    private suspend fun deliver(request: ContentSignal): Boolean = sendDriverRequest(
+        driver = { driver },
+        signals = signals,
+        signal = { request },
+    )
 
     // -------------------------------------------------------------- the loop
 

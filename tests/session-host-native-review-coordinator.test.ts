@@ -4146,19 +4146,9 @@ test("requests cancelled while queued still take their slots and leave the next 
   // deadline while an earlier slot is still closing a window, so this reaches the
   // same slot entry by cancelling the request outright: either way the coordinator
   // finds an aborted controller before the slot has read the settings.
-  let holdNext = false;
-  let held = 0;
-  let releaseFirst!: () => void;
-  const firstHeld = new Promise<void>((resolve) => {
-    releaseFirst = resolve;
-  });
+  const hold = captureHold();
   const harness = await createHarness({
-    observeBaselineVerification: async () => {
-      if (!holdNext) return;
-      holdNext = false;
-      held += 1;
-      await firstHeld;
-    },
+    observeBaselineVerification: hold.seam,
   });
   try {
     await harness.coordinator.onReviewRequest(ups("session-lost-slot"), newAbortSignal().signal);
@@ -4166,9 +4156,9 @@ test("requests cancelled while queued still take their slots and leave the next 
 
     // This Stop closes that window (nothing changed), but it is parked in an
     // uninterruptible verification while the next prompt queues behind it.
-    holdNext = true;
+    hold.arm();
     const settling = harness.coordinator.onReviewRequest(stop("session-lost-slot"), newAbortSignal().signal);
-    await waitFor(async () => held === 1, 5_000);
+    await waitFor(async () => hold.held() === 1, 5_000);
 
     const cancelled = newAbortSignal();
     cancelled.abort(new Error("the row hung up while this prompt was queued"));
@@ -4178,7 +4168,7 @@ test("requests cancelled while queued still take their slots and leave the next 
     const between = harness.coordinator.onReviewRequest(ups("session-lost-slot", "in between"), newAbortSignal().signal);
     const lostStop = harness.coordinator.onReviewRequest(stop("session-lost-slot"), cancelled.signal);
 
-    releaseFirst();
+    hold.release();
     assert.deepEqual(await settling, { action: "allow" }, "the unchanged turn closed its window without a reviewer");
     await waitFor(async () => (await harness.records()).length === 0, 5_000);
     assert.deepEqual(await lost, { action: "allow" }, "the cancelled prompt still takes its slot, and answers allow");
@@ -4203,7 +4193,7 @@ test("requests cancelled while queued still take their slots and leave the next 
     assert.equal((await harness.records()).length, 1, "the next prompt arms a fresh window");
     assert.equal(await harness.calls(), 0, "nothing was ever reported as reviewed");
   } finally {
-    releaseFirst();
+    hold.release();
     await harness.dispose();
   }
 });
@@ -6750,20 +6740,10 @@ test("a cancelled baseline verification releases the queue, so a later Stop revi
   // deadline times the later review out too, and it answers allow instead.
   const deadlineMs = 1_500;
   const realSetTimeout = globalThis.setTimeout;
-  let holdNext = false;
-  let held = 0;
-  let releaseFirst!: () => void;
-  const firstHeld = new Promise<void>((resolve) => {
-    releaseFirst = resolve;
-  });
+  const hold = captureHold();
   const harness = await createHarness({
     deadlineMs,
-    observeBaselineVerification: async () => {
-      if (!holdNext) return;
-      holdNext = false;
-      held += 1;
-      await firstHeld;
-    },
+    observeBaselineVerification: hold.seam,
   });
   const deadlines: ControlledDeadline[] = [];
   const request = (event: NativeReviewRequest): { answer: Promise<NativeReviewVerdict>; deadline: ControlledDeadline } => {
@@ -6783,11 +6763,11 @@ test("a cancelled baseline verification releases the queue, so a later Stop revi
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     harness.coordinator.noteToolActivity("session-hold", { toolName: "Write" });
 
-    holdNext = true;
+    hold.arm();
     let firstAnswered = false;
     const firstRequest = request(stop("session-hold"));
     void firstRequest.answer.then(() => { firstAnswered = true; });
-    await waitFor(async () => held === 1, 5_000);
+    await waitFor(async () => hold.held() === 1, 5_000);
     assert.equal(firstAnswered, false, "the held Stop has no answer until its own deadline fires");
     firstRequest.deadline.fire();
     const first = await guard.watch(firstRequest.answer);
@@ -6804,7 +6784,7 @@ test("a cancelled baseline verification releases the queue, so a later Stop revi
 
     // Releasing the held load must launch nothing: a late verification result is
     // dropped, and never reaches the capture or the reviewer invocation.
-    releaseFirst();
+    hold.release();
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(await harness.calls(), 1, "the released late verification launched no reviewer");
     assert.equal(globalThis.setTimeout, realSetTimeout, "every deadline takeover restored the real setTimeout");
@@ -6812,7 +6792,7 @@ test("a cancelled baseline verification releases the queue, so a later Stop revi
     await guard.watch(harness.coordinator.dispose());
     assert.deepEqual(await harness.records(), [], "dispose leaves no checkpoint behind");
   } finally {
-    releaseFirst();
+    hold.release();
     for (const deadline of deadlines) deadline.release();
     guard.done();
     await harness.dispose();
@@ -7540,20 +7520,10 @@ test("a cancelled checkpoint comparison releases the queue, and its late after-c
   // The comparison is the SECOND uninterruptible read of a raw settlement: it
   // loads this same baseline again. Stalling there — after the after-checkpoint
   // was captured — is the case a baseline-read race alone did not cover.
-  let holdNext = false;
-  let held = 0;
-  let releaseFirst!: () => void;
-  const firstHeld = new Promise<void>((resolve) => {
-    releaseFirst = resolve;
-  });
+  const hold = captureHold();
   const harness = await createHarness({
     deadlineMs: 1_500,
-    observeCheckpointComparison: async () => {
-      if (!holdNext) return;
-      holdNext = false;
-      held += 1;
-      await firstHeld;
-    },
+    observeCheckpointComparison: hold.seam,
   });
   const guard = hangGuard("held checkpoint comparison against the conversation queue", 30_000);
   try {
@@ -7563,11 +7533,11 @@ test("a cancelled checkpoint comparison releases the queue, and its late after-c
     const armed = new Set(await harness.records());
     assert.ok(armed.size > 0, "the armed baseline is a real checkpoint record");
 
-    holdNext = true;
+    hold.arm();
     const first = await guard.watch(harness.coordinator.onReviewRequest(stop("session-compare"), newAbortSignal().signal));
     assert.equal(first.action, "allow");
     assert.match(first.userMessage ?? "", /time limit/);
-    await waitFor(async () => held === 1, 5_000);
+    await waitFor(async () => hold.held() === 1, 5_000);
     assert.equal(await harness.calls(), 0, "the stalled comparison never reached the reviewer");
     const stalled = (await harness.records()).filter((name) => !armed.has(name));
     assert.equal(stalled.length, 1, "the stalled settlement had already acquired its after-checkpoint");
@@ -7581,14 +7551,14 @@ test("a cancelled checkpoint comparison releases the queue, and its late after-c
     // Releasing the stalled comparison launches nothing, and the after-checkpoint
     // it captured is released by the detached cleanup — never published as a
     // reviewed baseline, because the run that owned it was cancelled.
-    releaseFirst();
+    hold.release();
     await waitFor(async () => !(await harness.records()).includes(stalled[0]!), 10_000);
     assert.equal(await harness.calls(), 1, "the released late settlement launched no reviewer");
 
     await guard.watch(harness.coordinator.dispose());
     assert.deepEqual(await harness.records(), [], "dispose leaves no checkpoint behind");
   } finally {
-    releaseFirst();
+    hold.release();
     guard.done();
     await harness.dispose();
   }

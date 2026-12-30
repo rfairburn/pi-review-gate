@@ -328,6 +328,63 @@ async function explainToolProtection(ui: UiContext): Promise<void> {
     "info");
 }
 
+function toolProtectionRows(
+  state: ToolProtectionSettingsState,
+  sources: ToolProtectionAuditorSources,
+): Array<{ key: string; label: string; value: string }> {
+  // Each row keeps its own dispatch key; the aligned text is display-only.
+  const rows: Array<{ key: string; label: string; value: string }> = [
+    { key: "level", label: "Protection level", value: protectionLevelLabel(state.level) },
+    {
+      key: "auditor",
+      label: "Auditor",
+      value: state.auditor === null
+        ? state.level === "off" ? "None · allowed while Off" : "NONE SELECTED · required to enable"
+        : auditorSelectionLabel(state.auditor, sources),
+    },
+    {
+      key: "scope",
+      label: "Audit scope",
+      value: state.scope === "all" ? "All calls" : `Selected tool names · ${auditableNameCount(state.toolNames)} named · REDUCED COVERAGE`,
+    },
+  ];
+  if (state.scope === "selected") {
+    // Only names this gate can actually audit are listed; the exempt loader
+    // never counts among them.
+    const auditable = state.toolNames.filter((name) => !isToolProtectionDiscoveryLoaderExempt(name));
+    rows.push({
+      key: "toolNames",
+      label: "Audited tool names",
+      value: auditable.length > 0 ? auditable.join(", ") : "none — at least one exact name required",
+    });
+  }
+  rows.push({ key: "timeout", label: "Decision timeout", value: `${formatDuration(state.timeoutMs)} (entered in seconds)` });
+  rows.push({ key: "context", label: "Context budget", value: `${state.maxContextChars} characters` });
+  rows.push({
+    key: "retention",
+    label: "Save auditor sessions",
+    value: state.retainAuditorSessions
+      ? "On — each audit is saved as a session you can browse"
+      : "Off — audits are not saved",
+  });
+  rows.push({
+    key: "debug",
+    label: "Debug audit output",
+    value: state.debug
+      ? "On — audit diagnostics are shown to you"
+      : "Off — only what a call already reports is shown",
+  });
+  rows.push({
+    key: "overrides",
+    label: "Allow-once prompts",
+    value: state.allowOverrides
+      ? "On — you can allow a blocked top-level call once"
+      : "Off — blocked calls stay blocked",
+  });
+  rows.push({ key: "overrideTimeout", label: "Allow-once timeout", value: `${formatDuration(state.overrideTimeoutMs)} (entered in seconds)` });
+  return rows;
+}
+
 /**
  * The Tool protection submenu. Returns only the staged block; the root menu
  * owns Save / Ctrl+S / root Escape / Cancel and the persistence boundary.
@@ -342,56 +399,7 @@ export async function selectToolProtection(
   // Caller-local last selection for this loop only (issue #140).
   let lastKey: string | undefined;
   while (true) {
-    // Each row keeps its own dispatch key; the aligned text is display-only.
-    const rows: Array<{ key: string; label: string; value: string }> = [
-      { key: "level", label: "Protection level", value: protectionLevelLabel(state.level) },
-      {
-        key: "auditor",
-        label: "Auditor",
-        value: state.auditor === null
-          ? state.level === "off" ? "None · allowed while Off" : "NONE SELECTED · required to enable"
-          : auditorSelectionLabel(state.auditor, sources),
-      },
-      {
-        key: "scope",
-        label: "Audit scope",
-        value: state.scope === "all" ? "All calls" : `Selected tool names · ${auditableNameCount(state.toolNames)} named · REDUCED COVERAGE`,
-      },
-    ];
-    if (state.scope === "selected") {
-      // Only names this gate can actually audit are listed; the exempt loader
-      // never counts among them.
-      const auditable = state.toolNames.filter((name) => !isToolProtectionDiscoveryLoaderExempt(name));
-      rows.push({
-        key: "toolNames",
-        label: "Audited tool names",
-        value: auditable.length > 0 ? auditable.join(", ") : "none — at least one exact name required",
-      });
-    }
-    rows.push({ key: "timeout", label: "Decision timeout", value: `${formatDuration(state.timeoutMs)} (entered in seconds)` });
-    rows.push({ key: "context", label: "Context budget", value: `${state.maxContextChars} characters` });
-    rows.push({
-      key: "retention",
-      label: "Save auditor sessions",
-      value: state.retainAuditorSessions
-        ? "On — each audit is saved as a session you can browse"
-        : "Off — audits are not saved",
-    });
-    rows.push({
-      key: "debug",
-      label: "Debug audit output",
-      value: state.debug
-        ? "On — audit diagnostics are shown to you"
-        : "Off — only what a call already reports is shown",
-    });
-    rows.push({
-      key: "overrides",
-      label: "Allow-once prompts",
-      value: state.allowOverrides
-        ? "On — you can allow a blocked top-level call once"
-        : "Off — blocked calls stay blocked",
-    });
-    rows.push({ key: "overrideTimeout", label: "Allow-once timeout", value: `${formatDuration(state.overrideTimeoutMs)} (entered in seconds)` });
+    const rows = toolProtectionRows(state, sources);
     const aligned = alignedSettingsRows(rows.map((row) => [row.label, row.value] as const));
     const choice = await retainedSelect(ui, {
       title: "Tool protection",

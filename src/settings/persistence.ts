@@ -226,6 +226,42 @@ export interface UpdateReviewGateConfigOptions {
   afterValidate?: (parsed: Record<string, unknown>, normalized: ReviewGateConfig) => void;
 }
 
+function applyStagedWebFields(parsed: Record<string, unknown>, selection: ReviewSettingsSelection): void {
+  if (selection.webMaxDownloadBytes !== undefined || selection.browserInteractionApproval !== undefined || selection.browserIdleExpiryMinutes !== undefined || selection.browserDownloadRetention !== undefined || selection.browserVisible !== undefined || selection.webBrowserPermissions !== undefined || selection.webUrlBlocklist !== undefined) {
+    const web = isRecord(parsed.web) ? { ...parsed.web } : {};
+    if (selection.webMaxDownloadBytes !== undefined) {
+      const fetch = isRecord(web.fetch) ? { ...web.fetch } : {};
+      fetch.maxDownloadBytes = selection.webMaxDownloadBytes;
+      web.fetch = fetch;
+    }
+    if (selection.browserInteractionApproval !== undefined) {
+      web.browserInteractionApproval = selection.browserInteractionApproval;
+    }
+    if (selection.browserIdleExpiryMinutes !== undefined) {
+      web.browserIdleExpiryMinutes = selection.browserIdleExpiryMinutes;
+    }
+    if (selection.browserDownloadRetention !== undefined) {
+      web.browserDownloadRetention = selection.browserDownloadRetention;
+    }
+    if (selection.browserVisible !== undefined) {
+      web.browserVisible = selection.browserVisible;
+    }
+    if (selection.webBrowserPermissions !== undefined) {
+      // Persist the complete object: YOLO is a master override that preserves
+      // the individual values beneath it, so no field is dropped or invented.
+      // Strict validation runs in normalizeConfig before the atomic write.
+      web.browserPermissions = { ...selection.webBrowserPermissions };
+    }
+    if (selection.webUrlBlocklist !== undefined) {
+      // The complete list is written, including an empty one, so clearing the
+      // blocklist in settings actually clears it on disk. normalizeConfig
+      // validates every entry before the atomic write.
+      web.urlBlocklist = [...selection.webUrlBlocklist];
+    }
+    parsed.web = web;
+  }
+}
+
 /**
  * The canonical staged-selection field assembly (issue #294): applies the
  * staged scalar and section selections to a raw config record. Shared by
@@ -333,39 +369,7 @@ function applyStagedSelectionFields(parsed: Record<string, unknown>, selection: 
   ui.subtasksViewExpanded = selection.subtasksViewExpanded;
   if (selection.showSubtaskTaskIds !== undefined) ui.showSubtaskTaskIds = selection.showSubtaskTaskIds;
   parsed.ui = ui;
-  if (selection.webMaxDownloadBytes !== undefined || selection.browserInteractionApproval !== undefined || selection.browserIdleExpiryMinutes !== undefined || selection.browserDownloadRetention !== undefined || selection.browserVisible !== undefined || selection.webBrowserPermissions !== undefined || selection.webUrlBlocklist !== undefined) {
-    const web = isRecord(parsed.web) ? { ...parsed.web } : {};
-    if (selection.webMaxDownloadBytes !== undefined) {
-      const fetch = isRecord(web.fetch) ? { ...web.fetch } : {};
-      fetch.maxDownloadBytes = selection.webMaxDownloadBytes;
-      web.fetch = fetch;
-    }
-    if (selection.browserInteractionApproval !== undefined) {
-      web.browserInteractionApproval = selection.browserInteractionApproval;
-    }
-    if (selection.browserIdleExpiryMinutes !== undefined) {
-      web.browserIdleExpiryMinutes = selection.browserIdleExpiryMinutes;
-    }
-    if (selection.browserDownloadRetention !== undefined) {
-      web.browserDownloadRetention = selection.browserDownloadRetention;
-    }
-    if (selection.browserVisible !== undefined) {
-      web.browserVisible = selection.browserVisible;
-    }
-    if (selection.webBrowserPermissions !== undefined) {
-      // Persist the complete object: YOLO is a master override that preserves
-      // the individual values beneath it, so no field is dropped or invented.
-      // Strict validation runs in normalizeConfig before the atomic write.
-      web.browserPermissions = { ...selection.webBrowserPermissions };
-    }
-    if (selection.webUrlBlocklist !== undefined) {
-      // The complete list is written, including an empty one, so clearing the
-      // blocklist in settings actually clears it on disk. normalizeConfig
-      // validates every entry before the atomic write.
-      web.urlBlocklist = [...selection.webUrlBlocklist];
-    }
-    parsed.web = web;
-  }
+  applyStagedWebFields(parsed, selection);
 }
 
 /**

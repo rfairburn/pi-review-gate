@@ -3254,7 +3254,8 @@ jobs:
       # current mode on the unchanged prepared root, because chmod cannot
       # move those bits there; POSIX keeps its prepared transitions and exact
       # execute-bit assertions. #1417: the three recheck races also run here,
-      # with real lock files and a second launch in its own process. The titles
+      # with real lock files and a second launch in its own process. #1588: the
+      # four stale-lock cases include bounded EBUSY refusals. The titles
       # below are declared for this file in .github/windows-test-coverage.json;
       # the file's other cases stay in the Linux full suite.
       - name: Windows prepared-generation owning-chain alias refusals (Node 24)
@@ -3272,6 +3273,10 @@ jobs:
           --test-name-pattern="^a touch-only refresh never rewrites a generation another launch published first$"
           --test-name-pattern="^a touch-only refresh records the inputs seen under the preparation lock$"
           --test-name-pattern="^a selection that stops being current after the preparation lock fails instead of reporting current$"
+          --test-name-pattern="^a refused stale lock removal with no wait budget reports the lock unavailable$"
+          --test-name-pattern="^a transiently refused stale lock removal is retried on the poll cadence$"
+          --test-name-pattern="^a removed stale lock is acquired immediately without a wait budget$"
+          --test-name-pattern="^a live owner that replaces a stale lock during a refused removal is honored$"
           dist-test/tests/prepare-application.test.js
       # #833: the artifact-root escape refusal now plants its outside tree with
       # the shared directory-link helper — a real Windows junction here, where

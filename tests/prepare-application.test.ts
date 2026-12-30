@@ -1694,6 +1694,86 @@ test("the preparation lock publishes a complete owner record and never deletes a
   reclaimed?.release();
 });
 
+/**
+ * One abandoned lock record whose removal is refused with EBUSY `refusals` times
+ * and then really happens. The fault is bounded so that an acquisition retrying
+ * without a wait still ends, and fails its assertions instead of hanging.
+ */
+function abandonedLockFixture(t: TestContext, prefix: string, refusals: number) {
+  const stateRoot = prepare.applicationStateRoot(join(makeFixture(prefix), "agent"));
+  mkdirSync(stateRoot, { recursive: true });
+  const lockPath = join(stateRoot, "prepare.lock");
+  const record = `${JSON.stringify({ schema: prepare.APPLICATION_SCHEMA, pid: 2 ** 22 + 7, birth: "gone" })}\n`;
+  writeFileSync(lockPath, record, "utf8");
+  /** Removal attempts on the lock itself and waits, in the order they happened. */
+  const events: string[] = [];
+  let remaining = refusals;
+  const fs = require("node:fs") as typeof import("node:fs");
+  const unlinkSync = fs.unlinkSync;
+  t.mock.method(fs, "unlinkSync", (target: Parameters<typeof fs.unlinkSync>[0]) => {
+    if (target !== lockPath) return unlinkSync(target);
+    if (remaining > 0) {
+      remaining -= 1;
+      events.push("refused");
+      throw Object.assign(new Error("injected lock removal refusal"), { code: "EBUSY" });
+    }
+    events.push("removed");
+    return unlinkSync(target);
+  });
+  return { stateRoot, lockPath, record, events, onWait: () => { events.push("wait"); } };
+}
+
+test("a refused stale lock removal with no wait budget reports the lock unavailable", async (t) => {
+  const { stateRoot, lockPath, record, events, onWait } = abandonedLockFixture(t, "lock-refused-zero-wait", 5);
+  const refused = await prepare.__test.acquireLockFile(lockPath, { waitMs: 0, pollMs: 10, onWait });
+  assert.equal(refused, null, "a zero wait never outlasts a refused removal");
+  assert.deepEqual(events, ["refused"], "the removal is attempted once, with no wait");
+  assert.equal(readFileSync(lockPath, "utf8"), record, "the record that could not be removed is untouched");
+  assert.deepEqual(readdirSync(stateRoot), ["prepare.lock"], "no private candidate is left behind");
+});
+
+test("a transiently refused stale lock removal is retried on the poll cadence", async (t) => {
+  const { lockPath, events, onWait } = abandonedLockFixture(t, "lock-refused-timed", 3);
+  // A delay no other timer in this process uses, so only this wait is counted.
+  const pollMs = 37;
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const reclaimed = await prepare.__test.acquireLockFile(lockPath, { waitMs: 30_000, pollMs, onWait });
+  assert.ok(reclaimed, "the abandoned record is reclaimed once its removal succeeds");
+  assert.deepEqual(events, ["refused", "wait", "refused", "wait", "refused", "wait", "removed"],
+    "every refusal waits before the next attempt, and the removal is not followed by a wait");
+  assert.equal(timers.mock.calls.filter((call) => call.arguments[1] === pollMs).length, 3,
+    "each wait is one poll timer");
+  assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).pid, process.pid, "the lock now names this owner");
+  reclaimed.release();
+  assert.equal(existsSync(lockPath), false);
+});
+
+test("a removed stale lock is acquired immediately without a wait budget", async (t) => {
+  const { lockPath, events, onWait } = abandonedLockFixture(t, "lock-removed-zero-wait", 0);
+  const reclaimed = await prepare.__test.acquireLockFile(lockPath, { waitMs: 0, pollMs: 10, onWait });
+  assert.ok(reclaimed, "a successful removal retries publication even at the deadline");
+  assert.deepEqual(events, ["removed"], "no wait separates the removal from the acquisition");
+  reclaimed.release();
+  assert.equal(existsSync(lockPath), false);
+});
+
+test("a live owner that replaces a stale lock during a refused removal is honored", async (t) => {
+  const { lockPath, events } = abandonedLockFixture(t, "lock-refused-replaced", 1);
+  const live = `${JSON.stringify({ schema: prepare.APPLICATION_SCHEMA, pid: process.pid, birth: "" })}\n`;
+  const blocked = await prepare.__test.acquireLockFile(lockPath, {
+    waitMs: 200,
+    pollMs: 10,
+    onWait: () => {
+      if (events.includes("replaced")) return;
+      events.push("replaced");
+      writeFileSync(lockPath, live, "utf8");
+    },
+  });
+  assert.equal(blocked, null, "the live owner keeps the lock");
+  assert.deepEqual(events, ["refused", "replaced"], "the live owner's record is never removed");
+  assert.equal(readFileSync(lockPath, "utf8"), live);
+});
+
 test("an incomplete consumer view skips cleanup and preserves unknown entries", () => {
   const fixture = makeSourcePackage("lease-incomplete");
   const stateRoot = prepare.applicationStateRoot(fixture.agentDir);

@@ -51,7 +51,6 @@ import { setNativeEditorHost, __resetActiveNativeEditorFieldForTest } from "../s
 import { createFakeMenuTuiHost, KEY_DOWN, KEY_ENTER, KEY_ESCAPE } from "./menu-tui-fakes";
 import {
   ENTER,
-  ESCAPE,
   createBridgeUi,
   fakeHost,
   fakeKeybindingsManager,

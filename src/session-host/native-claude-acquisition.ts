@@ -2542,18 +2542,9 @@ export class NativeClaudeAcquisitionController {
           (bytes, record) => bytes + Buffer.byteLength(record, "utf8") + 1,
           0,
         );
-        let recordOffset = result.scannedTo - recordSpan;
-        for (const record of result.records) {
-          const recordStart = recordOffset;
-          recordOffset += Buffer.byteLength(record, "utf8") + 1;
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(record);
-          } catch {
-            malformed += 1;
-            continue;
-          }
-          if (!isRecord(parsed)) {
+        const rows = positionedRecords(result.records, result.scannedTo - recordSpan);
+        for (const { offset: recordStart, parsed } of rows) {
+          if (parsed === null) {
             malformed += 1;
             continue;
           }
@@ -4834,18 +4825,8 @@ export class NativeClaudeAcquisitionController {
     let aiTitle: string | null = null;
     let customTitleOffset = -1;
     let aiTitleOffset = -1;
-    for (const [index, record] of records.entries()) {
-      // Whole lines, in order: this row starts here and the next starts after it.
-      const recordStart = recordOffset;
-      recordOffset += Buffer.byteLength(record, "utf8") + 1;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(record);
-      } catch {
-        malformed += 1;
-        continue;
-      }
-      if (!isRecord(parsed)) {
+    for (const { index, offset: recordStart, parsed } of positionedRecords(records, recordOffset)) {
+      if (parsed === null) {
         malformed += 1;
         continue;
       }
@@ -6027,6 +6008,36 @@ function isProviderInjectedUserRow(parsed: Record<string, unknown>): boolean {
   if (parsed.isMeta === true) return true;
   if (parsed.commandMode === "task-notification") return true;
   return isRecord(parsed.origin) && parsed.origin.kind === "task-notification";
+}
+
+/** One whole transcript line, where it starts in the file, and its decoded object. */
+interface PositionedRecord {
+  /** Position among all of the window's lines, unreadable ones included. */
+  readonly index: number;
+  /** Byte offset of the line's first byte. */
+  readonly offset: number;
+  /** `null` for a line that is not JSON, or whose value is not an object. */
+  readonly parsed: Record<string, unknown> | null;
+}
+
+/**
+ * Decode whole newline-terminated lines in file order, one at a time as the caller
+ * asks for them. The first line starts at `offset`, and each later one starts after
+ * the previous line's UTF-8 bytes and its LF. An unreadable line is still yielded,
+ * so it keeps its index and its bytes; the caller decides what it means.
+ */
+function* positionedRecords(records: readonly string[], offset: number): Generator<PositionedRecord, void, undefined> {
+  for (const [index, record] of records.entries()) {
+    const start = offset;
+    offset += Buffer.byteLength(record, "utf8") + 1;
+    let value: unknown;
+    try {
+      value = JSON.parse(record);
+    } catch {
+      value = null;
+    }
+    yield { index, offset: start, parsed: isRecord(value) ? value : null };
+  }
 }
 
 /**

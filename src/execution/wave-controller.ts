@@ -896,6 +896,48 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     };
   };
 
+  // Per-task results for a manifest written while workers are still running, in
+  // declared order and read from the live trackers at the moment of the call. A
+  // settled task uses its result, a running task its current phase, and a task
+  // that has not started is "queued".
+  const inFlightTaskResults = (): WaveTaskResult[] => taskItems.map((ti) => {
+    const r = results.get(ti.taskId);
+    if (r) {
+      return {
+        taskId: ti.taskId,
+        title: ti.task.title,
+        status: r.status,
+        summary: r.summary,
+        error: r.error,
+        acceptedRef: r.acceptedRef,
+        acceptedCommitSha: r.acceptedCommitSha,
+        unreviewed: r.unreviewed,
+        reviewReport: r.reviewReport,
+      };
+    }
+    const activeHandle = handles.find((h) => h.taskId === ti.taskId && !h.settled);
+    if (activeHandle) {
+      const phase = taskPhases.get(ti.taskId) ?? "starting";
+      return {
+        taskId: ti.taskId,
+        title: ti.task.title,
+        status: phase as WaveWorkerLifecycleStatus,
+        summary: `Currently ${phase}.`,
+      };
+    }
+    return {
+      taskId: ti.taskId,
+      title: ti.task.title,
+      status: "queued" as WaveWorkerLifecycleStatus,
+      summary: "Queued for execution.",
+    };
+  });
+  const workingManifest = (): WaveManifest => buildManifest(
+    waveId, "working", capture, inFlightTaskResults(),
+    undefined, undefined, undefined, undefined,
+    handles, taskExecutorInfo, taskReviewCycles, taskCandidateCommits,
+  );
+
   const startWorker = async (taskIndex: number, initialLease: ExecutorPoolLease): Promise<void> => {
     let currentLease = initialLease;
     if (signal?.aborted) {
@@ -972,39 +1014,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
 
             // Serialize manifest at meaningful progress transitions.
             if (subtaskUpdate.phase === "executing" || subtaskUpdate.phase === "reviewing" || subtaskUpdate.phase === "correcting") {
-              const taskResults: WaveTaskResult[] = taskItems.map((ti) => {
-                const r = results.get(ti.taskId);
-                if (r) {
-                  return {
-                    taskId: ti.taskId,
-                    title: ti.task.title,
-                    status: r.status,
-                    summary: r.summary,
-                    error: r.error,
-                    acceptedRef: r.acceptedRef,
-                    acceptedCommitSha: r.acceptedCommitSha,
-                    unreviewed: r.unreviewed,
-                    reviewReport: r.reviewReport,
-                  };
-                }
-                const activeHandle = handles.find((h) => h.taskId === ti.taskId && !h.settled);
-                if (activeHandle) {
-                  const phase = taskPhases.get(ti.taskId) ?? "starting";
-                  return {
-                    taskId: ti.taskId,
-                    title: ti.task.title,
-                    status: phase as WaveWorkerLifecycleStatus,
-                    summary: `Currently ${phase}.`,
-                  };
-                }
-                return {
-                  taskId: ti.taskId,
-                  title: ti.task.title,
-                  status: "queued" as WaveWorkerLifecycleStatus,
-                  summary: "Queued for execution.",
-                };
-              });
-              void queueManifestWrite(buildManifest(waveId, "working", capture, taskResults, undefined, undefined, undefined, undefined, handles, taskExecutorInfo, taskReviewCycles, taskCandidateCommits)).catch(() => {
+              void queueManifestWrite(workingManifest()).catch(() => {
                 // A later awaited lifecycle write will retry publication. Never
                 // leave a fire-and-forget progress rejection unhandled.
               });
@@ -1026,39 +1036,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       handles.push(handle);
 
       // Write manifest at task start with truthful "starting" status.
-      const taskResultsAtStart: WaveTaskResult[] = taskItems.map((ti) => {
-        const r = results.get(ti.taskId);
-        if (r) {
-          return {
-            taskId: ti.taskId,
-            title: ti.task.title,
-            status: r.status,
-            summary: r.summary,
-            error: r.error,
-            acceptedRef: r.acceptedRef,
-            acceptedCommitSha: r.acceptedCommitSha,
-            unreviewed: r.unreviewed,
-            reviewReport: r.reviewReport,
-          };
-        }
-        const activeHandle = handles.find((h) => h.taskId === ti.taskId && !h.settled);
-        if (activeHandle) {
-          const phase = taskPhases.get(ti.taskId) ?? "starting";
-          return {
-            taskId: ti.taskId,
-            title: ti.task.title,
-            status: phase as WaveWorkerLifecycleStatus,
-            summary: `Currently ${phase}.`,
-          };
-        }
-        return {
-          taskId: ti.taskId,
-          title: ti.task.title,
-          status: "queued" as WaveWorkerLifecycleStatus,
-          summary: "Queued for execution.",
-        };
-      });
-      await queueManifestWrite(buildManifest(waveId, "working", capture, taskResultsAtStart, undefined, undefined, undefined, undefined, handles, taskExecutorInfo, taskReviewCycles, taskCandidateCommits));
+      await queueManifestWrite(workingManifest());
 
       // Await the worker lifecycle.
       const result = await handle.promise;
@@ -1092,46 +1070,7 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
       });
 
       // Update manifest with current results — use truthful statuses.
-      // Tasks that have a result use the result status.
-      // Tasks currently running in active slots use their current phase.
-      // Tasks not yet started use "queued".
-      const taskResults: WaveTaskResult[] = taskItems.map((ti) => {
-        const r = results.get(ti.taskId);
-        if (r) {
-          return {
-            taskId: ti.taskId,
-            title: ti.task.title,
-            status: r.status,
-            summary: r.summary,
-            error: r.error,
-            acceptedRef: r.acceptedRef,
-            acceptedCommitSha: r.acceptedCommitSha,
-            unreviewed: r.unreviewed,
-            reviewReport: r.reviewReport,
-          };
-        }
-        // Check if this task is currently running in an active slot.
-        const activeHandle = handles.find((h) => h.taskId === ti.taskId && !h.settled);
-        if (activeHandle) {
-          const phase = taskPhases.get(ti.taskId) ?? "starting";
-          return {
-            taskId: ti.taskId,
-            title: ti.task.title,
-            status: phase as WaveWorkerLifecycleStatus,
-            summary: `Currently ${phase}.`,
-            acceptedRef: undefined,
-            acceptedCommitSha: undefined,
-          };
-        }
-        // Not yet started — queued.
-        return {
-          taskId: ti.taskId,
-          title: ti.task.title,
-          status: "queued" as WaveWorkerLifecycleStatus,
-          summary: "Queued for execution.",
-        };
-      });
-      await queueManifestWrite(buildManifest(waveId, "working", capture, taskResults, undefined, undefined, undefined, undefined, handles, taskExecutorInfo, taskReviewCycles, taskCandidateCommits));
+      await queueManifestWrite(workingManifest());
     } catch (err) {
       // A failed manifest save never replaces the report of a possibly live Git child.
       if (results.get(item.taskId)?.cleanupUnconfirmed) return;

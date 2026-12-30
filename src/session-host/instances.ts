@@ -12323,13 +12323,7 @@ export class InstanceManager {
 			this.#providerLaunch.retireBackend(record.nativeCodexBackend);
 			record.callbackDelivery = undefined;
 			record.callbackDeliveryScope = undefined;
-			record.busy = null;
-			record.pendingInput = null;
-			record.inputSurface = false;
-			record.backgroundTasks = null;
-			record.backgroundShells = null;
-			record.activeTasks = null;
-			record.activeShells = null;
+			this.#clearObservedStatus(record);
 			record.activity = [];
 			this.#logStatus(record, "shutdown");
 			this.#disposeDataListener(record);
@@ -13501,13 +13495,7 @@ export class InstanceManager {
 		this.#retireViewerTargets(record.id);
 		record.callbackDelivery = undefined;
 		record.callbackDeliveryScope = undefined;
-		record.busy = null;
-		record.pendingInput = null;
-		record.inputSurface = false;
-		record.backgroundTasks = null;
-		record.backgroundShells = null;
-		record.activeTasks = null;
-		record.activeShells = null;
+		this.#clearObservedStatus(record);
 		record.activityRefreshAttempts = 0;
 		record.activityRefreshEpisodeOpen = false;
 		record.activity = [];
@@ -13746,6 +13734,17 @@ export class InstanceManager {
 			&& !this.#stopping && !this.#disposed;
 	}
 
+	/** Clear every observed status field; callers reset activity and refresh state themselves. */
+	#clearObservedStatus(record: ManagedInstance): void {
+		record.busy = null;
+		record.pendingInput = null;
+		record.inputSurface = false;
+		record.backgroundTasks = null;
+		record.backgroundShells = null;
+		record.activeTasks = null;
+		record.activeShells = null;
+	}
+
 	#onReconnect(record: ManagedInstance, registration: { current?: InstanceStatusRegistration }): void {
 		if (!this.#currentRegistration(record, registration) || record.ptyExited) return;
 		// A reconnect means the child's reporter already installed a session, so the
@@ -13755,13 +13754,7 @@ export class InstanceManager {
 		// replacement: the live client is reachable but its prior observation
 		// may be stale. This is truthfully unknown, never a fabricated zero, and
 		// durable identities/ownership are untouched.
-		record.busy = null;
-		record.pendingInput = null;
-		record.inputSurface = false;
-		record.backgroundTasks = null;
-		record.backgroundShells = null;
-		record.activeTasks = null;
-		record.activeShells = null;
+		this.#clearObservedStatus(record);
 		record.activity = [];
 		record.statusRevision += 1;
 		this.#logSession(record, { event: "session.attach", outcome: "recovered", reason: "reconnected" });
@@ -13780,13 +13773,7 @@ export class InstanceManager {
 		// Truthful process telemetry: the reporter is gone, the child may very
 		// well still run. Never an exit, never an inferred "Idle" state; busy
 		// and pending input collapse to null until a fresh reporter reports.
-		record.busy = null;
-		record.pendingInput = null;
-		record.inputSurface = false;
-		record.backgroundTasks = null;
-		record.backgroundShells = null;
-		record.activeTasks = null;
-		record.activeShells = null;
+		this.#clearObservedStatus(record);
 		record.activityRefreshAttempts = 0;
 		record.activityRefreshEpisodeOpen = false;
 		record.activity = [];

@@ -1069,7 +1069,8 @@ function lockHandle(file, identity) {
  * or half-written lock and a publisher that loses the link race simply does not
  * own the entry. An abandoned record is reclaimed only after revalidating the
  * exact observed file identity immediately before unlinking, so a contender's
- * fresh record is never deleted. Returns null when the wait deadline elapses.
+ * fresh record is never deleted. A successful removal retries at once; a refused
+ * one waits like a live holder. Returns null when the wait deadline elapses.
  */
 async function acquireLockFile(file, options = {}) {
   const waitMs = Number.isFinite(options.waitMs) ? options.waitMs : PREPARE_LOCK_WAIT_MS;
@@ -1090,8 +1091,16 @@ async function acquireLockFile(file, options = {}) {
     // only while the canonical path still holds exactly that observed file.
     const observed = observeSmallFile(file, 4096);
     if (observed !== null && !ownerRecordIsLive(parseOwnerRecord(observed.buffer))) {
-      if (sameObservedFile(file, observed.identity)) removeQuietly(file);
-      continue;
+      if (!sameObservedFile(file, observed.identity)) continue;
+      try {
+        fs.unlinkSync(file);
+        continue;
+      } catch (error) {
+        // Already gone: the entry is free, so publish again at once. A refused
+        // removal (Windows EBUSY or EPERM while another process has the record
+        // open) falls through to the same deadline and wait as a live holder.
+        if (error !== null && typeof error === "object" && error.code === "ENOENT") continue;
+      }
     }
     if (Date.now() >= deadline) return null;
     if (typeof options.onWait === "function") options.onWait();

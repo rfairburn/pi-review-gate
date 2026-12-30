@@ -81,6 +81,7 @@ import { NATIVE_HOOK_BOOTSTRAP_ENV, parseNativeHookBootstrap, parseNativeHookBoo
 import {
   prepareNativeHookLaunch,
   type NativeHookLaunchOutcome,
+  type NativeHookLaunchPrepared,
 } from "./native-hook-launch-prep";
 import { parseNativeMcpBootstrap, type NativeMcpBootstrap } from "./native-mcp-protocol";
 import type { NativeMcpToolDescriptor } from "./native-mcp-stdio";
@@ -2159,6 +2160,26 @@ function composeNativeEnvironment(
   return env;
 }
 
+/**
+ * Make a fresh environment for a native --version probe. Remove both bootstrap
+ * names first, then every entry supplied by the prepared hook and review
+ * outcomes, without modifying the source environment.
+ */
+function nativeVersionProbeEnvironment(
+  env: NodeJS.ProcessEnv,
+  nativeHook: NativeHookLaunchPrepared,
+  nativeReview: NativeReviewHookLaunchOutcome | undefined,
+): NodeJS.ProcessEnv {
+  const probeEnv: NodeJS.ProcessEnv = { ...env };
+  delete probeEnv[NATIVE_HOOK_BOOTSTRAP_ENV];
+  delete probeEnv[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV];
+  for (const name of Object.keys(nativeHook.environment)) delete probeEnv[name];
+  if (nativeReview !== undefined && nativeReview.review === "prepared") {
+    for (const name of Object.keys(nativeReview.environment)) delete probeEnv[name];
+  }
+  return probeEnv;
+}
+
 function isUsableRegularFile(candidate: string): boolean {
   try {
     return statSync(candidate).isFile();
@@ -4146,16 +4167,7 @@ export function createNativeCliLauncher(
         // never spawned for `--version` either; the decline runs nothing.
         claudeInboxCompatibility = declineClaudeInboxCompatibility("version-unavailable");
       } else if (platform === WINDOWS_CLAUDE_CALLBACK_PLATFORM) {
-        const probeEnv: NodeJS.ProcessEnv = { ...env };
-        delete probeEnv[NATIVE_HOOK_BOOTSTRAP_ENV];
-        delete probeEnv[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV];
-        for (const name of Object.keys(nativeHook.environment)) delete probeEnv[name];
-        // #736: the review marker is no more ordinary probe input than the observer's.
-        // A `--version` probe of this exact executable never authenticates a relay, so
-        // neither family's secret ever reaches it, in any spelling this launch wrote.
-        if (nativeReview !== undefined && nativeReview.review === "prepared") {
-          for (const name of Object.keys(nativeReview.environment)) delete probeEnv[name];
-        }
+        const probeEnv = nativeVersionProbeEnvironment(env, nativeHook, nativeReview);
         const windows = await composeWindowsClaudeInboxCompatibility({
           file,
           rowId: typeof nativeHookInstanceId === "string" ? nativeHookInstanceId : "",
@@ -4170,15 +4182,7 @@ export function createNativeCliLauncher(
           claudeInboxCompatibility = windows;
         }
       } else {
-        const probeEnv: NodeJS.ProcessEnv = { ...env };
-        delete probeEnv[NATIVE_HOOK_BOOTSTRAP_ENV];
-        delete probeEnv[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV];
-        for (const name of Object.keys(nativeHook.environment)) delete probeEnv[name];
-        // #736: same rule as the Windows probe above — no host capability marker of
-        // either native hook family ever reaches a `--version` probe.
-        if (nativeReview !== undefined && nativeReview.review === "prepared") {
-          for (const name of Object.keys(nativeReview.environment)) delete probeEnv[name];
-        }
+        const probeEnv = nativeVersionProbeEnvironment(env, nativeHook, nativeReview);
         claudeInboxCompatibility = platform === CLAUDE_INBOX_DARWIN_PLATFORM
           ? await probeDarwinClaudeInboxCompatibility({
             file,

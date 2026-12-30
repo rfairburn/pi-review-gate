@@ -7,6 +7,7 @@ import { dirname, join, sep, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { boundKilledChild, settleReadOnlyChild } from "../capture";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
+import { blobObjectId } from "../git-blob";
 import { atomicWrite } from "./durable-write";
 import { isSourceIdentity, sourceIdentitiesEqual, type SourceIdentity } from "./source-identity";
 export type { SourceIdentity } from "./source-identity";
@@ -364,11 +365,6 @@ async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): 
   return stdout;
 }
 
-/** Hash a blob using the repository's Git object format. */
-function hashBlob(data: Buffer, algorithm: "sha1" | "sha256"): string {
-  return createHash(algorithm).update(`blob ${data.length}\0`).update(data).digest("hex");
-}
-
 export function objectHashForOid(oid: string): "sha1" | "sha256" {
   if (/^[0-9a-f]{40}$/.test(oid)) return "sha1";
   if (/^[0-9a-f]{64}$/.test(oid)) return "sha256";
@@ -613,7 +609,7 @@ export async function inspectSourceFile(
     // Symlink: hash the raw target without resolving (avoids dangling/external
     // symlink failures and allows exact comparison with Git tree entries).
     const targetBuffer = (await readlinkBuffer(fullPath, { encoding: null })) as unknown as Buffer;
-    const blobId = hashBlob(targetBuffer, objectHash);
+    const blobId = blobObjectId(objectHash, targetBuffer);
     return { blobId, mode: "120000", data: null };
   } else {
     // Regular file: verify the resolved path stays under sourceRoot.
@@ -624,7 +620,7 @@ export async function inspectSourceFile(
       );
     }
     const data = await fs.readFile(fullPath, { signal });
-    const blobId = hashBlob(data, objectHash);
+    const blobId = blobObjectId(objectHash, data);
     const isExecutable = (lstat.mode & 0o111) !== 0;
     const mode = isExecutable ? "100755" : "100644";
     return { blobId, mode, data };
@@ -1465,7 +1461,7 @@ export async function executeWaveLanding(
       const stored = raw.get(lp.path);
       const substituted = hooks.substituteResultBlob?.(lp.path, lp.result.blobId!);
       if (!stored?.out || stored.outOid !== lp.result.blobId
-        || (substituted && hashBlob(substituted, objectHash) !== lp.result.blobId)) {
+        || (substituted && blobObjectId(objectHash, substituted) !== lp.result.blobId)) {
         throw new Error(
           `Integrated blob content does not match its object ID for ${lp.path}.`,
         );

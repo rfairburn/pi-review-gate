@@ -1726,6 +1726,24 @@ function nativeHookRegistrarOf(broker: StatusBroker): NativeHookStatusBroker | u
     : undefined;
 }
 
+type StatusFieldSource = Pick<
+  InstanceStatusUpdate,
+  "busy" | "pendingInput" | "inputSurface" | "backgroundTasks" |
+    "backgroundShells" | "activeTasks" | "activeShells"
+>;
+
+function statusFields(status: StatusFieldSource) {
+  return {
+    busy: status.busy,
+    pendingInput: status.pendingInput,
+    inputSurface: status.inputSurface,
+    backgroundTasks: status.backgroundTasks ?? null,
+    backgroundShells: status.backgroundShells ?? null,
+    activeTasks: status.activeTasks ?? null,
+    activeShells: status.activeShells ?? null,
+  };
+}
+
 function statusRegistrar(broker: StatusBroker): StatusRegistrar {
   return {
     register(instanceId, handlers, ...stale: unknown[]) {
@@ -1742,13 +1760,7 @@ function statusRegistrar(broker: StatusBroker): StatusRegistrar {
       const registration = broker.register(instanceId, {
         onStatus: (status) => {
           const update: InstanceStatusUpdate = {
-            busy: status.busy,
-            pendingInput: status.pendingInput,
-            inputSurface: status.inputSurface,
-            backgroundTasks: status.backgroundTasks ?? null,
-            backgroundShells: status.backgroundShells ?? null,
-            activeTasks: status.activeTasks ?? null,
-            activeShells: status.activeShells ?? null,
+            ...statusFields(status),
             activity: status.activity,
             ...(status.nativeSession === undefined ? {} : { nativeSession: status.nativeSession }),
           };
@@ -1802,13 +1814,7 @@ function toSidebarItem(view: NativeInstanceView): SidebarItem {
     // The row's own recorded backend, when it has one: the sidebar never
     // infers a provider from state, output, or missing telemetry.
     ...(view.backend === undefined ? {} : { backend: view.backend }),
-    busy: view.busy,
-    pendingInput: view.pendingInput,
-    inputSurface: view.inputSurface,
-    backgroundTasks: view.backgroundTasks ?? null,
-    backgroundShells: view.backgroundShells ?? null,
-    activeTasks: view.activeTasks ?? null,
-    activeShells: view.activeShells ?? null,
+    ...statusFields(view),
     // The row's own declared applicability, carried only when the row declared
     // something. This host never declares a category unreportable on a row's behalf.
     ...(view.statusSupport === undefined ? {} : { statusSupport: view.statusSupport }),

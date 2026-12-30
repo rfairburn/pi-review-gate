@@ -962,6 +962,39 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     // set in force for this session: the required baseline this owner implements,
     // plus only the optional capabilities both sides offered AND this owner can
     // really honour. Negotiation can only narrow what either side assumes.
+    const { acknowledged, recoverByMinor, pauseByMinor, observationByMinor } =
+      this.#helloAcknowledgement(frame, decision);
+    this.#capabilities = Object.freeze([
+      ...acknowledged,
+      ...(recoverByMinor ? [ROSTER_BRIDGE_RECOVER_CAPABILITY] : []),
+      ...(pauseByMinor ? [ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY] : []),
+      ...(observationByMinor ? [ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY] : []),
+    ]);
+    this.#sendControl({
+      type: "hello_ack",
+      service: ROSTER_BRIDGE_SERVICE,
+      major: ROSTER_BRIDGE_MAJOR,
+      minor: ROSTER_BRIDGE_MINOR | (recoverByMinor ? ROSTER_BRIDGE_RECOVER_MINOR : 0)
+        | (pauseByMinor ? ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR : 0)
+        | (observationByMinor ? ROSTER_BRIDGE_HOST_OBSERVATION_MINOR : 0),
+      capabilities: Object.freeze([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...acknowledged]),
+    });
+  }
+
+  /**
+   * What this owner acknowledges of an accepted hello: the optional capabilities to
+   * name, in order, and the ones answered only through the minor. Policy only: it
+   * sends nothing and changes no session state.
+   */
+  #helloAcknowledgement(
+    frame: RosterBridgeHelloFrame,
+    decision: { readonly capabilities: readonly string[] },
+  ): {
+    readonly acknowledged: readonly string[];
+    readonly recoverByMinor: boolean;
+    readonly pauseByMinor: boolean;
+    readonly observationByMinor: boolean;
+  } {
     const acknowledged = decision.capabilities.filter((capability) => {
       if (capability === ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY) {
         // Decided below, once the creation lanes it depends on are known.
@@ -1083,21 +1116,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       && typeof this.#options.hostObservation === "function"
       && ((frame.minor & ROSTER_BRIDGE_RECOVER_MINOR) !== 0
         || acknowledged.includes(ROSTER_BRIDGE_RECOVER_CAPABILITY));
-    this.#capabilities = Object.freeze([
-      ...acknowledged,
-      ...(recoverByMinor ? [ROSTER_BRIDGE_RECOVER_CAPABILITY] : []),
-      ...(pauseByMinor ? [ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY] : []),
-      ...(observationByMinor ? [ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY] : []),
-    ]);
-    this.#sendControl({
-      type: "hello_ack",
-      service: ROSTER_BRIDGE_SERVICE,
-      major: ROSTER_BRIDGE_MAJOR,
-      minor: ROSTER_BRIDGE_MINOR | (recoverByMinor ? ROSTER_BRIDGE_RECOVER_MINOR : 0)
-        | (pauseByMinor ? ROSTER_BRIDGE_CALLBACK_PAUSE_MINOR : 0)
-        | (observationByMinor ? ROSTER_BRIDGE_HOST_OBSERVATION_MINOR : 0),
-      capabilities: Object.freeze([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...acknowledged]),
-    });
+    return { acknowledged, recoverByMinor, pauseByMinor, observationByMinor };
   }
 
   #onSubscribe(subscriptionId: string): void {

@@ -127,7 +127,7 @@ import {
   assertControlledTopNavigation,
   assertCoordinatePointGate,
 } from "./browser-target-structure.js";
-import { CapturedAriaSemantic, parseAriaRoot, readSemanticDetail, sanitizeSemanticDetail } from "./browser-inspect.js";
+import { CapturedAriaSemantic, convertAriaSnapshotRefs, readSemanticDetail, sanitizeSemanticDetail } from "./browser-inspect.js";
 import type { BrowserInspectResult } from "./browser-inspect.js";
 import {
   createTabDiagnosticRecorder,
@@ -1195,27 +1195,11 @@ export class InteractiveBrowserManager {
           timeout: operation.remainingMs(),
           signal: operation.signal,
         }), "ARIA snapshot acquisition");
-        const capturedRefs = new Map<string, { generation: string; playwrightRef: string; semantic: CapturedAriaSemantic }>();
-        let transformedDelta = 0;
-        const semantic = raw.replace(/\[ref=([^\]\r\n]+)\]/g, (match, playwrightRef: string, rawOffset: number) => {
-          const opaqueRef = `${capturedGeneration}_${this.uniqueHandle("ref")}`;
-          const replacement = `[ref=${opaqueRef}]`;
-          const transformedStart = rawOffset + transformedDelta;
-          transformedDelta += replacement.length - match.length;
-          // Never retain refs beyond the bounded model-visible output. This
-          // keeps the per-session capability map bounded even if Playwright
-          // produces a very large semantic tree.
-          if (transformedStart + replacement.length <= limit && /^(?:f\d+)?e\d+$/.test(playwrightRef)) {
-            const lineStart = raw.lastIndexOf("\n", rawOffset) + 1;
-            const nextLine = raw.indexOf("\n", rawOffset);
-            const lineEnd = nextLine < 0 ? raw.length : nextLine;
-            // Keep computed semantics, never the raw line or any value text
-            // that may follow its structural metadata.
-            const semantic = parseAriaRoot(raw.slice(lineStart, Math.min(lineEnd, lineStart + 2_048)));
-            capturedRefs.set(opaqueRef, { generation: capturedGeneration, playwrightRef, semantic });
-          }
-          return replacement;
-        });
+        const { text: semantic, refs: capturedRefs } = convertAriaSnapshotRefs(
+          raw,
+          limit,
+          () => `${capturedGeneration}_${this.uniqueHandle("ref")}`,
+        );
         const snapshot = this.outputPrivacy.output({ snapshot: semantic }).snapshot.slice(0, limit);
         const snapshotUrl = publicPageUrl(tab.page.url());
         const title = bounded(this.outputPrivacy.text(await operation.run(tab.page.title(), "browser title read")), 500);
@@ -1227,7 +1211,7 @@ export class InteractiveBrowserManager {
         // page-controlled references for the session lifetime.
         tab.semanticRefs.clear();
         for (const [opaqueRef, ref] of capturedRefs) {
-          if (snapshot.includes(`[ref=${opaqueRef}]`)) tab.semanticRefs.set(opaqueRef, ref);
+          if (snapshot.includes(`[ref=${opaqueRef}]`)) tab.semanticRefs.set(opaqueRef, { generation: capturedGeneration, ...ref });
         }
         return {
           session: session.handle,

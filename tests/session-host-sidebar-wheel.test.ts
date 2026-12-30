@@ -148,7 +148,7 @@ function rosterPane(harness: Harness): string[] {
  */
 function rosterRows(harness: Harness): string[] {
   const pane = rosterPane(harness);
-  const header = pane.findIndex((line) => /^\s*Sessions \(\d+\)\s*$/u.test(line));
+  const header = pane.findIndex((line) => /^\s*Sessions \(\d+(?: local, \d+ total)?\)\s*$/u.test(line));
   return header < 0 ? [] : pane.slice(header + 1);
 }
 
@@ -161,7 +161,7 @@ function rosterRows(harness: Harness): string[] {
 function rawRosterRows(harness: Harness): string[] {
   const text = latestFrameText(harness);
   const pane = sidebarPaneLines(text);
-  const header = pane.findIndex((line) => /^\s*Sessions \(\d+\)\s*$/u.test(line));
+  const header = pane.findIndex((line) => /^\s*Sessions \(\d+(?: local, \d+ total)?\)\s*$/u.test(line));
   return header < 0 ? [] : text.split("\n").slice(header + 1);
 }
 
@@ -277,7 +277,7 @@ function highlightedEntry(harness: Harness): string | undefined {
 /** Absolute frame row of a drawn roster entry whose text contains `text`, or -1. */
 function rosterRowOf(harness: Harness, text: string): number {
   const pane = rosterPane(harness);
-  const header = pane.findIndex((line) => /^\s*Sessions \(\d+\)\s*$/u.test(line));
+  const header = pane.findIndex((line) => /^\s*Sessions \(\d+(?: local, \d+ total)?\)\s*$/u.test(line));
   if (header < 0) return -1;
   return pane.findIndex((line, row) => row > header && line.includes(text));
 }

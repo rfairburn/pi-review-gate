@@ -282,7 +282,8 @@ test("the left roster projects remote cards alongside locals with honest facts a
   const texts = rosterText(harness, 72, 50);
   const joined = texts.join("\n");
 
-  assert.ok(texts[0]?.includes("Sessions (1)"), "the local roster count keeps its existing meaning");
+  assert.equal(texts[0]?.trim(), "Sessions (1 local, 3 total)",
+    "the local count keeps its meaning and the total leaves out the stale row");
   assert.ok(joined.includes("Local shared"), "the local card is unchanged");
   assert.ok(joined.includes("Remote build"), "the remote canonical title comes from the DTO");
   assert.ok(!joined.includes("remote-fallback"),
@@ -311,6 +312,41 @@ test("the left roster projects remote cards alongside locals with honest facts a
     "local rows stay first, then host order and each host's own row order");
   assert.equal(harness.controller.selectedId, undefined, "projection alone selects nothing");
   assert.deepEqual(commandsSince(harness, baseline), [], "projection emits nothing");
+});
+
+test("the Sessions header counts local and non-stale remote sessions, including rows scrolled out of view", () => {
+  const rows = (prefix: string, count: number) =>
+    Array.from({ length: count }, (_, index) => makeRemoteRow({ id: `${prefix}${index + 1}`, label: `${prefix} ${index + 1}` }));
+  const stale = (rosterState: "current" | "stale") =>
+    makeHost({ id: "h3", label: "attic", rosterState, rows: rows("Attic", 2) });
+  const connected = [
+    makeHost({ id: "h1", label: "studio", rows: rows("Studio", 3) }),
+    makeHost({ id: "h2", label: "laptop", rows: rows("Laptop", 2) }),
+    makeHost({ id: "h4", label: "unseen", rosterState: "never", rows: null }),
+  ];
+  const harness = makeHarness();
+  const header = (cols = 35, height = 20) => rosterText(harness, cols, height)[0]?.trim();
+  harness.controller.updateItems(["a", "b", "c"].map((id) => makeItem({ id, label: `Local ${id}` })));
+  show(harness);
+  assert.equal(header(), "Sessions (3)", "without remote cards the header is unchanged");
+
+  harness.controller.setPeerUiSnapshot(makeSnapshot({ hosts: [...connected, stale("stale")] }));
+  assert.equal(header(), "Sessions (3 local, 8 total)");
+  const cardsDrawn = (texts: readonly string[]) =>
+    texts.filter((line) => /^(?:Local [abc]|(?:Studio|Laptop|Attic) \d)$/u.test(line.trim())).length;
+  assert.ok(cardsDrawn(rosterText(harness, 35, 20)) < 10, "the short pane really leaves cards out of view");
+  const tall = rosterText(harness, 35, 80);
+  assert.equal(tall[0]?.trim(), "Sessions (3 local, 8 total)", "the count does not depend on what is drawn");
+  assert.equal(cardsDrawn(tall), 10, "every card is still drawn, stale ones included");
+
+  harness.controller.setPeerUiSnapshot(makeSnapshot({ revision: 2, hosts: [...connected, stale("current")] }));
+  assert.equal(header(), "Sessions (3 local, 10 total)", "a host that recovers counts again");
+  harness.controller.setPeerUiSnapshot(makeSnapshot({ revision: 3, hosts: [stale("stale")] }));
+  assert.equal(header(), "Sessions (3 local, 3 total)", "stale cards alone add nothing");
+
+  // " Sessions (3 local, 3 total) " is 29 columns wide.
+  assert.equal(header(29), "Sessions (3 local, 3 total)");
+  assert.equal(header(28), "Sessions (3)", "a narrower pane keeps the local count and still draws the roster");
 });
 
 test("the production 35-column layout keeps every local, native, and remote count and status row whole", () => {

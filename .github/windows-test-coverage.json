@@ -3832,6 +3832,11 @@
       "triage": "c",
       "reason": "Real host, executor or paired-TLS acceptance on POSIX; skips on win32."
     },
+    "tests/session-host-remote-roster-sidebar.test.ts": {
+      "triage": "a",
+      "reason": "Remote session cards and the local and total counts in the Sessions header (#1509).",
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/session-host-remote-row-recovery-ui.test.ts": {
       "triage": "a",
       "reason": "The sidebar offers and settles a paired host's Resume or Retry (#922).",

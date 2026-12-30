@@ -1371,28 +1371,58 @@ function observePiWatchMessage(observe: WatchObserver | undefined, content: unkn
   if (text) observe?.("message", text);
 }
 
+/** One settlement event count with the waiters that need it to advance. */
+class SettlementOrdinal {
+  private current = 0;
+  private waiters: Array<{ after: number; resolve: () => void; reject: (error: Error) => void }> = [];
+
+  get count(): number {
+    return this.current;
+  }
+
+  /** Count one event. Waiters stay queued until `releaseReady()`. */
+  advance(): void {
+    this.current += 1;
+  }
+
+  /** Register a waiter; the caller has already ruled out an earlier answer. */
+  enqueue(after: number): Promise<void> {
+    return new Promise((resolvePromise, reject) => this.waiters.push({ after, resolve: resolvePromise, reject }));
+  }
+
+  /** Resolve, in registration order, the waiters the count has passed. */
+  releaseReady(): void {
+    const ready = this.waiters.filter((waiter) => waiter.after < this.current);
+    this.waiters = this.waiters.filter((waiter) => waiter.after >= this.current);
+    for (const waiter of ready) waiter.resolve();
+  }
+
+  rejectAll(error: Error): void {
+    for (const waiter of this.waiters) waiter.reject(error);
+    this.waiters = [];
+  }
+}
+
 export class PiRpc {
   private nextId = 1;
   private buffer = "";
   private readonly pendingMessageInputs = new Map<string, string>();
   private pending = new Map<string, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
-  private settledWaiters: Array<{ after: number; resolve: () => void; reject: (error: Error) => void }> = [];
-  // #971: waits for the child's authoritative final settlement ordinal, so a
-  // signed receipt can be correlated with the event it acknowledges.
-  private finalSettledWaiters: Array<{ after: number; resolve: () => void; reject: (error: Error) => void }> = [];
-  private settledCount = 0;
+  // Wake-hint ordinal: counts both `agent_end` and `agent_settled`.
+  private readonly settledHints = new SettlementOrdinal();
   // #971: the child's authoritative final-settlement ordinal, counted from the
   // `agent_settled` lifecycle event alone. `agent_end` fires once per low-level
   // run and Pi can still auto-retry or start a queued continuation after it, so
   // it is only a wake-up hint; `agent_settled` is the boundary that corresponds
   // to the generation the child's extension signs into a settlement receipt.
-  private finalSettledCount = 0;
+  // Its waiters correlate a signed receipt with the event it acknowledges.
+  private readonly finalSettlements = new SettlementOrdinal();
   private finalSettledWhileBackgroundBlocked = 0;
   // Lifecycle revision at the most recent `agent_settled`, so lifecycle activity
   // after the latest final event is distinguishable from activity that merely
   // preceded it (#971).
   private finalSettlementRevision = 0;
-  // The combined wake-hint ordinal (`settledCount`) recorded by the most recent
+  // The combined wake-hint ordinal (`settledHints`) recorded by the most recent
   // `agent_settled` itself (#971).
   private finalSettlementHint = 0;
   // #971: bumped by every passive lifecycle transition so an asynchronous probe
@@ -1539,7 +1569,7 @@ export class PiRpc {
           // after awaiting sees whatever the parser already consumed from the
           // same stdout chunk, which can include the very settlement that
           // answers this delivery.
-          onAccepted?.(this.finalSettledCount);
+          onAccepted?.(this.finalSettlements.count);
           resolvePromise(response);
         },
         reject,
@@ -1584,7 +1614,7 @@ export class PiRpc {
    * It wakes settlement waits; it is never settlement authority (#971).
    */
   get settledGeneration(): number {
-    return this.settledCount;
+    return this.settledHints.count;
   }
 
   /**
@@ -1592,7 +1622,7 @@ export class PiRpc {
    * (#971). A verified receipt generation is authority for this same sequence.
    */
   get finalSettledGeneration(): number {
-    return this.finalSettledCount;
+    return this.finalSettlements.count;
   }
 
   /**
@@ -1639,8 +1669,22 @@ export class PiRpc {
     return this.finalSettlementHint;
   }
 
-  waitForSettled(after = this.settledCount): Promise<void> {
-    if (this.settledCount > after) return Promise.resolve();
+  waitForSettled(after = this.settledHints.count): Promise<void> {
+    return this.waitForOrdinal(this.settledHints, after);
+  }
+
+  /**
+   * Wait until the child's `agent_settled` ordinal exceeds `after` (#971).
+   * Same fail-closed transport semantics as `waitForSettled`; unlike that
+   * lifecycle-end hint, this ordinal is the one a receipt can acknowledge.
+   */
+  waitForFinalSettled(after = this.finalSettlements.count): Promise<void> {
+    return this.waitForOrdinal(this.finalSettlements, after);
+  }
+
+  /** An ordinal already reached wins over teardown, transport, and exit failures. */
+  private waitForOrdinal(ordinal: SettlementOrdinal, after: number): Promise<void> {
+    if (ordinal.count > after) return Promise.resolve();
     if (this.terminationRequested) {
       // Local teardown already happened: nothing will settle, and a waiter
       // opened after it would hang past the adapter's own shutdown (#971).
@@ -1652,24 +1696,7 @@ export class PiRpc {
       // arrive, so fail now instead of waiting out the executor timeout.
       return Promise.reject(new Error(`Pi RPC exited before protocol completion (${this.exitStatus.code ?? this.exitStatus.signal ?? "unknown"}).`));
     }
-    return new Promise((resolvePromise, reject) => this.settledWaiters.push({ after, resolve: resolvePromise, reject }));
-  }
-
-  /**
-   * Wait until the child's `agent_settled` ordinal exceeds `after` (#971).
-   * Same fail-closed transport semantics as `waitForSettled`; unlike that
-   * lifecycle-end hint, this ordinal is the one a receipt can acknowledge.
-   */
-  waitForFinalSettled(after = this.finalSettledCount): Promise<void> {
-    if (this.finalSettledCount > after) return Promise.resolve();
-    if (this.terminationRequested) {
-      return Promise.reject(new PiRpcTerminationRequestedError("Pi RPC process termination was requested."));
-    }
-    if (this.transportFailure) return Promise.reject(this.transportFailure);
-    if (this.exitStatus) {
-      return Promise.reject(new Error(`Pi RPC exited before protocol completion (${this.exitStatus.code ?? this.exitStatus.signal ?? "unknown"}).`));
-    }
-    return new Promise((resolvePromise, reject) => this.finalSettledWaiters.push({ after, resolve: resolvePromise, reject }));
+    return ordinal.enqueue(after);
   }
 
   terminate(): void {
@@ -1772,10 +1799,8 @@ export class PiRpc {
   /** Fail every outstanding settlement waiter through one path (#971). */
   private rejectWaiters(error: Error): void {
     this.protocolStop.abort(error);
-    for (const waiter of this.settledWaiters) waiter.reject(error);
-    this.settledWaiters = [];
-    for (const waiter of this.finalSettledWaiters) waiter.reject(error);
-    this.finalSettledWaiters = [];
+    this.settledHints.rejectAll(error);
+    this.finalSettlements.rejectAll(error);
   }
 
   /** One passive lifecycle end: clears the active-turn flag, advances the
@@ -1783,10 +1808,8 @@ export class PiRpc {
   private noteLifecycleEnd(): void {
     this.agentTurnActive = false;
     this.lifecycleRevisionCount += 1;
-    this.settledCount += 1;
-    const ready = this.settledWaiters.filter((waiter) => waiter.after < this.settledCount);
-    this.settledWaiters = this.settledWaiters.filter((waiter) => waiter.after >= this.settledCount);
-    for (const waiter of ready) waiter.resolve();
+    this.settledHints.advance();
+    this.settledHints.releaseReady();
   }
 
   private recordTerminationFailure(failure: string | undefined): void {
@@ -1871,22 +1894,20 @@ export class PiRpc {
       } else if (event.type === "agent_settled") {
         // The child's own settlement boundary. Its extension signed the
         // matching receipt before this line reached stdout.
-        this.finalSettledCount += 1;
+        this.finalSettlements.advance();
         // Ownership is sampled at parse time, not when a poll later notices the
         // idle transition, so a genuine wake turn that settles after the last
         // job cleared keeps its own ordinal (#971).
         if (this.backgroundReadiness.snapshot().running.length > 0) {
-          this.finalSettledWhileBackgroundBlocked = this.finalSettledCount;
+          this.finalSettledWhileBackgroundBlocked = this.finalSettlements.count;
         }
         this.noteLifecycleEnd();
         this.finalSettlementRevision = this.lifecycleRevisionCount;
         // The final event is itself a wake hint: record the combined ordinal it
         // produced so a matched receipt can advance its cursor to exactly this
         // point rather than to whatever the count happens to be later (#971).
-        this.finalSettlementHint = this.settledCount;
-        const settled = this.finalSettledWaiters.filter((waiter) => waiter.after < this.finalSettledCount);
-        this.finalSettledWaiters = this.finalSettledWaiters.filter((waiter) => waiter.after >= this.finalSettledCount);
-        for (const waiter of settled) waiter.resolve();
+        this.finalSettlementHint = this.settledHints.count;
+        this.finalSettlements.releaseReady();
       }
     }
   }

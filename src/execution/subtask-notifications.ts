@@ -318,6 +318,37 @@ export interface SubtaskEventScheduling {
 }
 
 /**
+ * Finding 15: totals come from the persisted aggregate counts so they stay
+ * truthful after settled tasks are evicted from the bounded inline window;
+ * the inline incomplete list is exhaustive because every unsettled task
+ * stays inline (bounded by the per-execution admission cap).
+ */
+function groupProgress(group: BackgroundExecutionGroup, successState: BackgroundTaskState, archivedSettled: number) {
+  return {
+    successful: group.tasks.filter((candidate) => candidate.state === successState).length + archivedSettled,
+    total: group.totalTaskCount ?? group.tasks.length,
+    incomplete: group.tasks.filter((candidate) => candidate.state !== successState),
+    active: group.tasks.filter((candidate) => isActiveTaskState(candidate.state)),
+  };
+}
+
+/** The unfinished-group status, the event's own guidance, then the unfinished tasks in group order. */
+function incompleteGroupLines(
+  group: BackgroundExecutionGroup,
+  { successful, total, incomplete, active }: ReturnType<typeof groupProgress>,
+  successVerb: string,
+  guidance: string[],
+): string[] {
+  const disposition = active.length > 0 ? "IN PROGRESS" : "INCOMPLETE";
+  return [
+    `${subtaskGroupLabel(group.kind)} ${group.executionId} ${disposition}: ${successful}/${total} ${successVerb}; ${incomplete.length} not ${successVerb}.`,
+    ...guidance,
+    `Tasks not yet ${successVerb}:`,
+    ...incomplete.map((candidate) => `- ${candidate.taskId} · ${candidate.definition.title} · ${candidate.state}`),
+  ];
+}
+
+/**
  * #117: the group aggregate lines a completion event conveys — the top-off
  * opportunity (when scheduling is known) plus either the execution COMPLETE
  * verdict or the not-yet-complete sibling list. Shared by formatExecutionEvent
@@ -331,15 +362,8 @@ export function completionGroupAggregateLines(
 ): string[] {
   const successState: BackgroundTaskState = subtaskSuccessState(group.kind);
   const successVerb = subtaskSuccessVerb(group.kind);
-  // Finding 15: totals come from the persisted aggregate counts so they stay
-  // truthful after settled tasks are evicted from the bounded inline window;
-  // the inline incomplete list is exhaustive because every unsettled task
-  // stays inline (bounded by the per-execution admission cap).
-  const archivedSettled = group.settledArchivedCount ?? 0;
-  const successful = group.tasks.filter((candidate) => candidate.state === successState).length + archivedSettled;
-  const total = group.totalTaskCount ?? group.tasks.length;
-  const incomplete = group.tasks.filter((candidate) => candidate.state !== successState);
-  const active = group.tasks.filter((candidate) => isActiveTaskState(candidate.state));
+  const progress = groupProgress(group, successState, group.settledArchivedCount ?? 0);
+  const { successful, total, incomplete } = progress;
   const lines: string[] = [];
   if (scheduling) {
     const topOff = Math.max(0, scheduling.estimatedImmediatelyAvailableSlots - scheduling.globallyDispatchPending);
@@ -353,13 +377,9 @@ export function completionGroupAggregateLines(
       lines.push("All requested task outputs have landed; aggregate verification is now appropriate.");
     }
   } else {
-    const disposition = active.length > 0 ? "IN PROGRESS" : "INCOMPLETE";
-    lines.push(`${subtaskGroupLabel(group.kind)} ${group.executionId} ${disposition}: ${successful}/${total} ${successVerb}; ${incomplete.length} not ${successVerb}.`);
-    lines.push(`This is a partial task completion, not completion of the whole group. Do not claim outputs from tasks that have not ${successVerb}.`);
-    lines.push(`Tasks not yet ${successVerb}:`);
-    for (const candidate of incomplete) {
-      lines.push(`- ${candidate.taskId} · ${candidate.definition.title} · ${candidate.state}`);
-    }
+    lines.push(...incompleteGroupLines(group, progress, successVerb, [
+      `This is a partial task completion, not completion of the whole group. Do not claim outputs from tasks that have not ${successVerb}.`,
+    ]));
   }
   return lines;
 }
@@ -396,8 +416,6 @@ export function formatExecutionEvent(
 ): string {
   const successState: BackgroundTaskState = subtaskSuccessState(group.kind);
   const successVerb = subtaskSuccessVerb(group.kind);
-  // Finding 15: totals come from the persisted aggregate counts so they stay
-  // truthful after settled tasks are evicted from the bounded inline window.
   const archivedSettled = group.settledArchivedCount ?? 0;
   const title = task.definition.title;
   const lines = [
@@ -436,10 +454,8 @@ export function formatExecutionEvent(
     lines.push(...completionGroupAggregateLines(group, scheduling));
     return lines.join("\n");
   }
-  const successful = group.tasks.filter((candidate) => candidate.state === successState).length + archivedSettled;
-  const total = group.totalTaskCount ?? group.tasks.length;
-  const incomplete = group.tasks.filter((candidate) => candidate.state !== successState);
-  const active = group.tasks.filter((candidate) => isActiveTaskState(candidate.state));
+  const progress = groupProgress(group, successState, archivedSettled);
+  const { successful, total, incomplete } = progress;
   if (incomplete.length === 0) {
     if (kind === "failure") {
       lines.push(`${subtaskGroupLabel(group.kind)} ${group.executionId} has ${successful}/${total} tasks ${successVerb}, but this interaction reported a failure.`);
@@ -451,15 +467,9 @@ export function formatExecutionEvent(
     if (kind === "state") lines.push(noActionResponseNotice(task));
     return lines.join("\n");
   }
-  const disposition = active.length > 0 ? "IN PROGRESS" : "INCOMPLETE";
-  lines.push(`${subtaskGroupLabel(group.kind)} ${group.executionId} ${disposition}: ${successful}/${total} ${successVerb}; ${incomplete.length} not ${successVerb}.`);
-  if (kind === "failure") {
-    lines.push("The whole execution is not successfully complete. Use the task handles and states below to recover deliberately.");
-  }
-  lines.push(`Tasks not yet ${successVerb}:`);
-  for (const candidate of incomplete) {
-    lines.push(`- ${candidate.taskId} · ${candidate.definition.title} · ${candidate.state}`);
-  }
+  lines.push(...incompleteGroupLines(group, progress, successVerb, kind === "failure"
+    ? ["The whole execution is not successfully complete. Use the task handles and states below to recover deliberately."]
+    : []));
   if (kind === "state") lines.push(noActionResponseNotice(task));
   return lines.join("\n");
 }

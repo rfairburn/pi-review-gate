@@ -53,9 +53,9 @@ const build = require("./application-build.cjs");
 const generations = require("./managed-generations.cjs");
 
 const APPLICATION_SCHEMA = 1;
-const RUNTIME_DIRNAME = ".pi-review-gate";
+const RUNTIME_DIRNAME = build.RUNTIME_DIRNAME;
 const APPLICATION_DIRNAME = "application";
-const BUILD_DIRNAME = "build";
+const BUILD_DIRNAME = build.BUILD_DIRNAME;
 const MARKER_NAME = "current.json";
 const LOCK_NAME = "prepare.lock";
 const CLEANUP_LOCK_NAME = "cleanup.lock";
@@ -69,7 +69,8 @@ const MAX_MARKER_BYTES = 64 * 1024;
 // files is tens of KiB) so a big but valid index is never truncated and can
 // never cause a perpetual re-preparation.
 const MAX_APPLICATION_MARKER_BYTES = 4 * 1024 * 1024;
-const PREPARED_GENERATION_PATTERN = /^pi-review-gate-app-[A-Za-z0-9]+$/u;
+// Keep the exact anchored ASCII suffix grammar tied to the engine's prefix.
+const PREPARED_GENERATION_PATTERN = new RegExp(`^${build.GENERATION_PREFIX}[A-Za-z0-9]+$`, "u");
 // Completion receipt written INSIDE a prepared generation only after its
 // compile, input coherence, and containment all succeeded. Naming convention
 // plus some emitted JavaScript never proves an installation completed: a

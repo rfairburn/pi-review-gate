@@ -42,6 +42,11 @@ const path = require("node:path");
 
 const generations = require("./managed-generations.cjs");
 
+/** Managed application layout names shared with the preparation authority. */
+const RUNTIME_DIRNAME = ".pi-review-gate";
+const BUILD_DIRNAME = "build";
+const GENERATION_PREFIX = "pi-review-gate-app-";
+
 const MAX_SOURCE_DEPTH = 64;
 const MAX_SOURCE_FILES = 100_000;
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024;
@@ -377,7 +382,7 @@ function copySourceDirectory(source, destination, budget, depth, ownedStage) {
 function stageSourcePackage(packageRoot, buildCacheRoot, testHooks, warn = () => undefined, boundary) {
   const parentChain = ensureDirectoryTree(buildCacheRoot, boundary);
   const ownedStage = generations.admit(buildCacheRoot,
-    () => createOwnedStage(buildCacheRoot, "pi-review-gate-app-", crypto.randomBytes, parentChain),
+    () => createOwnedStage(buildCacheRoot, GENERATION_PREFIX, crypto.randomBytes, parentChain),
     {
       warn,
       // Application preparation does not reclaim anything at admission: the
@@ -952,7 +957,7 @@ async function prepareStagedApplication(options) {
   const sourceBuildTimeoutMs = Number.isFinite(options.sourceBuildTimeoutMs)
     ? options.sourceBuildTimeoutMs
     : SOURCE_BUILD_TIMEOUT_MS;
-  const buildCacheRoot = path.join(agentDir, ".pi-review-gate", "build");
+  const buildCacheRoot = path.join(agentDir, RUNTIME_DIRNAME, BUILD_DIRNAME);
   const warn = (message) => {
     if (typeof options.writeError === "function") options.writeError(`pi-review-gate: ${message}.\n`);
   };
@@ -1096,6 +1101,9 @@ async function prepareStagedApplication(options) {
 }
 
 module.exports = {
+  RUNTIME_DIRNAME,
+  BUILD_DIRNAME,
+  GENERATION_PREFIX,
   SOURCE_INPUT_FILES,
   SOURCE_INPUT_TREES,
   REQUIRED_COMPILED_ENTRIES,

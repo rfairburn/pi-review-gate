@@ -668,115 +668,89 @@ object RosterProtocol {
     private class Schema(val allowed: Set<String>, val required: Set<String>)
 
     private val schemas: Map<String, Schema> = buildMap {
-        fun put(type: String, keys: List<String>, required: List<String>) {
-            put(type, Schema(keys.toSet(), required.toSet()))
+        fun put(type: String, required: List<String>, optional: List<String> = emptyList()) {
+            put(type, Schema((listOf("type") + required + optional).toSet(), required.toSet()))
         }
-        put(
-            "hello",
-            listOf("type", "service", "major", "minor", "capabilities"),
-            listOf("service", "major", "minor", "capabilities"),
-        )
-        put(
-            "hello_ack",
-            listOf("type", "service", "major", "minor", "capabilities"),
-            listOf("service", "major", "minor", "capabilities"),
-        )
-        put("subscribe", listOf("type", "subscriptionId"), listOf("subscriptionId"))
+        put("hello", listOf("service", "major", "minor", "capabilities"))
+        put("hello_ack", listOf("service", "major", "minor", "capabilities"))
+        put("subscribe", listOf("subscriptionId"))
         put(
             "snapshot_begin",
-            listOf("type", "subscriptionId", "transferId", "hostRunId", "revision", "totalRows", "pageCount"),
             listOf("subscriptionId", "transferId", "hostRunId", "revision", "totalRows", "pageCount"),
         )
         put(
             "snapshot_page",
-            listOf("type", "subscriptionId", "transferId", "pageIndex", "rows"),
             listOf("subscriptionId", "transferId", "pageIndex", "rows"),
         )
         put(
             "snapshot_end",
-            listOf("type", "subscriptionId", "transferId", "revision", "totalRows", "nativeCliTargets", "hostObservation"),
             listOf("subscriptionId", "transferId", "revision", "totalRows"),
+            listOf("nativeCliTargets", "hostObservation"),
         )
         put(
             "snapshot_observation",
-            listOf("type", "subscriptionId", "transferId", "partIndex", "last", "data"),
             listOf("subscriptionId", "transferId", "partIndex", "last", "data"),
         )
-        put("unsubscribe", listOf("type", "subscriptionId"), listOf("subscriptionId"))
-        put("unsubscribed", listOf("type", "subscriptionId"), listOf("subscriptionId"))
+        put("unsubscribe", listOf("subscriptionId"))
+        put("unsubscribed", listOf("subscriptionId"))
         put(
             "close_request",
-            listOf("type", "requestId", "hostRunId", "rowId", "confirmed"),
             listOf("requestId", "hostRunId", "rowId", "confirmed"),
         )
-        put("close_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
+        put("close_result", listOf("requestId", "outcome"))
         put(
             "recover_request",
-            listOf("type", "requestId", "hostRunId", "rowId"),
             listOf("requestId", "hostRunId", "rowId"),
         )
-        put("recover_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
+        put("recover_result", listOf("requestId", "outcome"))
         put(
             "create_request",
-            listOf("type", "requestId", "hostRunId", "workspace", "sequence", "createWorkspace"),
             listOf("requestId", "hostRunId", "workspace", "sequence"),
+            listOf("createWorkspace"),
         )
-        put("create_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
+        put("create_result", listOf("requestId", "outcome"))
         put(
             "create_native_request",
-            listOf("type", "requestId", "hostRunId", "workspace", "backend", "targetId", "sequence", "createWorkspace"),
             listOf("requestId", "hostRunId", "workspace", "backend", "targetId", "sequence"),
+            listOf("createWorkspace"),
         )
-        put("create_native_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
+        put("create_native_result", listOf("requestId", "outcome"))
         put(
             "rename_native_request",
-            listOf("type", "requestId", "hostRunId", "rowId", "backend", "nativeNameSelection", "name", "sequence"),
             listOf("requestId", "hostRunId", "rowId", "backend", "nativeNameSelection", "name", "sequence"),
         )
-        put("rename_native_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
+        put("rename_native_result", listOf("requestId", "outcome"))
         put(
             "rename_request",
             listOf(
-                "type", "requestId", "hostRunId", "rowId", "expectedSessionId", "expectedSessionEpoch", "name",
+                "requestId", "hostRunId", "rowId", "expectedSessionId", "expectedSessionEpoch", "name",
                 "sequence",
             ),
-            listOf(
-                "requestId", "hostRunId", "rowId", "expectedSessionId", "expectedSessionEpoch", "name", "sequence",
-            ),
         )
-        put("rename_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
+        put("rename_result", listOf("requestId", "outcome"))
         put(
             "saved_list_request",
-            listOf("type", "requestId", "hostRunId", "query", "offset", "count", "sequence"),
             listOf("requestId", "hostRunId", "query", "offset", "count", "sequence"),
         )
         put(
             "saved_search_request",
-            listOf("type", "requestId", "hostRunId", "catalogId", "query", "offset", "count", "sequence"),
             listOf("requestId", "hostRunId", "catalogId", "query", "offset", "count", "sequence"),
         )
         put(
             "saved_window_request",
-            listOf("type", "requestId", "hostRunId", "catalogId", "resultId", "offset", "count", "sequence"),
             listOf("requestId", "hostRunId", "catalogId", "resultId", "offset", "count", "sequence"),
         )
         put(
             "saved_resume_request",
-            listOf("type", "requestId", "hostRunId", "catalogId", "resultId", "entryId", "sequence"),
             listOf("requestId", "hostRunId", "catalogId", "resultId", "entryId", "sequence"),
         )
         put(
             "saved_delete_request",
-            listOf("type", "requestId", "hostRunId", "catalogId", "resultId", "entryId", "confirmed", "sequence"),
             listOf("requestId", "hostRunId", "catalogId", "resultId", "entryId", "confirmed", "sequence"),
         )
-        put("saved_window_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
+        put("saved_window_result", listOf("requestId", "outcome"))
         put(
             "saved_window_begin",
-            listOf(
-                "type", "requestId", "hostRunId", "catalogId", "resultId", "total", "issueCount", "offset", "rows",
-                "pageCount",
-            ),
             listOf(
                 "requestId", "hostRunId", "catalogId", "resultId", "total", "issueCount", "offset", "rows",
                 "pageCount",
@@ -784,19 +758,17 @@ object RosterProtocol {
         )
         put(
             "saved_window_page",
-            listOf("type", "requestId", "pageIndex", "entries"),
             listOf("requestId", "pageIndex", "entries"),
         )
         put(
             "saved_window_fragment",
-            listOf("type", "requestId", "pageIndex", "part", "parts", "text"),
             listOf("requestId", "pageIndex", "part", "parts", "text"),
         )
-        put("saved_window_end", listOf("type", "requestId", "rows", "pageCount"), listOf("requestId", "rows", "pageCount"))
-        put("saved_resume_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
-        put("saved_delete_result", listOf("type", "requestId", "outcome"), listOf("requestId", "outcome"))
-        put("saved_policy", listOf("type", "hostRunId", "deleteExposed"), listOf("hostRunId", "deleteExposed"))
-        put("error", listOf("type", "code", "subscriptionId"), listOf("code"))
+        put("saved_window_end", listOf("requestId", "rows", "pageCount"))
+        put("saved_resume_result", listOf("requestId", "outcome"))
+        put("saved_delete_result", listOf("requestId", "outcome"))
+        put("saved_policy", listOf("hostRunId", "deleteExposed"))
+        put("error", listOf("code"), listOf("subscriptionId"))
     }
 
     // ------------------------------------------------------------------ decode

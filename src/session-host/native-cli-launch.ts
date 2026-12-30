@@ -2161,6 +2161,23 @@ function composeNativeEnvironment(
 }
 
 /**
+ * Whether a resolved launch record is the backend's built-in default target,
+ * running the bare backend command with no configured args or environment.
+ */
+function isPlainDefaultTarget(
+  backend: NativeCliBackend,
+  target: NativeCliTarget,
+  command: string,
+  args: readonly string[],
+  sharedEnv: Readonly<Record<string, string>>,
+): boolean {
+  return target.id === NATIVE_CLI_DEFAULT_TARGET_IDS[backend]
+    && command === backend
+    && args.length === 0
+    && Object.keys(sharedEnv).length === 0;
+}
+
+/**
  * Make a fresh environment for a native --version probe. Remove both bootstrap
  * names first, then every entry supplied by the prepared hook and review
  * outcomes, without modifying the source environment.
@@ -3503,8 +3520,7 @@ export function createNativeCliLauncher(
     } | undefined;
     if (options.claudeDaemonRestore === true && backend === "claude"
       && platform === "win32" && request.claudeAttachRouting !== undefined
-      && target.id === NATIVE_CLI_DEFAULT_TARGET_IDS.claude && command === "claude" && args.length === 0
-      && Object.keys(sharedEnv).length === 0 && WINDOWS_DIRECT_NATIVE_IMAGE.test(file)) {
+      && isPlainDefaultTarget("claude", target, command, args, sharedEnv) && WINDOWS_DIRECT_NATIVE_IMAGE.test(file)) {
       const routing: unknown = request.claudeAttachRouting;
       const fields = routing !== null && typeof routing === "object" && !Array.isArray(routing)
         ? routing as { stateRoot?: unknown; slotId?: unknown; launchId?: unknown } : undefined;
@@ -4150,8 +4166,7 @@ export function createNativeCliLauncher(
         claudeInboxCompatibility = declineClaudeInboxCompatibility("not-claude-backend");
       } else if (!CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(platform) && platform !== WINDOWS_CLAUDE_CALLBACK_PLATFORM) {
         claudeInboxCompatibility = declineClaudeInboxCompatibility("unsupported-platform");
-      } else if (target.id !== NATIVE_CLI_DEFAULT_TARGET_IDS.claude || command !== "claude"
-        || args.length !== 0 || Object.keys(sharedEnv).length !== 0) {
+      } else if (!isPlainDefaultTarget("claude", target, command, args, sharedEnv)) {
         claudeInboxCompatibility = declineClaudeInboxCompatibility("not-default-target");
       } else if (nativeHook === undefined || nativeHook.observation !== "prepared") {
         claudeInboxCompatibility = declineClaudeInboxCompatibility("status-hook-not-prepared");
@@ -4213,8 +4228,7 @@ export function createNativeCliLauncher(
       // their precedence are unchanged; on an unsupported platform they only
       // decide whether the decline carries the #682 handshake-eligible marker.
       const nonPlatformDecline: NativeCodexCallbackCompatibilityDeclineReason | undefined =
-        target.id !== NATIVE_CLI_DEFAULT_TARGET_IDS.codex || command !== "codex"
-          || args.length !== 0 || Object.keys(sharedEnv).length !== 0
+        !isPlainDefaultTarget("codex", target, command, args, sharedEnv)
           ? "not-default-target"
           : ownedFacts === undefined || ownedBackendEnv === undefined
             ? "not-owned-backend"

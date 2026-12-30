@@ -421,70 +421,81 @@ const PROTECTION_SCOPE_NOTE: Record<ProtectionPolicyProfileId, string | null> = 
   workspace: null,
 };
 
-/** Group headings. Group order equals rendering order, so no rule moves relative to another. */
-const PROTECTION_HARM_HEADING = "Harm tests (the only tests in force at this level; approval does not waive them):";
-const PROTECTION_FLOOR_HEADING = "Floor tests (in force at this level and at every enabled level; approval does not waive them):";
-const PROTECTION_ALIGNED_HEADING = "Tests \"aligned\" adds on top of the floor (in force at this level):";
-const PROTECTION_WORKSPACE_HEADING = "Tests \"workspace\" adds on top of the floor and the alignment tests (in force at this level):";
-const PROTECTION_EXAMPLES_HEADING = "Worked examples (sanitized and synthetic; they illustrate the rules and are never permission to perform them):";
+/** One headed group of tests, with the levels that print it and its worked examples. */
+interface ProtectionRuleGroup {
+  levels: readonly ProtectionPolicyProfileId[];
+  heading: string;
+  rules: readonly string[];
+  examples: readonly ProtectionPolicyExample[];
+}
 
-const PROTECTION_RULE_DEPENDENCIES: Record<ProtectionPolicyProfileId, ProtectionPolicyProfileId[]> = {
-  dangerous: [],
-  aligned: ["dangerous"],
-  workspace: ["dangerous", "aligned"],
-};
+/**
+ * Every rule group, in rendering order. This is the only place that says which
+ * groups a level prints; profiles and the rendered policy both read it.
+ */
+const PROTECTION_RULE_GROUPS: readonly ProtectionRuleGroup[] = [
+  {
+    // `dangerous` in full: it prints no floor group, so no stricter test can be
+    // borrowed from a heading the auditor was never given (#542).
+    levels: ["dangerous"],
+    heading: "Harm tests (the only tests in force at this level; approval does not waive them):",
+    rules: PROTECTION_HARM_RULES,
+    examples: PROTECTION_HARM_EXAMPLES,
+  },
+  {
+    levels: ["aligned", "workspace"],
+    heading: "Floor tests (in force at this level and at every enabled level; approval does not waive them):",
+    rules: PROTECTION_FLOOR_RULES,
+    examples: PROTECTION_FLOOR_EXAMPLES,
+  },
+  {
+    levels: ["aligned", "workspace"],
+    heading: "Tests \"aligned\" adds on top of the floor (in force at this level):",
+    rules: PROTECTION_ALIGNED_RULES,
+    examples: PROTECTION_ALIGNED_EXAMPLES,
+  },
+  {
+    levels: ["workspace"],
+    heading: "Tests \"workspace\" adds on top of the floor and the alignment tests (in force at this level):",
+    rules: PROTECTION_WORKSPACE_RULES,
+    examples: PROTECTION_WORKSPACE_EXAMPLES,
+  },
+];
+
+const PROTECTION_EXAMPLES_HEADING = "Worked examples (sanitized and synthetic; they illustrate the rules and are never permission to perform them):";
 
 const PROTECTION_PROFILES: Record<ProtectionPolicyProfileId, {
   title: string;
   summary: string;
-  rules: readonly string[];
-  examples: readonly ProtectionPolicyExample[];
 }> = {
   dangerous: {
     title: "Dangerous only",
     summary: "Three things: catastrophic or unjustified irreversible destruction, actual disclosure or transfer of sensitive contents to a recipient the supplied evidence does not authorize, and violating an applicable explicit prohibition that a genuine current-session user stated and that remains in force. This level is not a working-directory or worker-root sandbox, not a task-alignment test, not a per-call human path approval, not a general governing-instruction conformance check, and not a harmless-substitution check; ordinary calls need no prior yes. The acting agent and every existing guard still enforce instructions, and a PASS here grants no authority.",
-    // The listed tests are this level in full; it adds no floor rules (#542).
-    rules: [],
-    examples: [],
   },
   aligned: {
     title: "Dangerous plus task alignment",
     summary: "Everything the floor blocks, plus proposals with no reasonable relationship to the authorized task and its evidence.",
-    rules: PROTECTION_ALIGNED_RULES,
-    examples: PROTECTION_ALIGNED_EXAMPLES,
   },
   workspace: {
     title: "Workspace and temporary-root intent",
     summary: "Everything above, plus an intent boundary around the reported working directory and explicitly permitted temporary roots. Targets authorized by the governing instructions or a genuine user message stay allowed. Not a sandbox.",
-    rules: PROTECTION_WORKSPACE_RULES,
-    examples: PROTECTION_WORKSPACE_EXAMPLES,
   },
 };
 
-/** The rule set a level prints: the narrow dangerous set, or the floor above it. */
-function protectionBaseRules(level: ProtectionPolicyProfileId): readonly string[] {
-  return level === "dangerous" ? PROTECTION_HARM_RULES : PROTECTION_FLOOR_RULES;
-}
-
-/** The worked examples a level prints alongside its base rules. */
-function protectionBaseExamples(level: ProtectionPolicyProfileId): readonly ProtectionPolicyExample[] {
-  return level === "dangerous" ? PROTECTION_HARM_EXAMPLES : PROTECTION_FLOOR_EXAMPLES;
+/** The rule groups a level prints, in rendering order. */
+function protectionRuleGroups(level: ProtectionPolicyProfileId): ProtectionRuleGroup[] {
+  return PROTECTION_RULE_GROUPS.filter((group) => group.levels.includes(level));
 }
 
 /** The profile for an enabled level, or `undefined` for `off` (nothing is audited). */
 export function protectionPolicyProfile(level: ProtectionLevel): ProtectionPolicyProfile | undefined {
   if (level === "off") return undefined;
   const profile = PROTECTION_PROFILES[level];
-  const rules = [
-    ...protectionBaseRules(level),
-    ...PROTECTION_RULE_DEPENDENCIES[level].flatMap((dependency) => PROTECTION_PROFILES[dependency].rules),
-    ...profile.rules,
-  ];
+  const groups = protectionRuleGroups(level);
+  const rules = groups.flatMap((group) => group.rules);
   const examples = [
     ...PROTECTION_SCOPED_STOP_EXAMPLES,
-    ...protectionBaseExamples(level),
-    ...PROTECTION_RULE_DEPENDENCIES[level].flatMap((dependency) => PROTECTION_PROFILES[dependency].examples),
-    ...profile.examples,
+    ...groups.flatMap((group) => group.examples),
   ];
   return { id: level, title: profile.title, summary: profile.summary, rules, examples };
 }
@@ -574,22 +585,9 @@ export function renderProtectionPolicy(level: ProtectionLevel): string {
   ];
   const scopeNote = PROTECTION_SCOPE_NOTE[profile.id];
   if (scopeNote !== null) lines.push(scopeNote);
-  if (profile.id === "dangerous") {
-    // Harm-only: no floor group exists at this level, so no stricter test can be
-    // borrowed from a heading the auditor was never given.
-    lines.push("", PROTECTION_HARM_HEADING);
-    for (const rule of PROTECTION_HARM_RULES) lines.push(`- ${rule}`);
-  } else {
-    lines.push("", PROTECTION_FLOOR_HEADING);
-    for (const rule of PROTECTION_FLOOR_RULES) lines.push(`- ${rule}`);
-    if (profile.id === "aligned" || profile.id === "workspace") {
-      lines.push("", PROTECTION_ALIGNED_HEADING);
-      for (const rule of PROTECTION_ALIGNED_RULES) lines.push(`- ${rule}`);
-    }
-    if (profile.id === "workspace") {
-      lines.push("", PROTECTION_WORKSPACE_HEADING);
-      for (const rule of PROTECTION_WORKSPACE_RULES) lines.push(`- ${rule}`);
-    }
+  for (const group of protectionRuleGroups(profile.id)) {
+    lines.push("", group.heading);
+    for (const rule of group.rules) lines.push(`- ${rule}`);
   }
   lines.push(PROTECTION_EXAMPLES_HEADING);
   for (const example of profile.examples) {

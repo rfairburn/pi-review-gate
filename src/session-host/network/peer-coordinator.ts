@@ -8044,6 +8044,26 @@ class OwnedPeerCoordinator implements
 	}
 
 	/**
+	 * Shared guard for the descriptive viewer capabilities below; never authority.
+	 * True only while the destination is connected over a live viewer, channel, and
+	 * borrowed client, and that viewer reports exactly `true`. The capability is read
+	 * live on every call, and a read that throws counts as unsupported.
+	 */
+	#liveViewerSupports(
+		runtime: DestinationRuntime | undefined,
+		capability: "supportsNativeName" | "supportsCreate" | "supportsCreateWorkspace" | "supportsRename",
+	): boolean {
+		if (runtime === undefined || this.#closed || this.#tearingDown) return false;
+		if (runtime.state !== "connected" || runtime.viewer === null || runtime.channel === null) return false;
+		if (runtime.client === null) return false;
+		try {
+			return runtime.viewer[capability] === true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * Descriptive Codex rename capability for one destination; never authority.
 	 * True only while connected over a live metadata viewer whose owner acknowledged the separate
 	 * capability, with a live channel and borrowed client. It deliberately does NOT
@@ -8052,14 +8072,7 @@ class OwnedPeerCoordinator implements
 	 * still honestly described.
 	 */
 	#nativeNameHostSupport(runtime: DestinationRuntime | undefined): boolean {
-		if (runtime === undefined || this.#closed || this.#tearingDown) return false;
-		if (runtime.state !== "connected" || runtime.viewer === null || runtime.channel === null) return false;
-		if (runtime.client === null) return false;
-		try {
-			return runtime.viewer.supportsNativeName === true;
-		} catch {
-			return false;
-		}
+		return this.#liveViewerSupports(runtime, "supportsNativeName");
 	}
 
 	/**
@@ -8070,14 +8083,7 @@ class OwnedPeerCoordinator implements
 	 * form separately requires the exact observed run, and the owner re-proves it.
 	 */
 	#createHostSupport(runtime: DestinationRuntime | undefined): boolean {
-		if (runtime === undefined || this.#closed || this.#tearingDown) return false;
-		if (runtime.state !== "connected" || runtime.viewer === null || runtime.channel === null) return false;
-		if (runtime.client === null) return false;
-		try {
-			return runtime.viewer.supportsCreate === true;
-		} catch {
-			return false;
-		}
+		return this.#liveViewerSupports(runtime, "supportsCreate");
 	}
 
 	/**
@@ -8088,14 +8094,7 @@ class OwnedPeerCoordinator implements
 	 * every creation lane that owner acknowledged on the channel.
 	 */
 	#createWorkspaceHostSupport(runtime: DestinationRuntime | undefined): boolean {
-		if (runtime === undefined || this.#closed || this.#tearingDown) return false;
-		if (runtime.state !== "connected" || runtime.viewer === null || runtime.channel === null) return false;
-		if (runtime.client === null) return false;
-		try {
-			return runtime.viewer.supportsCreateWorkspace === true;
-		} catch {
-			return false;
-		}
+		return this.#liveViewerSupports(runtime, "supportsCreateWorkspace");
 	}
 
 	/**
@@ -8130,14 +8129,7 @@ class OwnedPeerCoordinator implements
 	 * destination that cannot currently be renamed is still honestly described.
 	 */
 	#renameHostSupport(runtime: DestinationRuntime | undefined): boolean {
-		if (runtime === undefined || this.#closed || this.#tearingDown) return false;
-		if (runtime.state !== "connected" || runtime.viewer === null || runtime.channel === null) return false;
-		if (runtime.client === null) return false;
-		try {
-			return runtime.viewer.supportsRename === true;
-		} catch {
-			return false;
-		}
+		return this.#liveViewerSupports(runtime, "supportsRename");
 	}
 
 	/**

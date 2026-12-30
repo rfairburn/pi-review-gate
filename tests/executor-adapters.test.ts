@@ -119,6 +119,33 @@ for (const [name, runLegacyRequest] of [
   });
 }
 
+// Fresh SDK query stub and adapter per call: the stub pulls one prompt, then
+// replays the given messages in order.
+function claudeReplayAdapter(messages: readonly unknown[]): ClaudeExecutorAdapter {
+  const query = {
+    async initializationResult() {},
+    async enqueue() {},
+    async interrupt() { return { still_queued: [] }; },
+    close() {},
+    [Symbol.asyncIterator]() {
+      return (async function* () {
+        for (const message of messages) yield message as never;
+      })();
+    },
+  };
+  return new ClaudeExecutorAdapter(
+    { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
+    {
+      loadSdk: async () => ({
+        query: ((request: { prompt: AsyncIterable<unknown> }) => {
+          void request.prompt[Symbol.asyncIterator]().next();
+          return query;
+        }) as never,
+      }),
+    },
+  );
+}
+
 test("Claude executor forwards SDK tool_use and tool_result blocks with their call identity", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-claude-observations-"));
   try {
@@ -155,28 +182,7 @@ test("Claude executor forwards SDK tool_use and tool_result blocks with their ca
       },
       { type: "result", subtype: "success", result: "completed", session_id: "claude-session" },
     ];
-    const query = {
-      async initializationResult() {},
-      async enqueue() {},
-      async interrupt() { return { still_queued: [] }; },
-      close() {},
-      [Symbol.asyncIterator]() {
-        return (async function* () {
-          for (const message of messages) yield message as never;
-        })();
-      },
-    };
-    const adapter = new ClaudeExecutorAdapter(
-      { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
-      {
-        loadSdk: async () => ({
-          query: ((request: { prompt: AsyncIterable<unknown> }) => {
-            void request.prompt[Symbol.asyncIterator]().next();
-            return query;
-          }) as never,
-        }),
-      },
-    );
+    const adapter = claudeReplayAdapter(messages);
     const observations: ExecutorToolObservation[] = [];
     const result = await adapter.run({
       cwd: root,
@@ -238,28 +244,7 @@ test("Claude executor reports invalid parent tool activity without admitting it"
       },
       { type: "result", subtype: "success", result: "completed", session_id: "claude-session" },
     ];
-    const query = {
-      async initializationResult() {},
-      async enqueue() {},
-      async interrupt() { return { still_queued: [] }; },
-      close() {},
-      [Symbol.asyncIterator]() {
-        return (async function* () {
-          for (const message of messages) yield message as never;
-        })();
-      },
-    };
-    const adapter = new ClaudeExecutorAdapter(
-      { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
-      {
-        loadSdk: async () => ({
-          query: ((request: { prompt: AsyncIterable<unknown> }) => {
-            void request.prompt[Symbol.asyncIterator]().next();
-            return query;
-          }) as never,
-        }),
-      },
-    );
+    const adapter = claudeReplayAdapter(messages);
     const observations: ExecutorToolObservation[] = [];
     let gaps = 0;
     const result = await adapter.run({
@@ -326,28 +311,7 @@ test("Claude executor retains structured non-media fields while omitting encoded
       },
       { type: "result", subtype: "success", result: "completed", session_id: "claude-session" },
     ];
-    const query = {
-      async initializationResult() {},
-      async enqueue() {},
-      async interrupt() { return { still_queued: [] }; },
-      close() {},
-      [Symbol.asyncIterator]() {
-        return (async function* () {
-          for (const message of messages) yield message as never;
-        })();
-      },
-    };
-    const adapter = new ClaudeExecutorAdapter(
-      { id: "claude", adapter: "claude-cli", command: "claude", model: "sonnet", timeoutMs: 5_000 },
-      {
-        loadSdk: async () => ({
-          query: ((request: { prompt: AsyncIterable<unknown> }) => {
-            void request.prompt[Symbol.asyncIterator]().next();
-            return query;
-          }) as never,
-        }),
-      },
-    );
+    const adapter = claudeReplayAdapter(messages);
     const observations: ExecutorToolObservation[] = [];
     let gaps = 0;
     const result = await adapter.run({

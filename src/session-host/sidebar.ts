@@ -17718,13 +17718,27 @@ export class SidebarController {
     if (nameLines === undefined || detailLines === undefined) return this.renderTooSmall(cols, rows);
     const targetLines = [...nameLines, ...detailLines];
     if (1 + targetLines.length + warnings.length + hints.length > rows) return this.renderTooSmall(cols, rows);
-    const lines = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of targetLines) lines.push(wrapRow(line, cols));
-    for (const line of warnings) lines.push(wrapRow(line, cols));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - hints.length)));
-    for (const line of hints) lines.push(wrapRow(line, cols));
+    const lines = this.confirmFrameLines(header, [...targetLines, ...warnings], hints, cols, rows);
     this.peerConfirmDisplayed = true;
     return { lines };
+  }
+
+  /**
+   * A confirmation frame: painted header, plain body, blank padding, and hints
+   * on the bottom rows. Callers check beforehand that every line fits.
+   */
+  private confirmFrameLines(
+    header: string,
+    body: readonly string[],
+    hints: readonly string[],
+    cols: number,
+    rows: number,
+  ): string[] {
+    const lines = [wrapRow(header, cols, this.paint("header"))];
+    for (const line of body) lines.push(wrapRow(line, cols));
+    lines.push(...blankLines(Math.max(0, rows - lines.length - hints.length)));
+    for (const line of hints) lines.push(wrapRow(line, cols));
+    return lines;
   }
 
   private handlePeerConfirmInput(data: string): void {
@@ -19908,15 +19922,7 @@ export class SidebarController {
     if (rows < 1 + countLines.length + hintLines.length) {
       return this.renderTooSmall(cols, rows);
     }
-    const lines = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of countLines) {
-      lines.push(wrapRow(line, cols));
-    }
-    lines.push(...blankLines(Math.max(0, rows - lines.length - hintLines.length)));
-    for (const line of hintLines) {
-      lines.push(wrapRow(line, cols));
-    }
-    return { lines };
+    return { lines: this.confirmFrameLines(header, countLines, hintLines, cols, rows) };
   }
 
   /** Confirmation is enabled only after the entire exact target and warning fit. */
@@ -19969,11 +19975,7 @@ export class SidebarController {
     }
     if (1 + targetLines.length + warnings.length + hints.length > rows) return this.renderTooSmall(cols, rows);
 
-    const lines = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of targetLines) lines.push(wrapRow(line, cols));
-    for (const line of warnings) lines.push(wrapRow(line, cols));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - hints.length)));
-    for (const line of hints) lines.push(wrapRow(line, cols));
+    const lines = this.confirmFrameLines(header, [...targetLines, ...warnings], hints, cols, rows);
     this.savedDeleteConfirmationRenderToken = this.nextSavedDeleteConfirmationRenderToken++;
     return { lines };
   }
@@ -20010,17 +20012,7 @@ export class SidebarController {
       this.stopConfirmDisplayed = false;
       return this.renderTooSmall(cols, rows);
     }
-    const lines = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of targetLines) {
-      lines.push(wrapRow(line, cols));
-    }
-    for (const line of warningLines) {
-      lines.push(wrapRow(line, cols));
-    }
-    lines.push(...blankLines(Math.max(0, rows - lines.length - hintLines.length)));
-    for (const line of hintLines) {
-      lines.push(wrapRow(line, cols));
-    }
+    const lines = this.confirmFrameLines(header, [...targetLines, ...warningLines], hintLines, cols, rows);
     this.stopConfirmDisplayed = true;
     return { lines };
   }

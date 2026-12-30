@@ -18,7 +18,7 @@
 import type { ExecutorSelection } from "../config";
 import type { OperationRecord } from "./operation-record";
 import type { WaveResult } from "./wave-controller";
-import type { BackgroundCommandRecord, BackgroundTaskState } from "./task-state";
+import type { BackgroundCommandRecord, BackgroundTaskRecord, BackgroundTaskState } from "./task-state";
 import { EvidenceRefusalError, evidenceErrorMessage } from "./evidence/artifacts";
 import { buildSubtaskEvidenceContext } from "./evidence/context";
 import { readSubtaskEvidence as navigateEvidence } from "./evidence/navigation";
@@ -128,6 +128,60 @@ export async function buildSubtaskEvidence(input: SubtaskEvidenceBuildInput): Pr
 /** Executes one bounded evidence read (see evidence/navigation.ts). */
 export function readSubtaskEvidence(bundle: SubtaskEvidenceBundle, selector: SubtaskEvidenceSelector): SubtaskEvidenceRead {
   return navigateEvidence(bundle, selector);
+}
+
+/** The live task-record fields one evidence read consumes. */
+type EvidenceTask = Pick<
+  BackgroundTaskRecord,
+  "taskId" | "waveRoot" | "result" | "state" | "commands" | "executorSelection" | "updatedAt"
+>;
+
+/**
+ * Builds and navigates one task's evidence. The caller resolves the task and
+ * its durable artifact directory. `group` and `task` are live records: their
+ * fields are read where they are used, never copied ahead of an await.
+ */
+export async function readTaskEvidence(
+  group: { readonly root: string },
+  task: Readonly<EvidenceTask>,
+  resolveArtifactDir: () => string | undefined,
+  selector: SubtaskEvidenceSelector,
+): Promise<SubtaskEvidenceRead> {
+  // Resolve inside the read so path errors reject the same promise as read errors.
+  const artifactDir = resolveArtifactDir();
+  let operation: OperationRecord | undefined;
+  const contextUnavailable: SubtaskEvidenceUnavailable[] = [];
+  if (artifactDir) {
+    // Validate the artifact root against the authorized root (wave root for
+    // execute/research, the execution root for in-place, #220) BEFORE reading
+    // anything through it: a symlinked or moved artifact directory must not
+    // become a read path outside the owned tree. Escapes throw (fail closed);
+    // missing/non-directory roots are noted and skipped.
+    const authorizedRoot = await resolveArtifactRoot(task.waveRoot ?? group.root, artifactDir, contextUnavailable);
+    if (authorizedRoot) {
+      // The operation record is optional evidence context. It is read through
+      // the same bounded, confined regular-file reader as every other
+      // evidence artifact and ownership-validated before use; refusals,
+      // oversized or wrong-task records are reported explicitly and never used.
+      const loaded = await readConfinedOperationRecord(authorizedRoot, task.taskId);
+      operation = loaded.record;
+      if (loaded.unavailable) contextUnavailable.push(loaded.unavailable);
+    }
+  }
+  const bundle = await buildSubtaskEvidence({
+    taskId: task.taskId,
+    artifactDir,
+    waveRoot: task.waveRoot,
+    operation,
+    contextUnavailable,
+    result: task.result,
+    state: task.state,
+    commands: task.commands,
+    executorSelection: task.executorSelection,
+    updatedAt: task.updatedAt,
+    worktreeRoot: operation?.worktreeRoot,
+  });
+  return readSubtaskEvidence(bundle, selector);
 }
 
 export { EvidenceCursorError } from "./evidence/cursor";

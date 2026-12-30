@@ -66,8 +66,7 @@ import { inPlaceWorkerCanResume } from "./inplace/coordinator";
 import { inspectOperation, inspectOperationForGit, readOperationTask, readVerifiedAcceptedResult, resolveLandingBase, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
 import { createReattachmentBundle, operationOwnershipStatus, operationRecordPath, readOperationRecord } from "./operation-record";
-import { resolveArtifactRoot } from "./evidence/sources";
-import { buildSubtaskEvidence, readConfinedOperationRecord, readSubtaskEvidence, type SubtaskEvidenceRead, type SubtaskEvidenceSelector, type SubtaskEvidenceUnavailable } from "./subtask-evidence";
+import { readTaskEvidence, type SubtaskEvidenceRead, type SubtaskEvidenceSelector } from "./subtask-evidence";
 import { sourceMutationCoordinator } from "./source-mutation-lease";
 import {
   RETIRED_ACTIVITY_CENSUS_DISCARDED,
@@ -3851,45 +3850,12 @@ export class BackgroundExecutionController {
    * paths); all content is redacted before retention or display. Cursor and
    * navigation failures propagate as explicit errors.
    */
-  private async buildEvidenceRead(
+  private buildEvidenceRead(
     group: BackgroundExecutionGroup,
     task: BackgroundTaskRecord,
     selector: SubtaskEvidenceSelector,
   ): Promise<SubtaskEvidenceRead> {
-    const artifactDir = this.durableArtifactDirOf(group, task);
-    let operation: OperationRecord | undefined;
-    const contextUnavailable: SubtaskEvidenceUnavailable[] = [];
-    if (artifactDir) {
-      // Validate the artifact root against the authorized root (wave root for
-      // execute/research, the execution root for in-place, #220) BEFORE reading
-      // anything through it: a symlinked or moved artifact directory must not
-      // become a read path outside the owned tree. Escapes throw (fail closed);
-      // missing/non-directory roots are noted and skipped.
-      const authorizedRoot = await resolveArtifactRoot(task.waveRoot ?? group.root, artifactDir, contextUnavailable);
-      if (authorizedRoot) {
-        // The operation record is optional evidence context. It is read through
-        // the same bounded, confined regular-file reader as every other
-        // evidence artifact and ownership-validated before use; refusals,
-        // oversized or wrong-task records are reported explicitly and never used.
-        const loaded = await readConfinedOperationRecord(authorizedRoot, task.taskId);
-        operation = loaded.record;
-        if (loaded.unavailable) contextUnavailable.push(loaded.unavailable);
-      }
-    }
-    const bundle = await buildSubtaskEvidence({
-      taskId: task.taskId,
-      artifactDir,
-      waveRoot: task.waveRoot,
-      operation,
-      contextUnavailable,
-      result: task.result,
-      state: task.state,
-      commands: task.commands,
-      executorSelection: task.executorSelection,
-      updatedAt: task.updatedAt,
-      worktreeRoot: operation?.worktreeRoot,
-    });
-    return readSubtaskEvidence(bundle, selector);
+    return readTaskEvidence(group, task, () => this.durableArtifactDirOf(group, task), selector);
   }
 
   private buildInspection(

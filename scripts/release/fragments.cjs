@@ -310,23 +310,18 @@ function strictFenceClose(line, open) {
   return match[1][0] === open.char && match[1].length >= open.length;
 }
 
-// Removes same-line code spans. Reports whether any backtick run was left
-// unmatched on the line: such a run may close a span opened on an earlier
-// line, so it can never be trusted as an opener that exempts raw HTML.
-function stripCodeSpans(line) {
-  let out = "";
+// Reports whether any backtick run is left unmatched after pairing same-line
+// code spans: such a run may close a span opened on an earlier line, so it can
+// never be trusted as an opener that exempts raw HTML.
+function hasUnmatchedBacktickRun(line) {
   let i = 0;
-  let unmatched = false;
   while (i < line.length) {
-    // Escaped punctuation cannot start a code span. Keep the original
-    // characters so the raw-HTML check still sees the backslash parity.
+    // Escaped punctuation cannot start a code span.
     if (line[i] === "\\" && (line[i + 1] === "\\" || line[i + 1] === "`")) {
-      out += line.slice(i, i + 2);
       i += 2;
       continue;
     }
     if (line[i] !== "`") {
-      out += line[i];
       i += 1;
       continue;
     }
@@ -348,16 +343,10 @@ function stripCodeSpans(line) {
         k += 1;
       }
     }
-    if (closeEnd !== -1) {
-      out += " ";
-      i = closeEnd;
-    } else {
-      unmatched = true;
-      out += line.slice(i, j);
-      i = j;
-    }
+    if (closeEnd === -1) return true;
+    i = closeEnd;
   }
-  return { text: out, unmatched };
+  return false;
 }
 
 // eslint-disable-next-line no-control-regex
@@ -466,7 +455,7 @@ function validateFragmentBytes(bytes) {
       problems.push(`${at}: raw HTML is not allowed outside fenced blocks, including in inline code; escape < as \\< or &lt;, or use a fenced block`);
       continue;
     }
-    if (stripCodeSpans(prose).unmatched) {
+    if (hasUnmatchedBacktickRun(prose)) {
       problems.push(`${at}: inline backticks must balance on one line; escape literal backticks or use a fenced block`);
       continue;
     }

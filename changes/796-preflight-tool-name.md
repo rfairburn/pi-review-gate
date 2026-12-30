@@ -1,0 +1,1 @@
+- Use the tool inventory’s codemode name in duplicate-call preflight so both recognize the same tool.

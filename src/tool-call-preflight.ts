@@ -1,8 +1,7 @@
 import { registerHook } from "./pi";
 import { isToolCallFingerprint, toolCallFingerprint, type StartLiveness } from "./tool-call-fingerprint";
 import { isRecord } from "./record-guard";
-
-const CODEMODE_TOOL_NAME = "codemode";
+import { CODEMODE_TOOL_NAME } from "./tool-inventory";
 
 const OWNED_NATIVE_TOOL_NAMES = new Set([
   "ShellStart", "ShellList", "ShellLog", "ShellSend", "ShellStop",

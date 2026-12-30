@@ -50,7 +50,6 @@ import {
   SHIFT_ENTER,
   TAB,
   createBridgeUi,
-  createFakeCustomEditorClass,
   fakeHost,
   fakeKeybindingsManager,
   findFdBinary,

@@ -1280,6 +1280,40 @@ function handedText(source: FakeContentSource, index = 0): string {
 	return typeof write.data === "string" ? write.data : Buffer.from(write.data).toString("utf8");
 }
 
+interface NativeIoCaseOptions {
+	readonly bounds?: Partial<SessionContentBounds>;
+	readonly authorizePeer?: (peerKey: PeerKey) => boolean;
+}
+
+/**
+ * Construct one fresh native IO fixture on row-a at `geometry` (80x24 by
+ * default), with the child reporting `modes`. Construction only: the caller
+ * opens the hello and subscription and owns stopping the returned harness.
+ */
+function createNativeIoCase(
+	modes: TerminalInputModes,
+	geometry: { readonly cols?: number; readonly rows?: number } = {},
+	options: NativeIoCaseOptions = {},
+): {
+	readonly source: FakeContentSource;
+	readonly harness: Harness;
+	readonly cols: number;
+	readonly rows: number;
+} {
+	const source = new FakeContentSource();
+	const cols = geometry.cols ?? 80;
+	const rows = geometry.rows ?? 24;
+	source.addRow("row-a", cols, rows);
+	source.inputModes = modes;
+	const harness = createHarness({
+		source,
+		nativeIo: true,
+		...(options.bounds === undefined ? {} : { bounds: options.bounds }),
+		...(options.authorizePeer === undefined ? {} : { authorizePeer: options.authorizePeer }),
+	});
+	return { source, harness, cols, rows };
+}
+
 /**
  * A live native IO subscription whose child reports `modes`, with the source this
  * endpoint published. The caller owns the returned harness and must stop it.
@@ -1287,17 +1321,13 @@ function handedText(source: FakeContentSource, index = 0): string {
 async function openInputCase(
 	modes: TerminalInputModes,
 	geometry: { readonly cols?: number; readonly rows?: number } = {},
+	options: NativeIoCaseOptions = {},
 ): Promise<{
 	readonly source: FakeContentSource;
 	readonly harness: Harness;
 	readonly published: NativeIoSource;
 }> {
-	const source = new FakeContentSource();
-	const cols = geometry.cols ?? 80;
-	const rows = geometry.rows ?? 24;
-	source.addRow("row-a", cols, rows);
-	source.inputModes = modes;
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness, cols, rows } = createNativeIoCase(modes, geometry, options);
 	await openNativeHello(harness);
 	const published = await subscribeNative(harness, { cols, rows });
 	return { source, harness, published };
@@ -4000,9 +4030,7 @@ test("an old viewport, conversation, mode set, or surface revision never retarge
 		},
 	];
 	for (const lifecycleCase of cases) {
-		const source = new FakeContentSource();
-		source.addRow("row-a", 80, 24);
-		const harness = createHarness({ source, nativeIo: true });
+		const { source, harness } = createNativeIoCase(INPUT_MODES);
 		try {
 			await openNativeHello(harness);
 			const stale = await subscribeNative(harness);
@@ -4059,9 +4087,7 @@ test("an old viewport, conversation, mode set, or surface revision never retarge
 });
 
 test("a source that cannot provide an input scope admits nothing and changes nothing", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(harness);
 		const published = await subscribeNative(harness);
@@ -4246,9 +4272,7 @@ test("a paste body is preserved exactly, whatever control characters it contains
 });
 
 test("one atomic native paste crosses whole at exactly 1 MiB and never partially", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(harness);
 		const published = await subscribeNative(harness);
@@ -4274,9 +4298,7 @@ test("one atomic native paste crosses whole at exactly 1 MiB and never partially
 	}
 
 	// A missing page is refused whole: the partial text is never handed over.
-	const truncated = new FakeContentSource();
-	truncated.addRow("row-a", 80, 24);
-	const partial = createHarness({ source: truncated, nativeIo: true });
+	const { source: truncated, harness: partial } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(partial);
 		const published = await subscribeNative(partial);
@@ -4295,9 +4317,7 @@ test("one atomic native paste crosses whole at exactly 1 MiB and never partially
 	}
 
 	// A reordered page is refused whole as well.
-	const reordered = new FakeContentSource();
-	reordered.addRow("row-a", 80, 24);
-	const outOfOrder = createHarness({ source: reordered, nativeIo: true });
+	const { source: reordered, harness: outOfOrder } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(outOfOrder);
 		const published = await subscribeNative(outOfOrder);
@@ -4314,9 +4334,7 @@ test("one atomic native paste crosses whole at exactly 1 MiB and never partially
 });
 
 test("a partial paste dies with the viewport it was made for and never blocks the next input", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(harness);
 		const stale = await subscribeNative(harness);
@@ -4353,9 +4371,7 @@ test("a partial paste dies with the viewport it was made for and never blocks th
 });
 
 test("a paste begun for a scope that is already stale never opens", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(harness);
 		const stale = await subscribeNative(harness);
@@ -4390,9 +4406,7 @@ test("a paste begun for a scope that is already stale never opens", async () => 
 });
 
 test("a paste cannot survive an input-mode change, even back to the modes it began with", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	const modesWithoutPaste: TerminalInputModes = Object.freeze({ ...INPUT_MODES, bracketedPaste: false });
 	try {
 		await openNativeHello(harness);
@@ -4457,9 +4471,7 @@ test("an open paste is bounded by the existing transfer deadline and leaves noth
 });
 
 test("input for another or a retired subscription is refused without touching any viewer", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(harness);
 		sendNativeInput(harness.channel, {
@@ -4492,9 +4504,7 @@ test("input for another or a retired subscription is refused without touching an
 });
 
 test("a revoked grant stops input before any handoff and still retires its own resources", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(harness);
 		const published = await subscribeNative(harness);
@@ -4609,9 +4619,7 @@ test("a native copy crosses only its own initiating viewer, whole, and never to 
 });
 
 test("one native copy carries the whole producer bound, and an unavailable copy keeps its reason", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(harness);
 		await subscribeNative(harness);
@@ -4665,9 +4673,7 @@ test("one native copy carries the whole producer bound, and an unavailable copy 
 test("a copy is fenced before every part, and a retired surface emits nothing at all", async () => {
 	// (1) The scope changes while later pages are still queued, after the begin crossed.
 	{
-		const source = new FakeContentSource();
-		source.addRow("row-a", 80, 24);
-		const harness = createHarness({ source, nativeIo: true });
+		const { source, harness } = createNativeIoCase(INPUT_MODES);
 		// The viewer's own assembler, fed only what actually arrived on the wire.
 		const assembler = createNativeCopyAssembler(DEFAULT_SESSION_CONTENT_BOUNDS);
 		const viewer: { fed: number; completed: NativeIoCompletedCopy | undefined } = { fed: 0, completed: undefined };
@@ -4744,9 +4750,7 @@ test("a copy is fenced before every part, and a retired surface emits nothing at
 	}
 	// (2) Authority is revoked in the middle of an emission.
 	{
-		const source = new FakeContentSource();
-		source.addRow("row-a", 80, 24);
-		const harness = createHarness({ source, nativeIo: true });
+		const { source, harness } = createNativeIoCase(INPUT_MODES);
 		try {
 			await openNativeHello(harness);
 			await subscribeNative(harness);
@@ -4779,9 +4783,7 @@ test("a copy is fenced before every part, and a retired surface emits nothing at
 	}
 	// (3) A surface whose release the source could not confirm still emits nothing.
 	{
-		const source = new FakeContentSource();
-		source.addRow("row-a", 80, 24);
-		const harness = createHarness({ source, nativeIo: true });
+		const { source, harness } = createNativeIoCase(INPUT_MODES);
 		try {
 			await openNativeHello(harness);
 			await subscribeNative(harness);
@@ -4803,9 +4805,7 @@ test("a copy is fenced before every part, and a retired surface emits nothing at
 });
 
 test("native copies share the one bounded writer and fail closed rather than drop silently", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(harness);
 		await subscribeNative(harness);
@@ -4835,9 +4835,9 @@ test("native copies share the one bounded writer and fail closed rather than dro
 });
 
 test("a copy never interleaves with a viewport transfer and the viewport still completes", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true, bounds: { maxChunkPayloadBytes: 512 } });
+	const { source, harness } = createNativeIoCase(INPUT_MODES, {}, {
+		bounds: { maxChunkPayloadBytes: 512 },
+	});
 	try {
 		await openNativeHello(harness);
 		await subscribeNative(harness);
@@ -4871,9 +4871,7 @@ test("a copy never interleaves with a viewport transfer and the viewport still c
 });
 
 test("a copy frame from a viewer is a frame this side never receives", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	try {
 		await openNativeHello(harness);
 		await subscribeNative(harness);
@@ -4948,9 +4946,7 @@ test("a completed input ordinal cannot reach the child twice because a refusal f
 });
 
 test("a modes-only abandonment cannot unlock the completed ordinal fence", async () => {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	const harness = createHarness({ source, nativeIo: true });
+	const { source, harness } = createNativeIoCase(INPUT_MODES);
 	const modesWithoutPaste: TerminalInputModes = Object.freeze({ ...INPUT_MODES, bracketedPaste: false });
 	try {
 		await openNativeHello(harness);
@@ -5118,7 +5114,7 @@ test("a resize whose watch replacement cannot be retired ends the subscription a
  * caller models a source without one by removing `watchInputReadiness` before
  * subscribing.
  */
-async function openRedrawCase(
+function openRedrawCase(
 	modes: TerminalInputModes = INPUT_MODES,
 	bounds: Partial<SessionContentBounds> = {},
 	authorizePeer?: (peerKey: PeerKey) => boolean,
@@ -5127,18 +5123,10 @@ async function openRedrawCase(
 	readonly harness: Harness;
 	readonly published: NativeIoSource;
 }> {
-	const source = new FakeContentSource();
-	source.addRow("row-a", 80, 24);
-	source.inputModes = modes;
-	const harness = createHarness({
-		source,
-		nativeIo: true,
+	return openInputCase(modes, {}, {
 		bounds,
 		...(authorizePeer === undefined ? {} : { authorizePeer }),
 	});
-	await openNativeHello(harness);
-	const published = await subscribeNative(harness, { cols: 80, rows: 24 });
-	return { source, harness, published };
 }
 
 /** Every byte bundle this endpoint handed to the child, as text, in order. */

@@ -345,17 +345,57 @@ interface ViewportFocus {
   anchor: number;
 }
 
-/** Scrollable body lines plus the plain-text keyboard hint kept outside them. */
-interface PopupContent {
-  lines: string[];
-  /** The item that drew each body line (aligned with `lines`; absent means none). */
-  owners?: ReadonlyArray<PopupItemRef | undefined>;
+/** Consecutive lines one item drew (raw line coordinates, end exclusive). */
+interface PopupItemRange {
+  start: number;
+  end: number;
+  ref: PopupItemRef;
+}
+
+/** Plain-text keyboard hint kept outside the scrollable body. */
+interface PopupHint {
   hint?: string;
   /** Shorter hint for tight budgets: the keys needed to reach hidden content. */
   compactHint?: string;
-  /** The native editor box row each body line shows (aligned with `lines`). */
-  editorRows?: ReadonlyArray<number | undefined>;
+}
+
+/** One mode renderer's output, before content wrapping, scrolling, and framing. */
+interface RenderedPopup extends PopupHint {
+  lines: string[];
+  items?: readonly PopupItemRange[];
+  /** The native editor box and the raw line its first row was drawn on. */
+  editor?: { start: number; box: PopupEditorBox };
+}
+
+/**
+ * One content row with everything it shows. Wrapping, scrolling, and framing
+ * move whole rows, so text, item, and editor row cannot drift apart.
+ */
+interface PopupRow {
+  text: string;
+  /** The item that drew this row; absent for body text, headings, and the hint. */
+  owner?: PopupItemRef;
+  /** The native editor box row shown here. */
+  editorRow?: number;
+}
+
+/** Scrollable body rows, wrapped to the content width. */
+interface PopupContent extends PopupHint {
+  rows: readonly PopupRow[];
   editorBox?: PopupEditorBox;
+}
+
+/** One finished frame row: the composited line and what a pointer finds on it. */
+interface FramedPopupRow {
+  line: string;
+  item?: PopupFrameRow;
+  editorRow?: number;
+}
+
+interface FramedPopup {
+  rows: readonly FramedPopupRow[];
+  /** Column of the content inside the frame (its left side padding). */
+  contentLeft: number;
 }
 
 const TYPE_ROW = Symbol("type-answer");
@@ -395,13 +435,6 @@ export function createQuestionListComponent(options: QuestionListComponentOption
   let handlingNativeFieldInput = false;
   let closed = false;
   let cachedContent: { width: number; content: PopupContent } | undefined;
-  // Item ranges recorded by the active list/answer/notice renderer, in its
-  // raw line coordinates, before content wrapping, scrolling, and framing
-  // remap them.
-  let renderedItemRanges: Array<{ start: number; end: number; ref: PopupItemRef }> = [];
-  // The native editor box recorded by the answer renderer, in raw line
-  // coordinates, remapped like the item ranges.
-  let renderedEditorBox: (PopupEditorBox & { start: number }) | undefined;
   // Mouse gesture state: the frame last returned to the compositor, the item a
   // left press resolved in it, the same press once released (consumed by the
   // native click that immediately follows a stationary release), and the
@@ -1167,57 +1200,61 @@ export function createQuestionListComponent(options: QuestionListComponentOption
       // a stale input or settle callback already closed this component (its
       // close cleared the cache, so the check must not depend on !closed).
       close();
-      return { lines: [theme.fg("dim", "Session changed; question list closed.")] };
+      return { rows: plainRows([theme.fg("dim", "Session changed; question list closed.")]) };
     }
-    if (closed) return { lines: [] }; // A closed component never renders live controller state.
+    if (closed) return { rows: [] }; // A closed component never renders live controller state.
     if (cachedContent?.width === width) return cachedContent.content;
-    renderedItemRanges = [];
-    renderedEditorBox = undefined;
     const raw = mode === "list"
       ? renderList(width)
       : mode === "answer"
         ? renderAnswer(width)
         : renderNotice(width);
-    const rawOwners: Array<PopupItemRef | undefined> = raw.lines.map(() => undefined);
-    for (const range of renderedItemRanges) {
-      for (let line = range.start; line < range.end && line < rawOwners.length; line += 1) rawOwners[line] = range.ref;
+    const rawRows = plainRows(raw.lines);
+    for (const { start, end, ref } of raw.items ?? []) {
+      for (const row of rawRows.slice(start, end)) row.owner = ref;
     }
-    renderedItemRanges = [];
-    // Assigned by the answer renderer called above (TypeScript cannot see it).
-    const editorBox = renderedEditorBox as (PopupEditorBox & { start: number }) | undefined;
-    renderedEditorBox = undefined;
+    if (raw.editor) {
+      const { start, box } = raw.editor;
+      rawRows.slice(start, start + box.height).forEach((row, boxRow) => {
+        row.editorRow = boxRow;
+      });
+    }
     const lineCounts: number[] = [];
-    const owners: Array<PopupItemRef | undefined> = [];
-    const editorRows: Array<number | undefined> = [];
-    const lines = raw.lines.flatMap((line, index) => {
-      const fitted = visibleWidth(line) <= width ? [line] : wrapNoticeLine(line, width);
+    const rows = rawRows.flatMap((row) => {
+      const fitted = fitRow(row, width);
       lineCounts.push(fitted.length);
-      // An editor row that had to be re-wrapped no longer sits at the box's
-      // own columns, so it carries no editor row at all.
-      const boxRow = editorBox !== undefined && fitted.length === 1
-        && index >= editorBox.start && index < editorBox.start + editorBox.height
-        ? index - editorBox.start
-        : undefined;
-      for (let count = 0; count < fitted.length; count += 1) {
-        owners.push(rawOwners[index]);
-        editorRows.push(boxRow);
-      }
       return fitted;
     });
     if (lineCounts.some((count) => count !== 1)) viewportFocus = remapViewportFocus(viewportFocus, lineCounts);
     const content: PopupContent = {
-      lines,
-      owners,
+      rows,
       hint: raw.hint,
       compactHint: raw.compactHint,
-      ...(editorBox === undefined ? {} : {
-        editorRows,
-        editorBox: { indent: editorBox.indent, width: editorBox.width, height: editorBox.height, record: editorBox.record },
-      }),
+      editorBox: raw.editor?.box,
     };
     cachedContent = { width, content };
     return content;
   };
+
+  /** Rows that belong to no item and no editor box. */
+  function plainRows(lines: readonly string[]): PopupRow[] {
+    return lines.map((text) => ({ text }));
+  }
+
+  /**
+   * Wrap one row to `width`; every part keeps the row's item. An editor row that
+   * had to be re-wrapped no longer sits at the box's own columns, so its parts
+   * carry no editor row at all.
+   */
+  function fitRow(row: PopupRow, width: number): PopupRow[] {
+    if (visibleWidth(row.text) <= width) return [row];
+    const parts = wrapNoticeLine(row.text, width);
+    return parts.map((text) => ({
+      text,
+      owner: row.owner,
+      editorRow: parts.length === 1 ? row.editorRow : undefined,
+    }));
+  }
 
   function remapViewportFocus(
     focus: ViewportFocus | undefined,
@@ -1260,104 +1297,54 @@ export function createQuestionListComponent(options: QuestionListComponentOption
    * rules: below three rows the decorative rules give way to content.
    */
   function framePopup(
-    content: readonly string[],
+    content: readonly PopupRow[],
     width: number,
     maxHeight?: number,
     padded = true,
     ruled = true,
-    owners: ReadonlyArray<PopupItemRef | undefined> = [],
-    editorRowsIn: ReadonlyArray<number | undefined> = [],
-  ): {
-    lines: string[];
-    rows: Array<PopupFrameRow | undefined>;
-    editorRows: Array<number | undefined>;
-    contentLeft: number;
-  } {
+  ): FramedPopup {
     const boundedWidth = Math.max(1, Math.floor(width));
     const padding = boundedWidth >= 3 ? POPUP_HORIZONTAL_PADDING : 0;
     const innerWidth = popupContentWidth(boundedWidth);
-    const framedContent = content.flatMap((line, index) => {
-      const fitted = visibleWidth(line) <= innerWidth ? [line] : wrapNoticeLine(line, innerWidth);
-      return fitted.map((part) => ({
-        line: part,
-        owner: owners[index],
-        editorRow: fitted.length === 1 ? editorRowsIn[index] : undefined,
-      }));
-    });
+    const fitted = content.flatMap((row) => fitRow(row, innerWidth));
     const height = maxHeight === undefined ? undefined : Math.max(1, Math.floor(maxHeight));
     const verticalPadding = padded && (height === undefined || height >= 4) ? POPUP_VERTICAL_PADDING : 0;
     const contentLimit = height === undefined ? Number.POSITIVE_INFINITY : popupContentRows(height, padded, ruled);
-    const visible = framedContent.slice(0, contentLimit);
-    const rule = opaquePopupLine(theme.fg("borderMuted", "─".repeat(boundedWidth)));
-    const row = (line: string): string => {
-      const inner = line + " ".repeat(Math.max(0, innerWidth - visibleWidth(line)));
-      return opaquePopupLine(" ".repeat(padding) + inner + " ".repeat(padding));
-    };
-    const itemCells = (line: string, owner: PopupItemRef | undefined): PopupFrameRow | undefined => {
+    const rule: FramedPopupRow = { line: opaquePopupLine(theme.fg("borderMuted", "─".repeat(boundedWidth))) };
+    const itemCells = (text: string, owner: PopupItemRef | undefined): PopupFrameRow | undefined => {
       if (!owner) return undefined;
-      const drawn = Math.min(innerWidth, visibleWidth(stripAnsi(line).replace(/\s+$/u, "")));
+      const drawn = Math.min(innerWidth, visibleWidth(stripAnsi(text).replace(/\s+$/u, "")));
       return drawn > 0 ? { ref: owner, start: padding, end: padding + drawn } : undefined;
     };
-
-    if (!ruled) {
+    const frameRow = ({ text, owner, editorRow }: PopupRow): FramedPopupRow => {
+      const inner = text + " ".repeat(Math.max(0, innerWidth - visibleWidth(text)));
       return {
-        lines: visible.map(({ line }) => row(line)),
-        rows: visible.map(({ line, owner }) => itemCells(line, owner)),
-        editorRows: visible.map(({ editorRow }) => editorRow),
-        contentLeft: padding,
+        line: opaquePopupLine(" ".repeat(padding) + inner + " ".repeat(padding)),
+        item: itemCells(text, owner),
+        editorRow,
       };
-    }
-    if (height === 1) return { lines: [rule], rows: [undefined], editorRows: [undefined], contentLeft: padding };
-    if (height === 2) {
-      return { lines: [rule, rule], rows: [undefined, undefined], editorRows: [undefined, undefined], contentLeft: padding };
-    }
-    const output = [rule];
-    const rows: Array<PopupFrameRow | undefined> = [undefined];
-    const editorRows: Array<number | undefined> = [undefined];
-    if (verticalPadding > 0) {
-      output.push(row(""));
-      rows.push(undefined);
-      editorRows.push(undefined);
-    }
-    for (const { line, owner, editorRow } of visible) {
-      output.push(row(line));
-      rows.push(itemCells(line, owner));
-      editorRows.push(editorRow);
-    }
-    if (verticalPadding > 0) {
-      output.push(row(""));
-      rows.push(undefined);
-      editorRows.push(undefined);
-    }
-    output.push(rule);
-    rows.push(undefined);
-    editorRows.push(undefined);
-    return height === undefined
-      ? { lines: output, rows, editorRows, contentLeft: padding }
-      : {
-        lines: output.slice(0, height),
-        rows: rows.slice(0, height),
-        editorRows: editorRows.slice(0, height),
-        contentLeft: padding,
-      };
+    };
+    const visible = fitted.slice(0, contentLimit).map(frameRow);
+
+    if (!ruled) return { rows: visible, contentLeft: padding };
+    if (height === 1) return { rows: [rule], contentLeft: padding };
+    if (height === 2) return { rows: [rule, rule], contentLeft: padding };
+    const blank = verticalPadding > 0 ? [frameRow({ text: "" })] : [];
+    const rows = [rule, ...blank, ...visible, ...blank, rule];
+    return { rows: height === undefined ? rows : rows.slice(0, height), contentLeft: padding };
   }
 
   /** Record the frame just returned to the compositor as the only clickable geometry. */
   function publishFrame(
-    framed: {
-      lines: string[];
-      rows: Array<PopupFrameRow | undefined>;
-      editorRows: Array<number | undefined>;
-      contentLeft: number;
-    },
+    framed: FramedPopup,
     width: number,
     viewportRows: number | undefined,
     editorBox: PopupEditorBox | undefined,
   ): string[] {
     const editor: PopupEditorFrame | undefined = editorBox !== undefined
-      && framed.editorRows.some((row) => row !== undefined)
+      && framed.rows.some(({ editorRow }) => editorRow !== undefined)
       ? {
-        rows: framed.editorRows,
+        rows: framed.rows.map(({ editorRow }) => editorRow),
         left: framed.contentLeft + editorBox.indent,
         width: editorBox.width,
         height: editorBox.height,
@@ -1368,13 +1355,13 @@ export function createQuestionListComponent(options: QuestionListComponentOption
       ? undefined
       : {
           width: Math.max(1, Math.floor(width)),
-          height: framed.lines.length,
+          height: framed.rows.length,
           viewportRows,
           terminal: liveTerminalSize(),
-          rows: framed.rows,
+          rows: framed.rows.map(({ item }) => item),
           ...(editor === undefined ? {} : { editor }),
         };
-    return framed.lines;
+    return framed.rows.map(({ line }) => line);
   }
 
   /**
@@ -1450,12 +1437,11 @@ export function createQuestionListComponent(options: QuestionListComponentOption
     const height = options.getViewportRows ? viewportRows() : undefined;
     const contentWidth = popupContentWidth(width);
     const content = renderContent(contentWidth);
-    const owners = content.owners ?? [];
     if (height === undefined) {
       // Unbounded (no row budget): the complete content and hint, framed.
       const hint = content.hint === undefined ? [] : ["", ...wrapNoticeLine(theme.fg("dim", content.hint), contentWidth)];
       return publishFrame(
-        framePopup([...content.lines, ...hint], width, undefined, true, true, owners, content.editorRows ?? []),
+        framePopup([...content.rows, ...plainRows(hint)], width),
         width,
         undefined,
         content.editorBox,
@@ -1469,26 +1455,22 @@ export function createQuestionListComponent(options: QuestionListComponentOption
     const contentRows = popupContentRows(height, padded, ruled);
     const hint = fixedHintRows(content, contentWidth, contentRows);
     const bodyRows = Math.max(0, contentRows - hint.length);
-    const maximum = Math.max(0, content.lines.length - bodyRows);
+    const maximum = Math.max(0, content.rows.length - bodyRows);
     scrollOffset = Math.min(Math.max(0, scrollOffset), maximum);
     if (bodyRows > 0 && focusPending) {
-      scrollOffset = offsetForFocus(scrollOffset, bodyRows, content.lines.length, viewportFocus);
+      scrollOffset = offsetForFocus(scrollOffset, bodyRows, content.rows.length, viewportFocus);
       focusPending = false;
       // The reveal is only owed again when this record stops being the list's
       // selection (#615); an unrelated controller update keeps this offset.
       if (mode === "list") revealedListRecord = currentListRecord();
     }
     lastMaxScrollOffset = maximum;
-    const body = content.lines.slice(scrollOffset, scrollOffset + bodyRows);
-    // The same authoritative offset slices the drawn body and its item owners,
-    // so a scrolled row maps to exactly the item it shows; the fixed hint rows
-    // below the body own no item.
-    const bodyOwners = owners.slice(scrollOffset, scrollOffset + bodyRows);
-    // The editor box rows are sliced by the same offset (#714), so a scrolled or
-    // clipped box maps every written row to exactly the box row it shows.
-    const bodyEditorRows = (content.editorRows ?? []).slice(scrollOffset, scrollOffset + bodyRows);
+    // The one authoritative offset slices whole rows, so a scrolled or clipped
+    // row still maps to exactly the item or editor box row (#714) it shows; the
+    // fixed hint rows below the body own neither.
+    const body = content.rows.slice(scrollOffset, scrollOffset + bodyRows);
     return publishFrame(
-      framePopup([...body, ...hint], width, height, padded, ruled, bodyOwners, bodyEditorRows),
+      framePopup([...body, ...plainRows(hint)], width, height, padded, ruled),
       width,
       height,
       content.editorBox,
@@ -1561,7 +1543,7 @@ export function createQuestionListComponent(options: QuestionListComponentOption
     }
   }
 
-  function renderList(width: number): PopupContent {
+  function renderList(width: number): RenderedPopup {
     viewportFocus = undefined;
     const pending = pendingNow();
     const lines: string[] = [];
@@ -1570,6 +1552,7 @@ export function createQuestionListComponent(options: QuestionListComponentOption
       return { lines };
     }
     const selection = currentListSelection() ?? undefined;
+    const items: PopupItemRange[] = [];
     const hasNotice = pending.some(isNotice);
     const hasQuestion = pending.some((record) => !isNotice(record));
     const header = theme.bold(`Pending input (${pending.length})`)
@@ -1589,7 +1572,7 @@ export function createQuestionListComponent(options: QuestionListComponentOption
       for (const rest of first.slice(1)) {
         lines.push(" ".repeat(visibleWidth(prefix)) + rest);
       }
-      renderedItemRanges.push({ start: rowStart, end: lines.length, ref: { kind: "list", record } });
+      items.push({ start: rowStart, end: lines.length, ref: { kind: "list", record } });
       if (record.id === selection) {
         viewportFocus = { start: rowStart, end: rowStart, anchor: rowStart };
       }
@@ -1597,10 +1580,10 @@ export function createQuestionListComponent(options: QuestionListComponentOption
     const hint = hasNotice
       ? `arrows select · Enter ${hasQuestion ? "open question/notice" : "open notice"} · ${POPUP_SCROLL_HINT} · Esc defer and close`
       : `arrows select · Enter answer · ${POPUP_SCROLL_HINT} · Esc defer and close`;
-    return { lines, hint, compactHint: POPUP_SCROLL_HINT };
+    return { lines, items, hint, compactHint: POPUP_SCROLL_HINT };
   }
 
-  function renderAnswer(width: number): PopupContent {
+  function renderAnswer(width: number): RenderedPopup {
     viewportFocus = undefined;
     const record = selectedId ? controller.get(selectedId) : undefined;
     if (!record) {
@@ -1610,6 +1593,8 @@ export function createQuestionListComponent(options: QuestionListComponentOption
     }
     const rows = answerRows();
     const lines: string[] = [];
+    const items: PopupItemRange[] = [];
+    let editor: RenderedPopup["editor"];
     const question = renderMarkdown(record.question, width);
     lines.push(theme.bold(`${record.id}:`));
     if (!question.native) {
@@ -1632,7 +1617,7 @@ export function createQuestionListComponent(options: QuestionListComponentOption
         lines.push(`  ${box[0] ?? ""}`);
         for (const rest of box.slice(1)) lines.push(`  ${rest}`);
         if (box.length > 0) {
-          renderedEditorBox = { start: rowStart, indent: 2, width: editorWidth, height: box.length, record };
+          editor = { start: rowStart, box: { indent: 2, width: editorWidth, height: box.length, record } };
         }
         if (selected) {
           const cursorRow = rowStart + nativeFieldCursorBoxRow(options.nativeField, editorWidth, box.length);
@@ -1666,7 +1651,7 @@ export function createQuestionListComponent(options: QuestionListComponentOption
       for (const rest of wrapped.slice(1)) {
         lines.push(" ".repeat(visibleWidth(prefix)) + rest);
       }
-      renderedItemRanges.push({ start: rowStart, end: lines.length, ref: { kind: "answer", record, row: index } });
+      items.push({ start: rowStart, end: lines.length, ref: { kind: "answer", record, row: index } });
       if (selected) {
         viewportFocus = { start: rowStart, end: lines.length - 1, anchor: rowStart };
       }
@@ -1676,10 +1661,10 @@ export function createQuestionListComponent(options: QuestionListComponentOption
     const hint = editing
       ? "Enter submit · Esc back to options to scroll"
       : `arrows select · Enter confirm · ${POPUP_SCROLL_HINT} · Esc back`;
-    return { lines, hint, compactHint: editing ? "Enter submit · Esc back to options" : POPUP_SCROLL_HINT };
+    return { lines, items, editor, hint, compactHint: editing ? "Enter submit · Esc back to options" : POPUP_SCROLL_HINT };
   }
 
-  function renderNotice(width: number): PopupContent {
+  function renderNotice(width: number): RenderedPopup {
     viewportFocus = undefined;
     const record = selectedId ? controller.getPending(selectedId) : undefined;
     if (!record || !isNotice(record)) return { lines: [theme.fg("dim", "This notice is no longer pending.")] };
@@ -1702,16 +1687,18 @@ export function createQuestionListComponent(options: QuestionListComponentOption
       lines.push("", ...wrapNoticeLine(theme.bold("Relevant context"), width), ...contextLines);
     }
     lines.push("");
+    const items: PopupItemRange[] = [];
     noticeRows().forEach((row, index) => {
       const rowStart = lines.length;
       const selected = index === noticeActionIndex;
       const pressed = pressHighlight?.kind === "notice" && pressHighlight.record === record && pressHighlight.action === index;
       appendNoticeAction(lines, row === NOTICE_MORE_DETAILS ? "More details" : "Close", selected, width, pressed);
-      renderedItemRanges.push({ start: rowStart, end: lines.length, ref: { kind: "notice", record, action: index } });
+      items.push({ start: rowStart, end: lines.length, ref: { kind: "notice", record, action: index } });
       if (selected) viewportFocus = { start: rowStart, end: lines.length - 1, anchor: rowStart };
     });
     return {
       lines,
+      items,
       hint: `arrows select · Enter choose · ${POPUP_SCROLL_HINT} · Esc back`,
       compactHint: POPUP_SCROLL_HINT,
     };

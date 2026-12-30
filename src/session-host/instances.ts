@@ -12584,6 +12584,30 @@ export class InstanceManager {
 	}
 
 	/**
+	 * Listener cleanup after a spawned child could not be wired: retain an exit
+	 * fallback when no listener exists yet, then dispose the data listener
+	 * unconditionally; the exit and read-error listeners are disposed only once
+	 * a synchronous exit has confirmed the child is gone. Fail-closed; the caller
+	 * still owns logging and the stop or release decision.
+	 */
+	#cleanupFailedPtyListeners(record: ManagedInstance, pty: InstancePty): void {
+		if (!record.exitDisposable && !record.ptyExited) {
+			try {
+				record.exitDisposable = pty.onExit((event) => this.#onPtyExit(record, event));
+			} catch {
+				// Without an exit event, ownership remains held fail-closed.
+			}
+		}
+		if (record.ptyExited) {
+			this.#disposeExitListener(record);
+		}
+		this.#disposeDataListener(record);
+		if (record.ptyExited) {
+			this.#disposeReadErrorListener(record);
+		}
+	}
+
+	/**
 	 * Launch one native CLI row (issue 277 core slice): an ordinary interactive
 	 * provider child running in this row's explicitly selected workspace.
 	 *
@@ -12944,25 +12968,7 @@ export class InstanceManager {
 					record.error = publicInstanceError("ptySetup");
 					record.lifecycle = "error";
 					this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
-					if (!record.exitDisposable && !record.ptyExited) {
-						try {
-							record.exitDisposable = pty.onExit((event) => this.#onPtyExit(record, event));
-						} catch {
-							// Without an exit event, ownership remains held fail-closed.
-						}
-					}
-					if (record.ptyExited) {
-						this.#disposeExitListener(record);
-					}
-					try {
-						record.dataDisposable?.dispose();
-					} catch {
-						// Continue toward an owned stop even if listener cleanup fails.
-					}
-					record.dataDisposable = undefined;
-					if (record.ptyExited) {
-						this.#disposeReadErrorListener(record);
-					}
+					this.#cleanupFailedPtyListeners(record, pty);
 					this.#safeChanged(record.id);
 					if (record.ptyExited) {
 						this.#releaseRegistration(record);
@@ -13351,25 +13357,7 @@ export class InstanceManager {
 					record.error = publicInstanceError("ptySetup");
 					record.lifecycle = "error";
 					this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
-					if (!record.exitDisposable && !record.ptyExited) {
-						try {
-							record.exitDisposable = pty.onExit((event) => this.#onPtyExit(record, event));
-						} catch {
-							// Without an exit event, ownership remains held fail-closed.
-						}
-					}
-					if (record.ptyExited) {
-						this.#disposeExitListener(record);
-					}
-					try {
-						record.dataDisposable?.dispose();
-					} catch {
-						// Continue toward an owned stop even if listener cleanup fails.
-					}
-					record.dataDisposable = undefined;
-					if (record.ptyExited) {
-						this.#disposeReadErrorListener(record);
-					}
+					this.#cleanupFailedPtyListeners(record, pty);
 					this.#safeChanged(record.id);
 					if (record.ptyExited) {
 						this.#releaseRegistration(record);

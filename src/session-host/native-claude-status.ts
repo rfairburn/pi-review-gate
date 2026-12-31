@@ -707,11 +707,7 @@ export class NativeClaudeStatusReducer {
    * closed, so that request stays pending until its own close edge lands.
    */
   noteRootWorkBeyondClaims(supersededByPromptDuringCompaction = false): NativeClaudeForegroundObservation {
-    this.#busy = null;
-    this.#activity = [];
-    this.#blockingQuestion = null;
-    this.#waitingQuestionKey = null;
-    this.#foregroundOrigin = null;
+    this.#resetForeground();
     this.#freshStartPending = false;
     this.#startupVouched = false;
     // The prompt this reducer last observed is no longer the conversation's
@@ -1343,11 +1339,7 @@ export class NativeClaudeStatusReducer {
     this.#pendingInterrupt = null;
     this.#clearTurnToolState();
     if (!observedRunning) {
-      this.#busy = null;
-      this.#activity = [];
-      this.#blockingQuestion = null;
-      this.#waitingQuestionKey = null;
-      this.#foregroundOrigin = null;
+      this.#resetForeground();
     }
     return { outcome: "applied", reason: "turn-end-candidate", snapshot: this.snapshot() };
   }
@@ -1428,11 +1420,7 @@ export class NativeClaudeStatusReducer {
     if (scope === "subagent") return { outcome: "ignored", reason: "subagent-scope" };
     this.#pendingInterrupt = null;
     this.#clearTurnToolState();
-    this.#busy = null;
-    this.#activity = [];
-    this.#blockingQuestion = null;
-    this.#waitingQuestionKey = null;
-    this.#foregroundOrigin = null;
+    this.#resetForeground();
     return { outcome: "applied", reason: "turn-failed", snapshot: this.snapshot() };
   }
 
@@ -1709,15 +1697,20 @@ export class NativeClaudeStatusReducer {
    * running, so a stale `Ready`, `Working`, or tool TYPE must not survive it.
    */
   #withdrawForeground(): void {
-    this.#busy = null;
-    this.#activity = [];
     // The unreadable payload could itself be the standing request's own close, so
     // a stopped-on-input claim is withdrawn with the rest of the foreground rather
     // than left standing on evidence this payload may already have contradicted.
+    this.#resetForeground();
+    this.#clearTurnToolState();
+  }
+
+  /** Return the root foreground to unknown; the turn's tool ledger is separate. */
+  #resetForeground(): void {
+    this.#busy = null;
+    this.#activity = [];
     this.#blockingQuestion = null;
     this.#waitingQuestionKey = null;
     this.#foregroundOrigin = null;
-    this.#clearTurnToolState();
   }
 
   #clearTurnToolState(): void {
@@ -1768,11 +1761,7 @@ export class NativeClaudeStatusReducer {
   #clearObservations(): void {
     this.#rootPrompt = null;
     this.#pendingInterrupt = null;
-    this.#busy = null;
-    this.#activity = [];
-    this.#blockingQuestion = null;
-    this.#waitingQuestionKey = null;
-    this.#foregroundOrigin = null;
+    this.#resetForeground();
     this.#freshStartPending = false;
     this.#startupVouched = false;
     this.#resumeHeld = false;

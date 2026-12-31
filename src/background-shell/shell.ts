@@ -5,7 +5,9 @@
  */
 import { accessSync, constants } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { win32 } from "node:path";
+import { delimiter, join, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
+import { piAgentDir } from "../config-path";
 import {
   POWERSHELL_ARGS,
   backgroundCommandVariableName,
@@ -509,6 +511,26 @@ function selectWindowsPowerShell51(whereMatch: string | null, deps: WindowsPower
   throw noWindowsPowerShellError();
 }
 
+/**
+ * The environment Pi gives its foreground `bash` and `powershell` commands
+ * (`getShellEnv` in Pi's dist/utils/shell.js, which Pi does not export): the
+ * agent `bin` directory, where Pi installs `rg` and `fd`, goes first on PATH
+ * unless PATH already lists it. On Windows the variable is usually `Path`, so
+ * the existing spelling is kept.
+ */
+function piShellEnv(): NodeJS.ProcessEnv {
+  const agentDir = piAgentDir(process.env);
+  // Pi also accepts a file URL in PI_CODING_AGENT_DIR.
+  const binDir = join(/^file:\/\//.test(agentDir) ? fileURLToPath(agentDir) : agentDir, "bin");
+  const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+  const currentPath = process.env[pathKey] ?? "";
+  const listed = currentPath.split(delimiter).includes(binDir);
+  return {
+    ...process.env,
+    [pathKey]: listed ? currentPath : [binDir, currentPath].filter(Boolean).join(delimiter),
+  };
+}
+
 /** A started background job plus, on Windows, the per-job ownership identity
  *  (job-object record/stop paths) that keeps descendants accounted for and
  *  cleanable after the shell root exits. */
@@ -545,8 +567,11 @@ export interface SpawnedBackgroundJob {
  * before the command runs, so no user text is ever embedded in launcher
  * script text. Pipes, cwd, and window hiding are the ordinary ones.
  *
- * macOS/Linux: unchanged — the Bash watchdog wrapper through /bin/bash in its
- * own detached process group.
+ * macOS/Linux: the Bash watchdog wrapper through /bin/bash in its own detached
+ * process group.
+ *
+ * Every route gets piShellEnv, so a command finds the same executables as in
+ * Pi's foreground shell.
  */
 export function spawnBackgroundJob(
   command: string,
@@ -572,7 +597,7 @@ export function spawnBackgroundJob(
           {
             stdio: ["pipe", "pipe", "pipe"],
             windowsHide: true,
-            env: { ...process.env, [commandVariable]: msixWorkloadScript(command) },
+            env: { ...piShellEnv(), [commandVariable]: msixWorkloadScript(command) },
           },
         ),
         ownership,
@@ -590,7 +615,7 @@ export function spawnBackgroundJob(
           // The same data transport as the Store route, carrying exactly the
           // shared command/status text: the wrapper reads it, removes it from
           // its environment, and parses it only after ownership is proven.
-          env: { ...process.env, [commandVariable]: commandStatusLines(command).join("\n") },
+          env: { ...piShellEnv(), [commandVariable]: commandStatusLines(command).join("\n") },
         },
       ),
       ownership,
@@ -601,6 +626,7 @@ export function spawnBackgroundJob(
     proc: spawn(wrapWithParentWatchdog(command, parentPid, pollSeconds), {
       shell: "/bin/bash",
       detached: true,
+      env: piShellEnv(),
       stdio: ["pipe", "pipe", "pipe"],
     }),
   };

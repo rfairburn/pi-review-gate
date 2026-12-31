@@ -359,6 +359,12 @@
       "triage": "c",
       "reason": "POSIX signal semantics; those cases skip on win32."
     },
+    "tests/background-shell-pi-path.test.ts": {
+      "triage": "a",
+      "reason": "Compares which real executable ShellStart and the installed Pi's bash and PowerShell tools run, for a tool with a system and a Pi copy and for one only Pi provides. The Windows PowerShell 5.1 job case is Windows-only.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full", "env": { "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1" } }],
+      "nativeCases": ["a Windows PowerShell 5.1 job finds Pi's tools"]
+    },
     "tests/background-shell-windows.test.ts": {
       "triage": "a",
       "reason": "Real PowerShell processes through production ShellStart/spawnBackgroundJob; Windows-only (skips elsewhere); Job Object, watchdog, stop file.",

@@ -177,10 +177,8 @@ public class RosterClientEndpoint(
     private val consumedConfirmations: MutableSet<RosterUiProof> =
         Collections.newSetFromMap(IdentityHashMap())
 
-    /** Live deadline registrations, keyed by their full token including the arm generation. */
-    private val deadlines = LinkedHashMap<RosterDeadlineToken, Long>()
-    /** Never reset when a registration is cancelled, completes, or is superseded. */
-    private var nextDeadlineArm = 0L
+    /** Deadline registrations and their endpoint-lifetime arm high-water mark. */
+    private val deadlineRegistry = RosterDeadlineRegistry()
     private val outstandingSends = LinkedHashMap<Long, OutstandingSend>()
     private var nextMessageId = 1L
 
@@ -271,7 +269,7 @@ public class RosterClientEndpoint(
      */
     @Synchronized
     public fun onDeadline(token: RosterDeadlineToken): RosterClientStep {
-        if (deadlines.remove(token) == null) return RosterClientStep.unchanged(snapshot())
+        if (!deadlineRegistry.consume(token)) return RosterClientStep.unchanged(snapshot())
         when (token.kind) {
             RosterDeadlineKind.HANDSHAKE -> if (phase == RosterClientPhase.AWAITING_ACK) {
                 phase = RosterClientPhase.FAILED
@@ -335,7 +333,7 @@ public class RosterClientEndpoint(
 
     /** Deadlines this endpoint still expects, for a coordinator that lost its timers. */
     @Synchronized
-    public fun pendingDeadlines(): List<RosterDeadlineToken> = deadlines.keys.toList()
+    public fun pendingDeadlines(): List<RosterDeadlineToken> = deadlineRegistry.pending()
 
     /**
      * Report what happened to one emitted write. This is the only honest source of
@@ -2825,14 +2823,13 @@ public class RosterClientEndpoint(
     private fun armDeadline(kind: RosterDeadlineKind, id: String, timeoutMs: Long) {
         // One endpoint-lifetime counter: an identity is never reused, so cancelling a
         // registration cannot make a late callback for it look current.
-        nextDeadlineArm += 1L
-        val arm = nextDeadlineArm
+        val arm = deadlineRegistry.reserveArm()
         // Any earlier registration for this same deadline is superseded now, so a
         // callback already in flight for it is recognizable as stale.
-        dropDeadlineTokens(kind, id)
+        clearDeadline(kind, id)
         val token = RosterDeadlineToken(kind, id, arm)
         val dueAt = clock() + timeoutMs
-        deadlines[token] = dueAt
+        deadlineRegistry.register(token, dueAt)
         effects += RosterClientEffect.ArmDeadline(token, dueAt)
     }
 
@@ -2847,24 +2844,17 @@ public class RosterClientEndpoint(
     }
 
     private fun clearDeadline(kind: RosterDeadlineKind, id: String) {
-        dropDeadlineTokens(kind, id)
-    }
-
-    private fun dropDeadlineTokens(kind: RosterDeadlineKind, id: String): Boolean {
-        val stale = deadlines.keys.filter { it.kind == kind && it.id == id }
-        for (token in stale) {
-            deadlines.remove(token)
-            effects += RosterClientEffect.CancelDeadline(token)
-        }
-        return stale.isNotEmpty()
+        clearDeadlines { it.kind == kind && it.id == id }
     }
 
     private fun clearTransferDeadlines() {
-        val stale = deadlines.keys.filter {
+        clearDeadlines {
             it.kind == RosterDeadlineKind.SNAPSHOT_START || it.kind == RosterDeadlineKind.TRANSFER_IDLE
         }
-        for (token in stale) {
-            deadlines.remove(token)
+    }
+
+    private fun clearDeadlines(matches: (RosterDeadlineToken) -> Boolean) {
+        for (token in deadlineRegistry.removeWhere(matches)) {
             effects += RosterClientEffect.CancelDeadline(token)
         }
     }

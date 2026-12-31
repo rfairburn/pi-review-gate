@@ -1,5 +1,3 @@
-- Move Saved row text, fixed details, query-line projection, key-hint formatting,
-  bounded chrome/layout, Host-row geometry, and shared visible-top calculation
-  into stateless view helpers while the controller retains native Input calls,
-  scrolling/state, and authority. Shared bounded-field wrapping remains in pane
-  support; visible behavior and timing are unchanged.
+- Separate Saved conversation layout and rendering from the sidebar controller.
+  Rendering and remote window retention now share the same scroll calculation.
+  The controller still owns input, selection, and which displayed rows can be opened.

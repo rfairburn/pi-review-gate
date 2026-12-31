@@ -348,15 +348,16 @@ import { formatHostResourceRows, wrapHostResourceRow } from "./host-resources-vi
 import {
   SAVED_CAPTION_MAX_CODEPOINTS,
   SAVED_WORKSPACE_MAX_CODEPOINTS,
+  appendSavedPaneTail,
   formatSavedKeyHint,
   projectSavedQueryLine,
-  savedDetails,
   savedHostRow,
+  savedListLine,
   savedNoticeLines,
   savedPaneLayout,
   savedQueryRow,
-  savedRowText,
   savedVisibleTop,
+  type SavedViewPaint,
 } from "./sidebar-saved-view";
 import { countCodePoints, sanitizeBounded, sanitizeCellText } from "./sidebar-text";
 
@@ -19532,8 +19533,9 @@ export class SidebarController {
     if (layout === undefined) {
       return this.renderTooSmall(cols, rows);
     }
-    const { header, listRows, footerLines, noticeLines, issueLines } = layout;
+    const { header, listRows } = layout;
     this.savedLastListRows = listRows;
+    const paint: SavedViewPaint = (role) => this.paint(role);
 
     const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
     let hostRow: number | undefined;
@@ -19579,19 +19581,22 @@ export class SidebarController {
     if (remote !== undefined && chosenHost.kind === "remote") {
       // `chosenHost` is the captured choice above, so `remote !== undefined`
       // already implies the `kind` test; it only re-narrows the captured value.
-      y = this.renderRemoteSavedRows(remote, chosenHost.hostId, remoteOption, lines, listRows, cols, rows, previousCandidate);
+      y = this.renderRemoteSavedRows(
+        remote, chosenHost.hostId, remoteOption, lines, listRows, cols, rows,
+        previousCandidate, paint,
+      );
     } else if (this.pendingSavedList !== undefined) {
-      lines.push(wrapRow(" Loading saved conversations... ", cols));
+      lines.push(savedListLine({ kind: "loading" }, cols, paint));
       y += 1;
     } else if (this.savedRows.length === 0) {
       // A failed listing never establishes an empty catalog; only a
       // successful issue-free empty one says "No saved conversations".
       if (this.savedError === undefined) {
-        lines.push(wrapRow(
-          this.savedQuery.trim().length > 0 ? " No matching saved conversations "
-            : this.savedIssueCount > 0 ? " No conversations could be listed " : " No saved conversations ",
-          cols,
-        ));
+        lines.push(savedListLine({
+          kind: "empty",
+          query: this.savedQuery,
+          issueCount: this.savedIssueCount,
+        }, cols, paint));
         y += 1;
       }
     } else {
@@ -19601,7 +19606,9 @@ export class SidebarController {
       while (index < this.savedRows.length && y < listRows) {
         const row = this.savedRows[index];
         displayed.push({ paneRow: lines.length, index, entry: row });
-        lines.push(this.renderSavedRow(row, index === this.savedSelectedIndex, cols));
+        lines.push(savedListLine({
+          kind: "row", row, selected: index === this.savedSelectedIndex,
+        }, cols, paint));
         y += 1;
         index += 1;
       }
@@ -19609,9 +19616,7 @@ export class SidebarController {
       // can target only a row the user actually saw; undrawn/hidden rows stay refused.
       this.displayedSavedRows = { cols, rows, entries: displayed };
     }
-    // Pad the list window so the details area sits at a fixed position (just
-    // above the footer), not floating up when there are few rows.
-    lines.push(...blankLines(Math.max(0, listRows - y)));
+    // The view pads the list window before assembling the fixed details area.
     // Fixed details area for the highlighted row, updated in the same frame as
     // the list highlight. Empty (never a fabricated workspace) while loading,
     // empty, or failed; late listings are fenced by the pending request.
@@ -19624,13 +19629,7 @@ export class SidebarController {
       : this.pendingSavedList === undefined && this.savedRows.length > 0
         ? this.savedRows[this.savedSelectedIndex]
         : undefined;
-    for (const detailLine of savedDetails(selectedRow, cols)) {
-      lines.push(wrapRow(detailLine, cols));
-    }
-    for (const noticeLine of noticeLines) lines.push(wrapRow(noticeLine, cols));
-    for (const issueLine of issueLines) lines.push(wrapRow(issueLine, cols));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
-    for (const footerLine of footerLines) lines.push(wrapRow(footerLine, cols, this.paint("hint")));
+    appendSavedPaneTail(lines, layout, cols, rows, y, selectedRow, paint);
     return {
       lines,
       // While the Host line owns focus the hardware cursor belongs to it.
@@ -19660,31 +19659,30 @@ export class SidebarController {
     cols: number,
     rows: number,
     previousCandidate: SavedPickerCandidate | undefined,
+    paint: SavedViewPaint,
   ): number {
     const result = remote.result;
     const catalog = remote.catalog;
     if (result === undefined || catalog === undefined) {
       const unusable = this.remoteSavedUnusableText(option);
       if (remote.resultRead !== undefined) {
-        lines.push(wrapRow(" Loading saved conversations... ", cols));
+        lines.push(savedListLine({ kind: "loading" }, cols, paint));
         return 1;
       }
       if (unusable !== undefined) {
-        lines.push(wrapRow(` ${unusable} `, cols));
+        lines.push(savedListLine({ kind: "remote-unavailable", message: unusable }, cols, paint));
         return 1;
       }
       if (this.savedError === undefined && this.remoteSavedNotice === undefined) {
-        lines.push(wrapRow(" Not loaded; edit the query or choose the host again ", cols));
+        lines.push(savedListLine({ kind: "not-loaded" }, cols, paint));
         return 1;
       }
       return 0;
     }
     if (result.total === 0) {
-      lines.push(wrapRow(
-        this.savedQuery.trim().length > 0 ? " No matching saved conversations "
-          : result.issueCount > 0 ? " No conversations could be listed " : " No saved conversations ",
-        cols,
-      ));
+      lines.push(savedListLine({
+        kind: "empty", query: this.savedQuery, issueCount: result.issueCount,
+      }, cols, paint));
       return 1;
     }
     if (this.savedSelectedIndex >= result.total) {
@@ -19700,8 +19698,9 @@ export class SidebarController {
       const cached = this.remoteSavedRowAt(index);
       if (cached === undefined) {
         // A placeholder is not a row: no hit target, no details, no authority.
-        lines.push(wrapRow(`${index === selected ? "> " : "  "}loading...`, cols,
-          index === selected ? this.paint("selected") : undefined));
+        lines.push(savedListLine({
+          kind: "placeholder", selected: index === selected,
+        }, cols, paint));
       } else {
         const identity: RemoteSavedRowIdentity = Object.freeze({
           hostId,
@@ -19712,7 +19711,9 @@ export class SidebarController {
         });
         displayed.push({ paneRow: lines.length, index, entry: cached.row, remote: identity });
         drawn.push(Object.freeze({ paneRow: lines.length, index, entryId: cached.entryId }));
-        lines.push(this.renderSavedRow(cached.row, index === selected, cols));
+        lines.push(savedListLine({
+          kind: "row", row: cached.row, selected: index === selected,
+        }, cols, paint));
       }
       y += 1;
     }
@@ -19796,11 +19797,6 @@ export class SidebarController {
     const top = savedVisibleTop(this.savedListTop, this.savedSelectedIndex, listRows, count);
     this.savedListTop = top;
     return top;
-  }
-
-  private renderSavedRow(row: SidebarSavedRow, selected: boolean, cols: number): string {
-    const text = savedRowText(row, selected, cols);
-    return wrapRow(text, cols, selected ? this.paint("selected") : undefined);
   }
 
   private renderConfirmPane(cols: number, rows: number): { lines: string[] } {

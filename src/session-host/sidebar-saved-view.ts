@@ -1,8 +1,9 @@
 /**
- * Stateless presentation for the Saved conversation pane's chrome, geometry,
- * rows, details, query lines, and key hints. The controller retains native
- * Input ownership, scrolling, controller state, and authority; this module
- * receives rendered native rows, key lists, and display values instead of
+ * Stateless presentation for the Saved conversation pane's list/body states,
+ * final frame assembly, chrome, geometry, rows, details, query lines, and key
+ * hints. The controller retains native Input ownership, scrolling, controller
+ * state, draw-derived identity, and authority; this module receives rendered
+ * native rows, key lists, display values, and a narrow paint seam instead of
  * calling into the controller.
  */
 import { CURSOR_MARKER, truncateToWidth, visibleWidth } from "pi-session-host-tui";
@@ -19,6 +20,18 @@ export const SAVED_WORKSPACE_MAX_CODEPOINTS = 4096;
 const SAVED_DETAILS_ROWS = 3;
 const SAVED_HEADER = " Saved conversations ";
 const SAVED_HOST_PREFIX = "Host: ";
+
+/** The narrow host styling seam used while the view draws a frame. */
+export type SavedViewPaint = (role: "selected" | "hint") => string;
+
+/** One controller-projected Saved list/body item. */
+type SavedListBodyItem =
+  | { readonly kind: "row"; readonly row: SidebarSavedRow; readonly selected: boolean }
+  | { readonly kind: "placeholder"; readonly selected: boolean }
+  | { readonly kind: "loading" }
+  | { readonly kind: "empty"; readonly query: string; readonly issueCount: number }
+  | { readonly kind: "remote-unavailable"; readonly message: string }
+  | { readonly kind: "not-loaded" };
 
 /** Project an already-rendered native query row without owning the Input. */
 export function projectSavedQueryLine(
@@ -78,6 +91,14 @@ function savedIssueLines(issueCount: number, cols: number): string[] | undefined
     : [];
 }
 
+interface SavedPaneLayout {
+  readonly header: string;
+  readonly listRows: number;
+  readonly footerLines: readonly string[];
+  readonly noticeLines: readonly string[];
+  readonly issueLines: readonly string[];
+}
+
 /** Return the complete Saved chrome and list budget, or undefined when it cannot fit. */
 export function savedPaneLayout(
   cols: number,
@@ -86,13 +107,7 @@ export function savedPaneLayout(
   footerLines: readonly string[] | undefined,
   noticeLines: readonly string[] | undefined,
   issueCount: number,
-): {
-  readonly header: string;
-  readonly listRows: number;
-  readonly footerLines: readonly string[];
-  readonly noticeLines: readonly string[];
-  readonly issueLines: readonly string[];
-} | undefined {
+): SavedPaneLayout | undefined {
   const issueLines = savedIssueLines(issueCount, cols);
   if (footerLines === undefined || noticeLines === undefined || issueLines === undefined
     || visibleWidth(SAVED_HEADER) > cols) return undefined;
@@ -151,7 +166,7 @@ export function savedVisibleTop(
  * rows. A missing recorded workspace renders as unavailable, never a
  * current-workspace guess. Display only; it never feeds admission.
  */
-export function savedDetails(row: SidebarSavedRow | undefined, cols: number): string[] {
+function savedDetails(row: SidebarSavedRow | undefined, cols: number): string[] {
   if (row === undefined) {
     return blankLines(SAVED_DETAILS_ROWS);
   }
@@ -168,8 +183,8 @@ export function savedDetails(row: SidebarSavedRow | undefined, cols: number): st
   return [...captionLines, ...workspaceLines];
 }
 
-/** Build one Saved row's text; the controller adds its selected paint lazily. */
-export function savedRowText(row: SidebarSavedRow, selected: boolean, cols: number): string {
+/** Build one Saved row's text; the view adds its selected paint lazily. */
+function savedRowText(row: SidebarSavedRow, selected: boolean, cols: number): string {
   const marker = selected ? "> " : "  ";
   const markerWidth = visibleWidth(marker);
   const caption = sanitizeBounded(row.caption, SAVED_CAPTION_MAX_CODEPOINTS);
@@ -193,4 +208,59 @@ export function savedRowText(row: SidebarSavedRow, selected: boolean, cols: numb
     text = `${marker}${visibleLabel}`;
   }
   return text;
+}
+
+/**
+ * Project one already-authorized Saved list/body item. The controller chooses
+ * the state and performs any visible-row iteration; this module owns the text,
+ * wrapping, and lazy selected paint without inspecting controller state.
+ */
+export function savedListLine(
+  item: SavedListBodyItem,
+  cols: number,
+  paint: SavedViewPaint,
+): string {
+  let text: string;
+  let selected = false;
+  if (item.kind === "row") {
+    text = savedRowText(item.row, item.selected, cols);
+    selected = item.selected;
+  } else if (item.kind === "placeholder") {
+    text = `${item.selected ? "> " : "  "}loading...`;
+    selected = item.selected;
+  } else if (item.kind === "loading") {
+    text = " Loading saved conversations... ";
+  } else if (item.kind === "empty") {
+    text = item.query.trim().length > 0
+      ? " No matching saved conversations "
+      : item.issueCount > 0 ? " No conversations could be listed " : " No saved conversations ";
+  } else if (item.kind === "remote-unavailable") {
+    text = ` ${item.message} `;
+  } else {
+    text = " Not loaded; edit the query or choose the host again ";
+  }
+  return wrapRow(text, cols, selected ? paint("selected") : undefined);
+}
+
+/** Append the fixed tail to the drawn prefix without changing its row positions. */
+export function appendSavedPaneTail(
+  lines: string[],
+  layout: SavedPaneLayout,
+  cols: number,
+  rows: number,
+  listRowsUsed: number,
+  selectedRow: SidebarSavedRow | undefined,
+  paint: SavedViewPaint,
+): void {
+  const { listRows, noticeLines, issueLines, footerLines } = layout;
+  lines.push(...blankLines(Math.max(0, listRows - listRowsUsed)));
+  for (const detailLine of savedDetails(selectedRow, cols)) {
+    lines.push(wrapRow(detailLine, cols));
+  }
+  for (const noticeLine of noticeLines) lines.push(wrapRow(noticeLine, cols));
+  for (const issueLine of issueLines) lines.push(wrapRow(issueLine, cols));
+  lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
+  for (const footerLine of footerLines) {
+    lines.push(wrapRow(footerLine, cols, paint("hint")));
+  }
 }

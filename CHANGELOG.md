@@ -15,6 +15,297 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.410]
+
+- End a shortened candidate review patch at its last complete character. A
+  size limit that kept three bytes of a four-byte character could leave a
+  stray `�` in the review text. Literal `�` characters are preserved.
+
+- Keep consecutive deny-picker bracketed pastes opaque without trapping later
+  input. The router now chooses each marker from the active paste state, so
+  mouse routing and a following Escape recover after two complete pastes.
+
+  Regression coverage also checks split markers and pasted Enter/Ctrl+S while
+  a second paste is active, with the query matched against the native Input.
+
+- Find Pi-installed tools such as `rg` and `fd` in `ShellStart` jobs.
+
+  A command moved from Pi's foreground shell to `ShellStart` could run a
+  different system copy or fail with `command not found`. Jobs now put Pi's
+  agent `bin` directory first on `PATH`, as Pi's own shell tools do, on Linux,
+  macOS and Windows. A `PATH` that already lists the directory keeps its order.
+
+- Pin the GitRead log filter test’s commit dates so its `since` cutoff stays
+  later than the fixture history regardless of when the test runs.
+
+- Write the executor adapter tests' fake Node scripts through one helper.
+
+  Test-only: 46 fixtures in `tests/executor-adapters.test.ts` now pass their
+  source lines to a file-local helper that adds the Node shebang, writes the
+  file, and makes it executable, instead of repeating those steps. Fixtures
+  written from complete source strings stay inline. The generated scripts, test
+  names, assertions, and deadlines are unchanged.
+
+- Share renderer types in the tool-protection admission tests while keeping
+  resolvers that always return a renderer distinct from those that can return
+  `undefined`. Test behavior and registrations are unchanged.
+
+- Move the Android client's connect gesture, local-network permission prompt, and
+  connect dispatch into one internal owner per window, so that flow can be
+  maintained apart from terminal and window code. Connect and permission behavior
+  is unchanged.
+
+- Extract application source input hashing and metadata validation into
+  `scripts/application-input.cjs` without changing launcher freshness behavior.
+
+- Move the text formatting for interactive browser tool results into its own
+  module. Browser tools return exactly the same text, including diagnostics,
+  fallbacks, and omission notes.
+
+- Move the browser result renderer's terminal line wrapping into its own module.
+  Browser cards keep the same grapheme handling, character widths, collapsed
+  limits, and styling order.
+
+- Move the fixed browser tool failure messages out of the web tool registration
+  file into their own module. Every browser tool still reports the same failure
+  text, recovery guidance, and redaction, chosen in the same order.
+
+- Share how review checkpoints read the repository root that Git reports.
+
+  Checkpoint discovery and the check for a missing repository now use one helper
+  to remove the final line ending and the existing containment check to compare
+  paths. Results, cancellation, and Git commands are unchanged.
+
+- Share one fresh-process launcher across the four checkpoint restart tests.
+
+  Test-only: in `tests/git-checkpoint.test.ts`, the restart tests start their
+  child Node processes through one file-local helper, and the two tests that
+  reload a record from its compact descriptor share one child script. Each test
+  still starts its own process and keeps its fixtures and assertions.
+
+- Reset Claude's root foreground status through one shared helper.
+
+  Turn failures, unobserved turn ends, unreadable payloads, unseen root work,
+  and full observation resets now clear the same five fields in one place.
+  Reported status is unchanged: a `Stop` during an observed running turn still
+  keeps the foreground, and tool state is cleared in the same order as before.
+
+- Move the Codex app-server RPC implementation into its own module so the
+  executor adapter and transport can be maintained independently without
+  changing protocol, lifecycle, or adapter behavior.
+
+- Share the held root-read fixture in the native Codex RPC status tests. Five
+  test bodies (eight cases) covering delayed, failed, archived, and withdrawn
+  root reads now arm one local helper that ignores the first root `thread/read`
+  and exposes its request id live. Test names, assertions, timing, and coverage
+  are unchanged.
+
+- Parse Pi and external selections for reviewers and the executor through one
+  private helper. Accepted values, defaults, and role-specific error messages
+  are unchanged.
+
+- Reassemble complete content transfers through one helper in three more
+  session content protocol tests.
+
+  Test-only: in `tests/session-host-network-session-content-protocol.test.ts`,
+  the paged viewport, multi-message PNG, and tall clipped placement tests now
+  use the existing `assembleContent` helper instead of repeating its loop. Tests
+  with custom bounds or refused transfers keep their own assemblers. The frames,
+  test names, and assertions are unchanged.
+
+- Share the one-shot hold fixture across three more native review coordinator
+  tests.
+
+  Test-only: in `tests/session-host-native-review-coordinator.test.ts`, the
+  cancelled-while-queued, cancelled baseline verification and cancelled
+  checkpoint comparison tests now use the existing `captureHold` helper instead
+  of three identical inline gates. Where each test arms, waits for and releases
+  its hold is unchanged, as are the test names, time limits and assertions.
+
+- Share one private helper across the four `tests/deferred-tools.test.ts` cases
+  where a resolved host's native `tool_search` schema cannot be acquired. Each
+  case keeps its title, host source, and expected error, still gets a fresh
+  fixture and manager, and still proves that no fallback descriptor is
+  registered and that the synthetic host is removed.
+
+- Keep bracketed-paste tracking in a private helper for each deny picker. Keyboard and mouse routing still share the same paste state.
+
+- Share one guarded console warning in scheduled dispatch (#796). The three
+  reports that already tolerated a failing console reporter now use the same
+  private helper, so a throwing reporter still cannot change a dispatch's
+  outcome. Messages, timing, and all other notices are unchanged.
+
+- Move expanded Subtasks terminal-line primitives into a sibling module while
+  preserving rendering behavior and isolating line construction and wrapping.
+
+  The renderer, operation decisions, theme contract, and existing public exports
+  remain unchanged.
+
+- Reduce the changelog fragment check for unbalanced inline backticks to a
+  yes-or-no predicate by dropping the stripped text that nothing used. Backtick
+  pairing, escape handling and diagnostics are unchanged.
+
+- Share the best-effort producer marker removal between the abandoned-generation
+  check and finished builds, and drop an unused local. Generation root checks,
+  owner identity decisions, retries and cleanup behavior are unchanged.
+
+- Share the group progress counts and the unfinished-task list between
+  completion summaries and other task notifications. Wording, line order,
+  top-off guidance, archived counts and delivery behavior are unchanged.
+
+- Share one reset for a session row's observed status across host shutdown,
+  child exit, reporter reconnect, and reporter disconnect. Each path still
+  clears its activity list and refresh state itself, in the same order, so
+  session status behavior is unchanged.
+
+- Share one private check for finished waves without an ownership lease between
+  wave inspection, operation inspection and continuation. Which waves can be
+  inspected or continued, and the messages shown, are unchanged.
+
+- Count the rows of a settings menu's parts in one shared place when fitting the
+  list to its pane and when locating the list for the pointer. The menu layout,
+  row positions, and rendering order are unchanged.
+
+- Move web page table indexing out of the main HTML extraction function and into
+  its own helper, next to the table parser it uses. Table numbering, block order
+  and offsets, size limits, and truncation notes are unchanged.
+
+- Map every assessed Network storage status to its unattempted repair outcome in
+  one exhaustive typed table, so a new status cannot silently fall through.
+
+  Repairable targets skipped after an earlier failure use the same mapping.
+  Repair reports and permission operations are unchanged.
+
+- Remove the unused fuzz score from the patch engine so its private helpers
+  return only the chunks and line positions they compute. Matching order,
+  whitespace and end-of-file handling, errors, and patch output are unchanged.
+
+- Extract the network sidebar's pending consent handles into a per-coordinator
+  `PeerConsents` module, preserving approval ordering, expiry, and snapshot
+  behavior while keeping transport and trust authority with the coordinator.
+
+- Keep the Network form's listen-address suggestion and its address, port, and
+  name checks in their own module, so these text rules can be read apart from the
+  sidebar. The suggested `*:8088`, the error messages, and the limits are
+  unchanged.
+
+- Decide in one place whether a native Claude or Codex launch uses the plain
+  default target: the built-in target id and command, with no configured args
+  or environment. Windows Claude attach routing, the Claude inbox check, and
+  the Codex callback check now share that rule instead of three copies. When
+  each check runs, and the reason reported when one declines, are unchanged.
+
+- Keep each tool-protection rule group's levels, heading, rules, and worked
+  examples together in one ordered table that builds both the policy profile and
+  the policy text sent to the auditor. The policy text, its revision, and what
+  each protection level blocks are unchanged.
+
+- Correct recovery documentation to match existing execution outcomes: bounded
+  failure snapshots, accepted-checkpoint recovery, explicit retained-work
+  salvage, and conditional conflict review bookkeeping. Manual fallback
+  procedures and authority boundaries remain unchanged; no runtime behavior
+  changed.
+
+- Seed the release publisher tests' draft releases through one helper.
+
+  Test-only: four draft fixtures in `tests/release-publish.test.ts` now share a
+  file-local helper that adds the tag and the asset-free draft, instead of
+  repeating the full release record. Each fixture still states its own body, and
+  the owned-draft helper keeps its role. The seeded values, test names, and
+  assertions are unchanged.
+
+- Share the release scripts' checks for the main ref, ref type, repository, and
+  commit SHA between the push and release-branch contexts. Rejection messages,
+  their order, and each context's own event and plan rules are unchanged.
+
+- Give each session host one place to schedule remote Saved requests, track
+  outstanding operations by destination, and handle results. Main still verifies
+  written frames and owns delete confirmations and resumed-row staging.
+
+- Separate retired background activity checks from the execution controller.
+  Cleanup still considers historical ownership, while activity reporting checks
+  current work independently and discards stale results.
+
+- Give reviews and reviewer questions one module for running reviewers,
+  publishing their artifacts together, and combining results. Reviewer selection
+  and evidence handling stay in the review coordinator.
+
+- Extract internal roster deadline bookkeeping without changing deadline identity,
+  cancellation order, pending order, or exactly-once settlement.
+
+- Decide which capabilities the roster bridge owner acknowledges in one private
+  helper, separate from accepting the hello. The hello handler keeps the
+  protocol, authorization, and session-state steps, and viewers receive the same
+  acknowledgement as before.
+
+- Separate Saved conversation layout and rendering from the sidebar controller.
+  Rendering and remote window retention now share the same scroll calculation.
+  The controller still owns input, selection, and which displayed rows can be opened.
+
+- Share the scheduled-turn host tests' config and scheduler setup.
+
+  Test-only: in `tests/scheduled-orchestrator-turn-host.test.ts`, the common
+  session fixture and the missing-`message_start` negative control now write
+  their config, select it through the environment, and reset the scheduler
+  through one file-local helper instead of repeating those steps. Each caller
+  still enables and stops its own scheduler, and the negative control keeps its
+  separate drive and teardown. Test names, assertions, session paths, and
+  deadlines are unchanged.
+
+- Share the scheduler fixture reset prologues without caching runtime state.
+
+  Test-only: `runtimeFixture`, `dispatchFixture`, and `overlapFixture` in
+  `tests/scheduled-runtime.test.ts` now use a private helper to reset the
+  scheduler runtime, clear `PI_REVIEW_GATE_SCHEDULER`, and return a fresh
+  switch state at each fixture's existing setup point. Test behavior and
+  environment handling are unchanged.
+
+- Build the option text for the subtask notification, operating mode, and bundle
+  retention pickers in one private helper, so the rows shown and the lookup of
+  the selected row can't drift apart. The `current` marker, the selected values,
+  and keeping the current value on cancel are unchanged.
+
+- Move the settings command's Escape ownership for its menus and host dialogs out
+  of the command file and into its own module. Focus checks, release timing, and
+  save and apply behavior are unchanged.
+
+- Move background-shell terminal-cell wrapping into a dedicated module while
+  preserving the existing result-view exports and rendering behavior.
+
+- Share the sidebar's confirmation frame layout. Peer remove and revoke, quit,
+  saved-conversation delete, and session stop dialogs now draw their header,
+  body, padding, and bottom hints through one private helper. Their text, fit
+  checks, and confirmation safeguards are unchanged.
+
+- Extract the staged web settings block into a module-private helper without
+  changing behavior.
+
+  This scoped settings-persistence refactor preserves the existing guard,
+  cloning, and raw-record handling while leaving Save, Escape, validation,
+  canonicalization, and writes unchanged.
+
+- Extract the tool-protection settings row construction into a private helper
+  rebuilt on every menu pass. Row keys, labels, values, order, selected-name
+  filtering, and counts remain unchanged.
+
+- Remove unused bridge fixture imports from the scheduled image and native editor tests. Test behavior and coverage are unchanged.
+
+- Keep the session content viewer's in-flight native copy in one record.
+
+  The header source and withheld state now start and end together. The protocol
+  assembler still checks the copy ID. Delivery, resets, and deadlines are unchanged.
+
+- Remove the unused environment override parameter from the two private Git
+  helpers for execution wave commits. Every Git command still takes a fresh copy
+  of the process environment with the no-optional-locks settings applied last,
+  and keeps the same working directory, timeout, and settlement handling.
+
+- Read NUL-delimited Git path lists in wave capture through one shared helper.
+
+  Path enumeration now passes its 15-second limit to the helper that overlay
+  discovery already used with a 30-second limit. Argument order, output limits,
+  cancellation, and waiting for the read-only Git process are unchanged.
+
 ## [0.1.0-dev.409]
 
 - Clarify which folders shutdown keeps when Git is still running and where to find the retained folder path after a stalled workspace capture.

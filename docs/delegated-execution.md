@@ -1795,6 +1795,12 @@ The first job in a session looks the shell up, and later jobs reuse it while tha
 file exists. A failed or timed-out lookup is not remembered. Start a new session
 to switch to a PowerShell installed after the first job.
 
+Jobs search `PATH` the way Pi's foreground shell tools do: the `bin` directory
+in Pi's agent directory, where Pi installs `rg` and `fd`, comes first unless
+`PATH` already lists it. On Windows this matches Pi's `powershell` tool. Pi's
+`bash` tool runs Git Bash there, which puts its own directories ahead of the
+rest of `PATH`, so a program bundled with Git can differ between the two.
+
 Windows jobs use a non-interactive, profile-free shell. Before running the
 command, a watchdog establishes ownership with a Windows Job Object and
 kill-on-close protection. It retains ownership even if the shell exits before

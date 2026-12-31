@@ -774,6 +774,14 @@ jobs:
         env:
           PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
         run: node --test --test-name-pattern="^forced PTY timeout:" dist-test/tests/pi-host-image-proof.test.js
+      - name: ShellStart and Pi foreground executable lookup (native Windows)
+        # Real executables, through ShellStart and the installed Pi's own bash
+        # and PowerShell tools. A missing runtime fails, never skips.
+        timeout-minutes: 5
+        env:
+          PI_REVIEW_GATE_INSTALLED_AGENT: ${{ runner.temp }}\pi-ui-runtime\node_modules\@earendil-works\pi-coding-agent
+          PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
+        run: node --test dist-test/tests/background-shell-pi-path.test.js
       - name: Saved search parity with the installed Pi (native Windows)
         # The saved-conversation search is compared with the pinned Pi's own
         # matcher over real saved files. A missing runtime fails, never skips.
@@ -3888,6 +3896,11 @@ jobs:
         run: |
           node --test dist-test/tests/tool-protection-override.test.js dist-test/tests/tool-protection-override-admission.test.js dist-test/tests/tool-protection-override-pi-host.test.js
           node --test --test-name-pattern="^#1129:" dist-test/tests/entrypoint-native-tools.test.js
+      - name: ShellStart and Pi foreground executable lookup (macOS)
+        timeout-minutes: 3
+        env:
+          PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
+        run: node --test dist-test/tests/background-shell-pi-path.test.js
       - name: Written New Session clone form on local and remote hosts
         timeout-minutes: 3
         run: node --test --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$" dist-test/tests/session-host-main.test.js

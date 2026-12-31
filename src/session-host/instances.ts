@@ -250,6 +250,13 @@ import {
 	type NativeMcpToolDescriptor,
 	type NativeMcpToolEndpoint,
 } from "./native-mcp-stdio";
+import {
+	NativeClaudeToolCallOwner,
+	NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS,
+	CLAUDE_MCP_MAX_HOOK_AGE_MS,
+	type NativeClaudeToolCallDispatch,
+	type NativeClaudeToolCallLaneView,
+} from "./native-claude-tool-calls";
 import { isNativeConversationId } from "./native-conversation";
 import { projectNativeProviderTitleLabel } from "./native-provider-title";
 import type {
@@ -3029,13 +3036,11 @@ interface OwnedNativeMcpLane {
 	 */
 	readonly conversationEndedAt: Map<string, number>;
 	/**
-	 * Every tool-use id a post-clear correlation of this lane ever recorded, consumed,
-	 * or invalidated, for the transport's whole lifetime: none is ever admitted again.
-	 * Bounded; reaching the bound revokes the lane rather than forgetting any.
+	 * The lane's spent-key and one-use correlation owner. Non-continuity lanes
+	 * retain ids permanently; continuity lanes retain the existing bounded
+	 * expiring map. Revocation stays with the manager.
 	 */
-	readonly spentToolUseIds: Set<string>;
-	/** The root `PreToolUse` being dispatched to the observer right now, if any. */
-	toolDispatch?: NativeMcpToolDispatch;
+	readonly toolCalls: NativeClaudeToolCallOwner;
 	/**
 	 * Present only between an accepted root `SessionEnd(reason=clear|resume)` of the
 	 * current scope and the exact successor `SessionStart` that opens the next, or
@@ -3070,19 +3075,12 @@ interface OwnedNativeMcpLaneScope {
 	 */
 	runScope?: NativeMcpLaneRunScope;
 	/**
-	 * Present only for a scope opened by a proved Claude `/clear` or `/resume`: every `tools/call`
-	 * must consume one exact correlation recorded from this conversation's own
-	 * authenticated root `PreToolUse`, and discovery is metadata-only.
+	 * Present only for a scope opened by a proved Claude `/clear` or `/resume`:
+	 * every `tools/call` must consume one exact correlation recorded from this
+	 * conversation's own authenticated root `PreToolUse`, and discovery is
+	 * metadata-only. Pending correlation state belongs to the lane's native owner.
 	 */
 	readonly successor?: NativeMcpClearSuccessor;
-	/**
-	 * #1020: a FIRST (pre-clear) scope's one-use correlations for the two peer
-	 * tools only — recorded exactly like a successor's, from this conversation's
-	 * own root `PreToolUse` edges the observer positively accepted, and consumed
-	 * by the matching `tools/call` before the delegate. Absent means none; every
-	 * other tool's first-scope admission is unchanged.
-	 */
-	firstScope?: Map<string, NativeMcpClearCorrelation>;
 	/**
 	 * For a successor scope: the broker's opaque identity of the ONE authenticated
 	 * relay connection that was live across the replacement. The scope is current only
@@ -3113,7 +3111,6 @@ interface ClaudeMcpContinuity {
 	};
 	readonly armedAt: number;
 	readonly forks: Map<string, ClaudeMcpFork>;
-	readonly spent: Map<string, number>;
 	readonly logicalIds: Map<string, string>;
 	promoting?: ClaudeMcpFork;
 	/** A real conversation end stops admission; transport stays available for a new start. */
@@ -3166,10 +3163,8 @@ interface ClaudeMcpFork {
 	windowsAnnouncement?: WindowsClaudeDaemonInboxAnnouncementCandidate;
 }
 
-/** The one-use correlation ledger of a post-clear successor scope (#682). */
+/** Transition metadata for a post-clear successor scope (#682, #839). */
 interface NativeMcpClearSuccessor {
-	/** Unconsumed correlations by provider tool-use id, in insertion order. */
-	readonly pending: Map<string, NativeMcpClearCorrelation>;
 	/**
 	 * #839: for a `/resume` back to a conversation this lane already served, the
 	 * earliest relay start ({@linkcode nativeMcpClearNow}'s clock) whose `PreToolUse`
@@ -3177,6 +3172,7 @@ interface NativeMcpClearSuccessor {
 	 * previous scope end plus {@linkcode NATIVE_MCP_REVISIT_QUARANTINE_MS}. An edge
 	 * whose relay began earlier, or carries no stamp, may belong to the earlier
 	 * activation however late it arrives; it is spent. Absent for every other scope.
+	 * Pending correlations themselves belong to the native lane owner.
 	 */
 	readonly quarantineUntil?: number;
 	/**
@@ -3188,23 +3184,6 @@ interface NativeMcpClearSuccessor {
 	 * stamp), no end is ever classified as stale.
 	 */
 	readonly revisitStartRelayAt?: number;
-}
-
-interface NativeMcpClearCorrelation {
-	/** The exact bare MCP tool name the authenticated `PreToolUse` named for this server. */
-	readonly toolName: string;
-	/** The `PreToolUse` event's own `prompt_id`, when it carried one. */
-	readonly promptId: string | undefined;
-	/** Monotonic deadline after which the correlation is stale. */
-	readonly expiresAt: number;
-}
-
-/** One root `PreToolUse` in dispatch, and whether the observer positively accepted it. */
-interface NativeMcpToolDispatch {
-	readonly sessionId: string;
-	readonly toolUseId: string;
-	readonly toolName: string;
-	accepted: boolean;
 }
 
 /**
@@ -3408,17 +3387,11 @@ function nativeCwdResolvesToWorkspace(cwd: unknown, workspace: string): boolean 
  */
 export const NATIVE_MCP_CLAUDE_CLEAR_RECOVERY_MIN_CLI_VERSION = "2.1.330";
 
-/** How long one post-clear `PreToolUse` correlation stays usable (covers a provider approval prompt). */
-export const NATIVE_MCP_CLEAR_CORRELATION_TTL_MS = 10 * 60_000;
-
-/** Unconsumed post-clear correlations one scope holds; the oldest is dropped beyond it. */
-export const NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS = 16;
-
-/**
- * Spent tool-use ids one lane remembers against replay for its whole transport
- * lifetime. Nothing is ever forgotten: reaching the bound revokes the lane.
- */
-export const NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS = 4096;
+export {
+	NATIVE_MCP_CLEAR_CORRELATION_TTL_MS,
+	NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS,
+	NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS,
+} from "./native-claude-tool-calls";
 
 /**
  * Conversations one lane may have served across clears. A clear that would exceed
@@ -3445,7 +3418,6 @@ const CLAUDE_MCP_MAX_PENDING_FORKS = 4;
 const CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS = 64;
 /** #911: the bounded number of Windows witness proof attempts per capture. */
 const CLAUDE_MCP_WINDOWS_CAPTURE_ATTEMPTS = 4;
-const CLAUDE_MCP_MAX_HOOK_AGE_MS = 30_000;
 
 /** The lane's clock: the machine-wide monotonic clock its relays stamp with. */
 function nativeMcpClearNow(): number {
@@ -6513,11 +6485,8 @@ export class InstanceManager {
 		// A root PreToolUse a successor scope could correlate: the observer's positive
 		// per-dispatch verdict is collected here (#682).
 		const toolDispatch = lane !== undefined && event.backend === "claude"
-			? this.#nativeMcpToolDispatchFor(lane, event)
+			? lane.toolCalls.beginDispatch(this.#nativeClaudeToolCallLaneView(lane, event.backend), event)
 			: undefined;
-		if (lane !== undefined && toolDispatch !== undefined) {
-			lane.toolDispatch = toolDispatch;
-		}
 		// The OPTIONAL Claude inbox slot (#682). A root SessionEnd ends the binding of
 		// ITS OWN session only (a late end of an earlier conversation never touches a
 		// successor's binding, even while its endpoint capture is pending). A root
@@ -6589,8 +6558,8 @@ export class InstanceManager {
 			if (inbox !== undefined && dispatch !== undefined && inbox.dispatch === dispatch) {
 				inbox.dispatch = undefined;
 			}
-			if (lane !== undefined && toolDispatch !== undefined && lane.toolDispatch === toolDispatch) {
-				lane.toolDispatch = undefined;
+			if (lane !== undefined && toolDispatch !== undefined) {
+				lane.toolCalls.clearDispatch(toolDispatch);
 			}
 			if (lane !== undefined && clearPhase !== undefined) {
 				this.#afterNativeMcpClaudeClearDispatch(lane, clearPhase);
@@ -8689,9 +8658,10 @@ export class InstanceManager {
 			|| run.mcpLane !== undefined) {
 			return undefined;
 		}
+		const continuity = backend === "claude" && owner.claudeContinuity === true;
 		const lane: OwnedNativeMcpLane = {
-			...(backend === "claude" && owner.claudeContinuity === true ? {
-				claudeContinuity: { armedAt: Date.now(), forks: new Map(), spent: new Map(), logicalIds: new Map(),
+			...(continuity ? {
+				claudeContinuity: { armedAt: Date.now(), forks: new Map(), logicalIds: new Map(),
 					...((claudeContinuityPlatformForTests ?? process.platform) === "win32"
 						? { windows: { identityEpoch: 0, forkEpoch: 0, unpinnedSeen: new Set<string>() } } : {}) },
 			} : {}),
@@ -8701,7 +8671,9 @@ export class InstanceManager {
 			everBound: false,
 			retiredConversations: new Set(),
 			conversationEndedAt: new Map(),
-			spentToolUseIds: new Set(),
+			toolCalls: new NativeClaudeToolCallOwner({
+				continuity, now: nativeMcpClearNow, serverName: () => this.#nativeMcpLane?.serverName,
+			}),
 			requiresOwnedBackend: backend === "codex",
 			...(backend === "codex" && owner.codexContinuity === true ? { codexContinuity: true as const } : {}),
 		};
@@ -9034,7 +9006,7 @@ export class InstanceManager {
 		} else {
 			this.#endNativeMcpLaneScope(lane, scope);
 			lane.scope = { conversationId: state.logicalIds.get(conversationId) ?? conversationId,
-				controller: new AbortController(), ended: false, successor: { pending: new Map() } };
+				controller: new AbortController(), ended: false, successor: {} };
 		}
 		state.providerId = conversationId;
 		state.transcript = undefined;
@@ -9181,11 +9153,30 @@ export class InstanceManager {
 		state.forks.clear();
 	}
 
+	#nativeClaudeToolCallLaneView(
+		lane: OwnedNativeMcpLane,
+		backend: "claude" | "codex",
+	): NativeClaudeToolCallLaneView {
+		return {
+			backend,
+			get revoked() { return lane.revoked; },
+			get clear() { return lane.clear !== undefined; },
+			get scope() { return lane.scope; },
+			get continuity() { return lane.claudeContinuity; },
+			get retiredConversations() { return lane.retiredConversations; },
+			spend: (id, revokeOnFull) => {
+				if (lane.toolCalls.spend(id, revokeOnFull)) this.#revokeNativeMcpLane(lane);
+			},
+		};
+	}
+
 	#retireClaudeMcpKeys(lane: OwnedNativeMcpLane): void {
-		const pending = lane.scope?.successor?.pending;
-		if (pending === undefined) return;
-		for (const id of pending.keys()) this.#spendNativeMcpClearCorrelation(lane, id);
-		pending.clear();
+		const scope = lane.scope;
+		if (scope === undefined) return;
+		lane.toolCalls.retireSuccessor(
+			scope,
+			this.#nativeClaudeToolCallLaneView(lane, "claude"),
+		);
 	}
 
 	/**
@@ -9225,7 +9216,6 @@ export class InstanceManager {
 					controller: new AbortController(),
 					successor: served
 						? {
-							pending: new Map(),
 							// A served conversation's scope always ended before; if its end
 							// were somehow unrecorded, the quarantine runs from now.
 							quarantineUntil: Math.max(
@@ -9235,7 +9225,7 @@ export class InstanceManager {
 							),
 							...(clear.startRelayAt === undefined ? {} : { revisitStartRelayAt: clear.startRelayAt }),
 						}
-						: { pending: new Map() },
+						: {},
 					connection: clear.connection,
 					ended: false,
 				};
@@ -9299,7 +9289,7 @@ export class InstanceManager {
 				conversationId,
 				controller: new AbortController(),
 				ended: false,
-				...(correlateFirstResume ? { successor: { pending: new Map() } } : {}),
+				...(correlateFirstResume ? { successor: {} } : {}),
 				...(selected !== undefined && selected.threadId === conversationId
 					? { codexSelection: selected.selection, codexInitialConnection: selected.connectionId }
 					: {}),
@@ -9886,27 +9876,10 @@ export class InstanceManager {
 		}
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
 		if (state !== undefined && signal?.aborted === true) throw new Error("session-host: the native MCP lane request was cancelled");
-		// Every tool-use key a Claude call presents before any successor scope (before
-		// the first proof, in the first conversation, or in the gap of any pending
-		// clear) is reserved as a VETO for
-		// the lane's whole lifetime (#682): it never gates an ordinary pre-clear call,
-		// never creates a correlation, and can never later admit a successor call.
-		// That includes a call refused before the first conversation was even proved.
-		const observedKey = call?.toolUseId;
-		// #1020: a first-scope peer-tool call keeps its key until the first-scope
-		// correlation consumes it (which spends it whatever the verdict is);
-		// spending it HERE first would veto the very call its accepted root edge
-		// armed. Every other Claude call's key keeps the existing lane-lifetime
-		// reservation, and a refused peer call's key is spent by that consumption.
-		const firstScopePeerCall = run.backend === "claude" && lane.scope !== undefined
-			&& lane.scope.successor === undefined && lane.clear === undefined
-			&& call !== undefined && typeof call.name === "string"
-			&& SESSION_PEER_MCP_TOOL_NAMES.has(call.name);
-		if (run.backend === "claude" && !lane.revoked && isValidNativeMcpToolUseId(observedKey)
-			&& !firstScopePeerCall
-			&& (lane.scope?.successor === undefined || lane.clear !== undefined)) {
-			this.#spendNativeMcpClearCorrelation(lane, observedKey, lane.clear !== undefined);
-		}
+		// The native owner reserves presented keys and keeps an armed first-scope
+		// peer key until its exact correlation consumes it.
+		const callView = this.#nativeClaudeToolCallLaneView(lane, run.backend);
+		lane.toolCalls.reserveCall(callView, call);
 		if (scope === undefined) {
 			throw new Error("session-host: the native MCP lane has no current proved conversation");
 		}
@@ -9916,7 +9889,7 @@ export class InstanceManager {
 		}
 		if (scope.successor !== undefined
 			&& !restoreAttachedClaude
-			&& (call === undefined || !this.#consumeNativeMcpClearCorrelation(lane, scope.successor, call))) {
+			&& (call === undefined || !lane.toolCalls.consumeSuccessor(scope, callView, call))) {
 			// A successor never reaches the delegate without its exact correlation; its
 			// discovery is served metadata-only before this point.
 			throw new Error("session-host: the native MCP lane refused a call without its exact post-clear correlation");
@@ -9941,7 +9914,7 @@ export class InstanceManager {
 			if (run.backend === "codex" || scope.successor !== undefined) {
 				rootProved = true;
 			} else if (typeof call.name === "string" && SESSION_PEER_MCP_TOOL_NAMES.has(call.name)) {
-				rootProved = this.#consumeNativeMcpFirstScopeCorrelation(lane, scope, call);
+				rootProved = lane.toolCalls.consumeFirst(scope, callView, call);
 				if (!rootProved) {
 					throw new Error("session-host: the native MCP lane refused a peer call without its exact root PreToolUse correlation");
 				}
@@ -10239,19 +10212,10 @@ export class InstanceManager {
 		lane.conversationEndedAt.set(scope.conversationId, nativeMcpClearNow());
 		this.#clearCallbackDeliveryOfScope(scope);
 		// A buffered predecessor call can still arrive on the same relay.
-		const firstScope = scope.firstScope;
-		scope.firstScope = undefined;
-		for (const toolUseId of firstScope?.keys() ?? []) {
-			this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
-		}
-		const successor = scope.successor;
-		if (successor !== undefined) {
-			const unconsumed = [...successor.pending.keys()];
-			successor.pending.clear();
-			for (const toolUseId of unconsumed) {
-				this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-			}
-		}
+		lane.toolCalls.retireScope(
+			scope,
+			this.#nativeClaudeToolCallLaneView(lane, lane.requiresOwnedBackend ? "codex" : "claude"),
+		);
 		scope.controller.abort();
 	}
 
@@ -10276,12 +10240,11 @@ export class InstanceManager {
 		if (!isStableCliVersionAtLeast(version, NATIVE_MCP_CLAUDE_CLEAR_RECOVERY_MIN_CLI_VERSION)) {
 			return undefined;
 		}
-		let spentAfterEnd = lane.spentToolUseIds.size;
-		for (const toolUseId of scope.firstScope?.keys() ?? []) {
-			if (!lane.spentToolUseIds.has(toolUseId)) spentAfterEnd += 1;
-		}
+		const hasRoom = lane.toolCalls.hasRoomAfterFirstScope(
+			lane.toolCalls.firstScopeKeys(scope),
+		);
 		if (lane.retiredConversations.size >= NATIVE_MCP_CLEAR_MAX_CONVERSATIONS
-			|| spentAfterEnd >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS
+			|| !hasRoom
 			|| this.#nativeMcpLaneCurrentScope(record, run, lane) !== scope) {
 			// A full history is never forgotten to make room: recovery is refused.
 			return undefined;
@@ -10488,9 +10451,8 @@ export class InstanceManager {
 	}
 
 	/**
-	 * The observer's per-dispatch verdict for one root `PreToolUse` (#682). It counts
-	 * only inside the matching dispatch of that exact event, under the run fences; it
-	 * records nothing by itself.
+	 * The manager supplies live run/record fences; the native owner matches
+	 * and records the exact observer dispatch verdict.
 	 */
 	#emitNativeRootToolRequest(
 		record: ManagedInstance,
@@ -10500,29 +10462,21 @@ export class InstanceManager {
 		toolName: string,
 	): boolean {
 		const lane = run.mcpLane;
-		const dispatch = lane?.toolDispatch;
-		if (lane === undefined || dispatch === undefined || run.retired || record.nativeStatusRun !== run
-			|| this.#records.get(record.id) !== record
-			|| dispatch.sessionId !== conversationId || dispatch.toolUseId !== toolUseId || dispatch.toolName !== toolName) {
-			return false;
-		}
-		dispatch.accepted = true;
-		return true;
+		if (lane === undefined) return false;
+		return lane.toolCalls.acceptDispatch(
+			() => !run.retired && record.nativeStatusRun === run && this.#records.get(record.id) === record,
+			conversationId, toolUseId, toolName,
+		);
 	}
 
 	/**
-	 * Reserve, as a veto only, the key of one authenticated root Claude `PreToolUse`
-	 * for this server that arrives while the lane has no conversation and no pending
-	 * clear (#682). It never creates a correlation, opens a scope, queues the hook, or
-	 * revokes the lane, and it changes no ordinary pre-clear admission.
+	 * Reserve a pre-proof root tool key as a veto only.
 	 */
 	#reserveNativeMcpPreProofKey(lane: OwnedNativeMcpLane | undefined, event: NativeHookEvent): void {
-		if (lane === undefined || lane.revoked || lane.scope !== undefined || lane.clear !== undefined
-			|| event.backend !== "claude" || event.agent_id !== undefined || event.hook_event_name !== "PreToolUse"
-			|| !isValidNativeMcpToolUseId(event.tool_use_id) || this.#nativeMcpClearToolName(event.tool_name) === undefined) {
-			return;
-		}
-		this.#spendNativeMcpClearCorrelation(lane, event.tool_use_id, false);
+		if (lane === undefined) return;
+		lane.toolCalls.reservePreProofKey(
+			this.#nativeClaudeToolCallLaneView(lane, event.backend), event,
+		);
 	}
 
 	/**
@@ -10551,440 +10505,32 @@ export class InstanceManager {
 		// unconsumed correlation of this scope — a successor's or a first scope's
 		// alike — because the reset can be discovered by any hook, not only a
 		// `SessionStart`. Each retired key is spent, so a later copy is a replay.
-		const successor = scope.successor;
-		const unconsumed = [...(successor?.pending.keys() ?? []), ...(scope.firstScope?.keys() ?? [])];
-		successor?.pending.clear();
-		scope.firstScope = undefined;
-		for (const toolUseId of unconsumed) {
-			this.#spendNativeMcpClearCorrelation(lane, toolUseId, successor !== undefined || lane.clear !== undefined);
-		}
+		lane.toolCalls.retireTranscript(
+			scope,
+			this.#nativeClaudeToolCallLaneView(lane, run.backend),
+		);
 	}
 
-	/**
-	 * The root `PreToolUse` about to be dispatched to the observer, when it is one this
-	 * lane could correlate after a proved clear (#682); `undefined` otherwise.
-	 */
-	#nativeMcpToolDispatchFor(lane: OwnedNativeMcpLane, event: NativeHookEvent): NativeMcpToolDispatch | undefined {
-		if (lane.revoked || event.agent_id !== undefined
-			|| event.hook_event_name !== "PreToolUse"
-			|| typeof event.session_id !== "string" || typeof event.tool_use_id !== "string" || typeof event.tool_name !== "string") {
-			return undefined;
-		}
-		if (lane.scope?.successor === undefined) {
-			// #1020: a first (pre-clear) scope collects the observer's verdict only
-			// for a root edge naming one of the two peer tools for this server;
-			// every other first-scope hook changes nothing, exactly as before.
-			if (lane.scope !== undefined && lane.clear === undefined
-				&& SESSION_PEER_MCP_TOOL_NAMES.has(this.#nativeMcpClearToolName(event.tool_name) ?? "")) {
-				return { sessionId: event.session_id, toolUseId: event.tool_use_id, toolName: event.tool_name, accepted: false };
-			}
-			return undefined;
-		}
-		return { sessionId: event.session_id, toolUseId: event.tool_use_id, toolName: event.tool_name, accepted: false };
-	}
 
 	/**
-	 * Record or invalidate post-clear correlations from one authenticated Claude hook
-	 * (#682). Only a successor scope keeps any, and only root events of its own
-	 * conversation count:
-	 * - a `PreToolUse` the observer POSITIVELY accepted during this very dispatch,
-	 *   naming this server's tool with a well-formed `tool_use_id` never seen on this
-	 *   lane, records one one-use correlation (a repeated id invalidates instead);
-	 * - that request's own `PostToolUse`/`PostToolUseFailure` invalidates it;
-	 * - a root `UserPromptSubmit` supersedes every correlation of another (or no)
-	 *   prompt, and a root `Stop`/`StopFailure` ends the turn and every unconsumed
-	 *   correlation with it.
-	 * Nothing here admits a call.
+	 * Record or invalidate correlations after the manager computes the actual
+	 * current scope. The native owner owns the pending state and event rules.
 	 */
 	#noteNativeMcpClearCorrelationEvent(
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun,
 		lane: OwnedNativeMcpLane,
 		event: NativeHookEvent,
-		dispatch: NativeMcpToolDispatch | undefined,
+		dispatch: NativeClaudeToolCallDispatch | undefined,
 	): void {
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
-		const successor = scope?.successor;
-		const continuity = lane.claudeContinuity;
-		const providerId = continuity?.providerId ?? scope?.conversationId;
-		// A root tool edge for this server in any conversation this lane served OTHER
-		// than the current successor — the first conversation included — reserves its
-		// key as a veto for the lane's lifetime (#682). It never creates a correlation
-		// and never gates an ordinary pre-clear call; a successor can never be reached
-		// by that key afterwards, even if the successor reports the same id.
-		// Before the initial proof (no scope and no pending clear), an authenticated root
-		// PreToolUse for this server reserves its key the same way: a veto only.
-		const seenId = event.tool_use_id;
-		const unbound = lane.scope === undefined && lane.clear === undefined;
-		// #1020: a root edge of the LIVE first scope for one of the two peer tools
-		// is that scope's recorder's own input, not a veto: it must stay unspent
-		// until the recorder arms it or spends it. Every other edge (any other
-		// tool, a retired conversation, a pending clear, or a dead scope) keeps
-		// the existing lane-lifetime reservation unchanged.
-		const firstScopePeerEdge = scope !== undefined && !scope.ended && successor === undefined
-			&& lane.clear === undefined && event.agent_id === undefined
-			&& typeof event.session_id === "string" && event.session_id === providerId
-			&& SESSION_PEER_MCP_TOOL_NAMES.has(this.#nativeMcpClearToolName(event.tool_name) ?? "");
-		if (!lane.revoked && event.agent_id === undefined
-			&& (event.hook_event_name === "PreToolUse" || event.hook_event_name === "PostToolUse"
-				|| event.hook_event_name === "PostToolUseFailure")
-			&& typeof event.session_id === "string"
-			&& (lane.retiredConversations.has(event.session_id) || (unbound && event.hook_event_name === "PreToolUse"))
-			&& (successor === undefined || event.session_id !== providerId)
-			&& !firstScopePeerEdge
-			&& isValidNativeMcpToolUseId(seenId) && this.#nativeMcpClearToolName(event.tool_name) !== undefined) {
-			successor?.pending.delete(seenId);
-			this.#spendNativeMcpClearCorrelation(lane, seenId, lane.scope?.successor !== undefined || lane.clear !== undefined);
-			return;
-		}
-		if (scope === undefined || successor === undefined
-			|| event.agent_id !== undefined || event.session_id !== providerId) {
-			if (scope !== undefined && successor === undefined && run.backend === "claude") {
-				// #1020: the first (pre-clear) scope keeps one-use correlations ONLY
-				// for the two peer tools, under the same root-only rules a successor
-				// scope applies. Every other tool's pre-clear path is unchanged.
-				this.#noteNativeMcpFirstScopeCorrelationEvent(lane, scope, event, dispatch);
-			}
-			return;
-		}
-		switch (event.hook_event_name) {
-			case "PreToolUse": {
-				const toolUseId = event.tool_use_id;
-				const toolName = this.#nativeMcpClearToolName(event.tool_name);
-				if (toolName === undefined || !isValidNativeMcpToolUseId(toolUseId)) {
-					return;
-				}
-				if (this.#nativeMcpKeySpent(lane, toolUseId) || successor.pending.has(toolUseId)) {
-					successor.pending.delete(toolUseId);
-					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-					return;
-				}
-				const relayStarted = event.relayStartedAtMs;
-				if (continuity !== undefined && (relayStarted === undefined || !Number.isSafeInteger(relayStarted)
-					|| relayStarted > nativeMcpClearNow() || relayStarted < Math.max(continuity.startRelayAt ?? 0,
-						nativeMcpClearNow() - CLAUDE_MCP_MAX_HOOK_AGE_MS))) return;
-				if (successor.quarantineUntil !== undefined
-					&& (relayStarted === undefined || !Number.isSafeInteger(relayStarted)
-						|| relayStarted < successor.quarantineUntil || relayStarted > nativeMcpClearNow())) {
-					// #839: in a revisited conversation only an edge whose relay began after
-					// the quarantine and after this revisit can be this activation's; a late
-					// arrival never makes an older edge fresh. It grants nothing and is
-					// spent; the transport stays.
-					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-					return;
-				}
-				if (dispatch === undefined || !dispatch.accepted || dispatch.toolUseId !== toolUseId
-					|| dispatch.sessionId !== providerId || dispatch.toolName !== event.tool_name) {
-					// No positive acceptance (for example a stale-prompt edge): never recorded,
-					// and its id is spent, so a later copy of it is a replay, not a request.
-					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-					return;
-				}
-				successor.pending.set(toolUseId, Object.freeze({
-					toolName,
-					promptId: typeof event.prompt_id === "string" ? event.prompt_id : undefined,
-					expiresAt: nativeMcpClearNow() + NATIVE_MCP_CLEAR_CORRELATION_TTL_MS,
-				}));
-				while (successor.pending.size > NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS) {
-					const oldest = successor.pending.keys().next().value as string;
-					successor.pending.delete(oldest);
-					this.#spendNativeMcpClearCorrelation(lane, oldest);
-				}
-				return;
-			}
-			case "PostToolUse":
-			case "PostToolUseFailure": {
-				// The request's own closure retires its key — and tombstones it for this
-				// server even when no opening edge was recorded, so a late opening edge
-				// can never arm a request that already completed.
-				const toolUseId = event.tool_use_id;
-				if (isValidNativeMcpToolUseId(toolUseId)
-					&& (successor.pending.delete(toolUseId) || this.#nativeMcpClearToolName(event.tool_name) !== undefined)) {
-					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-				}
-				return;
-			}
-			case "UserPromptSubmit": {
-				const promptId = typeof event.prompt_id === "string" ? event.prompt_id : undefined;
-				for (const [toolUseId, entry] of [...successor.pending]) {
-					if (promptId === undefined || entry.promptId !== promptId) {
-						successor.pending.delete(toolUseId);
-						this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-					}
-				}
-				return;
-			}
-			case "Interrupt": {
-				// Claude accepts the next prompt while this hook runs, so it retires
-				// only the interrupted prompt's own correlations, never a newer turn's.
-				for (const [toolUseId, entry] of [...successor.pending]) {
-					if (event.prompt_id !== undefined && entry.promptId === event.prompt_id) {
-						successor.pending.delete(toolUseId);
-						this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-					}
-				}
-				return;
-			}
-			case "SessionStart":
-			case "Stop":
-			case "StopFailure": {
-				// A same-conversation root start (for example a resume of this id) resets
-				// the observer's scope without an identity change; like the end of a turn,
-				// it retires every unconsumed correlation.
-				const unconsumed = [...successor.pending.keys()];
-				successor.pending.clear();
-				for (const toolUseId of unconsumed) {
-					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-				}
-				return;
-			}
-			default:
-				return;
-		}
+		lane.toolCalls.noteEvent(
+			this.#nativeClaudeToolCallLaneView(lane, run.backend),
+			scope,
+			event,
+			dispatch,
+		);
 	}
-
-	/**
-	 * #1020: record or invalidate the FIRST (pre-clear) scope's one-use peer-tool
-	 * correlations from one authenticated Claude hook. Only root events of the
-	 * scope's own conversation count, only the two peer tools are ever recorded,
-	 * and only a `PreToolUse` the observer POSITIVELY accepted during this very
-	 * dispatch arms one — the same rules the successor ledger applies. A repeated
-	 * id invalidates instead; the request's own `Post*` closure, a root
-	 * `UserPromptSubmit` of another prompt, a turn end, and a same-conversation
-	 * restart all retire it. Nothing here admits a call.
-	 */
-	#noteNativeMcpFirstScopeCorrelationEvent(
-		lane: OwnedNativeMcpLane,
-		scope: OwnedNativeMcpLaneScope,
-		event: NativeHookEvent,
-		dispatch: NativeMcpToolDispatch | undefined,
-	): void {
-		if (lane.revoked || event.agent_id !== undefined) {
-			return;
-		}
-		const providerId = lane.claudeContinuity?.providerId ?? scope.conversationId;
-		if (typeof event.session_id !== "string" || event.session_id !== providerId) {
-			return;
-		}
-		switch (event.hook_event_name) {
-			case "PreToolUse": {
-				const toolUseId = event.tool_use_id;
-				const toolName = this.#nativeMcpClearToolName(event.tool_name);
-				if (toolName === undefined || !SESSION_PEER_MCP_TOOL_NAMES.has(toolName)
-					|| !isValidNativeMcpToolUseId(toolUseId)) {
-					return;
-				}
-				// #1020 review: the first scope's spends never revoke the lane —
-				// ordinary MCP tools keep working at the ledger bound. But once a
-				// non-continuity ledger can no longer RECORD a spend, a consumed
-				// key's replay could not be refused either, so nothing is armed.
-				if (lane.claudeContinuity === undefined
-					&& lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
-					return;
-				}
-				const pending = scope.firstScope ?? new Map<string, NativeMcpClearCorrelation>();
-				if (this.#nativeMcpKeySpent(lane, toolUseId) || pending.has(toolUseId)) {
-					pending.delete(toolUseId);
-					scope.firstScope = pending;
-					this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
-					return;
-				}
-				if (dispatch === undefined || !dispatch.accepted || dispatch.toolUseId !== toolUseId
-					|| dispatch.sessionId !== providerId || dispatch.toolName !== event.tool_name) {
-					// No positive acceptance: never recorded, and its id is spent, so a
-					// later copy of it is a replay, not a request.
-					this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
-					return;
-				}
-				pending.set(toolUseId, Object.freeze({
-					toolName,
-					promptId: typeof event.prompt_id === "string" ? event.prompt_id : undefined,
-					expiresAt: nativeMcpClearNow() + NATIVE_MCP_CLEAR_CORRELATION_TTL_MS,
-				}));
-				while (pending.size > NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS) {
-					const oldest = pending.keys().next().value as string;
-					pending.delete(oldest);
-					this.#spendNativeMcpClearCorrelation(lane, oldest, false);
-				}
-				scope.firstScope = pending;
-				return;
-			}
-			case "PostToolUse":
-			case "PostToolUseFailure": {
-				const toolUseId = event.tool_use_id;
-				if (isValidNativeMcpToolUseId(toolUseId)
-					&& (scope.firstScope?.delete(toolUseId) === true
-						|| this.#nativeMcpClearToolName(event.tool_name) !== undefined)) {
-					this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
-				}
-				return;
-			}
-			case "UserPromptSubmit": {
-				const promptId = typeof event.prompt_id === "string" ? event.prompt_id : undefined;
-				for (const [toolUseId, entry] of [...(scope.firstScope ?? [])]) {
-					if (promptId === undefined || entry.promptId !== promptId) {
-						scope.firstScope?.delete(toolUseId);
-						this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
-					}
-				}
-				return;
-			}
-			case "Interrupt": {
-				for (const [toolUseId, entry] of [...(scope.firstScope ?? [])]) {
-					if (event.prompt_id !== undefined && entry.promptId === event.prompt_id) {
-						scope.firstScope?.delete(toolUseId);
-						this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
-					}
-				}
-				return;
-			}
-			case "SessionStart":
-			case "Stop":
-			case "StopFailure": {
-				// A turn end or a same-conversation restart retires every unconsumed
-				// first-scope correlation, exactly as in a successor scope.
-				const unconsumed = [...(scope.firstScope ?? new Map<string, NativeMcpClearCorrelation>()).keys()];
-				scope.firstScope = undefined;
-				for (const toolUseId of unconsumed) {
-					this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
-				}
-				return;
-			}
-			default:
-				return;
-		}
-	}
-
-	/**
-	 * The bare MCP tool name a Claude `PreToolUse` `tool_name` names for THIS host's
-	 * server (`mcp__<serverName>__<tool>`), or `undefined` for any other tool.
-	 */
-	#nativeMcpClearToolName(toolName: unknown): string | undefined {
-		const serverName = this.#nativeMcpLane?.serverName;
-		if (serverName === undefined || typeof toolName !== "string") {
-			return undefined;
-		}
-		const prefix = `mcp__${serverName}__`;
-		if (!toolName.startsWith(prefix)) {
-			return undefined;
-		}
-		const bare = toolName.slice(prefix.length);
-		return bare.length > 0 && bare.length <= NATIVE_MCP_MAX_TOOL_NAME_LENGTH ? bare : undefined;
-	}
-
-	/**
-	 * Take one post-clear correlation for a `tools/call`: the key must select an
-	 * unconsumed correlation, which is spent at once whatever follows; it admits the
-	 * call only for the exact same tool name before its deadline.
-	 */
-	#consumeNativeMcpClearCorrelation(
-		lane: OwnedNativeMcpLane,
-		successor: NativeMcpClearSuccessor,
-		call: { readonly name: unknown; readonly toolUseId: unknown },
-	): boolean {
-		const { name, toolUseId } = call;
-		if (!isValidNativeMcpToolUseId(toolUseId)) {
-			return false;
-		}
-		const continuity = lane.claudeContinuity;
-		if (continuity !== undefined && (this.#nativeMcpKeySpent(lane, toolUseId)
-			|| continuity.spent.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS)) {
-			successor.pending.delete(toolUseId);
-			return false;
-		}
-		const entry = successor.pending.get(toolUseId);
-		if (entry === undefined) {
-			// A refused key is spent, so the same request can never become admissible
-			// on replay once a matching hook arrives.
-			this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-			return false;
-		}
-		successor.pending.delete(toolUseId);
-		this.#spendNativeMcpClearCorrelation(lane, toolUseId);
-		return !lane.revoked && typeof name === "string" && entry.toolName === name && nativeMcpClearNow() < entry.expiresAt;
-	}
-
-	/**
-	 * #1020: take one FIRST-scope correlation for a peer-tool `tools/call`, under
-	 * exactly the successor rule: the key selects an unconsumed correlation,
-	 * which is spent at once whatever follows, and it admits the call only for
-	 * the exact same tool name before its deadline. A missing, unknown, stale,
-	 * or already-used key is refused and spent, so a refused request can never
-	 * become admissible on replay.
-	 */
-	#consumeNativeMcpFirstScopeCorrelation(
-		lane: OwnedNativeMcpLane,
-		scope: OwnedNativeMcpLaneScope,
-		call: { readonly name: unknown; readonly toolUseId: unknown },
-	): boolean {
-		const { name, toolUseId } = call;
-		if (!isValidNativeMcpToolUseId(toolUseId)) {
-			return false;
-		}
-		const continuity = lane.claudeContinuity;
-		// #1020 review: the spent-key veto applies to BOTH lane types — an
-		// ordinary call spending an armed peer key must retire that key even
-		// without a continuity ledger, and the non-revoking bound stays.
-		if (this.#nativeMcpKeySpent(lane, toolUseId)
-			|| (continuity !== undefined && continuity.spent.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS)) {
-			scope.firstScope?.delete(toolUseId);
-			return false;
-		}
-		// #1020 review: a non-continuity ledger at its bound can no longer record
-		// this key's spend, so replay could not be refused afterwards — refuse the
-		// authorization itself, while ordinary (non-peer) calls keep working.
-		if (continuity === undefined && lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
-			scope.firstScope?.delete(toolUseId);
-			return false;
-		}
-		const entry = scope.firstScope?.get(toolUseId);
-		if (entry === undefined) {
-			this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
-			return false;
-		}
-		scope.firstScope?.delete(toolUseId);
-		this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
-		return !lane.revoked && typeof name === "string" && entry.toolName === name && nativeMcpClearNow() < entry.expiresAt;
-	}
-
-	/**
-	 * Remember one tool-use id as spent for the lane's whole transport lifetime. The
-	 * ledger never forgets or evicts. At its bound, a lane that already relies on it
-	 * (a successor scope or a pending clear) is revoked; before the first clear
-	 * (`revokeOnFull` false) ordinary calls keep working, and recovery is refused.
-	 */
-	#spendNativeMcpClearCorrelation(lane: OwnedNativeMcpLane, toolUseId: string, revokeOnFull = true): void {
-		const continuity = lane.claudeContinuity;
-		if (continuity !== undefined) {
-			this.#expireClaudeMcpKeys(continuity);
-			if (!continuity.spent.has(toolUseId) && continuity.spent.size < NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
-				continuity.spent.set(toolUseId, nativeMcpClearNow() + NATIVE_MCP_CLEAR_CORRELATION_TTL_MS + CLAUDE_MCP_MAX_HOOK_AGE_MS);
-			}
-			return;
-		}
-		if (lane.spentToolUseIds.size < NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
-			lane.spentToolUseIds.add(toolUseId);
-		}
-		if (revokeOnFull && lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
-			this.#revokeNativeMcpLane(lane);
-		}
-	}
-
-	#expireClaudeMcpKeys(continuity: ClaudeMcpContinuity): void {
-		const now = nativeMcpClearNow();
-		for (const [id, expiresAt] of continuity.spent) {
-			if (expiresAt > now) break;
-			continuity.spent.delete(id);
-		}
-	}
-
-	#nativeMcpKeySpent(lane: OwnedNativeMcpLane, id: string): boolean {
-		const continuity = lane.claudeContinuity;
-		if (continuity === undefined) return lane.spentToolUseIds.has(id);
-		this.#expireClaudeMcpKeys(continuity);
-		return continuity.spent.has(id);
-	}
-
 	/* --------------------------------------------------------------------- *
 	 * The OPTIONAL native Claude inbox binding of one observed run (#682)    *
 	 *                                                                        *

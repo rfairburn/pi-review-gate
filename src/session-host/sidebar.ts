@@ -176,7 +176,6 @@
  */
 
 import {
-  CURSOR_MARKER,
   getKeybindings,
   isKeyRelease,
   isKeyRepeat,
@@ -293,12 +292,12 @@ import { PEER_MAX_CONSENTS, copyPeerSnapshot, type SidebarPeerHost } from "./sid
 import { ThemePane, type DisplayedThemePane } from "./sidebar-theme-pane";
 import {
   blankLines,
-  detailGraphemes,
   labeledFieldRows,
   matchesShiftTab,
   printableOf,
   sameSettingsPaneRow,
   validHitGeometry,
+  wrapBoundedField,
   wrapExactField,
   wrapHintLines,
   wrapRow,
@@ -346,6 +345,15 @@ import type { UiContext } from "../settings/ui";
 import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
 import { parseHostObservation, type HostObservation } from "./host-observation";
 import { formatHostResourceRows, wrapHostResourceRow } from "./host-resources-view";
+import {
+  SAVED_CAPTION_MAX_CODEPOINTS,
+  SAVED_DETAILS_ROWS,
+  SAVED_WORKSPACE_MAX_CODEPOINTS,
+  formatSavedKeyHint,
+  projectSavedQueryLine,
+  savedDetails,
+  savedRowText,
+} from "./sidebar-saved-view";
 import { countCodePoints, sanitizeBounded, sanitizeCellText } from "./sidebar-text";
 
 export type { SidebarNativeCliTarget } from "./sidebar-dto-fields";
@@ -3236,12 +3244,6 @@ const NATIVE_ROW_RESUME_AFFORDANCE = "  Resume (enter to resume)";
 const REMOTE_CARD_COLLAPSED_ROWS = CARD_COLLAPSED_ROWS + 1;
 const REMOTE_CARD_EXPANDED_ROWS = CARD_EXPANDED_ROWS + 1;
 const ACTIVITY_INPUT_MAX_CODEPOINTS = 400;
-const SAVED_CAPTION_MAX_CODEPOINTS = 256;
-const MAX_SAVED_QUERY_DISPLAY_CODEPOINTS = 4096;
-/** Bounded recorded-workspace (cwd) display limit; the raw catalog keeps the full value for admission. */
-const SAVED_WORKSPACE_MAX_CODEPOINTS = 4096;
-/** Fixed reserved details-area height between the saved list and the footer. */
-const SAVED_DETAILS_ROWS = 3;
 /**
  * Remote Saved window sizing reuses the EXISTING metadata-lane bounds instead of
  * inventing a business limit: a request asks for at least one lane page
@@ -19632,7 +19634,7 @@ export class SidebarController {
       : this.pendingSavedList === undefined && this.savedRows.length > 0
         ? this.savedRows[this.savedSelectedIndex]
         : undefined;
-    for (const detailLine of this.renderSavedDetails(selectedRow, cols)) {
+    for (const detailLine of savedDetails(selectedRow, cols)) {
       lines.push(wrapRow(detailLine, cols));
     }
     for (const noticeLine of noticeLines) lines.push(wrapRow(noticeLine, cols));
@@ -19782,57 +19784,17 @@ export class SidebarController {
   } {
     let rendered: string[];
     try { rendered = input?.render(cols) ?? []; } catch { rendered = []; }
-    const source = rendered[0] ?? "";
-    const markerIndex = source.indexOf(CURSOR_MARKER);
-    const beforeMarker = markerIndex >= 0 ? source.slice(0, markerIndex) : source;
-    const safeBefore = sanitizeBounded(beforeMarker, MAX_SAVED_QUERY_DISPLAY_CODEPOINTS);
-    const withoutMarker = source.split(CURSOR_MARKER).join("");
-    const safeLine = sanitizeBounded(withoutMarker, MAX_SAVED_QUERY_DISPLAY_CODEPOINTS);
-    // A pointer column means the same cell to the native Input only when
-    // display sanitizing removed no visible cell from its single row.
-    const columnsPreserved = rendered.length === 1 && visibleWidth(safeLine) === visibleWidth(withoutMarker)
-      && visibleWidth(safeLine) <= cols;
-    return {
-      ...(columnsPreserved ? { mouseSource: source } : {}),
-      line: wrapRow(safeLine, cols),
-      cursor: {
-        column: Math.min(visibleWidth(safeBefore), cols - 1),
-        row,
-      },
-    };
+    return projectSavedQueryLine(rendered, cols, row);
   }
 
   private savedKeyHint(action: SidebarSavedPickerAction, fallback: string, input = this.savedQueryInput): string {
     try {
       const keys = input?.keys?.(action);
       if (keys !== undefined && keys.length > 0) {
-        return keys.map((key) => key === "escape" ? "esc" : key).join("/");
+        return formatSavedKeyHint(keys);
       }
     } catch { /* render a truthful native default if the manager is unavailable */ }
     return fallback;
-  }
-
-  /**
-   * The fixed details area for one highlighted saved row: the conversation
-   * caption and its EXACT recorded workspace, wrapped within the reserved
-   * rows. A missing recorded workspace renders as unavailable, never a
-   * current-workspace guess. Display only; it never feeds admission.
-   */
-  private renderSavedDetails(row: SidebarSavedRow | undefined, cols: number): string[] {
-    if (row === undefined) {
-      return blankLines(SAVED_DETAILS_ROWS);
-    }
-    const caption = sanitizeBounded(row.caption, SAVED_CAPTION_MAX_CODEPOINTS);
-    const workspace = row.cwd !== undefined
-      ? sanitizeBounded(row.cwd, SAVED_WORKSPACE_MAX_CODEPOINTS)
-      : "workspace unavailable";
-    // Reserve independent capacity for each field so a long multiword caption
-    // cannot consume every row and hide the workspace (and vice versa). The
-    // caption gets one row; the workspace gets the remaining rows with
-    // column-safe wrapping that splits long path tokens across rows.
-    const captionLines = wrapBoundedField(caption, cols, 1);
-    const workspaceLines = wrapBoundedField(workspace, cols, SAVED_DETAILS_ROWS - 1);
-    return [...captionLines, ...workspaceLines];
   }
 
   /**
@@ -19853,28 +19815,7 @@ export class SidebarController {
   }
 
   private renderSavedRow(row: SidebarSavedRow, selected: boolean, cols: number): string {
-    const marker = selected ? "> " : "  ";
-    const markerWidth = visibleWidth(marker);
-    const caption = sanitizeBounded(row.caption, SAVED_CAPTION_MAX_CODEPOINTS);
-    let text: string;
-    if (row.cwd !== undefined) {
-      // One single line per entry: caption and recorded workspace summaries,
-      // each fairly bounded and visibly ellipsized. The caption stays the
-      // row's leading identity so picker witnesses keep matching.
-      const separator = " | ";
-      const available = Math.max(0, cols - markerWidth - visibleWidth(separator));
-      const captionWidth = Math.floor(available / 2);
-      const cwdWidth = Math.max(0, available - captionWidth);
-      const cwd = sanitizeBounded(row.cwd, SAVED_WORKSPACE_MAX_CODEPOINTS);
-      const visibleCaption = captionWidth > 0 ? truncateToWidth(caption, captionWidth, "...", true) : "";
-      const visibleCwd = cwdWidth > 0 ? truncateToWidth(cwd, cwdWidth, "...", true) : "";
-      text = `${marker}${visibleCaption}${separator}${visibleCwd}`;
-    } else {
-      // No recorded workspace: caption only, never a fabricated default.
-      const labelWidth = Math.max(0, cols - markerWidth);
-      const visibleLabel = labelWidth > 0 ? truncateToWidth(caption, labelWidth, "...", true) : "";
-      text = `${marker}${visibleLabel}`;
-    }
+    const text = savedRowText(row, selected, cols);
     return wrapRow(text, cols, selected ? this.paint("selected") : undefined);
   }
 
@@ -20079,54 +20020,6 @@ export class SidebarController {
     this.remoteCloseRendered = true;
     return { lines };
   }
-}
-
-/**
- * Word-wraps text with hard line breaks into at most `maxLines` rows of
- * visible width `cols`. A single word wider than the pane is ellipsized.
- * When the content overflows the reserved rows, the last row carries an
- * explicit truncation marker instead of silently dropping text.
- */
-/**
- * Column-safe wrapping of one bounded field into at most `maxLines` rows of
- * visible width `cols`. Grapheme clusters (including spaces and wide Unicode)
- * are preserved in order; a token longer than a row is split across rows
- * rather than immediately ellipsized. When the content overflows the reserved
- * rows, the last row carries an explicit truncation marker instead of silently
- * dropping text.
- */
-function wrapBoundedField(text: string, cols: number, maxLines: number): string[] {
-  const lines: string[] = [];
-  let current = "";
-  let truncated = false;
-  for (const { segment: char } of detailGraphemes.segment(text)) {
-    if (lines.length >= maxLines) {
-      truncated = true;
-      break;
-    }
-    const candidate = current + char;
-    if (visibleWidth(candidate) <= cols) {
-      current = candidate;
-    } else {
-      lines.push(current);
-      current = char; // preserve the character (including spaces) on the new row
-      if (lines.length >= maxLines) {
-        truncated = true;
-        break;
-      }
-    }
-  }
-  if (current !== "") {
-    if (lines.length < maxLines) lines.push(current);
-    else truncated = true;
-  }
-  if (truncated && lines.length > 0) {
-    const last = lines[lines.length - 1];
-    const base = truncateToWidth(last, Math.max(1, cols - 3), "", true);
-    lines[lines.length - 1] = `${base}...`;
-  }
-  while (lines.length < maxLines) lines.push("");
-  return lines.slice(0, maxLines);
 }
 
 function renderActivityLines(activity: readonly string[], cols: number): string[] {

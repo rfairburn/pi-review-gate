@@ -149,6 +149,48 @@ export function blankLines(count: number): string[] {
 }
 
 /**
+ * Column-safe wrapping of one bounded field into at most `maxLines` rows of
+ * visible width `cols`. Grapheme clusters (including spaces and wide Unicode)
+ * are preserved in order; a token longer than a row is split across rows
+ * rather than immediately ellipsized. When the content overflows the reserved
+ * rows, the last row carries an explicit truncation marker instead of silently
+ * dropping text.
+ */
+export function wrapBoundedField(text: string, cols: number, maxLines: number): string[] {
+  const lines: string[] = [];
+  let current = "";
+  let truncated = false;
+  for (const { segment: char } of detailGraphemes.segment(text)) {
+    if (lines.length >= maxLines) {
+      truncated = true;
+      break;
+    }
+    const candidate = current + char;
+    if (visibleWidth(candidate) <= cols) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = char; // preserve the character (including spaces) on the new row
+      if (lines.length >= maxLines) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+  if (current !== "") {
+    if (lines.length < maxLines) lines.push(current);
+    else truncated = true;
+  }
+  if (truncated && lines.length > 0) {
+    const last = lines[lines.length - 1];
+    const base = truncateToWidth(last, Math.max(1, cols - 3), "", true);
+    lines[lines.length - 1] = `${base}...`;
+  }
+  while (lines.length < maxLines) lines.push("");
+  return lines.slice(0, maxLines);
+}
+
+/**
  * The rows one labeled native field occupies, in pane order.
  *
  * The label belongs beside the field's editable body row, which the field

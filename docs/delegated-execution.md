@@ -136,8 +136,8 @@ per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch
   live widget use the same order, so they agree after a failover; the one
   difference is a task with only an entry ID, which they look up in current
   settings. `SubtasksInspect` also puts the label on one line and cuts it at 200
-  characters. An operation that
-  fails after input validation returns a snapshot scoped to the execution (and
+  characters. For ordinary operational failures, the shared failure handler
+  returns an inspection snapshot scoped to the execution (and
   exact task) the request actually named — or, when it named neither, the sole
   associated execution for operations that act on an existing one (several
   associated executions are reported as unresolved rather than guessed) — never
@@ -162,6 +162,10 @@ per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch
   reads its actual tool-call rows. Durable records are never trimmed by a
   failure result. A target no execution owns reports that no scoped snapshot is
   available instead of replaying unrelated groups or silently selecting one.
+  This scope applies to the snapshot. A separate conflict prompt can list
+  other gates in the session, except for the target-specific handling of
+  `SubtasksForceMerge`. Model admission refusals return a diagnostic without
+  a snapshot, even when adding to a known execution.
   Read-only evidence-navigation selector failures (a mistyped `entryId`, unknown
   `callId`, malformed or expired `cursor`, or out-of-range `index`) keep their
   concise task-scoped diagnostic with a bounded navigation hint and never other
@@ -1102,10 +1106,20 @@ landing into that target, identifies the owning task and paths in
 orchestrator turn. When separate groups target different repositories, each
 target keeps its own independent gate: concurrent conflicts retain their own
 block, inspection entry, and cleanup, and resolving one target never releases
-another target's block. After resolving the files, use `SubtasksMarkClean`; it
-verifies that markers are gone in every outstanding gate before clearing any of
-them, checkpoints each resolution (only for gates on the parent session's own
-workspace), clears the gates, and wakes queued landings.
+another target's block. Resolve and verify all files before calling
+`SubtasksMarkClean`. It checks all outstanding gates before clearing any:
+it scans ordinary conflict paths for markers and checks for saved worker
+copies alongside preserved conflicts. It does not scan preserved paths for
+markers. Your call attests to their resolution, including recorded deletions.
+These checks cannot prove resolution: a failed file read counts as empty
+and a failed lookup of a saved copy counts as absent. Successful clearance
+marks the task landed and wakes queued landings. It does not certify the
+resolution as independently reviewed or guarantee a primary review.
+With landed-change review enabled, clearance skips the parent checkpoint
+step. Otherwise, that step cannot advance a filesystem baseline for a
+manually resolved conflict, and a tool-based baseline has no filesystem
+checkpoint to advance. Gates on other workspaces never enter the parent
+baseline.
 
 If a conflicting edit appears only at the final workspace recheck, the task
 does not write markers or change the workspace. Its failure notification gives
@@ -1433,17 +1447,17 @@ failure story above, while already-delivered turn results remain authoritative a
 cancellation and child settlement keep their existing behavior. This describes
 containment of a dead stdin transport, not a broader crash or resilience guarantee.
 
-Every failed or non-landed execution-tool operation returns the complete group
-and task inspection: durable handles, current source disposition, commands and
-acknowledgements, incidents, checkpoint/bundle data, artifact paths, conflicts,
-and concrete recovery actions. The one exception is a read-only
-evidence-navigation selector failure on a valid, authorized `taskId` (a mistyped
-`entryId`, unknown `callId`, malformed or expired `cursor`, or out-of-range
-`index`): that error returns a concise task-scoped diagnostic with a bounded
-navigation hint and never the unrelated executions' inventory, IDs, titles,
-artifact paths, or recovery history. Otherwise this state remains inspectable
-after compaction or an exact-session restart. Only `landed` means that worker
-changes reached the source workspace.
+For an isolated execute task, only `landed` confirms a completed landing.
+A conflict may already have applied clean paths. A successful non-landed
+operation returns an ordinary result, not a failure snapshot.
+
+The ordinary failure handler returns the bounded inspection snapshot
+described above for a resolved target, not a complete group history.
+Validation errors and model admission refusals return diagnostics without
+a snapshot. Evidence-navigation selector errors on an authorized task
+return a task-scoped hint. Use
+`SubtasksInspect` for durable details after compaction or an exact-session
+restart.
 
 ## Subtask evidence
 

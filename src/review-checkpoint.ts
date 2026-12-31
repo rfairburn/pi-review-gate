@@ -461,6 +461,14 @@ export function hasAmbientGitCheckpointRedirect(): boolean {
   ].some((key) => (process.env[key] ?? "") !== "");
 }
 
+/** Remove only the one line ending Git appends to a path; any other whitespace
+ * belongs to the path. */
+function withoutFinalNewline(stdout: string): string {
+  return stdout.endsWith("\r\n") ? stdout.slice(0, -2)
+    : stdout.endsWith("\n") ? stdout.slice(0, -1)
+      : stdout;
+}
+
 type GitRoot =
   | { kind: "git"; root: string }
   | { kind: "raw" }
@@ -477,16 +485,12 @@ async function gitRoot(root: string, strict = false, signal?: AbortSignal): Prom
   }
   const out = await command(root, ["rev-parse", "--show-toplevel"], env, signal);
   if (out.code === 0) {
-    const top = out.stdout.endsWith("\r\n") ? out.stdout.slice(0, -2)
-      : out.stdout.endsWith("\n") ? out.stdout.slice(0, -1)
-        : out.stdout;
+    const top = withoutFinalNewline(out.stdout);
     if (!top) return { kind: "broken" };
     const canonicalTop = await realpath(resolve(top));
-    const withinRepository = relative(canonicalTop, root);
     // A misleading discovery result must never redirect a parent checkpoint
     // to a different checkout and silently report local edits as unchanged.
-    if (withinRepository === ".." || withinRepository.startsWith(`..${sep}`) || isAbsolute(withinRepository))
-      return { kind: "broken" };
+    if (!within(canonicalTop, root)) return { kind: "broken" };
     return { kind: "git", root: canonicalTop };
   }
   if (process.env.GIT_DIR) return { kind: "broken" };
@@ -942,14 +946,11 @@ export function reviewCheckpointGitAbsenceSync(root: string): ReviewCheckpointGi
   // A spawn failure, a timeout, or a signal death is never proof of absence.
   if (out.error !== undefined || out.signal !== null || typeof out.status !== "number") return indeterminate();
   if (out.status === 0) {
-    const top = out.stdout.endsWith("\r\n") ? out.stdout.slice(0, -2)
-      : out.stdout.endsWith("\n") ? out.stdout.slice(0, -1)
-        : out.stdout;
+    const top = withoutFinalNewline(out.stdout);
     if (!top) return indeterminate();
     let canonicalTop: string;
     try { canonicalTop = realpathSync(resolve(top)); } catch { return indeterminate(); }
-    const within = relative(canonicalTop, dir);
-    if (within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) return indeterminate();
+    if (!within(canonicalTop, dir)) return indeterminate();
     return { root: dir, kind: "present" };
   }
   if (process.env.GIT_DIR) return indeterminate();

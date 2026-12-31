@@ -468,6 +468,24 @@ function reviewerSuite(dir: string): { invocationMarker: string; reviewers: Reco
   };
 }
 
+/**
+ * Write the scheduled-turn config, select it through the environment, and
+ * return a freshly reset scheduler runtime. The caller enables the runtime and
+ * owns stopping it.
+ */
+function prepareSchedulerRuntime(dir: string, reviewers: Record<string, unknown>): ReturnType<typeof getSchedulerRuntime> {
+  const configPath = join(dir, "review-gate.json");
+  writeFileSync(configPath, JSON.stringify({
+    ...indexTestConfig,
+    scheduledTasks: { "task-turn": orchestratorEntry },
+    ...reviewers,
+  }), "utf8");
+  process.env.PI_REVIEW_GATE_CONFIG = configPath;
+
+  resetSchedulerRuntimeForTests();
+  return getSchedulerRuntime();
+}
+
 interface StartedSession {
   machine: HostMachine;
   tracker: ScheduledOrchestratorTurnTracker;
@@ -506,17 +524,8 @@ async function startScheduledSession(
   // rewrites its sidecar. Keep both out of the review diff so they cannot
   // themselves create a fresh change and an endless review loop.
   writeFileSync(join(dir, ".gitignore"), "reviewer-invocations.txt\nsessions/\n", "utf8");
-  const configPath = join(dir, "review-gate.json");
   const { invocationMarker, reviewers } = reviewerSuite(dir);
-  writeFileSync(configPath, JSON.stringify({
-    ...indexTestConfig,
-    scheduledTasks: { "task-turn": orchestratorEntry },
-    ...reviewers,
-  }), "utf8");
-  process.env.PI_REVIEW_GATE_CONFIG = configPath;
-
-  resetSchedulerRuntimeForTests();
-  const schedulerRuntime = getSchedulerRuntime();
+  const schedulerRuntime = prepareSchedulerRuntime(dir, reviewers);
   schedulerRuntime.setEnabled(true);
 
   const machine = new HostMachine(dir, sessionsFile(dir), modelPhase, variant);
@@ -915,16 +924,7 @@ test("a host without the message_start hook has the scheduled orchestrator dispa
   try {
     const sessionsDir = join(dir, "sessions");
     mkdirSync(sessionsDir, { recursive: true });
-    const configPath = join(dir, "review-gate.json");
-    writeFileSync(configPath, JSON.stringify({
-      ...indexTestConfig,
-      scheduledTasks: { "task-turn": orchestratorEntry },
-      ...reviewerSuite(dir).reviewers,
-    }), "utf8");
-    process.env.PI_REVIEW_GATE_CONFIG = configPath;
-
-    resetSchedulerRuntimeForTests();
-    schedulerRuntime = getSchedulerRuntime();
+    schedulerRuntime = prepareSchedulerRuntime(dir, reviewerSuite(dir).reviewers);
     schedulerRuntime.setEnabled(true);
     const machine = new HostMachine(dir, join(sessionsDir, "turn-lifecycle.jsonl"), () => undefined);
     machine.rejectsEvent = new Set(["message_start"]);

@@ -36,6 +36,11 @@ import {
 import { retainedChoice, retainedSelect } from "./menu";
 import { editSettingText } from "./text-input";
 
+/** A choice picker's option text; the same text maps the selection back to its value. */
+function optionLabel(label: string, isCurrent: boolean): string {
+  return `${label}${isCurrent ? "  current" : ""}`;
+}
+
 export async function selectSubtaskNotifications(
   ui: UiContext,
   current: SubtaskNotificationMode,
@@ -44,9 +49,9 @@ export async function selectSubtaskNotifications(
     { label: "Quiet — terminal and recovery events", value: "quiet" },
     { label: "Noisy — include running and reviewing", value: "noisy" },
   ];
-  const options = rows.map((row) => `${row.label}${row.value === current ? "  current" : ""}`);
+  const options = rows.map((row) => optionLabel(row.label, row.value === current));
   const selected = await retainedChoice(ui, "Subtask notifications", options);
-  return rows.find((row) => selected === `${row.label}${row.value === current ? "  current" : ""}`)?.value ?? current;
+  return rows.find((row) => selected === optionLabel(row.label, row.value === current))?.value ?? current;
 }
 
 /** The short label one notification mode carries on a menu row. */
@@ -138,9 +143,9 @@ export async function selectSubtaskSettings(
 }
 
 export async function selectOperatingMode(ui: UiContext, current: OperatingMode): Promise<OperatingMode> {
-  const options = OPERATING_MODES.map((mode) => `${OPERATING_MODE_LABELS[mode]}${mode === current ? "  current" : ""}`);
+  const options = OPERATING_MODES.map((mode) => optionLabel(OPERATING_MODE_LABELS[mode], mode === current));
   const selected = await retainedChoice(ui, "Operating mode", options);
-  return OPERATING_MODES.find((mode) => selected === `${OPERATING_MODE_LABELS[mode]}${mode === current ? "  current" : ""}`) ?? current;
+  return OPERATING_MODES.find((mode) => selected === optionLabel(OPERATING_MODE_LABELS[mode], mode === current)) ?? current;
 }
 
 /** Options for the mode-cycle shortcut editor. */
@@ -205,9 +210,9 @@ export async function selectBundleRetention(ui: UiContext, current: RetainBundle
     { label: "Always", value: "always" },
     { label: "Never", value: "never" },
   ];
-  const options = rows.map((row) => `${row.label}${row.value === current ? "  current" : ""}`);
+  const options = rows.map((row) => optionLabel(row.label, row.value === current));
   const selected = await retainedChoice(ui, "Bundle retention", options);
-  return rows.find((row) => selected === `${row.label}${row.value === current ? "  current" : ""}`)?.value ?? current;
+  return rows.find((row) => selected === optionLabel(row.label, row.value === current))?.value ?? current;
 }
 
 /**

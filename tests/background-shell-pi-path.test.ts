@@ -8,12 +8,13 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import registerBackgroundShell, { reapAll } from "../src/background-shell";
+import { readOwnershipRecord } from "../src/background-shell/ownership";
 import { skipOrFail } from "./bridge-fakes";
 import { runDirectWindowsExitCases } from "./helpers/direct-windows-job";
 import { rmWithRetry } from "./helpers/temp-file-cleanup";
@@ -62,12 +63,22 @@ function windowsPowerShell51(): string {
   return join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 }
 
+/** A reaped Windows job stops when its watchdog next looks for the stop file
+ *  beside its record, so both must stay until the record is final. */
+async function jobRecordsSettled(dir: string): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  const running = () => readdirSync(dir).some((name) =>
+    name.endsWith(".job") && (readOwnershipRecord(join(dir, name))?.state ?? "running") === "running");
+  while (running() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+}
+
 /** Owned scratch with a system copy on PATH and Pi's copies in `<home>/.pi/agent/bin`. */
 function toolFixture(t: TestContext): { home: string; agentDir: string; binDir: string } {
   const original = { ...process.env };
   const root = mkdtempSync(join(tmpdir(), "prg-shell-path-"));
   t.after(async () => {
     reapAll();
+    await jobRecordsSettled(root);
     for (const key of Object.keys(process.env)) if (!(key in original)) delete process.env[key];
     Object.assign(process.env, original);
     await rmWithRetry(root, { recursive: true });

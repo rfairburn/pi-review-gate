@@ -3897,7 +3897,7 @@ jobs:
           node --test dist-test/tests/tool-protection-override.test.js dist-test/tests/tool-protection-override-admission.test.js dist-test/tests/tool-protection-override-pi-host.test.js
           node --test --test-name-pattern="^#1129:" dist-test/tests/entrypoint-native-tools.test.js
       - name: ShellStart and Pi foreground executable lookup (macOS)
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
         run: node --test dist-test/tests/background-shell-pi-path.test.js

@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep, toNamespacedPath } from "node:path";
 import test from "node:test";
 
+import { runGit, runGitBytePrefix, runGitPagedLines } from "../src/git-read/git";
 import { GIT_READ_LIMITS, GitReadEngine } from "../src/git-read/engine";
 import { GIT_READ_TOOL_NAME, registerGitReadTool, type GitReadHost } from "../src/git-read/tool";
 import { waitForProcessClose } from "./helpers/owned-fixture-root";
@@ -268,6 +269,19 @@ interface ToolResult {
 function detailsOf(result: ToolResult): Record<string, any> {
   return result.details;
 }
+
+test("GitRead runners reject already-aborted requests without spawning Git", async (t) => {
+  const spawn = t.mock.method(childProcessModule, "spawn", () => {
+    throw new Error("unexpected Git launch");
+  });
+  const options = { signal: AbortSignal.abort(), timeoutMs: 1000, maxBytes: 128, skipLines: 0, maxChars: 128 };
+  for (const run of [runGit, runGitBytePrefix, runGitPagedLines]) {
+    await assert.rejects(run("missing-git", process.cwd(), ["version"], options), {
+      name: "GitReadError", code: "aborted", message: "git version was aborted",
+    });
+    assert.equal(spawn.mock.callCount(), 0, run.name);
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Registration contract

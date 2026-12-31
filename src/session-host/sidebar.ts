@@ -176,7 +176,6 @@
  */
 
 import {
-  CURSOR_MARKER,
   getKeybindings,
   isKeyRelease,
   isKeyRepeat,
@@ -293,12 +292,12 @@ import { PEER_MAX_CONSENTS, copyPeerSnapshot, type SidebarPeerHost } from "./sid
 import { ThemePane, type DisplayedThemePane } from "./sidebar-theme-pane";
 import {
   blankLines,
-  detailGraphemes,
   labeledFieldRows,
   matchesShiftTab,
   printableOf,
   sameSettingsPaneRow,
   validHitGeometry,
+  wrapBoundedField,
   wrapExactField,
   wrapHintLines,
   wrapRow,
@@ -346,6 +345,20 @@ import type { UiContext } from "../settings/ui";
 import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
 import { parseHostObservation, type HostObservation } from "./host-observation";
 import { formatHostResourceRows, wrapHostResourceRow } from "./host-resources-view";
+import {
+  SAVED_CAPTION_MAX_CODEPOINTS,
+  SAVED_WORKSPACE_MAX_CODEPOINTS,
+  appendSavedPaneTail,
+  formatSavedKeyHint,
+  projectSavedQueryLine,
+  savedHostRow,
+  savedListLine,
+  savedNoticeLines,
+  savedPaneLayout,
+  savedQueryRow,
+  savedVisibleTop,
+  type SavedViewPaint,
+} from "./sidebar-saved-view";
 import { countCodePoints, sanitizeBounded, sanitizeCellText } from "./sidebar-text";
 
 export type { SidebarNativeCliTarget } from "./sidebar-dto-fields";
@@ -3159,7 +3172,6 @@ export const REMOTE_SAVED_UNCERTAIN_NOTICE =
   "UNCERTAIN: the remote request may have been handed off; outcome unknown";
 /** The one Host line of the New form names Local until the operator changes it. */
 const NEW_FORM_LOCAL_HOST_LABEL = "Local";
-const SAVED_HOST_PREFIX = "Host: ";
 /** The New form's one provider selection line (only when the host offers one). */
 const NEW_FORM_PROVIDER_LABEL = "Provider";
 /** The drawn label of the default provider choice. */
@@ -3236,12 +3248,6 @@ const NATIVE_ROW_RESUME_AFFORDANCE = "  Resume (enter to resume)";
 const REMOTE_CARD_COLLAPSED_ROWS = CARD_COLLAPSED_ROWS + 1;
 const REMOTE_CARD_EXPANDED_ROWS = CARD_EXPANDED_ROWS + 1;
 const ACTIVITY_INPUT_MAX_CODEPOINTS = 400;
-const SAVED_CAPTION_MAX_CODEPOINTS = 256;
-const MAX_SAVED_QUERY_DISPLAY_CODEPOINTS = 4096;
-/** Bounded recorded-workspace (cwd) display limit; the raw catalog keeps the full value for admission. */
-const SAVED_WORKSPACE_MAX_CODEPOINTS = 4096;
-/** Fixed reserved details-area height between the saved list and the footer. */
-const SAVED_DETAILS_ROWS = 3;
 /**
  * Remote Saved window sizing reuses the EXISTING metadata-lane bounds instead of
  * inventing a business limit: a request asks for at least one lane page
@@ -11059,11 +11065,8 @@ export class SidebarController {
   private remoteSavedVisibleRange(): { readonly first: number; readonly end: number } {
     const total = this.remoteSaved?.result?.total ?? 0;
     const listRows = Math.max(1, this.savedLastListRows);
-    let top = Math.min(Math.max(this.savedListTop, 0), Math.max(0, total - 1));
-    const selected = this.savedSelectedIndex;
-    if (selected < top) top = selected;
-    else if (selected >= top + listRows) top = selected - listRows + 1;
-    return { first: top, end: Math.min(total, top + listRows) };
+    const first = savedVisibleTop(this.savedListTop, this.savedSelectedIndex, listRows, total);
+    return { first, end: Math.min(total, first + listRows) };
   }
 
   /** True when a retained window intersects the rows the next render draws. */
@@ -19501,13 +19504,12 @@ export class SidebarController {
     // otherwise every row below is exactly the existing Local layout.
     const hostLine = this.savedHostLineShown();
     if (!hostLine) this.savedHostFocused = false;
-    const header = " Saved conversations ";
-    const queryRow = hostLine ? 2 : 1;
+    const queryRow = savedQueryRow(hostLine);
     const queryLine = this.renderSavedQueryLine(cols, queryRow);
     // Delete hints follow the Local picker unchanged, and for a remote choice the
     // OWNER's live delete exposure only (never this viewer's own settings).
     const deleteHints = remote === undefined || remoteOption?.deleteExposed === true;
-    const footerLines = wrapHintLines(
+    const footerHintLines = wrapHintLines(
       [
         `${this.toggleLabel} toggle / ${this.savedKeyHint("tui.select.up", "up")}/${this.savedKeyHint("tui.select.down", "down")} select`,
         `${this.savedKeyHint("tui.select.confirm", "enter")} open / ${this.savedKeyHint("tui.select.cancel", "esc")} back`,
@@ -19518,28 +19520,22 @@ export class SidebarController {
       ],
       cols,
     );
-    const notices = [this.savedError, ...(remote === undefined ? [] : [this.remoteSavedNotice]), this.savedQueryNotice]
-      .filter((message, index, all): message is string => message !== undefined && all.indexOf(message) === index);
-    const noticeLines = notices.length === 0 ? [] : wrapHintLines(notices.map((message) => `! ${message}`), cols);
+    const notices = [this.savedError, ...(remote === undefined ? [] : [this.remoteSavedNotice]), this.savedQueryNotice];
+    const noticeHintLines = savedNoticeLines(notices, cols);
     const issueCount = remote === undefined
       ? (this.pendingSavedList === undefined ? this.savedIssueCount : 0)
       : remote.result?.issueCount ?? 0;
-    const issueLines = issueCount > 0
-      ? wrapHintLines([`${issueCount} catalog issue(s) not shown`], cols)
-      : [];
-    if (footerLines === undefined || noticeLines === undefined || issueLines === undefined
-      || visibleWidth(header) > cols) {
-      return this.renderTooSmall(cols, rows);
-    }
     // The fixed details area is reserved between the list and the footer so
     // notices can never displace it or make an impossible action look done.
-    const hostRows = hostLine ? 1 : 0;
-    const fixedRows = hostRows + 2 + SAVED_DETAILS_ROWS + noticeLines.length + issueLines.length + footerLines.length;
-    const listRows = rows - fixedRows;
-    if (listRows < 1) {
+    const layout = savedPaneLayout(
+      cols, rows, hostLine, footerHintLines, noticeHintLines, issueCount,
+    );
+    if (layout === undefined) {
       return this.renderTooSmall(cols, rows);
     }
+    const { header, listRows } = layout;
     this.savedLastListRows = listRows;
+    const paint: SavedViewPaint = (role) => this.paint(role);
 
     const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
     let hostRow: number | undefined;
@@ -19547,23 +19543,21 @@ export class SidebarController {
     if (hostLine) {
       // The New form's one Host line, reused: same marker/label style, value
       // span, clipping, and drawn-geometry pointer target.
-      const hostPrefix = this.savedHostFocused ? `> ${SAVED_HOST_PREFIX}` : `  ${SAVED_HOST_PREFIX}`;
-      const hostPrefixWidth = Math.min(visibleWidth(hostPrefix), cols - 1);
-      const hostAvailable = Math.max(1, cols - hostPrefixWidth);
+      const hostFocused = this.savedHostFocused;
       const label = this.savedHost.kind === "local"
         ? NEW_FORM_LOCAL_HOST_LABEL
         : remoteOption?.label ?? this.savedHost.label;
-      const hostValue = truncateToWidth(`[ ${label} ]`, hostAvailable, "...", true);
+      const hostView = savedHostRow(hostFocused, label, cols);
       hostRow = lines.length;
-      hostValueEnd = hostPrefixWidth + Math.max(1, visibleWidth(hostValue));
-      lines.push(wrapRow(`${hostPrefix}${hostValue}`, cols));
+      hostValueEnd = hostView.valueEnd;
+      lines.push(wrapRow(hostView.text, cols));
       if (this.savedPickerId !== undefined) {
         this.formHostDisplay = Object.freeze({
           pane: "saved" as const,
           cols,
           rows,
           row: hostRow,
-          valueStart: hostPrefixWidth,
+          valueStart: hostView.valueStart,
           valueEnd: hostValueEnd,
           optionKey: this.savedHostOptionsKey(),
           formGeneration: this.savedPickerId,
@@ -19587,19 +19581,22 @@ export class SidebarController {
     if (remote !== undefined && chosenHost.kind === "remote") {
       // `chosenHost` is the captured choice above, so `remote !== undefined`
       // already implies the `kind` test; it only re-narrows the captured value.
-      y = this.renderRemoteSavedRows(remote, chosenHost.hostId, remoteOption, lines, listRows, cols, rows, previousCandidate);
+      y = this.renderRemoteSavedRows(
+        remote, chosenHost.hostId, remoteOption, lines, listRows, cols, rows,
+        previousCandidate, paint,
+      );
     } else if (this.pendingSavedList !== undefined) {
-      lines.push(wrapRow(" Loading saved conversations... ", cols));
+      lines.push(savedListLine({ kind: "loading" }, cols, paint));
       y += 1;
     } else if (this.savedRows.length === 0) {
       // A failed listing never establishes an empty catalog; only a
       // successful issue-free empty one says "No saved conversations".
       if (this.savedError === undefined) {
-        lines.push(wrapRow(
-          this.savedQuery.trim().length > 0 ? " No matching saved conversations "
-            : this.savedIssueCount > 0 ? " No conversations could be listed " : " No saved conversations ",
-          cols,
-        ));
+        lines.push(savedListLine({
+          kind: "empty",
+          query: this.savedQuery,
+          issueCount: this.savedIssueCount,
+        }, cols, paint));
         y += 1;
       }
     } else {
@@ -19609,7 +19606,9 @@ export class SidebarController {
       while (index < this.savedRows.length && y < listRows) {
         const row = this.savedRows[index];
         displayed.push({ paneRow: lines.length, index, entry: row });
-        lines.push(this.renderSavedRow(row, index === this.savedSelectedIndex, cols));
+        lines.push(savedListLine({
+          kind: "row", row, selected: index === this.savedSelectedIndex,
+        }, cols, paint));
         y += 1;
         index += 1;
       }
@@ -19617,9 +19616,7 @@ export class SidebarController {
       // can target only a row the user actually saw; undrawn/hidden rows stay refused.
       this.displayedSavedRows = { cols, rows, entries: displayed };
     }
-    // Pad the list window so the details area sits at a fixed position (just
-    // above the footer), not floating up when there are few rows.
-    lines.push(...blankLines(Math.max(0, listRows - y)));
+    // The view pads the list window before assembling the fixed details area.
     // Fixed details area for the highlighted row, updated in the same frame as
     // the list highlight. Empty (never a fabricated workspace) while loading,
     // empty, or failed; late listings are fenced by the pending request.
@@ -19632,13 +19629,7 @@ export class SidebarController {
       : this.pendingSavedList === undefined && this.savedRows.length > 0
         ? this.savedRows[this.savedSelectedIndex]
         : undefined;
-    for (const detailLine of this.renderSavedDetails(selectedRow, cols)) {
-      lines.push(wrapRow(detailLine, cols));
-    }
-    for (const noticeLine of noticeLines) lines.push(wrapRow(noticeLine, cols));
-    for (const issueLine of issueLines) lines.push(wrapRow(issueLine, cols));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
-    for (const footerLine of footerLines) lines.push(wrapRow(footerLine, cols, this.paint("hint")));
+    appendSavedPaneTail(lines, layout, cols, rows, y, selectedRow, paint);
     return {
       lines,
       // While the Host line owns focus the hardware cursor belongs to it.
@@ -19668,31 +19659,30 @@ export class SidebarController {
     cols: number,
     rows: number,
     previousCandidate: SavedPickerCandidate | undefined,
+    paint: SavedViewPaint,
   ): number {
     const result = remote.result;
     const catalog = remote.catalog;
     if (result === undefined || catalog === undefined) {
       const unusable = this.remoteSavedUnusableText(option);
       if (remote.resultRead !== undefined) {
-        lines.push(wrapRow(" Loading saved conversations... ", cols));
+        lines.push(savedListLine({ kind: "loading" }, cols, paint));
         return 1;
       }
       if (unusable !== undefined) {
-        lines.push(wrapRow(` ${unusable} `, cols));
+        lines.push(savedListLine({ kind: "remote-unavailable", message: unusable }, cols, paint));
         return 1;
       }
       if (this.savedError === undefined && this.remoteSavedNotice === undefined) {
-        lines.push(wrapRow(" Not loaded; edit the query or choose the host again ", cols));
+        lines.push(savedListLine({ kind: "not-loaded" }, cols, paint));
         return 1;
       }
       return 0;
     }
     if (result.total === 0) {
-      lines.push(wrapRow(
-        this.savedQuery.trim().length > 0 ? " No matching saved conversations "
-          : result.issueCount > 0 ? " No conversations could be listed " : " No saved conversations ",
-        cols,
-      ));
+      lines.push(savedListLine({
+        kind: "empty", query: this.savedQuery, issueCount: result.issueCount,
+      }, cols, paint));
       return 1;
     }
     if (this.savedSelectedIndex >= result.total) {
@@ -19708,8 +19698,9 @@ export class SidebarController {
       const cached = this.remoteSavedRowAt(index);
       if (cached === undefined) {
         // A placeholder is not a row: no hit target, no details, no authority.
-        lines.push(wrapRow(`${index === selected ? "> " : "  "}loading...`, cols,
-          index === selected ? this.paint("selected") : undefined));
+        lines.push(savedListLine({
+          kind: "placeholder", selected: index === selected,
+        }, cols, paint));
       } else {
         const identity: RemoteSavedRowIdentity = Object.freeze({
           hostId,
@@ -19720,7 +19711,9 @@ export class SidebarController {
         });
         displayed.push({ paneRow: lines.length, index, entry: cached.row, remote: identity });
         drawn.push(Object.freeze({ paneRow: lines.length, index, entryId: cached.entryId }));
-        lines.push(this.renderSavedRow(cached.row, index === selected, cols));
+        lines.push(savedListLine({
+          kind: "row", row: cached.row, selected: index === selected,
+        }, cols, paint));
       }
       y += 1;
     }
@@ -19782,57 +19775,17 @@ export class SidebarController {
   } {
     let rendered: string[];
     try { rendered = input?.render(cols) ?? []; } catch { rendered = []; }
-    const source = rendered[0] ?? "";
-    const markerIndex = source.indexOf(CURSOR_MARKER);
-    const beforeMarker = markerIndex >= 0 ? source.slice(0, markerIndex) : source;
-    const safeBefore = sanitizeBounded(beforeMarker, MAX_SAVED_QUERY_DISPLAY_CODEPOINTS);
-    const withoutMarker = source.split(CURSOR_MARKER).join("");
-    const safeLine = sanitizeBounded(withoutMarker, MAX_SAVED_QUERY_DISPLAY_CODEPOINTS);
-    // A pointer column means the same cell to the native Input only when
-    // display sanitizing removed no visible cell from its single row.
-    const columnsPreserved = rendered.length === 1 && visibleWidth(safeLine) === visibleWidth(withoutMarker)
-      && visibleWidth(safeLine) <= cols;
-    return {
-      ...(columnsPreserved ? { mouseSource: source } : {}),
-      line: wrapRow(safeLine, cols),
-      cursor: {
-        column: Math.min(visibleWidth(safeBefore), cols - 1),
-        row,
-      },
-    };
+    return projectSavedQueryLine(rendered, cols, row);
   }
 
   private savedKeyHint(action: SidebarSavedPickerAction, fallback: string, input = this.savedQueryInput): string {
     try {
       const keys = input?.keys?.(action);
       if (keys !== undefined && keys.length > 0) {
-        return keys.map((key) => key === "escape" ? "esc" : key).join("/");
+        return formatSavedKeyHint(keys);
       }
     } catch { /* render a truthful native default if the manager is unavailable */ }
     return fallback;
-  }
-
-  /**
-   * The fixed details area for one highlighted saved row: the conversation
-   * caption and its EXACT recorded workspace, wrapped within the reserved
-   * rows. A missing recorded workspace renders as unavailable, never a
-   * current-workspace guess. Display only; it never feeds admission.
-   */
-  private renderSavedDetails(row: SidebarSavedRow | undefined, cols: number): string[] {
-    if (row === undefined) {
-      return blankLines(SAVED_DETAILS_ROWS);
-    }
-    const caption = sanitizeBounded(row.caption, SAVED_CAPTION_MAX_CODEPOINTS);
-    const workspace = row.cwd !== undefined
-      ? sanitizeBounded(row.cwd, SAVED_WORKSPACE_MAX_CODEPOINTS)
-      : "workspace unavailable";
-    // Reserve independent capacity for each field so a long multiword caption
-    // cannot consume every row and hide the workspace (and vice versa). The
-    // caption gets one row; the workspace gets the remaining rows with
-    // column-safe wrapping that splits long path tokens across rows.
-    const captionLines = wrapBoundedField(caption, cols, 1);
-    const workspaceLines = wrapBoundedField(workspace, cols, SAVED_DETAILS_ROWS - 1);
-    return [...captionLines, ...workspaceLines];
   }
 
   /**
@@ -19841,41 +19794,9 @@ export class SidebarController {
    * top is absolute either way.
    */
   private savedScrollWindow(listRows: number, count: number): number {
-    const maxTop = Math.max(0, count - 1);
-    let top = Math.min(Math.max(this.savedListTop, 0), maxTop);
-    if (this.savedSelectedIndex < top) {
-      top = this.savedSelectedIndex;
-    } else if (this.savedSelectedIndex >= top + listRows) {
-      top = this.savedSelectedIndex - listRows + 1;
-    }
+    const top = savedVisibleTop(this.savedListTop, this.savedSelectedIndex, listRows, count);
     this.savedListTop = top;
     return top;
-  }
-
-  private renderSavedRow(row: SidebarSavedRow, selected: boolean, cols: number): string {
-    const marker = selected ? "> " : "  ";
-    const markerWidth = visibleWidth(marker);
-    const caption = sanitizeBounded(row.caption, SAVED_CAPTION_MAX_CODEPOINTS);
-    let text: string;
-    if (row.cwd !== undefined) {
-      // One single line per entry: caption and recorded workspace summaries,
-      // each fairly bounded and visibly ellipsized. The caption stays the
-      // row's leading identity so picker witnesses keep matching.
-      const separator = " | ";
-      const available = Math.max(0, cols - markerWidth - visibleWidth(separator));
-      const captionWidth = Math.floor(available / 2);
-      const cwdWidth = Math.max(0, available - captionWidth);
-      const cwd = sanitizeBounded(row.cwd, SAVED_WORKSPACE_MAX_CODEPOINTS);
-      const visibleCaption = captionWidth > 0 ? truncateToWidth(caption, captionWidth, "...", true) : "";
-      const visibleCwd = cwdWidth > 0 ? truncateToWidth(cwd, cwdWidth, "...", true) : "";
-      text = `${marker}${visibleCaption}${separator}${visibleCwd}`;
-    } else {
-      // No recorded workspace: caption only, never a fabricated default.
-      const labelWidth = Math.max(0, cols - markerWidth);
-      const visibleLabel = labelWidth > 0 ? truncateToWidth(caption, labelWidth, "...", true) : "";
-      text = `${marker}${visibleLabel}`;
-    }
-    return wrapRow(text, cols, selected ? this.paint("selected") : undefined);
   }
 
   private renderConfirmPane(cols: number, rows: number): { lines: string[] } {
@@ -20079,54 +20000,6 @@ export class SidebarController {
     this.remoteCloseRendered = true;
     return { lines };
   }
-}
-
-/**
- * Word-wraps text with hard line breaks into at most `maxLines` rows of
- * visible width `cols`. A single word wider than the pane is ellipsized.
- * When the content overflows the reserved rows, the last row carries an
- * explicit truncation marker instead of silently dropping text.
- */
-/**
- * Column-safe wrapping of one bounded field into at most `maxLines` rows of
- * visible width `cols`. Grapheme clusters (including spaces and wide Unicode)
- * are preserved in order; a token longer than a row is split across rows
- * rather than immediately ellipsized. When the content overflows the reserved
- * rows, the last row carries an explicit truncation marker instead of silently
- * dropping text.
- */
-function wrapBoundedField(text: string, cols: number, maxLines: number): string[] {
-  const lines: string[] = [];
-  let current = "";
-  let truncated = false;
-  for (const { segment: char } of detailGraphemes.segment(text)) {
-    if (lines.length >= maxLines) {
-      truncated = true;
-      break;
-    }
-    const candidate = current + char;
-    if (visibleWidth(candidate) <= cols) {
-      current = candidate;
-    } else {
-      lines.push(current);
-      current = char; // preserve the character (including spaces) on the new row
-      if (lines.length >= maxLines) {
-        truncated = true;
-        break;
-      }
-    }
-  }
-  if (current !== "") {
-    if (lines.length < maxLines) lines.push(current);
-    else truncated = true;
-  }
-  if (truncated && lines.length > 0) {
-    const last = lines[lines.length - 1];
-    const base = truncateToWidth(last, Math.max(1, cols - 3), "", true);
-    lines[lines.length - 1] = `${base}...`;
-  }
-  while (lines.length < maxLines) lines.push("");
-  return lines.slice(0, maxLines);
 }
 
 function renderActivityLines(activity: readonly string[], cols: number): string[] {

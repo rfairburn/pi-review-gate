@@ -169,7 +169,6 @@ import type { OwningHostService } from "../owning-host-service";
 import type { TerminalInputModes } from "../terminal-surface";
 import type {
 	PeerUiCommand,
-	PeerUiConsent,
 	PeerUiHost,
 	PeerUiHostReviewSettings,
 	PeerUiSettings,
@@ -198,6 +197,7 @@ import {
 	type PeerHost,
 	type PeerPairingRequest,
 } from "./peer-host";
+import { PeerConsents, UNKNOWN_PEER_LABEL } from "./peer-consents";
 import {
 	DEFAULT_SESSION_CONTENT_BOUNDS,
 	nativeIoSourceEquals,
@@ -390,9 +390,6 @@ export function machineLabel(): string {
 	} catch { /* No OS host name available. */ }
 	return "pi-session-host";
 }
-
-/** Display label for a receiving fact that has no accepted identity record. */
-const UNKNOWN_PEER_LABEL = "Unknown peer";
 
 /** The real human approval window in the sidebar; never a grant lifetime. */
 export const PEER_UI_CONSENT_WINDOW_MS = 120_000;
@@ -1018,25 +1015,6 @@ interface RouteRetry {
 	timer: AutoRetryTimer | null;
 }
 
-interface PendingConsent {
-	readonly id: string;
-	readonly kind: "incoming" | "server-key";
-	readonly label: string;
-	readonly fingerprint: string;
-	readonly endpoint: string | null;
-	readonly requestedAt: number;
-	readonly expiresAt: number;
-	/** Destination/attempt binding for a first-use key decision; null for incoming. */
-	readonly destinationId: string | null;
-	readonly attemptEpoch: number | null;
-	/** True only while this handle can still affect its live request/attempt. */
-	live(): boolean;
-	/** Apply one decision; true only when it reached a live handle. */
-	apply(decision: "approve" | "deny"): boolean;
-	/** Abandon the handle without a decision; idempotent. */
-	release(): void;
-}
-
 interface PeerFailure {
 	readonly terminal: boolean;
 	readonly message: string;
@@ -1068,10 +1046,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 function peerHandleFor(keyId: string): string {
 	return createHash("sha256").update(keyId, "utf8").digest("base64url").slice(0, 22);
-}
-
-function displayEndpoint(host: string, port: number): string {
-	return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
 }
 
 function parsePeerPortText(value: string, allowZero: boolean): number | null {
@@ -1903,7 +1877,7 @@ class OwnedPeerCoordinator implements
 	 * soon as it settles.
 	 */
 	readonly #reviewSettingsWaits = new Set<() => void>();
-	readonly #consents = new Map<string, PendingConsent>();
+	readonly #consents: PeerConsents;
 	readonly #inboundBindings = new Map<string, InboundBinding[]>();
 	// Reverse streams on a connection we dialed outlive unrelated listener
 	// restarts. They remain in the key index for Revoke and shutdown.
@@ -2084,6 +2058,12 @@ class OwnedPeerCoordinator implements
 			: Object.freeze({ authorizeInput: options.nativeIo.authorizeInput, onCopy: options.nativeIo.onCopy });
 		// Validated at construction admission: only a real `true` opts in.
 		this.#savedViewer = options.savedViewer === true;
+		this.#consents = new PeerConsents({
+			consentWindowMs: this.#consentWindowMs,
+			ownedTimer,
+			emit: () => this.#emit(),
+			onIncomingConsentArrival: (consentId) => this.#options.onIncomingConsentArrival(consentId),
+		});
 		this.#snapshot = this.#buildSnapshot(0);
 	}
 
@@ -2207,19 +2187,7 @@ class OwnedPeerCoordinator implements
 	decideConsent(id: string, decision: "approve" | "deny"): boolean {
 		if (this.#closed || typeof id !== "string") return false;
 		if (decision !== "approve" && decision !== "deny") return false;
-		const entry = this.#consents.get(id);
-		if (entry === undefined) return false;
-		if (!entry.live()) {
-			this.#consents.delete(id);
-			this.#emit();
-			return false;
-		}
-		const applied = entry.apply(decision);
-		if (this.#consents.get(id) === entry) {
-			this.#consents.delete(id);
-			this.#emit();
-		}
-		return applied;
+		return this.#consents.decide(id, decision);
 	}
 
 	perform(command: PeerUiCommand): Promise<void> {
@@ -2526,8 +2494,7 @@ class OwnedPeerCoordinator implements
 
 		// 1. Cancel owned human decisions (key approvals and pending incoming
 		//    handles) and every automatic attempt/timer before any await.
-		for (const entry of [...this.#consents.values()]) entry.release();
-		this.#consents.clear();
+		this.#consents.releaseAll();
 		// The selected content stream is local state too: its display clears and its
 		// endpoint is retired before the first await, so no continuation can publish a
 		// view after close has latched admission.
@@ -3065,20 +3032,9 @@ class OwnedPeerCoordinator implements
 			}
 			return;
 		}
-		const consentId = randomUUID();
-		const entry: PendingConsent = {
-			id: consentId,
-			kind: "incoming",
-			label: request.label,
-			fingerprint: request.peerKey.fingerprint,
-			endpoint: null,
-			requestedAt: request.requestedAt,
-			expiresAt: request.expiresAt,
-			destinationId: null,
-			attemptEpoch: null,
+		this.#consents.addIncoming(request, {
 			live: () => !this.#closed && request.isPending(),
 			apply: (decision) => {
-				if (!entry.live()) return false;
 				try {
 					if (decision !== "approve") return request.deny();
 					const applied = request.approve();
@@ -3094,22 +3050,7 @@ class OwnedPeerCoordinator implements
 					return false;
 				}
 			},
-			release: () => this.#removeConsent(entry),
-		};
-		this.#consents.set(consentId, entry);
-		this.#emit();
-		// Exactly once per NEW incoming handle: never on redraw or snapshot replay.
-		try {
-			this.#options.onIncomingConsentArrival(consentId);
-		} catch {
-			// The arrival signal is advisory; the snapshot already carries the alert.
-		}
-		// Event-wise settlement, never polling: the host's own decision path ends
-		// this alert whether it was approved, denied, expired, or lost.
-		void request.settled.then(
-			() => this.#removeConsent(entry),
-			() => this.#removeConsent(entry),
-		);
+		});
 	}
 
 	// Routes never enter either persistent store. The direct runtime remains
@@ -3191,49 +3132,32 @@ class OwnedPeerCoordinator implements
 		const store = this.#trustStore;
 		const identity = this.#currentIdentity();
 		if (!identity || !store || signal.aborted || this.#closed || this.#tearingDown) return;
-		const id = randomUUID();
-		const requestedAt = Date.now();
-		const expiresAt = requestedAt + this.#consentWindowMs;
-		const release = (): void => {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", release);
-			this.#removeConsent(entry);
-		};
-		const entry: PendingConsent = {
-			id, kind: "incoming", label: `Reverse access: ${label}`, fingerprint: key.fingerprint,
-			endpoint: null, requestedAt, expiresAt, destinationId: null, attemptEpoch: null,
-			live: () => !signal.aborted && !this.#closed && !this.#tearingDown && this.#trustStore === store
-				&& this.#preferences?.bidirectionalSyncEnabled === true && this.#networkPolicyAuthorityAvailable()
-				&& Date.now() < expiresAt && this.#consents.has(id),
-			apply: (decision) => {
-				if (!entry.live()) return false;
-				try {
-					if (decision === "approve") {
-						const receiverKeyId = identity.key.keyId;
-						store.acceptedPeers.set({ key, label, receiverKeyId, acceptedAt: Date.now() });
-						store.grants.set({ receiverKeyId, peerKeyId: key.keyId, direction: GRANT_DIRECTION,
-							capability: GRANT_CAPABILITY, grantedAt: Date.now() });
-						this.#receiverDenials.delete(key.keyId);
-						this.#routes?.refresh();
+		this.#consents.addReverse(
+			{ key, label, signal },
+			{
+				live: (expiresAt) => !signal.aborted && !this.#closed && !this.#tearingDown
+					&& this.#trustStore === store
+					&& this.#preferences?.bidirectionalSyncEnabled === true && this.#networkPolicyAuthorityAvailable()
+					&& Date.now() < expiresAt,
+				apply: (decision) => {
+					try {
+						if (decision === "approve") {
+							const receiverKeyId = identity.key.keyId;
+							store.acceptedPeers.set({ key, label, receiverKeyId, acceptedAt: Date.now() });
+							store.grants.set({ receiverKeyId, peerKeyId: key.keyId, direction: GRANT_DIRECTION,
+								capability: GRANT_CAPABILITY, grantedAt: Date.now() });
+							this.#receiverDenials.delete(key.keyId);
+							this.#routes?.refresh();
+						}
+						return true;
+					} catch (error) {
+						this.#noteStorageRefusal("trust", error, true);
+						this.#transientNotice = NOTICE.trustUnavailable;
+						return false;
 					}
-					return true;
-				} catch (error) {
-					this.#noteStorageRefusal("trust", error, true);
-					this.#transientNotice = NOTICE.trustUnavailable;
-					return false;
-				} finally {
-					release();
-				}
+				},
 			},
-			release,
-		};
-		const timer = ownedTimer(release, this.#consentWindowMs);
-		signal.addEventListener("abort", release, { once: true });
-		this.#consents.set(id, entry);
-		this.#emit();
-		try {
-			if (entry.live()) this.#options.onIncomingConsentArrival(id);
-		} catch { /* Advisory only. */ }
+		);
 	}
 
 	#ownerRuntime(id: string): DestinationRuntime | undefined {
@@ -3504,11 +3428,6 @@ class OwnedPeerCoordinator implements
 
 	// --------------------------------------------------------------- consent UI
 
-	#removeConsent(entry: PendingConsent): void {
-		if (!this.#consents.delete(entry.id)) return;
-		this.#emit();
-	}
-
 	#requestServerKeyApproval(
 		destinationId: string,
 		runtime: DestinationRuntime,
@@ -3516,57 +3435,10 @@ class OwnedPeerCoordinator implements
 		prompt: PeerServerKeyPrompt,
 	): Promise<PeerServerKeyDecision> {
 		if (this.#closed || this.#tearingDown || runtime.epoch !== epoch) return Promise.resolve("cancel");
-		const consentId = randomUUID();
-		const requestedAt = Date.now();
-		// The saved destination's alias is what the operator recognizes; the
-		// certificate's common name is only a fallback display hint.
-		const savedLabel = this.#destination(destinationId)?.label;
-		const label = savedLabel !== undefined && isValidPeerLabel(savedLabel)
-			? savedLabel
-			: prompt.label !== null && isValidPeerLabel(prompt.label)
-				? prompt.label
-				: UNKNOWN_PEER_LABEL;
-		return new Promise<PeerServerKeyDecision>((resolve) => {
-			let settled = false;
-			const finish = (decision: PeerServerKeyDecision): void => {
-				if (settled) return;
-				settled = true;
-				clearTimeout(timer);
-				this.#consents.delete(consentId);
-				resolve(decision);
-				this.#emit();
-			};
-			const timer = ownedTimer(() => finish("cancel"), this.#consentWindowMs);
-			const entry: PendingConsent = {
-				id: consentId,
-				kind: "server-key",
-				label,
-				fingerprint: prompt.key.fingerprint,
-				endpoint: displayEndpoint(prompt.host, prompt.port),
-				requestedAt,
-				expiresAt: requestedAt + this.#consentWindowMs,
-				destinationId,
-				attemptEpoch: epoch,
-				live: () => !settled
-					&& !this.#closed
-					&& runtime.epoch === epoch
-					&& runtime.mode !== null,
-				apply: (decision) => {
-					if (!entry.live()) return false;
-					finish(decision === "approve" ? "accept" : "reject");
-					return true;
-				},
-				release: () => finish("cancel"),
-			};
-			this.#consents.set(consentId, entry);
-			this.#emit();
+		return this.#consents.requestServerKey(destinationId, epoch, prompt, {
+			destinationLabel: (id) => this.#destination(id)?.label,
+			live: () => !this.#closed && runtime.epoch === epoch && runtime.mode !== null,
 		});
-	}
-
-	#releaseAttemptConsents(destinationId: string, epoch: number): void {
-		for (const entry of [...this.#consents.values()]) {
-			if (entry.destinationId === destinationId && entry.attemptEpoch === epoch) entry.release();
-		}
 	}
 
 	// ------------------------------------------------------------- destinations
@@ -4028,7 +3900,7 @@ class OwnedPeerCoordinator implements
 				runtime.mode = null;
 				if (!connected) runtime.abort = null;
 			}
-			this.#releaseAttemptConsents(id, epoch);
+			this.#consents.releaseAttempt(id, epoch);
 			// The attempt's client is released only here, after the failure was
 			// published: re-publish so a recorded storage refusal's repair state
 			// reflects the now-settled attempt instead of a stale "busy".
@@ -7769,8 +7641,7 @@ class OwnedPeerCoordinator implements
 	 * stopped, and saved preferences are untouched.
 	 */
 	#cancelOwnedNetworkWaits(): void {
-		for (const entry of [...this.#consents.values()]) entry.release();
-		this.#consents.clear();
+		this.#consents.releaseAll();
 		for (const runtime of this.#runtime.values()) {
 			this.#logActivityEnded(runtime, "storage");
 			if (runtime.retryTimer !== null) {
@@ -8286,18 +8157,6 @@ class OwnedPeerCoordinator implements
 		return Object.freeze({ supported: true, targets, availability: probed ? "probed" as const : "unknown" as const });
 	}
 
-	#consentSnapshot(entry: PendingConsent): PeerUiConsent {
-		return Object.freeze({
-			id: entry.id,
-			kind: entry.kind,
-			label: entry.label,
-			fingerprint: entry.fingerprint,
-			endpoint: entry.endpoint,
-			requestedAt: entry.requestedAt,
-			expiresAt: entry.expiresAt,
-		});
-	}
-
 	#buildSnapshot(revision: number): PeerUiSnapshot {
 		// After a repair changed (or may have changed) protection, the loaded
 		// configuration is not authority until a restart: it is shown as unknown.
@@ -8322,11 +8181,7 @@ class OwnedPeerCoordinator implements
 				interSessionCommunicationEnabled: preferences.interSessionCommunicationEnabled === true,
 			} : {}),
 		});
-		const consents = [...this.#consents.values()].sort((left, right) => (
-			left.requestedAt === right.requestedAt
-				? left.id.localeCompare(right.id)
-				: left.requestedAt - right.requestedAt
-		));
+		const consents = this.#consents.snapshot();
 		const storage = this.#storageSnapshot();
 		const savedHosts = preferences && Object.freeze(preferences.destinations.map((d) => this.#hostSnapshot(d)));
 		const hosts = savedHosts && this.#ownerHosts(savedHosts);
@@ -8339,7 +8194,7 @@ class OwnedPeerCoordinator implements
 			hosts,
 			...(savedHosts && hosts !== savedHosts ? { savedHosts } : {}),
 			trustedPeers: latched ? null : this.#trustedPeers(),
-			consents: Object.freeze(consents.map((entry) => this.#consentSnapshot(entry))),
+			consents,
 			notice: this.#transientNotice ?? this.#persistentNotice(),
 			...(storage === null ? {} : { storage }),
 		});

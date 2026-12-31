@@ -1,0 +1,1 @@
+- Keep bracketed-paste tracking in a private helper for each deny picker. Keyboard and mouse routing still share the same paste state.

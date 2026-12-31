@@ -346,29 +346,7 @@ function customDenySelect(
 
     // A bracketed paste is tracked as one paste even when the terminal
     // delivers it in several chunks (the sidebar uses the same routing).
-    let pasteActive = false;
-    let pasteCarry = "";
-    const routePaste = (data: string): boolean => {
-      let owned = pasteActive;
-      let combined = pasteCarry + data;
-      pasteCarry = "";
-      for (;;) {
-        const marker = pasteActive ? BRACKETED_PASTE_END : BRACKETED_PASTE_START;
-        const index = combined.indexOf(marker);
-        if (index < 0) {
-          // A lone Escape is the cancel key, never a paste prefix: it is
-          // also the first byte of the paste-start marker, so it is
-          // explicitly excluded (the sidebar routes it the same way).
-          if (!owned && combined === "\x1b") return false;
-          const suffixLength = markerSuffixLength(combined, marker);
-          pasteCarry = suffixLength === 0 ? "" : combined.slice(-suffixLength);
-          return owned || suffixLength > 0;
-        }
-        owned = true;
-        pasteActive = !pasteActive;
-        combined = combined.slice(index + marker.length);
-      }
-    };
+    const pasteTracker = createPasteTracker();
 
     let focused = false;
     // Where the native query Input's row and the result list's rows were
@@ -435,7 +413,7 @@ function customDenySelect(
        * paste, or at a width the last render did not use.
        */
       handleMouse: (event: TextFieldMouseEvent): TextFieldMouseResult | undefined => {
-        if (closed || pasteActive || pasteCarry.length > 0) return undefined;
+        if (closed || pasteTracker.active) return undefined;
         if (typeof event !== "object" || event === null) return undefined;
         const region = queryRegion;
         if (region !== undefined && event.width === region.width) {
@@ -473,7 +451,7 @@ function customDenySelect(
         // A bracketed paste is opaque query text: it never toggles a row,
         // never saves, and never leaves the picker. The native Input owns
         // the pasted text.
-        if (routePaste(data)) {
+        if (pasteTracker.routePaste(data)) {
           feedQuery(data);
           return;
         }
@@ -611,4 +589,41 @@ function markerSuffixLength(value: string, marker: string): number {
     if (value.endsWith(marker.slice(0, length))) return length;
   }
   return 0;
+}
+
+/** Owns one picker's bracketed-paste state and chunk router. */
+function createPasteTracker(): {
+  routePaste(data: string): boolean;
+  readonly active: boolean;
+} {
+  let pasteActive = false;
+  let pasteCarry = "";
+  const routePaste = (data: string): boolean => {
+    let owned = pasteActive;
+    let combined = pasteCarry + data;
+    pasteCarry = "";
+    for (;;) {
+      const marker = pasteActive ? BRACKETED_PASTE_END : BRACKETED_PASTE_START;
+      const index = combined.indexOf(marker);
+      if (index < 0) {
+        // A lone Escape is the cancel key, never a paste prefix: it is
+        // also the first byte of the paste-start marker, so it is
+        // explicitly excluded (the sidebar routes it the same way).
+        if (!owned && combined === "\x1b") return false;
+        const suffixLength = markerSuffixLength(combined, marker);
+        pasteCarry = suffixLength === 0 ? "" : combined.slice(-suffixLength);
+        return owned || suffixLength > 0;
+      }
+      owned = true;
+      pasteActive = !pasteActive;
+      combined = combined.slice(index + marker.length);
+    }
+  };
+
+  return {
+    routePaste,
+    get active(): boolean {
+      return pasteActive || pasteCarry.length > 0;
+    },
+  };
 }

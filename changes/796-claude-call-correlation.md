@@ -1,6 +1,7 @@
-- Isolate the native Claude tool-use replay ledger behind one per-lane owner.
+- Keep native Claude tool-use correlations and observer verdicts with their lane owner.
 
-  Spend, expiry, lookup, and bound checks now live in `native-claude-tool-calls`;
-  pending correlations, observer verdicts, lane scope, and revocation remain
-  with the instance manager. Behavior and public correlation constants are
-  unchanged.
+  The owner now records, consumes, invalidates, retires, and bounds first-scope
+  and successor correlations, including tool-name parsing and key reservation.
+  The instance manager retains actual current-scope computation, provider
+  transitions, live scope/revocation checks, and peer root proof/dispatch.
+  Behavior and public correlation constants are unchanged.

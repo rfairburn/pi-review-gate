@@ -347,12 +347,16 @@ import { parseHostObservation, type HostObservation } from "./host-observation";
 import { formatHostResourceRows, wrapHostResourceRow } from "./host-resources-view";
 import {
   SAVED_CAPTION_MAX_CODEPOINTS,
-  SAVED_DETAILS_ROWS,
   SAVED_WORKSPACE_MAX_CODEPOINTS,
   formatSavedKeyHint,
   projectSavedQueryLine,
   savedDetails,
+  savedHostRow,
+  savedNoticeLines,
+  savedPaneLayout,
+  savedQueryRow,
   savedRowText,
+  savedVisibleTop,
 } from "./sidebar-saved-view";
 import { countCodePoints, sanitizeBounded, sanitizeCellText } from "./sidebar-text";
 
@@ -3167,7 +3171,6 @@ export const REMOTE_SAVED_UNCERTAIN_NOTICE =
   "UNCERTAIN: the remote request may have been handed off; outcome unknown";
 /** The one Host line of the New form names Local until the operator changes it. */
 const NEW_FORM_LOCAL_HOST_LABEL = "Local";
-const SAVED_HOST_PREFIX = "Host: ";
 /** The New form's one provider selection line (only when the host offers one). */
 const NEW_FORM_PROVIDER_LABEL = "Provider";
 /** The drawn label of the default provider choice. */
@@ -11061,11 +11064,8 @@ export class SidebarController {
   private remoteSavedVisibleRange(): { readonly first: number; readonly end: number } {
     const total = this.remoteSaved?.result?.total ?? 0;
     const listRows = Math.max(1, this.savedLastListRows);
-    let top = Math.min(Math.max(this.savedListTop, 0), Math.max(0, total - 1));
-    const selected = this.savedSelectedIndex;
-    if (selected < top) top = selected;
-    else if (selected >= top + listRows) top = selected - listRows + 1;
-    return { first: top, end: Math.min(total, top + listRows) };
+    const first = savedVisibleTop(this.savedListTop, this.savedSelectedIndex, listRows, total);
+    return { first, end: Math.min(total, first + listRows) };
   }
 
   /** True when a retained window intersects the rows the next render draws. */
@@ -19503,13 +19503,12 @@ export class SidebarController {
     // otherwise every row below is exactly the existing Local layout.
     const hostLine = this.savedHostLineShown();
     if (!hostLine) this.savedHostFocused = false;
-    const header = " Saved conversations ";
-    const queryRow = hostLine ? 2 : 1;
+    const queryRow = savedQueryRow(hostLine);
     const queryLine = this.renderSavedQueryLine(cols, queryRow);
     // Delete hints follow the Local picker unchanged, and for a remote choice the
     // OWNER's live delete exposure only (never this viewer's own settings).
     const deleteHints = remote === undefined || remoteOption?.deleteExposed === true;
-    const footerLines = wrapHintLines(
+    const footerHintLines = wrapHintLines(
       [
         `${this.toggleLabel} toggle / ${this.savedKeyHint("tui.select.up", "up")}/${this.savedKeyHint("tui.select.down", "down")} select`,
         `${this.savedKeyHint("tui.select.confirm", "enter")} open / ${this.savedKeyHint("tui.select.cancel", "esc")} back`,
@@ -19520,27 +19519,20 @@ export class SidebarController {
       ],
       cols,
     );
-    const notices = [this.savedError, ...(remote === undefined ? [] : [this.remoteSavedNotice]), this.savedQueryNotice]
-      .filter((message, index, all): message is string => message !== undefined && all.indexOf(message) === index);
-    const noticeLines = notices.length === 0 ? [] : wrapHintLines(notices.map((message) => `! ${message}`), cols);
+    const notices = [this.savedError, ...(remote === undefined ? [] : [this.remoteSavedNotice]), this.savedQueryNotice];
+    const noticeHintLines = savedNoticeLines(notices, cols);
     const issueCount = remote === undefined
       ? (this.pendingSavedList === undefined ? this.savedIssueCount : 0)
       : remote.result?.issueCount ?? 0;
-    const issueLines = issueCount > 0
-      ? wrapHintLines([`${issueCount} catalog issue(s) not shown`], cols)
-      : [];
-    if (footerLines === undefined || noticeLines === undefined || issueLines === undefined
-      || visibleWidth(header) > cols) {
-      return this.renderTooSmall(cols, rows);
-    }
     // The fixed details area is reserved between the list and the footer so
     // notices can never displace it or make an impossible action look done.
-    const hostRows = hostLine ? 1 : 0;
-    const fixedRows = hostRows + 2 + SAVED_DETAILS_ROWS + noticeLines.length + issueLines.length + footerLines.length;
-    const listRows = rows - fixedRows;
-    if (listRows < 1) {
+    const layout = savedPaneLayout(
+      cols, rows, hostLine, footerHintLines, noticeHintLines, issueCount,
+    );
+    if (layout === undefined) {
       return this.renderTooSmall(cols, rows);
     }
+    const { header, listRows, footerLines, noticeLines, issueLines } = layout;
     this.savedLastListRows = listRows;
 
     const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
@@ -19549,23 +19541,21 @@ export class SidebarController {
     if (hostLine) {
       // The New form's one Host line, reused: same marker/label style, value
       // span, clipping, and drawn-geometry pointer target.
-      const hostPrefix = this.savedHostFocused ? `> ${SAVED_HOST_PREFIX}` : `  ${SAVED_HOST_PREFIX}`;
-      const hostPrefixWidth = Math.min(visibleWidth(hostPrefix), cols - 1);
-      const hostAvailable = Math.max(1, cols - hostPrefixWidth);
+      const hostFocused = this.savedHostFocused;
       const label = this.savedHost.kind === "local"
         ? NEW_FORM_LOCAL_HOST_LABEL
         : remoteOption?.label ?? this.savedHost.label;
-      const hostValue = truncateToWidth(`[ ${label} ]`, hostAvailable, "...", true);
+      const hostView = savedHostRow(hostFocused, label, cols);
       hostRow = lines.length;
-      hostValueEnd = hostPrefixWidth + Math.max(1, visibleWidth(hostValue));
-      lines.push(wrapRow(`${hostPrefix}${hostValue}`, cols));
+      hostValueEnd = hostView.valueEnd;
+      lines.push(wrapRow(hostView.text, cols));
       if (this.savedPickerId !== undefined) {
         this.formHostDisplay = Object.freeze({
           pane: "saved" as const,
           cols,
           rows,
           row: hostRow,
-          valueStart: hostPrefixWidth,
+          valueStart: hostView.valueStart,
           valueEnd: hostValueEnd,
           optionKey: this.savedHostOptionsKey(),
           formGeneration: this.savedPickerId,
@@ -19803,13 +19793,7 @@ export class SidebarController {
    * top is absolute either way.
    */
   private savedScrollWindow(listRows: number, count: number): number {
-    const maxTop = Math.max(0, count - 1);
-    let top = Math.min(Math.max(this.savedListTop, 0), maxTop);
-    if (this.savedSelectedIndex < top) {
-      top = this.savedSelectedIndex;
-    } else if (this.savedSelectedIndex >= top + listRows) {
-      top = this.savedSelectedIndex - listRows + 1;
-    }
+    const top = savedVisibleTop(this.savedListTop, this.savedSelectedIndex, listRows, count);
     this.savedListTop = top;
     return top;
   }

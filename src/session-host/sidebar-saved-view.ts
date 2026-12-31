@@ -1,13 +1,14 @@
 /**
- * Stateless presentation for Saved conversation rows, details, query lines,
- * and key hints. The controller retains native Input ownership, scrolling,
- * layout, and authority; this module receives rendered native rows and key
- * lists instead of calling into the controller.
+ * Stateless presentation for the Saved conversation pane's chrome, geometry,
+ * rows, details, query lines, and key hints. The controller retains native
+ * Input ownership, scrolling, controller state, and authority; this module
+ * receives rendered native rows, key lists, and display values instead of
+ * calling into the controller.
  */
 import { CURSOR_MARKER, truncateToWidth, visibleWidth } from "pi-session-host-tui";
 
 import type { SidebarSavedRow } from "./sidebar";
-import { blankLines, wrapBoundedField, wrapRow } from "./sidebar-pane-support";
+import { blankLines, wrapBoundedField, wrapHintLines, wrapRow } from "./sidebar-pane-support";
 import { sanitizeBounded } from "./sidebar-text";
 
 export const SAVED_CAPTION_MAX_CODEPOINTS = 256;
@@ -15,7 +16,9 @@ const MAX_SAVED_QUERY_DISPLAY_CODEPOINTS = 4096;
 /** Bounded recorded-workspace (cwd) display limit; the raw catalog keeps the full value for admission. */
 export const SAVED_WORKSPACE_MAX_CODEPOINTS = 4096;
 /** Fixed reserved details-area height between the saved list and the footer. */
-export const SAVED_DETAILS_ROWS = 3;
+const SAVED_DETAILS_ROWS = 3;
+const SAVED_HEADER = " Saved conversations ";
+const SAVED_HOST_PREFIX = "Host: ";
 
 /** Project an already-rendered native query row without owning the Input. */
 export function projectSavedQueryLine(
@@ -51,6 +54,95 @@ export function projectSavedQueryLine(
 /** Format a non-empty native key list; the controller owns the fallback. */
 export function formatSavedKeyHint(keys: readonly string[]): string {
   return keys.map((key) => key === "escape" ? "esc" : key).join("/");
+}
+
+/** The query row is below the optional Host row. */
+export function savedQueryRow(hostLine: boolean): number {
+  return hostLine ? 2 : 1;
+}
+
+/** Deduplicate and wrap the pane's bounded notices. */
+export function savedNoticeLines(
+  notices: readonly (string | undefined)[],
+  cols: number,
+): string[] | undefined {
+  const unique = notices.filter((message, index, all): message is string =>
+    message !== undefined && all.indexOf(message) === index);
+  return unique.length === 0 ? [] : wrapHintLines(unique.map((message) => `! ${message}`), cols);
+}
+
+/** Wrap the catalog-issue notice when issues were reported. */
+function savedIssueLines(issueCount: number, cols: number): string[] | undefined {
+  return issueCount > 0
+    ? wrapHintLines([`${issueCount} catalog issue(s) not shown`], cols)
+    : [];
+}
+
+/** Return the complete Saved chrome and list budget, or undefined when it cannot fit. */
+export function savedPaneLayout(
+  cols: number,
+  rows: number,
+  hostLine: boolean,
+  footerLines: readonly string[] | undefined,
+  noticeLines: readonly string[] | undefined,
+  issueCount: number,
+): {
+  readonly header: string;
+  readonly listRows: number;
+  readonly footerLines: readonly string[];
+  readonly noticeLines: readonly string[];
+  readonly issueLines: readonly string[];
+} | undefined {
+  const issueLines = savedIssueLines(issueCount, cols);
+  if (footerLines === undefined || noticeLines === undefined || issueLines === undefined
+    || visibleWidth(SAVED_HEADER) > cols) return undefined;
+  const fixedRows = savedQueryRow(hostLine) + 1 + SAVED_DETAILS_ROWS
+    + noticeLines.length + issueLines.length + footerLines.length;
+  const listRows = rows - fixedRows;
+  if (listRows < 1) return undefined;
+  return { header: SAVED_HEADER, listRows, footerLines, noticeLines, issueLines };
+}
+
+/** Build the Host row's clipped text and its drawn value span. */
+export function savedHostRow(
+  focused: boolean,
+  label: string,
+  cols: number,
+): {
+  readonly text: string;
+  readonly valueStart: number;
+  readonly valueEnd: number;
+} {
+  const prefix = focused ? `> ${SAVED_HOST_PREFIX}` : `  ${SAVED_HOST_PREFIX}`;
+  const prefixWidth = Math.min(visibleWidth(prefix), cols - 1);
+  const available = Math.max(1, cols - prefixWidth);
+  const value = truncateToWidth(`[ ${label} ]`, available, "...", true);
+  return {
+    text: `${prefix}${value}`,
+    valueStart: prefixWidth,
+    valueEnd: prefixWidth + Math.max(1, visibleWidth(value)),
+  };
+}
+
+/**
+ * Pure visible-window top shared by local rendering and remote retention.
+ * Callers retain their existing listRows normalization; the controller alone
+ * writes the returned top to savedListTop.
+ */
+export function savedVisibleTop(
+  listTop: number,
+  selectedIndex: number,
+  listRows: number,
+  count: number,
+): number {
+  const maxTop = Math.max(0, count - 1);
+  let top = Math.min(Math.max(listTop, 0), maxTop);
+  if (selectedIndex < top) {
+    top = selectedIndex;
+  } else if (selectedIndex >= top + listRows) {
+    top = selectedIndex - listRows + 1;
+  }
+  return top;
 }
 
 /**

@@ -22,6 +22,8 @@ import { resolvePiHost } from "./pi-native-mcp-fixture";
 const IS_WINDOWS = process.platform === "win32";
 const COMPETING = "prg-competing-tool";
 const PI_ONLY = "prg-pi-only-tool";
+/** Only a hang guard: a job that never reports its exit fails the case, and cleanup still runs. */
+const CASE_TIMEOUT_MS = 60_000;
 
 /** Report where the shell finds each tool, then run it by name. */
 const BASH_COMMAND = [COMPETING, PI_ONLY].map((tool) => `echo "found=$(type -P ${tool})"; ${tool}`).join("; ");
@@ -142,7 +144,7 @@ const LOOKUPS: { name: string; configure(fixture: Fixture): void; competing: "Pi
 ];
 
 for (const { name, configure, competing } of LOOKUPS) {
-  test(`ShellStart and Pi's foreground shell run the same tools with ${name}`, async (t) => {
+  test(`ShellStart and Pi's foreground shell run the same tools with ${name}`, { timeout: CASE_TIMEOUT_MS }, async (t) => {
     const pi = await loadPi(t);
     if (!pi) return;
     configure(toolFixture(t));

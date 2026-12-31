@@ -47,6 +47,24 @@ class ReleaseError extends Error {
   }
 }
 
+// Checks shared by the push and release-branch contexts: both run on main of
+// this repository at one exact commit. Appends to the caller's `problems` so
+// each caller keeps its own event check first.
+function collectMainContextProblems(env, problems) {
+  if (env.GITHUB_REF !== MAIN_REF) {
+    problems.push(`GITHUB_REF must be "${MAIN_REF}", got ${JSON.stringify(env.GITHUB_REF ?? null)}`);
+  }
+  if (env.GITHUB_REF_TYPE !== "branch") {
+    problems.push(`GITHUB_REF_TYPE must be "branch", got ${JSON.stringify(env.GITHUB_REF_TYPE ?? null)}`);
+  }
+  if (env.GITHUB_REPOSITORY !== REPOSITORY) {
+    problems.push(`GITHUB_REPOSITORY must be "${REPOSITORY}", got ${JSON.stringify(env.GITHUB_REPOSITORY ?? null)}`);
+  }
+  if (!HEX40.test(env.GITHUB_SHA ?? "")) {
+    problems.push(`GITHUB_SHA must be a 40-hex commit SHA, got ${JSON.stringify(env.GITHUB_SHA ?? null)}`);
+  }
+}
+
 // The reusable workflow is only ever published from the original push event on
 // the scoped repository's main branch. Reusable workflow_call runs inherit the
 // caller's original event context (GitHub docs: `github.event`, `github.sha`,
@@ -71,18 +89,7 @@ function assertReleaseEventContext(env) {
   if (env.GITHUB_EVENT_NAME !== "push") {
     problems.push(`GITHUB_EVENT_NAME must be "push", got ${JSON.stringify(env.GITHUB_EVENT_NAME ?? null)}`);
   }
-  if (env.GITHUB_REF !== MAIN_REF) {
-    problems.push(`GITHUB_REF must be "${MAIN_REF}", got ${JSON.stringify(env.GITHUB_REF ?? null)}`);
-  }
-  if (env.GITHUB_REF_TYPE !== "branch") {
-    problems.push(`GITHUB_REF_TYPE must be "branch", got ${JSON.stringify(env.GITHUB_REF_TYPE ?? null)}`);
-  }
-  if (env.GITHUB_REPOSITORY !== REPOSITORY) {
-    problems.push(`GITHUB_REPOSITORY must be "${REPOSITORY}", got ${JSON.stringify(env.GITHUB_REPOSITORY ?? null)}`);
-  }
-  if (!HEX40.test(env.GITHUB_SHA ?? "")) {
-    problems.push(`GITHUB_SHA must be a 40-hex commit SHA, got ${JSON.stringify(env.GITHUB_SHA ?? null)}`);
-  }
+  collectMainContextProblems(env, problems);
   if (problems.length > 0) {
     throw new ReleaseError(`release event context rejected: ${problems.join("; ")}`);
   }
@@ -195,18 +202,7 @@ function assertReleaseBranchContext(env, planText) {
   if (!RELEASE_BRANCH_EVENTS.includes(env.GITHUB_EVENT_NAME)) {
     problems.push(`a release branch plan is only accepted for ${RELEASE_BRANCH_EVENTS.map((name) => `"${name}"`).join(" or ")} events, got ${JSON.stringify(env.GITHUB_EVENT_NAME ?? null)}`);
   }
-  if (env.GITHUB_REF !== MAIN_REF) {
-    problems.push(`GITHUB_REF must be "${MAIN_REF}", got ${JSON.stringify(env.GITHUB_REF ?? null)}`);
-  }
-  if (env.GITHUB_REF_TYPE !== "branch") {
-    problems.push(`GITHUB_REF_TYPE must be "branch", got ${JSON.stringify(env.GITHUB_REF_TYPE ?? null)}`);
-  }
-  if (env.GITHUB_REPOSITORY !== REPOSITORY) {
-    problems.push(`GITHUB_REPOSITORY must be "${REPOSITORY}", got ${JSON.stringify(env.GITHUB_REPOSITORY ?? null)}`);
-  }
-  if (!HEX40.test(env.GITHUB_SHA ?? "")) {
-    problems.push(`GITHUB_SHA must be a 40-hex commit SHA, got ${JSON.stringify(env.GITHUB_SHA ?? null)}`);
-  }
+  collectMainContextProblems(env, problems);
   if (env.GITHUB_WORKFLOW_REF !== RELEASE_BRANCH_WORKFLOW_REF) {
     problems.push(`GITHUB_WORKFLOW_REF must be "${RELEASE_BRANCH_WORKFLOW_REF}"`);
   }

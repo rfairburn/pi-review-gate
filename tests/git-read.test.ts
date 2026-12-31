@@ -54,15 +54,16 @@ interface Fixture {
   root: string;
   git(...args: string[]): string;
   sha(): string;
-  commit(message: string, files?: Record<string, string>, options?: { branch?: string }): string;
+  commit(message: string, files?: Record<string, string>, options?: { branch?: string; date?: string }): string;
 }
 
 function makeFixture(name: string): Fixture {
   // Resolve symlinks (e.g. macOS /var → /private/var) so fixture paths compare
   // equal to what `git rev-parse --show-toplevel` reports.
   const root = realpathSync(mkdtempSync(join(tmpdir(), `gitread-${name}-`)));
-  const git = (...args: string[]): string =>
-    execFileSync("git", ["-C", root, ...args], { encoding: "utf8", env: FIXTURE_ENV }).trim();
+  const runGit = (env: NodeJS.ProcessEnv, ...args: string[]): string =>
+    execFileSync("git", ["-C", root, ...args], { encoding: "utf8", env }).trim();
+  const git = (...args: string[]): string => runGit(FIXTURE_ENV, ...args);
 
   git("init", "-q", "--initial-branch=main");
   git("config", "user.email", "test@example.com");
@@ -79,7 +80,9 @@ function makeFixture(name: string): Fixture {
         writeFileSync(target, content);
       }
       git("add", "-A");
-      git("commit", "-q", "-m", message, "--allow-empty");
+      const env = options.date === undefined ? FIXTURE_ENV
+        : { ...FIXTURE_ENV, GIT_AUTHOR_DATE: options.date, GIT_COMMITTER_DATE: options.date };
+      runGit(env, "commit", "-q", "-m", message, "--allow-empty");
       return git("rev-parse", "HEAD");
     },
   };
@@ -505,12 +508,13 @@ test("log path filter without follow vs with follow across a rename", async () =
 
 test("log filters: author, message (literal), since/until, pickaxe", async () => {
   await withFixture("log-filters", async (fx) => {
+    const beforeCutoff = { date: "2026-01-01T12:00:00Z" };
     fx.git("config", "user.email", "alice@example.com");
-    const a1 = fx.commit("add widget", { "w.txt": "widget v1\n" });
+    const a1 = fx.commit("add widget", { "w.txt": "widget v1\n" }, beforeCutoff);
     fx.git("config", "user.email", "bob@example.com");
-    fx.commit("tweak widget", { "w.txt": "widget v2\n" });
+    fx.commit("tweak widget", { "w.txt": "widget v2\n" }, beforeCutoff);
     fx.git("config", "user.email", "alice@example.com");
-    const a2 = fx.commit("remove widget word", { "w.txt": "gadget\n" });
+    const a2 = fx.commit("remove widget word", { "w.txt": "gadget\n" }, beforeCutoff);
 
     const engine = engineFor(fx);
     const byAuthor = await engine.execute({ action: "log", rev: "HEAD", author: "alice", limit: 20 });
@@ -539,8 +543,8 @@ test("log filters: author, message (literal), since/until, pickaxe", async () =>
     assert.equal(byAuthorLiteral.isError, false, byAuthorLiteral.text);
     assert.equal((detailsOf(byAuthorLiteral).entries as any[]).length, 0, "author is literal when message is also set");
 
-    // since in the future yields nothing (year kept below ~2038: git's date
-    // parser silently drops dates beyond int32 range, which would skip the filter).
+    // A cutoff after the fixture commits yields nothing. Keep it below 2038: Git’s date
+    // parser silently drops dates beyond int32 range, which would skip the filter.
     const none = await engine.execute({ action: "log", rev: "HEAD", since: "2027-01-01" });
     assert.equal(none.isError, false, none.text);
     assert.equal((detailsOf(none).entries as any[]).length, 0);

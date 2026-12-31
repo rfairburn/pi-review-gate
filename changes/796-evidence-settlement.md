@@ -1,7 +1,7 @@
-- Extract review evidence settlement backends and typed failure handling into a
-  shared module without changing review behavior.
+- Give review evidence settlement and all three backends one owner without
+  changing review behavior.
 
-  The review coordinator keeps its dispatcher and lifecycle orchestration while
-  checkpoint, snapshot, Git, cleanup, and evidence helpers move into the shared
-  module. The review module preserves its existing exports; this is maintenance
-  only.
+  The shared settlement module owns the dispatcher, fallback and Git-loss
+  recovery policies, and current-change collection. The review coordinator
+  retains Pi/native lifecycle, claim ownership, paused/ask, and invocation
+  orchestration; existing public exports remain intact. This is maintenance only.

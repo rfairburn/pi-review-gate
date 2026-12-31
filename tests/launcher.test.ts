@@ -1893,6 +1893,7 @@ async function makeInstalledBinFixture(
     "pi-review-gate.sh",
     "pi-review-gate-launcher.cjs",
     "prepare-application.cjs",
+    "application-input.cjs",
     "application-build.cjs",
     "managed-generations.cjs",
   ]) {

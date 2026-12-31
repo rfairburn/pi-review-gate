@@ -3276,6 +3276,21 @@ function holdFirst(server: FakeCodexAppServer, method: string): { held: () => bo
   return { held: () => held };
 }
 
+/**
+ * Never answers the first root `thread/read` after arming. `id` reads that
+ * request's id live: undefined until the read is held.
+ */
+function holdRootRead(server: FakeCodexAppServer): { id: () => unknown } {
+  let heldId: unknown;
+  server.onRequest = (method, params) => {
+    if (method !== "thread/read" || params.threadId !== ROOT || heldId !== undefined) return undefined;
+    const frame = JSON.parse(server.rawInboundFrames[server.rawInboundFrames.length - 1]!) as { id: unknown };
+    heldId = frame.id;
+    return "ignore";
+  };
+  return { id: () => heldId };
+}
+
 test("an owned async input recovery publishes at once behind a held terminal query, never with staged counts", async () => {
   const h = await startHarness({}, { limits: { requestTimeoutMs: 800 } });
   try {
@@ -3611,26 +3626,20 @@ test("a first validation made by the in-flight census is not published early by 
 test("a delayed pre-turn idle edge cannot undo first-start supersession", async () => {
   const h = await startHarness({}, { limits: { requestTimeoutMs: 2_000 } });
   try {
-    let heldId: unknown;
-    h.server.onRequest = (method, params) => {
-      if (method !== "thread/read" || params.threadId !== ROOT || heldId !== undefined) return undefined;
-      const frame = JSON.parse(h.server.rawInboundFrames[h.server.rawInboundFrames.length - 1]!) as { id: unknown };
-      heldId = frame.id;
-      return "ignore";
-    };
+    const hold = holdRootRead(h.server);
     const mark = h.observations.length;
     h.server.setStatus(ROOT, activeStatus([]));
     h.observer.supersedeCensus();
     h.observer.observeAsyncInput("pending");
-    await waitUntil(() => heldId !== undefined);
-    assert.notEqual(heldId, undefined, "the post-start root read is held");
+    await waitUntil(() => hold.id() !== undefined);
+    assert.notEqual(hold.id(), undefined, "the post-start root read is held");
 
     // An idle edge queued before the turn on the RPC connection arrives late.
     h.server.broadcast("thread/status/changed", { threadId: ROOT, status: { type: "idle" } });
     await settle(30);
     assert.equal(h.observations.length, mark, "the ambiguous idle edge publishes nothing");
 
-    const answer = JSON.parse(staleIdleRootAnswer(heldId)) as { result: { thread: Record<string, unknown> } };
+    const answer = JSON.parse(staleIdleRootAnswer(hold.id())) as { result: { thread: Record<string, unknown> } };
     answer.result.thread.status = { type: "active", activeFlags: [] };
     h.server.onRequest = null;
     h.server.sendRaw(JSON.stringify(answer));
@@ -3651,16 +3660,10 @@ test("a delayed root read that began before a newer root edge never republishes 
     assert.equal(h.latest().busy, false);
     // Hold the next census's ROOT read and remember its request id, so the
     // provider's answer can be delivered from a snapshot taken BEFORE the edge.
-    let heldId: unknown;
-    h.server.onRequest = (method, params) => {
-      if (method !== "thread/read" || params.threadId !== ROOT || heldId !== undefined) return undefined;
-      const frame = JSON.parse(h.server.rawInboundFrames[h.server.rawInboundFrames.length - 1]!) as { id: unknown };
-      heldId = frame.id;
-      return "ignore";
-    };
+    const hold = holdRootRead(h.server);
     h.observer.refresh();
-    await waitUntil(() => heldId !== undefined);
-    assert.notEqual(heldId, undefined, "the census root read is outstanding");
+    await waitUntil(() => hold.id() !== undefined);
+    assert.notEqual(hold.id(), undefined, "the census root read is outstanding");
     assert.equal(h.observer.censusInFlight, true);
 
     // The provider's newer root edge is published at once, mid-census.
@@ -3673,7 +3676,7 @@ test("a delayed root read that began before a newer root edge never republishes 
 
     // The delayed answer to the earlier read arrives AFTER the edge, still idle.
     h.server.onRequest = null;
-    h.server.sendRaw(staleIdleRootAnswer(heldId));
+    h.server.sendRaw(staleIdleRootAnswer(hold.id()));
     await h.quiet();
     assert.ok(!h.diagnostics.includes("root-read-failed"), "the delayed answer was a readable root row");
     for (const observation of h.observations.slice(mark)) {
@@ -3764,15 +3767,9 @@ for (const method of ["thread/archived", "thread/closed"] as const) {
 test("a bound root archive during the root read is not overwritten by that read", async () => {
   const h = await startHarness({}, { limits: { requestTimeoutMs: 2_000 } });
   try {
-    let heldId: unknown;
-    h.server.onRequest = (method, params) => {
-      if (method !== "thread/read" || params.threadId !== ROOT || heldId !== undefined) return undefined;
-      const frame = JSON.parse(h.server.rawInboundFrames[h.server.rawInboundFrames.length - 1]!) as { id: unknown };
-      heldId = frame.id;
-      return "ignore";
-    };
+    const hold = holdRootRead(h.server);
     h.observer.refresh();
-    await waitUntil(() => heldId !== undefined);
+    await waitUntil(() => hold.id() !== undefined);
     const mark = h.observations.length;
     h.server.broadcast("thread/archived", { threadId: ROOT });
     await waitUntil(() => h.observations.length > mark, 300);
@@ -3780,7 +3777,7 @@ test("a bound root archive during the root read is not overwritten by that read"
 
     // The earlier read is answered afterwards with the pre-archive idle snapshot.
     h.server.onRequest = null;
-    h.server.sendRaw(staleIdleRootAnswer(heldId));
+    h.server.sendRaw(staleIdleRootAnswer(hold.id()));
     await h.quiet();
     assert.ok(!h.diagnostics.includes("root-read-failed"), "the delayed answer was a readable root row");
     for (const observation of h.observations.slice(mark)) {
@@ -3819,15 +3816,9 @@ for (const failure of ["rejected", "unreadable"] as const) {
   test(`a ${failure} root read that began before a newer root edge never withdraws the recovered foreground`, async () => {
     const h = await startHarness({}, { limits: { requestTimeoutMs: 2_000 } });
     try {
-      let heldId: unknown;
-      h.server.onRequest = (method, params) => {
-        if (method !== "thread/read" || params.threadId !== ROOT || heldId !== undefined) return undefined;
-        const frame = JSON.parse(h.server.rawInboundFrames[h.server.rawInboundFrames.length - 1]!) as { id: unknown };
-        heldId = frame.id;
-        return "ignore";
-      };
+      const hold = holdRootRead(h.server);
       h.observer.refresh();
-      await waitUntil(() => heldId !== undefined);
+      await waitUntil(() => hold.id() !== undefined);
       assert.equal(h.observer.censusInFlight, true);
 
       const mark = h.observations.length;
@@ -3838,10 +3829,10 @@ for (const failure of ["rejected", "unreadable"] as const) {
 
       // The earlier read now fails: no newer status and no workspace contradiction.
       h.server.onRequest = null;
-      const answer = JSON.parse(staleIdleRootAnswer(heldId)) as { result: { thread: Record<string, unknown> } };
+      const answer = JSON.parse(staleIdleRootAnswer(hold.id())) as { result: { thread: Record<string, unknown> } };
       h.server.sendRaw(failure === "rejected"
-        ? JSON.stringify({ jsonrpc: "2.0", id: heldId, error: { code: -32603, message: "refused" } })
-        : JSON.stringify({ jsonrpc: "2.0", id: heldId, result: { thread: { ...answer.result.thread, status: { type: "unheardOf" } } } }));
+        ? JSON.stringify({ jsonrpc: "2.0", id: hold.id(), error: { code: -32603, message: "refused" } })
+        : JSON.stringify({ jsonrpc: "2.0", id: hold.id(), result: { thread: { ...answer.result.thread, status: { type: "unheardOf" } } } }));
       await h.quiet();
       assert.ok(h.diagnostics.includes("root-read-failed"), "the read failure is still its own fact");
       for (const observation of h.observations.slice(mark)) {
@@ -4019,19 +4010,13 @@ for (const withdrawal of ["systemError", "notLoaded", "thread/closed"] as const)
     try {
       assert.equal(h.latest().busy, false, "the committed pre-turn card is Ready");
       // The root's first own turn begins; the replacement census's root read is held.
-      let heldId: unknown;
-      h.server.onRequest = (method, params) => {
-        if (method !== "thread/read" || params.threadId !== ROOT || heldId !== undefined) return undefined;
-        const frame = JSON.parse(h.server.rawInboundFrames[h.server.rawInboundFrames.length - 1]!) as { id: unknown };
-        heldId = frame.id;
-        return "ignore";
-      };
+      const hold = holdRootRead(h.server);
       const mark = h.observations.length;
       h.server.setStatus(ROOT, activeStatus([]));
       h.observer.supersedeCensus();
       h.observer.observeAsyncInput("pending");
-      await waitUntil(() => heldId !== undefined);
-      assert.notEqual(heldId, undefined, "the replacement census is held at its own root read");
+      await waitUntil(() => hold.id() !== undefined);
+      assert.notEqual(hold.id(), undefined, "the replacement census is held at its own root read");
       assert.equal(h.observations.length, mark, "the pre-turn Ready is not republished");
 
       // A withdrawal edge publishes its actual unknown at once.
@@ -4053,7 +4038,7 @@ for (const withdrawal of ["systemError", "notLoaded", "thread/closed"] as const)
 
       // The held read answers; it began before the withdrawal, so its status is
       // not applied, and its census commits with the root still unknown.
-      const answer = JSON.parse(staleIdleRootAnswer(heldId)) as { result: { thread: Record<string, unknown> } };
+      const answer = JSON.parse(staleIdleRootAnswer(hold.id())) as { result: { thread: Record<string, unknown> } };
       answer.result.thread.status = { type: "active", activeFlags: [] };
       h.server.onRequest = null;
       h.server.sendRaw(JSON.stringify(answer));

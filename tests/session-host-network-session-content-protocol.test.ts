@@ -611,13 +611,7 @@ test("a normal viewport above 64 KiB pages across bounded messages and reassembl
 		assert.ok(size <= DEFAULT_SESSION_CONTENT_BOUNDS.maxFrameBytes, `message ${size} fits one channel message`);
 	}
 
-	const assembler = createSessionContentTransferAssembler();
-	const decoded = framesOf(built);
-	let snapshot: SessionContentSnapshot | undefined;
-	for (const message of decoded) {
-		const completed = assembler.accept(message);
-		if (completed !== undefined) snapshot = completed;
-	}
+	const snapshot = assembleContent(built);
 	assert.ok(snapshot);
 	assert.equal(snapshot.frame.lines.length, frame.rows, "the complete row count crosses unchanged");
 	assert.deepEqual(snapshot.frame.lines, frame.lines, "no row was dropped or trimmed");
@@ -667,12 +661,7 @@ test("a native viewport carrying a multi-message PNG keeps the payload intact", 
 	for (const size of built.messageBytes) {
 		assert.ok(size <= DEFAULT_SESSION_CONTENT_BOUNDS.maxFrameBytes);
 	}
-	const assembler = createSessionContentTransferAssembler();
-	let snapshot: SessionContentSnapshot | undefined;
-	for (const message of framesOf(built)) {
-		const completed = assembler.accept(message);
-		if (completed !== undefined) snapshot = completed;
-	}
+	const snapshot = assembleContent(built);
 	assert.ok(snapshot);
 	assert.equal(snapshot.frame.graphics?.images[0]?.base64, png, "the PNG payload crosses whole, never filtered");
 	assert.equal(snapshot.frame.graphics?.images[0]?.widthPx, 128);
@@ -1289,12 +1278,7 @@ test("a tall top-clipped native placement anchored above a short viewport is pre
 	assert.deepEqual(decoded.graphics?.fallbacks[0]?.clip, clip);
 
 	// It also survives a complete transfer unchanged.
-	const assembler = createSessionContentTransferAssembler();
-	let snapshot: SessionContentSnapshot | undefined;
-	for (const message of framesOf(buildSessionContentTransfer(transferOptions(tall)))) {
-		const completed = assembler.accept(message);
-		if (completed !== undefined) snapshot = completed;
-	}
+	const snapshot = assembleContent(buildSessionContentTransfer(transferOptions(tall)));
 	assert.deepEqual(snapshot?.frame.graphics?.placements[0]?.clip, clip);
 });
 

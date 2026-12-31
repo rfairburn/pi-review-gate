@@ -114,10 +114,8 @@ import { createNativeSavedCatalogView, type NativeSavedCatalogReadOptions } from
 import {
   isOwnerSavedDeleteFacts,
   isOwnerSavedResumeFacts,
-  isOwnerSavedWindowFacts,
   type OwnerSavedDeleteFacts,
   type OwnerSavedResumeFacts,
-  type OwnerSavedWindowFacts,
   type PeerCoordinatorWithSaved,
   type PeerSavedController,
   type PeerSavedResult,
@@ -128,10 +126,7 @@ import type {
   PeerStorageRepairPresentation,
   PeerSavedUiDeleteIntent,
   PeerSavedUiDeletePrepareIntent,
-  PeerSavedUiListIntent,
   PeerSavedUiResumeIntent,
-  PeerSavedUiSearchIntent,
-  PeerSavedUiWindowIntent,
   PeerUiCommand,
   PeerUiHost,
   PeerUiSnapshot,
@@ -261,10 +256,13 @@ import {
   REMOTE_SAVED_CONTROLLER_MISSING_MESSAGE,
   REMOTE_SAVED_RESUME_COMPLETED_MESSAGE,
   remoteSavedDeleteNotice,
-  remoteSavedReadNotice,
   remoteSavedResumeNotice,
   settleRemoteSavedPromise,
 } from "./remote-saved-outcomes";
+import {
+  createRemoteSavedOperations,
+  type RemoteSavedInflight,
+} from "./remote-saved-operations";
 import type { TerminalFrame, TerminalInputModes, TerminalMouseReportingRequest } from "./terminal-surface";
 import type { NativeClipboardEvent } from "./native-clipboard";
 import type { NativeCliClipboardEvent } from "./instances";
@@ -746,9 +744,6 @@ interface RemoteSavedPickerFrame {
 /** The three remote Saved entry intents that need an actually-written admission. */
 type RemoteSavedEntryIntent = PeerSavedUiResumeIntent | PeerSavedUiDeletePrepareIntent | PeerSavedUiDeleteIntent;
 
-/** The three remote Saved read intents (latest-unsent-only; never a mutation). */
-type RemoteSavedReadIntent = PeerSavedUiListIntent | PeerSavedUiSearchIntent | PeerSavedUiWindowIntent;
-
 /**
  * One immutable, ALREADY CONSUMED admission of a remote Saved entry intent. It
  * was captured synchronously from an exact actually-written receipt and is the
@@ -762,12 +757,6 @@ interface RemoteSavedAdmission {
   readonly terminalRows: number;
   readonly pane: HostPaneRect;
   readonly epoch: number;
-}
-
-/** The ONE submitted remote Saved request per destination (the raw channel's one pending). */
-interface RemoteSavedInflight {
-  readonly hostId: string;
-  readonly requestId: number;
 }
 
 interface PeerConsentConfirmationFrame extends PeerConsentPresentation {
@@ -2346,19 +2335,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   const savedOpenTasks = new Set<Promise<void>>();
   const deferredSavedOpens = new Map<number, { readonly file: string; readonly sessionId: string }>();
   // --- Requester-side remote Saved (the selected owner host's Saved history). ---
-  /**
-   * The ONE submitted remote Saved request per destination, by identity. The raw
-   * metadata channel keeps one Saved operation pending, so Main never hands a
-   * destination a second request while one is outstanding; a different
-   * destination (a new picker) is never blocked by another host's accepted work.
-   */
-  const remoteSavedInflight = new Map<string, RemoteSavedInflight>();
-  /**
-   * The newest UNSENT remote read for the current picker, globally at most one.
-   * A newer read replaces it (the replaced one is retired silently in the
-   * Sidebar); it is never a queue, and a mutation is never parked here.
-   */
-  let remoteSavedQueuedRead: RemoteSavedReadIntent | undefined;
+  // One per-Main owner keeps remote Saved reads and their shared slots together.
+  // These collaborators are live views of Main, not stale Sidebar/coordinator snapshots.
+  const remoteSavedOperations = createRemoteSavedOperations({
+    sidebar: () => sidebar,
+    shutdownRequested: () => shutdownRequested,
+    ownerSavedController,
+    scheduleRedraw,
+  });
   /** The remote Saved picker frame the last composition handed the writer. */
   let remoteSavedPickerFrame: RemoteSavedPickerFrame | undefined;
   /** The one owner Delete target Main prepared and the Sidebar opened a dialog for. */
@@ -10425,139 +10409,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     if (shutdownRequested || externalEditorActive || terminal === undefined || !terminalStarted) return false;
     const activeSidebar = sidebar;
     if (activeSidebar === undefined) return false;
-    if (remoteSavedInflight.get(admission.intent.hostId) !== record) return false;
+    if (!remoteSavedOperations.isInflight(admission.intent.hostId, record)) return false;
     if (admission.epoch !== remoteSavedEpoch) return false;
     const cols = clampDimension(terminal.columns, 80);
     const rows = clampDimension(terminal.rows, 24);
     if (cols !== admission.terminalCols || rows !== admission.terminalRows) return false;
     if (!samePaneGeometry(currentFormSlotRect(currentHostLayout(cols, rows)), admission.pane)) return false;
     return activeSidebar.remoteSavedAdmittedIntentStillOwned(admission.intent);
-  }
-
-  /** The Sidebar still owns this exact outstanding read for the open remote picker. */
-  function remoteSavedReadOwned(intent: RemoteSavedReadIntent): boolean {
-    if (shutdownRequested) return false;
-    const context = sidebar?.savedRemoteContext();
-    if (context === undefined) return false;
-    if (context.pickerId !== intent.pickerId || context.revision !== intent.revision
-      || context.hostId !== intent.hostId || context.hostRunId !== intent.hostRunId) return false;
-    if (!context.pendingReads.includes(intent.requestId)) return false;
-    if (intent.type === "saved-remote-search" && context.catalogId !== intent.catalogId) return false;
-    if (intent.type === "saved-remote-window"
-      && (context.catalogId !== intent.catalogId || context.resultId !== intent.resultId)) return false;
-    return true;
-  }
-
-  /** Forget one destination's in-flight slot, by identity only. */
-  function releaseRemoteSavedInflight(record: RemoteSavedInflight): void {
-    if (remoteSavedInflight.get(record.hostId) === record) remoteSavedInflight.delete(record.hostId);
-  }
-
-  /**
-   * One remote read intent from the open picker. Only the newest UNSENT read is
-   * kept (a replaced one is retired silently in the Sidebar, never answered or
-   * claimed cancelled); a destination with a request in flight receives nothing
-   * more until that request settles; a read for another destination is never
-   * blocked by this one's accepted work.
-   */
-  function handleRemoteSavedRead(intent: RemoteSavedReadIntent): void {
-    const activeSidebar = sidebar;
-    if (activeSidebar === undefined || shutdownRequested) return;
-    if (!remoteSavedReadOwned(intent)) return;
-    const controller = ownerSavedController();
-    if (controller === undefined) {
-      activeSidebar.failRemoteSavedRead(intent.requestId, REMOTE_SAVED_CONTROLLER_MISSING_MESSAGE);
-      scheduleRedraw();
-      return;
-    }
-    const replaced = remoteSavedQueuedRead;
-    remoteSavedQueuedRead = undefined;
-    if (replaced !== undefined && replaced.requestId !== intent.requestId) {
-      activeSidebar.retireUnsentRemoteSavedRead(replaced.requestId);
-    }
-    if (remoteSavedInflight.has(intent.hostId)) {
-      remoteSavedQueuedRead = intent;
-      return;
-    }
-    dispatchRemoteSavedRead(intent, controller);
-  }
-
-  /** Hand one read to the controller with its logical-ownership proof. */
-  function dispatchRemoteSavedRead(intent: RemoteSavedReadIntent, controller: PeerSavedController): void {
-    const record: RemoteSavedInflight = Object.freeze({ hostId: intent.hostId, requestId: intent.requestId });
-    remoteSavedInflight.set(intent.hostId, record);
-    const options = Object.freeze({
-      stillCurrent: (): boolean => {
-        try {
-          return remoteSavedInflight.get(intent.hostId) === record && remoteSavedReadOwned(intent);
-        } catch {
-          return false;
-        }
-      },
-    });
-    // Each request is a closed, frozen copy of exactly the owner request fields:
-    // the picker/request ids, revision, or any display string never travel.
-    settleRemoteSavedPromise<OwnerSavedWindowFacts>(() => {
-      if (intent.type === "saved-remote-list") {
-        return controller.list(Object.freeze({
-          hostId: intent.hostId, hostRunId: intent.hostRunId,
-          query: intent.query, offset: intent.offset, count: intent.count,
-        }), options);
-      }
-      if (intent.type === "saved-remote-search") {
-        return controller.search(Object.freeze({
-          hostId: intent.hostId, hostRunId: intent.hostRunId, catalogId: intent.catalogId,
-          query: intent.query, offset: intent.offset, count: intent.count,
-        }), options);
-      }
-      return controller.window(Object.freeze({
-        hostId: intent.hostId, hostRunId: intent.hostRunId, catalogId: intent.catalogId,
-        resultId: intent.resultId, offset: intent.offset, count: intent.count,
-      }), options);
-    }, (result) => settleRemoteSavedRead(record, intent, result));
-  }
-
-  /**
-   * One read settled. Main's own in-flight slot is released FIRST (the Sidebar
-   * may synchronously emit a follow-up window or a relist), then the Sidebar
-   * applies or retires exactly this request, then the newest still-owned unsent
-   * read is dispatched once. A failed read is never replayed.
-   */
-  function settleRemoteSavedRead(
-    record: RemoteSavedInflight,
-    intent: RemoteSavedReadIntent,
-    result: PeerSavedResult<OwnerSavedWindowFacts>,
-  ): void {
-    releaseRemoteSavedInflight(record);
-    const activeSidebar = sidebar;
-    if (shutdownRequested || activeSidebar === undefined) return;
-    const facts = result.kind === "owner-result" && isOwnerSavedWindowFacts(result.outcome) ? result.outcome : undefined;
-    if (facts !== undefined && facts.kind === "window") {
-      activeSidebar.completeRemoteSavedWindow(intent.requestId, facts);
-    } else {
-      activeSidebar.failRemoteSavedRead(intent.requestId, remoteSavedReadNotice(result, facts));
-    }
-    dispatchQueuedRemoteSavedRead();
-    scheduleRedraw();
-  }
-
-  /** Dispatch the newest unsent read once, only while the Sidebar still owns it. */
-  function dispatchQueuedRemoteSavedRead(): void {
-    const queued = remoteSavedQueuedRead;
-    if (queued === undefined || shutdownRequested) return;
-    if (!remoteSavedReadOwned(queued)) {
-      remoteSavedQueuedRead = undefined;
-      sidebar?.retireUnsentRemoteSavedRead(queued.requestId);
-      return;
-    }
-    if (remoteSavedInflight.has(queued.hostId)) return;
-    remoteSavedQueuedRead = undefined;
-    const controller = ownerSavedController();
-    if (controller === undefined) {
-      sidebar?.failRemoteSavedRead(queued.requestId, REMOTE_SAVED_CONTROLLER_MISSING_MESSAGE);
-      return;
-    }
-    dispatchRemoteSavedRead(queued, controller);
   }
 
   /** A refused entry intent: one fixed notice on that same request, nothing sent. */
@@ -10602,7 +10460,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       refuseRemoteSavedEntry(intent, REMOTE_SAVED_CONTROLLER_MISSING_MESSAGE);
       return;
     }
-    if (remoteSavedInflight.has(intent.hostId)) {
+    if (remoteSavedOperations.hasInflight(intent.hostId)) {
       refuseRemoteSavedEntry(intent, REMOTE_SAVED_BUSY_MESSAGE);
       return;
     }
@@ -10612,8 +10470,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   /** Hand one consumed admission to the controller with its queued-write proof. */
   function dispatchRemoteSavedEntry(admission: RemoteSavedAdmission, controller: PeerSavedController): void {
     const intent = admission.intent;
-    const record: RemoteSavedInflight = Object.freeze({ hostId: intent.hostId, requestId: intent.requestId });
-    remoteSavedInflight.set(intent.hostId, record);
+    const record = remoteSavedOperations.beginInflight(intent.hostId, intent.requestId);
     const options = Object.freeze({
       stillCurrent: (): boolean => {
         try {
@@ -10659,7 +10516,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     record: RemoteSavedInflight,
     result: PeerSavedResult<OwnerSavedResumeFacts>,
   ): void {
-    releaseRemoteSavedInflight(record);
+    remoteSavedOperations.releaseInflight(record);
     const activeSidebar = sidebar;
     if (shutdownRequested || activeSidebar === undefined) return;
     const intent = admission.intent;
@@ -10701,7 +10558,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         activeSidebar.showError(message);
       }
     }
-    dispatchQueuedRemoteSavedRead();
+    remoteSavedOperations.dispatchQueuedRead();
     reconcileLayout(true);
     scheduleRedraw();
   }
@@ -10716,7 +10573,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     record: RemoteSavedInflight,
     result: PeerSavedResult<OwnerSavedDeleteFacts>,
   ): void {
-    releaseRemoteSavedInflight(record);
+    remoteSavedOperations.releaseInflight(record);
     const activeSidebar = sidebar;
     if (shutdownRequested || activeSidebar === undefined) return;
     const intent = admission.intent;
@@ -10747,7 +10604,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     } else {
       activeSidebar.completeRemoteSavedDeletePrepare(intent.requestId, false, remoteSavedDeleteNotice(result, facts));
     }
-    dispatchQueuedRemoteSavedRead();
+    remoteSavedOperations.dispatchQueuedRead();
     reconcileLayout(true);
     scheduleRedraw();
   }
@@ -10763,7 +10620,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     record: RemoteSavedInflight,
     result: PeerSavedResult<OwnerSavedDeleteFacts>,
   ): void {
-    releaseRemoteSavedInflight(record);
+    remoteSavedOperations.releaseInflight(record);
     const activeSidebar = sidebar;
     if (shutdownRequested || activeSidebar === undefined) return;
     const facts = result.kind === "owner-result" && isOwnerSavedDeleteFacts(result.outcome) ? result.outcome : undefined;
@@ -10781,7 +10638,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       || facts.kind === "unconfirmed" || facts.kind === "unknown")) {
       activeSidebar.showError(message);
     }
-    dispatchQueuedRemoteSavedRead();
+    remoteSavedOperations.dispatchQueuedRead();
     reconcileLayout(true);
     scheduleRedraw();
   }
@@ -11146,7 +11003,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       case "saved-remote-list":
       case "saved-remote-search":
       case "saved-remote-window":
-        handleRemoteSavedRead(action);
+        remoteSavedOperations.handleRead(action);
         return;
       case "saved-remote-resume":
       case "saved-remote-delete-prepare":
@@ -11158,7 +11015,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         // private references for it are dropped: accepted owner work is never
         // cancelled or replayed, and a just-staged owner row awaiting its first
         // roster observation (a completing Resume) is deliberately kept.
-        if (remoteSavedQueuedRead?.pickerId === action.pickerId) remoteSavedQueuedRead = undefined;
+        remoteSavedOperations.dismiss(action.pickerId);
         if (remoteSavedPrepared?.pickerId === action.pickerId) {
           remoteSavedPrepared = undefined;
           remoteSavedConfirmSettledKey = undefined;
@@ -11455,8 +11312,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     remoteSavedPickerFrame = undefined;
     remoteSavedPrepared = undefined;
     remoteSavedConfirmSettledKey = undefined;
-    remoteSavedQueuedRead = undefined;
-    remoteSavedInflight.clear();
+    remoteSavedOperations.dispose();
     sidebar?.disposeSavedPicker();
     invalidateMouseAuthorization();
     // Display facts only. The coordinator's own bounded close stays the single

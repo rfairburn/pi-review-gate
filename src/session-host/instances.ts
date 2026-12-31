@@ -250,6 +250,11 @@ import {
 	type NativeMcpToolDescriptor,
 	type NativeMcpToolEndpoint,
 } from "./native-mcp-stdio";
+import {
+	NativeClaudeToolCallLedger,
+	CLAUDE_MCP_MAX_HOOK_AGE_MS,
+	NATIVE_MCP_CLEAR_CORRELATION_TTL_MS,
+} from "./native-claude-tool-calls";
 import { isNativeConversationId } from "./native-conversation";
 import { projectNativeProviderTitleLabel } from "./native-provider-title";
 import type {
@@ -3029,11 +3034,11 @@ interface OwnedNativeMcpLane {
 	 */
 	readonly conversationEndedAt: Map<string, number>;
 	/**
-	 * Every tool-use id a post-clear correlation of this lane ever recorded, consumed,
-	 * or invalidated, for the transport's whole lifetime: none is ever admitted again.
-	 * Bounded; reaching the bound revokes the lane rather than forgetting any.
+	 * The lane's spent-key owner. Non-continuity lanes retain ids permanently;
+	 * continuity lanes retain the existing bounded expiring map. Revocation stays
+	 * with the manager.
 	 */
-	readonly spentToolUseIds: Set<string>;
+	readonly toolCalls: NativeClaudeToolCallLedger;
 	/** The root `PreToolUse` being dispatched to the observer right now, if any. */
 	toolDispatch?: NativeMcpToolDispatch;
 	/**
@@ -3113,7 +3118,6 @@ interface ClaudeMcpContinuity {
 	};
 	readonly armedAt: number;
 	readonly forks: Map<string, ClaudeMcpFork>;
-	readonly spent: Map<string, number>;
 	readonly logicalIds: Map<string, string>;
 	promoting?: ClaudeMcpFork;
 	/** A real conversation end stops admission; transport stays available for a new start. */
@@ -3408,17 +3412,13 @@ function nativeCwdResolvesToWorkspace(cwd: unknown, workspace: string): boolean 
  */
 export const NATIVE_MCP_CLAUDE_CLEAR_RECOVERY_MIN_CLI_VERSION = "2.1.330";
 
-/** How long one post-clear `PreToolUse` correlation stays usable (covers a provider approval prompt). */
-export const NATIVE_MCP_CLEAR_CORRELATION_TTL_MS = 10 * 60_000;
+export {
+	NATIVE_MCP_CLEAR_CORRELATION_TTL_MS,
+	NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS,
+} from "./native-claude-tool-calls";
 
 /** Unconsumed post-clear correlations one scope holds; the oldest is dropped beyond it. */
 export const NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS = 16;
-
-/**
- * Spent tool-use ids one lane remembers against replay for its whole transport
- * lifetime. Nothing is ever forgotten: reaching the bound revokes the lane.
- */
-export const NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS = 4096;
 
 /**
  * Conversations one lane may have served across clears. A clear that would exceed
@@ -3445,7 +3445,6 @@ const CLAUDE_MCP_MAX_PENDING_FORKS = 4;
 const CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS = 64;
 /** #911: the bounded number of Windows witness proof attempts per capture. */
 const CLAUDE_MCP_WINDOWS_CAPTURE_ATTEMPTS = 4;
-const CLAUDE_MCP_MAX_HOOK_AGE_MS = 30_000;
 
 /** The lane's clock: the machine-wide monotonic clock its relays stamp with. */
 function nativeMcpClearNow(): number {
@@ -8689,9 +8688,10 @@ export class InstanceManager {
 			|| run.mcpLane !== undefined) {
 			return undefined;
 		}
+		const continuity = backend === "claude" && owner.claudeContinuity === true;
 		const lane: OwnedNativeMcpLane = {
-			...(backend === "claude" && owner.claudeContinuity === true ? {
-				claudeContinuity: { armedAt: Date.now(), forks: new Map(), spent: new Map(), logicalIds: new Map(),
+			...(continuity ? {
+				claudeContinuity: { armedAt: Date.now(), forks: new Map(), logicalIds: new Map(),
 					...((claudeContinuityPlatformForTests ?? process.platform) === "win32"
 						? { windows: { identityEpoch: 0, forkEpoch: 0, unpinnedSeen: new Set<string>() } } : {}) },
 			} : {}),
@@ -8701,7 +8701,7 @@ export class InstanceManager {
 			everBound: false,
 			retiredConversations: new Set(),
 			conversationEndedAt: new Map(),
-			spentToolUseIds: new Set(),
+			toolCalls: new NativeClaudeToolCallLedger({ continuity, now: nativeMcpClearNow }),
 			requiresOwnedBackend: backend === "codex",
 			...(backend === "codex" && owner.codexContinuity === true ? { codexContinuity: true as const } : {}),
 		};
@@ -10276,12 +10276,9 @@ export class InstanceManager {
 		if (!isStableCliVersionAtLeast(version, NATIVE_MCP_CLAUDE_CLEAR_RECOVERY_MIN_CLI_VERSION)) {
 			return undefined;
 		}
-		let spentAfterEnd = lane.spentToolUseIds.size;
-		for (const toolUseId of scope.firstScope?.keys() ?? []) {
-			if (!lane.spentToolUseIds.has(toolUseId)) spentAfterEnd += 1;
-		}
+		const hasRoom = lane.toolCalls.hasRoomAfterFirstScope(scope.firstScope?.keys());
 		if (lane.retiredConversations.size >= NATIVE_MCP_CLEAR_MAX_CONVERSATIONS
-			|| spentAfterEnd >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS
+			|| !hasRoom
 			|| this.#nativeMcpLaneCurrentScope(record, run, lane) !== scope) {
 			// A full history is never forgotten to make room: recovery is refused.
 			return undefined;
@@ -10778,8 +10775,7 @@ export class InstanceManager {
 				// ordinary MCP tools keep working at the ledger bound. But once a
 				// non-continuity ledger can no longer RECORD a spend, a consumed
 				// key's replay could not be refused either, so nothing is armed.
-				if (lane.claudeContinuity === undefined
-					&& lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
+				if (lane.claudeContinuity === undefined && !lane.toolCalls.hasRoom()) {
 					return;
 				}
 				const pending = scope.firstScope ?? new Map<string, NativeMcpClearCorrelation>();
@@ -10888,7 +10884,7 @@ export class InstanceManager {
 		}
 		const continuity = lane.claudeContinuity;
 		if (continuity !== undefined && (this.#nativeMcpKeySpent(lane, toolUseId)
-			|| continuity.spent.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS)) {
+			|| !lane.toolCalls.hasRoom())) {
 			successor.pending.delete(toolUseId);
 			return false;
 		}
@@ -10926,14 +10922,14 @@ export class InstanceManager {
 		// ordinary call spending an armed peer key must retire that key even
 		// without a continuity ledger, and the non-revoking bound stays.
 		if (this.#nativeMcpKeySpent(lane, toolUseId)
-			|| (continuity !== undefined && continuity.spent.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS)) {
+			|| (continuity !== undefined && !lane.toolCalls.hasRoom())) {
 			scope.firstScope?.delete(toolUseId);
 			return false;
 		}
 		// #1020 review: a non-continuity ledger at its bound can no longer record
 		// this key's spend, so replay could not be refused afterwards — refuse the
 		// authorization itself, while ordinary (non-peer) calls keep working.
-		if (continuity === undefined && lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
+		if (continuity === undefined && !lane.toolCalls.hasRoom()) {
 			scope.firstScope?.delete(toolUseId);
 			return false;
 		}
@@ -10948,41 +10944,18 @@ export class InstanceManager {
 	}
 
 	/**
-	 * Remember one tool-use id as spent for the lane's whole transport lifetime. The
-	 * ledger never forgets or evicts. At its bound, a lane that already relies on it
-	 * (a successor scope or a pending clear) is revoked; before the first clear
-	 * (`revokeOnFull` false) ordinary calls keep working, and recovery is refused.
+	 * Remember one tool-use id through the lane's spent-key owner. The owner
+	 * answers whether this spend requests revocation at the permanent bound; the
+	 * manager performs that revocation after the spend, in the existing order.
 	 */
 	#spendNativeMcpClearCorrelation(lane: OwnedNativeMcpLane, toolUseId: string, revokeOnFull = true): void {
-		const continuity = lane.claudeContinuity;
-		if (continuity !== undefined) {
-			this.#expireClaudeMcpKeys(continuity);
-			if (!continuity.spent.has(toolUseId) && continuity.spent.size < NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
-				continuity.spent.set(toolUseId, nativeMcpClearNow() + NATIVE_MCP_CLEAR_CORRELATION_TTL_MS + CLAUDE_MCP_MAX_HOOK_AGE_MS);
-			}
-			return;
-		}
-		if (lane.spentToolUseIds.size < NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
-			lane.spentToolUseIds.add(toolUseId);
-		}
-		if (revokeOnFull && lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
+		if (lane.toolCalls.spend(toolUseId, revokeOnFull)) {
 			this.#revokeNativeMcpLane(lane);
 		}
 	}
 
-	#expireClaudeMcpKeys(continuity: ClaudeMcpContinuity): void {
-		const now = nativeMcpClearNow();
-		for (const [id, expiresAt] of continuity.spent) {
-			if (expiresAt > now) break;
-			continuity.spent.delete(id);
-		}
-	}
-
 	#nativeMcpKeySpent(lane: OwnedNativeMcpLane, id: string): boolean {
-		const continuity = lane.claudeContinuity;
-		if (continuity === undefined) return lane.spentToolUseIds.has(id);
-		this.#expireClaudeMcpKeys(continuity);
-		return continuity.spent.has(id);
+		return lane.toolCalls.has(id);
 	}
 
 	/* --------------------------------------------------------------------- *

@@ -115,20 +115,32 @@ export interface GitRunResult {
 
 const STDERR_CAP_BYTES = 8_192;
 
+interface GitProcessControls<T> {
+  readonly child: ChildProcess;
+  readonly startedAt: number;
+  readonly finish: (error: GitReadError | null, result?: T) => void;
+  readonly kill: () => void;
+  readonly isSettled: () => boolean;
+}
+
+type GitProcessSetup<T> = (
+  controls: GitProcessControls<T>,
+) => (code: number | null) => void;
+
 /**
- * Spawns `git --no-pager --no-replace-objects -c <safe overrides> ...args` in
- * `cwd` with the hardened environment. Resolves with the (capped) output and
- * exit code for any normal termination; rejects only on timeout, byte-cap
- * overflow, abort, or spawn failure — always with a GitReadError.
+ * Spawn and supervise a hardened Git child. The setup callback attaches the
+ * runner's stream listeners and returns its close policy; this helper owns the
+ * common timer, abort, error, settlement, and kill behavior.
  */
-export function runGit(
+function runGitProcess<T>(
   gitPath: string,
   cwd: string,
   args: readonly string[],
   options: GitRunOptions,
-): Promise<GitRunResult> {
+  setup: GitProcessSetup<T>,
+): Promise<T> {
   const argv = ["--no-pager", "--no-replace-objects", ...configArgv(), ...args];
-  return new Promise<GitRunResult>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     if (options.signal?.aborted) {
       reject(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
       return;
@@ -145,14 +157,12 @@ export function runGit(
       return;
     }
 
+    // Keep duration measurement after launch, as in the buffered runner.
     const startedAt = Date.now();
-    let stdout = Buffer.alloc(0);
-    let stderr = Buffer.alloc(0);
     let settled = false;
-    let timedOut = false;
-    let aborted = false;
+    let cancelling = false;
 
-    const finish = (error: GitReadError | null, result?: GitRunResult): void => {
+    const finish = (error: GitReadError | null, result?: T): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -166,7 +176,7 @@ export function runGit(
     };
 
     const timer = setTimeout(() => {
-      timedOut = true;
+      cancelling = true;
       kill();
       finish(new GitReadError(
         `git ${args[0] ?? ""} timed out after ${options.timeoutMs}ms; narrow the query or raise the timeout`,
@@ -175,7 +185,7 @@ export function runGit(
     }, options.timeoutMs);
 
     const onAbort = (): void => {
-      aborted = true;
+      cancelling = true;
       kill();
       finish(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
     };
@@ -185,43 +195,69 @@ export function runGit(
     }
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      if (settled) return;
-      if (stdout.length + chunk.length > options.maxBytes) {
-        kill();
-        finish(new GitReadError(
-          `git ${args[0] ?? ""} output exceeded the ${options.maxBytes}-byte cap; narrow the query (paths, limit, or date range)`,
-          "output_too_large",
-        ));
-        return;
-      }
-      stdout = Buffer.concat([stdout, chunk]);
-    });
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderr.length < STDERR_CAP_BYTES) {
-        stderr = Buffer.concat([stderr, chunk]).subarray(0, STDERR_CAP_BYTES);
-      }
-    });
-
+    const onClose = setup({ child, startedAt, finish, kill, isSettled: () => settled });
     child.on("error", (error) => {
       finish(new GitReadError(`failed to run git: ${messageOf(error)}`, "spawn_failed"));
     });
-
     child.on("close", (code) => {
-      if (settled || timedOut || aborted) return;
-      if (code === null) {
-        finish(new GitReadError(`git ${args[0] ?? ""} was killed by a signal`, "killed"));
-        return;
-      }
-      finish(null, {
-        stdout: stdout.toString("utf8"),
-        stderr: stderr.toString("utf8"),
-        code,
-        durationMs: Date.now() - startedAt,
-      });
+      // A child can close synchronously during a timeout or abort kill.
+      if (settled || cancelling) return;
+      onClose(code);
     });
   });
+}
+
+/**
+ * Spawns `git --no-pager --no-replace-objects -c <safe overrides> ...args` in
+ * `cwd` with the hardened environment. Resolves with the (capped) output and
+ * exit code for any normal termination; rejects only on timeout, byte-cap
+ * overflow, abort, or spawn failure — always with a GitReadError.
+ */
+export function runGit(
+  gitPath: string,
+  cwd: string,
+  args: readonly string[],
+  options: GitRunOptions,
+): Promise<GitRunResult> {
+  return runGitProcess<GitRunResult>(
+    gitPath, cwd, args, options,
+    ({ child, startedAt, finish, kill, isSettled }) => {
+      let stdout = Buffer.alloc(0);
+      let stderr = Buffer.alloc(0);
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (isSettled()) return;
+        if (stdout.length + chunk.length > options.maxBytes) {
+          kill();
+          finish(new GitReadError(
+            `git ${args[0] ?? ""} output exceeded the ${options.maxBytes}-byte cap; narrow the query (paths, limit, or date range)`,
+            "output_too_large",
+          ));
+          return;
+        }
+        stdout = Buffer.concat([stdout, chunk]);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderr.length < STDERR_CAP_BYTES) {
+          stderr = Buffer.concat([stderr, chunk]).subarray(0, STDERR_CAP_BYTES);
+        }
+      });
+
+      return (code) => {
+        if (code === null) {
+          finish(new GitReadError(`git ${args[0] ?? ""} was killed by a signal`, "killed"));
+          return;
+        }
+        finish(null, {
+          stdout: stdout.toString("utf8"),
+          stderr: stderr.toString("utf8"),
+          code,
+          durationMs: Date.now() - startedAt,
+        });
+      };
+    },
+  );
 }
 
 export interface GitBytePrefixResult {
@@ -246,86 +282,33 @@ export function runGitBytePrefix(
   args: readonly string[],
   options: GitRunOptions,
 ): Promise<GitBytePrefixResult> {
-  const argv = ["--no-pager", "--no-replace-objects", ...configArgv(), ...args];
-  return new Promise<GitBytePrefixResult>((resolve, reject) => {
-    if (options.signal?.aborted) {
-      reject(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
-      return;
-    }
-    let child: ChildProcess;
-    try {
-      child = spawn(gitPath, argv, {
-        cwd,
-        env: hardenedEnv(),
-        stdio: ["ignore", "pipe", "pipe"],
+  return runGitProcess<GitBytePrefixResult>(
+    gitPath, cwd, args, options,
+    ({ child, finish, kill, isSettled }) => {
+      let bytes = Buffer.alloc(0);
+      let truncated = false;
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (isSettled()) return;
+        if (bytes.length + chunk.length > options.maxBytes) {
+          truncated = true;
+          bytes = Buffer.concat([bytes, chunk]).subarray(0, options.maxBytes);
+          kill();
+          finish(null, { bytes, truncated });
+          return;
+        }
+        bytes = Buffer.concat([bytes, chunk]);
       });
-    } catch (error) {
-      reject(new GitReadError(`failed to start git: ${messageOf(error)}`, "spawn_failed"));
-      return;
-    }
+      child.stderr?.resume(); // drained and discarded: the probe never reads stderr
 
-    let settled = false;
-    let timedOut = false;
-    let aborted = false;
-    let bytes = Buffer.alloc(0);
-    let truncated = false;
-
-    const finish = (error: GitReadError | null, result?: GitBytePrefixResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-      if (error) reject(error);
-      else resolve(result!);
-    };
-
-    const kill = (): void => {
-      try { child.kill("SIGKILL"); } catch { /* already dead */ }
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      kill();
-      finish(new GitReadError(
-        `git ${args[0] ?? ""} timed out after ${options.timeoutMs}ms; narrow the query or raise the timeout`,
-        "timeout",
-      ));
-    }, options.timeoutMs);
-
-    const onAbort = (): void => {
-      aborted = true;
-      kill();
-      finish(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
-    };
-    if (options.signal?.aborted) {
-      finish(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
-      return;
-    }
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      if (settled) return;
-      if (bytes.length + chunk.length > options.maxBytes) {
-        truncated = true;
-        bytes = Buffer.concat([bytes, chunk]).subarray(0, options.maxBytes);
-        kill();
+      return () => {
+        // Normal EOF under the cap: resolve whatever was buffered. Exit code is
+        // not interpreted — a non-zero exit with a partial prefix still yields
+        // the prefix for probing (callers decide whether that matters).
         finish(null, { bytes, truncated });
-        return;
-      }
-      bytes = Buffer.concat([bytes, chunk]);
-    });
-    child.stderr?.resume(); // drained and discarded: the probe never reads stderr
-    child.on("error", (error) => {
-      finish(new GitReadError(`failed to run git: ${messageOf(error)}`, "spawn_failed"));
-    });
-    child.on("close", () => {
-      if (settled || timedOut || aborted) return;
-      // Normal EOF under the cap: resolve whatever was buffered. Exit code is
-      // not interpreted — a non-zero exit with a partial prefix still yields
-      // the prefix for probing (callers decide whether that matters).
-      finish(null, { bytes, truncated });
-    });
-  });
+      };
+    },
+  );
 }
 
 export interface GitPagedLinesOptions extends GitRunOptions {
@@ -361,140 +344,87 @@ export function runGitPagedLines(
   args: readonly string[],
   options: GitPagedLinesOptions,
 ): Promise<GitPagedLinesResult> {
-  const argv = ["--no-pager", "--no-replace-objects", ...configArgv(), ...args];
-  return new Promise<GitPagedLinesResult>((resolve, reject) => {
-    if (options.signal?.aborted) {
-      reject(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
-      return;
-    }
-    let child: ChildProcess;
-    try {
-      child = spawn(gitPath, argv, {
-        cwd,
-        env: hardenedEnv(),
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch (error) {
-      reject(new GitReadError(`failed to start git: ${messageOf(error)}`, "spawn_failed"));
-      return;
-    }
+  return runGitProcess<GitPagedLinesResult>(
+    gitPath, cwd, args, options,
+    ({ child, finish, kill, isSettled }) => {
+      let lines = 0;
+      let kept: string[] = [];
+      let keptChars = 0;
+      let pending = Buffer.alloc(0);
+      let totalBytes = 0;
+      let stderr = "";
+      /** Absolute index of the first line not retained, or null when all lines were kept. */
+      let stoppedAt: number | null = null;
 
-    let settled = false;
-    let timedOut = false;
-    let aborted = false;
-    let lines = 0;
-    let kept: string[] = [];
-    let keptChars = 0;
-    let pending = Buffer.alloc(0);
-    let totalBytes = 0;
-    let stderr = "";
-    /** Absolute index of the first line not retained, or null when all lines were kept. */
-    let stoppedAt: number | null = null;
-
-    const finish = (error: GitReadError | null, result?: GitPagedLinesResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-      if (error) reject(error);
-      else resolve(result!);
-    };
-
-    const kill = (): void => {
-      try { child.kill("SIGKILL"); } catch { /* already dead */ }
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      kill();
-      finish(new GitReadError(
-        `git ${args[0] ?? ""} timed out after ${options.timeoutMs}ms; narrow the query or raise the timeout`,
-        "timeout",
-      ));
-    }, options.timeoutMs);
-
-    const onAbort = (): void => {
-      aborted = true;
-      kill();
-      finish(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
-    };
-    if (options.signal?.aborted) {
-      finish(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
-      return;
-    }
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-
-    const ingest = (chunk: Buffer): void => {
-      if (settled) return;
-      totalBytes += chunk.length;
-      if (totalBytes > options.maxBytes) {
-        kill();
-        finish(new GitReadError(
-          `git ${args[0] ?? ""} output exceeded the ${options.maxBytes}-byte cap; narrow the query (paths, limit, or date range)`,
-          "output_too_large",
-        ));
-        return;
-      }
-      pending = Buffer.concat([pending, chunk]);
-      let newline = pending.indexOf(0x0a);
-      while (newline >= 0) {
-        const line = pending.subarray(0, newline).toString("utf8").replace(/\r$/, "");
-        pending = pending.subarray(newline + 1);
-        const absoluteIndex = lines;
-        lines += 1;
-        if (absoluteIndex >= options.skipLines) {
-          const cost = line.length + 1;
-          if (keptChars + cost > options.maxChars && kept.length > 0) {
-            // Budget filled mid-stream: stop reading; the page is complete.
-            stoppedAt = absoluteIndex;
-            kill();
-            finish(null, { lines: kept, nextLine: stoppedAt });
-            return;
+      const ingest = (chunk: Buffer): void => {
+        if (isSettled()) return;
+        totalBytes += chunk.length;
+        if (totalBytes > options.maxBytes) {
+          kill();
+          finish(new GitReadError(
+            `git ${args[0] ?? ""} output exceeded the ${options.maxBytes}-byte cap; narrow the query (paths, limit, or date range)`,
+            "output_too_large",
+          ));
+          return;
+        }
+        pending = Buffer.concat([pending, chunk]);
+        let newline = pending.indexOf(0x0a);
+        while (newline >= 0) {
+          const line = pending.subarray(0, newline).toString("utf8").replace(/\r$/, "");
+          pending = pending.subarray(newline + 1);
+          const absoluteIndex = lines;
+          lines += 1;
+          if (absoluteIndex >= options.skipLines) {
+            const cost = line.length + 1;
+            if (keptChars + cost > options.maxChars && kept.length > 0) {
+              // Budget filled mid-stream: stop reading; the page is complete.
+              stoppedAt = absoluteIndex;
+              kill();
+              finish(null, { lines: kept, nextLine: stoppedAt });
+              return;
+            }
+            kept.push(line);
+            keptChars += cost;
           }
-          kept.push(line);
-          keptChars += cost;
+          newline = pending.indexOf(0x0a);
         }
-        newline = pending.indexOf(0x0a);
-      }
-    };
+      };
 
-    child.stdout?.on("data", ingest);
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderr.length < STDERR_CAP_BYTES) stderr += chunk.toString("utf8").slice(0, STDERR_CAP_BYTES - stderr.length);
-    });
-    child.on("error", (error) => {
-      finish(new GitReadError(`failed to run git: ${messageOf(error)}`, "spawn_failed"));
-    });
-    child.on("close", (code) => {
-      if (settled || timedOut || aborted) return;
-      if (code === null) {
-        finish(new GitReadError(`git ${args[0] ?? ""} was killed by a signal`, "killed"));
-        return;
-      }
-      // Flush a final line without a trailing newline.
-      if (pending.length > 0) {
-        const line = pending.toString("utf8");
-        pending = Buffer.alloc(0);
-        const absoluteIndex = lines;
-        lines += 1;
-        if (absoluteIndex >= options.skipLines && stoppedAt === null
-          && (kept.length === 0 || keptChars + line.length + 1 <= options.maxChars)) {
-          kept.push(line);
-          keptChars += line.length + 1;
-        } else if (absoluteIndex >= options.skipLines) {
-          stoppedAt = absoluteIndex;
+      child.stdout?.on("data", ingest);
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderr.length < STDERR_CAP_BYTES) stderr += chunk.toString("utf8").slice(0, STDERR_CAP_BYTES - stderr.length);
+      });
+
+      return (code) => {
+        if (code === null) {
+          finish(new GitReadError(`git ${args[0] ?? ""} was killed by a signal`, "killed"));
+          return;
         }
-      }
-      if (code !== 0) {
-        finish(new GitReadError(
-          `git ${args[0] ?? ""} failed (exit ${code}): ${firstStderrLine(stderr) ?? "no diagnostic"}`,
-          "git_failed",
-        ));
-        return;
-      }
-      finish(null, { lines: kept, nextLine: stoppedAt });
-    });
-  });
+        // Flush a final line without a trailing newline.
+        if (pending.length > 0) {
+          const line = pending.toString("utf8");
+          pending = Buffer.alloc(0);
+          const absoluteIndex = lines;
+          lines += 1;
+          if (absoluteIndex >= options.skipLines && stoppedAt === null
+            && (kept.length === 0 || keptChars + line.length + 1 <= options.maxChars)) {
+            kept.push(line);
+            keptChars += line.length + 1;
+          } else if (absoluteIndex >= options.skipLines) {
+            stoppedAt = absoluteIndex;
+          }
+        }
+        if (code !== 0) {
+          finish(new GitReadError(
+            `git ${args[0] ?? ""} failed (exit ${code}): ${firstStderrLine(stderr) ?? "no diagnostic"}`,
+            "git_failed",
+          ));
+          return;
+        }
+        finish(null, { lines: kept, nextLine: stoppedAt });
+      };
+    },
+  );
 }
 
 function configArgv(): string[] {

@@ -1779,6 +1779,33 @@ function normalizeReviewEvidence(value: unknown): ReviewEvidenceConfig {
   return evidence;
 }
 
+/** Parse the Pi/external selection shape shared by reviewers and the executor. */
+function normalizeAgentSelection(
+  selection: Record<string, unknown>,
+  role: "reviewer" | "executor",
+  field: string,
+): ExecutorSelection {
+  if (selection.source === "pi") {
+    if (typeof selection.model !== "string" || !selection.model.trim()) {
+      throw new Error(`pi ${role} selection requires model`);
+    }
+    const thinkingLevel = normalizeOptionalThinkingLevel(selection.thinkingLevel, `pi ${role} thinkingLevel`);
+    return {
+      source: "pi",
+      model: selection.model.trim(),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
+    };
+  }
+  if (selection.source === "external") {
+    if (typeof selection.id !== "string" || !selection.id.trim()) {
+      throw new Error(`external ${role} selection requires id`);
+    }
+    validateConfiguredId(selection.id, `external ${role}`);
+    return { source: "external", id: selection.id };
+  }
+  throw new Error(`unsupported ${field} source`);
+}
+
 function normalizeActiveReviewers(value: unknown, field = "review.activeReviewers"): ActiveReviewerSelection[] {
   if (!Array.isArray(value)) {
     throw new Error(`${field} must be an array`);
@@ -1787,25 +1814,7 @@ function normalizeActiveReviewers(value: unknown, field = "review.activeReviewer
     if (!isRecord(selection)) {
       throw new Error(`${field} entries must be objects`);
     }
-    if (selection.source === "pi") {
-      if (typeof selection.model !== "string" || !selection.model.trim()) {
-        throw new Error("pi reviewer selection requires model");
-      }
-      const thinkingLevel = normalizeOptionalThinkingLevel(selection.thinkingLevel, "pi reviewer thinkingLevel");
-      return {
-        source: "pi",
-        model: selection.model.trim(),
-        ...(thinkingLevel ? { thinkingLevel } : {}),
-      };
-    }
-    if (selection.source === "external") {
-      if (typeof selection.id !== "string" || !selection.id.trim()) {
-        throw new Error("external reviewer selection requires id");
-      }
-      validateConfiguredId(selection.id, "external reviewer");
-      return { source: "external", id: selection.id };
-    }
-    throw new Error(`unsupported ${field} source`);
+    return normalizeAgentSelection(selection, "reviewer", field);
   });
 }
 
@@ -2045,25 +2054,7 @@ function normalizeActiveExecutor(value: unknown): ActiveExecutorSelection {
   if (!isRecord(value)) {
     throw new Error("executor selection must be an object or null");
   }
-  if (value.source === "pi") {
-    if (typeof value.model !== "string" || !value.model.trim()) {
-      throw new Error("pi executor selection requires model");
-    }
-    const thinkingLevel = normalizeOptionalThinkingLevel(value.thinkingLevel, "pi executor thinkingLevel");
-    return {
-      source: "pi",
-      model: value.model.trim(),
-      ...(thinkingLevel ? { thinkingLevel } : {}),
-    };
-  }
-  if (value.source === "external") {
-    if (typeof value.id !== "string" || !value.id.trim()) {
-      throw new Error("external executor selection requires id");
-    }
-    validateConfiguredId(value.id, "external executor");
-    return { source: "external", id: value.id };
-  }
-  throw new Error("unsupported executor selection source");
+  return normalizeAgentSelection(value, "executor", "executor selection");
 }
 
 function normalizeRequiredWorkerCount(value: unknown, field: string): number {

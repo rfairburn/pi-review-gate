@@ -176,7 +176,17 @@ Workers run in detached-HEAD managed worktrees created at a synthetic captured b
 
 Prevent both with the workspace contract in the orchestrator skill; there is no polling or early detection that would catch it sooner.
 
-The failure usually surfaces as checkpoint or candidate validation rejecting an attached HEAD ("Worker must use detached HEAD") before review or landing. Recovery is manual mechanical salvage with ordinary Git in the worker worktree and the wave's private repository. It never touches the target checkout, its branches, or its worktree metadata, and never relies on future capabilities.
+The failure usually surfaces as checkpoint or candidate validation rejecting an
+attached HEAD ("Worker must use detached HEAD") before review or landing. For a
+quiesced, identity-verified worker with eligible retained work, an explicit
+`SubtasksForceMerge` can salvage attached-HEAD content without an ordinary
+verified checkpoint; it still uses the ordinary landing and conflict gates when
+applicable, requires manual inspection, and asserts no review success. If that
+route is unavailable or refused, use the manual mechanical salvage procedure
+below with ordinary Git in the worker worktree and the wave's private repository.
+That manual survey/export never touches the target checkout, its branches, or its
+worktree metadata; applying exported material in the target is a separate,
+explicit, user-authorized step below. Neither route relies on future capabilities.
 
 ### Verify before acting
 
@@ -269,7 +279,7 @@ State plainly what this repairs: detachment restores only the mechanical precond
 ### Choose between normal and manual recovery
 
 - **Normal continuation is available only when inspection still lists it as safe.** Harness validation requires a detached HEAD whose commit is the captured base or is based on it (`git merge-base HEAD <baseCommit>` must resolve to the base commit). A worker that committed on top of a checked-out branch generally fails that ancestry check, so the automatic candidate/checkpoint path stays closed even after detachment — that rejection is the fail-closed design working. A verified durable checkpoint that already existed before the damage remains valid as a durable record; whether continuation can proceed still depends on what inspection reports about the now-damaged worktree.
-- **Manual mechanical salvage** is the supported path when the automatic path is unavailable and the retained content is verified. Export per **Export the retained material** above — a diff that spans from the captured base to a foreign branch tip is **not** the retained result (it also contains the branch's own deltas and the inverse of the captured uncommitted content) and must never be applied into the target checkout. Stashed or exported content is not restored by any continuation: even where normal continuation is safe, it resumes from durable harness state, and the only path for salvaged uncommitted content is the user-authorized manual application above.
+- **Manual mechanical salvage** is the fallback when normal continuation and explicit `SubtasksForceMerge` retained-work salvage are unavailable or refused, and the retained content is verified. Export per **Export the retained material** above — a diff that spans from the captured base to a foreign branch tip is **not** the retained result (it also contains the branch's own deltas and the inverse of the captured uncommitted content) and must never be applied into the target checkout. For content not transferred because explicit retained-work salvage is unavailable or refused, stashed or exported content is not restored by any continuation: even where normal continuation is safe, it resumes from durable harness state, and the only path for salvaged uncommitted content is the user-authorized manual application above.
 - **Unsupported or unverifiable cases**: no readable reflog, unidentifiable worktree identity, missing wave repository, or reflog/status evidence that content was destroyed by the checkout. Preserve the worktree and all artifacts exactly as they are, report exactly what is lost and what remains unverifiable, and do not reset, re-checkout, or fabricate a state. Never run `git reset --hard` or any destructive command before the retained content is pinned and verified, and never accept the attached branch as a valid candidate.
 
 ## Recover review rejection or correction failure
@@ -282,7 +292,12 @@ If review or correction stops:
 2. Separate implementation findings from reviewer/infrastructure failure. A reviewer timeout, provider exception, or unusable review is not evidence that the code is wrong; configured retries should handle routine infrastructure failures.
 3. If the checkpoint is verified and more work is needed, continue with only the still-blocking, outcome-relevant correction.
 4. If the reviewer rejected evidence that the effective acceptance criteria do not require, do not force unnecessary work merely to appease the reviewer. Preserve the diagnosis for the orchestrator's decision.
-5. If no verified checkpoint remains, create a replacement task for the unmet outcome rather than asking another writer to reconstruct an unknown partial state.
+5. If no verified checkpoint remains, inspect the recovery notice and use the
+   existing guarded options: `SubtasksContinue` with explicit `inPlace: true`
+   only when its retained-worktree checks pass, explicit `SubtasksForceMerge`
+   for eligible retained work, or a replacement task for the unmet outcome. Do
+   not ask another writer to reconstruct an unknown partial state; the old task
+   remains durable history.
 
 ## Recover a failed normal landing
 
@@ -297,8 +312,25 @@ Normal landing has materialized diff3 markers, or an explicit `SubtasksForceMerg
 1. Read the critical conflict notice or inspect the gate for the exact paths, task, execution, and manifest.
 2. Resolve every conflict in the main workspace using the effective task request, current main intent, captured base, and worker result. Do not blindly choose one side.
 3. Check for all remaining conflict markers in the gated paths and validate the integrated behavior.
-4. Call `SubtasksMarkClean` only after the files are genuinely resolved and verified. The command checks marker removal, checkpoints the parent review baseline, marks the task landed, clears the gate, and releases queued landing attempts.
+4. Call `SubtasksMarkClean` only after the files are genuinely resolved and verified.
+   It checks all gates before clearing any, scanning ordinary paths for
+   markers and looking for saved copies on preserved conflicts. It skips
+   marker scans on preserved paths; your call attests to their resolution,
+   including recorded deletions. If you choose a saved version, put it at
+   the target path. Remove the saved copy either way. Verify this yourself:
+   a failed marker read counts as empty and a failed saved-copy lookup
+   counts as absent.
+   Clearance marks the task landed and releases queued landings. It does
+   not certify the resolution as independently reviewed or guarantee a
+   primary review. For example, with landed-change review off, clearance
+   does not record the resolution as a new tool observation. Other
+   workspaces never enter the parent review baseline.
 5. Observe the released tasks' landing events and perform combined validation after they settle.
+
+Marker checks are separate from the final pre-write recheck. A recheck conflict
+without markers means nothing landed and no conflict gate was installed by that
+recheck; it records pre-write drift, not a marker gate or a statement about later
+drift. Inspect the current workspace and follow that recheck's recovery guidance.
 
 `SubtasksMarkClean` is not a semantic validator. Calling it only says that the orchestrator has resolved and verified the materialized conflict; the orchestrator remains responsible for correctness.
 
@@ -329,7 +361,7 @@ Do not call `SubtasksMarkClean` for rollback recovery unless an actual conflict 
 Use `SubtasksForceMerge` only for a stopped execution task with no live writer. It lands an accepted commit or verified checkpoint when one is present; otherwise it salvages the identified work from retained state (a dirty worktree or surviving refs). A force-merge never asserts review success.
 
 - An explicit `SubtasksForceMerge` merges all identified work in one call: clean paths apply and ordinary text conflicts are written to main with diff3 markers immediately, so the task becomes `conflicted` and the workspace conflict gate blocks automatic landings until `SubtasksMarkClean`. There is no clean-only mode and no second force option.
-- A conflict that cannot carry text markers is preserved in place instead of aborting the merge: for a binary, symlink/type-change, or oversized side the target stays intact and any available worker version is saved alongside at a collision-safe `<path>.worker-<blob>` name; for a worker-side deletion the target is kept and the deletion intent is recorded without fabricating bytes (no sidecar file). Both are named in the gate reason and recorded in the conflict manifest. Preservation is not resolution: choose a side, remove any saved worker version you do not keep, then call `SubtasksMarkClean`.
+- A conflict that cannot carry text markers is preserved in place instead of aborting the merge: for a binary, symlink/type-change, or oversized side the target stays intact and any available worker version is saved alongside at a collision-safe `<path>.worker-<blob>` name; for a worker-side deletion the target is kept and the deletion intent is recorded without fabricating bytes (no sidecar file). Both are named in the gate reason and recorded in the conflict manifest. Preservation is not resolution: resolve the target path, remove the saved copy, then call `SubtasksMarkClean`.
 - Only genuinely unsafe paths (an escaping destination or an unsafe symlinked ancestor) still refuse before any mutation; in that case main remains unchanged and the error names the limits. Prefer continuation or an explicit integration decision.
 - If a force-merge reports no remaining changes, inspect main anyway: the result may already be present, may have been superseded, or may be absent from the checkpoint.
 
@@ -341,7 +373,7 @@ The review-gate restores execution state only when the same Pi conversation is r
 
 On a clean application shutdown, active workers are stopped and recorded as `stopped_for_application_exit`; settled artifacts are cleaned while unresolved recovery state is preserved. When the exact parent conversation and cwd are restored:
 
-- a stopped task with a durable bundle is automatically queued to continue without repeating completed work;
+- a stopped task with a resumable durable bundle and no accepted checkpoint is normally queued to continue without repeating completed work;
 - an undispatched stopped task is queued again;
 - a stopped task with an accepted checkpoint becomes `paused_recoverable`. Use `SubtasksInspect` and follow the notice: `SubtasksForceMerge` lands an accepted checkpoint without rerunning the worker. For an interrupted follow-up, `SubtasksContinue` compares the recovered work with what last landed and runs review again when required. An older acceptance does not cover a new checkpoint. Repeat any unfinished instructions;
 - a stopped or queued task whose recovery state cannot be verified becomes `paused_recoverable`, with its pending instruction kept;

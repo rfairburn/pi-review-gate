@@ -127,11 +127,14 @@ execution groups, operation bundles, task definitions, activity, commands,
 incidents, checkpoints, and conflict gates. A live or uncertain owner blocks
 another writer; a confirmed-dead writer can be reconciled into a freshly
 reverified checkpoint before an explicit continuation. A stopped task with a
-durable bundle is then queued for continuation, and that continuation reconciles
-verified in-progress or recovery-required landing manifests before allowing
-further source mutation. Continuation itself stays checkpoint-verified by
-default; the explicit `inPlace: true` exception for a checkpoint staging or
-verification failure is owned by
+durable bundle ordinarily follows the guarded continuation path when its
+recovery state is resumable; that continuation reconciles verified in-progress
+or recovery-required landing manifests before allowing further source
+mutation. A stopped task with a landing-eligible accepted checkpoint that has
+not landed instead pauses for `SubtasksInspect` and an explicit
+`SubtasksForceMerge`; it is not automatically requeued or rerun. Continuation
+itself stays checkpoint-verified by default; the explicit `inPlace: true`
+exception for a checkpoint staging or verification failure is owned by
 [Delegated execution](delegated-execution.md#steering-continuation-and-failure-handling).
 
 Pi and [hosted primary reviews](review-workflow.md#automatic-review-of-hosted-native-sessions)
@@ -381,18 +384,22 @@ committed state (same-commit branch creation changes only HEAD attachment);
 checkpoint validation fails closed and blocks review or landing for that
 worktree.
 
-There is no automatic repair for this case. The shipped orchestrator skill's
-recovery runbook documents verified, current-capability manual salvage: verify
-the quiesced writer and worktree identity, pin retained commits and stashed
-uncommitted content to create-only refs in the wave's private repository, export
-the retained material for explicit user-authorized manual application in the
-target checkout (read-only for the worktree), and restore detachment without
-changing the working tree only when attempting normal continuation. Detachment
-alone does not create, verify, or revalidate any durable checkpoint, and content
-already destroyed by the checkout is reported as lost rather than guessed at.
-See the shipped orchestrator skill's recovery runbook
-(`skills/pi-review-gate-orchestrator/references/recovery.md`) and
-[Delegated execution](delegated-execution.md#landing-and-source-preservation).
+There is no unattended repair for this case. For a quiesced, identity-verified
+worker with eligible retained work, an explicit `SubtasksForceMerge` can salvage
+attached-HEAD content without an ordinary verified checkpoint; it still uses the
+ordinary landing and conflict gates when applicable, requires manual inspection,
+and asserts no review success. If that route is unavailable or refused, the
+shipped orchestrator skill's recovery runbook documents verified,
+current-capability manual salvage: verify the quiesced writer and worktree
+identity, pin retained commits and stashed uncommitted content to create-only
+refs in the wave's private repository, export the retained material for explicit
+user-authorized manual application in the target checkout (read-only for the
+worktree), and restore detachment without changing the working tree only when
+attempting normal continuation. Detachment alone does not create, verify, or
+revalidate any durable checkpoint, and content already destroyed by the checkout
+is reported as lost rather than guessed at. See the shipped orchestrator skill's
+recovery runbook (`skills/pi-review-gate-orchestrator/references/recovery.md`)
+and [Delegated execution](delegated-execution.md#landing-and-source-preservation).
 
 ## What shutdown preserves and removes
 

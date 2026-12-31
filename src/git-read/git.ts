@@ -129,6 +129,10 @@ export function runGit(
 ): Promise<GitRunResult> {
   const argv = ["--no-pager", "--no-replace-objects", ...configArgv(), ...args];
   return new Promise<GitRunResult>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
+      return;
+    }
     let child: ChildProcess;
     try {
       child = spawn(gitPath, argv, {
@@ -244,6 +248,10 @@ export function runGitBytePrefix(
 ): Promise<GitBytePrefixResult> {
   const argv = ["--no-pager", "--no-replace-objects", ...configArgv(), ...args];
   return new Promise<GitBytePrefixResult>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
+      return;
+    }
     let child: ChildProcess;
     try {
       child = spawn(gitPath, argv, {
@@ -355,6 +363,10 @@ export function runGitPagedLines(
 ): Promise<GitPagedLinesResult> {
   const argv = ["--no-pager", "--no-replace-objects", ...configArgv(), ...args];
   return new Promise<GitPagedLinesResult>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new GitReadError(`git ${args[0] ?? ""} was aborted`, "aborted"));
+      return;
+    }
     let child: ChildProcess;
     try {
       child = spawn(gitPath, argv, {

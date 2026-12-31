@@ -2997,8 +2997,8 @@ jobs:
       # close for each under the existing child-settlement deadline before
       # the unchanged removal, preserving the root when uncertain. POSIX
       # never installs the observation and keeps the untouched code path, and
-      # every cap and paging assertion is unchanged on every platform. Only
-      # these four titles are scheduled, exactly as declared for this file
+      # every cap and paging assertion is unchanged on every platform. These
+      # four cases and the pre-abort regression run as declared for this file
       # in .github/windows-test-coverage.json; the rest of the file stays in
       # the Linux full suite.
       - name: Windows GitRead pathname fixtures and huge-file teardown (Node 24)
@@ -3009,6 +3009,7 @@ jobs:
           --test-name-pattern="^listFiles inventories the tree at a revision with sizes$"
           --test-name-pattern="^search finds historical tracked content with literal and regex modes$"
           --test-name-pattern="^huge files are bounded: readFile cap and patch byte cap$"
+          --test-name-pattern="^GitRead runners reject already-aborted requests without spawning Git$"
           dist-test/tests/git-read.test.js
       # #833: three batched line-ending probe cases run natively on this
       # Windows runner. The never-written case proves the batch's read-only

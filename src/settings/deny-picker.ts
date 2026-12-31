@@ -353,7 +353,7 @@ function customDenySelect(
       let combined = pasteCarry + data;
       pasteCarry = "";
       for (;;) {
-        const marker = owned ? BRACKETED_PASTE_END : BRACKETED_PASTE_START;
+        const marker = pasteActive ? BRACKETED_PASTE_END : BRACKETED_PASTE_START;
         const index = combined.indexOf(marker);
         if (index < 0) {
           // A lone Escape is the cancel key, never a paste prefix: it is

@@ -105,6 +105,15 @@ export function createScheduledEntryDispatcher(host: ScheduledEntryDispatchHost)
   return (entryId, entry, dueAt, overdue) => dispatchScheduledEntry(host, entryId, entry, dueAt, overdue);
 }
 
+/** Console report whose own failure must never change the dispatch outcome. */
+function warnConsoleSafely(host: ScheduledEntryDispatchHost, message: string): void {
+  try {
+    host.consoleWarn(message);
+  } catch {
+    // Reporting must not take the dispatch down or turn it into another path.
+  }
+}
+
 async function dispatchScheduledEntry(
   host: ScheduledEntryDispatchHost,
   entryId: string,
@@ -189,11 +198,7 @@ async function dispatchScheduledEntry(
   } finally {
     gate.resolve();
   }
-  try {
-    if (deliveryFailure !== undefined) host.consoleWarn(deliveryFailure);
-  } catch {
-    // Reporting must never take the dispatch down with it.
-  }
+  if (deliveryFailure !== undefined) warnConsoleSafely(host, deliveryFailure);
   // A UI-notice failure after start() returned cannot turn a real execution
   // into a dispatch failure or suppress the model-facing notice above.
   try {
@@ -238,11 +243,7 @@ async function dispatchScheduledOrchestratorTurn(
       // A host that cannot safely arm a scheduled turn must not be woken
       // with one for the skip either: console-only, like the unsafe
       // rejection itself.
-      try {
-        host.consoleWarn(report);
-      } catch {
-        // Safety reporting must not turn a skipped dispatch into another path.
-      }
+      warnConsoleSafely(host, report);
     } else {
       await host.reportOwnerEvent(report);
     }
@@ -276,11 +277,7 @@ async function dispatchScheduledOrchestratorTurn(
     // Do not route this limitation through reportOwnerEvent: its ordinary
     // scheduler wake is a triggerTurn custom message, which would itself start
     // unreviewed model work on precisely the host rejected above.
-    try {
-      host.consoleWarn(report);
-    } catch {
-      // Safety reporting must not turn a rejected dispatch into another path.
-    }
+    warnConsoleSafely(host, report);
     return;
   }
   // The occurrence identity is registered BEFORE the send: a host that

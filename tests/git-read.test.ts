@@ -10,19 +10,27 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync, type ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 // The real CommonJS exports object, deliberately: the hardened GitRead runner
 // resolves `spawn` on it at every call (TypeScript compiles its `spawn` import
 // to a property read), so the Windows-only huge-fixture observation below can
 // be installed and restored on the very object the product calls.
 import childProcessModule = require("node:child_process");
+import { EventEmitter, getEventListeners } from "node:events";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep, toNamespacedPath } from "node:path";
-import test from "node:test";
+import { PassThrough } from "node:stream";
+import test, { type TestContext } from "node:test";
 
-import { runGit, runGitBytePrefix, runGitPagedLines } from "../src/git-read/git";
+import {
+  GitReadError,
+  runGit,
+  runGitBytePrefix,
+  runGitPagedLines,
+  type GitRunOptions,
+} from "../src/git-read/git";
 import { GIT_READ_LIMITS, GitReadEngine } from "../src/git-read/engine";
 import { GIT_READ_TOOL_NAME, registerGitReadTool, type GitReadHost } from "../src/git-read/tool";
 import { waitForProcessClose } from "./helpers/owned-fixture-root";
@@ -269,6 +277,354 @@ interface ToolResult {
 function detailsOf(result: ToolResult): Record<string, any> {
   return result.details;
 }
+
+// ---------------------------------------------------------------------------
+// Exported runner lifecycle characterization
+// ---------------------------------------------------------------------------
+
+/** A scripted child with no operating-system process or active handle. */
+class ScriptedGitChild extends EventEmitter {
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  readonly kills: Array<NodeJS.Signals | undefined> = [];
+
+  kill(signal?: NodeJS.Signals): boolean {
+    this.kills.push(signal);
+    return true;
+  }
+
+  close(code: number | null = 0, signal: NodeJS.Signals | null = null): void {
+    this.emit("close", code, signal);
+  }
+}
+
+function assertNoFurtherKill(t: TestContext, child: ScriptedGitChild): void {
+  child.stdout.emit("data", Buffer.from("late data\n"));
+  t.mock.timers.tick(RUNNER_OPTIONS.timeoutMs);
+  assert.deepEqual(child.kills, ["SIGKILL"], "late output and elapsed time do not kill again");
+}
+
+interface ScriptedSpawn {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly options: SpawnOptions;
+  readonly child: ScriptedGitChild;
+}
+
+type ScriptedSpawnBehavior = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+  child: ScriptedGitChild,
+) => ChildProcess;
+
+/**
+ * Replace the same CommonJS spawn property the runners read, and use mock
+ * clocks so a scripted child can never leave a real timeout behind. node:test
+ * restores both mocks after the case, including when an assertion fails.
+ */
+function scriptGitSpawns(t: TestContext, behavior?: ScriptedSpawnBehavior): ScriptedSpawn[] {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls: ScriptedSpawn[] = [];
+  t.mock.method(
+    childProcessModule,
+    "spawn",
+    ((command: string, args: readonly string[], options: SpawnOptions): ChildProcess => {
+      const child = new ScriptedGitChild();
+      calls.push({ command, args, options, child });
+      return behavior === undefined
+        ? (child as unknown as ChildProcess)
+        : behavior(command, args, options, child);
+    }) as unknown as typeof childProcessModule.spawn,
+  );
+  return calls;
+}
+
+type RunnerOutcome = { value: unknown } | { error: unknown };
+
+function observeRunner<T>(promise: Promise<T>): Promise<RunnerOutcome> {
+  return promise.then(
+    (value): RunnerOutcome => ({ value }),
+    (error: unknown): RunnerOutcome => ({ error }),
+  );
+}
+
+function assertRunnerFailure(outcome: RunnerOutcome, code: string, message: RegExp, label = "runner"): void {
+  assert.ok("error" in outcome, `${label}: expected a rejected runner, got ${String(outcome)}`);
+  const error = outcome.error;
+  assert.ok(error instanceof GitReadError, `${label}: ${String(error)}`);
+  assert.equal(error.code, code, label);
+  assert.match(error.message, message, label);
+}
+
+const RUNNER_CWD = join("gitread", "runner-cwd");
+const RUNNER_ARGS = ["version", "two words", "--literal=*;$HOME"] as const;
+const RUNNER_OPTIONS: GitRunOptions = { timeoutMs: 1_000, maxBytes: 1_024 };
+const HARDENED_RUNNER_ARGV = [
+  "--no-pager",
+  "--no-replace-objects",
+  "-c", "core.fsmonitor=false",
+  "-c", "core.untrackedCache=false",
+  "-c", "core.pager=cat",
+  "-c", "commit.gpgsign=false",
+  "-c", "submodule.recurse=false",
+  "-c", "diff.submodule=short",
+  "-c", "gc.auto=0",
+  "-c", "color.ui=false",
+] as const;
+
+const runnerCases: Array<{
+  readonly name: string;
+  readonly invoke: (gitPath: string, options: GitRunOptions) => Promise<unknown>;
+}> = [
+  {
+    name: "runGit",
+    invoke: (gitPath, options) => runGit(gitPath, RUNNER_CWD, RUNNER_ARGS, options),
+  },
+  {
+    name: "runGitBytePrefix",
+    invoke: (gitPath, options) => runGitBytePrefix(gitPath, RUNNER_CWD, RUNNER_ARGS, options),
+  },
+  {
+    name: "runGitPagedLines",
+    invoke: (gitPath, options) => runGitPagedLines(gitPath, RUNNER_CWD, RUNNER_ARGS, {
+      ...options,
+      skipLines: 0,
+      maxChars: 1_024,
+    }),
+  },
+];
+
+function assertHardenedLaunch(call: ScriptedSpawn, args: readonly string[], label: string): void {
+  assert.equal(call.command, "git-fixture", label);
+  assert.deepEqual(call.args, [...HARDENED_RUNNER_ARGV, ...args], label);
+  assert.equal(call.options.cwd, RUNNER_CWD, label);
+  assert.deepEqual(call.options.stdio, ["ignore", "pipe", "pipe"], label);
+  assert.equal(call.options.shell, undefined, `${label}: shell must stay disabled`);
+  // Exact equality also proves that inherited HOME, GIT_*, and XDG_* values
+  // are not leaked into the child environment.
+  assert.deepEqual(call.options.env, {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    LC_ALL: "C",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_NO_REPLACE_OBJECTS: "1",
+    GIT_PAGER: "cat",
+  }, label);
+}
+
+test("GitRead runner characterization preserves hardened launch options and argv", async (t) => {
+  const calls = scriptGitSpawns(t);
+  for (const runner of runnerCases) {
+    const pending = runner.invoke("git-fixture", RUNNER_OPTIONS);
+    const call = calls.at(-1);
+    assert.ok(call, `${runner.name} did not spawn`);
+    assertHardenedLaunch(call, RUNNER_ARGS, runner.name);
+    call.child.close(0);
+    assert.ok(await pending, `${runner.name} returned no result`);
+  }
+  assert.equal(calls.length, runnerCases.length);
+});
+
+test("GitRead runner characterization reports synchronous and asynchronous spawn failures", async (t) => {
+  const calls = scriptGitSpawns(t, (command, _args, _options, child) => {
+    if (command === "sync-git") throw new Error("sync launch failure");
+    return child as unknown as ChildProcess;
+  });
+  for (const runner of runnerCases) {
+    const synchronous = observeRunner(runner.invoke("sync-git", RUNNER_OPTIONS));
+    assertRunnerFailure(await synchronous, "spawn_failed", /failed to start git: sync launch failure/, runner.name);
+
+    const asynchronous = observeRunner(runner.invoke("async-git", RUNNER_OPTIONS));
+    const call = calls.at(-1);
+    assert.ok(call, `${runner.name} did not spawn`);
+    call.child.emit("error", new Error("async launch failure"));
+    const outcome = await asynchronous;
+    assertRunnerFailure(outcome, "spawn_failed", /failed to run git: async launch failure/, runner.name);
+    call.child.emit("error", new Error("late async launch error"));
+    call.child.close(0);
+    t.mock.timers.tick(RUNNER_OPTIONS.timeoutMs);
+    assert.deepEqual(call.child.kills, [], "a failed launch leaves no timer to kill the child");
+  }
+});
+
+test("GitRead runner characterization keeps abort and timeout outcomes against late events", async (t) => {
+  const calls = scriptGitSpawns(t);
+  for (const runner of runnerCases) {
+    const abort = new AbortController();
+    const aborted = observeRunner(runner.invoke("git-fixture", {
+      ...RUNNER_OPTIONS,
+      signal: abort.signal,
+    }));
+    const abortChild = calls.at(-1)!.child;
+    abort.abort();
+    const abortOutcome = await aborted;
+    assertRunnerFailure(abortOutcome, "aborted", /was aborted/, runner.name);
+    assert.deepEqual(abortChild.kills, ["SIGKILL"], runner.name);
+    abortChild.emit("error", new Error("late abort error"));
+    abortChild.close(0);
+    t.mock.timers.tick(RUNNER_OPTIONS.timeoutMs);
+    assert.deepEqual(abortChild.kills, ["SIGKILL"], "abort disarms the timer");
+
+    const timeoutSignal = new AbortController();
+    const timedOut = observeRunner(runner.invoke("git-fixture", {
+      ...RUNNER_OPTIONS, timeoutMs: 25, signal: timeoutSignal.signal,
+    }));
+    const timeoutChild = calls.at(-1)!.child;
+    t.mock.timers.tick(25);
+    const timeoutOutcome = await timedOut;
+    assertRunnerFailure(timeoutOutcome, "timeout", /timed out after 25ms/, runner.name);
+    assert.deepEqual(timeoutChild.kills, ["SIGKILL"], runner.name);
+    timeoutChild.emit("error", new Error("late timeout error"));
+    timeoutChild.close(null, "SIGKILL");
+    assert.equal(getEventListeners(timeoutSignal.signal, "abort").length, 0, "timeout detaches the abort listener");
+  }
+});
+
+test("runGit characterization preserves ordinary exits signal failures and output caps", async (t) => {
+  const calls = scriptGitSpawns(t);
+
+  const successful = runGit("git-fixture", RUNNER_CWD, ["version"], RUNNER_OPTIONS);
+  const successChild = calls.at(-1)!.child;
+  successChild.stdout.emit("data", Buffer.from("out\n"));
+  successChild.stderr.emit("data", Buffer.from("warning\n"));
+  successChild.close(0);
+  const successResult = await successful;
+  assert.equal(successResult.stdout, "out\n");
+  assert.equal(successResult.stderr, "warning\n");
+  assert.equal(successResult.code, 0);
+  assert.equal(typeof successResult.durationMs, "number");
+
+  const nonzero = runGit("git-fixture", RUNNER_CWD, ["version"], RUNNER_OPTIONS);
+  const nonzeroChild = calls.at(-1)!.child;
+  nonzeroChild.stdout.emit("data", Buffer.from("partial"));
+  nonzeroChild.stderr.emit("data", Buffer.from("fatal\n"));
+  nonzeroChild.close(7);
+  const nonzeroResult = await nonzero;
+  assert.equal(nonzeroResult.stdout, "partial");
+  assert.equal(nonzeroResult.stderr, "fatal\n");
+  assert.equal(nonzeroResult.code, 7, "ordinary nonzero exits are returned, not thrown");
+
+  const signaled = observeRunner(runGit("git-fixture", RUNNER_CWD, ["version"], RUNNER_OPTIONS));
+  calls.at(-1)!.child.close(null, "SIGTERM");
+  assertRunnerFailure(await signaled, "killed", /was killed by a signal/);
+
+  const capped = observeRunner(runGit("git-fixture", RUNNER_CWD, ["version"], {
+    ...RUNNER_OPTIONS,
+    maxBytes: 4,
+  }));
+  const cappedChild = calls.at(-1)!.child;
+  cappedChild.stdout.emit("data", Buffer.from("12345"));
+  const capOutcome = await capped;
+  assertRunnerFailure(capOutcome, "output_too_large", /4-byte cap/);
+  assert.deepEqual(cappedChild.kills, ["SIGKILL"]);
+  cappedChild.emit("error", new Error("late cap error"));
+  cappedChild.close(0);
+  assertNoFurtherKill(t, cappedChild);
+});
+
+test("runGitBytePrefix characterization preserves exact prefixes and ignores exit status", async (t) => {
+  const calls = scriptGitSpawns(t);
+
+  const overflow = observeRunner(runGitBytePrefix("git-fixture", RUNNER_CWD, ["cat-file"], {
+    ...RUNNER_OPTIONS,
+    maxBytes: 4,
+  }));
+  const overflowChild = calls.at(-1)!.child;
+  overflowChild.stdout.emit("data", Buffer.from("ab"));
+  overflowChild.stdout.emit("data", Buffer.from("cdef"));
+  const overflowOutcome = await overflow;
+  assert.deepEqual(overflowOutcome, {
+    value: { bytes: Buffer.from("abcd"), truncated: true },
+  });
+  assert.deepEqual(overflowChild.kills, ["SIGKILL"]);
+  overflowChild.emit("error", new Error("late prefix error"));
+  overflowChild.close(null, "SIGKILL");
+  assertNoFurtherKill(t, overflowChild);
+
+  const exact = runGitBytePrefix("git-fixture", RUNNER_CWD, ["cat-file"], {
+    ...RUNNER_OPTIONS,
+    maxBytes: 4,
+  });
+  const exactChild = calls.at(-1)!.child;
+  exactChild.stdout.emit("data", Buffer.from("abcd"));
+  exactChild.close(9);
+  const exactResult = await exact;
+  assert.deepEqual(exactResult.bytes, Buffer.from("abcd"));
+  assert.equal(exactResult.truncated, false, "exactly maxBytes at EOF is not truncation");
+  assert.deepEqual(exactChild.kills, [], "the probe does not interpret a nonzero exit");
+
+  const signaled = runGitBytePrefix("git-fixture", RUNNER_CWD, ["cat-file"], RUNNER_OPTIONS);
+  calls.at(-1)!.child.close(null, "SIGTERM");
+  const signaledResult = await signaled;
+  assert.deepEqual(signaledResult.bytes, Buffer.alloc(0));
+  assert.equal(signaledResult.truncated, false, "the probe deliberately ignores signal closes");
+});
+
+test("runGitPagedLines characterization preserves paging caps and failures", async (t) => {
+  const calls = scriptGitSpawns(t);
+
+  const page = observeRunner(runGitPagedLines("git-fixture", RUNNER_CWD, ["diff"], {
+    ...RUNNER_OPTIONS,
+    skipLines: 1,
+    maxChars: 6,
+  }));
+  const pageChild = calls.at(-1)!.child;
+  pageChild.stdout.emit("data", Buffer.from("skip\r\nab\ncd\nef\n"));
+  const pageOutcome = await page;
+  assert.deepEqual(pageOutcome, {
+    value: { lines: ["ab", "cd"], nextLine: 3 },
+  });
+  assert.deepEqual(pageChild.kills, ["SIGKILL"]);
+  pageChild.emit("error", new Error("late page error"));
+  pageChild.close(0);
+  assertNoFurtherKill(t, pageChild);
+
+  const eof = runGitPagedLines("git-fixture", RUNNER_CWD, ["cat-file"], {
+    ...RUNNER_OPTIONS,
+    skipLines: 1,
+    maxChars: 100,
+  });
+  const eofChild = calls.at(-1)!.child;
+  eofChild.stdout.emit("data", Buffer.from("skip\nlast"));
+  eofChild.close(0);
+  assert.deepEqual(await eof, { lines: ["last"], nextLine: null }, "EOF flushes an unterminated final line");
+
+  const capped = observeRunner(runGitPagedLines("git-fixture", RUNNER_CWD, ["cat-file"], {
+    ...RUNNER_OPTIONS,
+    maxBytes: 4,
+    skipLines: 0,
+    maxChars: 100,
+  }));
+  const cappedChild = calls.at(-1)!.child;
+  cappedChild.stdout.emit("data", Buffer.from("12345"));
+  const capOutcome = await capped;
+  assertRunnerFailure(capOutcome, "output_too_large", /4-byte cap/);
+  assert.deepEqual(cappedChild.kills, ["SIGKILL"]);
+  cappedChild.close(0);
+  assertNoFurtherKill(t, cappedChild);
+
+  const failed = observeRunner(runGitPagedLines("git-fixture", RUNNER_CWD, ["cat-file"], {
+    ...RUNNER_OPTIONS,
+    skipLines: 0,
+    maxChars: 100,
+  }));
+  const failedChild = calls.at(-1)!.child;
+  failedChild.stderr.emit("data", Buffer.from("  first diagnostic  \nsecond\n"));
+  failedChild.close(7);
+  assertRunnerFailure(await failed, "git_failed", /failed \(exit 7\): first diagnostic/);
+
+  const signaled = observeRunner(runGitPagedLines("git-fixture", RUNNER_CWD, ["cat-file"], {
+    ...RUNNER_OPTIONS,
+    skipLines: 0,
+    maxChars: 100,
+  }));
+  calls.at(-1)!.child.close(null, "SIGTERM");
+  assertRunnerFailure(await signaled, "killed", /was killed by a signal/);
+});
 
 test("GitRead runners reject already-aborted requests without spawning Git", async (t) => {
   const spawn = t.mock.method(childProcessModule, "spawn", () => {

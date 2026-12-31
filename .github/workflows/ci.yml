@@ -2975,7 +2975,7 @@ jobs:
           node scripts/test-scratch.cjs -- node --test dist-test/tests/worktree-facts.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^the durable exclusive publisher stages the complete record before the final release name exists$" --test-name-pattern="^release publication refuses a symlinked final name instead of following or adopting it$" dist-test/tests/session-host-native-resume-worker-release.test.js
-      # #833: four GitRead cases run natively on this Windows runner. The
+      # #833: four GitRead pathname/teardown cases run natively on this Windows runner. The
       # first three assert committed pathnames a native Windows worktree
       # cannot create: the two inventory cases with a literal tab in the
       # pathname, and the search case whose colon-named paths land as NTFS
@@ -2998,9 +2998,9 @@ jobs:
       # the unchanged removal, preserving the root when uncertain. POSIX
       # never installs the observation and keeps the untouched code path, and
       # every cap and paging assertion is unchanged on every platform. These
-      # four cases and the pre-abort regression run as declared for this file
-      # in .github/windows-test-coverage.json; the rest of the file stays in
-      # the Linux full suite.
+      # four cases, the pre-abort regression and six scripted runner cases run
+      # here as declared in .github/windows-test-coverage.json. The rest of
+      # the file stays in the Linux full suite.
       - name: Windows GitRead pathname fixtures and huge-file teardown (Node 24)
         timeout-minutes: 5
         run: >-
@@ -3010,6 +3010,12 @@ jobs:
           --test-name-pattern="^search finds historical tracked content with literal and regex modes$"
           --test-name-pattern="^huge files are bounded: readFile cap and patch byte cap$"
           --test-name-pattern="^GitRead runners reject already-aborted requests without spawning Git$"
+          --test-name-pattern="^GitRead runner characterization preserves hardened launch options and argv$"
+          --test-name-pattern="^GitRead runner characterization reports synchronous and asynchronous spawn failures$"
+          --test-name-pattern="^GitRead runner characterization keeps abort and timeout outcomes against late events$"
+          --test-name-pattern="^runGit characterization preserves ordinary exits signal failures and output caps$"
+          --test-name-pattern="^runGitBytePrefix characterization preserves exact prefixes and ignores exit status$"
+          --test-name-pattern="^runGitPagedLines characterization preserves paging caps and failures$"
           dist-test/tests/git-read.test.js
       # #833: three batched line-ending probe cases run natively on this
       # Windows runner. The never-written case proves the batch's read-only

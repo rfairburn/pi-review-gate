@@ -1,6 +1,3 @@
-- Separate staged reviewer invocation and artifact publication from the review
-  coordinator.
-
-  Reviewer staging, atomic publication, cross-device copy fallback, and cleanup
-  now live in a dedicated module. Reviewer behavior and the public adapter
-  factory remain unchanged.
+- Give reviews and reviewer questions one module for running reviewers,
+  publishing their artifacts together, and combining results. Reviewer selection
+  and evidence handling stay in the review coordinator.

@@ -1,1 +1,0 @@
-- Remove unused bridge fixture imports from the scheduled image and native editor tests. Test behavior and coverage are unchanged.

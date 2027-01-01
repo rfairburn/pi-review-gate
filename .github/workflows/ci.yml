@@ -1324,6 +1324,8 @@ jobs:
           --test-name-pattern="^evidence pre-captures a missing outside-worktree file before creation$"
           --test-name-pattern="^evidence pre-captures an existing outside-worktree file before modification$"
           dist-test/tests/evidence.test.js
+      - name: Session host pointer routing and display authorization (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/arch-presentation.test.js
       # #833: the shared containment guard's host-separator traversal refusal
       # and its owned redirected-parent-directory case (a real absolute-target
       # junction on this host, a symlink elsewhere) run natively. The scratch

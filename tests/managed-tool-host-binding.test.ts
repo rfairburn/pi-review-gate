@@ -27,6 +27,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { normalizeConfig } from "../src/config";
 import { BackgroundExecutionController } from "../src/execution/background-controller";
+import type { ManagedCall } from "../src/execution/managed-operation";
 import { ExecutionToolManager, type SharedManagedToolAction } from "../src/execution/tool";
 import { createState } from "../src/state";
 import {
@@ -38,8 +39,7 @@ import {
   type SharedTool,
 } from "./managed-tool-fixtures";
 
-type Binding = { toolCallId: string; host?: unknown; ownerScopedInputsOnly: boolean };
-type Handler = (action: string, toolName: string, params: unknown, binding: Binding) => Promise<Record<string, unknown>>;
+type Handler = (call: ManagedCall) => Promise<Record<string, unknown>>;
 
 const startParams = (title: string) => ({ tasks: [queuedTask(title)] });
 const call = (toolCallId: string) => ({ toolCallId });
@@ -75,7 +75,7 @@ interface HostFixture {
   manager: ExecutionToolManager;
   config: ReturnType<typeof fixtureConfig>;
   admission: FixtureAdmission;
-  handlerCalls: Array<{ action: string; binding: Binding }>;
+  handlerCalls: ManagedCall[];
   shared(action: SharedManagedToolAction): SharedTool;
   admitAndInvoke(action: SharedManagedToolAction, toolName: string, toolCallId: string, params: unknown): Promise<Record<string, any>>;
   groupCount(): number;
@@ -100,12 +100,12 @@ async function hostFixture(options: HostOptions = {}): Promise<HostFixture> {
     ...(options.liveToolCallAllowed === null ? {} : { liveToolCallAllowed: options.liveToolCallAllowed ?? ((name: string) => SUBTASK_TOOL_NAMES.includes(name)) }),
     ...(options.hostExposure === undefined ? {} : { hostExposure: options.hostExposure as never }),
   }));
-  const handlerCalls: Array<{ action: string; binding: Binding }> = [];
-  const instance = manager as unknown as { executeAction: Handler };
-  const original = instance.executeAction.bind(manager);
-  instance.executeAction = async (action, toolName, params, binding) => {
-    handlerCalls.push({ action, binding });
-    return original(action, toolName, params, binding);
+  const handlerCalls: ManagedCall[] = [];
+  const instance = manager as unknown as { runManagedCall: Handler };
+  const original = instance.runManagedCall.bind(manager);
+  instance.runManagedCall = async (managed) => {
+    handlerCalls.push(managed);
+    return original(managed);
   };
   await manager.restoreAssociations(EMPTY_ASSOCIATIONS);
   manager.sync();
@@ -170,9 +170,8 @@ test("a trusted no-Pi host binds its declared actions to the existing handler an
     assert.equal((inspected.details as Record<string, any>).tasks[0].taskId, handle.taskId);
 
     assert.deepEqual(fixture.handlerCalls.map(({ action }) => action), ["start", "inspect"]);
-    for (const { binding } of fixture.handlerCalls) {
-      assert.equal(binding.host, undefined, "no host context");
-      assert.equal(binding.ownerScopedInputsOnly, true, "owner-scoped admission applies");
+    for (const { origin } of fixture.handlerCalls) {
+      assert.deepEqual(origin, { kind: "owner" }, "owner-scoped admission applies, with no host context");
     }
 
     // Undeclared actions, including ones pushed after construction, never reach the handler.

@@ -419,6 +419,13 @@
         }
       ]
     },
+    "tests/domain-receipts.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Managed operation receipts.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/arch-browser.test.ts": {
       "triage": "a",
       "reason": "Interactive browser session lifetime and shutdown run in full on Windows.",

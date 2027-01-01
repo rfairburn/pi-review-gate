@@ -8,7 +8,6 @@ import { replaceConfig } from "../settings/persistence";
 import { configDigest, sessionPersistenceIdentity, type ExecutionAssociationsSnapshot } from "../session-state";
 import {
   BackgroundExecutionController,
-  isActiveTaskState,
   isForceMergeCandidateTaskState,
   isInterruptibleTaskState,
   type BackgroundInspection,
@@ -17,40 +16,28 @@ import {
   type BackgroundTaskDefinition,
   type BackgroundTaskKind,
   type ControllerEffectGuard,
-  type ForceMergeFailureContext,
   type HostActivityCensus,
   type ParentCheckpointSaveResult,
-  MAX_UNSETTLED_TASKS_PER_EXECUTION,
-  type BackgroundMultiSteerResult,
 } from "./background-controller";
 import type { ParentReviewHost } from "./parent-checkpoint-ledger";
 import { persistableExecutionAssociations, supersededExecutionRestore, unresolvedExecutionRestoreReferences, type ExecutionRestoreResult } from "./restore-reconciliation";
-import type { ReattachmentBundle } from "./operation-record";
 import type { ManagedNativeEventSink } from "./wake-delivery";
 import type { ApplicationSessionReader } from "./application-log";
 import { deliverSubtaskLaunchNotice, deliverSubtaskNotice, launchNoticeGate, type LaunchNoticeGate, type SubtaskLaunchNotice } from "./launch-notice";
 import { formatHumanSteerNotice } from "./steer-notice";
 import { messageOf } from "../checkpoint/errors";
-import { formatSteerOutcomeCounts, steerOutcomeCounts } from "./steer-outcomes";
-import {
-  describeFailureScope,
-  failureLandingWarningLines,
-  failureScopeLines,
-  forceMergeSnapshotTarget,
-  projectFailureSnapshot,
-  resolveFailureTarget,
-  type FailureTarget,
-} from "./failure-snapshot";
 import {
   deliverInterruptFeedback,
-  formatInterruptSettlementForTool,
   formatUserInterruptRequestedFeedback,
   formatUserInterruptSettlementFeedback,
   interruptSettlementOf,
   type InterruptFeedbackMessage,
   type InterruptMode,
 } from "./interrupt-feedback";
-import { EVIDENCE_FILTERS, EVIDENCE_LIMIT_DEFAULT, EVIDENCE_LIMIT_MAX, EvidenceCursorError, EvidenceNavigationError, type SubtaskEvidenceSelector } from "./subtask-evidence";
+import { clipPlain, durabilityWarningOf, formatDurabilityWarningLine, managedToolResult, type LaunchDelivery, type ManagedToolResult } from "./managed-receipt";
+import { ManagedOperation, type AdmittedSettings, type ManagedCall, type ManagedOperationHost } from "./managed-operation";
+import { MAX_STEER_TARGETS, MAX_TASKS_PER_SUBMISSION, parseTaskDefinitions } from "./managed-request";
+import { EVIDENCE_FILTERS, EVIDENCE_LIMIT_DEFAULT, EVIDENCE_LIMIT_MAX } from "./subtask-evidence";
 import { redactSensitiveText } from "../redaction";
 import { renderSubtaskResultCollapsed } from "./subtask-result-collapsed";
 import { renderSubtaskResultExpanded } from "./subtask-result-expanded";
@@ -58,13 +45,11 @@ import {
   finalRuntime,
   completionNotificationGuidanceLine,
   lifecycleWakeGuidanceLine,
-  notificationDeliveryUnavailableProse,
-  notificationModeContractProse,
   subtaskNotificationMode,
   terminalWakeGuidanceLine,
 } from "./subtask-notifications";
 import { randomUUID } from "node:crypto";
-import { MAX_PATTERN_CHARS, MAX_WAKE_PATTERNS, parseDuration } from "../background-shell/jobs";
+import { MAX_PATTERN_CHARS, MAX_WAKE_PATTERNS } from "../background-shell/jobs";
 import { expandableResult, EXPANDABLE_RESULT_MARKER, type ToolResultRenderCallback } from "../tool-result-expansion";
 import { hasDispatchCardWatcher, watchDispatchCards } from "./dispatch-cards";
 import {
@@ -79,23 +64,12 @@ import {
   type LaunchToolRule,
 } from "./tool-catalog";
 import { GIT_READ_TOOL_NAME } from "../git-read/tool";
-import { isToolCallFingerprint, toolCallFingerprint, type StartLiveness, type SubmittedToolCallFingerprint } from "../tool-call-fingerprint";
+import { toolCallFingerprint, type StartLiveness, type SubmittedToolCallFingerprint } from "../tool-call-fingerprint";
 import { SESSION_SPAWN_TOOL_NAME } from "../session-host/spawn-tool";
 import { SESSION_HOSTS_TOOL_NAME } from "../session-host/hosts-tool";
 import { SESSION_PEER_TOOL_NAMES } from "../session-host/session-peer-tools";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, type ExecutionToolAction } from "./tool-names";
-import { formatSubtaskModelInventory, requestedModelStatus, SubtaskModelRefusal } from "./model-selection";
-import { executorDisplayLabel } from "./subtask-widget";
-
-/** Per-call batch bound, independent of worker concurrency and group admission. */
-const MAX_TASKS_PER_SUBMISSION = 128;
-/** #1371: matches the most unsettled tasks one execution can hold. */
-const MAX_STEER_TARGETS = MAX_UNSETTLED_TASKS_PER_EXECUTION;
-/** #821: longest executor label SubtasksInspect prints for one task. */
-const EXECUTOR_LABEL_MAX_CHARS = 200;
-
-import { WATCH_SOURCES, type WatchSource } from "./watch-events";
-import type { WatchRules } from "./watch-pattern";
+import { WATCH_SOURCES } from "./watch-events";
 
 const ACTIONS = EXECUTION_TOOL_ACTIONS;
 type Action = ExecutionToolAction;
@@ -274,35 +248,6 @@ interface CommandUi {
   notify?(message: string, type?: "info" | "warning" | "error"): void;
 }
 
-interface NormalizedInput {
-  action: Action;
-  executionId?: string;
-  taskId?: string;
-  tasks?: BackgroundTaskDefinition[];
-  /** Start and Add (#673): each task's chosen model, by index; present only when a task names one. */
-  models?: (string | undefined)[];
-  kind?: BackgroundTaskKind;
-  /** Start only (#25): optional explicit execution target; blank normalizes to undefined. */
-  workspace?: string;
-  bundle?: ReattachmentBundle;
-  instructions?: string;
-  instructionId?: string;
-  interruptMode?: "interrupt_as_failure" | "interrupt_with_merge";
-  /** Steer only (#1371): several tasks of the named execution, or all of them. */
-  taskIds?: string[];
-  all?: boolean;
-  /** Steer only: interrupt the active executor turn before delivery (issue #63). */
-  interrupt?: boolean;
-  /** Continue only (#179): explicit same-worktree continuation without a verified checkpoint. */
-  inPlace?: boolean;
-  mergeAnyhow?: boolean;
-  offset?: number;
-  lines?: number;
-  evidence?: SubtaskEvidenceSelector;
-  afterMs?: number;
-  watchRules?: WatchRules;
-}
-
 /** A canonical action that a trusted second adapter may bind (#682). */
 export type SharedManagedToolAction = ExecutionToolAction;
 
@@ -325,49 +270,6 @@ export type SharedManagedToolAction = ExecutionToolAction;
  * state.
  */
 export const SHARED_MANAGED_TOOL_ACTIONS: readonly SharedManagedToolAction[] = ACTIONS;
-
-/**
- * Call inputs for the canonical handler. Pi builds them from its own tool call.
- * `sharedManagedTool` builds them from its owner admission.
- */
-interface ManagedHandlerBinding {
-  /** Call id assigned by the owner. Default instruction id and failure-scope correlation key. */
-  toolCallId: string;
-  /** Admitted raw Start identity. Read only for Start, after validation. A non-fingerprint fails closed. */
-  admittedFingerprint: () => string | undefined;
-  /** Host tool context (Pi `ctx`). When present it sets UI context and scoped models. */
-  host?: { ctx: unknown };
-  /**
-   * Whether validated inputs that can reach work or state outside this
-   * owner's associations are admitted (see sharedOwnershipRefusal). Pi admits
-   * them unchanged; the shared boundary refuses them before the controller.
-   */
-  ownerScopedInputsOnly: boolean;
-  /**
-   * #682: trusted per-call lifecycle guard from the owner admission, only for
-   * {@linkcode EFFECT_GUARDED_ACTIONS}. Passed to exactly the Start, Add,
-   * Inspect, Continue, Steer, Interrupt, ForceMerge, or MarkClean controller call.
-   * Pi never sets it.
-   */
-  effectGuard?: ControllerEffectGuard;
-  /**
-   * #682: Start-only settings read from the owner admission, validated and
-   * copied once by sharedManagedTool. Pi and scheduled starts never set it:
-   * their live configuration is already current.
-   */
-  startSettings?: AdmittedStartSettings;
-  /** The same for Add. Pi Add and /subtask-add never set it. */
-  addSettings?: AdmittedStartSettings;
-  /** The same for Models (#673), so it reports the settings the next Start or Add reads. */
-  modelsSettings?: AdmittedStartSettings;
-}
-
-/** #682: the boundary's own validated copy of one admitted Start settings snapshot. */
-interface AdmittedStartSettings {
-  readonly config: ReviewGateConfig;
-  readonly authorizedTools: readonly string[];
-  readonly launchToolRule?: LaunchToolRule;
-}
 
 /**
  * #682: shared actions whose controller operation honors an admission's
@@ -402,6 +304,19 @@ export function sharedManagedToolDescriptor(action: SharedManagedToolAction): {
   if (!ACTIONS.includes(action)) throw new Error(`Unknown shared managed tool action: ${String(action)}`);
   return { name: EXECUTION_TOOL_NAMES[action], description: toolDescription(action), parameters: toolSchema(action) };
 }
+
+interface OwnerSettingsSlot {
+  readonly action: SharedManagedToolAction;
+  readonly field: "startSettings" | "addSettings" | "modelsSettings";
+  readonly refusal: string;
+}
+
+/** #682: where an owner admission may carry settings, and for which action. */
+const OWNER_SETTINGS_SLOTS: readonly OwnerSettingsSlot[] = [
+  { action: "start", field: "startSettings", refusal: "the owner Start settings snapshot is invalid or cannot be honored by this action" },
+  { action: "add", field: "addSettings", refusal: "the owner Add settings snapshot is invalid or cannot be honored by this action" },
+  { action: "models", field: "modelsSettings", refusal: "the owner Models settings snapshot is invalid or cannot be honored by this action" },
+];
 
 /**
  * Owner admission installed when a shared tool is bound (#682). Admission is
@@ -1249,7 +1164,7 @@ export class ExecutionToolManager {
     const contextText = await this.formPrompt(ui, "Relevant context (optional; leave blank to omit)");
     if (contextText === undefined) return undefined;
     const relevantContext = contextText.trim() ? contextText.trim() : undefined;
-    const [task] = normalizeTasks([{
+    const [task] = parseTaskDefinitions([{
       title,
       instructions,
       acceptanceCriteria,
@@ -1282,13 +1197,14 @@ export class ExecutionToolManager {
         executionMode: "sequential",
         parameters: toolSchema(action),
         execute: async (toolCallId: string, params: unknown, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: unknown) => {
-          const result = await this.executeAction(action, name, params, {
+          const result = await this.runManagedCall({
+            action,
             toolCallId,
-            host: { ctx },
-            ownerScopedInputsOnly: false,
+            params,
+            origin: { kind: "pi", ctx },
             // Pi keeps its existing identity source: the preflight-admitted raw
             // fingerprint, or the submitted params only when no resolver is wired.
-            admittedFingerprint: () => this.input.submittedFingerprintFor
+            startIdentity: () => this.input.submittedFingerprintFor
               ? this.input.submittedFingerprintFor(toolCallId, name)
               : toolCallFingerprint(name, params),
           });
@@ -1318,7 +1234,7 @@ export class ExecutionToolManager {
 
   /**
    * #682: canonical managed-tool boundary for a trusted second adapter.
-   * `invoke` runs the same `executeAction` as Pi registration, so validation,
+   * `invoke` runs the same `ManagedOperation` as Pi registration, so validation,
    * parent-tool authorization, controller admission, results, and failure
    * shaping are not repeated anywhere.
    *
@@ -1351,8 +1267,8 @@ export class ExecutionToolManager {
    *   within this manager's associated groups (or their authenticated
    *   archives), MarkClean clears only this controller's validated gates, and
    *   owner-transition fences and foreign-gate redaction apply as on Pi. One
-   *   validated input is refused before the controller runs
-   *   (sharedOwnershipRefusal): Continue's explicit reattachment bundle, which
+   *   validated input is refused before the controller runs (see
+   *   ManagedOperation): Continue's explicit reattachment bundle, which
    *   on an unknown task reaches operation adoption. The recovery engine and
    *   controller are unchanged, and all of it stays reachable through Pi.
    * - A call whose owner scope closes (restore, detach, or shutdown) while it
@@ -1381,7 +1297,7 @@ export class ExecutionToolManager {
       description: toolDescription(action),
       parameters: toolSchema(action),
       invoke: async (invocation) => {
-        const refuse = (diagnostic: string) => result(
+        const refuse = (diagnostic: string) => managedToolResult(
           `${name} failed closed: ${diagnostic}; nothing was started or read.`,
           { action, diagnostic },
           true,
@@ -1400,23 +1316,13 @@ export class ExecutionToolManager {
         const { params, startCallFingerprint, effectGuard: rawGuard } = admitted;
         // Owner data: read once, and a throwing accessor is refused like any
         // other invalid snapshot, never surfaced.
-        let rawSettings: unknown;
-        try {
-          rawSettings = admitted.startSettings;
-        } catch {
-          return refuse("the owner Start settings snapshot is invalid or cannot be honored by this action");
-        }
-        let rawAddSettings: unknown;
-        try {
-          rawAddSettings = admitted.addSettings;
-        } catch {
-          return refuse("the owner Add settings snapshot is invalid or cannot be honored by this action");
-        }
-        let rawModelsSettings: unknown;
-        try {
-          rawModelsSettings = admitted.modelsSettings;
-        } catch {
-          return refuse("the owner Models settings snapshot is invalid or cannot be honored by this action");
+        const offered: Array<{ slot: OwnerSettingsSlot; raw: unknown }> = [];
+        for (const slot of OWNER_SETTINGS_SLOTS) {
+          try {
+            offered.push({ slot, raw: admitted[slot.field] });
+          } catch {
+            return refuse(slot.refusal);
+          }
         }
         let effectGuard: ControllerEffectGuard | undefined;
         if (rawGuard !== undefined) {
@@ -1440,40 +1346,24 @@ export class ExecutionToolManager {
             ...(signal === undefined ? {} : { signal: signal as AbortSignal }),
           });
         }
-        let startSettings: AdmittedStartSettings | undefined;
-        if (rawSettings !== undefined) {
-          startSettings = action === "start" ? copyStartSettings(rawSettings) : undefined;
-          if (startSettings === undefined) {
-            return refuse("the owner Start settings snapshot is invalid or cannot be honored by this action");
-          }
+        // Only the slot of this very action can hold settings, so at most one is admitted.
+        let settings: AdmittedSettings | undefined;
+        for (const { slot, raw } of offered) {
+          if (raw === undefined) continue;
+          settings = action === slot.action ? copyOwnerSettings(raw) : undefined;
+          if (settings === undefined) return refuse(slot.refusal);
         }
-        let addSettings: AdmittedStartSettings | undefined;
-        if (rawAddSettings !== undefined) {
-          addSettings = action === "add" ? copyStartSettings(rawAddSettings) : undefined;
-          if (addSettings === undefined) {
-            return refuse("the owner Add settings snapshot is invalid or cannot be honored by this action");
-          }
-        }
-        let modelsSettings: AdmittedStartSettings | undefined;
-        if (rawModelsSettings !== undefined) {
-          modelsSettings = action === "models" ? copyStartSettings(rawModelsSettings) : undefined;
-          if (modelsSettings === undefined) {
-            return refuse("the owner Models settings snapshot is invalid or cannot be honored by this action");
-          }
-        }
-        const handled = await this.executeAction(action, name, params, {
+        const handled = await this.runManagedCall({
+          action,
           toolCallId,
-          admittedFingerprint: () => startCallFingerprint,
-          ownerScopedInputsOnly: true,
-          ...(effectGuard ? { effectGuard } : {}),
-          ...(startSettings ? { startSettings } : {}),
-          ...(addSettings ? { addSettings } : {}),
-          ...(modelsSettings ? { modelsSettings } : {}),
+          params,
+          startIdentity: () => startCallFingerprint,
+          origin: { kind: "owner", ...(effectGuard ? { effectGuard } : {}), ...(settings ? { settings } : {}) },
         });
         // The handler's result may have been shaped from the next owner's
         // controller state; withhold it entirely once this scope has closed.
         if (scope !== this.sharedOwnerScope) {
-          return result(
+          return managedToolResult(
             `${name} failed closed: the owner session that bound this tool closed while the call was in flight, so its outcome is withheld from this session-scoped result. The call may already have changed that session's work; inspect it from its current session before retrying.`,
             { action, diagnostic: "owner session closed while the call was in flight; outcome withheld" },
             true,
@@ -1531,15 +1421,28 @@ export class ExecutionToolManager {
     }
   }
 
-  // A host without a callback cannot deliver an asynchronous capability
-  // notice. Tell the caller in the launch result, beside the task handles.
-  private launchResult(action: "start" | "add" | "continue", inspection: BackgroundInspection): Record<string, unknown> {
-    const unavailable = this.notificationDeliveryUnavailable();
-    const noChannel = unavailable || (this.hostExposedTools !== undefined && !this.input.nativeEventSink);
-    const warning = noChannel && (this.input.workerMessagesEnabled?.() ?? workerMessagesEnabled(this.input.config))
-      ? `SubtasksSend is unavailable for the ${action === "add" ? "newly added" : action === "continue" ? "continued" : "listed"} tasks: this parent has no active message transport.`
-      : undefined;
-    return backgroundResult(action, inspection, false, action === "continue" ? undefined : this.input.config, warning, unavailable);
+  /**
+   * What this manager lends one call. Every member reads live state when the
+   * operation uses it, so a result reports the delivery and the ceiling that
+   * hold at that moment.
+   */
+  private operationHost(): ManagedOperationHost {
+    return {
+      controller: this.controller,
+      applySettings: (config) => this.applyLiveSettings(config),
+      withParentTools: (tasks, kind, settings) => this.withParentTools(tasks, kind, settings),
+      launchDelivery: () => this.launchDelivery(),
+    };
+  }
+
+  private launchDelivery(): LaunchDelivery {
+    const notificationsUnavailable = this.notificationDeliveryUnavailable();
+    const noChannel = notificationsUnavailable || (this.hostExposedTools !== undefined && !this.input.nativeEventSink);
+    return {
+      notificationsUnavailable,
+      workerMessagesUnavailable: noChannel && (this.input.workerMessagesEnabled?.() ?? workerMessagesEnabled(this.input.config)),
+      notificationMode: subtaskNotificationMode(this.input.config),
+    };
   }
 
   /**
@@ -1635,325 +1538,15 @@ export class ExecutionToolManager {
     return { value: { ...valueRecord, details: { ...details, dispatchView: live } }, context };
   }
 
-  /** Canonical handler for every managed action (Pi registration and sharedManagedTool). */
-  private async executeAction(action: Action, toolName: string, params: unknown, binding: ManagedHandlerBinding): Promise<Record<string, unknown>> {
-    const { toolCallId } = binding;
-    if (binding.host) {
-      this.controller.setUiContext(binding.host.ctx);
-      const models = scopedModelChoices(binding.host.ctx)?.map((choice) => choice.model);
-      if (models) this.controller.setScopedModels(models);
-    }
-    let normalized: NormalizedInput;
-    try {
-      normalized = normalizeInput(action, params);
-    } catch (error) {
-      return result(`Invalid ${toolName} request: ${messageOf(error)}`, { diagnostic: messageOf(error) }, true);
-    }
-    const ownershipRefusal = binding.ownerScopedInputsOnly ? sharedOwnershipRefusal(normalized) : undefined;
-    if (ownershipRefusal) {
-      return result(
-        `${toolName} failed closed: ${ownershipRefusal.text}`,
-        { action: normalized.action, diagnostic: ownershipRefusal.diagnostic },
-        true,
-      );
-    }
-    const instructionId = normalized.instructionId ?? toolCallId;
-    // #745: the controller publishes the exact attachment it resolved for a
-    // ForceMerge here; the failure path below reads it instead of re-resolving
-    // the request's handles (which a concurrent Add can make ambiguous).
-    const forceMergeFailure: { read?: () => ForceMergeFailureContext } = {};
-    try {
-      switch (normalized.action) {
-        case "start": {
-          const kind = normalized.kind ?? "execute";
-          const startCallFingerprint = binding.admittedFingerprint();
-          if (!isToolCallFingerprint(startCallFingerprint)) {
-            return result(
-              "SubtasksStart failed closed: the submitted native call identity could not be verified; no group or tasks were created.",
-              { diagnostic: "missing or invalid admitted native call identity" },
-              true,
-            );
-          }
-          const settings = binding.startSettings;
-          if (settings) this.applyLiveSettings(settings.config);
-          const inspection = await this.controller.start(
-            this.withParentTools(normalized.tasks!, kind, settings),
-            kind,
-            normalized.workspace,
-            {
-              startCallFingerprint,
-              ...(normalized.models ? { models: normalized.models } : {}),
-              ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
-            },
-          );
-          return this.launchResult("start", inspection);
-        }
-        case "add": {
-          const kind = this.controller.inspect(normalized.executionId).kind;
-          const settings = binding.addSettings;
-          if (settings) this.applyLiveSettings(settings.config);
-          const inspection = await this.controller.add(
-            normalized.executionId,
-            this.withParentTools(normalized.tasks!, kind, settings),
-            {
-              ...(normalized.models ? { models: normalized.models } : {}),
-              ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
-            },
-          );
-          return this.launchResult("add", inspection);
-        }
-        case "inspect": {
-          // Finding 15: exact task handles also recover settled tasks whose
-          // records were archived (lazily loaded and integrity-checked).
-          const inspection = await this.controller.inspectTask(normalized.executionId, normalized.taskId, normalized.offset, normalized.lines, normalized.evidence, binding.effectGuard);
-          return backgroundResult("inspect", inspection, false);
-        }
-        case "watch": {
-          const rules = normalized.watchRules;
-          const afterMs = normalized.afterMs;
-          const subscription = this.controller.watch(normalized.executionId, afterMs, rules, normalized.taskId);
-          const subject = normalized.taskId ? "that task" : "work";
-          const trigger = rules
-            ? afterMs === undefined
-              ? "when new worker events match the requested wake_on patterns"
-              : `when new worker events match the requested wake_on patterns or if ${subject} is still active after ${formatDuration(afterMs)}, whichever comes first`
-            : `if ${subject} is still active after ${formatDuration(subscription.afterMs!)}`;
-          const watched = subscription.taskId;
-          const replacement = subscription.replaced ? ` It replaced the prior watch for this ${watched ? "task" : "execution"}.` : "";
-          const cancellation = watched
-            ? "An earlier completion, failure, conflict, or recovery notification for this task cancels it; other tasks do not affect it."
-            : "An earlier completion, failure, conflict, or recovery notification cancels it.";
-          return result(
-            `SubtasksWatch armed for ${watched ? `task ${watched} in ${subscription.executionId}` : subscription.executionId}; ${trigger}, one checkpoint notification will trigger a turn.${replacement} ${cancellation} There is no need to poll while it is armed, and checking in anyway is fine. Call SubtasksWatch again after it fires to arm the next checkpoint — checkpoints on a cadence are normal supervision.`,
-            { action: "watch", ...subscription },
-            false,
-          );
-        }
-        case "continue": {
-          const inspection = await this.controller.continueTask({
-            executionId: normalized.executionId,
-            taskId: normalized.taskId,
-            bundle: normalized.bundle,
-            instructions: normalized.instructions!,
-            instructionId,
-            actor: "model",
-            ...(normalized.inPlace === true ? { inPlace: true } : {}),
-          }, binding.effectGuard ? { effectGuard: binding.effectGuard } : undefined);
-          return this.launchResult("continue", inspection);
-        }
-        case "steer": {
-          const targets = normalized.all === true ? "all" as const : normalized.taskIds;
-          if (targets) {
-            return multiSteerResult(await this.controller.steerMany({
-              executionId: normalized.executionId!,
-              taskIds: targets,
-              instructions: normalized.instructions!,
-              instructionId,
-              actor: "model",
-              interrupt: normalized.interrupt,
-            }, binding.effectGuard ? { effectGuard: binding.effectGuard } : undefined));
-          }
-          const inspection = await this.controller.steer({
-            executionId: normalized.executionId,
-            taskId: normalized.taskId!,
-            instructions: normalized.instructions!,
-            instructionId,
-            actor: "model",
-            interrupt: normalized.interrupt,
-          }, binding.effectGuard ? { effectGuard: binding.effectGuard } : undefined);
-          return backgroundResult("steer", inspection, false);
-        }
-        case "interrupt": {
-          const inspection = await this.controller.interrupt({
-            executionId: normalized.executionId,
-            taskId: normalized.taskId!,
-            mode: normalized.interruptMode!,
-            instructionId,
-            actor: "model",
-          }, binding.effectGuard ? { effectGuard: binding.effectGuard } : undefined);
-          const settlement = interruptSettlementOf({
-            inspection,
-            taskId: normalized.taskId!,
-            instructionId,
-            mode: normalized.interruptMode!,
-            actor: "model",
-          });
-          return backgroundResult("interrupt", inspection, false, undefined, settlement ? formatInterruptSettlementForTool(settlement) : undefined);
-        }
-        case "force_merge": {
-          const inspection = await this.controller.forceMerge({
-            executionId: normalized.executionId,
-            taskId: normalized.taskId!,
-            mergeAnyhow: normalized.mergeAnyhow === true,
-            instructionId,
-            actor: "model",
-          }, {
-            ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
-            failureContext: forceMergeFailure,
-          });
-          return backgroundResult("force_merge", inspection, false);
-        }
-        case "mark_clean": {
-          // #117: the model's direct result confirms each validated landing, so
-          // the controller folds the group aggregates in instead of waking.
-          const cleared = await this.controller.markClean({
-            actor: "model",
-            ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
-          });
-          const aggregates = (cleared.completionAggregates ?? [])
-            .map((entry) => `Group aggregate for ${entry.executionId} / ${entry.taskId}:\n${entry.aggregate}`)
-            .join("\n\n");
-          const markCleanWarning = durabilityWarningOf(cleared);
-          return result(
-            [
-              ...(markCleanWarning ? [formatDurabilityWarningLine(markCleanWarning)] : []),
-              cleared.cleared
-                ? `Conflict gate cleared for ${cleared.paths.length} path(s); each landed task's group aggregate is included below instead of a separate completion notification.`
-                : "No workspace conflict gate is active.",
-              aggregates,
-            ].filter((part) => part.length > 0).join("\n"),
-            cleared,
-            false,
-          );
-        }
-        case "models": {
-          const settings = binding.modelsSettings;
-          if (settings) this.applyLiveSettings(settings.config);
-          const inventory = this.controller.modelInventory();
-          // Off, the choices are not offered, so they are not reported either.
-          return result(
-            formatSubtaskModelInventory(inventory),
-            inventory.enabled ? { action: "models", ...inventory } : { action: "models", enabled: false },
-            false,
-          );
-        }
-      }
-    } catch (error) {
-      const diagnostic = messageOf(error);
-      // #673: the refusal already names the current choices, and no execution
-      // was touched, so no durable state or recovery applies.
-      if (error instanceof SubtaskModelRefusal) {
-        return result(`${toolName} refused: ${diagnostic}`, { action: normalized.action, diagnostic, modelRefused: true }, true);
-      }
-      // Issue #61: evidence selector/navigation failures (a mistyped entryId, an
-      // unknown callId, a malformed or expired cursor, an out-of-range index) are
-      // read-only and task-scoped. They must not leak unrelated executions'
-      // inventory, IDs, titles, artifact paths, diagnostic markers, or recovery
-      // history; return one concise, actionable diagnostic with a bounded
-      // navigation hint instead of the full group packet. Genuine failures keep
-      // the full diagnostic below.
-      if (isEvidenceSelectorError(error)) {
-        return result(
-          [
-            `${toolName} failed: ${diagnostic}`,
-            evidenceRecoveryHint(normalized.taskId),
-          ].join("\n"),
-          {
-            action: normalized.action,
-            diagnostic,
-            executionId: normalized.executionId,
-            taskId: normalized.taskId,
-            evidenceSelectorError: true,
-          },
-          true,
-        );
-      }
-      // Issue #626: an ordinary failure is scoped to the execution/task the
-      // request actually targeted, and its historical arrays are bounded in the
-      // metadata as well as the text. The durable records keep everything; the
-      // existing SubtasksInspect activity (offset/lines) and evidence
-      // (index/limit) reads retrieve it, so no separate browsing surface is
-      // added, and unrelated executions are never replayed.
-      // #745: a failed SubtasksForceMerge is scoped by the exact attachment the
-      // controller resolved for it — both its durable failure snapshot and its
-      // source-workspace statement. The generic resolver may legitimately fall
-      // back to a named execution (unknown task) or to the sole group (omitted
-      // handle), and neither is a resolved ForceMerge task: that fallback replayed
-      // the named execution's conflict gate and its tasks' conflict summaries into
-      // a merge that never resolved a target. A request whose merge never reached
-      // task resolution therefore keeps no snapshot at all (the controller's own
-      // refusal is the reported reason), and a resolved one is read for that exact
-      // execution and task, never re-resolved from the request's handles — a
-      // concurrent Add can make those ambiguous while the merge is in flight.
-      // Every other action keeps the existing scoping.
-      const forceMergeContext: ForceMergeFailureContext | undefined = normalized.action === "force_merge"
-        ? forceMergeFailure.read?.() ?? { resolved: false, reason: diagnostic }
-        : undefined;
-      const target: FailureTarget = forceMergeContext === undefined
-        ? resolveFailureTarget(this.controller, normalized)
-        : forceMergeContext.resolved
-          ? forceMergeSnapshotTarget(this.controller, forceMergeContext)
-          : { resolved: false, reason: `the force-merge target is unresolved: ${forceMergeContext.reason}` };
-      // #745: the conflict statement follows the same captured resolution. The
-      // session-wide prompt otherwise attached another execution's conflicted
-      // paths and its resolution instruction to a merge that never resolved a
-      // target; a resolved target sees only this session's gates blocking its
-      // workspace. The controller's real blocking error stays in the diagnostic
-      // above, and SubtasksMarkClean keeps validating every owned gate.
-      const conflictPrompt = forceMergeContext === undefined
-        ? this.controller.criticalPrompt()
-        : forceMergeContext.resolved
-          ? forceMergeContext.conflictPrompt
-          : undefined;
-      // #834: a failed ForceMerge is advised from that same captured resolution,
-      // never from the diagnostic's wording. A refusal caused only by another
-      // session's gate says to retry once that gate is cleared, and this session
-      // can neither resolve those files nor clear that gate; the resolved
-      // target's scoped conflict prompt is the only evidence that this session
-      // owns a conflict to resolve. Every other action keeps the existing
-      // diagnostic-text heuristic unchanged.
-      const recovery = recoveryFor(normalized.action, diagnostic, Boolean(conflictPrompt));
-      const sourceWorkspace = conflictPrompt
-        ? { disposition: "conflicted", instruction: conflictPrompt }
-        : { disposition: "unchanged_or_independently_landed", instruction: "Inspect task-specific landing state before claiming changes are in main." };
-      // Issue #191: an interrupt_with_merge whose merge threw still reports the
-      // truthful stop settlement of this exact request beside the failure. It is
-      // computed from the owning inspection BEFORE the bounded failure projection
-      // below, so the settlement sees this request's full command and interrupt
-      // activity rather than the projected tail.
-      const interruptSettlement = target.resolved && normalized.action === "interrupt" && normalized.taskId
-        ? interruptSettlementOf({
-          inspection: target.inspection,
-          taskId: normalized.taskId,
-          instructionId,
-          mode: normalized.interruptMode!,
-          actor: "model",
-          requestError: diagnostic,
-        })
-        : undefined;
-      const snapshot = target.resolved ? projectFailureSnapshot(target.inspection, instructionId) : undefined;
-      const failureSummary = [
-        `${toolName} failed: ${diagnostic}`,
-        ...(interruptSettlement ? [formatInterruptSettlementForTool(interruptSettlement)] : []),
-        `Source workspace: ${sourceWorkspace.disposition}. ${sourceWorkspace.instruction}`,
-        ...(target.resolved ? failureLandingWarningLines(target.inspection) : []),
-        "Recovery guidance:",
-        ...recovery.map((item) => `- ${item.action}: ${item.instruction}`),
-        ...(target.resolved
-          ? [
-            ...(target.note ? [`Note: ${target.note}`] : []),
-            ...failureScopeLines(target, snapshot!),
-            formatInspectionForModel(`Durable execution state for ${target.executionId} (scoped to this request's target):`, snapshot!.inspection, true, normalized.action === "inspect", normalized.action === "interrupt" || normalized.action === "force_merge"),
-          ]
-          : [`No scoped durable snapshot: ${target.reason}. A failure never replays unrelated executions; retry with the exact executionId${normalized.taskId ? ` and taskId ${normalized.taskId}` : ""} returned by SubtasksStart/SubtasksAdd, or inspect a known taskId for its durable record.`]),
-      ].join("\n");
-      return result(failureSummary, {
-        action: normalized.action,
-        diagnostic,
-        executionId: normalized.executionId,
-        taskId: normalized.taskId,
-        recovery,
-        executions: snapshot ? [snapshot.inspection] : [],
-        sourceWorkspace,
-        failureScope: describeFailureScope(target, snapshot),
-      }, true);
-    }
+  /** Starts the one operation that owns this call. Every managed call, Pi or shared, enters here. */
+  private runManagedCall(call: ManagedCall): Promise<ManagedToolResult> {
+    return new ManagedOperation(call, this.operationHost()).run();
   }
 
   private withParentTools(
     tasks: BackgroundTaskDefinition[],
     kind: BackgroundTaskKind,
-    settings?: AdmittedStartSettings,
+    settings?: AdmittedSettings,
   ): BackgroundTaskDefinition[] {
     // #682: an owner without a Pi registry supplies the parent ceiling with
     // the call; every other caller reads it live.
@@ -2283,497 +1876,6 @@ function reattachmentSchema(): Record<string, unknown> {
   };
 }
 
-function normalizeInput(action: Action, value: unknown): NormalizedInput {
-  if (!isRecord(value)) throw new Error("request must be an object");
-  const normalized: NormalizedInput = {
-    action,
-    executionId: optionalString(value.executionId, "executionId"),
-    taskId: optionalString(value.taskId, "taskId"),
-    instructions: optionalString(value.instructions, "instructions"),
-    instructionId: optionalString(value.instructionId, "instructionId"),
-    offset: optionalInteger(value.offset, "offset", 0, Number.MAX_SAFE_INTEGER),
-    lines: optionalInteger(value.lines, "lines", 1, 500),
-  };
-  if (value.after !== undefined) {
-    if (typeof value.after !== "string") throw new Error("after must be a duration string such as 30s, 15m, or 2h");
-    const afterMs = parseDuration(value.after);
-    if (afterMs === null || afterMs < 1_000 || afterMs > 7 * 24 * 60 * 60 * 1000) {
-      throw new Error("after must be a duration from 1s through 168h");
-    }
-    normalized.afterMs = afterMs;
-  }
-  if (action === "watch" && value.wake_on !== undefined) {
-    normalized.watchRules = normalizeWatchRules(value.wake_on);
-  }
-  if (value.kind !== undefined) {
-    if (value.kind !== "execute" && value.kind !== "research" && value.kind !== "inplace") throw new Error("kind must be execute, research, or inplace");
-    normalized.kind = value.kind;
-  }
-  if (value.workspace !== undefined) {
-    // #25: start-only explicit execution target; a blank string is the same
-    // as omitting it (parent session working directory).
-    if (typeof value.workspace !== "string") throw new Error("workspace must be a string");
-    const workspace = value.workspace.trim();
-    if (workspace !== "") normalized.workspace = workspace;
-  }
-  if (value.bundle !== undefined) normalized.bundle = normalizeBundle(value.bundle);
-  if (value.tasks !== undefined) {
-    normalized.tasks = normalizeTasks(value.tasks);
-    const models = (value.tasks as Array<Record<string, unknown>>)
-      .map((task, index) => optionalString(task.model, `tasks[${index}].model`));
-    if (models.some((model) => model !== undefined)) normalized.models = models;
-  }
-  if (value.interruptMode !== undefined) {
-    if (value.interruptMode !== "interrupt_as_failure" && value.interruptMode !== "interrupt_with_merge") throw new Error("invalid interruptMode");
-    normalized.interruptMode = value.interruptMode;
-  }
-  if (value.mergeAnyhow !== undefined) {
-    if (typeof value.mergeAnyhow !== "boolean") throw new Error("mergeAnyhow must be boolean");
-    normalized.mergeAnyhow = value.mergeAnyhow;
-  }
-  if (value.interrupt !== undefined) {
-    if (typeof value.interrupt !== "boolean") throw new Error("interrupt must be boolean");
-    normalized.interrupt = value.interrupt;
-  }
-  if (value.taskIds !== undefined) {
-    if (!Array.isArray(value.taskIds) || value.taskIds.length < 1 || value.taskIds.length > MAX_STEER_TARGETS) {
-      throw new Error(`taskIds must contain 1..${MAX_STEER_TARGETS} task handles`);
-    }
-    normalized.taskIds = value.taskIds.map((taskId, index) => requiredString(taskId, `taskIds[${index}]`));
-  }
-  if (value.all !== undefined) {
-    if (typeof value.all !== "boolean") throw new Error("all must be boolean");
-    normalized.all = value.all;
-  }
-  if (value.inPlace !== undefined) {
-    if (typeof value.inPlace !== "boolean") throw new Error("inPlace must be boolean");
-    normalized.inPlace = value.inPlace;
-  }
-  if (value.evidence !== undefined) {
-    normalized.evidence = normalizeEvidenceSelector(value.evidence);
-    if (normalized.offset !== undefined || normalized.lines !== undefined) {
-      throw new Error("evidence navigation is mutually exclusive with offset/lines activity paging");
-    }
-  }
-  const allowed = allowedKeys(action);
-  for (const key of Object.keys(value)) if (!allowed.has(key)) throw new Error(`${key} is not valid for action ${action}`);
-  if ((action === "start" || action === "add") && !normalized.tasks) throw new Error(`${action} requires tasks`);
-  if ((action === "continue" || action === "steer") && !normalized.instructions) throw new Error(`${action} requires instructions`);
-  if ((action === "steer" || action === "interrupt" || action === "force_merge") && !normalized.executionId && !normalized.taskId) {
-    throw new Error(`${action} requires executionId or taskId`);
-  }
-  if (normalized.taskIds || normalized.all) {
-    if ([normalized.taskId, normalized.taskIds, normalized.all || undefined].filter((target) => target !== undefined).length > 1) {
-      throw new Error("taskId, taskIds, and all: true are mutually exclusive; choose one way to name the steering targets");
-    }
-    if (!normalized.executionId) throw new Error("taskIds and all: true require executionId");
-  }
-  if (action === "interrupt" && !normalized.interruptMode) throw new Error("interrupt requires interruptMode");
-  if (action === "watch" && ((!normalized.executionId && !normalized.taskId) || (normalized.afterMs === undefined && normalized.watchRules === undefined))) {
-    throw new Error("watch requires executionId or taskId, and after or wake_on");
-  }
-  if (action === "inspect" && !normalized.taskId) {
-    throw new Error("inspect requires an explicit taskId; use a stable task handle returned by SubtasksStart/SubtasksAdd or shown in prior inspection results");
-  }
-  return normalized;
-}
-
-function normalizeWatchRules(value: unknown): WatchRules {
-  if (!isRecord(value)) throw new Error("wake_on must be an object");
-  for (const key of Object.keys(value)) {
-    if (key !== "match" && key !== "sources") throw new Error(`wake_on.${key} is not valid`);
-  }
-  const rawPatterns = typeof value.match === "string" ? [value.match] : value.match;
-  if (!Array.isArray(rawPatterns) || rawPatterns.length < 1 || rawPatterns.length > MAX_WAKE_PATTERNS) {
-    throw new Error(`wake_on.match must contain 1..${MAX_WAKE_PATTERNS} patterns`);
-  }
-  const patterns: string[] = [];
-  for (let index = 0; index < rawPatterns.length; index += 1) {
-    const pattern = rawPatterns[index];
-    if (typeof pattern !== "string" || !pattern.trim() || pattern.length > MAX_PATTERN_CHARS) {
-      throw new Error(`wake_on.match[${index}] must be a non-empty string of at most ${MAX_PATTERN_CHARS} characters`);
-    }
-    patterns.push(pattern);
-  }
-  const rules: WatchRules = { match: patterns };
-  if (value.sources !== undefined) {
-    if (!Array.isArray(value.sources) || value.sources.length < 1 || value.sources.length > WATCH_SOURCES.length) {
-      throw new Error(`wake_on.sources must contain 1..${WATCH_SOURCES.length} source(s)`);
-    }
-    const sources: WatchSource[] = [];
-    const seen = new Set<WatchSource>();
-    for (let index = 0; index < value.sources.length; index += 1) {
-      const source = value.sources[index];
-      if (source !== "tool_call" && source !== "tool_result" && source !== "message") {
-        throw new Error("wake_on.sources entries must be tool_call, tool_result, or message");
-      }
-      if (seen.has(source)) throw new Error("wake_on.sources entries must be unique");
-      seen.add(source);
-      sources.push(source);
-    }
-    rules.sources = sources;
-  }
-  return rules;
-}
-
-/**
- * #682: the validated input the shared boundary refuses; Pi admits it
- * unchanged. An explicit reattachment bundle carries no durable proof that its
- * operation belongs to this owner, so adopting it could take over another
- * owner's work.
- */
-function sharedOwnershipRefusal(normalized: NormalizedInput): { text: string; diagnostic: string } | undefined {
-  if (normalized.bundle) {
-    return {
-      text: "an explicit reattachment bundle is not admitted through the shared managed boundary, because an authorized call does not prove the bundle's operation belongs to this owner; nothing was continued, adopted, or changed. Continue a task this owner already holds by its executionId and taskId without a bundle.",
-      diagnostic: "explicit reattachment bundle refused at the shared managed boundary",
-    };
-  }
-  return undefined;
-}
-
-function allowedKeys(action: Action): Set<string> {
-  switch (action) {
-    case "start": return new Set(["kind", "tasks", "workspace"]);
-    case "add": return new Set(["executionId", "tasks"]);
-    case "inspect": return new Set(["executionId", "taskId", "offset", "lines", "evidence"]);
-    case "watch": return new Set(["executionId", "taskId", "after", "wake_on"]);
-    case "continue": return new Set(["executionId", "taskId", "bundle", "instructions", "instructionId", "inPlace"]);
-    case "steer": return new Set(["executionId", "taskId", "taskIds", "all", "instructions", "instructionId", "interrupt"]);
-    case "interrupt": return new Set(["executionId", "taskId", "interruptMode", "instructionId"]);
-    case "force_merge": return new Set(["executionId", "taskId", "mergeAnyhow", "instructionId"]);
-    case "mark_clean":
-    case "models": return new Set();
-  }
-}
-
-function normalizeEvidenceSelector(value: unknown): SubtaskEvidenceSelector {
-  if (!isRecord(value)) throw new Error("evidence must be an object");
-  const allowed = new Set(["find", "index", "limit", "cursor", "callId", "filter", "entryId", "chunkIndex"]);
-  for (const key of Object.keys(value)) {
-    if (!allowed.has(key)) throw new Error(`evidence.${key} is not a valid evidence navigation field`);
-  }
-  const selector: SubtaskEvidenceSelector = {};
-  for (const name of ["find", "cursor", "callId", "entryId"] as const) {
-    const fieldValue = value[name];
-    if (fieldValue === undefined) continue;
-    if (typeof fieldValue !== "string" || fieldValue.length === 0) throw new Error(`evidence.${name} must be a non-empty string`);
-    selector[name] = fieldValue;
-  }
-  if (value.filter !== undefined) {
-    if (!EVIDENCE_FILTERS.includes(value.filter)) throw new Error(`evidence.filter must be one of: ${EVIDENCE_FILTERS.join(", ")}`);
-    selector.filter = value.filter;
-  }
-  if (value.index !== undefined) selector.index = optionalInteger(value.index, "evidence.index", 0, Number.MAX_SAFE_INTEGER)!;
-  if (value.limit !== undefined) selector.limit = optionalInteger(value.limit, "evidence.limit", 1, EVIDENCE_LIMIT_MAX)!;
-  if (value.chunkIndex !== undefined) selector.chunkIndex = optionalInteger(value.chunkIndex, "evidence.chunkIndex", 0, Number.MAX_SAFE_INTEGER)!;
-  const exclusiveModes = [selector.find, selector.cursor, selector.callId].filter((field) => field !== undefined).length;
-  if (selector.entryId && exclusiveModes > 0) throw new Error("evidence.entryId cannot be combined with find/cursor/callId");
-  if (exclusiveModes > 1) throw new Error("evidence.find, evidence.cursor, and evidence.callId are mutually exclusive");
-  return selector;
-}
-
-function normalizeTasks(value: unknown): BackgroundTaskDefinition[] {
-  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_TASKS_PER_SUBMISSION) {
-    throw new Error(`tasks must contain 1..${MAX_TASKS_PER_SUBMISSION} items`);
-  }
-  return value.map((candidate, index) => {
-    if (!isRecord(candidate)) throw new Error(`tasks[${index}] must be an object`);
-    for (const key of Object.keys(candidate)) {
-      if (!["title", "instructions", "acceptanceCriteria", "relevantContext", "model"].includes(key)) {
-        throw new Error(`unsupported tasks[${index}] key ${key}`);
-      }
-    }
-    const title = requiredString(candidate.title, `tasks[${index}].title`);
-    const instructions = requiredString(candidate.instructions, `tasks[${index}].instructions`);
-    if (!Array.isArray(candidate.acceptanceCriteria) || candidate.acceptanceCriteria.length === 0) throw new Error(`tasks[${index}].acceptanceCriteria is required`);
-    const acceptanceCriteria = candidate.acceptanceCriteria.map((entry, criterion) => requiredString(entry, `tasks[${index}].acceptanceCriteria[${criterion}]`));
-    const relevantContext = optionalString(candidate.relevantContext, `tasks[${index}].relevantContext`);
-    return { title, instructions, acceptanceCriteria, relevantContext };
-  });
-}
-
-function normalizeBundle(value: unknown): ReattachmentBundle {
-  if (!isRecord(value) || value.version !== 1) throw new Error("bundle must be a version 1 reattachment bundle");
-  return {
-    version: 1,
-    operationId: requiredString(value.operationId, "bundle.operationId"),
-    waveId: requiredString(value.waveId, "bundle.waveId"),
-    taskId: requiredString(value.taskId, "bundle.taskId"),
-    waveRoot: requiredString(value.waveRoot, "bundle.waveRoot"),
-    expectedRevision: requiredInteger(value.expectedRevision, "bundle.expectedRevision", 0, Number.MAX_SAFE_INTEGER),
-  };
-}
-
-function backgroundResult(
-  action: Action,
-  inspection: BackgroundInspection,
-  isError: boolean,
-  config?: ReviewGateConfig,
-  addendum?: string,
-  deliveryUnavailable = false,
-): Record<string, unknown> {
-  const active = inspection.tasks.filter((task) => isActiveTaskState(task.state)).length;
-  const startupDelay = action === "start" || action === "add"
-    ? " Queued tasks may wait for executor startup or available pool capacity."
-    : "";
-  const notificationMode = subtaskNotificationMode(config ?? {} as ReviewGateConfig);
-  const successVerb = inspection.kind === "research" ? "reports" : inspection.kind === "inplace" ? "settles in place" : "lands";
-  // #805: never promise turns this conversation cannot receive.
-  const notificationContract = deliveryUnavailable
-    ? notificationDeliveryUnavailableProse()
-    : `${notificationModeContractProse(notificationMode, successVerb)} Internal progress stays available in SubtasksInspect and /subtasks-view without triggering turns. Completion and meaningful state changes arrive as notifications, so you don't have to poll for them; continue other useful work or yield. Purposeful checks are fine: periodic SubtasksInspect and a background monitor are ordinary supervision, as is SubtasksWatch rearmed for a cadence when SubtasksWatch is available, and a harmless status check alone is never a violation to correct. Keep blocking sleeps and waiting loops out of the foreground so interaction and other work stay available.`;
-  const scheduling = inspection.scheduling;
-  const schedulingSummary = action === "start" || action === "add"
-    ? ` Scheduler at acceptance: ${scheduling.dispatchAssigned} task(s) assigned and starting, ${scheduling.dispatchPending} still pending dispatch; ${scheduling.activeWorkers}/${scheduling.configuredWorkerLimit} global workers and ${scheduling.activePoolLeases}/${scheduling.configuredPoolCapacity} executor-pool slots are occupied; ${scheduling.estimatedImmediatelyAvailableSlots} slot(s) appear immediately available. Assignment is not proof that executor startup has completed.`
-    : "";
-  const toolName = EXECUTION_TOOL_NAMES[action];
-  const durabilityWarning = durabilityWarningOf(inspection);
-  let summary = action === "start" || action === "add"
-    ? `${toolName} accepted: ${inspection.kind} group ${inspection.executionId} has ${active} active task(s).${startupDelay}${schedulingSummary} Queued state and stable task handles are included below. ${notificationContract}`
-    : action === "force_merge"
-      ? `${toolName}: execution ${inspection.executionId}, ${active} active task(s). Force-merge only reports a mechanical landing attempt; always inspect the main workspace manually because it does not prove the requested changes are present or correct.`
-    : action === "interrupt" && inspection.tasks.some((task) => task.commands.some((command) => command.action === "interrupt" && command.mode === "interrupt_with_merge"))
-      ? durabilityWarning
-        ? `${toolName}: execution ${inspection.executionId}, ${active} active task(s). Check the interrupt settlement below; always inspect the main workspace manually because this status does not prove the requested changes are present or correct.`
-        : `${toolName}: execution ${inspection.executionId}, ${active} active task(s). Interrupt-with-merge only attempted a mechanical checkpoint landing; always inspect the main workspace manually because this status does not prove the requested changes are present or correct.`
-      : `${toolName}: ${inspection.kind} group ${inspection.executionId}, ${active} active task(s).`;
-  if (durabilityWarning) summary = `${formatDurabilityWarningLine(durabilityWarning)}\n${summary}`;
-  // #805: a resumed task's outcome cannot be promised as a turn either.
-  if (action === "continue" && deliveryUnavailable) summary += ` ${notificationContract}`;
-  // #117: when the synchronous landing's completion wake was suppressed, its
-  // group aggregate is folded into this direct result instead.
-  if (inspection.completionAggregate) {
-    summary += `\nGroup aggregate for this synchronous landing, folded into this result instead of a separate completion notification:\n${inspection.completionAggregate}`;
-  }
-  if (addendum) summary += `\n${addendum}`;
-  return result(formatInspectionForModel(summary, inspection, action === "inspect", action === "inspect", action === "interrupt" || action === "force_merge"), { action, ...inspection }, isError);
-}
-
-function formatInspectionForModel(summary: string, inspection: BackgroundInspection, includeTiming = false, includeExecutor = false, includeFinalRuntime = false): string {
-  const lines = [summary];
-  if (includeTiming) {
-    const scheduling = inspection.scheduling;
-    lines.push(
-      `Execution diagnostics: revision ${inspection.revision}; peak concurrency ${inspection.peakConcurrency}.`,
-      `Scheduler: ${scheduling.activeWorkers}/${scheduling.configuredWorkerLimit} workers active; ${scheduling.activePoolLeases}/${scheduling.configuredPoolCapacity} pool leases active; ${scheduling.dispatchPending} task(s) in this execution and ${scheduling.globallyDispatchPending} task(s) globally pending dispatch; ${scheduling.estimatedImmediatelyAvailableSlots} immediate slot(s) estimated.`,
-    );
-  }
-  lines.push("Task handles (retain these for SubtasksSteer, SubtasksInterrupt, and SubtasksInspect):");
-  if (inspection.archivedCount > 0) {
-    lines.push(`  (${inspection.archivedCount} earlier settled task(s) are archived and not listed; SubtasksInspect with their taskId loads the integrity-checked archive.)`);
-  }
-  for (const task of inspection.tasks) {
-    const control = task.liveControl
-      ? `live control: steer ${task.liveControl.steer ? "yes" : "no"}, interrupt ${task.liveControl.interrupt ? "yes" : "no"}`
-      : task.state === "queued"
-        ? task.dispatchState === "assigned_starting" ? "executor assigned; startup in progress" : "waiting for executor capacity"
-        : "no live control currently registered";
-    lines.push(`- ${task.taskId} · ${task.definition.title} · ${task.state} · ${control}`);
-    if (includeExecutor) {
-      // #821: recorded identity only, so no config is passed to the shared label.
-      lines.push(`  executor: ${clipPlain(executorDisplayLabel(task, undefined, inspection.kind), EXECUTOR_LABEL_MAX_CHARS)}`);
-    }
-    if (includeFinalRuntime) {
-      // #228: this result can stand in for the notice of a task it settled.
-      const runtime = finalRuntime(task.state, task.timing.totalMs);
-      if (runtime) lines.push(`  runtime: ${runtime}`);
-    }
-    if (includeTiming) {
-      lines.push(`  timing (ms): total ${task.timing.totalMs}; queued ${task.timing.queueMs}; capture ${task.timing.captureMs}; execution ${task.timing.executionMs}; review ${task.timing.reviewMs}; landing ${task.timing.landingMs}`);
-    }
-    const chosenModel = requestedModelStatus(task);
-    if (chosenModel) lines.push(`  model: ${chosenModel}`);
-    if (task.summary) lines.push(`  current authoritative outcome: ${clipPlain(task.summary, 700)}`);
-    if (task.reportPath) lines.push(`  research report: ${task.reportPath}`);
-    const command = task.commands.at(-1);
-    if (command) lines.push(`  latest command: ${command.action} ${command.instructionId} · ${command.status}${command.error ? ` · ${command.error}` : ""}`);
-    if (task.artifactDir) lines.push(`  artifacts: ${task.artifactDir}`);
-    const activity = task.activity.slice(-3);
-    if (activity.length > 0) {
-      lines.push("  recent historical activity (earlier phases may be superseded; the current state/outcome above is authoritative):");
-      for (const event of activity) lines.push(`  - ${event.sequence} · ${event.phase} · ${clipPlain(event.message, 500)}`);
-    }
-  }
-  if (inspection.evidence) {
-    const evidence = inspection.evidence;
-    lines.push(
-      `Evidence (${evidence.mode}): ${evidence.snapshot.totalEntries} indexed entr${evidence.snapshot.totalEntries === 1 ? "y" : "ies"} across ${evidence.snapshot.sources.length} source(s). Streams are observed data; worker claims never imply verification.`,
-    );
-    for (const source of evidence.snapshot.sources.slice(0, 8)) {
-      lines.push(`  source: ${source.sourceId} · ${source.adapter}/${source.stream} · ${source.records} record(s)`);
-    }
-    if (evidence.snapshot.capability.toolEvidence === "unavailable") {
-      lines.push(`  tool evidence unavailable: ${evidence.snapshot.capability.reason ?? "no tool records"}`);
-    }
-    for (const item of evidence.snapshot.unavailable.slice(0, 5)) {
-      lines.push(`  unavailable: ${item.source ?? "task"} · ${item.reason} · ${clipPlain(item.detail, 300)}`);
-    }
-    const context = evidence.context;
-    if (context) {
-      if (context.state) lines.push(`  authoritative state: ${context.state}`);
-      if (context.currentCommand) {
-        lines.push(
-          `  current command (in flight; result NOT yet observed): ${context.currentCommand.toolName ?? "tool"} ${clipPlain(context.currentCommand.preview, 200)}${context.currentCommand.elapsedMs !== undefined ? ` · running ~${Math.round(context.currentCommand.elapsedMs / 1000)}s` : ""} · entry ${context.currentCommand.entryId}`,
-        );
-      }
-      if (context.assignment?.history.length) {
-        const current = context.assignment.current ? `current: ${context.assignment.current.adapter ?? "?"}${context.assignment.current.model ? `/${context.assignment.current.model}` : ""}; ` : "";
-        lines.push(`  assignments: ${current}${context.assignment.history.map((item) => `${item.reason}@${item.at.slice(0, 19)} (${item.adapter ?? "?"})`).join(", ")}`);
-      }
-      if (context.steering?.length) {
-        lines.push(`  steering: ${context.steering.map((item) => `${item.action} ${item.instructionId} · ${item.status}`).join(", ")}`);
-      }
-      if (context.changedFiles) {
-        const { trackedPaths, modifiedTrackedPaths = [], untrackedPaths = [] } = context.changedFiles;
-        const paths = modifiedTrackedPaths.length > 0 || untrackedPaths.length > 0
-          ? `[tracked: ${trackedPaths.join(", ")}${modifiedTrackedPaths.length > 0 ? ` | modified tracked: ${modifiedTrackedPaths.join(", ")}` : ""}${untrackedPaths.length > 0 ? ` | untracked task files: ${untrackedPaths.join(", ")}` : ""}]`
-          : `paths: ${trackedPaths.join(", ") || "(none recorded)"}`;
-        lines.push(`  changed files (${context.changedFiles.landingStatus}): ${paths} — ${clipPlain(context.changedFiles.note, 300)}`);
-      }
-      if (context.review) {
-        lines.push(`  review: aggregate ${context.review.aggregate} over ${context.review.cycles} cycle(s); latest reviewers: ${context.review.reviewers.map((reviewer) => `${reviewer.reviewerId}=${reviewer.verdict}`).join(", ")}`);
-      }
-    }
-    for (const entry of evidence.entries ?? []) {
-      const meta = [
-        entry.kind,
-        entry.toolName,
-        entry.status,
-        entry.provenance,
-        entry.at ? entry.at.slice(0, 19) : undefined,
-      ].filter(Boolean).join(" · ");
-      lines.push(`  [${entry.index}] ${entry.entryId} — ${meta}${entry.truncatedContent ? " · truncated" : ""}`);
-      if (entry.preview) lines.push(`    ${clipPlain(entry.preview, 400)}`);
-      if (entry.pairedWith) lines.push(`    paired with: ${entry.pairedWith}`);
-    }
-    if (evidence.nextIndex !== undefined) {
-      lines.push(`  more entries available: continue the ranged read with index=${evidence.nextIndex}.`);
-    }
-    if (evidence.cursor) {
-      lines.push(`  incremental continuation: pass this cursor back in a later inspect to receive only newer evidence (expired/replaced cursors are rejected explicitly): ${evidence.cursor}`);
-    }
-    if (evidence.matchSummary) {
-      lines.push(`  matches for \"${clipPlain(evidence.matchSummary.query, 80)}\": ${evidence.matchSummary.totalMatches} total${evidence.matchSummary.matchesTruncated ? " (list truncated)" : ""}.`);
-      for (const match of evidence.matches ?? []) {
-        lines.push(`  match [${match.index}] ${match.entryId} (${match.kind}): ${clipPlain(match.snippet, 300)}`);
-      }
-    }
-    if (evidence.deepContent) {
-      const deep = evidence.deepContent;
-      lines.push(`  deep read ${deep.entryId} · chunk ${deep.chunkIndex} · ${deep.contentBytes} retained byte(s)${deep.truncatedContent ? " · source record truncated at retention cap" : ""}:`);
-      // #54: the model-visible deep read must preserve the retained text's own
-      // whitespace — newlines, indentation, tabs, and blank lines (deliberate
-      // redaction and disclosed retention limits excepted). Navigation already
-      // bounds each chunk (EVIDENCE_DEEP_CHUNK_CHARS plus at most one unit for
-      // a surrogate-pair boundary adjustment), so render it verbatim: any
-      // secondary clipping here could silently drop content that the next
-      // chunk no longer carries, and whitespace collapsing would flatten
-      // multiline YAML, source code, diffs, and command output.
-      for (const contentLine of deep.content.split("\n")) lines.push(`    ${contentLine}`);
-      if (deep.note) lines.push(`  note: ${clipPlain(deep.note, 200)}`);
-      if (deep.hasMore) lines.push(`  more content: continue with entryId=${deep.entryId} chunkIndex=${deep.nextChunk}.`);
-    }
-    if (evidence.callPair) {
-      const pair = evidence.callPair;
-      lines.push(`  call ${pair.call?.callId ?? "?"}: status ${pair.status}${pair.call ? ` · call [${pair.call.index}] ${clipPlain(pair.call.preview, 300)}` : " · no call record found"}`);
-      if (pair.result) lines.push(`    result [${pair.result.index}] · ${pair.result.status ?? "unknown"}: ${clipPlain(pair.result.preview, 400)}`);
-      else lines.push("    result: not observed yet (in flight). A later in-flight status is never evidence of success.");
-    }
-  }
-  return lines.join("\n");
-}
-
-/**
- * #1371: the per-task result of one multi-task steer. It is an error only when
- * no task holds the instruction; a partial delivery is labelled as such, since
- * reporting it as a failed call would invite resending to workers that have it.
- */
-function multiSteerResult(steer: BackgroundMultiSteerResult): Record<string, unknown> {
-  const { outcomes, complete } = steer;
-  const counts = steerOutcomeCounts(outcomes);
-  const reached = counts.failed + counts.skipped < outcomes.length;
-  const headline = !reached
-    ? `SubtasksSteer failed: no task in execution ${steer.executionId} took the instructions`
-    : `SubtasksSteer${complete ? "" : " PARTIAL"}: execution ${steer.executionId}, ${steer.scope === "all" ? "whole group" : "selected tasks"}`;
-  const warnings = outcomes.flatMap((outcome) => outcome.durabilityWarning ? [`${outcome.taskId}: ${outcome.durabilityWarning}`] : []);
-  const durabilityWarning = warnings.length > 0 ? warnings.join(" ") : undefined;
-  const text = [
-    ...(durabilityWarning ? [formatDurabilityWarningLine(durabilityWarning)] : []),
-    `${headline} — ${formatSteerOutcomeCounts(counts)}.`,
-    // The canonical task line ends with the task's state; review evidence reads it.
-    ...outcomes.flatMap((outcome) => [
-      `- ${outcome.taskId} · ${outcome.title} · ${outcome.status} · ${outcome.state}`,
-      ...(outcome.detail ? [`  ${outcome.detail}`] : []),
-    ]),
-    ...(steer.archivedCount > 0 ? [`${steer.archivedCount} older finished task(s) are archived and were not steered.`] : []),
-    ...(reached ? ["Acknowledged means the worker's transport accepted the instructions, not that the worker applied them; delivered means it was sent and has not been acknowledged yet; queued instructions are saved and delivered at startup or the next executor handoff."] : []),
-    ...(reached && !complete ? ["Do not resend to the tasks that took the instructions. To retry the others, name only them, without reusing this instructionId."] : []),
-  ].join("\n");
-  return result(text, {
-    action: "steer",
-    ...(reached ? {} : { diagnostic: `no task took the instructions (${formatSteerOutcomeCounts(counts)})` }),
-    executionId: steer.executionId,
-    kind: steer.kind,
-    instructionId: steer.instructionId,
-    interrupt: steer.interrupt,
-    ...(durabilityWarning ? { durabilityWarning } : {}),
-    multiSteer: { scope: steer.scope, complete, archivedCount: steer.archivedCount, outcomes: outcomes.map(({ durabilityWarning: _reported, ...outcome }) => outcome) },
-  }, !reached);
-}
-
-function result(summary: string, details: unknown, isError: boolean): Record<string, unknown> {
-  return { content: [{ type: "text", text: summary }], details, isError };
-}
-
-/**
- * #823: the optional call-local `durabilityWarning` the controller attaches to
- * an inspection or mark-clean result. Read structurally so presentation does
- * not depend on the field's declaration; only a nonempty string counts.
- */
-function durabilityWarningOf(value: unknown): string | undefined {
-  if (!isRecord(value)) return undefined;
-  const warning = value.durabilityWarning;
-  return typeof warning === "string" && warning.trim() ? warning.trim() : undefined;
-}
-
-/** #823: one prominent line carrying the warning text verbatim. */
-function formatDurabilityWarningLine(warning: string): string {
-  return `DURABILITY WARNING (this call): ${warning}`;
-}
-
-/**
- * Recovery advice for one failed managed action. #834: for `force_merge` the
- * resolve-and-clear instruction is gated on `hasScopedConflict` — the resolved
- * target's own captured conflict prompt — because a force-merge refused only by
- * another session's conflict gate must keep the controller's retry guidance and
- * must never be told to resolve markers or call `SubtasksMarkClean` for a gate
- * this session cannot clear. Ownership is never inferred from diagnostic text.
- * Every other action keeps the existing diagnostic-text heuristic.
- */
-function recoveryFor(action: Action, diagnostic: string, hasScopedConflict: boolean): Array<{ action: string; instruction: string }> {
-  const ownsConflict = action === "force_merge" ? hasScopedConflict : diagnostic.includes("conflict");
-  return [
-    { action: "SubtasksInspect", instruction: "Inspect the execution/task state and full artifact paths before choosing recovery." },
-    ...(action === "steer" ? [{ action: "SubtasksContinue", instruction: "If the live turn ended, continue from its verified checkpoint instead of assuming steering was delivered." }] : []),
-    ...(ownsConflict ? [{ action: "resolve_then_SubtasksMarkClean", instruction: "Resolve materialized conflict markers in main immediately, then call SubtasksMarkClean." }] : []),
-  ];
-}
-
-/** True for read-only evidence selector/navigation failures: a mistyped entryId,
- * an unknown callId, a malformed or expired cursor, or an out-of-range index.
- * These are task-scoped and must not leak unrelated executions' state (#61). */
-function isEvidenceSelectorError(error: unknown): boolean {
-  return error instanceof EvidenceNavigationError || error instanceof EvidenceCursorError;
-}
-
-/** Bounded, task-scoped navigation hint for evidence selector failures. It names
- * only the authorized task and how to recover — never other executions' data. */
-function evidenceRecoveryHint(taskId: string | undefined): string {
-  const target = taskId ? `task ${taskId}` : "the task";
-  return `Recover with a bounded read on ${target}: list entries (evidence.index/limit, optionally filter or find), then deep-read by the exact entryId or resolve a call by its real callId.`;
-}
-
 interface ThemeLike {
   bold(text: string): string;
   fg(color: string, text: string): string;
@@ -2850,11 +1952,6 @@ function textComponent(render: (width: number) => string[]) {
 
 function clip(value: string, width: number): string {
   const compact = value.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "").replace(/\s+/g, " ").trim();
-  return compact.length <= width ? compact : `${compact.slice(0, Math.max(1, width - 1))}…`;
-}
-
-function clipPlain(value: string, width: number): string {
-  const compact = value.replace(/\s+/g, " ").trim();
   return compact.length <= width ? compact : `${compact.slice(0, Math.max(1, width - 1))}…`;
 }
 
@@ -2935,13 +2032,13 @@ function inputWithAdmittedPi(
 }
 
 /**
- * #682: validates and copies one admitted Start settings snapshot exactly
+ * #682: validates and copies one admitted settings snapshot exactly
  * once. The configuration must be a plain, structured-cloneable record and
  * the ceiling an array of strings (trimmed, blank-free, de-duplicated like
  * the live snapshot). Anything else (including a throwing accessor, or a
  * configuration the dispatch pump's digest cannot serialize) is refused. The returned copy shares nothing with the owner's objects.
  */
-function copyStartSettings(raw: unknown): AdmittedStartSettings | undefined {
+function copyOwnerSettings(raw: unknown): AdmittedSettings | undefined {
   try {
     if (!isRecord(raw)) return undefined;
     const config: unknown = raw.config;
@@ -2971,30 +2068,6 @@ function activeToolSnapshot(pi: unknown): string[] | undefined {
   const current = pi.getActiveTools();
   if (!Array.isArray(current) || !current.every((value) => typeof value === "string")) return undefined;
   return [...new Set(current.map((value) => value.trim()).filter(Boolean))];
-}
-
-function optionalString(value: unknown, field: string): string | undefined {
-  return value === undefined ? undefined : requiredString(value, field);
-}
-
-function requiredString(value: unknown, field: string): string {
-  if (typeof value !== "string" || !value.trim()) throw new Error(`${field} must be a non-empty string`);
-  return value.trim();
-}
-
-function optionalInteger(value: unknown, field: string, min: number, max: number): number | undefined {
-  return value === undefined ? undefined : requiredInteger(value, field, min, max);
-}
-
-function formatDuration(milliseconds: number): string {
-  if (milliseconds % 3_600_000 === 0) return `${milliseconds / 3_600_000}h`;
-  if (milliseconds % 60_000 === 0) return `${milliseconds / 60_000}m`;
-  return `${milliseconds / 1_000}s`;
-}
-
-function requiredInteger(value: unknown, field: string, min: number, max: number): number {
-  if (!Number.isSafeInteger(value) || (value as number) < min || (value as number) > max) throw new Error(`${field} must be an integer between ${min} and ${max}`);
-  return value as number;
 }
 
 /** Issue #309: interactive /subtask-steer modes. Non-interrupting steering is

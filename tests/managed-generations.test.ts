@@ -1495,7 +1495,7 @@ test("every coordination path publishes the complete record atomically with an o
   assert.match(host, /& \{ param\(\[int\]\$OwnerPid\)/u, "the host query is a parameterized script block");
   assert.match(host, /Get-Process -Id \$OwnerPid/u, "the host query takes one known numeric pid through its script-block parameter");
   assert.match(host, /if \(record\.identity === ""\) return false;/u, "the host never honors a record without a birth identity");
-  assert.match(host, /if \(record\.identity === ownIdentity\) return \{ status: "self" \}/u,
+  assert.match(host, /if \(record\.identity === ownIdentity\) return \{ status: "self", fileIdentity: observedIdentity \}/u,
     "host self-adoption also requires the recorded birth identity");
   assert.match(host, /linux:\$\{boot\}|linux:/, "the host derives the Linux token from /proc");
   assert.match(host, /before\.nlink !== 1n && before\.nlink !== 2n/,
@@ -2374,7 +2374,7 @@ test("every path treats an unverifiable birth as a possible live holder, never a
   assert.match(host, /let OWN_OWNER_IDENTITY_CACHE = "";/u, "the host caches its identity separately");
   assert.match(host, /if \(observed !== ""\) OWN_OWNER_IDENTITY_CACHE = observed;/u,
     "the host caches only a positive own identity");
-  assert.match(host, /if \(record\.identity === ownIdentity\) return \{ status: "self" \}/u,
+  assert.match(host, /if \(record\.identity === ownIdentity\) return \{ status: "self", fileIdentity: observedIdentity \}/u,
     "host self-adoption requires a real matching identity");
 
   const posix = read("scripts/node-generations.sh");

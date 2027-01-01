@@ -1014,6 +1014,13 @@
         }
       ]
     },
+    "tests/host-coordination-identity.test.ts": {
+      "triage": "a",
+      "reason": "Both launcher and host use native file identities and hard links to guard coordination lock release on Windows.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/inplace-snapshot-noop.test.ts": {
       "triage": "a",
       "reason": "An injected Claude SDK, local Codex app-server fixture and owned Node reviewer exercise InPlace child writes after a pass.",

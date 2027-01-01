@@ -1240,6 +1240,9 @@ jobs:
           node --test
           --test-name-pattern="^a FIFO roster or ownership record is refused promptly instead of blocking the host$"
           dist-test/tests/session-host-roster-store.test.js
+      - name: Windows launcher and host coordination lock identity (Node 24)
+        timeout-minutes: 5
+        run: node --test dist-test/tests/host-coordination-identity.test.js
       # #1283: these cases failed in the full native suite.
       - name: Windows changed-directory paths in review evidence (Node 24)
         timeout-minutes: 5

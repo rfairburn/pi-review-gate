@@ -1144,13 +1144,20 @@ function prepareCoordinationCandidate(stateDir) {
   // cached, so a transient failure cannot permanently prevent publishing.
   const body = coordinationRecordBody(process.pid, ownOwnerIdentity());
   let fd;
+  let ownsCandidate = false;
+  let createdIdentity = "";
   try {
     fd = fs.openSync(candidate, "wx", 0o600);
+    ownsCandidate = true;
     try {
       fs.writeFileSync(fd, body);
       fs.fsyncSync(fd);
+      // Capture the exact hard-link identity before closing the candidate.
+      const stat = fs.fstatSync(fd, { bigint: true });
+      createdIdentity = `${stat.dev}:${stat.ino}`;
     } finally {
       fs.closeSync(fd);
+      fd = undefined;
     }
   } catch {
     try {
@@ -1158,11 +1165,19 @@ function prepareCoordinationCandidate(stateDir) {
     } catch {
       // Preserve the failure.
     }
+    if (ownsCandidate) {
+      try {
+        fs.unlinkSync(candidate);
+      } catch {
+        // Best effort only; preserve the preparation failure.
+      }
+    }
     return undefined;
   }
   return {
     candidate,
     body,
+    createdIdentity,
     /**
      * Atomic no-overwrite publish. `link` fails with EEXIST when another holder
      * already published, so an existing entry is never overwritten (no rename or
@@ -1238,15 +1253,9 @@ function acquireCoordinationEntry(stateDir, options = {}) {
     }
     const candidate = prepareCoordinationCandidate(stateDir);
     if (!candidate) return { status: "unavailable" };
+    const createdIdentity = candidate.createdIdentity;
     const outcome = candidate.publish(entryPath);
     if (outcome === "published") {
-      let created;
-      try {
-        created = fs.lstatSync(entryPath, { bigint: true });
-      } catch {
-        return { status: "unavailable" };
-      }
-      const createdIdentity = `${created.dev}:${created.ino}`;
       return {
         status: "held",
         identity: ownIdentity,

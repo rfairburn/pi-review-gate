@@ -3683,8 +3683,19 @@ test("a /review-now that an automatic settlement waited for leaves that review's
 
   const manual = observeSettlement(Promise.resolve(f.rt.commands.get("review-now")?.("", f.rt.ctx)));
   await withinDeadline("/review-now never reached its after-checkpoint", waitForCondition(() => holds.manual), 20000);
+  // The wait is reported only as UI status, which the shared harness does not record.
+  const statuses: string[] = [];
+  Object.assign(f.rt.ctx.ui, {
+    setStatus: (key: string, text: string | undefined) => {
+      if (key === "review-gate" && text !== undefined) statuses.push(text);
+    },
+  });
   const automatic = settleWithUsage(f, "run A", 11, 7);
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await withinDeadline("the automatic review never started waiting", waitForCondition(() => automatic.done || manual.done
+    || (live.state?.reviewInProgress === true
+      && live.state?.reviewActivityToken !== undefined
+      && statuses.some((text) => text.includes("waiting for the review window to be released")))), 20000);
+  assert.equal(manual.done, false, "the manual review still holds the window");
   assert.equal(automatic.done, false, "the automatic settlement waits for the manual review");
   assert.equal(live.state?.reviewInProgress, true, "the waiting automatic review owns the review activity");
 

@@ -2928,6 +2928,7 @@ jobs:
           --test-name-pattern="^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback Off$"
           --test-name-pattern="^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On$"
           --test-name-pattern="^a Git-loss candidate named by its canonical path stays in-workspace through a symlinked ancestor$"
+          --test-name-pattern="^a /review-now that an automatic settlement waited for leaves that review\x27s activity in progress$"
           dist-test/tests/entrypoint-checkpoint-transition.test.js
       - name: Symlinked-workspace Git classification by physical location (native)
         # #833: the classification case reaches a healthy repository and a

@@ -1053,6 +1053,8 @@ jobs:
       - name: Direct Git clone and failure handling
         timeout-minutes: 3
         run: node --test dist-test/tests/session-host-workspace-clone.test.js
+      - name: Instance processes, Pi conversations and native review evidence (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/arch-instances.test.js
       # #833: twenty session-instance cases run natively on this Windows
       # runner. The two real host-descriptor cases assert the complete
       # platform-native descriptor composed by src/session-host/launch.ts:

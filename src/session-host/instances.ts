@@ -2,9 +2,8 @@ import { Buffer } from "node:buffer";
 import { prepareWorkspaceClone } from "./workspace-clone";
 import { cloneFailureNotice, parseWorkspaceCreation, type CloneFailureReason, type WorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
 import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
-import { spawnSync as nodeSpawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { realpathSync, unlinkSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { lstat as lstatAsync, realpath as realpathAsync } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
@@ -73,6 +72,7 @@ import {
 	type HostCopyController,
 	type HostCopyViewerController,
 	type ViewerInputOwnerRecord,
+	type ViewerInputOwnerRow,
 	type ViewerInputScopeResult,
 } from "./viewer-input-owner";
 
@@ -100,22 +100,37 @@ import {
 	boundedActivity,
 	nativeSessionForPresentation,
 	normalizedOwnedCount,
-	validatedNativeSession,
 } from "./status-normalization";
 import {
-	admitSavedSession,
 	isSavedSessionAdmission,
-	isSavedSessionCatalog,
-	validateSavedSessionDeletion,
 	type OwnedLiveSession,
 	type SavedSessionAdmission,
-	type SavedSessionAdmissionResult,
 	type SavedSessionCatalog,
-	type SavedSessionDeletionRefusalReason,
-	type SavedSessionRefusalReason,
 	type SavedSessionRow,
 } from "./saved-sessions";
-import { deleteSavedSessionFile, type SavedSessionDeletionResult } from "./saved-deletion";
+import {
+	NO_PI_CONVERSATION,
+	PiConversationOwnership,
+	type PiConversationTuple,
+	type PiConversationView,
+} from "./pi-conversation-ownership";
+import {
+	SavedConversationMutations,
+	callerAuthorized,
+	type GuardedSavedDeletionResult,
+	type GuardedSavedResumeResult,
+	type SavedDeletionMutationAdapters,
+	type SavedMutationAuthorization,
+} from "./saved-conversation-mutations";
+
+export type {
+	GuardedSavedDeletionRefusalReason,
+	GuardedSavedDeletionResult,
+	GuardedSavedResumeRefusalReason,
+	GuardedSavedResumeResult,
+	SavedDeletionMutationAdapters,
+	SavedMutationAuthorization,
+} from "./saved-conversation-mutations";
 import {
 	captureOwnedConptyReader,
 	ownedConptyReaderRecord,
@@ -153,17 +168,18 @@ import type {
 	NativeReviewToolObservation,
 	NativeReviewVerdict,
 } from "./native-review-hook-protocol";
-import { parseNativeReviewBootstrap, restrictClaudeReviewManagedEvidence } from "./native-review-hook-protocol";
 import type { NativeReviewCaptureScope } from "./native-review-coordinator";
 import type { ParentReviewHost } from "../execution/parent-checkpoint-ledger";
-import { attachParentReview } from "./native-parent-review";
-import { ManagedReviewContinuations } from "./native-review-continuations";
 import {
 	prepareNativeReviewCheckpoint,
 	removeNativeReviewDirectory,
-	type OwnedNativeReviewDirectory,
 	type PreparedNativeReviewCheckpoint,
 } from "./native-review-checkpoint";
+import {
+	NativeReviewEvidenceOwner,
+	type NativeReviewRun,
+	type NativeReviewRunScope,
+} from "./native-review-evidence-owner";
 import type {
 	NativeReviewHookArtifactLease,
 	NativeReviewHookLaunchOutcome,
@@ -184,13 +200,12 @@ import {
 	readNativeCodexOwnedPlan,
 	readNativeHookLaunchOutcome,
 	readNativeMcpLaunchOutcome,
-	readNativeReviewLaunchOutcome,
 	requireProvidedDescriptor,
 	takeOwnedTuiConnection,
-	type OwnedCodexBackendBinding,
 	type OwnedNativeCodexBackendResource,
 	type OwnedNativeInitialPrompt,
 } from "./native-provider-launch";
+import { InstanceProcess, type InstanceProcessEvents, type InstanceProcessExitSteps } from "./instance-process";
 import {
 	isValidNativeMcpServerName,
 	type NativeMcpArtifactLease,
@@ -308,7 +323,8 @@ import {
  *   into a fresh clone of the descriptor env at the actual PTY spawn —
  *   never during setup work and never into the caller's
  *   environment, which is never mutated;
- * - one `InstancePty` (real @lydell/node-pty 1.2.0-beta.15, lazy-loaded only
+ * - one `InstanceProcess`, the only holder of that child's handle, exit, and stop
+ *   ladder, over one `InstancePty` (real @lydell/node-pty 1.2.0-beta.15, lazy-loaded only
  *   when the default factory actually spawns; never imported eagerly so a
  *   standalone embed can never load the native addon accidentally);
  * - one `TerminalSurface` parsing that PTY's raw output into sanitized
@@ -429,90 +445,6 @@ export interface StopInstanceResult {
 	readonly status: "exited" | "confirmation-required" | "unavailable" | "unconfirmed";
 	/** Owned force escalation was attempted on this row's PTY or its owned backend; never exit proof. */
 	readonly forced: boolean;
-}
-
-/**
- * The caller's final authorization for one guarded saved-conversation mutation.
- * Only an exact `true` return authorizes; `false`, any other value, or a throw
- * refuses before anything is invoked. It may run more than once for one Delete
- * (immediately before each mutation stage), and the manager re-reads its own
- * current facts after every call, so a guard that changes files or bindings is
- * caught rather than trusted.
- */
-export type SavedMutationAuthorization = () => boolean;
-
-/**
- * Why a guarded Resume was refused. Every refusal happens strictly BEFORE the
- * native create path was invoked: no row, reservation, registration, or child
- * exists because of the call. Native reasons are the fixed admission reasons.
- */
-export type GuardedSavedResumeRefusalReason =
-	| SavedSessionRefusalReason
-	/** The caller's final guard returned anything but `true`, or threw. */
-	| "not-authorized"
-	/** No manager/seam, host teardown, or this manager is stopping or disposed. */
-	| "unavailable";
-
-/**
- * Outcome of one guarded Resume. Only `refused` precedes the create invocation;
- * every other status means the native create path WAS invoked and owner work may
- * have started, so none of them may be presented as a refusal:
- *
- * - `started`: the exact created row is launch-settled and not errored/starting.
- * - `not-ready`: create resolved but its row is missing, errored, or still starting.
- * - `failed`: the create invocation threw (no claim that a child exists).
- * - `duplicate`: the create path's own synchronous duplicate fence refused it.
- * - `unknown`: the result cannot be observed (teardown, or an unreadable seam);
- *   a child may exist.
- */
-export type GuardedSavedResumeResult =
-	| { readonly status: "refused"; readonly reason: GuardedSavedResumeRefusalReason }
-	| { readonly status: "started"; readonly id: string }
-	| { readonly status: "not-ready" }
-	| { readonly status: "failed" }
-	| { readonly status: "duplicate" }
-	| { readonly status: "unknown" };
-
-/** Why a guarded Delete was refused; always before any trash or unlink invocation. */
-export type GuardedSavedDeletionRefusalReason =
-	| SavedSessionDeletionRefusalReason
-	| "not-authorized"
-	| "unavailable";
-
-/**
- * Outcome of one guarded Delete.
- *
- * - `refused`: no trash and no unlink handoff was ever invoked.
- * - `deleted`: native success, reported regardless of any later authorization
- *   loss — trash status zero or a gone file (`method: "trash"`), or a returned
- *   permanent unlink fallback (`method: "unlink"`).
- * - `unconfirmed`: at least one mutation handoff MAY have run but success was not
- *   established. `trashInvoked`/`unlinkInvoked` say exactly which handoffs were
- *   invoked. `fallbackRefusal` is the pre-unlink revalidation refusal (for example
- *   a replaced file or lost authorization after trash): the fallback was then never
- *   invoked, but the trash attempt still was, so this is never a no-op claim.
- * - `unknown`: the boundary itself could not be observed (service seam only).
- */
-export type GuardedSavedDeletionResult =
-	| { readonly status: "refused"; readonly reason: GuardedSavedDeletionRefusalReason }
-	| { readonly status: "deleted"; readonly method: "trash" | "unlink" }
-	| {
-		readonly status: "unconfirmed";
-		readonly trashInvoked: boolean;
-		readonly unlinkInvoked: boolean;
-		readonly fallbackRefusal?: GuardedSavedDeletionRefusalReason;
-	}
-	| { readonly status: "unknown" };
-
-/**
- * Narrow test-only replacements for the two actual deletion mutation handoffs.
- * Production always uses the native `spawnSync("trash", [file])` and `unlinkSync`.
- * They replace only the protected invocation itself; the manager's guard and
- * revalidation before each stage are never replaceable.
- */
-export interface SavedDeletionMutationAdapters {
-	readonly spawnSync?: typeof nodeSpawnSync;
-	readonly unlink?: (path: string) => void;
 }
 
 /** Default terminal geometry for newly created instances. */
@@ -1558,9 +1490,10 @@ export interface NativeMcpSourceRegistrar {
 
 /**
  * #736: the owner-injected coordinator handle for ONE exact native run's automatic
- * review lane. This manager owns only its LIFETIME — created before the provider
- * child exists, retired with the run — and adds no review policy, no verdict
- * interpretation, no persistence, and no provider control of its own.
+ * review lane. It is created before the provider child exists and retired with the
+ * run. ./native-review-evidence-owner owns that lifetime and proves what evidence and
+ * capture scope reach it; neither it nor this manager adds review policy, verdict
+ * interpretation, persistence, or provider control.
  *
  * - {@linkcode NativeReviewCoordinatorHandle.onReviewRequest} is the ONLY route a
  *   broker-authenticated turn review reaches the host. The manager forwards the
@@ -2502,8 +2435,8 @@ interface ManagedInstance {
 	 * provider title, or the stable provider label when none is known.
 	 */
 	label: string;
-	nativeSession: SessionHostNativeSession | null;
-	lastNativeSession?: SessionHostNativeSession;
+	/** This row's Pi conversation, read live from its ledger; a provider CLI row has none. */
+	readonly conversation: PiConversationView;
 	workspace: string;
 	agentDir: string;
 	lifecycle: InstanceLifecycle;
@@ -2606,7 +2539,6 @@ interface ManagedInstance {
 	/** Bumped on every accepted status, fencing out-of-date refresh failures. */
 	statusRevision: number;
 	activity: string[];
-	exitCode?: number;
 	error?: string;
 	claudeRestoreProblem?: NativeClaudeDaemonRestoreError["reason"];
 	profile?: PreparedProfile;
@@ -2618,21 +2550,6 @@ interface ManagedInstance {
 	 * leaves this false so removal stays fail closed.
 	 */
 	profileReleaseSettled: boolean;
-	/**
-	 * Synchronous saved-session creation reservation (issue 323): set before
-	 * any await in create() and released only when creation definitively failed
-	 * before a child exists or the exact owned PTY actually exited — never on
-	 * an acknowledgement, unknown state, or reporter disconnect.
-	 */
-	savedReservation?: { readonly sessionId: string; readonly file: string };
-	/**
-	 * Last-observed CURRENT native conversation id, kept privately for
-	 * duplicate fencing across status disconnects. Replaced only by a newer
-	 * observed binding (native /new or /resume); never a UI badge.
-	 */
-	knownNativeSessionId?: string;
-	/** Fresh current-file observation only; revoked on every unavailable binding/disconnect. */
-	currentNativeSessionFile?: string;
 	registration?: InstanceStatusRegistration;
 	registrationReleased: boolean;
 	/**
@@ -2649,8 +2566,12 @@ interface ManagedInstance {
 	 */
 	registrationReleaseSettled: boolean;
 	surface?: TerminalSurface;
-	pty?: InstancePty;
-	ptyExited: boolean;
+	/**
+	 * The one owner of this row's child process, for the row's whole lifetime. It alone
+	 * holds the PTY handle, its subscriptions, its exit, and its stop ladder; a restart
+	 * is a new row with a new owner.
+	 */
+	readonly process: InstanceProcess;
 	/**
 	 * Canonical content geometry of this row (#474): the size its PTY and terminal
 	 * surface actually have (or will have at spawn). Only the manager changes it,
@@ -2783,13 +2704,6 @@ interface ManagedInstance {
 	nativeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly controller: AbortController };
 	/** Spawn admission closes while an idle preflight or confirmed Stop is unresolved. */
 	stopAdmissionClosed: boolean;
-	sigtermSent: boolean;
-	sigkillSent: boolean;
-	stopPromise?: Promise<boolean>;
-	exitWaiters: (() => void)[];
-	dataDisposable?: { dispose(): void };
-	exitDisposable?: { dispose(): void };
-	readErrorDisposable?: { dispose(): void };
 }
 
 /**
@@ -2846,13 +2760,12 @@ interface OwnedNativeStatusRun {
 	 */
 	capture?: NativeStatusCapture;
 	/**
-	 * The exact facts the ONE capture above was minted against: this row's live PTY handle
-	 * at activation, that incarnation's private key, and the observer generation the
-	 * capture closed over. An accepted invalidation retires that generation while leaving
-	 * the handle in place, so remembering the three is what lets a later delivery prove its
-	 * capture is still the current one instead of merely non-undefined.
+	 * The exact facts the ONE capture above was minted against: this row's process-incarnation
+	 * private key and the observer generation the capture closed over. An accepted
+	 * invalidation retires that generation while leaving the child in place, so remembering
+	 * both is what lets a later delivery prove its capture is still the current one instead
+	 * of merely non-undefined.
 	 */
-	capturePty?: InstancePty;
 	captureIncarnation?: Buffer;
 	captureGeneration?: number;
 	/**
@@ -2879,11 +2792,10 @@ interface OwnedNativeStatusRun {
 	claudeInbox?: OwnedNativeClaudeInbox;
 	/**
 	 * This run's OPTIONAL automatic review lane (#736), armed with the run before the
-	 * spawn. Its coordinator handle and broker registration retire with the run and
-	 * never outlive it; its private directory is removed only after the handle's own
-	 * disposal settles.
+	 * spawn and retired with it. Its state, evidence rules, and disposal belong to
+	 * ./native-review-evidence-owner; this run only reports lifecycle edges to it.
 	 */
-	reviewLane?: OwnedNativeReviewLane;
+	review?: NativeReviewRun;
 	/**
 	 * The private artifacts THIS launch's review-hook preparation staged. Same
 	 * ownership and release rule as {@linkcode OwnedNativeStatusRun.lease} and
@@ -2895,7 +2807,7 @@ interface OwnedNativeStatusRun {
 	 * True once THIS launch actually carried the review option to the provider (#736).
 	 *
 	 * This is a fact about the LAUNCH, not about the lane: a Stop or a shutdown clears
-	 * {@linkcode OwnedNativeStatusRun.reviewLane} long before an outstanding provider
+	 * {@linkcode OwnedNativeStatusRun.review}'s lane long before an outstanding provider
 	 * answers, and the plugin directory that preparation already staged is still this
 	 * launch's to own. Adoption therefore asks this question, never "is the lane still
 	 * live?", so a late fulfillment can never strand its staged files.
@@ -2924,59 +2836,6 @@ interface OwnedNativeStatusRun {
 	activated: boolean;
 	/** True once this run's staged artifacts were released (or none existed). */
 	artifactsReleased: boolean;
-	/**
-	 * #1217: the Claude conversation whose own ordinary root `SessionEnd` arrived. The
-	 * observer keeps that id as the restart identity, so the row still holds it; an
-	 * identity accepted later clears this. Only review recovery reads it.
-	 */
-	endedClaudeConversationId?: string;
-}
-
-/**
- * The manager's record of one run's automatic review lane (#736). Its object
- * identity is its lifecycle token: the run's `reviewLane` slot and `retired` decide
- * whether anything of it may act. Retirement is terminal — the broker registration
- * is released, the coordinator handle is disposed exactly once, and the lane's
- * private directory is removed only after that disposal settles.
- *
- * The lane owns no conversation binding, no tool authority, no queue, and no retry:
- * it is the lifetime wrapper around ONE host-provided coordinator.
- */
-interface OwnedNativeReviewLane {
-	/** The host-provided coordinator for exactly this run. */
-	readonly handle: NativeReviewCoordinatorHandle;
-	/** The broker's review-family registration of THIS launch, until retirement. */
-	registration?: NativeReviewRegistration;
-	/**
-	 * The broker's bootstrap for this lane, ONLY once this module fully parsed it and
-	 * proved it names this exact row and backend. The launch request reads this value and
-	 * never the raw registration's, so a foreign or malformed registration can never reach
-	 * a provider or a relay.
-	 */
-	bootstrap?: NativeReviewBootstrap;
-	/**
-	 * The private directory this lane was armed under, with the ownership proof that
-	 * lets it be removed once this lane is disposed and nothing else.
-	 */
-	readonly checkpoint: OwnedNativeReviewDirectory;
-	/**
-	 * Owned Codex only: this host's STABLE review-hook directory
-	 * (`<state dir>/native-review/codex-hook`), where the one shim the trusted Codex
-	 * hook definition names is kept. It is shared by every Codex row of this host and
-	 * deliberately outlives every lane — the definition Codex trusted names its path —
-	 * so a lane never removes it.
-	 */
-	codexHookDirectory?: string;
-	/** This opted-in lane's launch prepared its owned Codex review hook. */
-	codexEvidencePrepared?: true;
-	/** Revoked synchronously when this lane loses its exact status capture. */
-	captureLifetime?: AbortController;
-	/** This lane's launch staged the private Claude observation hooks. */
-	claudeEvidencePrepared?: true;
-	/** Presentation only; not authority to review. */
-	reviewRequestObserved?: true;
-	/** True once retirement began: no later request, activity note, or second dispose. */
-	retired: boolean;
 }
 
 /**
@@ -3476,15 +3335,14 @@ async function captureClaudeInboxEndpoint(socketPath: string): Promise<ClaudeInb
  * Whether this exact row's owned force escalation was attempted, for the existing
  * `stop().forced` and `shutdown().forcedIds` reports only.
  *
- * Two independent owned handles can be escalated: the row's PTY (`sigkillSent`, whose
- * PTY-only meaning the stop ladder relies on and which this never sets) and the row's
- * own retained backend resource, whose lease reports a sticky force bit immediately
- * before its owned SIGKILL attempt. The resource is this record's one backend slot,
+ * Two independent owned handles can be escalated: the row's child process, whose own
+ * owner records it, and the row's own retained backend resource, whose lease reports a
+ * sticky force bit immediately before its owned SIGKILL attempt. The resource is this record's one backend slot,
  * so another row's or another incarnation's lease can never contribute. This is
  * historical evidence only — never exit, reader, settlement, or liveness proof.
  */
 function ownedForceEscalationAttempted(record: ManagedInstance): boolean {
-	return record.sigkillSent || ownedCodexBackendForceEscalationAttempted(record.nativeCodexBackend);
+	return record.process.forceAttempted || ownedCodexBackendForceEscalationAttempted(record.nativeCodexBackend);
 }
 
 /** The backend half of {@linkcode ownedForceEscalationAttempted}: this exact resource's lease bit. */
@@ -3887,7 +3745,7 @@ export interface NativeStatusCapture {
 
 /** True only for a row a viewer may display: present, launched or launching, and not finished. */
 function isViewableRow(record: ManagedInstance | undefined): boolean {
-	return record !== undefined && !record.ptyExited && record.lifecycle !== "error";
+	return record !== undefined && record.process.phase() !== "exited" && record.lifecycle !== "error";
 }
 
 /** Only a well-shaped accepted public response suppresses the POSIX SIGTERM fallback. */
@@ -3984,43 +3842,6 @@ function publicInstanceError(code: InstanceErrorCode): string {
 	return message.length <= MAX_INSTANCE_ERROR_CHARS
 		? message
 		: "session-host: instance operation failed";
-}
-
-/**
- * Subscribe to the pinned PTY's inherited EventEmitter error channel. The
- * pinned UnixTerminal attaches one internal socket error handler and throws
- * unexpected errors if there is no second listener; `on`/`removeListener`
- * forward to that same socket in the installed 1.2.0-beta.15 runtime.
- */
-function subscribePtyReadErrors(pty: InstancePty, listener: (error: Error) => void): { dispose(): void } {
-	if (typeof pty.on !== "function" || typeof pty.removeListener !== "function") {
-		throw new Error("PTY error event subscription is unavailable");
-	}
-	let disposed = false;
-	const onError = (error: Error): void => {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (disposed || (typeof code === "string" && (
-			code.includes("EAGAIN") || code.includes("EIO") || code.includes("errno 5")
-		))) {
-			return;
-		}
-		listener(error);
-	};
-	pty.on("error", onError);
-	return {
-		dispose: () => {
-			if (disposed) return;
-			disposed = true;
-			// Keep the second listener throughout native error dispatch.
-			setImmediate(() => {
-				try {
-					pty.removeListener?.("error", onError);
-				} catch {
-					// Listener cleanup remains best-effort after confirmed exit.
-				}
-			});
-		},
-	};
 }
 
 function validateLabel(label: unknown): string {
@@ -4154,18 +3975,51 @@ function isNativeCliRow(record: ManagedInstance): boolean {
 	return isNativeCliBackend(record.backend);
 }
 
-/** The caller's final guard: only an exact `true` authorizes; a throw refuses. */
-function callerAuthorized(authorize: SavedMutationAuthorization): boolean {
-	try {
-		return authorize() === true;
-	} catch {
-		return false;
-	}
+/** Whether this row still holds the handle of a child it started, exited or not. */
+function ownsProcessHandle(record: ManagedInstance): boolean {
+	const phase = record.process.phase();
+	return phase === "live" || phase === "exited";
 }
 
-/** True only for this manager's own synchronous known-owned duplicate refusal. */
-function isOwnedDuplicateLaunchError(error: unknown): boolean {
-	return error instanceof Error && error.message.includes("already open in this host");
+/**
+ * Whether either process this row can own is unsettled: its child, whose exit was not
+ * observed, or its owned Codex backend. Neither one's end says anything about the other.
+ */
+function ownsLiveWork(record: ManagedInstance): boolean {
+	return record.process.phase() === "live" || ownsUnsettledCodexBackend(record);
+}
+
+/** One row as the viewer owner reads it, beside the managed row it describes. */
+interface ManagedViewerRow extends ViewerInputOwnerRow {
+	readonly managed: ManagedInstance;
+}
+
+/**
+ * Read one row's current facts for a single synchronous viewer decision. Every
+ * viewer-owner fact is spelled out, including an absent one: a missing historical
+ * tuple would otherwise look like a row still in its startup phase.
+ */
+function viewerRow(record: ManagedInstance): ManagedViewerRow {
+	const { current, last, knownId } = record.conversation;
+	const facts: { readonly [Fact in keyof Required<ViewerInputOwnerRow>]: ViewerInputOwnerRow[Fact] } = {
+		id: record.id,
+		backend: record.backend,
+		nativeSession: current,
+		lastNativeSession: last,
+		knownNativeSessionId: knownId,
+		registration: record.registration,
+		registrationReleased: record.registrationReleased,
+		processLive: record.process.phase() === "live",
+		lifecycle: record.lifecycle,
+		stopAdmissionClosed: record.stopAdmissionClosed,
+		startupInputOpen: record.startupInputOpen,
+		nativeCliIncarnation: record.nativeCliIncarnation,
+		surface: record.surface,
+		cols: record.cols,
+		rows: record.rows,
+		geometryRevision: record.geometryRevision,
+	};
+	return { ...facts, managed: record };
 }
 
 /** Mouse and focus reports the terminal sends on its own; neither is a user's keystroke. */
@@ -4214,30 +4068,13 @@ export class InstanceManager {
 	readonly #nativeMcpLane?: NativeMcpLaneOwner;
 	/** #682: the lane owner's managed activity projection, or absent (rows stay native-only). */
 	readonly #nativeMcpLaneActivity?: NativeMcpLaneActivity;
-	/**
-	 * How often each lane run's published managed work rose or stopped being known,
-	 * beside its last published count (`null` for unknown). Compared, never counted.
-	 */
-	readonly #nativeMcpLaneStarts = new WeakMap<NativeMcpLaneRunScope, { readonly sequence: number; count: number; active: number | null }>();
-	#nativeMcpLaneStartsSequence = 0;
 	#nativeMcpLaneActivityUnsubscribe?: () => void;
 	/** #682: the owner's private copy of the pre-proof discovery catalog, or absent (pre-proof list refused). */
 	readonly #nativeMcpPreProofTools?: readonly NativeMcpToolDescriptor[];
 	/** #682: the owner's private copy of the delivery discovery catalog, or absent (never advertised). */
 	readonly #nativeMcpDeliveryTools?: readonly NativeMcpToolDescriptor[];
-	/**
-	 * #736: the host's review-lane factory, present only where this host opted in.
-	 * This manager never interprets a verdict, never reviews anything itself, and never
-	 * persists anything a lane produced.
-	 */
-	readonly #nativeReviewLane?: NativeReviewLaneOwner;
-	/**
-	 * #736: every review-lane disposal this manager started and has not seen settle.
-	 * Retirement is synchronous, so an outstanding disposal is tracked here and
-	 * {@linkcode InstanceManager.dispose} waits for all of them — including the private
-	 * directory removal each one schedules — before disposal reports done.
-	 */
-	readonly #nativeReviewLaneDisposals = new Set<Promise<void>>();
+	/** #736: every run's automatic review lane, present only where this host opted in. */
+	readonly #nativeReviews?: NativeReviewEvidenceOwner;
 	/** #682: the binding of each in-flight proved lane call, keyed by the exact context issued. */
 	readonly #nativeMcpLaneCalls = new WeakMap<NativeMcpLaneContext, NativeMcpLaneCallBinding>();
 	/** #682: the trusted host's explicit native Claude inbox opt-in; requires the status pair. */
@@ -4279,6 +4116,23 @@ export class InstanceManager {
 	readonly #ownedConptyReaders = new Set<OwnedConptyReaderSettlement>();
 	/** Owns what a native provider launch acquires beside its PTY, until it settles. */
 	readonly #providerLaunch: NativeProviderLaunchOwner<ManagedInstance, OwnedNativeStatusRun>;
+	/** The only writer of which saved Pi conversation each Pi row owns or reserves. */
+	readonly #piConversations = new PiConversationOwnership((rowId) => {
+		return this.#records.get(rowId)?.process.phase() === "live";
+	});
+	/** The guarded saved-conversation Resume and Delete transactions. */
+	readonly #savedMutations = new SavedConversationMutations({
+		census: this.#piConversations,
+		isAvailable: () => !this.#disposed && !this.#stopping,
+		// The private create path, so a guarded handoff can never be redirected
+		// through an overridden or injected method.
+		launch: (admission) => this.#createInstance({ workspace: admission.workspace, savedSession: admission }),
+		launchReady: (id) => {
+			const lifecycle = this.#records.get(id)?.lifecycle;
+			return lifecycle !== undefined && lifecycle !== "error" && lifecycle !== "starting";
+		},
+		mutationAdapters: () => savedDeletionAdaptersForTests,
+	});
 	/** The single store and decision owner for registered viewing surfaces. */
 	readonly #viewerOwner: ViewerInputOwner;
 	readonly #inflightCreates = new Set<Promise<void>>();
@@ -4451,7 +4305,19 @@ export class InstanceManager {
 			if (typeof options.nativeHookRegistrar.registerNativeReviewSource !== "function") {
 				throw new Error("session-host: nativeReviewLane requires a registrar that provides registerNativeReviewSource()");
 			}
-			this.#nativeReviewLane = reviewLane;
+			const managedWork = this.#nativeMcpLaneActivity;
+			this.#nativeReviews = new NativeReviewEvidenceOwner({
+				lanes: reviewLane,
+				registrar: options.nativeHookRegistrar,
+				managedServerName: this.#nativeMcpLane?.serverName,
+				...(managedWork === undefined ? {} : { managedWork: {
+					published: (run) => readNativeMcpLaneContribution(managedWork, run),
+					readCurrent: (run) => readNativeMcpLaneFreshContribution(managedWork, run),
+					landingConflicts: (run) => managedWork.landingConflicts?.(run) ?? [],
+				} }),
+				codexRoot: nativeCodexRootSelection,
+				codexBackendLive: nativeMcpOwnedBackendLive,
+			});
 		}
 		// The OPTIONAL native Claude inbox binding (#682) needs the run's own observer
 		// proof and the broker's authenticated announcement callback, so it is
@@ -4512,7 +4378,7 @@ export class InstanceManager {
 			shutdownNotice: () => this.#awaitShutdownNotice(),
 			refusesOpaqueDescriptor: () => this.#shutdownPlatform === "win32",
 			retireRun: (run) => this.#retireNativeStatusRun(run),
-			rootToolEvidence: (record, run, binding) => this.#codexRootToolEvidence(record, run, binding),
+			rootToolEvidence: (_record, run, binding) => run?.review?.codexToolEvidence(binding),
 			onBackendReady: (record, resource, ready) => this.#onOwnedCodexBackendReady(record, resource, ready),
 			onBackendSettled: (record, resource) => this.#onOwnedCodexBackendSettled(record, resource),
 		}, this.#ownedCodexBackendFactory);
@@ -4546,20 +4412,20 @@ export class InstanceManager {
 
 	/** One row's current facts. A pure read: only {@linkcode list} mints the peer selection proof. */
 	#view(record: ManagedInstance): NativeInstanceView {
+		const { current, last } = record.conversation;
 		const view: NativeInstanceView & { exitCode?: number; error?: string } = {
 			id: record.id,
 			label: record.label,
 			...(record.backend === undefined ? {} : { backend: record.backend }),
-			nativeSession: record.nativeSession ? Object.freeze(nativeSessionForPresentation(record.nativeSession)) : null,
-			...(record.lastNativeSession ? { lastNativeSession: Object.freeze(nativeSessionForPresentation(record.lastNativeSession)) } : {}),
+			nativeSession: current ? Object.freeze(nativeSessionForPresentation(current)) : null,
+			...(last ? { lastNativeSession: Object.freeze(nativeSessionForPresentation(last)) } : {}),
 			workspace: record.workspace,
 			agentDir: record.agentDir,
 			lifecycle: record.lifecycle,
 			...(record.cloneFailure === undefined ? {} : { cloneFailure: record.cloneFailure }),
 			// One component's exit never makes this row "gone": the row stays live while
 			// either its TUI handle or its owned backend remains unsettled.
-			hasLiveProcess: Boolean((record.pty && !record.ptyExited)
-				|| ownsUnsettledCodexBackend(record)),
+			hasLiveProcess: ownsLiveWork(record),
 			busy: record.busy,
 			pendingInput: record.pendingInput,
 			inputSurface: record.inputSurface,
@@ -4574,8 +4440,9 @@ export class InstanceManager {
 			...(record.callbackDelivery === undefined ? {} : { callbackDelivery: record.callbackDelivery }),
 			...(record.claudeRestoreProblem === undefined ? {} : { claudeRestoreProblem: record.claudeRestoreProblem }),
 		};
-		if (record.exitCode !== undefined) {
-			view.exitCode = record.exitCode;
+		const { exitCode } = record.process;
+		if (exitCode !== undefined) {
+			view.exitCode = exitCode;
 		}
 		if (record.error !== undefined) {
 			view.error = record.error;
@@ -4588,7 +4455,7 @@ export class InstanceManager {
 		logApplicationEvent({
 			backend: record.backend ?? "pi",
 			sessionId: record.id,
-			conversationId: record.nativeConversationId ?? record.knownNativeSessionId,
+			conversationId: record.nativeConversationId ?? record.conversation.knownId,
 			...event,
 		});
 	}
@@ -4638,7 +4505,7 @@ export class InstanceManager {
 
 	/** Log a launch that ended in an error row; a stop before any child is a cancellation. */
 	#logLaunchFailure(record: ManagedInstance, reason: ApplicationReason): void {
-		const stopped = record.pty !== undefined ? undefined
+		const stopped = ownsProcessHandle(record) ? undefined
 			: this.#stopping || this.#disposed ? "shutdown"
 				: record.stopAdmissionClosed ? "user" : undefined;
 		const cause = stopped ?? reason;
@@ -4655,14 +4522,15 @@ export class InstanceManager {
 	#logExit(record: ManagedInstance): void {
 		const failed = record.lifecycle === "error";
 		const stopped = this.#stopping ? "shutdown" : record.stopAdmissionClosed ? "user" : undefined;
+		const { exitCode, forceAttempted } = record.process;
 		const outcome = failed ? "failed"
-			: stopped !== undefined ? (record.sigkillSent ? "aborted" : "cancelled")
-				: record.exitCode === undefined ? "unknown"
-					: record.exitCode === 0 ? "succeeded" : "failed";
+			: stopped !== undefined ? (forceAttempted ? "aborted" : "cancelled")
+				: exitCode === undefined ? "unknown"
+					: exitCode === 0 ? "succeeded" : "failed";
 		this.#logSession(record, {
 			event: "session.exit", level: outcome === "failed" ? "error" : "info", outcome,
 			reason: failed ? "error" : stopped ?? "exit",
-			exitCode: record.exitCode, durationMs: performance.now() - record.createdAtMs,
+			exitCode, durationMs: performance.now() - record.createdAtMs,
 		});
 		this.#logStatus(record, "exit");
 	}
@@ -4672,7 +4540,7 @@ export class InstanceManager {
 	 * observation (`held` false), or a different conversation.
 	 */
 	#logIdentity(record: ManagedInstance, previousId: string | undefined, held: boolean, restored: boolean): void {
-		const id = record.nativeConversationId ?? record.knownNativeSessionId;
+		const id = record.nativeConversationId ?? record.conversation.knownId;
 		if (id === previousId && held) return;
 		const event = { event: "session.identity", revision: record.statusRevision } as const;
 		if (restored) this.#logSession(record, { ...event, outcome: "accepted", reason: "restore" });
@@ -4709,7 +4577,7 @@ export class InstanceManager {
 	 */
 	async refreshActivity(id: string): Promise<InstanceActivityRefreshStatus> {
 		const record = this.#records.get(id);
-		if (!record || this.#disposed || this.#stopping || record.ptyExited) return "disconnected";
+		if (!record || this.#disposed || this.#stopping || record.process.phase() === "exited") return "disconnected";
 		const registration = record.registration;
 		if (!registration || record.registrationReleased) return "disconnected";
 		const requestActivity = registration.requestActivity;
@@ -4748,7 +4616,7 @@ export class InstanceManager {
 	 */
 	closeExited(id: string): boolean {
 		const record = this.#records.get(id);
-		if (!record || !record.pty || !record.ptyExited) {
+		if (!record || record.process.phase() !== "exited") {
 			return false;
 		}
 		// The TUI's exit is not this backend's exit: a row whose owned Codex backend has
@@ -4784,10 +4652,10 @@ export class InstanceManager {
 		if (!record || this.#disposed || record.lifecycle !== "error" || !record.launchSettled) {
 			return false;
 		}
-		if (record.pty) {
+		if (ownsProcessHandle(record)) {
 			// The original owned child exists: only its own confirmed exit may
-			// release it, through the strict exited-row path.
-			return record.ptyExited ? this.closeExited(id) : false;
+			// release it, through the strict exited-row path, which refuses a live one.
+			return this.closeExited(id);
 		}
 		// No TUI was ever created, but an owned backend child of this very launch may
 		// still be live: an unsettled one keeps this row, exactly as an unsettled PTY does.
@@ -4798,7 +4666,8 @@ export class InstanceManager {
 		// failed launch (registration and profile release actually returned, and
 		// any saved-session reservation was cleared) instead of an idempotency
 		// latch, a missing handle, or UI flags.
-		if (!record.registrationReleaseSettled || !record.profileReleaseSettled || record.savedReservation !== undefined) {
+		if (!record.registrationReleaseSettled || !record.profileReleaseSettled
+			|| this.#piConversations.hasReservation(record.id)) {
 			return false;
 		}
 		this.#detachRow(record);
@@ -4817,6 +4686,7 @@ export class InstanceManager {
 		// any retained resource is disposed, and cannot resurrect or retarget
 		// this row.
 		this.#records.delete(record.id);
+		this.#piConversations.forget(record.id);
 		// No surface may keep displaying (or sizing) a row that is gone.
 		this.#retireViewerTargets(record.id);
 		// A removed row retires its OPTIONAL native status source too: its broker
@@ -4825,9 +4695,7 @@ export class InstanceManager {
 		const statusRun = record.nativeStatusRun;
 		this.#retireNativeStatusRun(statusRun);
 		this.#releaseRegistration(record);
-		this.#disposeDataListener(record);
-		this.#disposeExitListener(record);
-		this.#disposeReadErrorListener(record);
+		record.process.release();
 		try {
 			record.surface?.dispose();
 		} catch {
@@ -4836,8 +4704,6 @@ export class InstanceManager {
 		record.surface = undefined;
 		record.registration = undefined;
 		record.profile = undefined;
-		record.pty = undefined;
-		record.stopPromise = undefined;
 		// Removability already required a settled owned backend; this is the idempotent
 		// latch, so a resource can never outlive the row that owns it.
 		this.#providerLaunch.retireBackend(record.nativeCodexBackend);
@@ -4854,7 +4720,7 @@ export class InstanceManager {
 		// — its operator's stop retires the backend and finishes the pending launch — and it
 		// is never reported as "exited" while either of its two processes is unsettled.
 		const ownsBackendWork = ownsUnsettledCodexBackend(record);
-		if (!record.pty && !ownsBackendWork) {
+		if (record.process.phase() === "unattached" && !ownsBackendWork) {
 			// The third shape of owned work is a launch that has produced NOTHING yet: its
 			// provider is still preparing, so there is no PTY and no backend to retire. For
 			// an owned-capable Codex row that window is still this manager's own row and
@@ -4875,17 +4741,18 @@ export class InstanceManager {
 			return { status: "unavailable", forced: ownedForceEscalationAttempted(record) };
 		}
 		const outcome = (): StopInstanceResult => ({
-			status: (!record.pty || record.ptyExited) && !ownsUnsettledCodexBackend(record) ? "exited" : "unconfirmed",
+			status: ownsLiveWork(record) ? "unconfirmed" : "exited",
 			forced: ownedForceEscalationAttempted(record),
 		});
-		if (record.ptyExited && !ownsBackendWork) return outcome();
-		if (record.stopPromise) { await record.stopPromise; return outcome(); }
+		if (record.process.phase() === "exited" && !ownsBackendWork) return outcome();
+		const startedStop = record.process.startedStop();
+		if (startedStop !== undefined) { await startedStop; return outcome(); }
 		let alreadyRequested = false;
 		if (options?.confirmed !== true) {
 			// With no TUI yet there are no session facts to prove an idle child, so an
 			// unconfirmed stop is refused; a CONFIRMED stop below still closes admission,
 			// retires this row's owned backend, and unblocks its launch.
-			if (!record.pty || !hasCompleteSessionIdle(record)) return { status: "confirmation-required", forced: false };
+			if (record.process.phase() === "unattached" || !hasCompleteSessionIdle(record)) return { status: "confirmation-required", forced: false };
 			const registration = record.registration;
 			if (!registration || record.registrationReleased) return { status: "confirmation-required", forced: false };
 			let shutdown: InstanceStatusRegistration["shutdown"];
@@ -4903,7 +4770,7 @@ export class InstanceManager {
 			this.#closeStartupInput(record, true);
 			// Register before the public request, because it may synchronously exit.
 			// This bounded preflight never sends a fallback signal or force attempt.
-			const exit = this.#waitForExit(record, DEFAULT_SHUTDOWN_GRACE_MS);
+			const exit = record.process.waitForExit(DEFAULT_SHUTDOWN_GRACE_MS);
 			let request: Promise<StatusShutdownResult | undefined>;
 			try {
 				request = Promise.resolve(shutdown.call(registration, { requireIdle: true })).catch(() => undefined);
@@ -4914,7 +4781,7 @@ export class InstanceManager {
 				request.then((result) => ({ kind: "request" as const, result })),
 				exit.then((exited) => ({ kind: "exit" as const, exited })),
 			]);
-			if (record.ptyExited) return outcome();
+			if (record.process.phase() !== "live") return outcome();
 			if (this.#records.get(id) !== record || this.#disposed) return { status: "unavailable", forced: ownedForceEscalationAttempted(record) };
 			if (first.kind !== "request" || !validShutdownRequest(first.result)) {
 				if (first.kind === "request" && first.result?.status === "not-idle") {
@@ -5053,7 +4920,7 @@ export class InstanceManager {
 		// await: concurrent deliberate opens of the same saved conversation
 		// cannot both spawn, including pending creations of siblings.
 		if (savedSession !== undefined) {
-			this.#assertSavedSessionAvailable(savedSession);
+			this.#piConversations.assertAvailable(savedSession);
 		}
 		// #919: the owning host's deliberate blank New opts in to refusing a
 		// positively missing workspace here — after every validation above and in
@@ -5068,7 +4935,6 @@ export class InstanceManager {
 		const record: ManagedInstance = {
 			id,
 			label,
-			nativeSession: null,
 			workspace,
 			agentDir: "",
 			lifecycle: "starting",
@@ -5112,19 +4978,17 @@ export class InstanceManager {
 				? {}
 				: { nativeRestoreWait: { onWaiting: claudeRestoreWait.onWaiting,
 					onConfigBackoff: claudeRestoreWait.onConfigBackoff, controller: new AbortController() } }),
-			savedReservation: savedSession !== undefined
-				? { sessionId: savedSession.sessionId, file: savedSession.file }
-				: undefined,
 			launchSettled: false,
 			profileReleased: false,
 			profileReleaseSettled: false,
 			registrationReleased: false,
 			registrationReleaseSettled: false,
-			ptyExited: false,
+			process: new InstanceProcess(this.#shutdownPlatform),
 			stopAdmissionClosed: false,
-			sigtermSent: false,
-			sigkillSent: false,
-			exitWaiters: [],
+			// Last, so the reservation and the row are posted with nothing in between.
+			conversation: isNativeCliBackend(backend)
+				? NO_PI_CONVERSATION
+				: this.#piConversations.enroll(id, savedSession),
 		};
 		this.#records.set(id, record);
 		this.#logSession(record, {
@@ -5158,27 +5022,6 @@ export class InstanceManager {
 	}
 
 	/**
-	 * Refuse a saved-session admission that a known-owned row already holds:
-	 * an active reservation (pending or live creation) with the same session id
-	 * or exact file, or a live row whose last-observed current native binding
-	 * is the same conversation. Exited and removed rows never block reopening.
-	 */
-	#assertSavedSessionAvailable(admission: SavedSessionAdmission): void {
-		for (const record of this.#records.values()) {
-			const live = Boolean(record.pty && !record.ptyExited);
-			if (!live && record.savedReservation === undefined) continue;
-			if (record.savedReservation !== undefined
-				&& (record.savedReservation.sessionId === admission.sessionId
-					|| record.savedReservation.file === admission.file)) {
-				throw new Error("session-host: the saved conversation is already open in this host");
-			}
-			if (live && record.knownNativeSessionId === admission.sessionId) {
-				throw new Error("session-host: the saved conversation is already open in this host");
-			}
-		}
-	}
-
-	/**
 	 * Known-owned bindings for saved-conversation admission and deletion
 	 * fencing: separately tagged current ID/file observations, exact admitted
 	 * reservations (including pending creations), and historical ID-only
@@ -5188,224 +5031,33 @@ export class InstanceManager {
 	 * reserves, or rebinds a Pi conversation, so it is not evidence about one.
 	 */
 	ownedLiveSessions(): readonly OwnedLiveSession[] {
-		return this.#ownedSessionCensus();
-	}
-
-	/**
-	 * Private, side-effect-free census behind {@linkcode ownedLiveSessions}: read
-	 * only from this manager's own records, never through a public or overridable
-	 * method, so the guarded saved primitives can consult it after a caller's final
-	 * authorization with no foreign code in between.
-	 */
-	#ownedSessionCensus(): OwnedLiveSession[] {
-		const sessions: OwnedLiveSession[] = [];
-		for (const record of this.#records.values()) {
-			// A known native CLI row owns no Pi conversation at all: it contributes
-			// neither a current binding nor an unknown-binding placeholder, so a
-			// provider child never blocks a Pi saved conversation. An unknown Pi row
-			// still contributes exactly what it did before.
-			if (isNativeCliRow(record)) continue;
-			const live = Boolean(record.pty && !record.ptyExited);
-			if (!live && record.savedReservation === undefined) continue;
-			if (record.savedReservation !== undefined) {
-				// Keep the initial exact admission as its own paired binding. It is
-				// never reused as the current native file after /new or /resume.
-				sessions.push({
-					kind: "reservation",
-					id: record.savedReservation.sessionId,
-					file: record.savedReservation.file,
-				});
-			}
-			if (live) {
-				// Emit a current binding even when no native metadata/path is
-				// available: deletion then refuses instead of treating absence as
-				// evidence that this child is unrelated.
-				sessions.push({
-					kind: "current",
-					...(record.nativeSession ? { id: record.nativeSession.sessionId } : {}),
-					...(record.currentNativeSessionFile === undefined ? {} : { file: record.currentNativeSessionFile }),
-				});
-				// Preserve the historical ID duplicate fence for launch admission,
-				// but never present that retained ID as deletion evidence.
-				if (record.knownNativeSessionId !== undefined
-					&& record.knownNativeSessionId !== record.nativeSession?.sessionId) {
-					sessions.push({ kind: "known-id", id: record.knownNativeSessionId });
-				}
-			}
-		}
-		return sessions;
-	}
-
-	/**
-	 * Deletion-safety census from this manager's own records: the private census
-	 * plus one explicit binding-less entry whenever a live child has no current
-	 * native tuple. This is the same rule as the service's
-	 * `savedDeletionOwnedSessions`, read privately instead of through the public
-	 * `list()`/`ownedLiveSessions()` callouts.
-	 */
-	#savedDeletionCensus(): OwnedLiveSession[] {
-		const sessions = this.#ownedSessionCensus();
-		for (const record of this.#records.values()) {
-			if (isNativeCliRow(record)) continue;
-			if (record.pty && !record.ptyExited && !record.nativeSession) {
-				sessions.push({});
-				break;
-			}
-		}
-		return sessions;
+		return this.#piConversations.ownedSessions();
 	}
 
 	/**
 	 * Guarded native saved-conversation Resume (the primitive a later remote
-	 * provider calls). The existing local admit/create path is unchanged.
-	 *
-	 * Fail-closed order, every step before the create invocation synchronous:
-	 * 1. pure pre-authorization gates — this manager's stop/dispose latches, a
-	 *    callable guard, and membership of the exact row in a branded catalog;
-	 * 2. the caller's final guard, exactly once (only `true` authorizes);
-	 * 3. with no await and no foreign callback from here to the handoff: the
-	 *    stop/dispose latches again, this manager's private census, and the actual
-	 *    native admission (catalog revision, sessions root/project, file type, inode,
-	 *    header id/cwd, existing workspace, known-owned duplicates);
-	 * 4. the protected invocation — the same private native create path `create`
-	 *    uses, with the branded admission and its recorded workspace, so its
-	 *    synchronous reservation and duplicate fence and the launch-time admission
-	 *    revalidation all still apply.
-	 *
-	 * Only step 1–3 can yield `refused`. Once step 4 is invoked the work is accepted
-	 * owner work: it is classified from this manager's own record like
-	 * `startSession` does and is never stopped, cancelled, retried, or reported as
-	 * refused because authorization was lost later.
+	 * provider calls); see {@linkcode SavedConversationMutations.resume}. The
+	 * existing local admit/create path is unchanged.
 	 */
-	async startSavedSession(
+	startSavedSession(
 		catalog: SavedSessionCatalog,
 		row: SavedSessionRow,
 		authorize: SavedMutationAuthorization,
 	): Promise<GuardedSavedResumeResult> {
-		if (this.#disposed || this.#stopping) return { status: "refused", reason: "unavailable" };
-		if (typeof authorize !== "function") return { status: "refused", reason: "not-authorized" };
-		if (!isSavedSessionCatalog(catalog) || !catalog.rows.includes(row)) {
-			return { status: "refused", reason: "unknown-row" };
-		}
-		if (!callerAuthorized(authorize)) return { status: "refused", reason: "not-authorized" };
-		// From the guard's return to the handoff: own facts and native checks only.
-		if (this.#disposed || this.#stopping) return { status: "refused", reason: "unavailable" };
-		let admitted: SavedSessionAdmissionResult;
-		try {
-			admitted = admitSavedSession(catalog, row, { ownedLiveSessions: this.#ownedSessionCensus() });
-		} catch {
-			return { status: "refused", reason: "unknown-row" };
-		}
-		if (admitted.status !== "admitted") return { status: "refused", reason: admitted.reason };
-		const admission = admitted.admission;
-		// The protected invocation. Its synchronous prefix posts the row and the
-		// reservation before anything can yield.
-		const launch = this.#createInstance({ workspace: admission.workspace, savedSession: admission });
-		let id: string;
-		try {
-			id = await launch;
-		} catch (error) {
-			return isOwnedDuplicateLaunchError(error) ? { status: "duplicate" } : { status: "failed" };
-		}
-		// A create that settled while this manager began stopping may own a child
-		// that is no longer observable as usable: claim no result.
-		if (this.#disposed || this.#stopping) return { status: "unknown" };
-		const record = this.#records.get(id);
-		if (record === undefined || record.lifecycle === "error" || record.lifecycle === "starting") {
-			return { status: "not-ready" };
-		}
-		return { status: "started", id };
+		return this.#savedMutations.resume(catalog, row, authorize);
 	}
 
 	/**
 	 * Guarded native saved-conversation Delete (the primitive a later remote
-	 * provider calls). The existing local deletion path is unchanged.
-	 *
-	 * Pure pre-authorization gates (stop/dispose latches, a callable guard, exact
-	 * row membership in a branded catalog) run first. The existing native
-	 * trash-first `deleteSavedSessionFile` then runs with this manager's OWN
-	 * validation, which it calls immediately before EACH mutation stage: the
-	 * caller's guard, then — synchronously, with no foreign callback — the
-	 * stop/dispose latches, this manager's private deletion census (current files,
-	 * exact reservations, historical ids, and an explicit unknown binding for a live
-	 * child without a tuple), and the actual native deletion validation (revision,
-	 * root/project, file type, inode, header). A missing workspace stays deletable
-	 * exactly as locally. A replacement or authorization loss observed after trash
-	 * therefore prevents the unlink fallback.
-	 *
-	 * The manager tracks whether the trash or unlink handoff was ever invoked:
-	 * `refused` only before either, `deleted` for native success whatever happens to
-	 * authorization afterwards, and `unconfirmed` once a handoff may have run.
+	 * provider calls); see {@linkcode SavedConversationMutations.delete}. The
+	 * existing local deletion path is unchanged.
 	 */
 	deleteSavedSession(
 		catalog: SavedSessionCatalog,
 		row: SavedSessionRow,
 		authorize: SavedMutationAuthorization,
 	): GuardedSavedDeletionResult {
-		if (this.#disposed || this.#stopping) return { status: "refused", reason: "unavailable" };
-		if (typeof authorize !== "function") return { status: "refused", reason: "not-authorized" };
-		if (!isSavedSessionCatalog(catalog) || !catalog.rows.includes(row)) {
-			return { status: "refused", reason: "unknown-row" };
-		}
-		// A minted row is frozen catalog data: reading its path runs no foreign code.
-		const file = row.file;
-		const adapters = savedDeletionAdaptersForTests;
-		const trashHandoff = adapters?.spawnSync ?? nodeSpawnSync;
-		const unlinkHandoff = adapters?.unlink ?? unlinkSync;
-		let trashInvoked = false;
-		let unlinkInvoked = false;
-		let stageRefusal: GuardedSavedDeletionRefusalReason | undefined;
-		const validate = (): string | undefined => {
-			stageRefusal = this.#guardedSavedDeletionRefusal(catalog, row, authorize);
-			return stageRefusal;
-		};
-		// Each wrapper records the handoff BEFORE invoking it: whatever the handoff
-		// then does (including reentering this manager), it may have run.
-		const trash = ((command: string, args: readonly string[], options: SpawnSyncOptionsWithStringEncoding) => {
-			trashInvoked = true;
-			return trashHandoff(command, args, options);
-		}) as unknown as typeof nodeSpawnSync;
-		const unlink = (path: string): void => {
-			unlinkInvoked = true;
-			unlinkHandoff(path);
-		};
-		let result: SavedSessionDeletionResult;
-		try {
-			result = deleteSavedSessionFile(file, { validate, spawnSync: trash, unlink });
-		} catch {
-			return trashInvoked || unlinkInvoked
-				? { status: "unconfirmed", trashInvoked, unlinkInvoked }
-				: { status: "refused", reason: "unavailable" };
-		}
-		if (result.ok === true) return { status: "deleted", method: result.method };
-		if (!trashInvoked && !unlinkInvoked) {
-			return { status: "refused", reason: stageRefusal ?? "unavailable" };
-		}
-		return {
-			status: "unconfirmed",
-			trashInvoked,
-			unlinkInvoked,
-			...(!unlinkInvoked && stageRefusal !== undefined ? { fallbackRefusal: stageRefusal } : {}),
-		};
-	}
-
-	/**
-	 * One guarded deletion stage check: the caller's guard, then only this
-	 * manager's own facts and the native validation, with nothing foreign after the
-	 * guard. Never throws.
-	 */
-	#guardedSavedDeletionRefusal(
-		catalog: SavedSessionCatalog,
-		row: SavedSessionRow,
-		authorize: SavedMutationAuthorization,
-	): GuardedSavedDeletionRefusalReason | undefined {
-		if (!callerAuthorized(authorize)) return "not-authorized";
-		if (this.#disposed || this.#stopping) return "unavailable";
-		try {
-			return validateSavedSessionDeletion(catalog, row, { ownedLiveSessions: this.#savedDeletionCensus() });
-		} catch {
-			return "unknown-live-binding";
-		}
+		return this.#savedMutations.delete(catalog, row, authorize);
 	}
 
 	/**
@@ -5421,8 +5073,8 @@ export class InstanceManager {
 		const expectedSessionEpoch = request?.expectedSessionEpoch;
 		const name = request?.name;
 		const observed = (): { observedSessionId: string | null; observedSessionEpoch: number | null } => ({
-			observedSessionId: record?.nativeSession?.sessionId ?? null,
-			observedSessionEpoch: record?.nativeSession?.epoch ?? null,
+			observedSessionId: record?.conversation.current?.sessionId ?? null,
+			observedSessionEpoch: record?.conversation.current?.epoch ?? null,
 		});
 		const result = (status: StatusRenameResult["status"], resultId: string = requestId): StatusRenameResult => ({
 			requestId: resultId,
@@ -5439,10 +5091,10 @@ export class InstanceManager {
 		if (!record || this.#disposed || !record.registration || record.registrationReleased) {
 			return result(record ? "disconnected" : "unavailable");
 		}
-		if (!record.nativeSession) return result("unavailable");
-		if (record.nativeSession.sessionId !== expectedSessionId || record.nativeSession.epoch !== expectedSessionEpoch) {
-			return result("stale-session");
-		}
+		const isExpected = (current: PiConversationTuple | null): boolean =>
+			current?.sessionId === expectedSessionId && current.epoch === expectedSessionEpoch;
+		if (!record.conversation.current) return result("unavailable");
+		if (!isExpected(record.conversation.current)) return result("stale-session");
 		const registration = record.registration;
 		if (typeof registration.rename !== "function") return result("unavailable");
 		let brokerResult: StatusRenameResult;
@@ -5454,9 +5106,7 @@ export class InstanceManager {
 		if (this.#records.get(id) !== record || record.registration !== registration || record.registrationReleased) {
 			return result("disconnected", brokerResult.requestId);
 		}
-		if (!record.nativeSession
-			|| record.nativeSession.sessionId !== expectedSessionId
-			|| record.nativeSession.epoch !== expectedSessionEpoch) {
+		if (!isExpected(record.conversation.current)) {
 			return result("stale-session", brokerResult.requestId);
 		}
 		const statuses: readonly StatusRenameResult["status"][] = [
@@ -5481,8 +5131,7 @@ export class InstanceManager {
 		if (!record) {
 			throw new Error("session-host: unknown instance id; input is routed to explicit ids only");
 		}
-		const pty = record.pty;
-		if (!pty || record.ptyExited || record.lifecycle !== "alive") {
+		if (record.process.phase() !== "live" || record.lifecycle !== "alive") {
 			throw new Error(`session-host: instance ${id} is not accepting input (lifecycle ${record.lifecycle})`);
 		}
 		// Local user input only. There is deliberately no origin parameter: a
@@ -5496,7 +5145,7 @@ export class InstanceManager {
 			// replies never reach here and change nothing.
 			record.lastInputController = undefined;
 		}
-		this.#writeChildInput(record, pty, data);
+		this.#writeChildInput(record, data);
 		// Only bytes that actually left for this child count: on ANY hosted row this
 		// makes the owner the current recipient of that row's host-side copy capture.
 		// A hosted Pi row whose seam is closed throws above and never reaches here.
@@ -5521,7 +5170,7 @@ export class InstanceManager {
 		for (const record of this.#records.values()) {
 			// A finished child keeps its frozen frame; only rows that can still
 			// run (or have not spawned yet) take the new geometry.
-			if (record.ptyExited) {
+			if (record.process.phase() === "exited") {
 				continue;
 			}
 			this.#applyGeometry(record, cols, rows);
@@ -5681,7 +5330,7 @@ export class InstanceManager {
 		if (!sameAnyViewerInputSource(scope.source, request.expectedSource)) {
 			return { status: "refused", reason: "stale-source" };
 		}
-		const modes = this.#readViewerInputModes(scope.record);
+		const modes = this.#readViewerInputModes(scope.record.managed);
 		if (modes === undefined) {
 			return { status: "refused", reason: "modes-unavailable" };
 		}
@@ -5696,23 +5345,23 @@ export class InstanceManager {
 			|| current.source.sourceToken !== request.expectedSource.sourceToken) {
 			return { status: "refused", reason: "stale-source" };
 		}
-		const pty = current.record.pty;
-		if (pty === undefined) {
+		const record = current.record.managed;
+		if (!ownsProcessHandle(record)) {
 			return { status: "refused", reason: "row-unavailable" };
 		}
 		if (isNativeViewerNativeCliInputSource(current.source)) {
 			// A hosted provider child takes its bytes RAW: there is no Pi registration,
 			// no per-registration encoder, no framed origin, and no child-side fence for
 			// it. The remaining fences are the owner's own: the current incarnation key,
-			// live ownership of this exact handle, and a non-stopping row.
-			return this.#writeNativeCliViewerInput(current.viewer, current.record, pty, current.source, request.data);
+			// live ownership of this row's child, and a non-stopping row.
+			return this.#writeNativeCliViewerInput(current.viewer, record, current.source, request.data);
 		}
 		// A hosted Pi row's bytes go out RAW too — the same mechanism a hosted
 		// provider row uses. There is no encoder, no framed origin, and no child-side
 		// fence: every remaining fence is host-side and is re-checked immediately
 		// before the write, exactly as the provider path does it.
 		return this.#writePiViewerInput(
-			current.viewer, current.record, pty, current.source, request.data,
+			current.viewer, record, current.source, request.data,
 		);
 	}
 
@@ -5740,9 +5389,12 @@ export class InstanceManager {
 	 * exact registration this row holds. Every unresolvable case is a truthful
 	 * refusal reason; nothing here mutates a row, a viewer, a surface, or a queue.
 	 */
-	#viewerInputScope(viewerId: string): ViewerInputScopeResult<ManagedInstance> {
+	#viewerInputScope(viewerId: string): ViewerInputScopeResult<ManagedViewerRow> {
 		return this.#viewerOwner.resolveInput(viewerId, {
-			getRow: (sessionId) => this.#records.get(sessionId),
+			getRow: (sessionId) => {
+				const record = this.#records.get(sessionId);
+				return record === undefined ? undefined : viewerRow(record);
+			},
 			isDisposed: () => this.#disposed,
 			isStopping: () => this.#stopping,
 		});
@@ -5761,7 +5413,7 @@ export class InstanceManager {
 		viewer: ManagedViewer,
 		record: ManagedInstance,
 	): NativeViewerNativeCliScopeFacts | undefined {
-		return this.#viewerOwner.nativeCliScopeFacts(viewer, record);
+		return this.#viewerOwner.nativeCliScopeFacts(viewer, viewerRow(record));
 	}
 
 	/**
@@ -5771,7 +5423,7 @@ export class InstanceManager {
 	 * The token is re-proved under the CURRENT incarnation key immediately before the
 	 * write, so a source minted for an earlier child — or carrying a backend the row
 	 * never recorded — verifies to false even when every public fact still matches.
-	 * Ownership is then re-proved against the live record and this exact handle.
+	 * Ownership is then re-proved against the live record and its own process.
 	 * Bytes go to the PTY exactly as the caller's translator produced them: no Pi
 	 * framing, no encoder, and no child-side fence exists for this child. A throw
 	 * after the write was invoked is `unknown`, never a retry.
@@ -5779,7 +5431,6 @@ export class InstanceManager {
 	#writeNativeCliViewerInput(
 		viewer: ManagedViewer,
 		record: ManagedInstance,
-		pty: InstancePty,
 		source: NativeViewerNativeCliInputSource,
 		data: string | Buffer,
 	): NativeViewerInputResult {
@@ -5789,7 +5440,7 @@ export class InstanceManager {
 			|| !verifyNativeViewerNativeCliScopeToken(incarnation, source.sourceToken, facts)) {
 			return { status: "refused", reason: "stale-source" };
 		}
-		if (!this.#nativeCliInputAdmissible(record, pty)) {
+		if (!this.#nativeCliInputAdmissible(record)) {
 			return { status: "refused", reason: "row-unavailable" };
 		}
 		// Every refusal is behind us and this nonempty user input is about to be handed
@@ -5799,7 +5450,7 @@ export class InstanceManager {
 		// established again only once a write actually returns.
 		record.lastInputController = undefined;
 		try {
-			pty.write(data);
+			record.process.write(data);
 		} catch {
 			// The seam was open when it was last checked and the write was invoked, so
 			// whether the child received the bytes is genuinely unknown, and no surface
@@ -5830,7 +5481,6 @@ export class InstanceManager {
 	#writePiViewerInput(
 		viewer: ManagedViewer,
 		record: ManagedInstance,
-		pty: InstancePty,
 		source: NativeViewerInputSource | NativeViewerStartupInputSource,
 		data: string | Buffer,
 	): NativeViewerInputResult {
@@ -5843,7 +5493,7 @@ export class InstanceManager {
 			// The startup phase is a host-side fact, never a tuple: the row must STILL
 			// be before its first accepted status with no observed tuple at this exact
 			// instant; a once-known or lost tuple never qualifies.
-			if (!record.startupInputOpen || record.nativeSession !== null) {
+			if (!record.startupInputOpen || record.conversation.current !== null) {
 				return { status: "refused", reason: "stale-source" };
 			}
 			const facts = this.#viewerStartupScopeFacts(viewer, record, registration);
@@ -5860,14 +5510,14 @@ export class InstanceManager {
 			}
 			scope = "conversation";
 		}
-		if (!this.#hostInputAdmissible(record, pty)) {
+		if (!this.#hostInputAdmissible(record)) {
 			return { status: "refused", reason: "row-unavailable" };
 		}
 		// Every refusal is behind us and this nonempty user input is about to be handed
 		// to the child, so the previous controller stops being the copy recipient NOW.
 		record.lastInputController = undefined;
 		try {
-			pty.write(data);
+			record.process.write(data);
 		} catch {
 			// The seam was open when it was last checked and the write was invoked, so
 			// whether the child received the bytes is genuinely unknown, and no surface
@@ -5883,15 +5533,15 @@ export class InstanceManager {
 	/**
 	 * Ownership admission evaluated immediately before one raw native CLI write, and
 	 * re-evaluated on every native status submit and invalidation: still the current
-	 * record for its id, still holding this exact live PTY, not
-	 * exited, not inside a stop, still a positively recorded native CLI row, and with
-	 * this incarnation's private key still in hand. `false` means no byte leaves now and
+	 * record for its id, its own child still live, not inside a stop, still a
+	 * positively recorded native CLI row, and with this incarnation's private key
+	 * still in hand. `false` means no byte leaves now and
 	 * no observation is recorded; nothing is queued, retried, or retargeted.
 	 */
-	#nativeCliInputAdmissible(record: ManagedInstance, pty: InstancePty): boolean {
+	#nativeCliInputAdmissible(record: ManagedInstance): boolean {
 		return !this.#disposed && !this.#stopping
 			&& this.#records.get(record.id) === record
-			&& record.pty === pty && !record.ptyExited
+			&& record.process.phase() === "live"
 			&& !record.stopAdmissionClosed
 			&& record.lifecycle === "alive"
 			&& isNativeCliBackend(record.backend)
@@ -5901,16 +5551,16 @@ export class InstanceManager {
 	/**
 	 * The backend-neutral ownership admission evaluated immediately before one raw
 	 * write to ANY hosted child and on every host-side copy capture: still the current
-	 * record for its id, still holding this exact live PTY, not exited, not inside a
-	 * stop, alive, and still holding THIS row's own process-identity key — the hosted
-	 * provider incarnation's private secret, or this Pi row's own unreleased status
+	 * record for its id, its own child still live, not inside a stop, alive, and
+	 * still holding THIS row's own process-identity key — the hosted provider
+	 * incarnation's private secret, or this Pi row's own unreleased status
 	 * registration. `false` means no byte leaves now and no recipient is recorded;
 	 * nothing is queued, retried, or retargeted.
 	 */
-	#hostInputAdmissible(record: ManagedInstance, pty: InstancePty): boolean {
+	#hostInputAdmissible(record: ManagedInstance): boolean {
 		if (this.#disposed || this.#stopping
 			|| this.#records.get(record.id) !== record
-			|| record.pty !== pty || record.ptyExited
+			|| record.process.phase() !== "live"
 			|| record.stopAdmissionClosed
 			|| record.lifecycle !== "alive") {
 			return false;
@@ -5931,8 +5581,7 @@ export class InstanceManager {
 		if (data.length === 0) {
 			return;
 		}
-		const pty = record.pty;
-		if (pty === undefined || !this.#hostInputAdmissible(record, pty)) {
+		if (!this.#hostInputAdmissible(record)) {
 			return;
 		}
 		record.lastInputOrdinal += 1;
@@ -5955,8 +5604,7 @@ export class InstanceManager {
 		scope: HostCopyViewerController["scope"],
 		data: string | Buffer,
 	): void {
-		const pty = record.pty;
-		if (pty === undefined || !this.#hostInputAdmissible(record, pty)) {
+		if (!this.#hostInputAdmissible(record)) {
 			return;
 		}
 		if (!isPointerOrFocusReport(data)) record.userInputSeen = true;
@@ -5974,18 +5622,18 @@ export class InstanceManager {
 	 * This row's own CLOSED OSC 52 TEXT capture sink, attached to every hosted row's
 	 * surface — a hosted provider row's and a hosted Pi row's alike. The incarnation
 	 * whose private key a captured provider copy is bound to is captured here, once,
-	 * beside the exact PTY handle this surface parses; a Pi row's capture is bound to
+	 * for the one child this surface parses; a Pi row's capture is bound to
 	 * that row's own registration instead, which the submit path re-reads.
 	 */
-	#hostOsc52Sink(record: ManagedInstance, pty: InstancePty): (encoded: string) => void {
+	#hostOsc52Sink(record: ManagedInstance): (encoded: string) => void {
 		const incarnation = record.nativeCliIncarnation;
 		const nativeCli = isNativeCliBackend(record.backend);
 		return (encoded) => {
 			try {
 				if (nativeCli) {
-					this.#submitNativeCliCopy(record, pty, incarnation, encoded);
+					this.#submitNativeCliCopy(record, incarnation, encoded);
 				} else {
-					this.#submitPiCopy(record, pty, encoded);
+					this.#submitPiCopy(record, encoded);
 				}
 			} catch {
 				// Containment: a capture or routing failure never escapes into xterm's
@@ -5998,7 +5646,7 @@ export class InstanceManager {
 	 * Mint the capture/submit seam of ONE live hosted provider run for the host code
 	 * that already owns this manager (the dependent provider copy-path adapter).
 	 *
-	 * The returned object is bound to this exact record, this exact PTY handle, and
+	 * The returned object is bound to this exact record, its one child process, and
 	 * this exact process-incarnation key: every submit re-proves all three plus the
 	 * row's live ownership, so a replaced child, an exited or stopping row, a removed
 	 * row, or a disposed manager submits nothing. It cannot address any other row, it
@@ -6011,16 +5659,15 @@ export class InstanceManager {
 		if (record === undefined || !isNativeCliBackend(record.backend)) {
 			return undefined;
 		}
-		const pty = record.pty;
 		const incarnation = record.nativeCliIncarnation;
-		if (pty === undefined || incarnation === undefined) {
+		if (record.process.phase() !== "live" || incarnation === undefined) {
 			return undefined;
 		}
 		const backend = record.backend;
 		return Object.freeze({
 			rowId: record.id,
 			backend,
-			submit: (encoded: string): boolean => this.#submitNativeCliCopy(record, pty, incarnation, encoded),
+			submit: (encoded: string): boolean => this.#submitNativeCliCopy(record, incarnation, encoded),
 		});
 	}
 
@@ -6029,7 +5676,7 @@ export class InstanceManager {
 	 * for the host code that already owns this manager (the dependent provider status
 	 * observer adapter).
 	 *
-	 * The returned object is bound to this exact record, this exact PTY handle, and
+	 * The returned object is bound to this exact record, its one child process, and
 	 * this exact process-incarnation key: every call re-proves all three plus the
 	 * row's live ownership through the SAME provider-run ownership fence the row's
 	 * input and copy paths use, so a replaced child, an exited or erroring row, a
@@ -6045,9 +5692,8 @@ export class InstanceManager {
 		if (record === undefined || !isNativeCliBackend(record.backend)) {
 			return undefined;
 		}
-		const pty = record.pty;
 		const incarnation = record.nativeCliIncarnation;
-		if (pty === undefined || incarnation === undefined) {
+		if (record.process.phase() !== "live" || incarnation === undefined) {
 			return undefined;
 		}
 		const backend = record.backend;
@@ -6056,9 +5702,9 @@ export class InstanceManager {
 			rowId: record.id,
 			backend,
 			submit: (observation: NativeStatusObservation): NativeStatusSubmitResult =>
-				this.#submitNativeCliStatus(record, pty, incarnation, observerGeneration, observation),
+				this.#submitNativeCliStatus(record, incarnation, observerGeneration, observation),
 			invalidate: (): NativeStatusSubmitResult =>
-				this.#invalidateNativeCliStatus(record, pty, incarnation, observerGeneration),
+				this.#invalidateNativeCliStatus(record, incarnation, observerGeneration),
 		});
 	}
 
@@ -6086,13 +5732,12 @@ export class InstanceManager {
 	 */
 	#submitNativeCliStatus(
 		record: ManagedInstance,
-		pty: InstancePty,
 		incarnation: Buffer,
 		observerGeneration: number,
 		observation: NativeStatusObservation,
 	): NativeStatusSubmitResult {
 		if (record.nativeCliIncarnation !== incarnation
-			|| !this.#nativeCliInputAdmissible(record, pty)) {
+			|| !this.#nativeCliInputAdmissible(record)) {
 			return nativeStatusRejected("no-live-run");
 		}
 		// The observer-generation fence is separate from the run fence on purpose: the
@@ -6147,12 +5792,11 @@ export class InstanceManager {
 	 */
 	#invalidateNativeCliStatus(
 		record: ManagedInstance,
-		pty: InstancePty,
 		incarnation: Buffer,
 		observerGeneration: number,
 	): NativeStatusSubmitResult {
 		if (record.nativeCliIncarnation !== incarnation
-			|| !this.#nativeCliInputAdmissible(record, pty)) {
+			|| !this.#nativeCliInputAdmissible(record)) {
 			return nativeStatusRejected("no-live-run");
 		}
 		if (record.nativeStatusObserverGeneration !== observerGeneration) {
@@ -6187,7 +5831,7 @@ export class InstanceManager {
 		this.#logSession(record, { event: "session.attach", level: "warn", outcome: "disconnected", reason: "observer-lost" });
 		if (lostConversationId !== undefined) this.#logIdentityLoss(record, lostConversationId, "observer-lost");
 		this.#logStatus(record, "observer-lost");
-		record.nativeStatusRun?.reviewLane?.captureLifetime?.abort();
+		record.nativeStatusRun?.review?.captureLost();
 		// That generation was the MCP lane's only proof source (#682), and the Claude
 		// inbox slot's too.
 		this.#revokeNativeMcpLane(record.nativeStatusRun?.mcpLane);
@@ -6319,9 +5963,13 @@ export class InstanceManager {
 		// path before this arming (#1055) and is used here unchanged. Consumption
 		// is recorded on the prepared object, not on this run, because this method
 		// can still answer `no run` after the lane consumed the checkpoint.
-		const reviewCheckpointConsumed = this.#armNativeReviewLane(record, run, backend, preparedReview);
-		if (preparedReview !== undefined) {
-			preparedReview.consumed = reviewCheckpointConsumed;
+		if (this.#nativeReviews !== undefined && preparedReview !== undefined
+			&& !run.retired && record.nativeStatusRun === run) {
+			const review = this.#nativeReviews.openRun({
+				rowId: record.id, backend, workspace: record.workspace, scope: this.#nativeReviewScope(record, run),
+			});
+			run.review = review;
+			preparedReview.consumed = review.arm(preparedReview);
 		}
 		let created: NativeStatusObserver | Promise<NativeStatusObserver>;
 		try {
@@ -6338,7 +5986,7 @@ export class InstanceManager {
 				emitConversationTitle: (conversationId, title) =>
 					this.#emitNativeConversationTitle(record, run, conversationId, title),
 				emitRootToolActivity: (threadId, category) =>
-					this.#noteNativeReviewCodexToolActivity(record, run, threadId, category),
+					run.review?.noteCodexRootTool(threadId, category),
 				emitRootToolRequest: (conversationId, toolUseId, toolName) =>
 					this.#emitNativeRootToolRequest(record, run, conversationId, toolUseId, toolName),
 				emitRootTranscriptRebound: (conversationId) =>
@@ -6474,11 +6122,7 @@ export class InstanceManager {
 			// its conversation: neither the lane nor the observer may act on it.
 			return;
 		}
-		if (event.backend === "claude" && event.hook_event_name === "SessionEnd" && event.agent_id === undefined
-			&& event.reason !== "clear" && event.reason !== "resume" && event.session_id === record.nativeConversationId) {
-			// The observer itself decides a `clear`/`resume` end (it may be a stale one).
-			run.endedClaudeConversationId = event.session_id;
-		}
+		run.review?.noteClaudeSessionEnd(event, record.nativeConversationId);
 		const clearPhase = lane !== undefined && continuity === undefined && event.backend === "claude"
 			? this.#beforeNativeMcpClaudeHook(record, run, lane, event)
 			: undefined;
@@ -6522,7 +6166,7 @@ export class InstanceManager {
 		// never a permission decision, never an approval, and never a claim about what the
 		// provider is allowed to do — and a throwing coordinator can no more disturb the row
 		// than a throwing observer can.
-		this.#noteNativeReviewToolActivity(run, event);
+		run.review?.noteClaudeHook(event);
 		// #839: an unchanged provider ID can still name a replacement transcript.
 		// Ask the observer to re-prove that start, keeping ordinary same-file
 		// compaction deduplicated. Only its positive verdict below can rebind.
@@ -6760,11 +6404,10 @@ export class InstanceManager {
 			|| this.#records.get(record.id) !== record) {
 			return false;
 		}
-		const pty = run.capturePty;
-		if (run.capture === undefined || pty === undefined
+		if (run.capture === undefined
 			|| record.nativeCliIncarnation !== run.captureIncarnation
 			|| record.nativeStatusObserverGeneration !== run.captureGeneration
-			|| !this.#nativeCliInputAdmissible(record, pty)) {
+			|| !this.#nativeCliInputAdmissible(record)) {
 			return false;
 		}
 		if (conversationId === null) {
@@ -6815,7 +6458,7 @@ export class InstanceManager {
 		const held = record.nativeConversationLive === true;
 		record.nativeConversationConfirmed = true;
 		record.nativeConversationLive = true;
-		run.endedClaudeConversationId = undefined;
+		run.review?.conversationAccepted();
 		// The MCP lane binds once to this run's first accepted proof and is revoked by
 		// any different one (#682); it never follows a conversation change, except the
 		// exact successor of a proved Claude `/clear` or `/resume`, or (#839) an owned Codex
@@ -6894,11 +6537,10 @@ export class InstanceManager {
 			|| this.#records.get(record.id) !== record) {
 			return false;
 		}
-		const pty = run.capturePty;
-		if (run.capture === undefined || pty === undefined
+		if (run.capture === undefined
 			|| record.nativeCliIncarnation !== run.captureIncarnation
 			|| record.nativeStatusObserverGeneration !== run.captureGeneration
-			|| !this.#nativeCliInputAdmissible(record, pty)) {
+			|| !this.#nativeCliInputAdmissible(record)) {
 			return false;
 		}
 		// Attribution first: a title is only ever about the conversation this row has
@@ -7123,10 +6765,9 @@ export class InstanceManager {
 		const resource = record?.nativeCodexBackend;
 		const source = resource?.observationSource;
 		const facts = source?.tuiRootFacts;
-		const pty = run?.capturePty;
 		if (record === undefined || record.backend !== "codex" || run?.backend !== "codex"
 			|| observer === undefined || resource === undefined || source === undefined || facts === undefined
-			|| pty === undefined || !this.#nativeCliInputAdmissible(record, pty)) return undefined;
+			|| run.capture === undefined || !this.#nativeCliInputAdmissible(record)) return undefined;
 		try {
 			if (typeof observer.readOwnedCodexNameProof !== "function") return undefined;
 			const status = resource.lease.status();
@@ -7144,7 +6785,7 @@ export class InstanceManager {
 			if (proof === undefined || record.nativeConversationLive !== true || record.nativeConversationId !== threadId
 				|| record.nativeStatusRun !== run || run.observer !== observer || run.retired || !run.activated
 				|| run.capture === undefined || record.nativeCliIncarnation !== run.captureIncarnation
-				|| record.nativeStatusObserverGeneration !== run.captureGeneration || !this.#nativeCliInputAdmissible(record, pty)
+				|| record.nativeStatusObserverGeneration !== run.captureGeneration || !this.#nativeCliInputAdmissible(record)
 				|| record.nativeCodexBackend !== resource || !resource.ready || resource.retired || resource.settled) return undefined;
 			return { record, run, observer, resource, threadId, connectionId, selection, proof };
 		} catch {
@@ -7230,12 +6871,10 @@ export class InstanceManager {
 		for (const record of this.#records.values()) {
 			const backend = record.backend;
 			if (backend !== "claude" && backend !== "codex") continue;
-			if (record.lifecycle !== "alive" || record.pty === undefined || record.ptyExited) continue;
+			if (record.lifecycle !== "alive" || record.process.phase() !== "live") continue;
 			const run = record.nativeStatusRun;
-			const lane = run !== undefined && !run.retired && run.backend === backend ? run.reviewLane : undefined;
-			const prepared = lane !== undefined && !lane.retired && lane.registration !== undefined
-				&& (backend === "claude" ? lane.claudeEvidencePrepared === true : lane.codexEvidencePrepared === true);
-			const observed = prepared && lane.reviewRequestObserved === true;
+			const review = run !== undefined && !run.retired && run.backend === backend ? run.review : undefined;
+			const { prepared, observed } = review?.presentation() ?? { prepared: false, observed: false };
 			facts.push(Object.freeze({ backend, prepared, observed }));
 		}
 		return Object.freeze(facts);
@@ -7640,7 +7279,7 @@ export class InstanceManager {
 		// the native backends are excluded here.
 		if ((record.backend !== undefined && record.backend !== "pi")
 			|| registration === undefined || record.registrationReleased
-			|| record.pty === undefined || record.ptyExited || record.stopAdmissionClosed) {
+			|| record.process.phase() !== "live" || record.stopAdmissionClosed) {
 			return undefined;
 		}
 		const mint = registration.sessionPeerTarget;
@@ -7649,7 +7288,7 @@ export class InstanceManager {
 		}
 		const current = (): boolean => this.#records.get(record.id) === record
 			&& record.registration === registration && !record.registrationReleased
-			&& record.pty !== undefined && !record.ptyExited && !record.stopAdmissionClosed
+			&& record.process.phase() === "live" && !record.stopAdmissionClosed
 			&& !this.#stopping && !this.#disposed;
 		if (!current()) {
 			return undefined;
@@ -7737,7 +7376,7 @@ export class InstanceManager {
 		const run = record.nativeStatusRun;
 		const lane = run?.mcpLane;
 		if (run === undefined || lane === undefined || run.retired
-			|| record.pty === undefined || record.ptyExited || record.stopAdmissionClosed) {
+			|| record.process.phase() !== "live" || record.stopAdmissionClosed) {
 			return undefined;
 		}
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
@@ -7746,13 +7385,12 @@ export class InstanceManager {
 		}
 		const conversationId = scope.conversationId;
 		const onDelivered = (id: string, text: string, owns: () => boolean): void => {
-			const review = run.reviewLane;
-			if (review && !review.retired) review.handle.notePeerMessage?.(id, text, owns);
+			run.review?.notePeerMessage(id, text, owns);
 		};
 		const current = (): boolean => this.#records.get(record.id) === record
 			&& record.nativeStatusRun === run && !run.retired && lane.revoked !== true
 			&& this.#nativeMcpLaneCurrentScope(record, run, lane) === scope
-			&& record.pty !== undefined && !record.ptyExited && !record.stopAdmissionClosed
+			&& record.process.phase() === "live" && !record.stopAdmissionClosed
 			&& !this.#stopping && !this.#disposed;
 		if (record.backend === "claude") {
 			// #1020 review + live provider evidence: the observer's `pendingInput`
@@ -7978,7 +7616,7 @@ export class InstanceManager {
 		if (run === undefined || run.retired || record.nativeStatusRun !== run) {
 			return;
 		}
-		if (this.#records.get(record.id) !== record || record.pty === undefined || record.ptyExited) {
+		if (this.#records.get(record.id) !== record || record.process.phase() !== "live") {
 			return;
 		}
 		const capture = this.nativeStatusCapture(record.id);
@@ -7987,11 +7625,10 @@ export class InstanceManager {
 		}
 		run.capture = capture;
 		// Remembered alongside it, so every later use of this capture can re-prove that
-		// THIS generation of THIS handle is still what the row is running.
-		run.capturePty = record.pty;
+		// THIS generation of THIS incarnation is still what the row is running.
 		run.captureIncarnation = record.nativeCliIncarnation;
 		run.captureGeneration = record.nativeStatusObserverGeneration;
-		if (run.reviewLane?.codexEvidencePrepared) run.reviewLane.captureLifetime ??= new AbortController();
+		run.review?.captureActivated();
 		run.activated = true;
 		this.#publishNativeStatusSupport(run);
 		// The capture is bound to this exact live handle and incarnation, so this is the
@@ -8074,559 +7711,39 @@ export class InstanceManager {
 		this.#retireNativeStatusRun(run);
 	}
 
-	/* --------------------------------------------------------------------- *
-	 * The OPTIONAL automatic review lane of one observed run (#736)          *
-	 *                                                                        *
-	 * Inert for a manager built without `nativeReviewLane`, and inert for     *
-	 * every backend this slice does not arm a review hook for. Where it IS    *
-	 * active it adds exactly three things to one run: one broker review-family*
-	 * registration issued before the child exists, one extra review-only      *
-	 * plugin directory and one extra child-environment marker on THAT launch, *
-	 * and one forwarded root tool-activity note from the run's own observer   *
-	 * lane. It adds no listener, socket, token store, queue, retry, review    *
-	 * policy, persistence, or provider control — and it can never retire the  *
-	 * run's status source or fail the launch.                                 *
-	 * --------------------------------------------------------------------- */
-
 	/**
-	 * Arm this run's automatic review lane BEFORE its provider child exists, in the
-	 * same pre-spawn stretch as its status source. The return value reports only
-	 * whether this arming took responsibility for the launch's prepared review
-	 * checkpoint (see {@linkcode PreparedNativeReviewCheckpoint.consumed});
-	 * what the launch
-	 * request carries is read back from `run.reviewLane`, so a lane that failed
-	 * halfway simply is not there.
-	 *
-	 * The order is deliberate and is the whole safety story:
-	 *
-	 * 1. Only a backend this host arms review hooks for reaches the factory at all:
-	 *    Claude Code and Codex both do, and any other backend is not consulted, not
-	 *    registered, and not changed.
-	 * 2. The lane's own directory is created first, exclusively and private as a best
-	 *    effort; anything already standing at that path (a symlink included) is never
-	 *    adopted. Permissions are never a reason to refuse.
-	 * 3. Only then is the host's factory consulted. `undefined` (the host's own
-	 *    per-backend opt-in is off) or a throw means no lane, and the directory this
-	 *    call made is removed again.
-	 * 4. Only then does the broker registration happen, so no review source can exist
-	 *    for a row with no coordinator, and no coordinator can exist for a row with no
-	 *    directory to work in.
-	 *
-	 * Every step that can fail is individually contained, and its failure means one
-	 * thing only: this row has no automatic review.
+	 * What this run's automatic review lane (#736) may ask about it. Every answer is read
+	 * from the row, run, and MCP lane at call time; the lane decides what it proves.
 	 */
-	#armNativeReviewLane(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		backend: NativeCliBackend,
-		preparedReview?: PreparedNativeReviewCheckpoint,
-	): boolean {
-		const owner = this.#nativeReviewLane;
-		if (owner === undefined || run.retired || record.nativeStatusRun !== run
-			|| run.reviewLane !== undefined || run.registration === undefined) {
-			return false;
-		}
-		// Claude and Codex both arm here. Whether a Codex launch can actually carry the
-		// hooks (only on the host-owned app-server backend, and only without an operator
-		// hook override) is decided by the launch provider, which answers `unavailable`
-		// otherwise — and that outcome retires this review lane alone, never the row's
-		// status run.
-		if (backend !== "claude" && backend !== "codex") {
-			return false;
-		}
-		const registrar = this.#nativeHookRegistrar;
-		const register = registrar?.registerNativeReviewSource;
-		if (registrar === undefined || typeof register !== "function") {
-			return false;
-		}
-		// The checkpoint directory is prepared ASYNCHRONOUSLY by the launch path
-		// before this arming (#1055), so the Windows protected-directory creator never
-		// blocks this host's event loop. The launch path gates that preparation on the
-		// same three preconditions checked above, so reaching this point without a
-		// prepared checkpoint means the preparation was attempted and failed — which
-		// is answered exactly the way a failed synchronous creation always was: no
-		// lane, and this launch unchanged.
-		const checkpoint = preparedReview?.checkpoint;
-		if (checkpoint === undefined) {
-			return false;
-		}
-		let handle: NativeReviewCoordinatorHandle | undefined;
-		const workspace = record.workspace;
-		// The chain starts at the canonical agent directory.
-		const agentDir = checkpoint.chain[0]?.path;
-		try {
-			handle = owner.create({
-				rowId: record.id,
-				backend,
-				workspace,
-				checkpointAgentDir: checkpoint.path,
-				backgroundCensus: async (request) => {
-					const observer = run.observer;
-					const owned = (): boolean => !run.retired && record.nativeStatusRun === run
-						&& run.observer === observer && this.#records.get(record.id) === record;
-					if (!owned()) return { tasks: null, shells: null };
-					try {
-						const reading = await observer?.readReviewBackground?.(request);
-						return owned() ? reading : { tasks: null, shells: null };
-					} catch {
-						return { tasks: null, shells: null };
-					}
-				},
-				managedTaskCensus: (sessionId: string): Promise<number | null> =>
-					this.#nativeReviewManagedTaskCensus(record, run, sessionId),
-				managedTaskRevision: (sessionId: string): string =>
-					this.#nativeReviewManagedTaskRevision(run, sessionId),
-				pendingTaskResults: sessionId => this.#reviewContinuations(run, sessionId)?.tasks ?? [],
-				landingConflicts: sessionId => {
-					const scope = run.mcpLane?.scope;
-					return scope?.runScope && this.#reviewContinuations(run, sessionId)
-						? this.#nativeMcpLaneActivity?.landingConflicts?.(scope.runScope) ?? [] : [];
-				},
-				confirmQueuedReviewPrompt: async (sessionId, previous, next, prompt) => {
-					const observer = run.observer;
-					const current = () => backend === "claude" && run.observer === observer
-						&& this.#nativeReviewConversationVerified(record, run, workspace, sessionId);
-					return current() && await observer?.confirmQueuedReviewPrompt?.(sessionId, previous, next, prompt) === true && current();
-				},
-				...(agentDir === undefined ? {} : { recovery: {
-					agentDir,
-					verified: (sessionId: string): boolean =>
-						this.#nativeReviewConversationVerified(record, run, workspace, sessionId),
-				} }),
-			});
-		} catch {
-			handle = undefined;
-		}
-		if (handle === null || typeof handle !== "object") {
-			// No lane (the host's opt-in is off): there is nothing to dispose, so the
-			// directory this call created simply goes back with it.
-			removeNativeReviewDirectory(checkpoint);
-			return true;
-		}
-		const lane: OwnedNativeReviewLane = {
-			handle,
-			checkpoint,
-			retired: false,
+	#nativeReviewScope(record: ManagedInstance, run: OwnedNativeStatusRun): NativeReviewRunScope {
+		return {
+			current: () => {
+				if (run.retired || record.nativeStatusRun !== run || this.#records.get(record.id) !== record) return undefined;
+				return Object.freeze({
+					backend: record.backend,
+					workspace: record.workspace,
+					observer: run.observer,
+					hostDisposed: this.#disposed,
+					admissionOpen: !record.stopAdmissionClosed && !this.#stopping && !this.#disposed,
+					inputAdmissible: this.#nativeCliInputAdmissible(record),
+					captureCurrent: run.activated && run.captureGeneration === record.nativeStatusObserverGeneration
+						&& run.captureIncarnation === record.nativeCliIncarnation,
+					provedConversationId: record.nativeConversationLive === true && this.hasProvedNativeConversation(record.id)
+						? record.nativeConversationId : undefined,
+					codexBackendGeneration: record.nativeCodexBackendGeneration,
+				});
+			},
+			managedConversation: () => {
+				const lane = run.mcpLane;
+				const scope = lane?.scope;
+				return scope === undefined ? undefined : Object.freeze({
+					conversationId: scope.conversationId, providerId: lane?.claudeContinuity?.providerId, runScope: scope.runScope,
+				});
+			},
+			codexBackend: () => record.nativeCodexBackend,
+			codexWorkspaceProved: (resource, threadId, connectionId, selection) =>
+				this.#codexRecoveredWorkspaceProved(run, resource, threadId, connectionId, selection, false),
 		};
-		if (backend === "codex") {
-			// The feature root is the checkpoint chain's third level, recorded by this same
-			// arming. The stable hook directory is created private as a best effort and
-			// used as it is when it exists — and, like the checkpoint itself, it was
-			// prepared ASYNCHRONOUSLY by the launch path before this arming (#1055).
-			// Without a usable directory at all the Codex lane has nowhere to keep the
-			// shim its trusted hook names: no lane.
-			const hookDirectory = preparedReview?.codexHookDirectory;
-			if (hookDirectory === undefined) {
-				this.#retireNativeReviewLane(lane);
-				return true;
-			}
-			lane.codexHookDirectory = hookDirectory.path;
-		}
-		// Reading a method off a returned object is NOT a safe operation. A factory may
-		// hand back a class instance or a proxy whose method getter throws, and this
-		// object is as foreign as anything else the host injects. So the shape check is
-		// contained, and an object this manager cannot drive is retired through the same
-		// tracked path as any other unusable lane — one disposal, its checkpoint removed
-		// only after that disposal settles — instead of throwing into the launch and
-		// leaving a freshly created checkpoint directory unmanaged behind.
-		let usable = false;
-		try {
-			usable = typeof handle.onReviewRequest === "function"
-				&& typeof handle.noteToolActivity === "function"
-				&& typeof handle.dispose === "function";
-		} catch {
-			// An injected method getter can fail before this lane is ever armed.
-		}
-		if (!usable) {
-			this.#retireNativeReviewLane(lane);
-			return true;
-		}
-		run.reviewLane = lane;
-		let codexSelectionObserved = false;
-		let registration: NativeReviewRegistration;
-		try {
-			registration = register.call(registrar, record.id, backend, {
-				// The broker's authenticated callback, forwarded DIRECTLY: no promise,
-				// queue, or retry stands between one held provider turn and this run's own
-				// coordinator. A run that retired mid-await can only be answered by the
-				// broker's own abort signal, which this manager never owns.
-				onReviewRequest: (request: NativeReviewRequest, signal: AbortSignal): Promise<NativeReviewVerdict> => {
-					if (lane.retired || run.retired || record.nativeStatusRun !== run
-						|| run.reviewLane !== lane || this.#records.get(record.id) !== record) {
-						return Promise.reject(new Error("session-host: this run's native review lane is retired"));
-					}
-					// #1219: this exact live lane has now received an authenticated review
-					// request of its own. Presentation-only; nothing here reads it.
-					lane.reviewRequestObserved = true;
-					let captureScope: NativeReviewCaptureScope | undefined;
-					let conflictsWithLiveTurn: ((protectedTurn?: string, pending?: boolean) => boolean) | undefined;
-					const ownsCapture = () => run.activated === true && run.captureGeneration === record.nativeStatusObserverGeneration
-						&& run.captureIncarnation === record.nativeCliIncarnation && run.capturePty === record.pty;
-					if (lane.claudeEvidencePrepared) captureScope = ownsCapture() ? true : "unproved";
-					if (lane.codexEvidencePrepared) {
-						captureScope = "unproved";
-						const resource = record.nativeCodexBackend;
-						const readSelection = () => {
-							const selection = resource !== undefined && record.nativeCodexBackend === resource
-								? nativeCodexRootSelection(resource) : undefined;
-							if (selection !== undefined) codexSelectionObserved = true;
-							return selection;
-						};
-						const receivedSelection = readSelection();
-						const conflictsWithSelection = (current: ReturnType<typeof readSelection>): boolean => current === undefined
-							? codexSelectionObserved
-							: current.threadId !== request.sessionId
-								|| (receivedSelection !== undefined && current.selection !== receivedSelection.selection);
-						// Authentication owns the row, not its current conversation. Even a
-						// candidate selects the route; it does not grant exact turn scope.
-						if (conflictsWithSelection(receivedSelection)) return Promise.resolve({ action: "allow" });
-						if (resource !== undefined) try {
-							const ownsResource = () => !lane.retired && !run.retired && run.reviewLane === lane
-								&& record.nativeStatusRun === run && this.#records.get(record.id) === record
-								&& !this.#stopping && !this.#disposed && record.backend === "codex" && run.backend === "codex"
-								&& !record.stopAdmissionClosed && record.nativeCodexBackend === resource && ownsCapture()
-								&& run.capturePty !== undefined && this.#nativeCliInputAdmissible(record, run.capturePty)
-								&& nativeMcpOwnedBackendLive(resource);
-							if (ownsResource()) {
-								conflictsWithLiveTurn = (protectedTurn, pending) => {
-									try {
-										if (!ownsResource()) return protectedTurn !== undefined;
-										const root = resource.observationSource?.tuiRootFacts?.current();
-										const other = root?.rootTurnId;
-										if (root?.phase === "bound" && root.rootThreadId === request.sessionId
-											&& other !== undefined && other !== request.turnId
-											&& resource.reviewTurnSignal?.(request.sessionId, other)?.aborted === false) return true;
-										const facts = resource.reviewCallbackFacts?.();
-										const activity = facts?.threadId === request.sessionId ? facts.activity : undefined;
-										// A root turn/started can precede correlation. Busy activity
-										// vetoes another turn, or lets the matching prompt arm
-										// provisionally; only the strict signal grants exact scope.
-										if (activity?.state === "busy") return activity.turnId !== request.turnId;
-										if (protectedTurn !== undefined) return pending === true || activity?.state !== "idle"
-											|| activity.lastTurnId !== protectedTurn;
-										// A delayed first prompt can have no local replay record at all.
-										return request.event === "UserPromptSubmit" && activity?.state === "idle"
-											&& activity.lastTurnId === request.turnId;
-									} catch {
-										return protectedTurn !== undefined;
-									}
-								};
-								const turn = request.turnId === undefined ? undefined : resource.reviewTurnSignal?.(request.sessionId, request.turnId);
-								const captureLifetime = lane.captureLifetime?.signal;
-								if (turn && !turn.aborted && captureLifetime && !captureLifetime.aborted) {
-									const fence = AbortSignal.any([turn, captureLifetime, resource.controller.signal]);
-									captureScope = { signal: fence, isLive: () => !fence.aborted && ownsResource() };
-								} else if (request.event === "UserPromptSubmit") {
-									// The prompt can be held before turn/start's reply. The
-									// thread permits arming, but grants no turn proof or latch.
-									const root = resource.observationSource?.tuiRootFacts?.current();
-									if ((root?.phase === "candidate" && root.candidateThreadId === request.sessionId)
-										|| (root?.phase === "bound" && root.rootThreadId === request.sessionId
-											&& root.rootTurnId !== request.turnId)) captureScope = "provisional";
-								}
-							}
-						} catch {
-							// Can't prove capture scope; never fall through to context-only.
-						}
-						// Recheck selection at the coordinator's existing queue/settlement
-						// fences. Losing proof after observing it is not a legacy route;
-						// a source that never names a selection keeps its unproved path.
-						const conflictsWithTurn = conflictsWithLiveTurn;
-						if (receivedSelection !== undefined || conflictsWithTurn !== undefined) {
-							conflictsWithLiveTurn = (turn, pending) => conflictsWithSelection(readSelection())
-								|| conflictsWithTurn?.(turn, pending) === true;
-						}
-					}
-					if (!signal.aborted) this.#reviewContinuations(run, request.sessionId)?.observe(request);
-					return handle.onReviewRequest(request, signal, captureScope, conflictsWithLiveTurn);
-				},
-				...(backend === "claude" ? {
-					onToolObservation: (observation: NativeReviewToolObservation): void => {
-						if (lane.retired || run.retired || record.nativeStatusRun !== run
-							|| run.reviewLane !== lane || this.#records.get(record.id) !== record
-							|| record.backend !== backend || run.backend !== backend) {
-							return;
-						}
-						try {
-							// Record synchronously before the broker acknowledges receipt. A legacy
-							// handle without this optional sink still answers review requests.
-							// #961: a managed MCP payload survives only for this host's own
-							// exact server name; anything else is identity and outcome only.
-							return handle.noteToolObservation?.(
-								restrictClaudeReviewManagedEvidence(observation, this.#nativeMcpLane?.serverName),
-							);
-						} catch {
-							// Best-effort evidence cannot affect activity, the row, or a verdict.
-						}
-					},
-				} : {}),
-			});
-		} catch {
-			// `run.reviewLane` was already set above, so this path clears it: a launch
-			// that reads the slot after a failed registration would otherwise carry a
-			// lane with no broker registration behind it.
-			run.reviewLane = undefined;
-			this.#retireNativeReviewLane(lane);
-			return true;
-		}
-		// The registration is a foreign object, so EVERY fact read from it — including
-		// reading them at all — happens inside this contained block. A null registration,
-		// a null or missing bootstrap, or a bootstrap of the right row and backend with a
-		// malformed token, socket, generation, or version all answer the same way: release
-		// what the broker handed us, dispose the handle this run created, and launch with
-		// no review lane. Nothing here may throw into the launch.
-		let trusted: NativeReviewBootstrap | undefined;
-		try {
-			const release = (registration as { release?: unknown } | null | undefined)?.release;
-			const candidate = parseNativeReviewBootstrap(
-				(registration as { bootstrap?: unknown } | null | undefined)?.bootstrap,
-			);
-			if (typeof release === "function" && candidate !== undefined
-				&& candidate.backend === backend && candidate.instanceId === record.id) {
-				trusted = candidate;
-			}
-		} catch {
-			trusted = undefined;
-		}
-		if (trusted === undefined) {
-			// A half-built, foreign, cross-backend, or malformed registration can never
-			// route here, so it is released rather than trusted, and this launch gets no
-			// review option.
-			try {
-				(registration as { release?: () => void } | null | undefined)?.release?.();
-			} catch {
-				// The broker owns its own refusal to release.
-			}
-			this.#retireNativeReviewLane(lane);
-			return true;
-		}
-		lane.registration = registration;
-		lane.bootstrap = trusted;
-		return true;
-	}
-
-/**
- * Whether this launch would arm a review lane at all: the same three
- * preconditions {@link #armNativeReviewLane} checks before it touches the
- * filesystem (a lane owner, a registrar that supports the review family, and a
- * backend this host arms review hooks for). The launch path prepares the lane's
- * checkpoint directory asynchronously only when this answers true, so a
- * manager or a backend that never arms a lane gains no new await on the
- * launch path.
- */
-#nativeReviewLaneWouldArm(backend: NativeCliBackend): boolean {
-	if (this.#nativeReviewLane === undefined) {
-		return false;
-	}
-	const registrar = this.#nativeHookRegistrar;
-	if (registrar === undefined || typeof registrar.registerNativeReviewSource !== "function") {
-		return false;
-	}
-	return backend === "claude" || backend === "codex";
-}
-
-	/**
-	 * Retire one review lane exactly once, synchronously, and never throw.
-	 *
-	 * The registration goes first (no later request can arrive), then the handle's own
-	 * disposal, then — only after that disposal settles — the private directory. The
-	 * disposal promise is tracked so manager disposal waits for it; retirement itself
-	 * never awaits, because it runs on stop, exit, removal, and disposal paths that must
-	 * not gain a new suspension point.
-	 */
-	#retireNativeReviewLane(lane: OwnedNativeReviewLane | undefined): void {
-		if (lane === undefined || lane.retired) {
-			return;
-		}
-		lane.retired = true;
-		lane.captureLifetime?.abort();
-		const registration = lane.registration;
-		lane.registration = undefined;
-		if (registration !== undefined) {
-			try {
-				registration.release();
-			} catch {
-				// The broker owns its own refusal to release; the token is gone either way.
-			}
-		}
-		let disposal: Promise<unknown>;
-		try {
-			disposal = Promise.resolve(lane.handle.dispose());
-		} catch {
-			disposal = Promise.resolve();
-		}
-		const tracked: Promise<void> = Promise.resolve(disposal).then(
-			() => undefined,
-			() => undefined,
-		).then(() => {
-			this.#nativeReviewLaneDisposals.delete(tracked);
-			// Only now — after the coordinator said it is done — may its private
-			// directory go, and only if it is still the directory this manager made.
-			removeNativeReviewDirectory(lane.checkpoint);
-		});
-		this.#nativeReviewLaneDisposals.add(tracked);
-	}
-
-	/**
-	 * Wait for every review-lane disposal this manager started and has not seen settle
-	 * (#736), including the private directory removal each one schedules. Retirement is
-	 * synchronous by design, so this is the one place that obligation is honored: an
-	 * idempotent loop, because a coordinator that disposes by retiring another row's
-	 * lane can add to the set while this waits.
-	 */
-	async #awaitNativeReviewLaneDisposals(): Promise<void> {
-		while (this.#nativeReviewLaneDisposals.size > 0) {
-			const outstanding = [...this.#nativeReviewLaneDisposals];
-			await Promise.allSettled(outstanding);
-			// A disposal whose own settle handler never ran (a coordinator that never
-			// answers) must not spin forever: drop what this round already awaited.
-			for (const settled of outstanding) this.#nativeReviewLaneDisposals.delete(settled);
-		}
-	}
-
-	/**
-	 * Record what this launch's provider made of the review bootstrap it was handed.
-	 *
-	 * `prepared` says the child was given this family's own hook instruction, and
-	 * nothing else changes here. Anything else — an explicit `unavailable`, or a
-	 * descriptor that says nothing about a lane this manager armed — drops ONLY this
-	 * run's review lane: its status source, its observer, its MCP lane, its inbox, and
-	 * its interactive launch all stay exactly as they are. This is the deliberate
-	 * opposite of {@linkcode InstanceManager.#applyNativeHookOutcome}, whose explicit
-	 * refusal retires the whole status run: a review lane is an added capability, and
-	 * losing it is never a reason to stop observing a row or to fail its launch.
-	 */
-	#applyNativeReviewOutcome(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun | undefined,
-		descriptor: unknown,
-	): void {
-		if (run === undefined || run.retired || run.reviewLane === undefined
-			|| record.nativeStatusRun !== run || this.#records.get(record.id) !== record) {
-			return;
-		}
-		const outcome = readNativeReviewLaunchOutcome(descriptor);
-		if (outcome !== undefined && outcome.review === "prepared") {
-			const lane = run.reviewLane;
-			try {
-				if (run.reviewRequested && record.backend === "codex" && run.backend === "codex"
-					&& outcome.backend === "codex" && outcome.route === "codex-owned-backend-config") {
-					lane.codexEvidencePrepared = true;
-				}
-				if (run.reviewRequested && record.backend === "claude" && run.backend === "claude"
-					&& outcome.backend === "claude" && outcome.route === "claude-plugin-dir") {
-					lane.claudeEvidencePrepared = true;
-				}
-			} catch {
-				// An unreadable private evidence receipt changes no existing launch outcome.
-			}
-			return;
-		}
-		// The staged files this fulfillment carried (if any) were adopted by the same
-		// decision that adopts every other artifact of this launch, so dropping the lane
-		// here never strands them: the provider launch owner still owns them.
-		const lane = run.reviewLane;
-		run.reviewLane = undefined;
-		this.#retireNativeReviewLane(lane);
-	}
-
-	/**
-	 * Note one ROOT tool item of an owned Codex run for its own review coordinator
-	 * (#736). The item reached here through the run's own owned status consumer, which
-	 * reports only a bound root thread's newly started item, once per item. #754: every
-	 * category is actual tool activity; whether it was a write is decided only from
-	 * positive observation findings or the workspace delta, never from the category.
-	 * #1414: an item start has no outcome, so none is claimed for it.
-	 * Fire-and-forget and contained, like the Claude half below.
-	 */
-	#noteNativeReviewCodexToolActivity(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		threadId: string,
-		category: string,
-	): void {
-		const lane = run.reviewLane;
-		if (lane === undefined || lane.retired || run.retired || record.nativeStatusRun !== run
-			|| this.#records.get(record.id) !== record || record.backend !== "codex") {
-			return;
-		}
-		if (typeof threadId !== "string" || threadId.length === 0
-			|| typeof category !== "string" || category.length === 0) {
-			return;
-		}
-		try {
-			lane.handle.noteToolActivity(threadId, { toolName: category });
-		} catch {
-			// Fire-and-forget: a coordinator that throws never disturbs this run.
-		}
-	}
-
-	/**
-	 * Note one ROOT tool activity of this run for its own review coordinator (#736).
-	 *
-	 * Only a root event of this exact run's backend qualifies: `agent_id === undefined`
-	 * is the provider's own root scope, and a child/subagent event is never root
-	 * activity. Only the two post-tool events count, and only with a usable
-	 * `tool_name` and `session_id`. #754: the note is activity only; the tool name is
-	 * never a read-only exemption or a write finding.
-	 *
-	 * Nothing is queued, retried, or replayed, and a throw is contained: this note can
-	 * never disturb the delivery, the row, or the observer that received the same event.
-	 */
-	#noteNativeReviewToolActivity(run: OwnedNativeStatusRun, event: NativeHookEvent): void {
-		const lane = run.reviewLane;
-		if (lane === undefined || lane.retired) {
-			return;
-		}
-		if (event.backend !== "claude" || event.agent_id !== undefined) {
-			return;
-		}
-		if (event.hook_event_name !== "PostToolUse" && event.hook_event_name !== "PostToolUseFailure") {
-			return;
-		}
-		const toolName = event.tool_name;
-		const sessionId = event.session_id;
-		if (typeof toolName !== "string" || toolName.length === 0
-			|| typeof sessionId !== "string" || sessionId.length === 0) {
-			return;
-		}
-		try {
-			lane.handle.noteToolActivity(sessionId, {
-				toolName, completion: event.hook_event_name === "PostToolUse" ? "succeeded" : "failed",
-			});
-		} catch {
-			// A review lane's own activity note is advisory and contained.
-		}
-	}
-
-	/**
-	 * The launch-request half of this run's review lane, or `undefined` (absence, which
-	 * is every existing launch). Read from the armed lane rather than passed along, so
-	 * a lane that failed between arming and this read cannot smuggle a stale bootstrap
-	 * into a request.
-	 */
-	#nativeReviewLaunchOption(
-		run: OwnedNativeStatusRun | undefined,
-		backend: NativeCliBackend,
-	): NativeCliNativeReviewLaunchOption | undefined {
-		if (run === undefined || run.retired || (backend !== "claude" && backend !== "codex")) {
-			return undefined;
-		}
-		// The lane's OWN parsed copy, never the registration's raw `bootstrap` again.
-		// That registration is a foreign object: the same property read a second time,
-		// outside the contained validation path, is free to throw, to answer null, or to
-		// answer something else entirely — and this runs on the launch path, where any of
-		// those would abort the row. The value handed to the provider is exactly the one
-		// this module parsed and proved, once, at arming.
-		const bootstrap = run.reviewLane?.bootstrap;
-		if (bootstrap === undefined || bootstrap.backend !== backend || bootstrap.instanceId !== run.rowId) {
-			return undefined;
-		}
-		if (backend === "codex") {
-			const codexHookDirectory = run.reviewLane?.codexHookDirectory;
-			return codexHookDirectory === undefined ? undefined : { bootstrap, codexHookDirectory };
-		}
-		return { bootstrap };
 	}
 
 	/* --------------------------------------------------------------------- *
@@ -9432,11 +8549,10 @@ export class InstanceManager {
 			|| record.nativeStatusRun !== run || this.#records.get(record.id) !== record) {
 			return false;
 		}
-		const pty = run.capturePty;
-		if (run.capture === undefined || pty === undefined
+		if (run.capture === undefined
 			|| record.nativeCliIncarnation !== run.captureIncarnation
 			|| record.nativeStatusObserverGeneration !== run.captureGeneration
-			|| !this.#nativeCliInputAdmissible(record, pty)) {
+			|| !this.#nativeCliInputAdmissible(record)) {
 			return false;
 		}
 		if (record.backend !== run.backend || record.workspace !== lane.workspace) {
@@ -9507,7 +8623,7 @@ export class InstanceManager {
 			|| (lane.everBound && lane.claudeContinuity === undefined && !reconnecting && !this.#nativeMcpCodexSuccessorPending(record, run, lane))
 			|| lane.revoked || run.mcpLane !== lane || run.retired || record.nativeStatusRun !== run
 			|| this.#disposed || this.#stopping || this.#records.get(record.id) !== record
-			|| record.stopAdmissionClosed || record.ptyExited
+			|| record.stopAdmissionClosed || record.process.phase() === "exited"
 			|| record.backend !== run.backend || record.workspace !== lane.workspace) {
 			return undefined;
 		}
@@ -9997,133 +9113,10 @@ export class InstanceManager {
 		return Number.isSafeInteger(combined) ? combined : null;
 	}
 
-	/**
-	 * #1217: whether this run currently holds live provider proof of `sessionId` in
-	 * the workspace its review lane was armed for (see `NativeReviewLaneOwner.create`).
-	 *
-	 * Both observers accept an identity only after matching the provider's own
-	 * workspace: Claude from its authenticated root `SessionStart`, Codex from its own
-	 * root read. An attached Claude job's first identity comes from its saved route
-	 * instead, so it also needs the daemon's confirmation. Codex keeps its accepted id
-	 * across a dropped connection, so its relay's current root and its observer's
-	 * current workspace proof must both still name it.
-	 */
-	#nativeReviewConversationVerified(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		workspace: string,
-		sessionId: string,
-	): boolean {
-		try {
-			const pty = run.capturePty;
-			if (run.retired || !run.activated || record.nativeStatusRun !== run || record.backend !== run.backend
-				|| run.reviewLane === undefined || run.reviewLane.retired
-				|| run.capture === undefined || pty === undefined
-				|| record.nativeCliIncarnation !== run.captureIncarnation
-				|| record.nativeStatusObserverGeneration !== run.captureGeneration
-				|| !this.#nativeCliInputAdmissible(record, pty)
-				|| record.workspace !== workspace) return false;
-			if (!isNativeConversationId(sessionId) || record.nativeConversationId !== sessionId
-				|| record.nativeConversationLive !== true || !this.hasProvedNativeConversation(record.id)) return false;
-			if (run.backend === "claude") return run.endedClaudeConversationId !== sessionId;
-			const resource = record.nativeCodexBackend;
-			if (resource === undefined || !nativeMcpOwnedBackendLive(resource)) return false;
-			const root = nativeCodexRootSelection(resource);
-			return root?.connectionId !== undefined && root.threadId === sessionId
-				&& this.#codexRecoveredWorkspaceProved(run, resource, sessionId, root.connectionId, root.selection, false);
-		} catch {
-			return false;
-		}
-	}
-
-	/**
-	 * #824: the review lane's FRESH managed task census for exactly this run's lane
-	 * scope bound to `sessionId` (see `NativeReviewLaneOwner.create`). Only the run's
-	 * CURRENT lane scope is consulted, and only when it serves that conversation
-	 * (Claude: its owner scope id or current provider id): a predecessor scope,
-	 * another conversation, and every other row hold no work of this conversation.
-	 * After the asynchronous census read, the same record, run, lane, scope, run
-	 * object, and conversation are re-proved; any change is unknown. Never rejects.
-	 */
-	async #nativeReviewManagedTaskCensus(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		sessionId: unknown,
-	): Promise<number | null> {
-		try {
-			const owned = (): boolean => !this.#disposed && !run.retired && record.nativeStatusRun === run
-				&& this.#records.get(record.id) === record;
-			if (typeof sessionId !== "string" || sessionId.length === 0 || !owned()) return null;
-			// No managed lane on this host, or none armed on this run: no Start/Add can
-			// have reached this run at all.
-			if (this.#nativeMcpLane === undefined) return 0;
-			const lane = run.mcpLane;
-			if (lane === undefined) return 0;
-			const scope = lane.scope;
-			const serves = (): boolean => scope !== undefined && (scope.conversationId === sessionId
-				|| (lane.claudeContinuity?.providerId !== undefined && lane.claudeContinuity.providerId === sessionId));
-			// A lane with no scope, or one bound to another conversation, holds no work
-			// of this conversation on this run.
-			if (scope === undefined || !serves()) return 0;
-			const runScope = scope.runScope;
-			// Bound but never proved a call: no hold, so no managed work.
-			if (runScope === undefined) return 0;
-			const activity = this.#nativeMcpLaneActivity;
-			if (activity === undefined) return null;
-			const contribution = await readNativeMcpLaneFreshContribution(activity, runScope);
-			if (!owned() || run.mcpLane !== lane || lane.scope !== scope || scope.runScope !== runScope || !serves()) {
-				return null;
-			}
-			if (contribution.status === "none") return 0;
-			return contribution.status === "known" ? contribution.count : null;
-		} catch {
-			return null;
-		}
-	}
-
-	/**
-	 * The version beside {@linkcode #nativeReviewManagedTaskCensus}. A run with no
-	 * lane, no proved call, or no work so far is always `"0"`, so binding a lane is
-	 * not a change; only managed work appearing on it is.
-	 */
-	#nativeReviewManagedTaskRevision(run: OwnedNativeStatusRun, sessionId: string): string {
-		const lane = run.mcpLane;
-		const runScope = lane?.scope?.runScope;
-		if (lane === undefined || runScope === undefined
-			|| (lane.scope?.conversationId !== sessionId && lane.claudeContinuity?.providerId !== sessionId)) return "0";
-		const starts = this.#nativeMcpLaneStarts.get(runScope);
-		const version = starts === undefined || starts.count === 0 ? "0" : `${starts.sequence}:${starts.count}`;
-		const outcomes = ManagedReviewContinuations.forRun(runScope)?.revision;
-		return outcomes ? `${version}:${outcomes}` : version;
-	}
-
-	#reviewContinuations(run: OwnedNativeStatusRun, sessionId: string): ManagedReviewContinuations | undefined {
-		const lane = run.mcpLane;
-		const scope = lane?.scope;
-		if (!scope?.runScope || scope.runScope.signal.aborted || (scope.conversationId !== sessionId
-			&& lane?.claudeContinuity?.providerId !== sessionId)) return undefined;
-		return ManagedReviewContinuations.forRun(scope.runScope);
-	}
-
-	/** Advance one lane run's version when its published managed work rose, or stopped being known. */
-	#noteNativeMcpLaneStarts(run: NativeMcpLaneRunScope): void {
-		const activity = this.#nativeMcpLaneActivity;
-		if (activity === undefined) return;
-		let starts = this.#nativeMcpLaneStarts.get(run);
-		if (starts === undefined) {
-			starts = { sequence: ++this.#nativeMcpLaneStartsSequence, count: 0, active: 0 };
-			this.#nativeMcpLaneStarts.set(run, starts);
-		}
-		const contribution = readNativeMcpLaneContribution(activity, run);
-		const active = contribution.status === "unknown" ? null : contribution.status === "known" ? contribution.count : 0;
-		if (active === null ? starts.active !== null : active > (starts.active ?? 0)) starts.count += 1;
-		starts.active = active;
-	}
-
 	/** #682: redraw the one row whose current lane run is `run`; nothing else changes. */
 	#nativeMcpLaneActivityChanged(run: NativeMcpLaneRunScope): void {
 		if (this.#disposed) return;
-		this.#noteNativeMcpLaneStarts(run);
+		this.#nativeReviews?.managedWorkChanged(run);
 		for (const record of this.#records.values()) {
 			if (record.nativeStatusRun?.mcpLane?.scope?.runScope === run) {
 				this.#logStatus(record, "status-update");
@@ -10167,11 +9160,8 @@ export class InstanceManager {
 				!signal.aborted && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope),
 		});
 		scope.runScope = runScope;
-		if (run.reviewLane && !run.reviewLane.retired) {
-			ManagedReviewContinuations.attach(runScope);
-			attachParentReview(runScope, run.reviewLane.handle.parentReview?.((sessionId) => !scope.ended
-				&& (scope.conversationId === sessionId || lane.claudeContinuity?.providerId === sessionId)));
-		}
+		run.review?.joinManagedRun(runScope, (sessionId) => !scope.ended
+			&& (scope.conversationId === sessionId || lane.claudeContinuity?.providerId === sessionId));
 		return runScope;
 	}
 
@@ -10586,11 +9576,10 @@ export class InstanceManager {
 			|| record.nativeStatusRun !== run || this.#records.get(record.id) !== record) {
 			return false;
 		}
-		const pty = run.capturePty;
-		if (run.capture === undefined || pty === undefined
+		if (run.capture === undefined
 			|| record.nativeCliIncarnation !== run.captureIncarnation
 			|| record.nativeStatusObserverGeneration !== run.captureGeneration
-			|| !this.#nativeCliInputAdmissible(record, pty)) {
+			|| !this.#nativeCliInputAdmissible(record)) {
 			return false;
 		}
 		return record.backend === "claude" && run.backend === "claude" && record.workspace === inbox.workspace;
@@ -10934,14 +9923,10 @@ export class InstanceManager {
 		this.#revokeNativeMcpLane(run.mcpLane);
 		// So does the Claude inbox slot's (#682): no binding outlives the run.
 		this.#revokeClaudeInbox(run.claudeInbox);
-		// So does the automatic review lane's (#736): its registration is released, its
-		// coordinator handle is disposed exactly once, and its private directory goes
-		// only after that disposal settles. Synchronous here — a stop, exit, removal, or
-		// disposal path never gains a suspension point from a lane — with the outstanding
-		// disposal tracked so manager disposal still waits for it.
-		const reviewLane = run.reviewLane;
-		run.reviewLane = undefined;
-		this.#retireNativeReviewLane(reviewLane);
+		// So does the automatic review lane's (#736). Synchronous here — a stop, exit,
+		// removal, or disposal path never gains a suspension point from a lane — while its
+		// owner tracks the coordinator's disposal, which manager disposal still waits for.
+		run.review?.retire();
 		const registration = run.registration;
 		run.registration = undefined;
 		run.bootstrap = undefined;
@@ -10989,124 +9974,13 @@ export class InstanceManager {
 	 * claim of its own.                                                      *
 	 * --------------------------------------------------------------------- */
 
-	/**
-	 * The review-only evidence sink of one owned backend launch, present only for a live
-	 * prepared review lane. Every note re-proves the exact lane, run, and retained backend.
-	 */
-	#codexRootToolEvidence(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun | undefined,
-		binding: OwnedCodexBackendBinding,
-	): NativeCodexRootToolEvidenceSink | undefined {
-		const { identity, generation } = binding;
-		const lane = run?.reviewLane;
-		const ownsLane = (): boolean => run !== undefined && lane !== undefined && !lane.retired
-			&& lane.codexEvidencePrepared === true && run.reviewLane === lane
-			&& !run.retired && record.nativeStatusRun === run
-			&& record.backend === "codex" && run.backend === "codex"
-			&& this.#records.get(record.id) === record && !record.stopAdmissionClosed
-			&& !this.#stopping && !this.#disposed;
-		const ownsLiveResource = (resource: OwnedNativeCodexBackendResource | undefined): boolean => ownsLane()
-			&& resource !== undefined && record.nativeCodexBackend === resource
-			&& resource.identity === identity && record.nativeCodexBackendGeneration === generation + 1
-			&& resource.ready && !resource.retired && !resource.settled
-			&& run?.activated === true && run.captureGeneration === record.nativeStatusObserverGeneration
-			&& run.captureIncarnation === record.nativeCliIncarnation && run.capturePty === record.pty
-			&& run.capturePty !== undefined && this.#nativeCliInputAdmissible(record, run.capturePty);
-		const forwardGap = (sessionId: string, turnId?: string): void => {
-			try {
-				const { resource } = binding;
-				if (!ownsLiveResource(resource) || lane === undefined || resource === undefined || ownedCodexBackendKnownEnded(resource)) return;
-				const note = lane.handle.noteToolObservationGap;
-				if (ownsLiveResource(resource)) note?.call(lane.handle, sessionId, turnId);
-			} catch {
-				// Private review context is advisory; it cannot affect the backend or row.
-			}
-		};
-		return lane !== undefined && ownsLane() ? {
-			managedServerName: this.#nativeMcpLane?.serverName,
-			noteAcceptedUserSteer: (sessionId, turnId) => {
-				const { resource } = binding;
-				if (ownsLiveResource(resource) && resource && !ownedCodexBackendKnownEnded(resource)) {
-					lane.handle.noteAcceptedUserSteer?.(sessionId, turnId);
-				}
-			},
-			noteToolObservation: (observation) => {
-				try {
-					const { resource } = binding;
-					if (!ownsLiveResource(resource) || resource === undefined || ownedCodexBackendKnownEnded(resource)) return;
-					const { sessionId, turnId } = observation;
-					try {
-						const note = lane.handle.noteToolObservation;
-						if (ownsLiveResource(resource)) note?.call(lane.handle, observation);
-					} catch {
-						// The phase may never have reached the coordinator. Forward only its
-						// scope, and re-check ownership in case the sink retired during delivery.
-						forwardGap(sessionId, turnId);
-					}
-				} catch {
-					// Private review context is advisory; it cannot affect the backend or row.
-				}
-			},
-			noteEvidenceGap: (gap) => {
-				try {
-					const { sessionId, turnId, reason } = gap;
-					if (sessionId === undefined) return; // Never guess a conversation.
-					switch (reason) {
-						case "provisional-overflow":
-						case "provisional-terminal":
-						case "provisional-superseded":
-							// Never charge a provisional loss to whichever turn is open.
-							if (turnId === undefined) return;
-							break;
-						case "turn-advanced":
-						case "history-full":
-						case "stream-unavailable":
-						case "stream-closed":
-						case "source-unproven":
-						case "source-unreadable":
-						case "frame-unproven":
-						case "envelope-unproven":
-						case "terminal-unproven":
-						case "item-shape":
-						case "pairing-mismatch":
-						case "unmatched-completion":
-						case "open-at-cutoff":
-						case "terminal-without-cutoff":
-						case "open-items-overflow":
-						case "projector-error":
-						case "sink-error":
-							break;
-						default:
-							// Do not charge foreign material, retired turns, exact replay, or
-							// work whose discard cannot be attributed to this binding.
-							return;
-					}
-					forwardGap(sessionId, turnId);
-				} catch {
-					// As with observations, even a throwing optional method is contained.
-				}
-			},
-		} : undefined;
-	}
-
 	/** Bind the review lane's and the callback sender's private readers to a ready backend. */
 	#onOwnedCodexBackendReady(
 		record: ManagedInstance,
 		resource: OwnedNativeCodexBackendResource,
 		ready: OwnedCodexBackendReady,
 	): void {
-		if (record.nativeStatusRun?.reviewLane?.codexEvidencePrepared) {
-			try {
-				const reader = ready.tuiRootCallbackFacts;
-				const read = reader?.reviewTurnSignal;
-				if (typeof read === "function") resource.reviewTurnSignal = read.bind(reader);
-				const readFacts = reader?.callbackFacts;
-				if (typeof readFacts === "function") resource.reviewCallbackFacts = readFacts.bind(reader);
-			} catch {
-				// Without the owned proof, only the historical workspace path is available.
-			}
-		}
+		record.nativeStatusRun?.review?.codexBackendReady(resource, ready);
 		this.#captureCodexCallbackFacts(record, resource, ready);
 	}
 
@@ -11424,7 +10298,7 @@ export class InstanceManager {
 		this.#providerLaunch.releaseSettled(record, record.nativeStatusRun);
 		if (this.#records.get(record.id) === record) {
 			if (this.#disposed && record.nativeCodexBackend === resource
-				&& (record.pty === undefined || record.ptyExited)) {
+				&& record.process.phase() !== "live") {
 				// Disposal deliberately preserved this row's registration and terminal surface
 				// while either of its two processes was unsettled. A TUI that already exited can
 				// never come back to finish that teardown, so this settlement — the last
@@ -11471,12 +10345,11 @@ export class InstanceManager {
 			// nothing to qualify, so it is offered nothing.
 			return;
 		}
-		if (run.capturePty === undefined
-			|| run.captureIncarnation === undefined
+		if (run.captureIncarnation === undefined
 			|| run.captureGeneration === undefined
 			|| run.captureGeneration !== record.nativeStatusObserverGeneration
 			|| run.captureIncarnation !== record.nativeCliIncarnation
-			|| !this.#nativeCliInputAdmissible(record, run.capturePty)) {
+			|| !this.#nativeCliInputAdmissible(record)) {
 			// The capture this run was activated against is no longer CURRENT, which is a
 			// weaker claim than "a capture object exists". An accepted invalidation retires
 			// this capture's observer generation and leaves the handle in place, and a
@@ -11532,7 +10405,6 @@ export class InstanceManager {
 	 */
 	#submitNativeCliCopy(
 		record: ManagedInstance,
-		pty: InstancePty,
 		incarnation: Buffer | undefined,
 		encoded: string,
 	): boolean {
@@ -11543,7 +10415,7 @@ export class InstanceManager {
 		if (!isNativeCliBackend(backend)
 			|| incarnation === undefined
 			|| record.nativeCliIncarnation !== incarnation
-			|| !this.#nativeCliInputAdmissible(record, pty)) {
+			|| !this.#nativeCliInputAdmissible(record)) {
 			return false;
 		}
 		// Frozen at acceptance: this snapshot is the whole recipient decision.
@@ -11584,20 +10456,19 @@ export class InstanceManager {
 	 */
 	#submitPiCopy(
 		record: ManagedInstance,
-		pty: InstancePty,
 		encoded: string,
 	): boolean {
 		if (!isNativeCliCopyEncoded(encoded)) {
 			return false;
 		}
-		if (!this.#hostInputAdmissible(record, pty)) {
+		if (!this.#hostInputAdmissible(record)) {
 			return false;
 		}
 		const registration = record.registration;
 		if (registration === undefined || record.registrationReleased) {
 			return false;
 		}
-		const native = record.nativeSession;
+		const native = record.conversation.current;
 		if (native === null) {
 			// No current native conversation means no attributable source session.
 			return false;
@@ -11663,7 +10534,7 @@ export class InstanceManager {
 		controller: HostCopyViewerController,
 		event: NativeCliClipboardEvent,
 	): boolean {
-		const recipient = this.#viewerOwner.nativeCliClipboardRecipient(controller, record, event);
+		const recipient = this.#viewerOwner.nativeCliClipboardRecipient(controller, viewerRow(record), event);
 		if (recipient === undefined) return false;
 		try {
 			recipient.sink(recipient.receipt);
@@ -11683,7 +10554,7 @@ export class InstanceManager {
 		record: ManagedInstance,
 		registration: InstanceStatusRegistration,
 	): NativeViewerScopeFacts | undefined {
-		return this.#viewerOwner.scopeFacts(viewer, record, registration);
+		return this.#viewerOwner.scopeFacts(viewer, viewerRow(record), registration);
 	}
 
 	/**
@@ -11697,7 +10568,7 @@ export class InstanceManager {
 		record: ManagedInstance,
 		registration: InstanceStatusRegistration,
 	): NativeViewerStartupScopeFacts | undefined {
-		return this.#viewerOwner.startupScopeFacts(viewer, record, registration);
+		return this.#viewerOwner.startupScopeFacts(viewer, viewerRow(record), registration);
 	}
 
 	/**
@@ -11732,10 +10603,9 @@ export class InstanceManager {
 		if (record.cols === cols && record.rows === rows) {
 			return false;
 		}
-		const pty = record.pty;
-		if (pty && !record.ptyExited) {
+		if (record.process.phase() === "live") {
 			try {
-				pty.resize(cols, rows);
+				record.process.resize(cols, rows);
 			} catch {
 				this.#failRunningInstance(record, "ptyResize");
 				return false;
@@ -11767,12 +10637,9 @@ export class InstanceManager {
 	/** True when the manager still owns at least one child handle not known exited. */
 	hasLiveProcesses(): boolean {
 		for (const record of this.#records.values()) {
-			if (record.pty && !record.ptyExited) {
-				return true;
-			}
 			// An owned backend this manager started is its own process: a row whose TUI has
 			// exited but whose backend has not settled is still owned work, never "gone".
-			if (ownsUnsettledCodexBackend(record)) {
+			if (ownsLiveWork(record)) {
 				return true;
 			}
 		}
@@ -11791,13 +10658,12 @@ export class InstanceManager {
 		if (this.#disposed) {
 			return {
 				forcedIds: [...this.#records.values()]
-					.filter((record) => (record.pty && record.sigkillSent) || ownedCodexBackendForceEscalationAttempted(record.nativeCodexBackend))
+					.filter(ownedForceEscalationAttempted)
 					.map((record) => record.id),
 				// Same truth as the live pass below: a row whose owned backend has not
 				// settled still owns that process, whether or not its TUI ever existed.
 				remainingIds: [...this.#records.values()]
-					.filter((record) => (record.pty && !record.ptyExited)
-						|| ownsUnsettledCodexBackend(record))
+					.filter(ownsLiveWork)
 					.map((record) => record.id),
 			};
 		}
@@ -11872,8 +10738,8 @@ export class InstanceManager {
 			this.#clearObservedStatus(record);
 			record.activity = [];
 			this.#logStatus(record, "shutdown");
-			this.#disposeDataListener(record);
-			if ((record.pty && !record.ptyExited) || ownsUnsettledCodexBackend(record)) {
+			record.process.closeOutput();
+			if (ownsLiveWork(record)) {
 				// Preserve existing teardown for a live PTY or an unsettled Codex backend.
 				continue;
 			}
@@ -11894,7 +10760,7 @@ export class InstanceManager {
 		// reached only after every owned process is already stopped, and a rejected
 		// disposal is contained: a lane's own failure never becomes a cleanup failure this
 		// host reports as anything but what it is.
-		await this.#awaitNativeReviewLaneDisposals();
+		await this.#nativeReviews?.waitForDisposals();
 		// #1055: every staged native status lease's cleanup this manager started settles
 		// before disposal reports done. A lease cleanup reports its own refusals, so a
 		// rejected one is contained here exactly as a review-lane disposal is.
@@ -12019,15 +10885,15 @@ export class InstanceManager {
 
 	/**
 	 * The ONE PTY wiring shared by Pi and native CLI direct launches:
-	 * record the exact handle, register this run's owned reader for the #666
-	 * release, attach the exit listener before anything else can report an exit,
-	 * build the terminal surface from that same handle, and subscribe the
-	 * data/read-error listeners.
+	 * register this run's owned reader for the #666 release, hand the exact handle to
+	 * the row's process owner (which observes the exit before anything else can report
+	 * one), build the terminal surface for that same child, and only then let its
+	 * output and read errors in.
 	 *
 	 * It is one synchronous stretch with no await, so ownership exists before any
 	 * child callback can fire. The caller owns the spawn itself; a throw here leaves
-	 * `record.pty` set, which is exactly what the caller's failure path needs to
-	 * keep the child that already exists. `statusRun` is undefined for Pi; native
+	 * the child attached, which is exactly what the caller's failure path needs to
+	 * keep the process that already exists. `statusRun` is undefined for Pi; native
 	 * CLI reader and initial-prompt settlement remain on their native-only records.
 	 * `markAlive: false` keeps the row `starting` until its composer positively
 	 * establishes that child.
@@ -12041,10 +10907,31 @@ export class InstanceManager {
 		statusRun: OwnedNativeStatusRun | undefined,
 		markAlive = true,
 	): boolean {
-		record.pty = pty;
 		this.#adoptOwnedConptyReader(record, pty, statusRun);
-		record.exitDisposable = pty.onExit((event) => this.#onPtyExit(record, event));
-		return this.#wirePtySurface(record, pty, markAlive);
+		record.process.attach(pty, this.#processEvents(record));
+		if (record.process.phase() === "released") {
+			// An exit observer may synchronously close the row while the exit listener is
+			// being registered: allocate nothing else for a detached record.
+			return false;
+		}
+		record.surface = new TerminalSurface(record.cols, record.rows, {
+			onReply: (data) => this.#onQueryReply(record, data),
+			onChange: () => this.#safeChanged(record.id),
+			onBackpressure: (paused) => this.#onBackpressure(record, paused),
+			onDiagnostic: (event) => this.#safeTerminalDiagnostic(record.id, event),
+			// The closed TEXT copy capture of THIS child: bound to this exact
+			// process and incarnation, and installed on no other surface.
+			onNativeCliOsc52Copy: this.#hostOsc52Sink(record),
+			getSupportedKeyboardFlags: this.#getSupportedKeyboardFlags,
+			graphicsBudget: this.#graphicsBudget,
+		});
+		record.process.openOutput();
+		// An event source may report the exit while its listeners are being registered;
+		// never revive its row.
+		if (markAlive && record.process.phase() === "live" && record.lifecycle === "starting") {
+			this.#markAlive(record);
+		}
+		return true;
 	}
 
 	/**
@@ -12073,77 +10960,6 @@ export class InstanceManager {
 		}
 		if (record.nativeInitialPrompt !== undefined) {
 			record.nativeInitialPrompt.readerSettlement = ownedReader?.settlement;
-		}
-	}
-
-	/**
-	 * Everything after the ONE exit subscription: the synchronous-exit handling, the
-	 * terminal surface, and the read-error/data listeners, shared by both launch paths.
-	 */
-	#wirePtySurface(
-		record: ManagedInstance,
-		pty: InstancePty,
-		markAlive: boolean,
-	): boolean {
-		if (record.ptyExited) {
-			this.#disposeExitListener(record);
-			if (this.#records.get(record.id) !== record) {
-				// An exit observer may synchronously close the row while onExit()
-				// registers its listener: allocate nothing else for a detached record.
-				return false;
-			}
-		}
-		record.surface = new TerminalSurface(record.cols, record.rows, {
-			onReply: (data) => this.#onQueryReply(record, data),
-			onChange: () => this.#safeChanged(record.id),
-			onBackpressure: (paused) => this.#onBackpressure(record, paused),
-			onDiagnostic: (event) => this.#safeTerminalDiagnostic(record.id, event),
-			// The closed TEXT copy capture of THIS child: bound to this exact
-			// handle and incarnation, and installed on no other surface.
-			onNativeCliOsc52Copy: this.#hostOsc52Sink(record, pty),
-			getSupportedKeyboardFlags: this.#getSupportedKeyboardFlags,
-			graphicsBudget: this.#graphicsBudget,
-		});
-		if (!record.ptyExited) {
-			record.readErrorDisposable = subscribePtyReadErrors(pty, () => this.#onPtyReadError(record));
-			if (record.ptyExited) {
-				this.#disposeReadErrorListener(record);
-			}
-		}
-		if (!record.ptyExited) {
-			record.dataDisposable = pty.onData((data) => this.#onPtyData(record, data));
-			if (record.ptyExited) {
-				// An injected/fake event source may emit synchronously while listener
-				// registration is returning; never revive its row.
-				this.#disposeDataListener(record);
-			} else if (markAlive && record.lifecycle === "starting") {
-				this.#markAlive(record);
-			}
-		}
-		return true;
-	}
-
-	/**
-	 * Listener cleanup after a spawned child could not be wired: retain an exit
-	 * fallback when no listener exists yet, then dispose the data listener
-	 * unconditionally; the exit and read-error listeners are disposed only once
-	 * a synchronous exit has confirmed the child is gone. Fail-closed; the caller
-	 * still owns logging and the stop or release decision.
-	 */
-	#cleanupFailedPtyListeners(record: ManagedInstance, pty: InstancePty): void {
-		if (!record.exitDisposable && !record.ptyExited) {
-			try {
-				record.exitDisposable = pty.onExit((event) => this.#onPtyExit(record, event));
-			} catch {
-				// Without an exit event, ownership remains held fail-closed.
-			}
-		}
-		if (record.ptyExited) {
-			this.#disposeExitListener(record);
-		}
-		this.#disposeDataListener(record);
-		if (record.ptyExited) {
-			this.#disposeReadErrorListener(record);
 		}
 	}
 
@@ -12240,7 +11056,7 @@ export class InstanceManager {
 			// unchanged synchronous stretch it always was, now using this prepared
 			// directory instead of creating one. No child of this launch can exist
 			// before the arming: the provider still runs only after it.
-			const reviewWouldArm = this.#nativeReviewLaneWouldArm(options.backend);
+			const reviewWouldArm = this.#nativeReviews?.canArm(options.backend) === true;
 			const preparedReview = reviewWouldArm
 				? await prepareNativeReviewCheckpoint(record, options.backend)
 				: undefined;
@@ -12290,7 +11106,7 @@ export class InstanceManager {
 			// carries for it; a run with no lane (no owner, a Codex row in this slice, a
 			// factory that declined, or any contained failure) sends no field at all, and
 			// the provider composes exactly the launch it always did.
-			const nativeReview = this.#nativeReviewLaunchOption(statusRun, options.backend);
+			const nativeReview = statusRun?.review?.launchOption();
 			// A fact about THIS launch, recorded the moment its request is known to carry
 			// the review option — not a fact about the lane, which a Stop or a shutdown may
 			// clear before the provider ever answers. Lease adoption reads this.
@@ -12375,15 +11191,13 @@ export class InstanceManager {
 			if (record.claudeAttachRouting?.attached !== true) {
 				this.#applyNativeHookOutcome(statusRun, provided);
 				// #736: an explicit refusal or an absent outcome drops only the review lane.
-				this.#applyNativeReviewOutcome(record, statusRun, provided);
+				statusRun?.review?.launchOutcome(provided, statusRun.reviewRequested);
 				this.#applyNativeMcpOutcome(statusRun, provided);
 			} else if (statusRun !== undefined) {
 				// The exact existing job still owns its original configuration; the
 				// verified route re-arms the same lanes without staging attach argv flags.
 				if (record.claudeAttachRouting.statusLinePrepared === true) statusRun.claudeStatusLinePrepared = true;
-				if (record.claudeAttachRouting.reviewPrepared === true && statusRun.reviewRequested && statusRun.reviewLane !== undefined) {
-					statusRun.reviewLane.claudeEvidencePrepared = true;
-				}
+				if (record.claudeAttachRouting.reviewPrepared === true) statusRun.review?.claudeAttachPrepared(statusRun.reviewRequested);
 			}
 			this.#applyClaudeInboxOutcome(statusRun, provided);
 			this.#applyCodexCallbackOutcome(statusRun, provided);
@@ -12508,9 +11322,9 @@ export class InstanceManager {
 					record.error = publicInstanceError("ptySetup");
 					record.lifecycle = "error";
 					this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
-					this.#cleanupFailedPtyListeners(record, pty);
+					record.process.retainExitOnly();
 					this.#safeChanged(record.id);
-					if (record.ptyExited) {
+					if (record.process.phase() !== "live") {
 						this.#releaseRegistration(record);
 						this.#releaseProfile(record);
 					} else {
@@ -12793,7 +11607,7 @@ export class InstanceManager {
 				onDisconnect: () => this.#onDisconnect(record, registration),
 				onReconnect: () => this.#onReconnect(record, registration),
 				onSpawnRequest: (request) => {
-					if (this.#records.get(record.id) !== record || record.ptyExited || record.stopAdmissionClosed || this.#stopping || this.#disposed) {
+					if (this.#records.get(record.id) !== record || record.process.phase() === "exited" || record.stopAdmissionClosed || this.#stopping || this.#disposed) {
 						return Promise.resolve("failed");
 					}
 					return this.#onSpawnRequest?.(record.id, request) ?? Promise.resolve("failed");
@@ -12897,9 +11711,9 @@ export class InstanceManager {
 					record.error = publicInstanceError("ptySetup");
 					record.lifecycle = "error";
 					this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
-					this.#cleanupFailedPtyListeners(record, pty);
+					record.process.retainExitOnly();
 					this.#safeChanged(record.id);
-					if (record.ptyExited) {
+					if (record.process.phase() !== "live") {
 						this.#releaseRegistration(record);
 						this.#releaseProfile(record);
 					} else {
@@ -12915,7 +11729,7 @@ export class InstanceManager {
 				stagedStartup?.discard();
 				this.#releaseRegistration(record);
 				this.#releaseProfile(record);
-				record.savedReservation = undefined;
+				this.#piConversations.releaseReservation(record.id);
 				this.#safeChanged(record.id);
 				return;
 			}
@@ -12929,20 +11743,37 @@ export class InstanceManager {
 			record.error = publicInstanceError("launchPreparation");
 			record.lifecycle = "error";
 			this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.launchPreparation);
-			if (record.pty === undefined) stagedStartup?.discard();
+			if (!ownsProcessHandle(record)) stagedStartup?.discard();
 			this.#releaseRegistration(record);
 			this.#releaseProfile(record);
-			record.savedReservation = undefined;
+			this.#piConversations.releaseReservation(record.id);
 			this.#safeChanged(record.id);
 		}
+	}
+
+	/** The row's side of the ONE child its process owner attaches. */
+	#processEvents(record: ManagedInstance): InstanceProcessEvents {
+		return {
+			onOutput: (data) => this.#onPtyData(record, data),
+			// The native error object is never exposed: it may contain process, path,
+			// environment, or other upstream details. The owned row gets one safe
+			// operation-specific diagnostic and an owned graceful stop.
+			onReadError: () => this.#failRunningInstance(record, "ptyRead"),
+			onStopUnconfirmed: (durationMs) => this.#logSession(record, {
+				event: "session.exit", level: "error", outcome: "timeout",
+				reason: this.#stopping ? "shutdown" : record.lifecycle === "error" ? "error" : "user",
+				durationMs,
+			}),
+			exit: this.#processExitSteps(record),
+		};
 	}
 
 	#onPtyData(record: ManagedInstance, data: string): void {
 		if (this.#disposed) {
 			return; // the parse pipeline is closed by design after dispose
 		}
-		if (this.#records.get(record.id) !== record || record.ptyExited) {
-			return; // stale: unknown/disposed/already-exited child
+		if (this.#records.get(record.id) !== record) {
+			return; // stale: a removed row
 		}
 		const surface = record.surface;
 		if (!surface) {
@@ -12958,22 +11789,11 @@ export class InstanceManager {
 		}
 	}
 
-	#onPtyReadError(record: ManagedInstance): void {
-		if (this.#records.get(record.id) !== record || record.ptyExited) {
-			return;
-		}
-		// Never expose the native error object: it may contain process, path,
-		// environment, or other upstream details. The owned row gets one safe
-		// operation-specific diagnostic and an owned graceful stop.
-		this.#failRunningInstance(record, "ptyRead");
-	}
-
 	#onQueryReply(record: ManagedInstance, data: string): void {
 		if (this.#records.get(record.id) !== record || this.#disposed) {
 			return;
 		}
-		const pty = record.pty;
-		if (!pty || record.ptyExited) {
+		if (record.process.phase() !== "live") {
 			return;
 		}
 		try {
@@ -12983,25 +11803,21 @@ export class InstanceManager {
 			// hosted Pi row a closed seam refuses the reply without writing, and that
 			// refusal — like a genuine write failure — keeps the existing owned-row
 			// failure path instead of silently typing into a stopping child.
-			this.#writeChildInput(record, pty, data);
+			this.#writeChildInput(record, data);
 		} catch {
 			this.#failRunningInstance(record, "queryReply");
 		}
 	}
 
 	#onBackpressure(record: ManagedInstance, paused: boolean): void {
-		if (this.#disposed || this.#records.get(record.id) !== record || record.ptyExited) {
-			return;
-		}
-		const pty = record.pty;
-		if (!pty) {
+		if (this.#disposed || this.#records.get(record.id) !== record || record.process.phase() !== "live") {
 			return;
 		}
 		try {
 			if (paused) {
-				pty.pause();
+				record.process.pause();
 			} else {
-				pty.resume();
+				record.process.resume();
 			}
 		} catch {
 			// TerminalSurface has already committed its pause state. If native
@@ -13011,84 +11827,86 @@ export class InstanceManager {
 		}
 	}
 
-	#onPtyExit(record: ManagedInstance, event: { exitCode: number; signal?: number }): void {
-		if (this.#records.get(record.id) !== record || record.ptyExited) {
-			return; // stale or already-final exit
-		}
-		record.ptyExited = true;
-		// This process incarnation is over. Its private scope key goes with it, so no
-		// source minted for it can be re-proven even by a caller holding every public
-		// fact unchanged.
-		record.nativeCliIncarnation = undefined;
-		// The OPTIONAL native status source of this run goes with the process it observed:
-		// its broker callbacks are released, its capture generation is retired, and its
-		// observer is disposed. Its staged private files are released further below, because
-		// THIS genuine exit — not this bookkeeping — is what makes that cleanup safe.
-		const statusRun = record.nativeStatusRun;
-		this.#retireNativeStatusRun(statusRun);
-		// The TUI client is gone, so nothing will talk to this row's owned backend again:
-		// its exact owned termination is requested now. This exit is NOT that backend's
-		// proof — the unsettled record keeps the row live, keeps it unremovable, and keeps
-		// its staged files until the lease itself settles.
-		this.#providerLaunch.retireBackend(record.nativeCodexBackend);
-		// The routing convention belonged to that process incarnation and goes with it:
-		// a replacement child starts with no known recipient at all.
-		record.lastInputController = undefined;
-		// The process incarnation is over, so its startup phase is over for good.
-		this.#closeStartupInput(record, false);
-		// A finished child displays nothing: every surface's participation in this
-		// row ends here, and its retained last frame stays readable until removal.
-		this.#retireViewerTargets(record.id);
-		record.callbackDelivery = undefined;
-		record.callbackDeliveryScope = undefined;
-		this.#clearObservedStatus(record);
-		record.activityRefreshAttempts = 0;
-		record.activityRefreshEpisodeOpen = false;
-		record.activity = [];
-		if (typeof event?.exitCode === "number" && Number.isFinite(event.exitCode)) {
-			record.exitCode = event.exitCode;
-		}
-		if (record.lifecycle === "starting" || record.lifecycle === "alive") {
-			record.lifecycle = "exited";
-		}
-		// A known exit is the only condition (besides a failed spawn before
-		// any child exists) under which the admission — and the saved-session
-		// reservation — is released; an exited row never blocks reopening.
-		this.#releaseRegistration(record);
-		this.#disposeDataListener(record);
-		this.#disposeExitListener(record);
-		this.#disposeReadErrorListener(record);
-		this.#releaseProfile(record);
-		// The exact child that was told to read this run's staged private files is now
-		// known to have exited, so they may be released — still only once a required owned
-		// reader has positively settled, and never under an unsettled one.
-		this.#providerLaunch.releaseSettled(record, statusRun);
-		record.savedReservation = undefined;
-		this.#resolveExitWaiters(record);
-		this.#logExit(record);
-		this.#safeChanged(record.id);
-		// Flush the queued child bytes so the retained last frame is the
-		// complete final one before the row freezes.
-		const surface = record.surface;
-		if (this.#disposed) {
-			try {
-				surface?.dispose();
-			} catch {
-				// A late exit after manager disposal still completes per-row cleanup.
-			}
-			record.surface = undefined;
-			return;
-		}
-		void (async () => {
-			try {
-				await surface?.flush();
-			} catch {
-				// Contained: the freeze outcome does not depend on this flush.
-			}
-			if (this.#records.get(record.id) === record) {
+	/** What this manager does about one row's child exit; the process owner runs it once, in order. */
+	#processExitSteps(record: ManagedInstance): InstanceProcessExitSteps {
+		// The run that observed this child, as it was when the exit was observed.
+		let statusRun: OwnedNativeStatusRun | undefined;
+		return {
+			withdraw: () => {
+				// This process incarnation is over. Its private scope key goes with it, so no
+				// source minted for it can be re-proven even by a caller holding every public
+				// fact unchanged.
+				record.nativeCliIncarnation = undefined;
+				// The OPTIONAL native status source of this run goes with the process it observed:
+				// its broker callbacks are released, its capture generation is retired, and its
+				// observer is disposed. Its staged private files are released further below, because
+				// THIS genuine exit — not this bookkeeping — is what makes that cleanup safe.
+				statusRun = record.nativeStatusRun;
+				this.#retireNativeStatusRun(statusRun);
+				// The TUI client is gone, so nothing will talk to this row's owned backend again:
+				// its exact owned termination is requested now. This exit is NOT that backend's
+				// proof — the unsettled record keeps the row live, keeps it unremovable, and keeps
+				// its staged files until the lease itself settles.
+				this.#providerLaunch.retireBackend(record.nativeCodexBackend);
+				// The routing convention belonged to that process incarnation and goes with it:
+				// a replacement child starts with no known recipient at all.
+				record.lastInputController = undefined;
+				// The process incarnation is over, so its startup phase is over for good.
+				this.#closeStartupInput(record, false);
+				// A finished child displays nothing: every surface's participation in this
+				// row ends here, and its retained last frame stays readable until removal.
+				this.#retireViewerTargets(record.id);
+				record.callbackDelivery = undefined;
+				record.callbackDeliveryScope = undefined;
+				this.#clearObservedStatus(record);
+				record.activityRefreshAttempts = 0;
+				record.activityRefreshEpisodeOpen = false;
+				record.activity = [];
+			},
+			finish: () => {
+				if (record.lifecycle === "starting" || record.lifecycle === "alive") {
+					record.lifecycle = "exited";
+				}
+				// A known exit is the only condition (besides a failed spawn before
+				// any child exists) under which the admission — and the saved-session
+				// reservation — is released; an exited row never blocks reopening.
+				this.#releaseRegistration(record);
+			},
+			release: () => {
+				this.#releaseProfile(record);
+				// The exact child that was told to read this run's staged private files is now
+				// known to have exited, so they may be released — still only once a required owned
+				// reader has positively settled, and never under an unsettled one.
+				this.#providerLaunch.releaseSettled(record, statusRun);
+				this.#piConversations.releaseReservation(record.id);
+			},
+			report: () => {
+				this.#logExit(record);
 				this.#safeChanged(record.id);
-			}
-		})();
+				// Flush the queued child bytes so the retained last frame is the
+				// complete final one before the row freezes.
+				const surface = record.surface;
+				if (this.#disposed) {
+					try {
+						surface?.dispose();
+					} catch {
+						// A late exit after manager disposal still completes per-row cleanup.
+					}
+					record.surface = undefined;
+					return;
+				}
+				void (async () => {
+					try {
+						await surface?.flush();
+					} catch {
+						// Contained: the freeze outcome does not depend on this flush.
+					}
+					if (this.#records.get(record.id) === record) {
+						this.#safeChanged(record.id);
+					}
+				})();
+			},
+		};
 	}
 
 	#onStatus(
@@ -13104,10 +11922,6 @@ export class InstanceManager {
 		// boundary that retires a stated startup source.
 		this.#closeStartupInput(record, false);
 		record.statusRevision += 1;
-		const previousKnownSessionId = record.knownNativeSessionId;
-		const previousSessionId = record.nativeSession?.sessionId;
-		const savedSessionId = record.savedReservation?.sessionId;
-		let identityLoss: ApplicationReason = "invalid";
 		record.busy = update && typeof update.busy === "boolean" ? update.busy : null;
 		record.pendingInput = update && typeof update.pendingInput === "boolean" ? update.pendingInput : null;
 		record.inputSurface = update?.inputSurface === true;
@@ -13116,54 +11930,13 @@ export class InstanceManager {
 		record.activeTasks = normalizedOwnedCount(update?.activeTasks);
 		record.activeShells = normalizedOwnedCount(update?.activeShells);
 		record.activity = boundedActivity(update?.activity);
-		if (Object.prototype.hasOwnProperty.call(update ?? {}, "nativeSession")) {
-			const next = validatedNativeSession(update?.nativeSession);
-			const previous = record.lastNativeSession ?? record.nativeSession;
-			if (next === null) {
-				identityLoss = "missing";
-				record.nativeSession = null;
-				record.currentNativeSessionFile = undefined;
-				record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
-			} else if (next !== undefined) {
-				const { currentFile, ...nextSession } = next;
-				if (previous && (nextSession.epoch < previous.epoch
-					|| (nextSession.sessionId !== previous.sessionId && nextSession.epoch <= previous.epoch))) {
-					identityLoss = "stale";
-					record.nativeSession = null;
-					record.currentNativeSessionFile = undefined;
-					record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
-				} else {
-					// Never forget positive saved evidence for the SAME current binding.
-					if (previous?.sessionId === nextSession.sessionId && previous.persistence === "saved") nextSession.persistence = "saved";
-					record.nativeSession = nextSession;
-					record.lastNativeSession = { ...nextSession };
-					record.currentNativeSessionFile = currentFile;
-					record.label = nextSession.name;
-					// Private duplicate-fencing binding: the CURRENT observed
-					// conversation replaces any older one (native /new or
-					// /resume) and is retained across later disconnects.
-					record.knownNativeSessionId = nextSession.sessionId;
-					// A valid newer binding that supersedes the initial saved
-					// conversation releases its reservation: this row no longer
-					// represents that saved file, so the conversation can be
-					// opened again while the new binding stays fenced. Pending
-					// (unobserved) reservations are untouched.
-					if (record.savedReservation !== undefined
-						&& record.savedReservation.sessionId !== nextSession.sessionId) {
-						record.savedReservation = undefined;
-					}
-				}
-			} else {
-				record.nativeSession = null;
-				record.currentNativeSessionFile = undefined;
-				record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
-			}
-		} else {
-			// An older reporter cannot refresh current-file authority. Keep prior
-			// display/duplicate metadata, but revoke its path observation.
-			record.currentNativeSessionFile = undefined;
-		}
-		if (record.knownNativeSessionId !== previousKnownSessionId) {
+		const conversation = this.#piConversations.observe(record.id,
+			Object.prototype.hasOwnProperty.call(update ?? {}, "nativeSession")
+				? { kind: "reported", value: update?.nativeSession }
+				: { kind: "omitted" });
+		if (conversation.kind === "bound") record.label = conversation.name;
+		else if (conversation.kind === "unavailable") record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
+		if (conversation.kind === "bound" && conversation.changed) {
 			// A native /new or /resume is a new observation episode, not a
 			// continuation of an exhausted unknown budget.
 			record.activityRefreshAttempts = 0;
@@ -13173,10 +11946,11 @@ export class InstanceManager {
 		if (record.statusRevision === 1) {
 			this.#logSession(record, { event: "session.attach", outcome: "connected", reason: "reporter" });
 		}
-		if (record.nativeSession !== null) {
-			this.#logIdentity(record, previousKnownSessionId, previousSessionId !== undefined,
-				previousKnownSessionId === undefined && record.nativeSession.sessionId === savedSessionId);
-		} else if (previousSessionId !== undefined) this.#logIdentityLoss(record, previousSessionId, identityLoss);
+		if (conversation.kind === "bound") {
+			this.#logIdentity(record, conversation.previousKnownId, conversation.held, conversation.restored);
+		} else if (conversation.kind === "unavailable" && conversation.lostId !== undefined) {
+			this.#logIdentityLoss(record, conversation.lostId, conversation.reason);
+		}
 		this.#logStatus(record, "reporter");
 		this.#safeChanged(record.id);
 		this.#maybeRequestFreshActivity(record, registration);
@@ -13206,7 +11980,7 @@ export class InstanceManager {
 		record: ManagedInstance,
 		registration: { current?: InstanceStatusRegistration },
 	): void {
-		if (!this.#currentRegistration(record, registration) || record.ptyExited) return;
+		if (!this.#currentRegistration(record, registration) || record.process.phase() === "exited") return;
 		const unknown = record.busy === null
 			|| record.activeTasks === null || record.activeShells === null;
 		if (!unknown) return;
@@ -13276,7 +12050,7 @@ export class InstanceManager {
 	): () => boolean {
 		return (): boolean => this.#records.get(record.id) === record
 			&& registration.current !== undefined && record.registration === registration.current
-			&& record.pty !== undefined && !record.ptyExited && !record.stopAdmissionClosed
+			&& record.process.phase() === "live" && !record.stopAdmissionClosed
 			&& !this.#stopping && !this.#disposed;
 	}
 
@@ -13292,7 +12066,7 @@ export class InstanceManager {
 	}
 
 	#onReconnect(record: ManagedInstance, registration: { current?: InstanceStatusRegistration }): void {
-		if (!this.#currentRegistration(record, registration) || record.ptyExited) return;
+		if (!this.#currentRegistration(record, registration) || record.process.phase() === "exited") return;
 		// A reconnect means the child's reporter already installed a session, so the
 		// startup phase is over; it never reopens.
 		this.#closeStartupInput(record, false);
@@ -13323,9 +12097,7 @@ export class InstanceManager {
 		record.activityRefreshAttempts = 0;
 		record.activityRefreshEpisodeOpen = false;
 		record.activity = [];
-		const lostSessionId = record.nativeSession?.sessionId;
-		record.nativeSession = null;
-		record.currentNativeSessionFile = undefined;
+		const lostSessionId = this.#piConversations.disconnect(record.id);
 		record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
 		this.#logSession(record, { event: "session.attach", level: "warn", outcome: "disconnected", reason: "disconnected" });
 		if (lostSessionId !== undefined) this.#logIdentityLoss(record, lostSessionId, "disconnected");
@@ -13346,14 +12118,14 @@ export class InstanceManager {
 		if (this.#records.get(record.id) !== record) {
 			return;
 		}
-		if (record.ptyExited) {
+		if (record.process.phase() === "exited") {
 			// Already-final exit: keep the truthful exited row.
 			return;
 		}
 		record.error = publicInstanceError(errorCode);
 		record.lifecycle = "error";
 		this.#logStatus(record, LOGGED_ERROR_REASONS[errorCode], "failed");
-		if (record.pty && !this.#stopping) {
+		if (record.process.phase() === "live" && !this.#stopping) {
 			// A fatal display error while the PTY is alive must not leave an
 			// untracked running process behind an error row: initiate a
 			// bounded, owned graceful stop.
@@ -13389,33 +12161,6 @@ export class InstanceManager {
 		record.registrationReleaseSettled = true;
 	}
 
-	#disposeDataListener(record: ManagedInstance): void {
-		try {
-			record.dataDisposable?.dispose();
-		} catch {
-			// Listener disposal is best-effort during per-instance cleanup.
-		}
-		record.dataDisposable = undefined;
-	}
-
-	#disposeExitListener(record: ManagedInstance): void {
-		try {
-			record.exitDisposable?.dispose();
-		} catch {
-			// Listener disposal is best-effort once the child is known exited.
-		}
-		record.exitDisposable = undefined;
-	}
-
-	#disposeReadErrorListener(record: ManagedInstance): void {
-		try {
-			record.readErrorDisposable?.dispose();
-		} catch {
-			// The owned child exit remains the source of truth if disposal fails.
-		}
-		record.readErrorDisposable = undefined;
-	}
-
 	#releaseProfile(record: ManagedInstance): void {
 		if (record.profileReleased) {
 			return;
@@ -13428,111 +12173,56 @@ export class InstanceManager {
 		record.profileReleaseSettled = true;
 	}
 
-	#resolveExitWaiters(record: ManagedInstance): void {
-		const waiters = record.exitWaiters.splice(0);
-		for (const waiter of waiters) {
-			waiter();
-		}
-	}
-
-	#waitForExit(record: ManagedInstance, ms: number): Promise<boolean> {
-		if (record.ptyExited) {
-			return Promise.resolve(true);
-		}
-		return new Promise<boolean>((resolve) => {
-			const timer = setTimeout(() => {
-				const index = record.exitWaiters.indexOf(waiter);
-				if (index >= 0) {
-					record.exitWaiters.splice(index, 1);
-				}
-				resolve(false);
-			}, ms);
-			const waiter = () => {
-				clearTimeout(timer);
-				resolve(true);
-			};
-			record.exitWaiters.push(waiter);
-		});
-	}
-
 	/**
-	 * Owned graceful stop of one child: ask the active authenticated public
-	 * status registration to request native shutdown, bounded by the same grace
-	 * deadline as the owned PTY exit wait. On POSIX, unavailable or failed
-	 * control falls back to SIGTERM; Windows never treats a PTY signal as
-	 * graceful and forces only through the owned handle's no-argument kill().
-	 * Forced escalation remains bounded and owned-handle-only.
-	 * Releases happen only in the exit handler (confirmed exit) — this routine
-	 * never frees an admission for a child that never settled.
+	 * Stop everything this row owns: its child process and its owned backend, inside one
+	 * shared budget. The process owner runs the ladder once and every later call joins it.
+	 * Releases happen only at a confirmed exit — this routine never frees an admission for
+	 * a child that never settled.
 	 */
 	#gracefulStop(record: ManagedInstance, graceMs: number, killMs: number, alreadyRequested = false): Promise<boolean> {
-		const pty = record.pty;
-		const hasPty = pty !== undefined && !record.ptyExited;
 		const backend = record.nativeCodexBackend;
-		const hasBackend = backend !== undefined && !backend.settled;
-		if (!hasPty && !hasBackend) {
-			return Promise.resolve(true);
-		}
-		if (record.stopPromise) {
-			return record.stopPromise;
-		}
-		if (hasPty && pty !== undefined) {
-			// #666: this ladder's forced escalation is one of the paths that can end the
-			// child and so trigger the owned reader's release. That release must fit
-			// inside this same stop budget: the cap is shortening-only, so a natural exit
-			// well inside the window keeps its existing confirmation time, while a late
-			// exit after an exhausted ladder can never renew time this stop already spent.
-			ownedConptyReaderRecord(pty)?.settlement.limitConfirmationDeadline(Date.now() + graceMs + killMs);
-		}
-		// This row has begun its owned stop ladder, so its OPTIONAL native status source
-		// is retired now: its callbacks stop immediately rather than reporting for a child
-		// that is on its way out. Its staged private files are NOT released here — a child
-		// that is stopping has not settled, and only its actual exit (or a required
-		// reader's positive settlement) may say otherwise.
-		this.#retireNativeStatusRun(record.nativeStatusRun);
-		// The same stop reaches a second owned process: an owned backend of this row is
-		// asked for its exact owned termination alongside the PTY ladder, and its record
-		// stays unsettled — and this row stays live — until that backend settles itself.
-		this.#providerLaunch.retireBackend(backend);
-		// That request then gets its own settlement window INSIDE this same stop budget,
-		// observed in parallel with the PTY ladder below so it never lengthens the stop.
-		const backendSettled = this.#awaitOwnedCodexBackendSettled(backend, graceMs + killMs);
-		const stopPromise = this.#runOwnedStop(
-			record,
-			hasPty ? pty : undefined,
+		return record.process.stop({
 			graceMs,
 			killMs,
 			alreadyRequested,
-			backendSettled,
-		);
-		record.stopPromise = stopPromise;
-		return stopPromise;
+			shutdownControl: () => this.#shutdownControl(record),
+			companion: {
+				unsettled: ownsUnsettledCodexBackend(record),
+				retire: () => {
+					// This row has begun its owned stop ladder, so its OPTIONAL native status
+					// source is retired now: its callbacks stop immediately rather than
+					// reporting for a child that is on its way out. Its staged private files are
+					// NOT released here — a child that is stopping has not settled, and only its
+					// actual exit (or a required reader's positive settlement) may say otherwise.
+					this.#retireNativeStatusRun(record.nativeStatusRun);
+					// The same stop reaches a second owned process: an owned backend of this row
+					// is asked for its exact owned termination alongside the PTY ladder, and its
+					// record stays unsettled — and this row stays live — until that backend
+					// settles itself.
+					this.#providerLaunch.retireBackend(backend);
+					return this.#awaitOwnedCodexBackendSettled(backend, graceMs + killMs);
+				},
+			},
+		});
 	}
 
-	/**
-	 * One row's complete owned stop: its PTY ladder and its owned backend's settlement
-	 * window, both bounded, both required. The result is this row's honest answer — true
-	 * only when every process this row owns positively settled — and a false here never
-	 * releases ownership: the unsettled record, its barriers, and its private files stay.
-	 */
-	async #runOwnedStop(
-		record: ManagedInstance,
-		pty: InstancePty | undefined,
-		graceMs: number,
-		killMs: number,
-		alreadyRequested: boolean,
-		backendSettled: Promise<boolean>,
-	): Promise<boolean> {
-		const ptySettled = pty === undefined
-			? true
-			: await this.#runGracefulStop(
-				record,
-				pty,
-				graceMs,
-				killMs,
-				alreadyRequested,
-			);
-		return ptySettled && await backendSettled;
+	/** This row's current authenticated public shutdown control, when it has one. */
+	#shutdownControl(record: ManagedInstance): (() => Promise<boolean>) | undefined {
+		const registration = record.registration;
+		if (!registration || record.registrationReleased) return undefined;
+		let shutdown: InstanceStatusRegistration["shutdown"];
+		try {
+			shutdown = registration.shutdown;
+		} catch {
+			// A broken optional adapter is equivalent to unavailable control.
+			return undefined;
+		}
+		if (!shutdown) return undefined;
+		const request = shutdown;
+		return () => Promise.resolve(request.call(registration)).then(
+			(result) => validShutdownRequest(result),
+			() => false,
+		);
 	}
 
 	/**
@@ -13565,117 +12255,9 @@ export class InstanceManager {
 		return resource.settled;
 	}
 
-	async #runGracefulStop(
-		record: ManagedInstance,
-		pty: InstancePty,
-		graceMs: number,
-		killMs: number,
-		alreadyRequested = false,
-	): Promise<boolean> {
-		const startedAtMs = performance.now();
-		// Register the actual-exit waiter before making any public request: a
-		// synchronous PTY exit inside shutdown() must win over its acknowledgement.
-		const graceExit = this.#waitForExit(record, graceMs);
-		const registration = record.registration;
-		let requestShutdown: InstanceStatusRegistration["shutdown"] = undefined;
-		try {
-			if (registration && !record.registrationReleased) {
-				requestShutdown = registration.shutdown;
-			}
-		} catch {
-			// A broken optional adapter is equivalent to unavailable control.
-		}
-
-		let requested = alreadyRequested;
-		if (!alreadyRequested && registration && requestShutdown) {
-			let requestTimer: NodeJS.Timeout | undefined;
-			const requestTimeout = this.#shutdownPlatform === "win32" ? undefined : new Promise<{ kind: "request-timeout" }>((resolve) => {
-				// Reserve half of the single grace window for POSIX SIGTERM to
-				// produce an exit. A hung public request must not postpone its
-				// fallback until immediately before forced SIGKILL.
-				requestTimer = setTimeout(() => resolve({ kind: "request-timeout" }), Math.floor(graceMs / 2));
-			});
-			let request: Promise<boolean>;
-			try {
-				// Attach both fulfillment and rejection handlers immediately. A
-				// hung or late public response can never outlive the grace wait as
-				// an unhandled rejection or change owned-process truth.
-				request = Promise.resolve(requestShutdown.call(registration)).then(
-					(result) => validShutdownRequest(result),
-					() => false,
-				);
-			} catch {
-				request = Promise.resolve(false);
-			}
-			const first = await Promise.race([
-				request.then((accepted) => ({ kind: "request" as const, accepted })),
-				graceExit.then((exited) => ({ kind: "exit" as const, exited })),
-				...(requestTimeout ? [requestTimeout] : []),
-			]);
-			if (requestTimer) clearTimeout(requestTimer);
-			if (first.kind === "exit" && first.exited) {
-				return true;
-			}
-			if (first.kind === "request") {
-				requested = first.accepted;
-			}
-		}
-		if (record.ptyExited) {
-			return true;
-		}
-
-		// `requested` acknowledges only the public native request. It never
-		// substitutes for the owned PTY's actual exit event.
-		if (!requested && this.#shutdownPlatform !== "win32") {
-			record.sigtermSent = true;
-			try {
-				pty.kill("SIGTERM");
-			} catch {
-				// Contained: the escalation still runs against the owned handle.
-			}
-			if (record.ptyExited) {
-				return true;
-			}
-		}
-
-		// This is the remainder of the original grace window, not a second
-		// post-request grace period. On Windows-like injected policy, no PTY
-		// signal is sent until the forced owned-handle escalation below.
-		const settled = await graceExit;
-		if (settled || record.ptyExited) {
-			return true;
-		}
-		// Record the force attempt before invoking a native API that may throw or
-		// partially complete; it is never evidence that the PTY actually exited.
-		record.sigkillSent = true;
-		try {
-			// Public node-pty's Windows signal argument is unsupported; its
-			// no-argument kill is the forced owned-handle operation there.
-			if (this.#shutdownPlatform === "win32") {
-				pty.kill();
-			} else {
-				pty.kill("SIGKILL");
-			}
-		} catch {
-			// Contained: truthfully reported below if the child never settles.
-		}
-		const exited = await this.#waitForExit(record, killMs);
-		if (!exited) {
-			this.#logSession(record, {
-				event: "session.exit", level: "error", outcome: "timeout",
-				reason: this.#stopping ? "shutdown" : record.lifecycle === "error" ? "error" : "user",
-				durationMs: performance.now() - startedAtMs,
-			});
-		}
-		return exited;
-	}
-
 	/** Bounded stopping pass over owned children, sharing any existing stop ladder. */
 	async #stopOwnedProcesses(graceMs: number, killMs: number): Promise<ShutdownResult> {
-		const ownsWork = (record: ManagedInstance): boolean =>
-			(record.pty !== undefined && !record.ptyExited)
-			|| ownsUnsettledCodexBackend(record);
-		const targets = [...this.#records.values()].filter(ownsWork);
+		const targets = [...this.#records.values()].filter(ownsLiveWork);
 		const outcomes = await Promise.all(targets.map(async (record) => {
 			await this.#gracefulStop(record, graceMs, killMs);
 			return { id: record.id, forced: ownedForceEscalationAttempted(record) };
@@ -13696,7 +12278,7 @@ export class InstanceManager {
 		}
 		return {
 			forcedIds,
-			remainingIds: [...this.#records.values()].filter(ownsWork).map((record) => record.id),
+			remainingIds: [...this.#records.values()].filter(ownsLiveWork).map((record) => record.id),
 		};
 	}
 
@@ -13744,14 +12326,14 @@ export class InstanceManager {
 		if (this.#disposed || this.#stopping
 			|| this.#records.get(record.id) !== record
 			|| record.registration !== registration || record.registrationReleased
-			|| record.pty === undefined || record.ptyExited
+			|| record.process.phase() !== "live"
 			|| record.lifecycle !== "alive" || record.stopAdmissionClosed) {
 			return false;
 		}
-		const nativeSession = record.nativeSession;
-		return nativeSession !== null
-			&& nativeSession.sessionId === event.sessionId
-			&& nativeSession.epoch === event.sessionEpoch;
+		const { current } = record.conversation;
+		return current !== null
+			&& current.sessionId === event.sessionId
+			&& current.epoch === event.sessionEpoch;
 	}
 
 	/**
@@ -13780,7 +12362,7 @@ export class InstanceManager {
 		event: NativeClipboardEvent,
 	): boolean {
 		if (!this.#clipboardEventLive(record, registration, event)) return false;
-		const recipient = this.#viewerOwner.piClipboardRecipient(controller, record, registration, event);
+		const recipient = this.#viewerOwner.piClipboardRecipient(controller, viewerRow(record), registration, event);
 		if (recipient === undefined) return false;
 		try {
 			recipient.sink(recipient.receipt);
@@ -13821,13 +12403,13 @@ export class InstanceManager {
 	 * separate process-incarnation fence on its viewer input path, are Pi-row
 	 * machinery that never applied to them.
 	 */
-	#writeChildInput(record: ManagedInstance, pty: InstancePty, data: string | Buffer): void {
-		if (!isNativeCliBackend(record.backend) && !this.#hostInputAdmissible(record, pty)) {
+	#writeChildInput(record: ManagedInstance, data: string | Buffer): void {
+		if (!isNativeCliBackend(record.backend) && !this.#hostInputAdmissible(record)) {
 			throw new Error(
 				`session-host: instance ${record.id} has no admitted host input seam; refusing input to a stopping or unowned child`,
 			);
 		}
-		pty.write(data);
+		record.process.write(data);
 	}
 
 	/** Forward one surface's bounded diagnostics; delivery failures stay contained. */

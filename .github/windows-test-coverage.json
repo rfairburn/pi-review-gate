@@ -2420,6 +2420,13 @@
         }
       ]
     },
+    "tests/domain-hook.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Native review hook transactions.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/ownership-census.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Claude background evidence and count withdrawal.",

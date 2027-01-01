@@ -27,11 +27,7 @@ import {
   type RemoteCloseTarget,
   type RemoteDeleteTarget,
 } from "./feature-frame-owner";
-import {
-  createSessionHostFrameWriter,
-  type SessionHostFrameDisposition,
-  type SessionHostFrameWriter,
-} from "./frame-writer";
+import { createSessionHostFrameWriter } from "./frame-writer";
 import { createSessionHostTextField, resolveSessionHostFieldBindings } from "./field-editor";
 import { createNativeSavedQueryInput, loadNativeFieldKeybindings, runNativeExternalEditor, withNativeFieldKeybindings } from "./form-support";
 import { openLocalReviewSettings, openLocalReviewSettingsForTarget, type LocalReviewSettingsDependencies, type LocalReviewSettingsInput } from "./review-settings";
@@ -48,6 +44,7 @@ import {
   type RemoteDrawnContent,
 } from "./mouse-presentation";
 import { createOuterPointer } from "./outer-pointer";
+import { clampDimension, createOuterTerminal, type OuterTerminalDevices } from "./outer-terminal";
 import {
   InstanceManager,
   type CreateInstanceOptions,
@@ -458,8 +455,6 @@ const CREATE_ON_PEER_REFUSED_MESSAGE =
   "The remote host did not accept that create; nothing was started";
 /** One wording source for uncertainty: the sidebar's own fixed notice. */
 const CREATE_ON_PEER_UNKNOWN_MESSAGE = CREATE_ON_PEER_UNCERTAIN_NOTICE;
-const INPUT_DRAIN_MAX_MS = 250;
-const INPUT_DRAIN_IDLE_MS = 50;
 // One bounded readiness deadline for a just-spawned exited-row replacement:
 // PTY spawn is not native readiness, and startup/disconnect uncertainty must
 // fail closed rather than hang the restart forever.
@@ -475,13 +470,6 @@ export interface SessionHostOptions {
   args: readonly string[];
   env: NodeJS.ProcessEnv;
 }
-
-type MainTerminal = Pick<ProcessTerminal,
-  "start" | "stop" | "drainInput" | "write" | "columns" | "rows" | "kittyProtocolActive" | "modifyOtherKeysActive"
->;
-type MainObserver = Pick<KeyboardCapabilityObserver, "flags" | "wait" | "dispose" | "feed">;
-type MainWriter = Pick<SessionHostFrameWriter, "start" | "submit" | "close">
-  & Partial<Pick<SessionHostFrameWriter, "invalidate" | "hasPendingFrame" | "requestFrameRefresh" | "expedite">>;
 
 /**
  * The ONE content source Main displays: one local manager row, or one exact
@@ -599,7 +587,7 @@ interface HostSnapshot {
   readonly startupCwd: string;
 }
 
-interface MainDependencies {
+interface MainDependencies extends OuterTerminalDevices {
   readonly hostObservation: (force?: boolean) => Promise<HostObservation>;
   readonly checkHostStorage: (env: NodeJS.ProcessEnv) => "ready" | ReturnType<typeof preflightHostStorage>;
   readonly platform: NodeJS.Platform;
@@ -694,9 +682,6 @@ interface MainDependencies {
     agentDir: string,
     appearance: SidebarAppearance,
   ) => SidebarAppearance;
-  readonly createTerminal: () => MainTerminal;
-  readonly createObserver: (options: ConstructorParameters<typeof KeyboardCapabilityObserver>[0]) => MainObserver;
-  readonly createWriter: (output: Writable, options: Parameters<typeof createSessionHostFrameWriter>[1]) => MainWriter;
   /**
    * Dependency-only test seam for the native IO bridge of the ONE selected remote
    * viewport. Absent (production) means ON: the always-present coordinator gets its
@@ -947,11 +932,6 @@ function printableRosterRow(rowId: unknown): string {
  * and the native lane's early session-tool metadata (#682) cannot diverge.
  */
 const ROUTED_SPAWN_CREATE_WORKSPACE = true;
-
-function clampDimension(value: unknown, fallback: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.max(1, Math.min(1000, Math.floor(value)));
-}
 
 /**
  * Canonical real path of an existing workspace directory, or undefined. Used to
@@ -1300,9 +1280,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   } | undefined;
   let broker: StatusBroker | undefined;
   let manager: OwningHostManager | undefined;
-  let terminal: MainTerminal | undefined;
-  let observer: MainObserver | undefined;
-  let writer: MainWriter | undefined;
   let sidebar: SidebarController | undefined;
   let hostResourcesRequest: MainHostResourcesRequest | undefined;
   /** This host's one review lane owner, once its manager is composed (#736). */
@@ -1311,9 +1288,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let peerUiSnapshot: PeerUiSnapshot | undefined;
   let peerNetworkSettled = true;
   const peerBellAttempts = new Set<string>();
-  let terminalStartAttempted = false;
-  let terminalStarted = false;
-  let observerListenerAttached = false;
   let startupComplete = false;
   let shutdownRequested = false;
   let runtimeFailure = false;
@@ -1441,8 +1415,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     sidebar: () => sidebar,
     shutdownRequested: () => shutdownRequested,
     bell: () => {
-      if (!terminalStarted || !terminal || peerUiSnapshot?.settings?.bellEnabled === false) return;
-      try { terminal.write("\x07"); } catch { /* Best-effort attempt only; the notices remain. */ }
+      // Best-effort attempt only; the notices remain.
+      if (peerUiSnapshot?.settings?.bellEnabled !== false) outerTerminal.ring();
     },
     redraw: () => scheduleRedraw(),
     awaitRemovedSlotHandoffs: (retained) => nativeManagedLane?.awaitRemovedSlotHandoffs?.(retained),
@@ -1489,16 +1463,40 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let localViewerState: { target: string | undefined; cols: number; rows: number } | undefined;
   let localViewerDirty = true;
   let redrawQueued = false;
-  /**
-   * The writer an outstanding content refresh was requested from (see
-   * scheduleContentRedraw). Every composition clears it: a composition reads
-   * every current fact, so a later refresh call for it does nothing.
-   */
-  let contentRefreshWriter: MainWriter | undefined;
-  let hostGraphicsEnabled = false;
   let negotiationReady = false;
-  let observedFlags = 0;
-  let passiveInputListener: ((data: string | Buffer) => void) | undefined;
+  /**
+   * The ONE owner of the physical terminal, its frame writer and keyboard
+   * observer, and the external-editor handoff. Main keeps the shutdown latch it
+   * reads, and says what a handoff means to the other presentation owners.
+   */
+  const outerTerminal = createOuterTerminal({
+    devices: dependencies,
+    stopping: () => shutdownRequested,
+    requestStop: requestShutdown,
+    input: handleTerminalInput,
+    resized: handleTerminalResize,
+    keyboardChanged: () => {
+      pointer.syncCapture();
+      scheduleRedraw();
+    },
+    releaseModes: (policy) => pointer.releaseCapture(policy),
+    handoff: {
+      beginning: () => {
+        // The handoff retires every geometry-bound receipt: the terminal is handed to
+        // the editor and repainted, so a remote New receipt composed before it is dead.
+        features.suspend();
+        // No held gesture or host-pane press survives a TTY handoff; an abandoned
+        // gesture's button stays fenced, so its release still cannot reach a child.
+        pointer.suspend();
+      },
+      framesForgotten: () => pointer.forgetFrames(),
+      resumed: () => pointer.syncCapture(),
+      ended: () => {
+        reconcileLayout(false);
+        scheduleRedraw();
+      },
+    },
+  });
   /**
    * The ONE owner of pointer input: written-frame evidence, held buttons, the
    * outer reporting modes, and the edge-hold timer. Main offers it frames and
@@ -1506,8 +1504,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    */
   const pointer = createOuterPointer({
     facts: () => ({
-      phase: shutdownRequested ? "stopped" : externalEditorActive ? "suspended" : "active",
-      terminalStarted: terminal !== undefined && terminalStarted,
+      ...terminalPhase(),
       layout,
       sidebar,
     }),
@@ -1523,24 +1520,17 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    */
   const features = createFeatureFrameOwner({
     facts: () => ({
-      phase: shutdownRequested ? "stopped" : externalEditorActive ? "suspended" : "active",
-      terminalStarted: terminal !== undefined && terminalStarted,
+      ...terminalPhase(),
       sidebar,
     }),
-    screen: () => terminal === undefined ? undefined : {
-      cols: clampDimension(terminal.columns, 80),
-      rows: clampDimension(terminal.rows, 24),
-    },
+    screen: () => outerTerminal.facts().opened ? outerTerminal.size() : undefined,
     layoutAt: currentHostLayout,
     preparedDelete: () => remoteSavedPrepared,
-    requireWrite: () => writer?.invalidate?.(),
+    requireWrite: () => outerTerminal.invalidate(),
   });
   let forcedCount = 0;
   let remainingCount = 0;
   let shutdownPromise: Promise<void> | undefined;
-  let externalEditorActive = false;
-  let externalEditorAbort: AbortController | undefined;
-  let externalEditorTask: Promise<string | undefined> | undefined;
   const createTasks = new Set<Promise<void>>();
   // One close per row: the shared fence for BOTH the local `d`/Delete route and
   // the owner-side Close provider, and the existing shutdown barrier that awaits
@@ -1664,8 +1654,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   const runFinished = new Promise<number>((resolve) => { finishRun = resolve; });
 
   const onSignal = (): void => requestShutdown(false);
-  const onInputEnd = (): void => requestShutdown(false);
-  const onOutputError = (): void => requestShutdown(true);
   const removeOuterListeners = (): void => {
     for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
       try {
@@ -1674,22 +1662,13 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         cleanupFailure = true;
       }
     }
-    try {
-      dependencies.stdin.removeListener("end", onInputEnd);
-    } catch {
-      cleanupFailure = true;
-    }
-    try {
-      dependencies.stdout.removeListener("error", onOutputError);
-    } catch {
-      cleanupFailure = true;
-    }
+    if (!outerTerminal.unwatchStreams()) cleanupFailure = true;
   };
 
   function requestShutdown(failed: boolean): void {
     shutdownRequested = true;
     if (failed) runtimeFailure = true;
-    try { externalEditorAbort?.abort(); } catch { /* exact child ownership is contained by the helper */ }
+    outerTerminal.abortEditor();
     if (startupComplete) beginShutdown();
   }
 
@@ -1697,8 +1676,16 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     dependencies.signals.on("SIGTERM", onSignal);
     dependencies.signals.on("SIGHUP", onSignal);
     dependencies.signals.on("SIGINT", onSignal);
-    dependencies.stdin.on("end", onInputEnd);
-    dependencies.stdout.on("error", onOutputError);
+    outerTerminal.watchStreams();
+  }
+
+  /** What the presentation owners need to know about this host and its terminal. */
+  function terminalPhase(): { phase: "active" | "suspended" | "stopped"; terminalStarted: boolean } {
+    const { started, editing } = outerTerminal.facts();
+    return {
+      phase: shutdownRequested ? "stopped" : editing ? "suspended" : "active",
+      terminalStarted: started,
+    };
   }
 
   function findActiveView(): NativeInstanceView | undefined {
@@ -1853,7 +1840,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       };
       sidebar?.showError(remoteContentStatus.message);
     } else {
-      const pane = currentHostLayout(clampDimension(terminal?.columns, 80), clampDimension(terminal?.rows, 24)).native;
+      const outer = outerTerminal.size();
+      const pane = currentHostLayout(outer.cols, outer.rows).native;
       const cols = clampDimension(pane.cols, 80);
       const rows = clampDimension(pane.rows, 24);
       const selectionGeneration = contentSelectionGeneration;
@@ -2160,7 +2148,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     features.peerStateChanged();
     // A hidden/narrow sidebar may need a visible non-focusing alert band. Only
     // the compositor/one viewer owner changes geometry; this never selects a row.
-    if (!externalEditorActive) reconcileLayout(true);
+    if (!outerTerminal.facts().editing) reconcileLayout(true);
     scheduleRedraw();
   }
 
@@ -2170,8 +2158,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     try { current = peerCoordinator?.read() ?? peerUiSnapshot; } catch { return; }
     if (!current?.consents.some((consent) => consent.id === id && consent.kind === "incoming")) return;
     peerBellAttempts.add(id);
-    if (!current.settings?.bellEnabled || !terminalStarted || !terminal) return;
-    try { terminal.write("\x07"); } catch { /* Best-effort attempt only; no retries, fallback, or shutdown. */ }
+    // Best-effort attempt only; no retries, fallback, or shutdown.
+    if (current.settings?.bellEnabled) outerTerminal.ring();
   }
 
   function startPeerNetworking(): void {
@@ -2352,16 +2340,13 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   }
 
   function writeOwnedMouseSequence(sequence: string): boolean {
-    if (!terminal || !terminalStarted) return false;
-    try {
-      terminal.write(sequence);
-      return true;
-    } catch {
+    const outcome = outerTerminal.write(sequence);
+    if (outcome === "failed") {
       runtimeFailure = true;
       shutdownRequested = true;
       if (startupComplete) beginShutdown();
-      return false;
     }
+    return outcome === "written";
   }
 
   /** What the focused Main content asks the outer terminal to report right now. */
@@ -2407,34 +2392,18 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    * UI, focus, layout, and input keep the immediate scheduleRedraw.
    */
   function scheduleContentRedraw(): void {
-    const current = writer;
-    if (current !== undefined && current.hasPendingFrame?.() === true && current.requestFrameRefresh !== undefined) {
-      // One outstanding request to this writer already covers this change.
-      if (contentRefreshWriter === current) return;
-      contentRefreshWriter = current;
-      current.requestFrameRefresh(() => {
-        // A composition since the request already drew these changes.
-        if (contentRefreshWriter !== current) return;
-        contentRefreshWriter = undefined;
-        scheduleRedraw();
-      });
-      return;
-    }
-    scheduleRedraw();
+    if (!outerTerminal.deferToPendingFrame(scheduleRedraw)) scheduleRedraw();
   }
 
   function scheduleRedraw(): void {
-    if (redrawQueued || shutdownRequested || externalEditorActive || !writer || !sidebar || !terminal) return;
+    if (redrawQueued || shutdownRequested || !sidebar || !outerTerminal.acceptsFrames()) return;
     redrawQueued = true;
     queueMicrotask(() => {
       redrawQueued = false;
-      if (shutdownRequested || externalEditorActive || !writer || !sidebar || !terminal) return;
-      // This composition reads every current fact, including deferred content.
-      contentRefreshWriter = undefined;
+      if (shutdownRequested || !sidebar || !outerTerminal.acceptsFrames()) return;
       try {
-        const cols = clampDimension(terminal.columns, 80);
-        const rows = clampDimension(terminal.rows, 24);
-        const currentLayout = currentHostLayout(cols, rows);
+        const outer = outerTerminal.beginFrame();
+        const currentLayout = currentHostLayout(outer.cols, outer.rows);
         features.revokeSavedDelete();
         pointer.layoutChanging(currentLayout, "compose");
         layout = currentLayout;
@@ -2626,9 +2595,9 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // A frame that authorizes something else than the last one needs its own
         // actual write, even when the composed bytes are identical.
         const pointerFrame = pointer.offer(mousePresentation);
-        if (pointerFrame.requiresWrite) writer.invalidate?.();
+        if (pointerFrame.requiresWrite) outerTerminal.invalidate();
         const featureFrame = drawnFeatures.offer();
-        writer.submit(composed, cols, rows, (disposition: SessionHostFrameDisposition) => {
+        outerTerminal.submit(composed, outer, (disposition) => {
           // Pointer evidence and held gestures settle first, on every disposition.
           pointerFrame.settle(disposition);
           featureFrame.settle(disposition);
@@ -2644,7 +2613,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // A held gesture is authorized by exactly those maps, so it ends with them
     // while its pressed button stays fenced.
     pointer.revoke();
-    writer?.invalidate?.();
+    outerTerminal.invalidate();
   }
 
   function publishDiagnosticsWarning(): void {
@@ -2669,13 +2638,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     } catch {
       // Diagnostics are best effort; parsing and rendering continue.
     }
-  }
-
-  function createFrameWriter(): MainWriter {
-    return dependencies.createWriter(dependencies.stdout, {
-      graphicsEnabled: hostGraphicsEnabled,
-      onError: () => requestShutdown(true),
-    });
   }
 
   /** The bounded placeholder of a remembered slot with no manager row. */
@@ -3301,8 +3263,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     readonly source: NativeIoInputSource;
     readonly inputModes?: TerminalInputModes;
   }): WrittenRemoteNativeInput | undefined {
-    if (!nativeIoBridgeEnabled || shutdownRequested || externalEditorActive) return undefined;
-    if (terminal === undefined || !terminalStarted || sidebar === undefined) return undefined;
+    if (!nativeIoBridgeEnabled || shutdownRequested) return undefined;
+    if (!outerTerminal.isLive() || sidebar === undefined) return undefined;
     if (sidebar.focus !== "main") return undefined;
     const { written: shown, latest } = pointer.evidence();
     const currentLayout = layout;
@@ -3472,7 +3434,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       // This covers keyboard, paste, and pointer submissions alike: the owner's
       // echo returns on the remote viewport after a round trip, so the next local
       // frame is taken promptly for the window instead of waiting out the interval.
-      writer?.expedite?.(REMOTE_INPUT_EXPEDITE_MS);
+      outerTerminal.expedite(REMOTE_INPUT_EXPEDITE_MS);
       // One truthful settlement: only a fixed `not-sent` may say nothing was sent;
       // `unknown`, a rejection, or no recognizable outcome stays UNCERTAIN.
       const settle = (result: NativeInputSendResult | undefined): void => {
@@ -3519,7 +3481,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    */
   function routeRemoteForward(data: string): void {
     try {
-      if (!nativeIoBridgeEnabled || terminal === undefined) return;
+      if (!nativeIoBridgeEnabled || !outerTerminal.facts().opened) return;
       if (refuseWhileViewerInputOff()) return;
       if (data.startsWith(BRACKETED_PASTE_START)) {
         if (!data.endsWith(BRACKETED_PASTE_END)
@@ -3532,7 +3494,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         submitRemoteNativeInput("paste", body);
         return;
       }
-      submitRemoteNativeInput("keyboard", normalizeNativeSourceInput(data, terminal.kittyProtocolActive));
+      submitRemoteNativeInput("keyboard", normalizeNativeSourceInput(data, outerTerminal.usesKittyKeys()));
     } catch {
       showRemoteInputNotice(REMOTE_INPUT_NOT_SENT_MESSAGE);
     }
@@ -3609,7 +3571,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    */
   function handleRemoteNativeCopy(receipt: PeerNativeCopyReceipt): void {
     try {
-      if (!nativeIoBridgeEnabled || terminal === undefined) return;
+      if (!nativeIoBridgeEnabled || !outerTerminal.facts().opened) return;
       const source = receipt.source;
       const event = receipt.event;
       // Validate the producer's own facts against the source it rode with. Two
@@ -3647,9 +3609,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       // this unchanged producer bound; it is carried here in full, never shrunk.
       if (typeof encoded !== "string" || encoded.length === 0
         || encoded.length > NATIVE_COPY_MAX_ENCODED_CHARS) return;
-      try {
-        terminal.write(`\x1b]52;c;${encoded}\x07`);
-      } catch {
+      if (outerTerminal.copy(encoded) === "failed") {
         // Never the exception text, payload, or stack: a fixed code only.
         clipboardDiagnostics.note(source.sessionId, "clipboard-terminal-write-failed");
       }
@@ -3659,11 +3619,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   }
 
   function reconcileLayout(resizeChildren: boolean): void {
-    if (!terminal || !sidebar || shutdownRequested) return;
+    if (!outerTerminal.facts().opened || !sidebar || shutdownRequested) return;
     try {
-      const cols = clampDimension(terminal.columns, 80);
-      const rows = clampDimension(terminal.rows, 24);
-      const next = currentHostLayout(cols, rows);
+      const outer = outerTerminal.size();
+      const next = currentHostLayout(outer.cols, outer.rows);
       // Abandons any held gesture this layout no longer draws.
       pointer.layoutChanging(next, "reconcile");
       layout = next;
@@ -3704,7 +3663,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    */
   function nativeClipboardMainGuards(id: string): boolean {
     const { written: shown, latest } = pointer.evidence();
-    return terminal !== undefined && terminalStarted && !shutdownRequested && !externalEditorActive
+    return outerTerminal.isLive() && !shutdownRequested
       && sidebar?.focus === "main" && localActiveId() === id && layout !== undefined
       && layout.form === undefined
       && shown?.focus === "main" && latest?.focus === "main"
@@ -3740,9 +3699,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // display, and geometry check submits the generated request; a successful
     // write only proves the request left the host, never that the client
     // clipboard changed, so success adds no host status or diagnostic.
-    try {
-      terminal!.write(`\x1b]52;c;${event.encoded}\x07`);
-    } catch {
+    if (outerTerminal.copy(event.encoded) === "failed") {
       // Never the exception text, payload, or stack: a fixed code only.
       clipboardDiagnostics.note(id, "clipboard-terminal-write-failed");
     }
@@ -3764,23 +3721,20 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // the child this copy rode in from; a mismatch is a stale view, not a route.
     if (view.backend !== event.backend) return;
     if (!nativeClipboardMainGuards(id)) return;
-    const surface = terminal;
-    if (surface === undefined) return;
     const encoded = event.encoded;
     // The manager re-validated this payload as canonical base64 UTF-8 text under the
     // unchanged producer bound; it is carried here in full, never shrunk.
     if (typeof encoded !== "string" || encoded.length === 0
       || encoded.length > NATIVE_COPY_MAX_ENCODED_CHARS) return;
-    try {
-      surface.write(`\x1b]52;c;${encoded}\x07`);
-    } catch {
+    if (outerTerminal.copy(encoded) === "failed") {
       // Never the exception text, payload, or stack: a fixed code only.
       clipboardDiagnostics.note(id, "clipboard-terminal-write-failed");
     }
   }
 
   function routeForward(data: string): void {
-    if (!terminal || !sidebar || sidebar.focus !== "main" || shutdownRequested || externalEditorActive) return;
+    const { opened, editing } = outerTerminal.facts();
+    if (!opened || !sidebar || sidebar.focus !== "main" || shutdownRequested || editing) return;
     // A deliberately selected remote viewport never falls back to a local row.
     // With the default bridge it routes one caller-normalized native submission to
     // that exact selected stream while this viewer's preference is on (Off is a
@@ -3794,7 +3748,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     const surface = manager.surface(view.id);
     if (!surface) return;
     try {
-      const sourceNormalized = normalizeNativeSourceInput(data, terminal.kittyProtocolActive);
+      const sourceNormalized = normalizeNativeSourceInput(data, outerTerminal.usesKittyKeys());
       const viewport = nativeInputAuthority(view.id);
       // A mouse packet claims a cell of the displayed content. With no written,
       // current snapshot for that row there is no defensible viewport, so the
@@ -3808,7 +3762,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // The echo of this keystroke, paste, or click arrives on the row's next
         // output; let it be drawn at the next frame rather than the next
         // redraw-interval slot.
-        writer?.expedite?.(LOCAL_INPUT_EXPEDITE_MS);
+        outerTerminal.expedite(LOCAL_INPUT_EXPEDITE_MS);
       }
     } catch {
       // The process may have exited between the snapshot and write. Never
@@ -3877,7 +3831,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   }
 
   function handleTerminalInput(data: string): void {
-    if (shutdownRequested || externalEditorActive || !sidebar) return;
+    if (shutdownRequested || !sidebar) return;
     try {
       const mouse = parseMouseInput(data);
       if (mouse !== undefined) {
@@ -3936,93 +3890,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // next frame is a complete repaint even when content and geometry did not
     // change. The injected writer seam may omit invalidation; the real writer
     // always implements it.
-    writer?.invalidate?.();
+    outerTerminal.invalidate();
     reconcileLayout(true);
-  }
-
-  async function handoffExternalEditor(
-    text: string,
-    maxTextBytes?: number,
-    preserveFinalLineTerminator?: boolean,
-  ): Promise<string | undefined> {
-    if (externalEditorActive || shutdownRequested || !terminal || !terminalStarted) {
-      throw new Error("external editor handoff is unavailable");
-    }
-    externalEditorActive = true;
-    // The handoff retires every geometry-bound receipt: the terminal is handed to
-    // the editor and repainted, so a remote New receipt composed before it is dead.
-    features.suspend();
-    // No held gesture or host-pane press survives a TTY handoff; an abandoned
-    // gesture's button stays fenced, so its release still cannot reach a child.
-    pointer.suspend();
-    const controller = new AbortController();
-    externalEditorAbort = controller;
-    let terminalPaused = false;
-    try {
-      await terminal.drainInput(INPUT_DRAIN_MAX_MS, INPUT_DRAIN_IDLE_MS);
-      if (shutdownRequested || controller.signal.aborted) return undefined;
-      const activeWriter = writer;
-      writer = undefined;
-      pointer.forgetFrames();
-      if (!activeWriter) {
-        requestShutdown(true);
-        throw new Error("external editor handoff is unavailable");
-      }
-      let writerSettled = false;
-      try {
-        writerSettled = await activeWriter.close();
-      } catch {
-        writerSettled = false;
-      }
-      if (!writerSettled) {
-        requestShutdown(true);
-        throw new Error("external editor handoff could not settle terminal output");
-      }
-      if (shutdownRequested || controller.signal.aborted) return undefined;
-      if (!pointer.releaseCapture("stop-on-failure")) {
-        requestShutdown(true);
-        throw new Error("terminal handoff failed");
-      }
-      try {
-        terminal.stop();
-      } catch {
-        requestShutdown(true);
-        throw new Error("terminal handoff failed");
-      }
-      terminalStarted = false;
-      terminalPaused = true;
-      // Only a generic text field reports its own bound and line shape (#653);
-      // every existing field keeps the original call shape exactly.
-      const result = await dependencies.runExternalEditor(text, {
-        env: snapshot.env,
-        cwd: snapshot.startupCwd,
-        signal: controller.signal,
-        ...(maxTextBytes === undefined ? {} : { maxTextBytes }),
-        ...(preserveFinalLineTerminator === undefined ? {} : { preserveFinalLineTerminator }),
-      });
-      if (shutdownRequested || controller.signal.aborted) return undefined;
-      return result;
-    } finally {
-      if (externalEditorAbort === controller) externalEditorAbort = undefined;
-      if (!shutdownRequested && terminalPaused && terminal) {
-        try {
-          const resumedWriter = createFrameWriter();
-          writer = resumedWriter;
-          resumedWriter.start();
-          if (shutdownRequested) throw new Error("terminal output could not be restored");
-          terminal.start(handleTerminalInput, handleTerminalResize);
-          terminalStarted = true;
-          pointer.syncCapture();
-        } catch {
-          requestShutdown(true);
-        }
-      }
-      externalEditorActive = false;
-      if (!shutdownRequested) {
-        reconcileLayout(false);
-        scheduleRedraw();
-      }
-    }
   }
 
   function startExternalEditor(
@@ -4030,13 +3899,15 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     maxTextBytes?: number,
     preserveFinalLineTerminator?: boolean,
   ): Promise<string | undefined> {
-    const task = handoffExternalEditor(text, maxTextBytes, preserveFinalLineTerminator);
-    externalEditorTask = task;
-    void task.then(
-      () => { if (externalEditorTask === task) externalEditorTask = undefined; },
-      () => { if (externalEditorTask === task) externalEditorTask = undefined; },
-    );
-    return task;
+    return outerTerminal.lendToEditor((signal) => dependencies.runExternalEditor(text, {
+      env: snapshot.env,
+      cwd: snapshot.startupCwd,
+      signal,
+      // Only a generic text field reports its own bound and line shape (#653);
+      // every existing field keeps the original call shape exactly.
+      ...(maxTextBytes === undefined ? {} : { maxTextBytes }),
+      ...(preserveFinalLineTerminator === undefined ? {} : { preserveFinalLineTerminator }),
+    }));
   }
 
   /** The observation-only feature of the existing owner Create/resync controller. */
@@ -4237,7 +4108,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    */
   function createWorkspaceFrameStillCurrent(requestId: number): boolean {
     const geometry = createWorkspaceFrameProofs.get(requestId);
-    if (geometry === undefined || shutdownRequested || externalEditorActive || !terminalStarted) return false;
+    if (geometry === undefined || shutdownRequested || !outerTerminal.isLive()) return false;
     return features.formGeometryIsCurrent(geometry);
   }
 
@@ -4341,8 +4212,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
 
   /** Snapshot actual title-line columns for the layout with the sidebar shown. */
   function sidebarTitleColumnsSnapshot(): number {
-    const cols = clampDimension(terminal?.columns, 80);
-    const rows = clampDimension(terminal?.rows, 24);
+    const { cols, rows } = outerTerminal.size();
     const visibleLayout = computeHostLayout(cols, rows, { sidebarVisible: true, focus: "sidebar" });
     return visibleLayout.sidebar?.cols ?? cols;
   }
@@ -6061,7 +5931,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   function writtenRemoteCloseRow(
     target: { readonly hostId: string; readonly hostRunId: string | null; readonly rowId: string },
   ): SidebarRemoteCloseRow | undefined {
-    if (shutdownRequested || externalEditorActive || !terminal || !terminalStarted || !sidebar) return undefined;
+    if (shutdownRequested || !outerTerminal.isLive() || !sidebar) return undefined;
     if (target.hostRunId === null || target.hostRunId.length === 0) return undefined;
     if (sidebar.focus !== "sidebar" || !sidebar.visible) return undefined;
     if (layout === undefined) return undefined;
@@ -6075,8 +5945,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     if (drawn === undefined || !sameRemoteCloseRow(drawn, latest.sidebar.remoteClose)) return undefined;
     if (drawn.focus !== "sidebar" || drawn.hostRunId === null) return undefined;
     // The terminal geometry must still be the geometry that was written.
-    const cols = clampDimension(terminal.columns, 80);
-    const rows = clampDimension(terminal.rows, 24);
+    const { cols, rows } = outerTerminal.size();
     if (shown.layout.cols !== cols || shown.layout.rows !== rows) return undefined;
     if (shown.layout.sidebar === undefined
       || shown.layout.sidebar.cols !== drawn.cols || shown.layout.sidebar.rows !== drawn.rows) return undefined;
@@ -6390,13 +6259,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   function openRemoteNativeNameEdit(
     action: Extract<SidebarAction, { type: "edit-remote-native" }>,
   ): void {
-    if (sidebar === undefined || shutdownRequested || externalEditorActive || !terminal || !terminalStarted) return;
+    if (sidebar === undefined || shutdownRequested || !outerTerminal.isLive()) return;
+    const outer = outerTerminal.size();
     const { written, latest } = pointer.evidence();
     const shown = written?.sidebar.remoteNativeEdit;
     if (shown === undefined || !sameRemoteNativeEditRow(shown, latest?.sidebar.remoteNativeEdit)
       || written?.remoteCloseEpoch !== remoteCloseHighlightEpoch || latest?.remoteCloseEpoch !== remoteCloseHighlightEpoch
-      || written.layout.cols !== clampDimension(terminal.columns, 80)
-      || written.layout.rows !== clampDimension(terminal.rows, 24)
+      || written.layout.cols !== outer.cols
+      || written.layout.rows !== outer.rows
       || shown.hostId !== action.hostId || shown.hostRunId !== action.hostRunId
       || shown.rowId !== action.rowId || shown.backend !== action.backend
       || shown.nativeNameSelection !== action.nativeNameSelection) {
@@ -6672,7 +6542,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   ): void {
     createOnPeerAttempt = attempt;
     const stillCurrent = (): boolean => {
-      if (shutdownRequested || externalEditorActive) return false;
+      if (shutdownRequested || outerTerminal.facts().editing) return false;
       if (createOnPeerAttempt !== attempt) return false;
       const activeSidebar = sidebar;
       if (activeSidebar === undefined) return false;
@@ -6738,7 +6608,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    */
   function launchCreateOnPeer(action: Extract<SidebarAction, { type: "create-on-peer" | "create-native-on-peer" }>): void {
     const activeSidebar = sidebar;
-    if (activeSidebar === undefined || shutdownRequested || terminal === undefined) return;
+    if (activeSidebar === undefined || shutdownRequested || !outerTerminal.facts().opened) return;
     const native = action.type === "create-native-on-peer";
     // The one-shot receipt is consumed BEFORE dispatch, so this same submission
     // can never be sent twice.
@@ -6923,8 +6793,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     markAdmitted: (requestId: number) => void,
   ): RemoteSavedAdmission | undefined {
     const activeSidebar = sidebar;
-    if (activeSidebar === undefined || shutdownRequested || externalEditorActive
-      || terminal === undefined || !terminalStarted) return undefined;
+    if (activeSidebar === undefined || shutdownRequested || !outerTerminal.isLive()) return undefined;
     const proof = features.consumeSavedPicker({
       pickerId: intent.pickerId,
       revision: intent.revision,
@@ -6957,8 +6826,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     markAdmitted: (requestId: number) => void,
   ): RemoteSavedAdmission | undefined {
     const activeSidebar = sidebar;
-    if (activeSidebar === undefined || shutdownRequested || externalEditorActive
-      || terminal === undefined || !terminalStarted) return undefined;
+    if (activeSidebar === undefined || shutdownRequested || !outerTerminal.isLive()) return undefined;
     const prepared = remoteSavedPrepared;
     if (prepared === undefined
       || prepared.pickerId !== intent.pickerId || prepared.revision !== intent.revision
@@ -7006,7 +6874,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     admission: RemoteSavedAdmission,
     slotCurrent: () => boolean,
   ): boolean {
-    if (shutdownRequested || externalEditorActive || terminal === undefined || !terminalStarted) return false;
+    if (shutdownRequested || !outerTerminal.isLive()) return false;
     const activeSidebar = sidebar;
     if (activeSidebar === undefined) return false;
     if (!slotCurrent()) return false;
@@ -7784,46 +7652,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     shutdownPromise = Promise.resolve().then(async () => {
       let shutdownResult: ShutdownResult | undefined;
 
-      const editorTask = externalEditorTask;
-      if (editorTask) await Promise.allSettled([editorTask]);
-
-      // Stop only mouse modes this host enabled. Unknown pre-existing modes
-      // and foreign listeners are never guessed at or reset.
-      if (terminalStarted && !pointer.releaseCapture("attempt-all")) cleanupFailure = true;
-
-      if (observerListenerAttached && passiveInputListener) {
-        try {
-          dependencies.stdin.removeListener("data", passiveInputListener);
-        } catch {
-          cleanupFailure = true;
-        }
-        observerListenerAttached = false;
-      }
-      try {
-        observer?.dispose();
-      } catch {
-        cleanupFailure = true;
-      }
-      if (terminalStartAttempted && terminal && !externalEditorActive) {
-        try {
-          await terminal.drainInput(INPUT_DRAIN_MAX_MS, INPUT_DRAIN_IDLE_MS);
-        } catch {
-          cleanupFailure = true;
-        }
-        try {
-          terminal.stop();
-        } catch {
-          cleanupFailure = true;
-        }
-        terminalStarted = false;
-      }
-
-      try {
-        const flushed = await writer?.close();
-        if (flushed === false) cleanupFailure = true;
-      } catch {
-        cleanupFailure = true;
-      }
+      // The editor settles, then the terminal is restored and its output closed.
+      if (!await outerTerminal.close()) cleanupFailure = true;
 
       if (manager) {
         if (shutdownTask) {
@@ -7984,7 +7814,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
 
   try {
     addOuterListeners();
-    if (dependencies.stdin.readableEnded) {
+    if (outerTerminal.inputEnded()) {
       requestShutdown(false);
       startupComplete = true;
       beginShutdown();
@@ -8018,18 +7848,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       return await runFinished;
     }
 
-    observer = dependencies.createObserver({
-      onChange: (flags) => {
-        observedFlags = flags & 7;
-        pointer.syncCapture();
-        scheduleRedraw();
-      },
-    });
-    terminal = dependencies.createTerminal();
-    const initialCols = clampDimension(terminal.columns, 80);
-    const initialRows = clampDimension(terminal.rows, 24);
+    outerTerminal.open();
+    const { cols: initialCols, rows: initialRows } = outerTerminal.size();
     sessionSetup = dependencies.createSessionSetup({ env: snapshot.env });
-    hostGraphicsEnabled = sessionSetup.nativeSetup && supportsSessionHostKittyGraphics(snapshot.env);
+    const graphics = sessionSetup.nativeSetup && supportsSessionHostKittyGraphics(snapshot.env);
     if (typeof sessionSetup.nativeAgentDir === "string" && sessionSetup.nativeAgentDir !== "") {
       hostShortcutAgentDir = sessionSetup.nativeAgentDir;
       let readResult: HostShortcutConfigReadResult;
@@ -8569,7 +8391,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       env: snapshot.env,
       cols: layout.native.cols,
       rows: layout.native.rows,
-      getSupportedKeyboardFlags: () => terminal?.kittyProtocolActive ? observedFlags & 7 : 0,
+      getSupportedKeyboardFlags: () => outerTerminal.keyboardFlags(),
       onChange: (id) => noteManagerChanged(id),
       // A managed Windows Claude launch uses the same durable roster slot as POSIX.
       // Its launcher carries the route in hook arguments rather than the environment.
@@ -8662,28 +8484,12 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         ? {}
         : { nativeCodexCallbackHandshakeVersion: true }),
     });
-    writer = createFrameWriter();
-
-    passiveInputListener = (data): void => {
-      if (!externalEditorActive) observer?.feed(data);
-    };
-    dependencies.stdin.on("data", passiveInputListener);
-    observerListenerAttached = true;
-    if (shutdownRequested) {
+    outerTerminal.prepare({ graphics });
+    if (shutdownRequested || !outerTerminal.start()) {
       startupComplete = true;
       beginShutdown();
       return await runFinished;
     }
-
-    writer.start();
-    if (shutdownRequested) {
-      startupComplete = true;
-      beginShutdown();
-      return await runFinished;
-    }
-    terminalStartAttempted = true;
-    terminal.start(handleTerminalInput, handleTerminalResize);
-    terminalStarted = true;
     if (loggingWarning) sidebar.openLoggingSettings(loggingWarning, shortcutWarning);
     else if (shortcutWarning) sidebar.openShortcutSettings(shortcutWarning);
     syncRosterAndSchedule();
@@ -8692,8 +8498,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     if (!shutdownRequested) startPeerNetworking();
     if (shutdownRequested) beginShutdown();
     else {
-      await observer.wait();
-      observedFlags = observer.flags & 7;
+      await outerTerminal.settleKeyboard();
       // Restore the globally persisted roster before any deliberate user action
       // is admitted: restored rows keep their remembered order and the
       // remembered active entry is applied only while no later deliberate

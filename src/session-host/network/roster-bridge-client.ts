@@ -64,22 +64,14 @@
  * lost reply or an elapsed deadline is `unknown` and is never retried, replayed,
  * cancelled, or turned into a local row.
  *
- * The optional Saved catalog exchange rides the same channel, and only when the
- * caller explicitly offered and the owner acknowledged
- * {@link ROSTER_BRIDGE_SAVED_CAPABILITY}. {@link RosterBridgeViewer.saved} names
- * the exact current owner run of this live subscription (an empty roster is
- * fine), uses one fresh correlation id and the channel's shared strictly
- * increasing Saved attempt number, and answers with the same three-way fixed
- * result union. One Saved operation is pending per channel: a newer read
- * supersedes an older read (which settles `unknown`), while a resume or delete is
- * never superseded, and anything else is refused `busy` before submission. A
- * window is accepted only when it matches this side's own pending request (same
- * run; same catalog for search; same catalog and result for window; same offset),
- * states a coherent full total, makes progress, and arrives as an exact
- * begin/page/end sequence with unique ids inside the existing bounds; anything
- * else fails closed. The owner's delete policy is only described here
- * (`saved.policy`), starts unknown, and returns to unknown whenever the
- * subscription or channel ends; it never grants anything.
+ * The optional Saved catalog and Review-settings exchanges ride the same channel,
+ * and only when the caller explicitly offered and the owner acknowledged
+ * {@link ROSTER_BRIDGE_SAVED_CAPABILITY} or
+ * {@link ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY}. Each one owns its requests,
+ * answers, and described policy in its own module. This binding gives them live
+ * facts about the channel and its one ordered send queue, routes acknowledged
+ * owner frames to them, tells them when a subscription or the channel ends, and
+ * alone fails the channel when one of them reports incoherent owner data.
  *
  * The optional owner NATIVE lane rides the same channel, and only when the owner
  * acknowledged {@link ROSTER_BRIDGE_NATIVE_CAPABILITY}. The owner's advertised
@@ -104,24 +96,6 @@
  * with unknown availability. It adds no frame, field, store, or poll here — a
  * fresher catalog is earned only by the existing explicit {@link
  * RosterBridgeViewer.resync} — and it never relaxes any create admission check.
- *
- * The optional Review-settings lane rides the same authenticated channel, and
- * only when this viewer explicitly offered
- * {@link ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY} and the owner acknowledged
- * it. {@link RosterBridgeViewer.reviewSettings} names one exact current owner
- * run and sends one opaque, bounded UTF-8 JSON envelope (`load` carries none;
- * `save` carries exactly the caller's bytes). Every answer is the same three-way
- * fixed union as the other owner exchanges: an owner result, a positively
- * `not-sent` refusal (no bytes reached the transport), or `unknown` after a
- * write was invoked, a reply was lost, or a deadline elapsed. One request is
- * outstanding per channel and per-binding sequence numbers never replay. A load
- * answer is a complete begin/chunk/end transfer whose exact byte count and
- * SHA-256 must match before any payload is handed to the caller; an incomplete,
- * duplicated, reordered, or mismatched transfer never becomes data. The
- * owner-run-scoped `reviewSettings.policy` is a description only, starts
- * unknown, and returns to unknown with the subscription or channel; it is never
- * authority and the owner checks its live opt-in independently for both
- * operations.
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -149,22 +123,7 @@ import {
   type RemoteNativeCliTarget,
 } from "./peer-create";
 import type { WorkspaceClone } from "../workspace-creation";
-import {
-  isOwnerSavedQuery,
-  isOwnerSavedScalar,
-  type OwnerSavedDeleteFacts,
-  type OwnerSavedDeleteRequest,
-  type OwnerSavedEntry,
-  type OwnerSavedListRequest,
-  type OwnerSavedPolicy,
-  type OwnerSavedResumeFacts,
-  type OwnerSavedResumeRequest,
-  type OwnerSavedSearchRequest,
-  type OwnerSavedWindowFacts,
-  type OwnerSavedWindowRequest,
-  type PeerSavedResult,
-  type PeerSavedSendOptions,
-} from "./peer-saved";
+import type { OwnerSavedPolicy } from "./peer-saved";
 import type {
   OwnerCodexRenameRequest,
   OwnerRenameRequest,
@@ -176,20 +135,15 @@ import { isOwnerCodexRenameRowStillCurrent, isOwnerRenameTupleStillCurrent } fro
 import type { RemoteSessionMetadata } from "./roster-metadata";
 import { parseHostObservation, type HostObservation } from "../host-observation";
 import { isNativeCliBackend, isNativeCliTargetId } from "../session-backend";
-import {
-  REVIEW_SETTINGS_EMPTY_SHA256,
-  ReviewSettingsPayloadAssembler,
-  encodeReviewSettingsEnvelope,
-  isReviewSettingsJsonPayload,
-  reviewSettingsPayloadLimit,
-  type OwnerReviewSettingsPolicyState,
-  type PeerReviewSettingsLoadOutcome,
-  type PeerReviewSettingsLoadRequest,
-  type PeerReviewSettingsResult,
-  type PeerReviewSettingsSaveOutcome,
-  type PeerReviewSettingsSaveRequest,
-  type PeerReviewSettingsSendOptions,
-} from "./peer-review-settings";
+import type { OwnerReviewSettingsPolicyState } from "./peer-review-settings";
+import type {
+  ViewerExchangeAuthority,
+  ViewerExchangeSend,
+  ViewerSendGate,
+  ViewerSendOutcome,
+} from "./roster-bridge-client-exchange";
+import { ViewerReviewSettingsExchange, type RosterBridgeReviewSettingsViewer } from "./roster-bridge-client-review-settings";
+import { ViewerSavedExchange, type RosterBridgeSavedViewer } from "./roster-bridge-client-saved";
 import {
   ROSTER_BRIDGE_CLOSE_CAPABILITY,
   ROSTER_BRIDGE_RECOVER_CAPABILITY,
@@ -219,7 +173,6 @@ import {
   ROSTER_BRIDGE_SAVED_CAPABILITY,
   ROSTER_BRIDGE_SERVICE,
   decodeRosterBridgeFrame,
-  decodeRosterBridgeSavedEntryText,
   encodeRosterBridgeFrame,
   isRosterBridgeIdentifier,
   resolveRosterBridgeBounds,
@@ -234,17 +187,10 @@ import {
   type RosterBridgeRenameResultFrame,
   type RosterBridgeErrorCode,
   type RosterBridgeFrame,
-  type RosterBridgeSavedDeleteResultFrame,
-  type RosterBridgeSavedPolicyFrame,
-  type RosterBridgeSavedRequestFrame,
-  type RosterBridgeSavedResumeResultFrame,
-  type RosterBridgeSavedWindowBeginFrame,
-  type RosterBridgeSavedWindowEndFrame,
-  type RosterBridgeSavedWindowFragmentFrame,
-  type RosterBridgeSavedWindowPageFrame,
-  type RosterBridgeSavedWindowResultFrame,
-  type RosterBridgeReviewSettingsFrame,
 } from "./roster-bridge-protocol";
+
+export type { RosterBridgeReviewSettingsViewer } from "./roster-bridge-client-review-settings";
+export type { RosterBridgeSavedViewer } from "./roster-bridge-client-saved";
 
 /** Whether the projected rows are authoritative now, known to be absent, or merely last seen. */
 export type RosterBridgeProjectionState = "empty" | "current" | "stale";
@@ -379,56 +325,6 @@ export interface RosterBridgeViewerOptions {
    * and never authority: the owner re-reads its live opt-in for every request.
    */
   readonly onReviewSettingsPolicy?: (policy: OwnerReviewSettingsPolicyState | undefined) => void;
-}
-
-/**
- * The viewer's optional Saved catalog surface. Every method never throws and
- * never surfaces a raw error: it answers `owner-result`, a positively `not-sent`
- * refusal, or `unknown`. `options.stillCurrent` is the caller's own last-instant
- * fence, evaluated synchronously at the transport write boundary. The two
- * getters are descriptive only and grant nothing.
- */
-export interface RosterBridgeSavedViewer {
-  /** True only when this owner acknowledged the optional Saved capability. */
-  readonly supported: boolean;
-  /**
-   * The owner's last described delete exposure for the current run, or
-   * `undefined` while unknown (initially, and after any subscription or channel
-   * end). Unknown means Delete stays hidden.
-   */
-  readonly policy: OwnerSavedPolicy | undefined;
-  list(request: OwnerSavedListRequest, options?: PeerSavedSendOptions): Promise<PeerSavedResult<OwnerSavedWindowFacts>>;
-  search(request: OwnerSavedSearchRequest, options?: PeerSavedSendOptions): Promise<PeerSavedResult<OwnerSavedWindowFacts>>;
-  window(request: OwnerSavedWindowRequest, options?: PeerSavedSendOptions): Promise<PeerSavedResult<OwnerSavedWindowFacts>>;
-  resume(request: OwnerSavedResumeRequest, options?: PeerSavedSendOptions): Promise<PeerSavedResult<OwnerSavedResumeFacts>>;
-  remove(request: OwnerSavedDeleteRequest, options?: PeerSavedSendOptions): Promise<PeerSavedResult<OwnerSavedDeleteFacts>>;
-}
-
-/**
- * The viewer's optional Review-settings surface. Every method never throws and
- * never surfaces a raw error: it answers `owner-result`, a positively
- * `not-sent` refusal, or `unknown`. `options.stillCurrent` is the caller's own
- * last-instant fence, evaluated synchronously at each transport write boundary.
- * The policy getter is descriptive only and grants nothing.
- */
-export interface RosterBridgeReviewSettingsViewer {
-  /** True only when this owner acknowledged the optional Review-settings lane. */
-  readonly supported: boolean;
-  /**
-   * The owner's last described opt-in for the current run, or `undefined` while
-   * unknown (initially, and after any subscription or channel end). It is a
-   * description, never authority; the owner checks its live opt-in itself for
-   * both load and save.
-   */
-  readonly policy: OwnerReviewSettingsPolicyState | undefined;
-  load(
-    request: PeerReviewSettingsLoadRequest,
-    options?: PeerReviewSettingsSendOptions,
-  ): Promise<PeerReviewSettingsResult<PeerReviewSettingsLoadOutcome>>;
-  save(
-    request: PeerReviewSettingsSaveRequest,
-    options?: PeerReviewSettingsSendOptions,
-  ): Promise<PeerReviewSettingsResult<PeerReviewSettingsSaveOutcome>>;
 }
 
 export interface RosterBridgeViewer {
@@ -661,98 +557,6 @@ interface PendingNativeRename {
   timer: NodeJS.Timeout | null;
 }
 
-type SavedRequestKind = "list" | "search" | "window" | "resume" | "delete";
-
-type PeerSavedAnyResult =
-  | PeerSavedResult<OwnerSavedWindowFacts>
-  | PeerSavedResult<OwnerSavedResumeFacts>
-  | PeerSavedResult<OwnerSavedDeleteFacts>;
-
-/** A window being staged for the one pending read; never published partially. */
-interface SavedPartialWindow {
-  readonly hostRunId: string;
-  readonly catalogId: string;
-  readonly resultId: string;
-  readonly total: number;
-  readonly issueCount: number;
-  readonly offset: number;
-  readonly rows: number;
-  readonly pageCount: number;
-  entries: OwnerSavedEntry[];
-  ids: Set<string>;
-  pageIndex: number;
-  bytes: number;
-  /** One oversized entry being reassembled from consecutive fragments, if any. */
-  fragment: { readonly parts: number; next: number; texts: string[]; bytes: number } | null;
-}
-
-/**
- * The ONE outstanding Saved operation on this channel. `deadlineAt` is checked
- * directly at the write boundary and on every arriving frame, so a delayed timer
- * dispatch can never let an expired request be submitted or settled late.
- */
-interface PendingSaved {
-  readonly requestId: string;
-  readonly kind: SavedRequestKind;
-  readonly hostRunId: string;
-  readonly catalogId: string | null;
-  readonly resultId: string | null;
-  readonly offset: number;
-  readonly count: number;
-  readonly settle: (result: PeerSavedAnyResult) => void;
-  timer: NodeJS.Timeout | null;
-  deadlineAt: number;
-  window: SavedPartialWindow | null;
-}
-
-type ReviewSettingsRequestKind = "load" | "save";
-
-type PeerReviewSettingsAnyResult =
-  | PeerReviewSettingsResult<PeerReviewSettingsLoadOutcome>
-  | PeerReviewSettingsResult<PeerReviewSettingsSaveOutcome>;
-
-/**
- * The ONE outstanding Review-settings request on this channel. Its request id,
- * operation, and exact run are retained so a reply from another request, lane,
- * or run can never settle it, and its deadline is checked at the write boundary
- * and on every arriving frame.
- */
-interface PendingReviewSettings {
-  readonly requestId: string;
-  readonly kind: ReviewSettingsRequestKind;
-  readonly hostRunId: string;
-  readonly settle: (result: PeerReviewSettingsAnyResult) => void;
-  timer: NodeJS.Timeout | null;
-  deadlineAt: number;
-  /** True once any frame of this request has reached the transport boundary. */
-  submitted: boolean;
-  /** True once the save end frame has reached the transport boundary. */
-  saveEndSubmitted: boolean;
-  /** The owner's one inbound load payload transfer, once its begin arrived. */
-  assembly: ReviewSettingsPayloadAssembler | null;
-}
-
-function isSavedReadKind(kind: SavedRequestKind): boolean {
-  return kind === "list" || kind === "search" || kind === "window";
-}
-
-/** Why a write was refused before it was handed to the transport. */
-type ViewerSendRefusal = "not-ready" | "target-unavailable";
-
-type ViewerSendOutcome =
-  | { readonly ok: true }
-  /** No bytes were handed to the transport: nothing was submitted. */
-  | { readonly ok: false; readonly sent: false; readonly reason: ViewerSendRefusal }
-  /** The transport write was invoked, so acceptance can no longer be excluded. */
-  | { readonly ok: false; readonly sent: true };
-
-/**
- * One last-instant decision, evaluated synchronously inside the write that is
- * about to call `channel.send`. Refusing here is positive proof of a
- * pre-submission lifetime end: the transport was never invoked.
- */
-type ViewerSendGate = () => { readonly allow: true } | { readonly allow: false; readonly reason: ViewerSendRefusal };
-
 type ViewerState = "awaiting_ack" | "ready" | "subscribed" | "failed" | "detached";
 
 interface PartialTransfer {
@@ -927,25 +731,9 @@ class ViewerBinding implements RosterBridgeViewer {
    */
   #pendingNativeRename: PendingNativeRename | null = null;
   #nativeRenameSequence = 0;
-  /** The ONE outstanding Saved operation on this channel, if any. */
-  #pendingSaved: PendingSaved | null = null;
-  /**
-   * This channel's shared Saved anti-replay high-water: advanced once per attempt
-   * and never rewound or reused. A new channel starts at 0.
-   */
-  #savedSequence = 0;
-  /** Described owner delete policy for the current run; `undefined` is unknown. */
-  #savedPolicy: OwnerSavedPolicy | undefined = undefined;
-  readonly #onSavedPolicy: ((policy: OwnerSavedPolicy | undefined) => void) | undefined;
+  readonly #savedExchange: ViewerSavedExchange;
+  readonly #reviewSettingsExchange: ViewerReviewSettingsExchange;
   readonly saved: RosterBridgeSavedViewer;
-  /** The ONE outstanding Review-settings request, if any. Never a queue. */
-  #pendingReviewSettings: PendingReviewSettings | null = null;
-  /** This channel's monotonic Review-settings request high-water. */
-  #reviewSettingsSequence = 0;
-  /** Described owner opt-in for the current run; `undefined` is unknown. */
-  #reviewSettingsPolicy: OwnerReviewSettingsPolicyState | undefined = undefined;
-  readonly #onReviewSettingsPolicy:
-    ((policy: OwnerReviewSettingsPolicyState | undefined) => void) | undefined;
   readonly reviewSettings: RosterBridgeReviewSettingsViewer;
   #helloSettled = false;
   #lastComplete: { readonly hostRunId: string; readonly revision: number; readonly subscriptionId: string } | null = null;
@@ -965,41 +753,15 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#bounds = bounds;
     this.#diagnostic = diagnostic;
     this.peerKey = options.channel.peerKey;
-    this.#onSavedPolicy = typeof options.onSavedPolicy === "function" ? options.onSavedPolicy : undefined;
-    this.#onReviewSettingsPolicy = typeof options.onReviewSettingsPolicy === "function"
-      ? options.onReviewSettingsPolicy
-      : undefined;
-    const binding = this;
-    this.saved = Object.freeze({
-      get supported(): boolean {
-        return binding.#savedSupported();
-      },
-      get policy(): OwnerSavedPolicy | undefined {
-        return binding.#savedPolicy;
-      },
-      list: (request: OwnerSavedListRequest, options?: PeerSavedSendOptions) =>
-        binding.#submitSaved<OwnerSavedWindowFacts>("list", request, options),
-      search: (request: OwnerSavedSearchRequest, options?: PeerSavedSendOptions) =>
-        binding.#submitSaved<OwnerSavedWindowFacts>("search", request, options),
-      window: (request: OwnerSavedWindowRequest, options?: PeerSavedSendOptions) =>
-        binding.#submitSaved<OwnerSavedWindowFacts>("window", request, options),
-      resume: (request: OwnerSavedResumeRequest, options?: PeerSavedSendOptions) =>
-        binding.#submitSaved<OwnerSavedResumeFacts>("resume", request, options),
-      remove: (request: OwnerSavedDeleteRequest, options?: PeerSavedSendOptions) =>
-        binding.#submitSaved<OwnerSavedDeleteFacts>("delete", request, options),
-    });
-    this.reviewSettings = Object.freeze({
-      get supported(): boolean {
-        return binding.#reviewSettingsSupported();
-      },
-      get policy(): OwnerReviewSettingsPolicyState | undefined {
-        return binding.#reviewSettingsPolicy;
-      },
-      load: (request: PeerReviewSettingsLoadRequest, options?: PeerReviewSettingsSendOptions) =>
-        binding.#submitReviewSettings<PeerReviewSettingsLoadOutcome>("load", request, options),
-      save: (request: PeerReviewSettingsSaveRequest, options?: PeerReviewSettingsSendOptions) =>
-        binding.#submitReviewSettings<PeerReviewSettingsSaveOutcome>("save", request, options),
-    });
+    const send: ViewerExchangeSend = (frame, gate, onSubmit) => this.#queueSend(frame, gate, onSubmit);
+    this.#savedExchange = new ViewerSavedExchange(
+      this.#exchangeAuthority(ROSTER_BRIDGE_SAVED_CAPABILITY), send, bounds, options.onSavedPolicy,
+    );
+    this.#reviewSettingsExchange = new ViewerReviewSettingsExchange(
+      this.#exchangeAuthority(ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY), send, bounds, options.onReviewSettingsPolicy,
+    );
+    this.saved = this.#savedExchange.viewer;
+    this.reviewSettings = this.#reviewSettingsExchange.viewer;
     const extra = options.capabilities === undefined ? [] : [...new Set(options.capabilities)];
     // The required baseline and every capability this implementation knows are
     // offered first, and the list is deduplicated: a caller that repeats one must
@@ -1152,8 +914,8 @@ class ViewerBinding implements RosterBridgeViewer {
       || this.#pendingRecoveries.size > 0
       || this.#pendingRename !== null
       || this.#pendingNativeRename !== null
-      || this.#pendingSaved !== null
-      || this.#pendingReviewSettings !== null;
+      || this.#savedExchange.inFlight
+      || this.#reviewSettingsExchange.inFlight;
   }
 
   get supportsRename(): boolean {
@@ -1951,10 +1713,16 @@ class ViewerBinding implements RosterBridgeViewer {
     }
   }
 
-  // ------------------------------------------------------------------ saved
+  // ------------------------------------------------------ optional exchanges
 
-  #savedSupported(): boolean {
-    return this.#capabilities.includes(ROSTER_BRIDGE_SAVED_CAPABILITY);
+  /** What one optional exchange may ask about this channel. Every answer is live. */
+  #exchangeAuthority(capability: string): ViewerExchangeAuthority {
+    return Object.freeze({
+      admitting: () => this.#controlRefusalReason() === null,
+      live: () => !this.#stopRequested && this.#state !== "detached" && this.#state !== "failed",
+      granted: () => this.#capabilities.includes(capability),
+      runCurrent: (hostRunId: string) => this.#runCurrent(hostRunId),
+    });
   }
 
   /**
@@ -1962,7 +1730,7 @@ class ViewerBinding implements RosterBridgeViewer {
    * own complete snapshot (possibly with zero rows) named this run. A run is never
    * guessed, substituted, or carried across a subscription boundary.
    */
-  #savedRunCurrent(hostRunId: string): boolean {
+  #runCurrent(hostRunId: string): boolean {
     const last = this.#lastComplete;
     return this.#state === "subscribed"
       && this.#subscriptionId !== null
@@ -1972,829 +1740,10 @@ class ViewerBinding implements RosterBridgeViewer {
       && last.hostRunId === hostRunId;
   }
 
-  /**
-   * Strict local validation of one Saved request before anything is encoded.
-   * Identifiers must be carryable opaque ids, the query must be well-formed
-   * Unicode (never trimmed or normalized), offsets are safe non-negative
-   * integers, and a window size is 1..maxSnapshotRows.
-   */
-  #readSavedRequest(kind: SavedRequestKind, request: unknown): RosterBridgeSavedRequestFrame | null {
-    if (typeof request !== "object" || request === null || Array.isArray(request)) return null;
-    const record = request as Record<string, unknown>;
-    const id = (key: string): string | null => {
-      const value = record[key];
-      return isRosterBridgeIdentifier(value, this.#bounds) ? value : null;
-    };
-    const hostRunId = id("hostRunId");
-    if (hostRunId === null) return null;
-    const offset = record.offset;
-    const count = record.count;
-    const windowOk = (): boolean => isOwnerSavedScalar(offset)
-      && typeof count === "number"
-      && Number.isSafeInteger(count)
-      && count >= 1
-      && count <= this.#bounds.maxSnapshotRows;
-    // Placeholder correlation values; the real ones are filled in at submission.
-    const requestId = "pending";
-    const sequence = 1;
-    switch (kind) {
-      case "list": {
-        const query = record.query;
-        if (!isOwnerSavedQuery(query) || !windowOk()) return null;
-        return {
-          type: "saved_list_request", requestId, hostRunId, query,
-          offset: offset as number, count: count as number, sequence,
-        };
-      }
-      case "search": {
-        const catalogId = id("catalogId");
-        const query = record.query;
-        if (catalogId === null || !isOwnerSavedQuery(query) || !windowOk()) return null;
-        return {
-          type: "saved_search_request", requestId, hostRunId, catalogId, query,
-          offset: offset as number, count: count as number, sequence,
-        };
-      }
-      case "window": {
-        const catalogId = id("catalogId");
-        const resultId = id("resultId");
-        if (catalogId === null || resultId === null || !windowOk()) return null;
-        return {
-          type: "saved_window_request", requestId, hostRunId, catalogId, resultId,
-          offset: offset as number, count: count as number, sequence,
-        };
-      }
-      case "resume": {
-        const catalogId = id("catalogId");
-        const resultId = id("resultId");
-        const entryId = id("entryId");
-        if (catalogId === null || resultId === null || entryId === null) return null;
-        return { type: "saved_resume_request", requestId, hostRunId, catalogId, resultId, entryId, sequence };
-      }
-      case "delete": {
-        const catalogId = id("catalogId");
-        const resultId = id("resultId");
-        const entryId = id("entryId");
-        const confirmed = record.confirmed;
-        if (catalogId === null || resultId === null || entryId === null || typeof confirmed !== "boolean") return null;
-        return {
-          type: "saved_delete_request", requestId, hostRunId, catalogId, resultId, entryId, confirmed, sequence,
-        };
-      }
-      default:
-        return null;
-    }
-  }
-
-  /**
-   * Submit one Saved request. Every refusal before the transport write is
-   * positively `not-sent`; once `send` was invoked the only honest answers are the
-   * owner's own outcome or `unknown`. A newer read supersedes an older read (which
-   * settles `unknown`); a pending resume or delete is never superseded, so any
-   * colliding request is refused `busy` without being queued. Each attempt takes
-   * the next number from the channel's shared Saved high-water, which is never
-   * rewound, and nothing is ever retried, replayed, or cancelled.
-   */
-  #submitSaved<Outcome>(
-    kind: SavedRequestKind,
-    request: unknown,
-    options: PeerSavedSendOptions | undefined,
-  ): Promise<PeerSavedResult<Outcome>> {
-    if (this.#controlRefusalReason() !== null) return Promise.resolve({ kind: "not-sent", reason: "not-ready" });
-    if (!this.#savedSupported()) return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
-    const shape = this.#readSavedRequest(kind, request);
-    if (shape === null) return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
-    if (!this.#savedRunCurrent(shape.hostRunId)) return Promise.resolve({ kind: "not-sent", reason: "target-unavailable" });
-    const existing = this.#pendingSaved;
-    if (existing !== null && !(isSavedReadKind(kind) && isSavedReadKind(existing.kind))) {
-      return Promise.resolve({ kind: "not-sent", reason: "busy" });
-    }
-    if (this.#savedSequence >= Number.MAX_SAFE_INTEGER) return Promise.resolve({ kind: "not-sent", reason: "limit" });
-    const sequence = this.#savedSequence + 1;
-    const requestId = randomUUID();
-    const frame: RosterBridgeSavedRequestFrame = { ...shape, requestId, sequence };
-    try {
-      // The ONLY size bound on a query is that this one frame fits the lane.
-      encodeRosterBridgeFrame(frame, this.#bounds);
-    } catch {
-      return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
-    }
-    // The older read is superseded: it can no longer settle with owner data.
-    if (existing !== null) this.#settleSaved(existing, { kind: "unknown" });
-    // Advanced now and never rewound, whatever happens to this attempt.
-    this.#savedSequence = sequence;
-    const outcome = deferred<PeerSavedResult<Outcome>>();
-    const pending: PendingSaved = {
-      requestId,
-      kind,
-      hostRunId: shape.hostRunId,
-      catalogId: shape.type === "saved_list_request" ? null : shape.catalogId,
-      resultId: shape.type === "saved_list_request" || shape.type === "saved_search_request" ? null : shape.resultId,
-      offset: "offset" in shape ? shape.offset : 0,
-      count: "count" in shape ? shape.count : 0,
-      // The pending kind fixes which outcome shape can reach this settlement.
-      settle: (result) => outcome.resolve(result as unknown as PeerSavedResult<Outcome>),
-      timer: null,
-      deadlineAt: 0,
-      window: null,
-    };
-    this.#pendingSaved = pending;
-    // The same patience class as Create for the first answer; never a retry.
-    this.#armSavedDeadline(pending, this.#bounds.createResultTimeoutMs);
-    const stillCurrent = options?.stillCurrent;
-    const lifetime = (): ViewerSendRefusal | null => {
-      if (this.#stopRequested || this.#state === "detached" || this.#state === "failed") return "not-ready";
-      if (this.#pendingSaved !== pending) return "not-ready";
-      // Checked directly, not only through the timer: a delayed timer dispatch can
-      // never let an expired request reach the transport.
-      if (Date.now() > pending.deadlineAt) return "not-ready";
-      if (!this.#savedRunCurrent(pending.hostRunId)) return "target-unavailable";
-      return null;
-    };
-    const gate: ViewerSendGate = () => {
-      const before = lifetime();
-      if (before !== null) return { allow: false, reason: before };
-      if (stillCurrent !== undefined) {
-        try {
-          if (stillCurrent() !== true) return { allow: false, reason: "target-unavailable" };
-        } catch {
-          return { allow: false, reason: "target-unavailable" };
-        }
-        // The caller's fence is arbitrary code: re-prove this side's own facts after it.
-        const after = lifetime();
-        if (after !== null) return { allow: false, reason: after };
-      }
-      return { allow: true };
-    };
-    void this.#queueSend(frame, gate).then((written) => {
-      if (written.ok) return;
-      if (!written.sent) {
-        this.#settleSaved(pending, { kind: "not-sent", reason: written.reason });
-        return;
-      }
-      // Invoked and then rejected: the owner may still have accepted it.
-      this.#settleSaved(pending, { kind: "unknown" });
-    });
-    return outcome.promise;
-  }
-
-  #armSavedDeadline(pending: PendingSaved, ms: number): void {
-    if (pending.timer !== null) clearTimeout(pending.timer);
-    pending.deadlineAt = Date.now() + ms;
-    pending.timer = this.#arm(null, ms, () => {
-      pending.timer = null;
-      // Requester patience only: the owner's operation is not cancelled, and
-      // nothing is re-sent on its behalf.
-      this.#settleSaved(pending, { kind: "unknown" });
-    });
-  }
-
-  /** Settle the one pending Saved operation exactly once and release its timer. */
-  #settleSaved(pending: PendingSaved, result: PeerSavedAnyResult): void {
-    if (this.#pendingSaved !== pending) return;
-    this.#pendingSaved = null;
-    if (pending.timer !== null) {
-      clearTimeout(pending.timer);
-      pending.timer = null;
-    }
-    pending.window = null;
-    pending.settle(result);
-  }
-
-  /** Lost channels and stops are never replayed: the pending operation is unknown. */
-  #settleAllSaved(): void {
-    const pending = this.#pendingSaved;
-    if (pending !== null) this.#settleSaved(pending, { kind: "unknown" });
-  }
-
-  /**
-   * The live subscription ended: its run is no longer observed, so a pending read
-   * (which the owner abandons with that subscription) is unknown and the policy
-   * description returns to unknown. A pending resume or delete keeps waiting for
-   * its own correlated answer or deadline.
-   */
-  #endSavedObservation(): void {
-    const pending = this.#pendingSaved;
-    if (pending !== null && isSavedReadKind(pending.kind)) this.#settleSaved(pending, { kind: "unknown" });
-    this.#setSavedPolicy(undefined);
-  }
-
-  #setSavedPolicy(policy: OwnerSavedPolicy | undefined): void {
-    const previous = this.#savedPolicy;
-    if (previous === policy) return;
-    if (previous !== undefined
-      && policy !== undefined
-      && previous.hostRunId === policy.hostRunId
-      && previous.deleteExposed === policy.deleteExposed) return;
-    this.#savedPolicy = policy;
-    const listener = this.#onSavedPolicy;
-    if (listener === undefined) return;
-    try {
-      listener(policy);
-    } catch {
-      // A presentation callback is never load-bearing.
-    }
-  }
-
-  /** The pending operation this frame answers, if it is still in its lifetime. */
-  #savedTarget(requestId: string): PendingSaved | null {
-    const pending = this.#pendingSaved;
-    // Unsolicited, foreign, superseded, or already-settled ids resolve nothing.
-    if (pending === null || pending.requestId !== requestId) return null;
-    if (Date.now() > pending.deadlineAt) {
-      // Expired even if its timer has not been dispatched yet.
-      this.#settleSaved(pending, { kind: "unknown" });
-      return null;
-    }
-    return pending;
-  }
-
-  /** Incoherent data for this side's own pending request fails closed. */
-  #savedViolation(pending: PendingSaved): void {
-    this.#settleSaved(pending, { kind: "unknown" });
-    this.#protocolFailure();
-  }
-
-  #onSavedFrame(frame:
-    | RosterBridgeSavedWindowResultFrame
-    | RosterBridgeSavedWindowBeginFrame
-    | RosterBridgeSavedWindowPageFrame
-    | RosterBridgeSavedWindowFragmentFrame
-    | RosterBridgeSavedWindowEndFrame
-    | RosterBridgeSavedResumeResultFrame
-    | RosterBridgeSavedDeleteResultFrame
-    | RosterBridgeSavedPolicyFrame): void {
-    if (frame.type === "saved_policy") {
-      // A description for a run this side does not currently observe is stale
-      // and is dropped; it can never become the current description.
-      if (!this.#savedRunCurrent(frame.hostRunId)) return;
-      this.#setSavedPolicy(Object.freeze({ hostRunId: frame.hostRunId, deleteExposed: frame.deleteExposed }));
-      return;
-    }
-    const pending = this.#savedTarget(frame.requestId);
-    if (pending === null) return;
-    switch (frame.type) {
-      case "saved_window_result":
-        if (!isSavedReadKind(pending.kind)) {
-          this.#savedViolation(pending);
-          return;
-        }
-        // A fixed answer, before or instead of a transfer; nothing staged survives.
-        this.#settleSaved(pending, { kind: "owner-result", outcome: frame.outcome });
-        return;
-      case "saved_window_begin":
-        this.#onSavedWindowBegin(pending, frame);
-        return;
-      case "saved_window_page":
-        this.#onSavedWindowPage(pending, frame);
-        return;
-      case "saved_window_fragment":
-        this.#onSavedWindowFragment(pending, frame);
-        return;
-      case "saved_window_end":
-        this.#onSavedWindowEnd(pending, frame);
-        return;
-      case "saved_resume_result": {
-        if (pending.kind !== "resume") {
-          this.#savedViolation(pending);
-          return;
-        }
-        const facts = frame.outcome;
-        if (facts.kind === "started" && facts.hostRunId !== pending.hostRunId) {
-          // An answer about another run establishes nothing about this request.
-          this.#settleSaved(pending, { kind: "unknown" });
-          return;
-        }
-        this.#settleSaved(pending, { kind: "owner-result", outcome: facts });
-        return;
-      }
-      case "saved_delete_result":
-        if (pending.kind !== "delete") {
-          this.#savedViolation(pending);
-          return;
-        }
-        this.#settleSaved(pending, { kind: "owner-result", outcome: frame.outcome });
-        return;
-      default:
-        return;
-    }
-  }
-
-  #onSavedWindowBegin(pending: PendingSaved, frame: RosterBridgeSavedWindowBeginFrame): void {
-    if (!isSavedReadKind(pending.kind) || pending.window !== null) {
-      this.#savedViolation(pending);
-      return;
-    }
-    if (frame.hostRunId !== pending.hostRunId
-      // A search keeps its catalog; a window keeps its catalog AND result. A list
-      // may legitimately name a fresh catalog and result.
-      || (pending.kind !== "list" && frame.catalogId !== pending.catalogId)
-      || (pending.kind === "window" && frame.resultId !== pending.resultId)
-      || frame.offset !== pending.offset
-      || frame.rows > pending.count
-      // A non-empty remainder must make progress: a response can never present a
-      // non-empty result as an empty window.
-      || (frame.offset < frame.total && frame.rows === 0)) {
-      this.#savedViolation(pending);
-      return;
-    }
-    pending.window = {
-      hostRunId: frame.hostRunId,
-      catalogId: frame.catalogId,
-      resultId: frame.resultId,
-      total: frame.total,
-      issueCount: frame.issueCount,
-      offset: frame.offset,
-      rows: frame.rows,
-      pageCount: frame.pageCount,
-      entries: [],
-      ids: new Set<string>(),
-      pageIndex: 0,
-      bytes: 0,
-      fragment: null,
-    };
-    this.#armSavedDeadline(pending, this.#bounds.transferIdleTimeoutMs);
-  }
-
-  /**
-   * One part of one oversized entry. Parts must arrive consecutively at the next
-   * page index, exactly in order, with no page in between; the assembled text is
-   * bounded by this side's own window byte budget at every part and must decode
-   * to exactly one canonical, valid, not-yet-seen entry. Nothing is published
-   * until the whole window completes.
-   */
-  #onSavedWindowFragment(pending: PendingSaved, frame: RosterBridgeSavedWindowFragmentFrame): void {
-    const window = pending.window;
-    if (window === null || frame.pageIndex !== window.pageIndex || frame.pageIndex >= window.pageCount) {
-      this.#savedViolation(pending);
-      return;
-    }
-    let fragment = window.fragment;
-    if (fragment === null) {
-      if (frame.part !== 0 || window.entries.length >= window.rows) {
-        this.#savedViolation(pending);
-        return;
-      }
-      fragment = { parts: frame.parts, next: 0, texts: [], bytes: 0 };
-    } else if (frame.parts !== fragment.parts || frame.part !== fragment.next) {
-      this.#savedViolation(pending);
-      return;
-    }
-    const bytes = fragment.bytes + Buffer.byteLength(frame.text, "utf8");
-    if (window.bytes + bytes > this.#bounds.maxSnapshotBytes) {
-      // Beyond this side's own window budget: nothing staged is ever used.
-      this.#settleSaved(pending, { kind: "unknown" });
-      return;
-    }
-    fragment.texts.push(frame.text);
-    fragment.bytes = bytes;
-    fragment.next += 1;
-    window.fragment = fragment;
-    window.pageIndex += 1;
-    if (fragment.next === fragment.parts) {
-      window.fragment = null;
-      let entry: OwnerSavedEntry;
-      try {
-        entry = decodeRosterBridgeSavedEntryText(fragment.texts.join(""), this.#bounds);
-      } catch {
-        this.#savedViolation(pending);
-        return;
-      }
-      if (window.ids.has(entry.entryId)) {
-        this.#savedViolation(pending);
-        return;
-      }
-      window.entries.push(entry);
-      window.ids.add(entry.entryId);
-      window.bytes += fragment.bytes;
-    }
-    this.#armSavedDeadline(pending, this.#bounds.transferIdleTimeoutMs);
-  }
-
-  #onSavedWindowPage(pending: PendingSaved, frame: RosterBridgeSavedWindowPageFrame): void {
-    const window = pending.window;
-    if (window === null
-      || window.fragment !== null
-      || frame.pageIndex !== window.pageIndex
-      || frame.pageIndex >= window.pageCount
-      || frame.entries.length === 0) {
-      this.#savedViolation(pending);
-      return;
-    }
-    const fresh = new Set<string>();
-    let bytes = window.bytes;
-    for (const entry of frame.entries) {
-      if (window.entries.length + fresh.size >= window.rows
-        || window.ids.has(entry.entryId)
-        || fresh.has(entry.entryId)) {
-        this.#savedViolation(pending);
-        return;
-      }
-      fresh.add(entry.entryId);
-      bytes += Buffer.byteLength(JSON.stringify(entry), "utf8");
-    }
-    if (bytes > this.#bounds.maxSnapshotBytes) {
-      // Beyond this side's own aggregate bound: nothing staged is ever used.
-      this.#settleSaved(pending, { kind: "unknown" });
-      return;
-    }
-    for (const entry of frame.entries) {
-      window.entries.push(entry);
-      window.ids.add(entry.entryId);
-    }
-    window.bytes = bytes;
-    window.pageIndex += 1;
-    this.#armSavedDeadline(pending, this.#bounds.transferIdleTimeoutMs);
-  }
-
-  #onSavedWindowEnd(pending: PendingSaved, frame: RosterBridgeSavedWindowEndFrame): void {
-    const window = pending.window;
-    if (window === null
-      || window.fragment !== null
-      || frame.rows !== window.rows
-      || frame.pageCount !== window.pageCount
-      || window.pageIndex !== window.pageCount
-      || window.entries.length !== window.rows) {
-      this.#savedViolation(pending);
-      return;
-    }
-    const facts: OwnerSavedWindowFacts = Object.freeze({
-      kind: "window" as const,
-      hostRunId: window.hostRunId,
-      catalogId: window.catalogId,
-      resultId: window.resultId,
-      total: window.total,
-      issueCount: window.issueCount,
-      offset: window.offset,
-      entries: Object.freeze([...window.entries]),
-    });
-    this.#settleSaved(pending, { kind: "owner-result", outcome: facts });
-  }
-
-  // ------------------------------------------------------- review settings
-
-  #reviewSettingsSupported(): boolean {
-    return this.#capabilities.includes(ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY);
-  }
-
-  /** The exact owner run of the live subscription this side still observes. */
-  #reviewSettingsRunCurrent(hostRunId: string): boolean {
-    const last = this.#lastComplete;
-    return this.#state === "subscribed"
-      && this.#subscriptionId !== null
-      && this.#subscriptionRun === hostRunId
-      && last !== null
-      && last.subscriptionId === this.#subscriptionId
-      && last.hostRunId === hostRunId;
-  }
-
-  /**
-   * Submit one Review-settings request. Every refusal before the transport write
-   * is positively `not-sent`; once `send` was invoked the only honest answers
-   * are the owner's own result or `unknown`. One request is outstanding per
-   * channel, and each attempt consumes this channel's next monotonic number even
-   * if it is refused or times out, so no request number is ever reused.
-   */
-  #submitReviewSettings<Outcome>(
-    kind: ReviewSettingsRequestKind,
-    request: unknown,
-    options: PeerReviewSettingsSendOptions | undefined,
-  ): Promise<PeerReviewSettingsResult<Outcome>> {
-    if (this.#controlRefusalReason() !== null) {
-      return Promise.resolve({ kind: "not-sent", reason: "not-ready" });
-    }
-    if (!this.#reviewSettingsSupported()) {
-      return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
-    }
-    if (typeof request !== "object" || request === null || Array.isArray(request)) {
-      return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
-    }
-    const record = request as Record<string, unknown>;
-    if (!isRosterBridgeIdentifier(record.hostRunId, this.#bounds)) {
-      return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
-    }
-    const hostRunId = record.hostRunId;
-    if (!this.#reviewSettingsRunCurrent(hostRunId)) {
-      return Promise.resolve({ kind: "not-sent", reason: "target-unavailable" });
-    }
-    if (this.#pendingReviewSettings !== null) {
-      return Promise.resolve({ kind: "not-sent", reason: "busy" });
-    }
-    if (this.#reviewSettingsSequence >= Number.MAX_SAFE_INTEGER) {
-      return Promise.resolve({ kind: "not-sent", reason: "limit" });
-    }
-    let payloadChunks: readonly Buffer[] = [];
-    let payloadBytes = 0;
-    let payloadSha256 = REVIEW_SETTINGS_EMPTY_SHA256;
-    if (kind === "save") {
-      if (!(record.payload instanceof Uint8Array)) {
-        return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
-      }
-      // Refuse an over-limit value before copying or fragmenting it. A tiny
-      // negotiated frame size can make one fragment one byte, so this check is
-      // what keeps a rejected save from becoming unbounded allocation work.
-      if (record.payload.length > reviewSettingsPayloadLimit(this.#bounds.maxFrameBytes)) {
-        return Promise.resolve({ kind: "not-sent", reason: "limit" });
-      }
-      const payload = Uint8Array.from(record.payload);
-      // The envelope is only validated as a bounded UTF-8 JSON value; no field is
-      // read here, and the owner's independent data layer interprets it later.
-      if (!isReviewSettingsJsonPayload(payload)) {
-        return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
-      }
-      const envelope = encodeReviewSettingsEnvelope(payload, this.#bounds.maxFrameBytes);
-      if (envelope === null) return Promise.resolve({ kind: "not-sent", reason: "limit" });
-      payloadChunks = envelope.chunks;
-      payloadBytes = envelope.bytes;
-      payloadSha256 = envelope.sha256;
-    } else if (Object.prototype.hasOwnProperty.call(record, "payload")) {
-      // A load carries no request payload at all; a supplied one is never ignored
-      // or silently forwarded as a save.
-      return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
-    }
-    const sequence = this.#reviewSettingsSequence + 1;
-    // The request ID is the canonical decimal sequence on this lane, so a
-    // higher sequence can never reopen a retired ID or contradict an earlier
-    // answer for that ID.
-    const requestId = String(sequence);
-    const begin: RosterBridgeReviewSettingsFrame = kind === "load"
-      ? {
-        type: "review_settings_begin",
-        requestId,
-        hostRunId,
-        operation: "load",
-        sequence,
-        bytes: 0,
-        sha256: REVIEW_SETTINGS_EMPTY_SHA256,
-      }
-      : {
-        type: "review_settings_begin",
-        requestId,
-        hostRunId,
-        operation: "save",
-        sequence,
-        bytes: payloadBytes,
-        sha256: payloadSha256,
-      };
-    try {
-      // The announcement alone must fit the lane before the attempt consumes a
-      // request number or arms a deadline.
-      encodeRosterBridgeFrame(begin, this.#bounds);
-    } catch {
-      return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
-    }
-    this.#reviewSettingsSequence = sequence;
-    const outcome = deferred<PeerReviewSettingsResult<Outcome>>();
-    const pending: PendingReviewSettings = {
-      requestId,
-      kind,
-      hostRunId,
-      settle: (result) => outcome.resolve(result as unknown as PeerReviewSettingsResult<Outcome>),
-      timer: null,
-      deadlineAt: 0,
-      submitted: false,
-      saveEndSubmitted: false,
-      assembly: null,
-    };
-    this.#pendingReviewSettings = pending;
-    this.#armReviewSettingsDeadline(pending, this.#bounds.createResultTimeoutMs);
-    const stillCurrent = options?.stillCurrent;
-    const lifetime = (): ViewerSendRefusal | null => {
-      if (this.#stopRequested || this.#state === "detached" || this.#state === "failed") return "not-ready";
-      if (this.#pendingReviewSettings !== pending) return "not-ready";
-      if (Date.now() > pending.deadlineAt) return "not-ready";
-      if (!this.#reviewSettingsRunCurrent(pending.hostRunId)) return "target-unavailable";
-      return null;
-    };
-    const gate: ViewerSendGate = () => {
-      const before = lifetime();
-      if (before !== null) return { allow: false, reason: before };
-      if (stillCurrent !== undefined) {
-        try {
-          if (stillCurrent() !== true) return { allow: false, reason: "target-unavailable" };
-        } catch {
-          return { allow: false, reason: "target-unavailable" };
-        }
-        // The caller's fence is arbitrary code: re-prove this side's own facts.
-        const after = lifetime();
-        if (after !== null) return { allow: false, reason: after };
-      }
-      return { allow: true };
-    };
-    void (async () => {
-      const send = async (frame: RosterBridgeReviewSettingsFrame): Promise<boolean> => {
-        const written = await this.#queueSend(frame, gate, () => {
-          pending.submitted = true;
-          if (frame.type === "review_settings_end") pending.saveEndSubmitted = true;
-        });
-        if (written.ok) return true;
-        this.#settleReviewSettings(
-          pending,
-          written.sent || pending.submitted
-            ? { kind: "unknown" }
-            : { kind: "not-sent", reason: written.reason },
-        );
-        return false;
-      };
-      if (!await send(begin)) return;
-      if (kind === "load") return;
-      let index = 0;
-      for (const part of payloadChunks) {
-        if (!await send({
-          type: "review_settings_chunk",
-          requestId,
-          index: index++,
-          data: part.toString("base64"),
-        })) return;
-      }
-      await send({ type: "review_settings_end", requestId, chunks: index });
-    })().catch(() => this.#settleReviewSettingsUnobserved(pending));
-    return outcome.promise;
-  }
-
-  #armReviewSettingsDeadline(pending: PendingReviewSettings, ms: number): void {
-    if (pending.timer !== null) clearTimeout(pending.timer);
-    pending.deadlineAt = Date.now() + ms;
-    pending.timer = this.#arm(null, ms, () => {
-      pending.timer = null;
-      // Requester patience only: the owner's operation is not cancelled, and
-      // nothing is re-sent, replayed, or reconnected on its behalf.
-      this.#settleReviewSettingsUnobserved(pending);
-    });
-  }
-
-  /** Settle the one pending request exactly once and release its timer/assembly. */
-  #settleReviewSettings(pending: PendingReviewSettings, result: PeerReviewSettingsAnyResult): void {
-    if (this.#pendingReviewSettings !== pending) return;
-    this.#pendingReviewSettings = null;
-    if (pending.timer !== null) {
-      clearTimeout(pending.timer);
-      pending.timer = null;
-    }
-    pending.assembly = null;
-    pending.settle(result);
-  }
-
-  /**
-   * Settle a request whose last observable event was not a peer answer. Before
-   * any frame reached the transport boundary this is positive proof nothing was
-   * submitted; after that boundary the only honest answer is unknown.
-   */
-  #settleReviewSettingsUnobserved(pending: PendingReviewSettings): void {
-    this.#settleReviewSettings(pending, pending.submitted
-      ? { kind: "unknown" }
-      : { kind: "not-sent", reason: "not-ready" });
-  }
-
-  /** Lost channels, stops, and subscription ends are never replayed. */
-  #settleAllReviewSettings(): void {
-    const pending = this.#pendingReviewSettings;
-    if (pending !== null) this.#settleReviewSettingsUnobserved(pending);
-  }
-
-  /** The live subscription ended: its run is no longer observed on this side. */
-  #endReviewSettingsObservation(): void {
-    this.#settleAllReviewSettings();
-    this.#setReviewSettingsPolicy(undefined);
-  }
-
-  #setReviewSettingsPolicy(policy: OwnerReviewSettingsPolicyState | undefined): void {
-    const previous = this.#reviewSettingsPolicy;
-    if (previous === policy) return;
-    if (previous !== undefined
-      && policy !== undefined
-      && previous.hostRunId === policy.hostRunId
-      && previous.enabled === policy.enabled) return;
-    this.#reviewSettingsPolicy = policy;
-    const listener = this.#onReviewSettingsPolicy;
-    if (listener === undefined) return;
-    try {
-      listener(policy);
-    } catch {
-      // A presentation callback is never load-bearing.
-    }
-  }
-
-  /** The pending request this frame answers, if it is still in its lifetime. */
-  #reviewSettingsTarget(requestId: string): PendingReviewSettings | null {
-    const pending = this.#pendingReviewSettings;
-    // A reply that arrives before this request reached the transport boundary
-    // cannot be an answer to it.
-    if (pending === null || !pending.submitted || pending.requestId !== requestId) return null;
-    if (Date.now() > pending.deadlineAt) {
-      this.#settleReviewSettingsUnobserved(pending);
-      return null;
-    }
-    return pending;
-  }
-
-  /** Incoherent data for this side's own pending request fails closed. */
-  #reviewSettingsViolation(pending: PendingReviewSettings): void {
-    this.#settleReviewSettings(pending, { kind: "unknown" });
-    this.#protocolFailure();
-  }
-
-  #onReviewSettingsFrame(frame: RosterBridgeReviewSettingsFrame): void {
-    if (frame.type === "review_settings_policy") {
-      // A description for a run this side does not currently observe is stale
-      // and is dropped; it can never become the current description.
-      if (!this.#reviewSettingsRunCurrent(frame.hostRunId)) return;
-      this.#setReviewSettingsPolicy(Object.freeze({
-        hostRunId: frame.hostRunId,
-        enabled: frame.enabled,
-      }));
-      return;
-    }
-    const pending = this.#reviewSettingsTarget(frame.requestId);
-    if (pending === null) return;
-    switch (frame.type) {
-      case "review_settings_result":
-        if (frame.outcome.kind === "accepted" && (pending.kind === "load" || !pending.saveEndSubmitted)) {
-          // A successful load is carried by its payload transfer only, and a
-          // save acceptance cannot predate the save end reaching the transport.
-          this.#reviewSettingsViolation(pending);
-          return;
-        }
-        if (frame.outcome.kind === "refused") {
-          this.#settleReviewSettings(pending, {
-            kind: "owner-result",
-            outcome: { kind: "refused", reason: frame.outcome.reason },
-          });
-          return;
-        }
-        this.#settleReviewSettings(pending, {
-          kind: "owner-result",
-          // The protocol already copied and froze the bounded receipt; carry it
-          // so a confirmed save can report exactly what it auto-disabled.
-          outcome: frame.outcome.kind === "accepted" && frame.outcome.receipt !== undefined
-            ? { kind: "accepted", receipt: frame.outcome.receipt }
-            : { kind: frame.outcome.kind },
-        });
-        return;
-      case "review_settings_payload_begin":
-        this.#onReviewSettingsPayloadBegin(pending, frame);
-        return;
-      case "review_settings_payload_chunk":
-        this.#onReviewSettingsPayloadChunk(pending, frame);
-        return;
-      case "review_settings_payload_end":
-        this.#onReviewSettingsPayloadEnd(pending, frame);
-        return;
-      default:
-        return;
-    }
-  }
-
-  #onReviewSettingsPayloadBegin(
-    pending: PendingReviewSettings,
-    frame: Extract<RosterBridgeReviewSettingsFrame, { type: "review_settings_payload_begin" }>,
-  ): void {
-    if (pending.kind !== "load"
-      || pending.assembly !== null
-      || frame.hostRunId !== pending.hostRunId
-      || frame.bytes > reviewSettingsPayloadLimit(this.#bounds.maxFrameBytes)) {
-      this.#reviewSettingsViolation(pending);
-      return;
-    }
-    const assembly = ReviewSettingsPayloadAssembler.begin(frame.bytes, frame.sha256);
-    if (assembly === null) {
-      this.#reviewSettingsViolation(pending);
-      return;
-    }
-    pending.assembly = assembly;
-    this.#armReviewSettingsDeadline(pending, this.#bounds.transferIdleTimeoutMs);
-  }
-
-  #onReviewSettingsPayloadChunk(
-    pending: PendingReviewSettings,
-    frame: Extract<RosterBridgeReviewSettingsFrame, { type: "review_settings_payload_chunk" }>,
-  ): void {
-    const assembly = pending.assembly;
-    if (pending.kind !== "load" || assembly === null || !assembly.add(frame.index, frame.data)) {
-      this.#reviewSettingsViolation(pending);
-      return;
-    }
-    this.#armReviewSettingsDeadline(pending, this.#bounds.transferIdleTimeoutMs);
-  }
-
-  #onReviewSettingsPayloadEnd(
-    pending: PendingReviewSettings,
-    frame: Extract<RosterBridgeReviewSettingsFrame, { type: "review_settings_payload_end" }>,
-  ): void {
-    const assembly = pending.assembly;
-    if (pending.kind !== "load" || assembly === null) {
-      this.#reviewSettingsViolation(pending);
-      return;
-    }
-    const payload = assembly.complete(frame.chunks);
-    if (payload === null || !isReviewSettingsJsonPayload(payload)) {
-      this.#reviewSettingsViolation(pending);
-      return;
-    }
-    this.#settleReviewSettings(pending, {
-      kind: "owner-result",
-      outcome: { kind: "loaded", payload },
-    });
+  /** This viewer will observe no further owner answer on this channel. */
+  #endExchanges(): void {
+    this.#savedExchange.endChannel();
+    this.#reviewSettingsExchange.endObservation();
   }
 
   stop(): Promise<void> {
@@ -2808,10 +1757,7 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#settleAllCreates();
     this.#settleAllRenames();
     this.#settleAllNativeRenames();
-    this.#settleAllSaved();
-    this.#setSavedPolicy(undefined);
-    this.#settleAllReviewSettings();
-    this.#setReviewSettingsPolicy(undefined);
+    this.#endExchanges();
     const wasAwaitingAck = this.#state === "awaiting_ack";
     this.#stopPromise = this.#awaitRetirement()
       .then(() => this.#beginRetirement("graceful", undefined, "stopped"))
@@ -2909,8 +1855,8 @@ class ViewerBinding implements RosterBridgeViewer {
     reason: RosterBridgeStalenessReason,
   ): Promise<void> {
     // Whatever path ends the subscription, its run is no longer observed here.
-    this.#endSavedObservation();
-    this.#endReviewSettingsObservation();
+    this.#savedExchange.endObservation();
+    this.#reviewSettingsExchange.endObservation();
     if (this.#retirement !== null) return this.#retirement;
     if (this.#state !== "subscribed" || this.#subscriptionId === null) {
       this.#transfer = null;
@@ -3066,24 +2012,18 @@ class ViewerBinding implements RosterBridgeViewer {
       case "saved_resume_result":
       case "saved_delete_result":
       case "saved_policy":
-        if (!this.#savedSupported()) {
-          // Never acknowledged for this channel: outside the negotiated protocol.
-          this.#protocolFailure();
-          return;
-        }
-        this.#onSavedFrame(frame);
+        // A frame never acknowledged for this channel is outside the protocol.
+        if (!this.saved.supported || this.#savedExchange.receive(frame) === "violation") this.#protocolFailure();
         return;
       case "review_settings_result":
       case "review_settings_payload_begin":
       case "review_settings_payload_chunk":
       case "review_settings_payload_end":
       case "review_settings_policy":
-        if (!this.#reviewSettingsSupported()) {
-          // Never acknowledged for this channel: outside the negotiated protocol.
+        // A frame never acknowledged for this channel is outside the protocol.
+        if (!this.reviewSettings.supported || this.#reviewSettingsExchange.receive(frame) === "violation") {
           this.#protocolFailure();
-          return;
         }
-        this.#onReviewSettingsFrame(frame);
         return;
       default:
         // The viewer sends hello, subscribe, unsubscribe, close, create, and
@@ -3469,10 +2409,7 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#settleAllCreates();
     this.#settleAllRenames();
     this.#settleAllNativeRenames();
-    this.#settleAllSaved();
-    this.#setSavedPolicy(undefined);
-    this.#settleAllReviewSettings();
-    this.#setReviewSettingsPolicy(undefined);
+    this.#endExchanges();
     this.#transfer = null;
     this.#subscriptionId = null;
     this.#subscriptionRun = null;
@@ -3729,10 +2666,7 @@ class ViewerBinding implements RosterBridgeViewer {
     this.#settleAllCreates();
     this.#settleAllRenames();
     this.#settleAllNativeRenames();
-    this.#settleAllSaved();
-    this.#setSavedPolicy(undefined);
-    this.#settleAllReviewSettings();
-    this.#setReviewSettingsPolicy(undefined);
+    this.#endExchanges();
     this.#detachHandler();
   }
 }

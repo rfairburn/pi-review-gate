@@ -70,6 +70,41 @@ function exercise(t: TestContext, owner: "launcher" | "host", scenario: "fail" |
   else assert.equal(fs.existsSync(lock), false);
 }
 
+test("host handoff releases the launcher lock but not an identical replacement", t => {
+  for (const replace of [false, true]) {
+    const agentDir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), "handoff-"));
+    let opened: ReturnType<typeof openHostState> | undefined;
+    const lock = join(sessionHostStateDir(agentDir), HOST_COORDINATION_FILENAME);
+    const backup = `${lock}.original`;
+    const outer = holdAgentDirectory(agentDir);
+    t.after(() => {
+      if (opened?.status === "opened") opened.state.release();
+      outer?.release();
+      fs.rmSync(agentDir, { recursive: true, force: true });
+    });
+    assert.ok(outer);
+    const nested = holdAgentDirectory(agentDir);
+    assert.ok(nested);
+    nested.release();
+    assert.ok(fs.existsSync(lock), "nested release leaves the launcher hold intact");
+
+    // Ownership creation happens after recognition and before handoff release.
+    const { openSync } = fs;
+    const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof openSync>) => {
+      if (replace && args[0] === hostOwnershipPath(agentDir) && args[1] === "wx") {
+        fs.renameSync(lock, backup);
+        fs.copyFileSync(backup, lock, fs.constants.COPYFILE_EXCL);
+      }
+      return openSync(...args);
+    });
+    opened = openHostState({ agentDir, hostId: "handoff-test" });
+    mock.mock.restore();
+    assert.equal(opened.status, "opened");
+    if (replace) assert.deepEqual(fs.readFileSync(lock), fs.readFileSync(backup));
+    else assert.equal(fs.existsSync(lock), false, "ordinary handoff releases the lock");
+  }
+});
+
 for (const owner of ["launcher", "host"] as const) {
   test(`${owner} publishes no coordination lock when candidate identity is unavailable`, t => exercise(t, owner, "fail"));
   test(`${owner} releases its lock without a post-link identity lookup during acquisition`, t => exercise(t, owner, "unreadable"));

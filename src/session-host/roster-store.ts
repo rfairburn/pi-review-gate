@@ -1017,7 +1017,7 @@ type CoordinationAcquisition =
    * destructive pass at the same time, so ownership is claimed inside that hold
    * and the hold is handed back once the record exists.
    */
-  | { status: "self" }
+  | { status: "self"; fileIdentity: string }
   /**
    * A genuine unremovable-artifact or IO failure ended the wait. Ownership still
    * proceeds: the exclusive record plus producer-side boundary rechecks remain
@@ -1184,7 +1184,7 @@ function coordinationOwnerIsCurrent(record: CoordinationRecord | undefined): boo
 }
 
 /** Bounded no-follow read; a valid record is accepted at nlink 1 or 2. */
-function readCoordinationRecord(entryPath: string): CoordinationRecord | undefined {
+function readCoordinationRecord(entryPath: string, expectedFileIdentity?: string): CoordinationRecord | undefined {
   let before: BigIntStats;
   try {
     before = lstatSync(entryPath, { bigint: true });
@@ -1192,6 +1192,7 @@ function readCoordinationRecord(entryPath: string): CoordinationRecord | undefin
     return undefined;
   }
   if (before.isSymbolicLink() || !before.isFile()) return undefined;
+  if (expectedFileIdentity !== undefined && `${before.dev}:${before.ino}` !== expectedFileIdentity) return undefined;
   if (before.nlink !== 1n && before.nlink !== 2n) return undefined;
   if (before.size > BigInt(MAX_COORDINATION_BYTES)) return undefined;
   let fd: number;
@@ -1323,9 +1324,10 @@ export function publishHostCoordinationRecord(stateDir: string): boolean {
  * Hand back a coordination entry this same process holds, once ownership exists.
  * Only this process's own published record is removed.
  */
-function releaseSelfCoordination(stateDir: string): void {
+function releaseSelfCoordination(stateDir: string, fileIdentity: string): void {
   const entryPath = join(stateDir, HOST_COORDINATION_FILENAME);
-  const record = readCoordinationRecord(entryPath);
+  // A replacement can name the same process. Check the handoff file too.
+  const record = readCoordinationRecord(entryPath, fileIdentity);
   if (!record || record.pid !== process.pid || record.identity !== ownOwnerIdentity()) return;
   try {
     unlinkSync(entryPath);
@@ -1399,7 +1401,7 @@ function acquireHostCoordination(stateDir: string): CoordinationAcquisition {
       // hold it. Self-adoption requires a matching birth identity so a pid-only or
       // unverifiable record is never adopted, and it is never waited on either —
       // waiting on ourselves would deadlock the launcher/host handoff forever.
-      if (record.identity === ownIdentity) return { status: "self" };
+      if (record.identity === ownIdentity) return { status: "self", fileIdentity: observedIdentity };
     } else if (coordinationOwnerIsCurrent(record)) {
       malformed = 0;
       malformedIdentity = undefined;
@@ -1505,7 +1507,7 @@ export function openHostState(options: { agentDir: string; hostId: string }): Ho
     if (coordination.status === "held") coordination.release();
     // The launcher's coordinated handoff: this process already held the entry,
     // and ownership now exists, so the hold ends exactly here.
-    else if (coordination.status === "self") releaseSelfCoordination(stateDir);
+    else if (coordination.status === "self") releaseSelfCoordination(stateDir, coordination.fileIdentity);
   }
 
   const read = readRosterStore(canonicalAgentDir);

@@ -1,1 +1,0 @@
-- Keep remote Close reminders and in-flight requests together while leaving confirmation and dispatch with the session host.

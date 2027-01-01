@@ -405,6 +405,13 @@
         }
       ]
     },
+    "tests/arch-browser.test.ts": {
+      "triage": "a",
+      "reason": "Interactive browser session lifetime and shutdown run in full on Windows.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/browser-live-session.test.ts": {
       "triage": "a",
       "via": "tests/helpers/browser-tls-fixture.ts",

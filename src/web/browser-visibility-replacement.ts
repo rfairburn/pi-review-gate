@@ -5,9 +5,9 @@
  * effective egress policy before the old browser closes, and the ordered
  * restore loop that re-adopts the replacement's tabs through the manager's
  * ordinary ownership path. Cookie/localStorage values stay inside the
- * session state object; only counts are ever reported. The manager owns
- * every lifecycle decision (serialization, idempotence, teardown trigger,
- * launch) and delegates only the capture/validate/restore mechanics here.
+ * session state object; only counts are ever reported. BrowserSessionLifecycle
+ * serializes replacement. The manager decides whether to replace the session,
+ * requests teardown and launches the replacement.
  */
 import type { BrowserContext, Page } from "playwright";
 import { boundedVisibilityUrl, optionalPublicPageUrl, validateNavigationUrl } from "./browser-url-policy.js";
@@ -16,6 +16,7 @@ import { asError, bounded } from "./browser-primitives.js";
 import type { HostResolver } from "./network.js";
 import type { InteractiveBrowserLimits } from "./browser-limits.js";
 import type { BrowserPermissionGroup } from "./browser-permissions.js";
+import type { SessionLife } from "./browser-session-lifecycle.js";
 
 /** Structural type of a captured Playwright storage-state object; values
  * stay inside the manager and only counts are ever reported. */
@@ -131,8 +132,8 @@ export interface VisibilityRestoreSessionView {
   /** Restore-creation window state; the module arms it while its own page
    * creation is in flight so unrelated pages cannot steal that admission. */
   restoreCreationArmed: boolean;
-  /** Present once the session failed; a fatal session aborts the restore. */
-  fatalError?: Error | undefined;
+  /** A session that failed aborts the restore. */
+  readonly life: Pick<SessionLife, "fatalError">;
 }
 
 export interface VisibilityRestoreTabView {
@@ -194,9 +195,7 @@ export async function captureVisibilityPlan(
     }
     const restoreOrder: Array<{ index: number; href: string }> = [];
 
-    // The manager holds the session's busy lock across capture and validation
-    // (operation serialization stays manager-owned); this function holds
-    // exactly the capture/validation mechanics of that window.
+    // The caller holds the lifecycle's replacement lock across capture and validation.
       const captureDeadline = new OperationDeadline("BrowserVisibility capture", deps.limits.navigationMs);
       try {
         // Enumerate the ACTUAL context pages, including human-opened popups.
@@ -297,8 +296,8 @@ export async function captureVisibilityPlan(
  * Restore the validated ordered tabs of a visibility replacement into a
  * freshly launched session, recording requested/final URLs and failures
  * per tab. Per-tab failures never abort the relaunch unless the session
- * itself became fatal. The manager performs the idle-lease renewal, the
- * operation-serialization release, and output protection around this call.
+ * itself became fatal. The manager marks the opening ready through the
+ * lifecycle and protects the output after restoration.
  */
 export async function restoreVisibilityTabs(
   session: VisibilityRestoreSessionView,
@@ -365,7 +364,7 @@ export async function restoreVisibilityTabs(
         // aborted opening signal (Pi shutdown/reload mid-restore) is equally
         // fatal for the restore: it must surface as the structured open
         // cancellation, never as a successful immediate switch.
-        if (session.fatalError || operationSignal.aborted) throw failure;
+        if (session.life.fatalError || operationSignal.aborted) throw failure;
       } finally {
         deadline.dispose();
       }
@@ -421,7 +420,7 @@ export async function restoreVisibilityTabs(
     // failed the new session to contain the retained grant; report it through
     // the ordinary open-failure path instead of returning a usable-looking
     // result for a dying session.
-    if (session.fatalError) throw session.fatalError;
+    if (session.life.fatalError) throw session.life.fatalError;
     return {
       previousSession: restore.previousSession,
       session: session.handle,

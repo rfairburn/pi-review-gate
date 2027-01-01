@@ -25,7 +25,8 @@ import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import test, { afterEach } from "node:test";
 
-import { __test as brokerTest, createStatusBroker, type NativeMcpStatusBroker } from "../src/session-host/broker";
+import { createStatusBroker, type NativeMcpStatusBroker } from "../src/session-host/broker";
+import { __test as endpointTest } from "../src/session-host/local-endpoint";
 import { scanNativeArgPositions } from "../src/session-host/native-cli-launch";
 import { CLAUDE_INBOX_SUPPORTED_PLATFORMS } from "../src/session-host/native-claude-inbox-delivery";
 import { CODEX_CALLBACK_SUPPORTED_PLATFORMS } from "../src/session-host/native-codex-version-probe";
@@ -108,7 +109,7 @@ function makeScratch(prefix = "prg-mcp-win-"): string {
 }
 
 afterEach(async () => {
-  brokerTest.setSocketPathLimitForTests(undefined);
+  endpointTest.setSocketPathLimitForTests(undefined);
   for (const socket of sockets) socket.destroy();
   sockets.clear();
   for (const broker of brokers) {
@@ -1455,7 +1456,7 @@ function dialable(address: string): string {
 }
 
 async function makeBroker(): Promise<NativeMcpStatusBroker> {
-  brokerTest.setSocketPathLimitForTests(4096);
+  endpointTest.setSocketPathLimitForTests(4096);
   const socketRoot = makeSocketScratch();
   // The broker binds its own absolute path; keep the bind address dialable too.
   const listen = net.Server.prototype.listen;

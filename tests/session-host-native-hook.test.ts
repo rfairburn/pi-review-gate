@@ -26,6 +26,7 @@ import {
   type NativeHookStatusBroker,
   type StatusBrokerStatusHandlers,
 } from "../src/session-host/broker";
+import { __test as endpointTest } from "../src/session-host/local-endpoint";
 import {
   CLAUDE_STATUS_LINE_RELAY_ARG,
   MAX_CLAUDE_STATUS_LINE_STDIN_BYTES,
@@ -144,7 +145,7 @@ function makeSocketRoot(): string {
 }
 
 async function makeBroker(): Promise<NativeHookStatusBroker> {
-  brokerTest.setSocketPathLimitForTests(4096);
+  endpointTest.setSocketPathLimitForTests(4096);
   const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
   brokers.add(broker);
   return broker;
@@ -152,7 +153,7 @@ async function makeBroker(): Promise<NativeHookStatusBroker> {
 
 afterEach(async () => {
   brokerTest.setNativeHookDeliveryLimitForTests(undefined);
-  brokerTest.setSocketPathLimitForTests(undefined);
+  endpointTest.setSocketPathLimitForTests(undefined);
   for (const socket of sockets) socket.destroy();
   sockets.clear();
   for (const broker of brokers) {

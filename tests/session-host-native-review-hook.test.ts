@@ -55,6 +55,7 @@ import {
   type NativeReviewStatusBroker,
   type StatusBrokerStatusHandlers,
 } from "../src/session-host/broker";
+import { __test as endpointTest } from "../src/session-host/local-endpoint";
 import {
   CLAUDE_REVIEW_EVIDENCE_ADAPTER,
   MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES,
@@ -201,7 +202,7 @@ function makeSocketRoot(): string {
 }
 
 async function makeBroker(): Promise<NativeReviewStatusBroker> {
-  brokerTest.setSocketPathLimitForTests(4096);
+  endpointTest.setSocketPathLimitForTests(4096);
   const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
   // `createStatusBroker()` is typed with the widest family set the real broker
   // implements, so registering a review source needs no cast here.
@@ -213,7 +214,7 @@ afterEach(async () => {
   brokerTest.setNativeReviewInFlightLimitForTests(undefined);
   brokerTest.setNativeMcpInFlightLimitForTests(undefined);
   brokerTest.setNativeHookDeliveryLimitForTests(undefined);
-  brokerTest.setSocketPathLimitForTests(undefined);
+  endpointTest.setSocketPathLimitForTests(undefined);
   for (const child of children) {
     try {
       child.kill();

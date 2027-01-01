@@ -45,7 +45,8 @@ import * as path from "node:path";
 import test, { afterEach } from "node:test";
 
 import { normalizeConfig } from "../src/config";
-import { __test as brokerTest, createStatusBroker, type NativeReviewStatusBroker } from "../src/session-host/broker";
+import { createStatusBroker, type NativeReviewStatusBroker } from "../src/session-host/broker";
+import { __test as endpointTest } from "../src/session-host/local-endpoint";
 import { InstanceManager, type InstanceSpawnDescriptor, type NativeReviewCoordinatorHandle } from "../src/session-host/instances";
 import { createNativeCliLauncher } from "../src/session-host/native-cli-launch";
 import { createNativeReviewCoordinator } from "../src/session-host/native-review-coordinator";
@@ -187,7 +188,7 @@ interface ToolCall {
 const SESSION = "edcfbc98-30be-48b8-a9a9-3d78f289b754";
 
 async function openRow(label: string, options: { readonly toolsOnly: boolean }): Promise<Row> {
-  brokerTest.setSocketPathLimitForTests(4096);
+  endpointTest.setSocketPathLimitForTests(4096);
   const root = fs.mkdtempSync(path.join(process.cwd(), `.prg-ce-${label}-`));
   ownedRoots.add(root);
   const workspace = path.join(root, "work");

@@ -23,6 +23,7 @@ import {
   type NativeMcpStatusBroker,
   type StatusBrokerStatusHandlers,
 } from "../src/session-host/broker";
+import { __test as endpointTest } from "../src/session-host/local-endpoint";
 import {
   MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION,
   MAX_NATIVE_MCP_REQUEST_FRAME_BYTES,
@@ -169,7 +170,7 @@ function makeProtectedScratch(prefix: string): string {
 }
 
 async function makeBroker(): Promise<NativeMcpStatusBroker> {
-  brokerTest.setSocketPathLimitForTests(4096);
+  endpointTest.setSocketPathLimitForTests(4096);
   const broker = await createStatusBroker({ socketRoot: makeProtectedScratch(".prg-mcp-") });
   brokers.add(broker);
   return broker;
@@ -177,7 +178,7 @@ async function makeBroker(): Promise<NativeMcpStatusBroker> {
 
 afterEach(async () => {
   brokerTest.setNativeMcpInFlightLimitForTests(undefined);
-  brokerTest.setSocketPathLimitForTests(undefined);
+  endpointTest.setSocketPathLimitForTests(undefined);
   for (const socket of sockets) socket.destroy();
   sockets.clear();
   for (const broker of brokers) {

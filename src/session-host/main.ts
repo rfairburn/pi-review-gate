@@ -161,7 +161,6 @@ import {
   type OwningHostManager,
   type OwningHostService,
   type OwningHostServiceDependencies,
-  type RosterRowRecovery,
   type StartedNewSessionOutcome,
 } from "./owning-host-service";
 import {
@@ -187,28 +186,21 @@ import {
   type SidebarAppearance,
 } from "./sidebar-theme";
 import {
-  ROSTER_STORE_VERSION,
-  fitRosterToLimits,
   isLocalRosterEntry,
-  isValidRosterName,
-  isValidRosterRemoteHostId,
-  isValidRosterRemoteOwnerId,
-  isValidRosterWorkspace,
   openHostState as openProductionHostState,
-  sessionHostStateDir,
   type HostStateHandle,
   type HostStateOpenResult,
-  type RosterOmissions,
-  type StoredRoster,
-  type StoredRosterEntry,
 } from "./roster-store";
-import { pruneNativeManagedAssociations } from "./native-managed-association-store";
-import { isRoutedPeerHostId } from "./peer-destination-id";
 import {
-  PresentationRoster,
-  type PresentationIdentity,
-  type RemotePresentationIdentity,
-} from "./presentation-roster";
+  RosterOwner,
+  slotIdFromUnavailableRowId,
+  unavailableRowId,
+  type RememberedConversation,
+  type RosterCard,
+  type RosterSlot,
+} from "./roster-owner";
+import { RosterPersistence, type RosterPersistOutcome } from "./roster-persistence";
+import { RosterRetrySchedule } from "./roster-retry";
 import {
   isSavedSessionCatalog,
   listSavedSessions,
@@ -261,9 +253,7 @@ import {
 import type { TerminalFrame, TerminalInputModes, TerminalMouseReportingRequest } from "./terminal-surface";
 import type { NativeClipboardEvent } from "./native-clipboard";
 import type { NativeCliClipboardEvent } from "./instances";
-import {
-  CLAUDE_RESTORE_WAIT_DEADLINE_MS, CLAUDE_RESTORE_WAIT_INTERVAL_MS, createNativeCliLauncher, listNativeCliNewSessionTargets,
-} from "./native-cli-launch";
+import { createNativeCliLauncher, listNativeCliNewSessionTargets } from "./native-cli-launch";
 import { createNativeStatusObserverFactory } from "./native-observer-factory";
 import { createNativeReviewLaneOwner, type HostNativeReviewLaneOwner } from "./native-review-lane-owner";
 import {
@@ -349,28 +339,6 @@ const ROW_STOP_CONFIRMATION_MESSAGE = "Activity changed or is unknown. Press d a
 const ROSTER_UNAVAILABLE_MESSAGE = "That remembered conversation is unavailable; remove it or open a saved conversation";
 const LOCAL_VIEW_DETACHED_MESSAGE = "No session is displayed. Every session keeps running; press enter on a row to display it.";
 const NO_LOCAL_VIEW_MESSAGE = "No session is displayed already; press enter on a row to display it";
-const ROSTER_SAVE_FAILURE_MESSAGE = "The session roster could not be saved; these rows will not be restored after a restart";
-/** #1292: what the full roster left out, for the sidebar notice. */
-function rosterLimitMessage(omissions: RosterOmissions): string {
-  const entries = (count: number, kind: string): string => `${count} ${kind} ${count === 1 ? "entry" : "entries"}`;
-  const omitted = [
-    ...(omissions.active === 0 ? [] : [entries(omissions.active, "active")]),
-    ...(omissions.inactive === 0 ? [] : [entries(omissions.inactive, "inactive")]),
-  ].join(" and ");
-  return `The saved session roster is full: ${omitted} will not be restored after a restart. Remove sessions you no longer need`;
-}
-/**
- * How long a paired host must keep one roster current before a remembered card it
- * does not list counts as gone (#1292). A host that just started lists its sessions
- * one by one as it restores them, so an early roster is no proof.
- */
-const REMOTE_ROSTER_SETTLE_MS = 15 * 60_000;
-/** Days an absent remote card keeps its position after its owner last listed it (#1292). */
-const REMOTE_PLACEMENT_EXPIRY_DAYS = 30;
-/** Today, in whole days since the Unix epoch. */
-function currentDay(): number {
-  return Math.floor(Date.now() / 86_400_000);
-}
 /**
  * Fixed notice for one reorder this host could not revalidate. A refused move
  * changes nothing: the roster keeps the order it had, every card stays live, and
@@ -764,104 +732,6 @@ interface MainDependencies {
    */
   readonly createNativeManagedHostLane?: typeof createNativeManagedHostLane;
   readonly reportError: (message: string) => void;
-}
-
-/**
- * One remembered sidebar roster slot tracked by Main. `slotId` is stable for
- * the slot across native /new and /resume identity changes; `rowId` is the
- * current manager row id when this slot owns a live manager row, and is absent
- * for a remembered conversation that could not be restored (visible as a
- * bounded error row instead of a silently started fresh session). Identity
- * fields stay optional: a row that never reported native metadata, or a
- * conversation that could not be restarted, is still a remembered slot.
- */
-/**
- * One remote card's CURRENT runtime placement binding (#477): the presentation
- * identity this host remembers for it, plus the exact owner run and row id of
- * the card that carries it right now. It is derived from the current peer UI
- * snapshot on every read, never stored, and never a second roster: the runtime
- * pair stays the selection, input, and action target, and the identity is only
- * a position.
- */
-type RemotePlacementBinding = {
-  readonly identity: RemotePresentationIdentity;
-  readonly hostRunId: string | null;
-  readonly rowId: string;
-};
-
-/** One projected remote roster row, typed through the peer UI DTO boundary. */
-type RemoteRosterRow = NonNullable<PeerUiHost["roster"]["rows"]>[number];
-
-/** Collision-free key of one presentation identity (never persisted). */
-function presentationIdentityKeyOf(identity: PresentationIdentity): string {
-  return identity.kind === "local"
-    ? JSON.stringify(["local", identity.slotId])
-    : JSON.stringify(["remote", identity.hostId, identity.owner.kind, identity.owner.id]);
-}
-
-/** Collision-free key of one remote runtime card identity (never persisted). */
-function remoteRuntimeKeyOf(hostId: string, hostRunId: string | null, rowId: string): string {
-  return JSON.stringify(["remote", hostId, hostRunId, rowId]);
-}
-
-interface RosterRecord {
-  readonly slotId: string;
-  rowId?: string;
-  sessionId?: string;
-  workspace?: string;
-  name?: string;
-  persistence?: "saved" | "unsaved" | "unknown";
-  /**
-   * The provider backend this slot's row was created with, present only for an
-   * explicit native row. Absence is Pi. Identity only: a native slot carries no
-   * executable, no environment, and no credential.
-   */
-  backend?: SessionBackend;
-  /**
-   * Native slots only (issue #277): the exact configured launch-target id the row
-   * was launched with. Owner-private restart identity, revalidated against this
-   * host's CURRENT configured targets before any restoration; never a Pi field.
-   */
-  nativeTargetId?: string;
-  /**
-   * Native slots only (issue #277): the last exact provider conversation UUID the
-   * manager may durably remember for this slot's row. Owner-private restart
-   * identity; never a Pi `sessionId`, name, or persistence fact, never a caption,
-   * and never part of a public, peer, or network view.
-   */
-  nativeConversationId?: string;
-  claudeAttachLaunchId?: string;
-  /**
-   * Claude slots only: the bounded projection of the last title the manager
-   * accepted from this slot's own verified current-title path for exactly
-   * `nativeConversationId`. Kept only while that slot's backend, conversation
-   * UUID, launch target, and workspace stay the ones it was recorded with; any
-   * change or withdrawal of those forgets it. The field stays owner-private;
-   * only the proof-gated display label can appear in the roster projection.
-   */
-  claudeTitle?: string;
-  /**
-   * Memory only, never persisted: this run created this slot's current row to
-   * reopen its remembered conversation, so a settled exit before that
-   * conversation was proved is presented as unavailable.
-   */
-  restoreAttempted?: boolean;
-  /**
-   * Memory only, never persisted (#953): this run's automatic restoration is
-   * waiting for Claude to close the exact conversation its fresh, trusted
-   * inventory still reports open in the remembered workspace. It is an explicit
-   * PRESENTATION reason for the row's own card — never an error, never
-   * `unavailableReason`, and never a claim about the old process — and it is
-   * cleared when that row's launch settles.
-   */
-  restoreWaiting?: true;
-  /** Bounded truthful reason this remembered conversation is not restorable. */
-  unavailableReason?: string;
-  /**
-   * Memory only (#922): why the last Resume or Retry of this slot did not
-   * complete, kept while its stopped row is still the current one.
-   */
-  recoveryProblem?: string;
 }
 
 /** One Resume or Retry in flight for one row. */
@@ -1527,57 +1397,25 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let lastContentViewport: { generation: number; cols: number; rows: number } | undefined;
   /** True while Main holds an outstanding selection with the one coordinator. */
   let contentStreamRequested = false;
-  let views: NativeInstanceView[] = [];
-  // Successful removals are terminal for this host id. A delayed roster
-  // notification must not resurrect a detached row.
-  const removedExitedIds = new Set<string>();
-  // Globally persisted roster (issue 331): exclusive agent-directory ownership,
-  // the remembered ordered slots, and the mapping from this run's manager rows
-  // back to their slots. The store is mutated ONLY by roster changes (row
-  // create/remove/rename/activate) and never by Quit or teardown, so a normal
-  // host shutdown stops owned children without forgetting the roster.
+  // Globally persisted roster (issue 331): exclusive agent-directory ownership.
+  // The store is mutated ONLY by roster changes (row create/remove/rename/activate)
+  // and never by Quit or teardown, so a normal host shutdown stops owned children
+  // without forgetting the roster.
   let hostState: HostStateHandle | undefined;
   /**
-   * The ONE canonical presentation sequence (#477): every remembered local slot
-   * AND every remembered remote card, in one insertion-ordered model whose
-   * iteration order IS the sidebar order. Local records are held by reference
-   * exactly as before; a remote entry holds durable presentation identity only,
-   * never a remote roster DTO, status, run, subscription, or action target.
-   * Every displayed, persisted, and sidebar-order view is DERIVED from this
-   * model plus the current local rows and current peer UI snapshot on the read
-   * itself: there is no ordered `Map` of records, no parallel key array, and no
-   * order mirror anywhere else in this host.
+   * The ONE owner of the remembered slots and remote cards, their order, and the
+   * manager row each slot holds. Main reports what it did with a session and draws
+   * what this owner answers; it keeps no roster facts of its own.
    */
-  const roster = new PresentationRoster<RosterRecord>();
-  /**
-   * This run's manager row id -> remembered LOCAL slot binding. It is a runtime
-   * row binding ONLY, never an order store: the order lives in {@link roster}.
-   */
-  const rowSlots = new Map<string, string>();
-  // Set for exactly the synchronous stretch of one `manager.create(...)` call
-  // that continues an existing slot (startup restore or exited-row restart),
-  // so the row inserted by that call is adopted into the reserved slot instead
-  // of appending a new one. Nothing can interleave inside that stretch.
-  let adoptingSlot: string | undefined;
-  let rememberedActiveSlot: string | undefined;
-  let lastPersistedRoster = "";
-  let rosterPruneGeneration = 0;
-  let lastPrunedSlotMembership: string | undefined;
-  let rosterSaveFailureNoted = false;
-  /** The newest roster Windows refused to save, tried again on a timer. */
-  let refusedRosterSave: { readonly roster: StoredRoster; readonly serialized: string; attempts: number } | undefined;
+  const roster = new RosterOwner({
+    manager: () => manager,
+    peerSnapshot: () => peerUiSnapshot,
+    displayedRow: localActiveId,
+    reopening: (itemId) => rowResumeTasks.has(itemId),
+  });
   /** The newest save of each settings pane; a later one replaces a waiting retry. */
   const settingsSaves = new Map<string, number>();
   let settingsLostAtExit = false;
-  /** What the last roster save left out at the size limits (#1292); undefined when everything fits. */
-  let rosterOmissions: RosterOmissions | undefined;
-  /** Since when each paired host's CURRENT run has been continuously current here (#1292). */
-  const remoteRosterCurrentSince = new Map<string, { readonly hostRunId: string; readonly since: number }>();
-  /** The day each remembered remote card was last listed by its current owner, by identity key (#1292). */
-  const remoteLastSeenDays = new Map<string, number>();
-  /** When this run first checked for expired remote cards on the current day (#1292). */
-  let expiryWait: { readonly day: number; readonly since: number } | undefined;
-  let rosterProblemNoted = false;
   let restoreAbort: AbortController | undefined;
   // Every deliberate sidebar action (activation, removal, stop, navigation
   // that reaches Main, typing) advances this generation. A delayed startup
@@ -1594,6 +1432,21 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   // the drain of its owner custody that shutdown starts once and awaits.
   let nativeManagedLane: NativeManagedHostLane | undefined;
   let nativeManagedDrain: Promise<NativeManagedOwnerCustodyDrainResult> | undefined;
+  const rosterPersistence = new RosterPersistence({
+    handle: () => hostState,
+    projection: () => roster.projection(),
+    beforeProjection: () => roster.forgetExpiredPlacements(),
+    localSlotIds: () => roster.slotIds(),
+    agentDir: () => sessionSetup?.nativeAgentDir,
+    sidebar: () => sidebar,
+    shutdownRequested: () => shutdownRequested,
+    bell: () => {
+      if (!terminalStarted || !terminal || peerUiSnapshot?.settings?.bellEnabled === false) return;
+      try { terminal.write("\x07"); } catch { /* Best-effort attempt only; the notices remain. */ }
+    },
+    redraw: () => scheduleRedraw(),
+    awaitRemovedSlotHandoffs: (retained) => nativeManagedLane?.awaitRemovedSlotHandoffs?.(retained),
+  });
   let layout: HostLayout | undefined;
   /**
    * The ONE remote New request in flight on this host. It is deliberately not a
@@ -1635,8 +1488,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let localViewerId: string | undefined;
   let localViewerState: { target: string | undefined; cols: number; rows: number } | undefined;
   let localViewerDirty = true;
-  let rosterSyncInProgress = false;
-  let rosterSyncQueued = false;
   let redrawQueued = false;
   /**
    * The writer an outstanding content refresh was requested from (see
@@ -1707,16 +1558,28 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   // for exactly one replacement child id and removed on settlement.
   const rowReadinessWaiters = new Map<string, Set<(forced: RowResumeReadiness | undefined) => void>>();
   const deferredRowResumes = new Map<number, { readonly requestId: number; readonly id: string; readonly retryNative?: true }>();
-  // Automatic Retry timers by slot. A recovery no sidebar asked for (automatic or
-  // from a paired viewer) uses a negative request id, which never names a sidebar request.
-  const autoRetries = new Map<string, NodeJS.Timeout>();
+  // A recovery no sidebar asked for (automatic or from a paired viewer) uses a
+  // negative request id, which never names a sidebar request.
   let nextBackgroundRecoveryId = -1;
+  /** Automatic rechecks of the slots startup could not restore. */
+  const autoRetries = new RosterRetrySchedule({
+    stopped: () => manager === undefined || shutdownRequested,
+    identityOf: (slotId) => roster.savedIdentityOf(slotId),
+    target: (slotId, identity) => roster.retryTarget(slotId, identity),
+    busy: (itemId, previousAttempt) => previousAttempt !== undefined && rowResumeRequests.has(previousAttempt)
+      || rowResumeTasks.has(itemId) || rowStopTasks.has(itemId)
+      || [...deferredRowResumes.values()].some((deferred) => deferred.id === itemId),
+    start: (itemId, deadline) => {
+      const requestId = nextBackgroundRecoveryId--;
+      void launchRowResume(requestId, itemId, true, deadline);
+      return requestId;
+    },
+  });
   // Slot recovery reads the saved list in its own freshness scope, so it never
   // makes an open Saved picker stale, and concurrent recoveries share one read.
   const recoveryCatalogScope = createSavedCatalogFreshnessScope();
   let recoveryCatalogRead: Promise<SavedSessionCatalog | undefined> | undefined;
   const recoveryCatalogAbort = new AbortController();
-  let publishedRecovery = "[]";
   const deferredCreates = new Map<number, Extract<SidebarAction, { type: "create" }>>();
   /**
    * The frozen written-frame geometry of each checked Local create (#493) whose
@@ -1783,23 +1646,18 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     teardownRequested: () => shutdownRequested,
     // Narrow read-only view of THIS host's existing roster authority for the
     // inventory projection (#477): the durable slot this host holds (or will
-    // hold) for that row, derived from the SAME deterministic rule
-    // `adoptRosterViews` applies to that same row, so the FIRST negotiated
-    // observation already carries the slot this host adopts and persists. No
-    // slot state is copied, mirrored, cached, or guessed here: the accessor
-    // reads the binding and the canonical roster this host already owns, and it
-    // is only ever asked about a row the manager itself just listed. This is
+    // hold) for that row, derived from the SAME deterministic rule the roster
+    // owner adopts that same row by, so the FIRST negotiated observation already
+    // carries the slot this host adopts and persists. No slot state is copied,
+    // mirrored, cached, or guessed here: the accessor reads the one roster owner,
+    // and it is only ever asked about a row the manager itself just listed. This is
     // presentation metadata only: row selection, input, and sidebar actions keep
     // using the manager row id.
-    rosterSlotIdFor: (rowId) => durableSlotForRow(rowId),
-    rosterLabelFor: (view) => rosterRowLabel(view),
+    rosterSlotIdFor: (rowId) => roster.slotForRow(rowId),
+    rosterLabelFor: (view) => roster.labelFor(view),
     // #922: which stopped or unrestored row its own slot can reopen, and the
     // remembered sessions no manager row stands for.
-    rosterRecoveryFor: (view) => {
-      const slotId = rowSlots.get(view.id);
-      const record = slotId === undefined ? undefined : roster.getLocal(slotId);
-      return record === undefined ? undefined : rowRecovery(record, view);
-    },
+    rosterRecoveryFor: (view) => roster.recoveryFor(view),
     rosterUnavailableRows: (listedSlots) => unavailableInventoryRows(listedSlots),
   });
   let finishRun!: (status: number) => void;
@@ -1845,7 +1703,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
 
   function findActiveView(): NativeInstanceView | undefined {
     const id = localActiveId();
-    return id === undefined ? undefined : views.find((view) => view.id === id);
+    return id === undefined ? undefined : roster.row(id);
   }
 
   /**
@@ -2266,14 +2124,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // unchanged either way, because the sidebar's own order projection already
     // places an identity the canonical sequence does not name yet in the
     // snapshot's source order, after the ordered cards and before the actions.
-    const positionsChanged = observeRemotePresentationIdentities(snapshot, previousSnapshot);
+    const positionsChanged = roster.observePeers(snapshot, previousSnapshot);
     // A new or forgotten remote position is a roster change exactly like a local
     // row create or a committed reorder: it is published once through the same
     // honest persistence path (bounded notice on failure, the previously
     // published document untouched, and no claim that an order was saved when
     // the write was refused). An unchanged observation writes nothing. A full
     // roster is fitted again, because which cards are active may have changed.
-    if (positionsChanged || rosterOmissions !== undefined) persistRoster();
+    if (positionsChanged || rosterPersistence.omissions() !== undefined) rosterPersistence.persist();
     // A reminder this host can positively see no longer applies is dropped here;
     // nothing is opened, retried, or confirmed by this reconciliation.
     remoteCloseTracker.reconcile(snapshot);
@@ -2706,7 +2564,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // remote owner is identified by its own sanitized roster labels.
         const header = contentTarget?.kind === "remote"
           ? remoteContentHeader(contentTarget.hostId, contentTarget.rowId)
-          : view ? rosterRowLabel(view) : "Session host";
+          : view ? roster.labelFor(view) : "Session host";
         // The existing host notice surface. The diagnostics warning keeps its
         // ordinary priority; the one brief remote-input notice uses the same
         // header only while no sidebar pane is drawn to carry it, so an ordinary
@@ -2714,8 +2572,9 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // sidebar notice.
         // A full roster (#1292) goes first: unlike diagnostics, it has no roster
         // entry of its own to stay visible in.
-        const persistentHeaderNotice = rosterOmissions !== undefined
-          ? `! Session roster full: ${rosterOmissions.active + rosterOmissions.inactive} not saved`
+        const omissions = rosterPersistence.omissions();
+        const persistentHeaderNotice = omissions !== undefined
+          ? `! Session roster full: ${omissions.active + omissions.inactive} not saved`
           : terminalDiagnosticsHeaderNotice(diagnosticsWarning.view());
         const headerNotice = remoteInputNotice !== undefined && currentLayout.sidebar === undefined
           ? remoteInputNotice
@@ -2819,37 +2678,26 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     });
   }
 
-  const rosterErrorIdPrefix = "roster-error:";
-
-  function rosterErrorItemId(slotId: string): string {
-    return `${rosterErrorIdPrefix}${slotId}`;
-  }
-
-  function slotIdFromRosterErrorItemId(id: string): string | undefined {
-    if (!id.startsWith(rosterErrorIdPrefix)) return undefined;
-    const slotId = id.slice(rosterErrorIdPrefix.length);
-    return slotId.length > 0 ? slotId : undefined;
-  }
-
-  function toRosterErrorItem(record: RosterRecord): SidebarItem {
-    const name = record.name;
-    const nativeBackend = isNativeCliBackend(record.backend) ? record.backend : undefined;
+  /** The bounded placeholder of a remembered slot with no manager row. */
+  function toUnavailableItem(slot: RosterSlot, reopenable: boolean): SidebarItem {
+    const name = slot.name;
+    const nativeBackend = isNativeCliBackend(slot.backend) ? slot.backend : undefined;
     return {
-      id: rosterErrorItemId(record.slotId),
+      id: unavailableRowId(slot.slotId),
       label: nativeBackend === undefined
         ? (name !== undefined && name.trim().length > 0 ? name : "(unavailable conversation)")
         : sessionBackendDisplayLabel(nativeBackend),
-      workspace: record.workspace ?? "",
+      workspace: slot.workspace ?? "",
       agentDir: "",
       lifecycle: "error",
       hasLiveProcess: false,
       unavailable: true,
-      ...(savedIdentity(record) !== undefined ? { retryNativeRestore: true } : {}),
-      ...(record.backend === undefined ? {} : { backend: record.backend }),
+      ...(reopenable ? { retryNativeRestore: true } : {}),
+      ...(slot.backend === undefined ? {} : { backend: slot.backend }),
       busy: null,
       pendingInput: null,
       inputSurface: false,
-      activity: [record.unavailableReason ?? "This conversation is unavailable"],
+      activity: [slot.unavailableReason ?? "This conversation is unavailable"],
     };
   }
 
@@ -2862,606 +2710,72 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    * provider or launcher text. The slot keeps its remembered conversation and
    * target so a later restart can try again.
    */
-  function toUnprovedRestoreItem(record: RosterRecord, view: NativeInstanceView): SidebarItem {
+  function toUnprovedRestoreItem(card: Extract<RosterCard, { kind: "unproved" }>): SidebarItem {
+    const { view, slot } = card;
     const backend = isNativeCliBackend(view.backend) ? view.backend : undefined;
     return {
       id: view.id,
-      label: backend === undefined ? record.name ?? view.label : sessionBackendDisplayLabel(backend),
-      workspace: view.workspace.length > 0 ? view.workspace : record.workspace ?? "",
+      label: backend === undefined ? slot.name ?? view.label : sessionBackendDisplayLabel(backend),
+      workspace: view.workspace.length > 0 ? view.workspace : slot.workspace ?? "",
       agentDir: view.agentDir,
       lifecycle: "error",
       hasLiveProcess: false,
       unavailable: true,
-      ...(savedIdentity(record) !== undefined ? { retryNativeRestore: true } : {}),
+      ...(card.reopenable ? { retryNativeRestore: true } : {}),
       ...(backend === undefined ? {} : { backend }),
       busy: null,
       pendingInput: null,
       inputSurface: false,
-      activity: [unprovedRestoreReason(record, view)],
+      activity: [card.reason],
       nativeSession: null,
     };
   }
 
-  /**
-   * The ONE deterministic durable-slot rule of this host, applied to a row the
-   * manager currently lists: the slot already bound to that row while its
-   * remembered record still exists, else the slot reserved for an in-flight
-   * `manager.create(...)` that continues an existing slot (startup restore or an
-   * exited-row restart), else the row's own id — which is exactly the new slot
-   * this host mints for that row. The read-only inventory accessor and the
-   * adoption path below share this one rule, so the first negotiated
-   * observation of a new row already carries the slot this host adopts and
-   * persists for it. Nothing is guessed by label, workspace path, or
-   * conversation, and no slot state is copied or cached to get there.
-   */
-  function durableSlotForRow(rowId: string): string {
-    const reserved = rowSlots.get(rowId) ?? adoptingSlot;
-    if (reserved !== undefined && roster.getLocal(reserved) !== undefined) return reserved;
-    return rowId;
-  }
-
-  /**
-   * Adopt every current manager row into its remembered slot and refresh that
-   * slot's last-observed CURRENT conversation identity from the LATEST row in
-   * manager order. A slot whose current row left the roster was deliberately
-   * removed and is forgotten; a slot with no row stays remembered and renders
-   * as a bounded error row at its own remembered position. Only LOCAL entries of
-   * the canonical sequence are touched here: a remembered remote card is never
-   * adopted, dropped, or reordered by local manager activity.
-   */
-  function adoptRosterViews(currentViews: NativeInstanceView[]): void {
-    const byRow = new Map(currentViews.map((view) => [view.id, view]));
-    const assigned = new Map<string, NativeInstanceView>();
-    for (const view of currentViews) {
-      const slotId = durableSlotForRow(view.id);
-      const record = roster.getLocal(slotId);
-      if (record === undefined) {
-        const created: RosterRecord = { slotId: view.id };
-        roster.setLocal(created);
-        rowSlots.set(view.id, created.slotId);
-        assigned.set(created.slotId, view);
-      } else {
-        rowSlots.set(view.id, record.slotId);
-        assigned.set(record.slotId, view);
-      }
+  /** Draw one roster card as a sidebar item. */
+  function toRosterItem(card: RosterCard): SidebarItem {
+    switch (card.kind) {
+      case "unbound": return toSidebarItem(card.view);
+      case "unavailable": return toUnavailableItem(card.slot, card.reopenable);
+      case "unproved": return toUnprovedRestoreItem(card);
+      case "session": return {
+        ...toSidebarItem(card.view),
+        label: card.label,
+        ...(card.restoreWaiting ? { restoreWaiting: true as const } : {}),
+        ...(card.reopenable ? {
+          retryNativeRestore: true as const,
+          ...(card.recoveryProblem === undefined ? {} : { activity: [card.recoveryProblem] }),
+        } : {}),
+      };
     }
-    for (const [slotId, view] of assigned) {
-      const record = roster.getLocal(slotId);
-      if (record === undefined) continue;
-      record.rowId = view.id;
-      record.unavailableReason = undefined;
-      // An earlier attempt's reason ends with the session that proves its conversation.
-      if (record.recoveryProblem !== undefined && view.hasLiveProcess === true
-        && rowProvedConversation(view) === true) record.recoveryProblem = undefined;
-      // A remembered Claude title belongs to the exact backend and workspace it was
-      // recorded under; any change there forgets it (target and UUID are fenced below).
-      if (record.claudeTitle !== undefined && (view.backend !== record.backend
-        || (view.workspace.length > 0 && view.workspace !== record.workspace))) delete record.claudeTitle;
-      if (view.workspace.length > 0) record.workspace = view.workspace;
-      // The row's own recorded backend, never a guess: an unrecorded row keeps
-      // no backend field, so the persisted roster stays byte-identical for Pi.
-      if (view.backend !== undefined) record.backend = view.backend;
-      if (isNativeCliBackend(view.backend)) syncNativeRestartIdentity(record, view.id);
-      const observed = view.nativeSession ?? view.lastNativeSession;
-      if (observed !== undefined && observed !== null && isValidNativeSessionId(observed.sessionId)) {
-        record.sessionId = observed.sessionId;
-        record.persistence = observed.persistence ?? "unknown";
-        // A name outside the native display bound is dropped instead of making
-        // the whole roster unpublishable.
-        if (isValidRosterName(observed.name)) record.name = observed.name;
-        else delete record.name;
-      }
-    }
-    for (const record of [...roster.localRecords()]) {
-      if (record.rowId === undefined || byRow.has(record.rowId)) continue;
-      roster.deleteLocal(record.slotId);
-    }
-    // Row mappings only exist for current rows; a replaced or removed row's
-    // mapping is dropped so a stale id can never claim a slot again.
-    for (const rowId of [...rowSlots.keys()]) {
-      if (!byRow.has(rowId)) rowSlots.delete(rowId);
-    }
-  }
-
-  /**
-   * Refresh one native slot's owner-private restart identity from the manager's
-   * own record of its CURRENT row (issue #277). A manager without the accessor,
-   * or one that no longer answers for the row, changes nothing, so a remembered
-   * identity is never wiped by a missing read. When the row answers without a
-   * conversation id, the previously remembered id was positively withdrawn and
-   * is forgotten rather than kept stale. Nothing here touches the Pi `sessionId`,
-   * name, or persistence fields, and it does not remember a native row label.
-   */
-  function syncNativeRestartIdentity(record: RosterRecord, rowId: string): void {
-    const owner = manager;
-    if (owner === undefined || typeof owner.readNativeConversationIdentity !== "function") return;
-    const identity = owner.readNativeConversationIdentity(rowId);
-    if (identity === undefined) return;
-    const previousTarget = record.nativeTargetId;
-    const previousConversation = record.nativeConversationId;
-    if (isNativeCliTargetId(identity.targetId)) record.nativeTargetId = identity.targetId;
-    if (identity.claudeAttachLaunchId !== undefined) record.claudeAttachLaunchId = identity.claudeAttachLaunchId;
-    if (identity.conversationId !== undefined && isNativeConversationId(identity.conversationId)) {
-      record.nativeConversationId = identity.conversationId;
-    } else {
-      delete record.nativeConversationId;
-    }
-    syncRememberedClaudeTitle(record, rowId, previousTarget, previousConversation);
-  }
-
-  /**
-   * Keep one Claude slot's private title fallback bound to its exact saved
-   * identity. A changed or withdrawn conversation UUID or launch target forgets it,
-   * so it is never reused for another conversation; otherwise only a title the
-   * manager currently holds as verified for that same proved UUID replaces it. A
-   * missing, pending, or nameless provider sample, a startup or Stop title reset,
-   * and an exited row all leave the last verified title as it was.
-   */
-  function syncRememberedClaudeTitle(
-    record: RosterRecord,
-    rowId: string,
-    previousTarget: string | undefined,
-    previousConversation: string | undefined,
-  ): void {
-    if (record.backend !== "claude" || record.nativeConversationId === undefined
-      || record.nativeConversationId !== previousConversation || record.nativeTargetId !== previousTarget) {
-      delete record.claudeTitle;
-    }
-    if (record.backend !== "claude") return;
-    const verified = manager?.readVerifiedClaudeTitle?.(rowId);
-    if (verified !== undefined && verified.conversationId === record.nativeConversationId
-      && isValidRosterName(verified.label)) {
-      record.claudeTitle = verified.label;
-    }
-  }
-
-  /**
-   * The manager's display label unless a Claude row has proved the exact saved
-   * conversation its bound slot remembers a title for, and has no fresh title.
-   * Inventory watches capture before Main reconciles its slots on manager change.
-   * Recheck the workspace, target and conversation here, rather than assuming
-   * slot reconciliation has already removed a stale title.
-   */
-  function rosterRowLabel(view: NativeInstanceView): string {
-    if (view.backend !== "claude" || view.label !== sessionBackendDisplayLabel("claude")) return view.label;
-    const slotId = rowSlots.get(view.id);
-    const record = slotId === undefined ? undefined : roster.getLocal(slotId);
-    const remembered = record?.claudeTitle;
-    const owner = manager;
-    if (record === undefined || remembered === undefined || record.backend !== "claude"
-      || record.rowId !== view.id || record.workspace !== view.workspace
-      || owner?.hasProvedNativeConversation?.(view.id) !== true) {
-      return view.label;
-    }
-    const identity = owner.readNativeConversationIdentity?.(view.id);
-    if (identity?.conversationId === undefined || identity.conversationId !== record.nativeConversationId
-      || identity.targetId !== record.nativeTargetId || owner.readVerifiedClaudeTitle?.(view.id) !== undefined) {
-      return view.label;
-    }
-    return remembered;
-  }
-
-  /**
-   * Whether one row created by this run to reopen its slot's conversation settled
-   * before its own run proved that conversation (issues #277 and #922). Read at
-   * presentation time, never cached: a refused or failed resume whose process is
-   * gone is unavailable, while a row still starting, alive, or waiting on the
-   * provider's own authentication or trust prompt is never judged here, and a row
-   * that proved its conversation and then exited is an ordinary exited row.
-   */
-  function restoredRowUnproved(record: RosterRecord, view: NativeInstanceView): boolean {
-    if (record.restoreAttempted !== true) return false;
-    if (view.hasLiveProcess !== false || (view.lifecycle !== "exited" && view.lifecycle !== "error")) return false;
-    return rowProvedConversation(view) === false;
-  }
-
-  /**
-   * Whether this row's own run proved the conversation it holds: the provider
-   * identity for Claude and Codex, Pi's own authenticated session report for Pi.
-   * Undefined when this manager cannot say.
-   */
-  function rowProvedConversation(view: NativeInstanceView): boolean | undefined {
-    if (!isNativeCliBackend(view.backend)) return (view.nativeSession ?? view.lastNativeSession ?? undefined) !== undefined;
-    return manager?.hasProvedNativeConversation?.(view.id);
-  }
-
-  /**
-   * The one saved conversation this slot can reopen, for every backend, or
-   * undefined when it remembers none exactly. A Pi conversation that was never
-   * saved has nothing to reopen; the catalog still decides everything else.
-   */
-  function savedIdentity(record: RosterRecord): string | undefined {
-    if (typeof record.workspace !== "string") return undefined;
-    if (isNativeCliBackend(record.backend)) {
-      return isNativeConversationId(record.nativeConversationId) && isNativeCliTargetId(record.nativeTargetId)
-        ? record.nativeConversationId : undefined;
-    }
-    return isValidNativeSessionId(record.sessionId) && record.persistence !== "unsaved" ? record.sessionId : undefined;
-  }
-
-  /** The exact-slot action a settled row offers and why its last attempt did not complete (#922). */
-  function rowRecovery(record: RosterRecord, view: NativeInstanceView): RosterRowRecovery | undefined {
-    const unproved = restoredRowUnproved(record, view);
-    if (!unproved && (view.lifecycle !== "exited" || view.hasLiveProcess !== false)) return undefined;
-    if (savedIdentity(record) === undefined) return undefined;
-    const reason = unproved ? unprovedRestoreReason(record, view) : record.recoveryProblem;
-    return { action: unproved ? "retry" : "resume", ...(reason === undefined ? {} : { reason }) };
-  }
-
-  function unprovedRestoreReason(record: RosterRecord, view: NativeInstanceView): string {
-    return record.unavailableReason ?? claudeRestoreReason(view.claudeRestoreProblem) ?? record.recoveryProblem
-      ?? (isNativeCliBackend(view.backend)
-        ? `This ${sessionBackendDisplayLabel(view.backend)} conversation could not be restored; it was not replaced`
-        : "This conversation could not be restored; it was not replaced");
   }
 
   /** Remembered sessions with no manager row that a viewer may ask this host to retry (#922). */
   function unavailableInventoryRows(listedSlots: ReadonlySet<string>): OwningHostInventoryRow[] {
-    return roster.localRecords().flatMap((record) => {
-      if (listedSlots.has(record.slotId) || record.unavailableReason === undefined
-        || record.workspace === undefined || savedIdentity(record) === undefined) return [];
-      const item = toRosterErrorItem(record);
-      return [Object.freeze({
+    return roster.reopenableWithoutRow(listedSlots).map((slot) => {
+      const item = toUnavailableItem(slot, true);
+      return Object.freeze({
         id: item.id,
         label: item.label,
-        workspace: record.workspace,
+        workspace: slot.workspace,
         agentDir: "",
         lifecycle: "error" as const,
         hasLiveProcess: false,
-        ...(record.backend === undefined ? {} : { backend: record.backend }),
+        ...(slot.backend === undefined ? {} : { backend: slot.backend }),
         busy: null,
         pendingInput: null,
         inputSurface: false,
         activity: [...item.activity],
         nativeSession: null,
-        rosterSlotId: record.slotId,
+        rosterSlotId: slot.slotId,
         recovery: "retry" as const,
-        recoveryReason: record.unavailableReason,
-      })];
+        recoveryReason: slot.unavailableReason,
+      });
     });
   }
 
-  function claudeRestoreReason(problem: NativeInstanceView["claudeRestoreProblem"]): string | undefined {
-    if (problem === "managed-route-unavailable") return "Claude is running this conversation in Agents view, but this host has no route to it. It was left running.";
-    if (problem === "workspace-mismatch") return "The live Claude job reports a different workspace. It was left running and the saved slot was kept.";
-    if (problem === "inventory-unavailable" || problem === "inventory-cleanup-unconfirmed") return "Claude’s background inventory is unavailable; no duplicate session was started.";
-    // #953: the bounded wait ended with Claude still holding the conversation
-    // open (or an unproven answer), so nothing was started and Retry stays.
-    if (problem === "interactive-session-open") return "Claude still reports this conversation open; it was not restarted.";
-    return undefined;
-  }
-
   /**
-   * Roster DTOs at their stable remembered positions: each remembered slot
-   * contributes either its current manager row or, when it has none, its
-   * bounded unavailable error row. A slot still awaiting its restore attempt is
-   * simply not drawn yet; a live manager row is never hidden.
-   */
-  function currentRosterItems(): SidebarItem[] {
-    const byRow = new Map(views.map((view) => [view.id, view]));
-    const emitted = new Set<string>();
-    const items: SidebarItem[] = [];
-    for (const record of roster.localRecords()) {
-      const view = record.rowId === undefined ? undefined : byRow.get(record.rowId);
-      if (view !== undefined) {
-        if (emitted.has(view.id)) continue;
-        emitted.add(view.id);
-        items.push(restoredRowUnproved(record, view)
-          ? toUnprovedRestoreItem(record, view)
-          : { ...toSidebarItem(view),
-              label: rosterRowLabel(view),
-              // #953: the one row this run's restoration is waiting on, and only
-              // while its own launch is still preparing. Read at presentation
-              // time from the slot's memory-only fact, never cached anywhere.
-              ...(record.restoreWaiting === true && view.backend === "claude"
-                && view.lifecycle === "starting" && view.hasLiveProcess !== true
-                ? { restoreWaiting: true as const } : {}),
-              ...(view.lifecycle === "exited" && view.hasLiveProcess === false
-              && savedIdentity(record) !== undefined ? {
-                  retryNativeRestore: true as const,
-                  ...(record.recoveryProblem === undefined ? {} : { activity: [record.recoveryProblem] }),
-                } : {}) });
-        continue;
-      }
-      if (record.rowId !== undefined || record.unavailableReason === undefined) continue;
-      items.push(toRosterErrorItem(record));
-    }
-    // Safety net: a manager row without a remembered slot is still drawn.
-    for (const view of views) {
-      if (!emitted.has(view.id)) items.push(toSidebarItem(view));
-    }
-    return items;
-  }
-
-  /** The exact owner run of one host's last complete roster observation. */
-  function observedRosterRunId(host: PeerUiHost): string | null {
-    const value = host.roster.hostRunId;
-    return typeof value === "string" && value.length > 0 ? value : null;
-  }
-
-  /**
-   * The presentation identity one currently projected remote row carries.
-   *
-   * A row whose owner negotiated the roster-slot capability names the owner's
-   * already-durable slot, which is exactly why it keeps its position across the
-   * owner's absence, reconnect, and restart. An older owner names no slot, so
-   * the identity is a JSON tuple naming BOTH the exact observed owner run and
-   * the row id: a row id reused on a new owner run is a DIFFERENT identity and
-   * is appended as a new card, never aliased onto the old one. The host part is
-   * this viewer's own saved-destination handle. Nothing is matched by label,
-   * workspace path, or conversation, and an identity outside the store's bounds
-   * is not remembered at all rather than guessed into a position.
-   */
-  function remoteIdentityForRemoteRow(
-    hostId: string,
-    hostRunId: string | null,
-    row: RemoteRosterRow,
-  ): RemotePresentationIdentity | undefined {
-    if (!isValidRosterRemoteHostId(hostId)) return undefined;
-    const durableSlot = row.rosterSlotId;
-    if (durableSlot !== undefined) {
-      if (!isValidRosterRemoteOwnerId(durableSlot)) return undefined;
-      return { kind: "remote", hostId, owner: { kind: "slot", id: durableSlot } };
-    }
-    if (typeof row.id !== "string" || row.id.length === 0) return undefined;
-    // `null` and the string "null" render differently in JSON, so the tuple is
-    // injective over (owner run or none) x row id.
-    const legacyRuntimeId = JSON.stringify([hostRunId, row.id]);
-    if (!isValidRosterRemoteOwnerId(legacyRuntimeId)) return undefined;
-    return { kind: "remote", hostId, owner: { kind: "runtime", id: legacyRuntimeId } };
-  }
-
-  /**
-   * Bring the canonical sequence up to date with the remote cards the given
-   * snapshot shows, called only AFTER the sidebar accepted that same snapshot, so
-   * a rebuild the sidebar refused never spends the first observation of an
-   * identity the next accepted snapshot still shows. New identities append in
-   * arrival (source) order; an already observed one is never re-appended, moved,
-   * or reordered.
-   *
-   * An absent card keeps its position until its session is known to be gone
-   * (#1292): losing a host, or restarting either side, proves nothing. It is gone
-   * when
-   * - its host is neither listed, nor saved, nor one that can return under the
-   *   same id through another host;
-   * - its host is current and the card names an owner run and row, which a later
-   *   roster can never bring back;
-   * - its host is current and dropped the card within the run that listed it; or
-   * - its host has been current for {@link REMOTE_ROSTER_SETTLE_MS} without it.
-   *
-   * One whose host never returns expires instead ({@link forgetExpiredPlacements}).
-   * Returns whether any position was added or forgotten.
-   */
-  function observeRemotePresentationIdentities(snapshot: PeerUiSnapshot, previous: PeerUiSnapshot | undefined): boolean {
-    const hosts = snapshot.hosts;
-    // `null` means the saved destinations are not loaded: nothing is known yet.
-    if (hosts === null) return false;
-    let changed = false;
-    const now = performance.now();
-    const currentRuns = new Map<string, { readonly hostRunId: string; readonly settled: boolean }>();
-    for (const host of hosts) {
-      const hostRunId = observedRosterRunId(host);
-      if (host.roster.state !== "current" || host.roster.rows === null || hostRunId === null) continue;
-      let current = remoteRosterCurrentSince.get(host.id);
-      if (current?.hostRunId !== hostRunId) {
-        current = { hostRunId, since: now };
-        remoteRosterCurrentSince.set(host.id, current);
-      }
-      currentRuns.set(host.id, { hostRunId, settled: now - current.since >= REMOTE_ROSTER_SETTLE_MS });
-    }
-    for (const hostId of [...remoteRosterCurrentSince.keys()]) {
-      if (!currentRuns.has(hostId)) remoteRosterCurrentSince.delete(hostId);
-    }
-    const known = new Set([...hosts, ...(snapshot.savedHosts ?? [])].map((host) => host.id));
-    const listed = listedRemoteCards(snapshot);
-    const listedBefore = listedRemoteCards(previous);
-    for (const entry of roster.entries()) {
-      if (entry.kind !== "remote") continue;
-      const { hostId, owner } = entry.identity;
-      const key = presentationIdentityKeyOf(entry.identity);
-      if (listed.has(key)) continue;
-      const current = currentRuns.get(hostId);
-      const gone = current === undefined
-        ? !known.has(hostId) && !isRoutedPeerHostId(hostId)
-        : owner.kind === "runtime" || current.settled || listedBefore.get(key)?.hostRunId === current.hostRunId;
-      if (!gone) continue;
-      roster.deleteRemote(entry.identity);
-      remoteLastSeenDays.delete(key);
-      changed = true;
-    }
-    for (const host of hosts) {
-      const rows = host.roster.rows;
-      // `null` means no complete observation: not an empty roster, and no
-      // evidence about any identity this host already remembers.
-      if (rows === null) continue;
-      const hostRunId = observedRosterRunId(host);
-      for (const row of rows) {
-        const identity = remoteIdentityForRemoteRow(host.id, hostRunId, row);
-        if (identity === undefined) continue;
-        if (roster.rememberRemote(identity)) changed = true;
-        // At most one write a day: only the day is kept.
-        const key = presentationIdentityKeyOf(identity);
-        const today = currentDay();
-        if (host.roster.state === "current" && (remoteLastSeenDays.get(key) ?? -1) < today) {
-          remoteLastSeenDays.set(key, today);
-          changed = true;
-        }
-      }
-    }
-    // Checked on every snapshot: on a viewer with no session of its own, nothing
-    // else would check again once the day's wait is over.
-    return forgetExpiredPlacements() || changed;
-  }
-
-  /**
-   * Forget every absent remote card its owner has not listed for
-   * {@link REMOTE_PLACEMENT_EXPIRY_DAYS}. Each day starts with time for paired hosts
-   * to reconnect, so a viewer that was itself closed or asleep for that long, or
-   * whose clock was just corrected, loses nothing. Returns whether any was forgotten.
-   */
-  function forgetExpiredPlacements(): boolean {
-    if ((peerUiSnapshot?.hosts ?? null) === null) return false;
-    const now = performance.now();
-    const today = currentDay();
-    if (expiryWait?.day !== today) expiryWait = { day: today, since: now };
-    if (now - expiryWait.since < REMOTE_ROSTER_SETTLE_MS) return false;
-    let changed = false;
-    const oldest = today - REMOTE_PLACEMENT_EXPIRY_DAYS;
-    let listed: ReturnType<typeof listedRemoteCards> | undefined;
-    for (const entry of roster.entries()) {
-      if (entry.kind !== "remote") continue;
-      const key = presentationIdentityKeyOf(entry.identity);
-      if ((remoteLastSeenDays.get(key) ?? oldest) >= oldest) continue;
-      listed ??= listedRemoteCards(peerUiSnapshot);
-      if (listed.has(key)) continue;
-      roster.deleteRemote(entry.identity);
-      remoteLastSeenDays.delete(key);
-      changed = true;
-    }
-    return changed;
-  }
-
-  /**
-   * Every remote card one snapshot lists, by presentation identity: the owner run
-   * it was observed in, and whether it is active (its owner is current and its
-   * session has not ended). Derived on each read and never stored.
-   */
-  function listedRemoteCards(snapshot: PeerUiSnapshot | undefined): Map<string, { readonly hostRunId: string | null; readonly active: boolean }> {
-    const listed = new Map<string, { readonly hostRunId: string | null; readonly active: boolean }>();
-    for (const host of snapshot?.hosts ?? []) {
-      const hostRunId = observedRosterRunId(host);
-      for (const row of host.roster.rows ?? []) {
-        const identity = remoteIdentityForRemoteRow(host.id, hostRunId, row);
-        if (identity === undefined) continue;
-        const key = presentationIdentityKeyOf(identity);
-        const active = listed.get(key)?.active === true || (host.roster.state !== "stale" && !rowEnded(row));
-        listed.set(key, { hostRunId, active });
-      }
-    }
-    return listed;
-  }
-
-  /** Whether one local or remote row's session has ended, rather than starting or running. */
-  function rowEnded(row: { readonly hasLiveProcess: boolean; readonly lifecycle: string }): boolean {
-    return !row.hasLiveProcess && (row.lifecycle === "exited" || row.lifecycle === "error");
-  }
-
-  /**
-   * Whether one remembered local slot has no running session: its row ended, or
-   * its conversation could not be restored. A slot still awaiting its restore
-   * attempt, or being resumed or retried, is active.
-   */
-  function localSlotInactive(record: RosterRecord): boolean {
-    if (rowResumeTasks.has(record.rowId ?? rosterErrorItemId(record.slotId))) return false;
-    if (record.rowId === undefined) return record.unavailableReason !== undefined;
-    const view = views.find((candidate) => candidate.id === record.rowId);
-    return view !== undefined && rowEnded(view);
-  }
-
-  /**
-   * Every unambiguous mapping between a remembered remote presentation identity
-   * and the exact runtime card carrying it right now, derived from the CURRENT
-   * snapshot on this read and never stored. Two visible rows of one owner that
-   * name the same durable slot are ambiguous: neither one is guessed, converted
-   * to the other, or used to retarget a move, so that identity simply has no
-   * runtime binding while both live cards keep behaving exactly as before.
-   */
-  function remotePlacementBindings(): {
-    readonly byIdentity: Map<string, RemotePlacementBinding>;
-    readonly byRuntime: Map<string, RemotePlacementBinding>;
-  } {
-    const byIdentity = new Map<string, RemotePlacementBinding>();
-    const ambiguous = new Set<string>();
-    for (const host of peerUiSnapshot?.hosts ?? []) {
-      const rows = host.roster.rows;
-      if (rows === null) continue;
-      const hostRunId = observedRosterRunId(host);
-      for (const row of rows) {
-        const identity = remoteIdentityForRemoteRow(host.id, hostRunId, row);
-        if (identity === undefined) continue;
-        const identityKey = presentationIdentityKeyOf(identity);
-        if (ambiguous.has(identityKey)) continue;
-        if (byIdentity.has(identityKey)) {
-          // A duplicate durable slot: refuse the placement binding entirely
-          // rather than pick one of the two rows.
-          byIdentity.delete(identityKey);
-          ambiguous.add(identityKey);
-          continue;
-        }
-        byIdentity.set(identityKey, { identity, hostRunId, rowId: row.id });
-      }
-    }
-    const byRuntime = new Map<string, RemotePlacementBinding>();
-    for (const binding of byIdentity.values()) {
-      byRuntime.set(remoteRuntimeKeyOf(binding.identity.hostId, binding.hostRunId, binding.rowId), binding);
-    }
-    return { byIdentity, byRuntime };
-  }
-
-  /**
-   * The sidebar's read-only view of the ONE canonical order: only the runtime
-   * identities this host actually holds right now, in canonical sequence. A
-   * remembered local slot contributes its current manager row, or the bounded
-   * unavailable row it actually draws; a slot still awaiting its restore attempt
-   * draws nothing and is named by nothing. A remembered remote identity
-   * contributes its current exact runtime card, or nothing while that card is
-   * absent. This derives on every call from the canonical model plus the current
-   * local rows and current snapshot: no second runtime-order map exists.
-   */
-  function currentSessionOrderView(): SidebarMainOwnerKey[] {
-    const bindings = remotePlacementBindings().byIdentity;
-    const keys: SidebarMainOwnerKey[] = [];
-    for (const entry of roster.entries()) {
-      if (entry.kind === "remote") {
-        const binding = bindings.get(presentationIdentityKeyOf(entry.identity));
-        if (binding === undefined) continue;
-        keys.push({
-          kind: "remote",
-          hostId: binding.identity.hostId,
-          hostRunId: binding.hostRunId,
-          rowId: binding.rowId,
-        });
-        continue;
-      }
-      const record = entry.record;
-      if (record.rowId !== undefined) {
-        if (views.some((view) => view.id === record.rowId)) keys.push({ kind: "local", id: record.rowId });
-        continue;
-      }
-      if (record.unavailableReason !== undefined) keys.push({ kind: "local", id: rosterErrorItemId(record.slotId) });
-    }
-    return keys;
-  }
-
-  /**
-   * The canonical presentation identity one CURRENT runtime sidebar card names,
-   * revalidated against this host's own facts: a current local row (or the
-   * bounded unavailable row this host actually draws), or a remote card of the
-   * exact current owner run and row that has an unambiguous placement binding.
-   * No source index, label, or stale identity is ever accepted, and a card this
-   * host cannot map refuses rather than retargets.
-   */
-  function presentationIdentityForRuntimeOwner(owner: SidebarMainOwnerKey): PresentationIdentity | undefined {
-    if (owner.kind === "local") {
-      const unavailableSlot = slotIdFromRosterErrorItemId(owner.id);
-      if (unavailableSlot !== undefined) {
-        const record = roster.getLocal(unavailableSlot);
-        return record !== undefined && record.rowId === undefined
-          ? { kind: "local", slotId: unavailableSlot }
-          : undefined;
-      }
-      if (!views.some((view) => view.id === owner.id) || removedExitedIds.has(owner.id)) return undefined;
-      const slotId = durableSlotForRow(owner.id);
-      return roster.getLocal(slotId) !== undefined ? { kind: "local", slotId } : undefined;
-    }
-    const binding = remotePlacementBindings().byRuntime.get(remoteRuntimeKeyOf(owner.hostId, owner.hostRunId, owner.rowId));
-    return binding === undefined ? undefined : binding.identity;
-  }
-
-  /**
-   * One committed left-roster reorder (#477): revalidate both sides against the
-   * exact CURRENT local or remote runtime identity, map them to presentation
-   * identities of the ONE canonical sequence, move, then refresh and save once.
+   * One committed left-roster reorder (#477): the roster owner revalidates both
+   * sides and moves, then this host refreshes and saves once.
    *
    * A reorder is a placement change only. It never selects, activates, stops,
    * removes, creates, renames, quits, or reconnects anything, never writes the
@@ -3474,14 +2788,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     target: SidebarMainOwnerKey,
     placement: "before" | "after",
   ): void {
-    const sourceIdentity = presentationIdentityForRuntimeOwner(source);
-    const targetIdentity = presentationIdentityForRuntimeOwner(target);
-    if (sourceIdentity === undefined || targetIdentity === undefined) {
-      sidebar?.showError(ROSTER_REORDER_REFUSED_MESSAGE);
-      scheduleRedraw();
-      return;
-    }
-    if (!roster.move(sourceIdentity, targetIdentity, placement)) {
+    if (!roster.reorder(source, target, placement)) {
       sidebar?.showError(ROSTER_REORDER_REFUSED_MESSAGE);
       scheduleRedraw();
       return;
@@ -3489,163 +2796,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // One refresh, one save: the sidebar re-derives its cards from the canonical
     // view, and the persisted projection is the canonical sequence itself.
     syncRosterAndSchedule();
-  }
-
-  /**
-   * The persisted projection of the canonical sequence: EVERY entry of the one
-   * mixed order, in that order. A local entry keeps exactly its existing payload
-   * shape; a remote entry contributes its durable presentation identity and
-   * nothing else. A local slot with no authenticated conversation id or no known
-   * workspace is still persisted (it can only ever restore as an unavailable
-   * error entry), and a display-only name outside the native bound is dropped
-   * rather than making the whole roster unpublishable. `inactive` names the
-   * entries to leave out first if the roster is too large.
-   */
-  function buildRosterProjection(): {
-    readonly roster: StoredRoster;
-    readonly inactive: ReadonlySet<StoredRosterEntry>;
-  } {
-    const entries: StoredRosterEntry[] = [];
-    const inactive = new Set<StoredRosterEntry>();
-    const remoteCards = listedRemoteCards(peerUiSnapshot);
-    for (const entry of roster.entries()) {
-      if (entry.kind === "remote") {
-        const key = presentationIdentityKeyOf(entry.identity);
-        const lastSeenDay = remoteLastSeenDays.get(key);
-        const placement: StoredRosterEntry = {
-          kind: "remote",
-          hostId: entry.identity.hostId,
-          owner: { kind: entry.identity.owner.kind, id: entry.identity.owner.id },
-          ...(lastSeenDay === undefined ? {} : { lastSeenDay }),
-        };
-        entries.push(placement);
-        if (remoteCards.get(key)?.active !== true) inactive.add(placement);
-        continue;
-      }
-      const record = entry.record;
-      const slot: StoredRosterEntry = {
-        slotId: record.slotId,
-        ...(record.sessionId !== undefined && isValidNativeSessionId(record.sessionId)
-          ? { sessionId: record.sessionId } : {}),
-        ...(record.workspace !== undefined && isValidRosterWorkspace(record.workspace) ? { workspace: record.workspace } : {}),
-        ...(record.name !== undefined && isValidRosterName(record.name) ? { name: record.name } : {}),
-        ...(record.persistence !== undefined ? { persistence: record.persistence } : {}),
-        ...(record.backend === undefined ? {} : { backend: record.backend }),
-        // Owner-private native restart identity, only on a native slot and only
-        // in the exact validated shapes the store accepts.
-        ...(isNativeCliBackend(record.backend) && isNativeCliTargetId(record.nativeTargetId)
-          ? { nativeTargetId: record.nativeTargetId } : {}),
-        ...(isNativeCliBackend(record.backend) && isNativeConversationId(record.nativeConversationId)
-          ? { nativeConversationId: record.nativeConversationId } : {}),
-        ...(record.backend === "claude" && record.claudeAttachLaunchId !== undefined
-          ? { claudeAttachLaunchId: record.claudeAttachLaunchId } : {}),
-        // The private title fallback travels only with the exact restorable saved
-        // identity it describes: the Claude UUID, its workspace, and its target.
-        ...(record.backend === "claude" && isNativeConversationId(record.nativeConversationId)
-          && record.workspace !== undefined && isValidRosterWorkspace(record.workspace)
-          && isNativeCliTargetId(record.nativeTargetId)
-          && record.claudeTitle !== undefined && isValidRosterName(record.claudeTitle)
-          ? { claudeTitle: record.claudeTitle } : {}),
-      };
-      entries.push(slot);
-      if (localSlotInactive(record)) inactive.add(slot);
-    }
-    const localId = localActiveId();
-    const activeSlotId = localId !== undefined ? rowSlots.get(localId) : rememberedActiveSlot;
-    const active = activeSlotId !== undefined && entries.some((entry) => isLocalRosterEntry(entry) && entry.slotId === activeSlotId)
-      ? { activeSlotId }
-      : {};
-    return { roster: { version: ROSTER_STORE_VERSION, entries, ...active }, inactive };
-  }
-
-  /**
-   * Announce a full roster (#1292). The header notice stays for as long as
-   * anything is left out; the bell and the sidebar notice repeat each time more is.
-   */
-  function noteRosterOmissions(omissions: RosterOmissions, diagnostics?: ApplicationEvent): void {
-    const before = rosterOmissions ?? { inactive: 0, active: 0 };
-    if (before.active === omissions.active && before.inactive === omissions.inactive) return;
-    if (diagnostics) logApplicationEvent(diagnostics);
-    const total = omissions.active + omissions.inactive;
-    rosterOmissions = total === 0 ? undefined : omissions;
-    if (omissions.active > before.active || total > before.active + before.inactive) {
-      sidebar?.showError(rosterLimitMessage(omissions));
-      if (terminalStarted && terminal && peerUiSnapshot?.settings?.bellEnabled !== false) {
-        try { terminal.write("\x07"); } catch { /* Best-effort attempt only; the notices remain. */ }
-      }
-    } else {
-      sidebar?.updateError(rosterLimitMessage(before), total === 0 ? undefined : rosterLimitMessage(omissions));
-    }
-    scheduleRedraw();
-  }
-
-/**
- * What one roster publication attempt achieved. Only `"persisted"` and
- * `"unchanged"` mean the current state is on disk, less anything the size limits
- * left out and announced; every other member means the in-memory roster moved
- * ahead of what a restart can restore.
- *
- * `"deferred"` is the re-entrant case: a sync is already in progress, so this
- * call queued one and no publication was attempted here.
- */
-type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | "deferred";
-
-  /**
-   * Publish the roster only when it actually changed. A malformed or unwritable
-   * store is never overwritten: persistence stays disabled and the bounded
-   * problem is surfaced once instead.
-   */
-  function persistRoster(): RosterPersistOutcome {
-    const handle = hostState;
-    if (handle === undefined) return "disabled";
-    if (handle.problem !== undefined) {
-      if (!rosterProblemNoted && sidebar) {
-        rosterProblemNoted = true;
-        sidebar.showError(handle.problem);
-        scheduleRedraw();
-      }
-      return "disabled";
-    }
-    forgetExpiredPlacements();
-    const { roster: full, inactive } = buildRosterProjection();
-    const { roster: projection, omitted, diagnostics } = fitRosterToLimits(full, inactive);
-    noteRosterOmissions(omitted, diagnostics);
-    const serialized = JSON.stringify(projection);
-    // The durable document already holds exactly this state.
-    if (serialized === lastPersistedRoster) {
-      refusedRosterSave = undefined;
-      // A removed slot that the size limits had left out changes no document (#1292).
-      // Without an earlier prune, no read or commit has authorized one yet.
-      if (lastPrunedSlotMembership !== undefined) pruneCommittedRosterAssociations();
-      return "unchanged";
-    }
-    return saveRoster(handle, { roster: projection, serialized, attempts: 0 }) ? "persisted" : "failed";
-  }
-
-  /**
-   * One attempt to save `save`, which replaces any older roster still waiting.
-   * A refusal because another process has the file open is tried again shortly,
-   * without blocking the interface, and is reported only when it lasts.
-   */
-  function saveRoster(handle: HostStateHandle, save: NonNullable<typeof refusedRosterSave>): boolean {
-    refusedRosterSave = undefined;
-    if (handle.persist(save.roster)) {
-      lastPersistedRoster = save.serialized;
-      pruneCommittedRosterAssociations();
-      return true;
-    }
-    save.attempts += 1;
-    if (handle.saveRefused === true && save.attempts < REPLACE_ATTEMPTS) {
-      refusedRosterSave = save;
-      setTimeout(() => {
-        if (refusedRosterSave === save) saveRoster(handle, save);
-      }, REPLACE_RETRY_MS);
-    } else if (!rosterSaveFailureNoted && sidebar && !shutdownRequested) {
-      rosterSaveFailureNoted = true;
-      sidebar.showError(ROSTER_SAVE_FAILURE_MESSAGE);
-      scheduleRedraw();
-    }
-    return false;
   }
 
   /** Keep a message written for the operator; a system error names private paths, so `plain` replaces it. */
@@ -3691,87 +2841,17 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   }
 
   /**
-   * Only a positively read or successfully committed roster authorizes removal. A
-   * slot the size limits left out of that roster is still this host's, so it is kept.
-   */
-  function pruneCommittedRosterAssociations(): void {
-    const state = hostState;
-    const agentDir = sessionSetup?.nativeAgentDir;
-    if (state === undefined || state.problem !== undefined || typeof agentDir !== "string" || agentDir === "") return;
-    const ids = roster.localRecords().map((record) => record.slotId).sort();
-    const membership = JSON.stringify(ids);
-    if (lastPrunedSlotMembership === membership) return;
-    lastPrunedSlotMembership = membership;
-    const generation = ++rosterPruneGeneration;
-    const stillCurrent = (): boolean => !shutdownRequested && hostState === state && rosterPruneGeneration === generation;
-    void (async () => {
-      const retained = new Set(ids);
-      await nativeManagedLane?.awaitRemovedSlotHandoffs?.(retained);
-      if (stillCurrent()) await pruneNativeManagedAssociations(sessionHostStateDir(agentDir), retained, stillCurrent);
-    })().catch(() => {
-      if (stillCurrent()) lastPrunedSlotMembership = undefined;
-    });
-  }
-
-  /**
-   * Seed the canonical sequence from the persisted roster observed at open:
-   * local records and remote presentation identities in the document's own
-   * order, which IS the remembered mixed order.
-   */
-  function initializeRosterRecords(stored: StoredRoster | undefined): void {
-    if (stored !== undefined) {
-      for (const entry of stored.entries) {
-        if (entry.kind === "remote") {
-          const identity = { kind: "remote" as const, hostId: entry.hostId, owner: { kind: entry.owner.kind, id: entry.owner.id } };
-          roster.rememberRemote(identity);
-          if (entry.lastSeenDay !== undefined) remoteLastSeenDays.set(presentationIdentityKeyOf(identity), entry.lastSeenDay);
-          continue;
-        }
-        if (roster.getLocal(entry.slotId) !== undefined) continue;
-        roster.setLocal({
-          slotId: entry.slotId,
-          ...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
-          ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}),
-          ...(entry.name !== undefined ? { name: entry.name } : {}),
-          ...(entry.persistence !== undefined ? { persistence: entry.persistence } : {}),
-          ...(entry.backend !== undefined ? { backend: entry.backend } : {}),
-          ...(isNativeCliBackend(entry.backend) && entry.nativeTargetId !== undefined
-            ? { nativeTargetId: entry.nativeTargetId } : {}),
-          ...(isNativeCliBackend(entry.backend) && entry.nativeConversationId !== undefined
-            ? { nativeConversationId: entry.nativeConversationId } : {}),
-          ...(entry.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: entry.claudeAttachLaunchId }),
-          ...(entry.claudeTitle === undefined ? {} : { claudeTitle: entry.claudeTitle }),
-        });
-      }
-    }
-    rememberedActiveSlot = stored?.activeSlotId;
-    // Baseline the published projection so an unchanged roster is never rewritten.
-    lastPersistedRoster = JSON.stringify(buildRosterProjection().roster);
-    // Entries from before the day was recorded start counting now. That is not in
-    // the baseline, so the next save writes it.
-    const today = currentDay();
-    for (const entry of roster.entries()) {
-      if (entry.kind !== "remote") continue;
-      const key = presentationIdentityKeyOf(entry.identity);
-      if (!remoteLastSeenDays.has(key)) remoteLastSeenDays.set(key, today);
-    }
-  }
-
-  /**
    * Deliberate removal of one remembered-but-unavailable entry. Only a slot
    * that owns no manager row can be removed here; a live/exited row is removed
    * through its own manager-owned path.
    */
   function removeRosterEntry(slotId: string): void {
-    const record = roster.getLocal(slotId);
-    if (record === undefined || record.rowId !== undefined) {
+    if (!roster.forgetUnavailable(slotId)) {
       sidebar?.showError(REMOVE_REFUSED_MESSAGE);
       scheduleRedraw();
       return;
     }
-    cancelAutoRetry(slotId);
-    roster.deleteLocal(slotId);
-    if (rememberedActiveSlot === slotId) rememberedActiveSlot = undefined;
+    autoRetries.cancel(slotId);
     syncRosterAndSchedule();
     reconcileLayout(true);
   }
@@ -3782,8 +2862,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
    * decide here, for every backend.
    */
   function decideSlotRestore(
-    entry: Pick<RosterRecord, "sessionId" | "workspace" | "persistence" | "backend" | "nativeTargetId"
-      | "nativeConversationId" | "claudeAttachLaunchId">,
+    entry: RememberedConversation,
     catalog: SavedSessionCatalog | undefined,
   ): { readonly createOptions: CreateInstanceOptions | undefined; readonly reason: string; readonly cause: ApplicationEvent["reason"] } {
     let createOptions: CreateInstanceOptions | undefined;
@@ -3897,7 +2976,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const activeSidebar = sidebar;
     const stored = handle?.roster;
     if (handle === undefined || activeManager === undefined || activeSidebar === undefined) return;
-    if (handle.problem !== undefined) return; // surfaced truthfully by persistRoster
+    if (handle.problem !== undefined) return; // surfaced truthfully by RosterPersistence.persist()
     // Restoration is this host's LOCAL authority: a remembered remote card holds
     // a position in the same order but is never started, adopted, or revalidated
     // here, so it takes no part in this pass.
@@ -3947,20 +3026,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       const decision = isNativeCliBackend(decided.entry.backend)
         ? { entry: decided.entry, ...decideSlotRestore(decided.entry, undefined) } : decided;
       const slotId = decision.entry.slotId;
-      const record = roster.getLocal(slotId);
-      if (record === undefined) continue;
+      if (!roster.has(slotId)) continue;
       const restore = { event: "session.restore", correlationId: slotId, backend: decision.entry.backend ?? "pi",
         conversationId: decision.entry.nativeConversationId ?? decision.entry.sessionId } as const;
       if (decision.createOptions === undefined) {
         logApplicationEvent({ ...restore, level: "warn", outcome: "skipped", reason: decision.cause });
-        record.rowId = undefined;
-        record.unavailableReason = decision.reason;
-        scheduleAutoRetry(slotId);
+        roster.refuseRestore(slotId, decision.reason);
+        autoRetries.schedule(slotId);
         continue;
       }
-      // Memory only: this slot's next row reopens a saved conversation, so its
-      // settlement before proof is presented as unavailable, not as a plain exit.
-      record.restoreAttempted = true;
+      roster.beginRestore(slotId);
       const started = performance.now();
       logApplicationEvent({ ...restore, outcome: "started" });
       const createOptions = decision.createOptions;
@@ -3978,13 +3053,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         createOptions.claudeRestoreWait = {
           onConfigBackoff: settle, // Yield without claiming Claude still has the conversation open.
           onWaiting: () => {
-            const live = roster.getLocal(slotId);
-            if (live === undefined || shutdownRequested || manager !== activeManager) {
+            if (!roster.has(slotId) || shutdownRequested || manager !== activeManager) {
               settle();
               return;
             }
-            logApplicationEvent({ ...restore, sessionId: live.rowId, outcome: "deferred", current: "waiting", reason: "restore" });
-            live.restoreWaiting = true;
+            logApplicationEvent({ ...restore, sessionId: roster.rowOfSlot(slotId), outcome: "deferred", current: "waiting", reason: "restore" });
+            roster.noteRestoreWaiting(slotId);
             settle();
             // Only this one row's drawn state changed; it keeps its position,
             // its id, and the current selection.
@@ -3996,24 +3070,15 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // one path whether the launch settles while this loop waits or long after
       // it has moved on, and it never touches the active selection.
       const clearWaiting = (): void => {
-        const live = roster.getLocal(slotId);
-        if (live === undefined || live.restoreWaiting === undefined) return;
-        live.restoreWaiting = undefined;
-        syncRosterAndSchedule();
+        if (roster.endRestoreWaiting(slotId)) syncRosterAndSchedule();
       };
-      adoptingSlot = slotId;
-      let created: Promise<string>;
-      try {
-        // Restoration creates on the same single manager the owning-host service
-        // opened: the slot-adoption window has to wrap the synchronous stretch of
-        // the create call itself, so this path cannot use the async start path.
-        created = activeManager.create(createOptions);
-        if (slotId === stored?.activeSlotId) initialActiveRowId = record.rowId;
-      } finally {
-        adoptingSlot = undefined;
-      }
+      // Restoration creates on the same single manager the owning-host service
+      // opened: the slot-adoption window has to wrap the synchronous stretch of
+      // the create call itself, so this path cannot use the async start path.
+      const created = roster.adoptDuring(slotId, () => activeManager.create(createOptions));
+      if (slotId === stored?.activeSlotId) initialActiveRowId = roster.rowOfSlot(slotId);
       // A refused or unproved restore is retried later, never holding up this loop.
-      scheduleAutoRetry(slotId);
+      autoRetries.schedule(slotId);
       // The launch is observed from this instant, whether or not this loop is
       // still standing here for it: a waiting row's eventual outcome updates
       // only its own row.
@@ -4025,12 +3090,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           return "settled" as const;
         },
         () => {
-          const live = roster.getLocal(slotId);
-          logApplicationEvent({ ...restore, sessionId: live?.rowId, level: "error", outcome: "failed", reason: "launch",
+          logApplicationEvent({ ...restore, sessionId: roster.rowOfSlot(slotId), level: "error", outcome: "failed", reason: "launch",
             durationMs: performance.now() - started });
-          if (live !== undefined && live.rowId === undefined) {
-            live.unavailableReason = "This conversation could not be started; it was not replaced";
-          }
+          roster.noteRestoreFailed(slotId, "This conversation could not be started; it was not replaced");
           clearWaiting();
           return "failed" as const;
         },
@@ -4049,10 +3111,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     // input still takes precedence over startup activation.
     if (deliberateActionGeneration === generationAtStart) {
       const activeSlot = stored?.activeSlotId;
-      const activeRecord = activeSlot === undefined ? undefined : roster.getLocal(activeSlot);
-      if (initialActiveRowId !== undefined && activeRecord?.rowId === initialActiveRowId) {
-        contentTarget = { kind: "local", id: activeRecord.rowId };
-        rememberedActiveSlot = activeRecord.slotId;
+      if (activeSlot !== undefined && initialActiveRowId !== undefined
+        && roster.rowOfSlot(activeSlot) === initialActiveRowId) {
+        contentTarget = { kind: "local", id: initialActiveRowId };
+        roster.rememberActiveSlot(activeSlot);
         reconcileLayout(true);
       }
     }
@@ -4060,67 +3122,40 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   }
 
   function syncRosterAndSchedule(content = false): RosterPersistOutcome {
-    if (!manager || !sidebar || shutdownRequested) return "disabled";
-    if (rosterSyncInProgress) {
-      if (!rosterSyncQueued) {
-        rosterSyncQueued = true;
-        queueMicrotask(() => {
-          rosterSyncQueued = false;
-          syncRosterAndSchedule();
-        });
-      }
-      return "deferred";
-    }
-    rosterSyncInProgress = true;
+    const owner = manager;
+    const ui = sidebar;
+    if (!owner || !ui || shutdownRequested) return "disabled";
     let outcome: RosterPersistOutcome = "failed";
-    try {
-      views = manager.list().filter((view) => !removedExitedIds.has(view.id));
-      adoptRosterViews(views);
-      const localId = localActiveId();
-      if (localId !== undefined && !views.some((view) => view.id === localId)) {
-        contentTarget = undefined;
-        contentSelectionGeneration += 1;
-        rememberedActiveSlot = undefined;
-        // The manager already retired every surface on that row; re-state the
-        // local view so it displays nothing rather than a vanished row. A remote
-        // target is never cleared by local roster activity.
-        localViewerDirty = true;
+    const synchronized = roster.reconcile(() => {
+      try {
+        roster.adopt(owner.list());
+        const localId = localActiveId();
+        if (localId !== undefined && roster.row(localId) === undefined) {
+          contentTarget = undefined;
+          contentSelectionGeneration += 1;
+          roster.forgetActive();
+          // The manager already retired every surface on that row; re-state the
+          // local view so it displays nothing rather than a vanished row. A remote
+          // target is never cleared by local roster activity.
+          localViewerDirty = true;
+        }
+        // View-only observer: the sidebar's white title highlight follows the
+        // actual content owner — a local row or one exact remote owner — and is
+        // cleared here when that local owner row is gone, so a sibling is never
+        // falsely highlighted. It never changes activation or ownership.
+        ui.setActiveMainOwnerKey(contentTarget);
+        ui.updateItems(roster.cards().map(toRosterItem));
+        outcome = rosterPersistence.persist();
+        pointer.syncCapture();
+        if (content) scheduleContentRedraw();
+        else scheduleRedraw();
+      } catch {
+        requestShutdown(true);
       }
-      // View-only observer: the sidebar's white title highlight follows the
-      // actual content owner — a local row or one exact remote owner — and is
-      // cleared here when that local owner row is gone, so a sibling is never
-      // falsely highlighted. It never changes activation or ownership.
-      sidebar.setActiveMainOwnerKey(contentTarget);
-      sidebar.updateItems(currentRosterItems());
-      outcome = persistRoster();
-      pointer.syncCapture();
-      if (content) scheduleContentRedraw();
-      else scheduleRedraw();
-    } catch {
-      requestShutdown(true);
-    } finally {
-      rosterSyncInProgress = false;
-    }
-    publishRecoveryChanges();
+    }, () => { syncRosterAndSchedule(); });
+    if (!synchronized) return "deferred";
+    if (roster.recoveryChanged()) hostService.notifyRosterAuthorityChange();
     return outcome;
-  }
-
-  /**
-   * A slot's recovery facts are this host's own, so a change in them alone reaches
-   * inventory watchers only when this host says so.
-   */
-  function publishRecoveryChanges(): void {
-    const byRow = new Map(views.map((view) => [view.id, view]));
-    const facts = JSON.stringify(roster.localRecords().flatMap((record) => {
-      const view = record.rowId === undefined ? undefined : byRow.get(record.rowId);
-      const fact = view !== undefined ? rowRecovery(record, view)
-        : record.unavailableReason !== undefined && savedIdentity(record) !== undefined
-          ? { action: "retry", reason: record.unavailableReason } : undefined;
-      return fact === undefined ? [] : [[record.slotId, view?.id, fact.action, fact.reason]];
-    }));
-    if (facts === publishedRecovery) return;
-    publishedRecovery = facts;
-    hostService.notifyRosterAuthorityChange();
   }
 
   /**
@@ -4687,7 +3722,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   }
 
   function routeNativeClipboard(id: string, event: NativeClipboardEvent): void {
-    const view = views.find((row) => row.id === id);
+    const view = roster.row(id);
     if (!view?.hasLiveProcess || view.lifecycle !== "alive"
       || view.nativeSession?.sessionId !== event.sessionId || view.nativeSession.epoch !== event.sessionEpoch) return;
     const ownsVisibleMain = nativeClipboardMainGuards(id);
@@ -4723,7 +3758,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
    * copy is dropped quietly and nothing else receives it.
    */
   function routeNativeCliClipboard(id: string, event: NativeCliClipboardEvent): void {
-    const view = views.find((row) => row.id === id);
+    const view = roster.row(id);
     if (!view?.hasLiveProcess || view.lifecycle !== "alive") return;
     // The row Main can see must be the same hosted backend the manager recorded on
     // the child this copy rode in from; a mismatch is a stale view, not a route.
@@ -5627,37 +4662,27 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   ): Promise<OwnerRecoverFacts> {
     const owner = manager;
     const ui = sidebar;
-    const slotId = slotIdFromRosterErrorItemId(itemId) ?? rowSlots.get(itemId);
-    const slot = slotId === undefined ? undefined : roster.getLocal(slotId);
+    const slot = roster.reopen(itemId);
     if (owner === undefined || ui === undefined || shutdownRequested || attempt.controller.signal.aborted) return { kind: "refused" };
-    const fail = (kind: "refused" | "failed" | "unknown", reason: string, keep = true): OwnerRecoverFacts => {
-      ui.clearRowReplacement(itemId);
-      if (shutdownRequested) return { kind: "unknown" };
-      if (keep && slot !== undefined && roster.getLocal(slot.slotId) === slot) {
-        slot.recoveryProblem = reason;
-        if (slot.rowId === undefined) slot.unavailableReason = reason;
-      }
-      if (!attempt.controller.signal.aborted) ui.failRowResume(requestId, reason);
-      syncRosterAndSchedule();
-      return { kind };
-    };
-    const identity = slot === undefined ? undefined : savedIdentity(slot);
-    if (slot === undefined || identity === undefined) {
+    if (slot === undefined) {
       ui.failRowResume(requestId, "This session no longer has an exact conversation to reopen");
       scheduleRedraw();
       return { kind: "refused" };
     }
+    const fail = (kind: "refused" | "failed" | "unknown", reason: string, keep = true): OwnerRecoverFacts => {
+      ui.clearRowReplacement(itemId);
+      if (shutdownRequested) return { kind: "unknown" };
+      if (keep) slot.keepProblem(reason);
+      if (!attempt.controller.signal.aborted) ui.failRowResume(requestId, reason);
+      syncRosterAndSchedule();
+      return { kind };
+    };
+    const identity = slot.identity;
     const backend = isNativeCliBackend(slot.backend) ? slot.backend : undefined;
     const provider = sessionBackendDisplayLabel(backend ?? "pi");
-    const oldId = slot.rowId;
+    const oldId = slot.replacedRow;
     // The exact row this attempt was asked about, still settled, in the same slot.
-    const unchanged = (): boolean => {
-      if (roster.getLocal(slot.slotId) !== slot || slot.rowId !== oldId || savedIdentity(slot) !== identity) return false;
-      if (oldId === undefined) return slotIdFromRosterErrorItemId(itemId) === slot.slotId;
-      const view = owner.list().find((entry) => entry.id === oldId);
-      return oldId === itemId && view !== undefined && !rowStopTasks.has(oldId)
-        && (view.lifecycle === "exited" && view.hasLiveProcess === false || restoredRowUnproved(slot, view));
-    };
+    const unchanged = (): boolean => slot.unchanged() && (oldId === undefined || !rowStopTasks.has(oldId));
     // Says nothing about the row that is there now, so it is not kept on it.
     const changed = (): OwnerRecoverFacts =>
       fail("refused", `This ${provider} row has already changed; nothing was restarted`, false);
@@ -5665,66 +4690,65 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const catalog = backend === undefined ? await readRecoveryCatalog() : undefined;
     if (shutdownRequested || manager !== owner || attempt.controller.signal.aborted) return { kind: "refused" };
     if (!unchanged()) return changed();
-    const { createOptions, reason } = decideSlotRestore(slot, catalog);
+    const { createOptions, reason } = decideSlotRestore(slot.conversation(), catalog);
     if (createOptions === undefined) return fail("refused", reason);
     // A viewer's identity and grant are proved again before anything changes.
     if (stillAuthorized !== undefined && !stillAuthorized()) return { kind: "refused" };
     // An automatic attempt rechecks its slot's deadline after these admission reads.
     if (autoDeadline !== undefined && performance.now() >= autoDeadline) return { kind: "refused" };
     // From here a deliberate attempt has taken over this slot: no automatic one follows it.
-    if (autoDeadline === undefined) cancelAutoRetry(slot.slotId);
+    if (autoDeadline === undefined) autoRetries.cancel(slot.slotId);
     // Set before the row leaves, so the slot is never without a presentation.
-    slot.unavailableReason = `The exact ${provider} conversation could not be reopened; Retry keeps this slot`;
+    slot.presentUnavailable(`The exact ${provider} conversation could not be reopened; Retry keeps this slot`);
     ui.noteRowReplacement(itemId);
     if (oldId !== undefined) {
-      const wasSyncing = rosterSyncInProgress;
-      try {
-        // Removing a settled failed child must not remove the saved slot in its
-        // synchronous onChange. The next launch still adopts this same slot.
-        rosterSyncInProgress = true;
-        if (!owner.closeExited(oldId) && tryCloseError(owner, oldId, false) !== "closed") {
-          return fail("refused", `The previous ${provider} process has not settled; the slot was kept`);
+      // Removing a settled failed child must not remove the saved slot in its
+      // synchronous onChange. The next launch still adopts this same slot.
+      const refused = roster.withoutReconciling(() => {
+        try {
+          if (!owner.closeExited(oldId) && tryCloseError(owner, oldId, false) !== "closed") {
+            return fail("refused", `The previous ${provider} process has not settled; the slot was kept`);
+          }
+          slot.vacate();
+          if (requestId < 0 && localActiveId() === oldId) {
+            // The removed row stops owning content; its slot stays the remembered active entry.
+            contentTarget = undefined;
+            contentSelectionGeneration += 1;
+            roster.rememberActiveSlot(slot.slotId);
+            localViewerDirty = true;
+          }
+          return undefined;
+        } catch {
+          return fail("failed", `The previous ${provider} row could not be removed; the slot was kept`);
         }
-        removedExitedIds.add(oldId);
-        rowSlots.delete(oldId);
-        slot.rowId = undefined;
-        if (requestId < 0 && localActiveId() === oldId) {
-          // The removed row stops owning content; its slot stays the remembered active entry.
-          contentTarget = undefined;
-          contentSelectionGeneration += 1;
-          rememberedActiveSlot = slot.slotId;
-          localViewerDirty = true;
-        }
-      } catch {
-        return fail("failed", `The previous ${provider} row could not be removed; the slot was kept`);
-      } finally {
-        rosterSyncInProgress = wasSyncing;
-      }
+      });
+      if (refused !== undefined) return refused;
     }
-    slot.recoveryProblem = undefined;
-    slot.restoreAttempted = true;
+    slot.begin();
     // A background attempt (negative id) moves a highlight still on the replaced row, activating nothing.
     const keepHighlight = requestId < 0 && ui.selectedId === itemId;
     if (autoDeadline !== undefined && performance.now() >= autoDeadline) {
       syncRosterAndSchedule(); // expired during removal: publish the kept slot unavailable, launch nothing
-      if (keepHighlight) ui.followRowReplacement(rosterErrorItemId(slot.slotId));
+      if (keepHighlight) ui.followRowReplacement(unavailableRowId(slot.slotId));
       ui.clearRowReplacement(itemId);
       return { kind: "failed" };
     }
     attempt.spawned = true;
-    adoptingSlot = slot.slotId;
     const notReopened = `${provider} could not reopen the saved conversation; the slot was kept`;
-    let created: Promise<string>;
+    // A refusal is published while the slot is still reserved, so a row the failed
+    // create left behind stays in it.
+    const launch = slot.adoptDuring(() => {
+      try {
+        return { created: owner.create(createOptions) };
+      } catch {
+        return { refused: fail("failed", notReopened) };
+      }
+    });
+    if (launch.refused !== undefined) return launch.refused;
+    const adoptedRow = slot.currentRow();
+    if (keepHighlight && adoptedRow !== undefined && adoptedRow !== itemId) ui.followRowReplacement(adoptedRow);
     try {
-      created = owner.create(createOptions);
-    } catch {
-      return fail("failed", notReopened);
-    } finally {
-      adoptingSlot = undefined;
-    }
-    if (keepHighlight && slot.rowId !== undefined && slot.rowId !== itemId) ui.followRowReplacement(slot.rowId);
-    try {
-      const id = await created;
+      const id = await launch.created;
       const readiness = (): RowResumeReadiness => {
         const view = owner.list().find((entry) => entry.id === id);
         if (backend === undefined) return rowResumeReadiness(view, identity);
@@ -5765,68 +4789,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     try { hostRunId = hostService.readInventorySnapshot()?.hostRunId; } catch { /* unobservable below */ }
     if (hostRunId === undefined) return { kind: "unknown" };
     if (hostRunId !== request.hostRunId) return { kind: "refused" };
-    const slotId = slotIdFromRosterErrorItemId(request.rowId) ?? rowSlots.get(request.rowId);
-    if (slotId === undefined || roster.getLocal(slotId) === undefined) return { kind: "refused" };
+    if (roster.slotOfItem(request.rowId) === undefined) return { kind: "refused" };
     const running = rowResumeTasks.get(request.rowId);
     if (rowStopTasks.has(request.rowId) || running !== undefined && (running.spawned || !running.automatic)) {
       return { kind: "busy" };
     }
     return launchRowResume(nextBackgroundRecoveryId--, request.rowId, true, undefined, stillAuthorized);
-  }
-
-  /**
-   * Recheck one startup slot on the restore-wait cadence until its deadline, while
-   * a deliberate Retry could safely attempt it (#953, #922). It ends as soon as the
-   * conversation is proved, and never restarts a session a user may have closed.
-   */
-  function scheduleAutoRetry(slotId: string, identity = savedIdentityOf(slotId),
-    deadline = performance.now() + CLAUDE_RESTORE_WAIT_DEADLINE_MS, requestId?: number): void {
-    if (identity === undefined) return;
-    const timer = setTimeout(() => {
-      if (autoRetries.get(slotId) !== timer) return;
-      autoRetries.delete(slotId);
-      const owner = manager;
-      const slot = roster.getLocal(slotId);
-      if (owner === undefined || shutdownRequested || slot === undefined
-        || savedIdentity(slot) !== identity || performance.now() >= deadline) return;
-      // Another slot remembers the same conversation, and may be where a user just closed it.
-      if (roster.localRecords().some((other) => other !== slot && other.backend === slot.backend
-        && savedIdentity(other) === identity)) return;
-      let itemId: string | undefined;
-      try {
-        const view = slot.rowId === undefined ? undefined : owner.list().find((entry) => entry.id === slot.rowId);
-        if (view !== undefined && (rowProvedConversation(view) === true
-          || view.claudeRestoreProblem === "inventory-cleanup-unconfirmed")) return;
-        const settled = view !== undefined && restoredRowUnproved(slot, view);
-        // Ctrl+D or /quit during startup looks like any other early exit, so once
-        // someone typed into the row only a deliberate Retry reopens it.
-        if (settled && owner.receivedUserInput?.(view.id) === true) return;
-        itemId = view !== undefined ? (settled ? view.id : undefined)
-          : slot.rowId === undefined && slot.unavailableReason !== undefined ? rosterErrorItemId(slotId) : undefined;
-      } catch {
-        return;
-      }
-      if (itemId !== undefined && (requestId === undefined || !rowResumeRequests.has(requestId))
-        && !rowResumeTasks.has(itemId) && !rowStopTasks.has(itemId)
-        && ![...deferredRowResumes.values()].some((deferred) => deferred.id === itemId)) {
-        requestId = nextBackgroundRecoveryId--;
-        void launchRowResume(requestId, itemId, true, deadline);
-      }
-      scheduleAutoRetry(slotId, identity, deadline, requestId);
-    }, CLAUDE_RESTORE_WAIT_INTERVAL_MS);
-    timer.unref?.(); // a recheck never keeps the process alive; Quit also clears it
-    autoRetries.set(slotId, timer);
-  }
-
-  function savedIdentityOf(slotId: string): string | undefined {
-    const record = roster.getLocal(slotId);
-    return record === undefined ? undefined : savedIdentity(record);
-  }
-
-  function cancelAutoRetry(slotId: string | undefined): void {
-    if (slotId === undefined) return;
-    clearTimeout(autoRetries.get(slotId));
-    autoRetries.delete(slotId);
   }
 
   async function runRowResume(
@@ -6017,37 +4985,25 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     if (!manager || !sidebar) return "retained";
     const replacing = options?.replaced === true;
     const notify = options?.notify !== false;
-    const replacementId = options?.replacementId;
-    const oldSlot = rowSlots.get(id);
-    const replacementSlot = replacementId === undefined ? undefined : rowSlots.get(replacementId);
-    const replacementRecord = replacementSlot === undefined ? undefined : roster.getLocal(replacementSlot);
-    const transferable = replacing && replacementId !== undefined && oldSlot !== undefined
-      && replacementSlot !== undefined && replacementSlot !== oldSlot
-      && replacementRecord !== undefined && roster.getLocal(oldSlot) !== undefined;
-    const wasSyncing = rosterSyncInProgress;
+    const owner = manager;
     if (replacing) sidebar.noteRowReplacement(id);
     let removed = false;
+    let slotTransferred = false;
     try {
-      if (replacing) rosterSyncInProgress = true;
-      // Closing the old row publishes the inventory. The replacement already names
-      // the old slot there, or a paired viewer would see the session disappear and
-      // drop its place (#1292).
-      if (transferable) rowSlots.set(replacementId, oldSlot);
-      removed = manager.closeExited(id);
+      if (replacing) {
+        ({ removed, transferred: slotTransferred } = roster.replaceRow(id, options?.replacementId, () => owner.closeExited(id)));
+      } else removed = owner.closeExited(id);
     }
     catch {
       if (replacing) sidebar.clearRowReplacement(id);
       else if (notify) { sidebar.showError(REMOVE_FAILURE_MESSAGE); scheduleRedraw(); }
       return "failed";
-    } finally {
-      if (transferable && !removed) rowSlots.set(replacementId, replacementSlot);
-      rosterSyncInProgress = wasSyncing;
     }
     if (!removed && !replacing) {
       // A settled error row without an owned PTY exit is closed only through
       // the manager's own closeError authority. Resume replacements never get
       // this fallback: they remain closeExited-only.
-      const outcome = tryCloseError(manager, id, notify);
+      const outcome = tryCloseError(owner, id, notify);
       if (outcome === "closed") removed = true;
       else if (outcome === "failure") return "failed"; // generic failure already shown
     }
@@ -6057,18 +5013,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       else if (notify) { sidebar.showError(REMOVE_REFUSED_MESSAGE); scheduleRedraw(); }
       return "retained";
     }
-    removedExitedIds.add(id);
-    let slotTransferred = false;
-    if (transferable) {
-      // Updating an existing canonical entry keeps its original remembered
-      // position; the replacement's own appended slot is dropped at the same
-      // moment, and no remote entry moves.
-      roster.setLocal({ ...replacementRecord, slotId: oldSlot, rowId: replacementId });
-      roster.deleteLocal(replacementSlot);
-      rowSlots.delete(id);
-      if (rememberedActiveSlot === replacementSlot) rememberedActiveSlot = oldSlot;
-      slotTransferred = true;
-    }
+    if (!replacing) roster.retire(id);
     if (contentTarget?.kind === "local" && contentTarget.id === id) {
       contentTarget = undefined;
       contentSelectionGeneration += 1;
@@ -6158,11 +5103,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           if (notify && !shutdownRequested && sidebar) { sidebar.showError(REMOVE_FAILURE_MESSAGE); scheduleRedraw(); }
           return { kind: "refused" };
         }
-        const slotId = rowSlots.get(id);
+        const slotId = roster.adoptedSlot(id);
         // A submitted Stop ends automatic restarts unless it only asks to confirm (or throws, below).
-        if (confirmed) cancelAutoRetry(slotId);
+        if (confirmed) autoRetries.cancel(slotId);
         const result = await stop.call(owner, id, { confirmed: confirmed === true });
-        if (!confirmed && result.status !== "confirmation-required") cancelAutoRetry(slotId);
+        if (!confirmed && result.status !== "confirmation-required") autoRetries.cancel(slotId);
         // Teardown began, or this is no longer the host's manager run: what
         // happened to the child is unknown, and nothing may be re-sent or
         // re-signalled on its behalf, so no exit or removal is claimed.
@@ -6199,7 +5144,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
             ? { kind: "unconfirmed" }
             : { kind: "unknown" };
       } catch {
-        cancelAutoRetry(rowSlots.get(id));
+        autoRetries.cancel(roster.adoptedSlot(id));
         // The manager threw, so whether it signalled anything is unknown. The
         // local route keeps its existing bounded failure notice; no exit,
         // removal, or cleanup is ever claimed for either route.
@@ -6269,12 +5214,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     }
     if (inventory === undefined) return { kind: "unknown" };
     if (inventory.hostRunId !== request.hostRunId) return { kind: "refused" };
-    const unavailableSlot = slotIdFromRosterErrorItemId(request.rowId);
+    const unavailableSlot = slotIdFromUnavailableRowId(request.rowId);
     if (unavailableSlot !== undefined) {
       // A listed session with no process (#922) has nothing to stop: Close forgets
       // the slot exactly as local Delete does, unless it is being reopened.
-      const record = roster.getLocal(unavailableSlot);
-      if (record === undefined || record.rowId !== undefined) return { kind: "refused" };
+      if (!roster.withoutRow(unavailableSlot)) return { kind: "refused" };
       if (rowResumeTasks.has(request.rowId)) return { kind: "busy" };
       removeRosterEntry(unavailableSlot);
       return { kind: "removed" };
@@ -8228,7 +7172,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         // This action is emitted only by an explicit roster activation. A
         // remembered-but-unavailable entry has no process to own, so it never
         // becomes the input owner; the refusal is surfaced instead.
-        const unavailableSlot = slotIdFromRosterErrorItemId(action.id);
+        const unavailableSlot = slotIdFromUnavailableRowId(action.id);
         if (unavailableSlot !== undefined) {
           sidebar?.showError(ROSTER_UNAVAILABLE_MESSAGE);
           scheduleRedraw();
@@ -8237,14 +7181,14 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         // Metadata-only remote rows and stale/malformed UI targets never become
         // a local input owner. The sidebar's local/remote kinds stay separate;
         // this independently refuses a target absent from the local inventory.
-        if (!views.some((view) => view.id === action.id) || removedExitedIds.has(action.id)) {
+        if (!roster.selectable(action.id)) {
           sidebar?.showError("That local session is no longer available");
           scheduleRedraw();
           return;
         }
         contentTarget = { kind: "local", id: action.id };
         contentSelectionGeneration += 1;
-        rememberedActiveSlot = rowSlots.get(action.id);
+        roster.rememberActiveRow(action.id);
         // A local (or passive) selection releases the single global remote
         // stream: the one content controller is told nothing is selected, the
         // accepted remote frame and its status are dropped, and the ordinary
@@ -8303,7 +7247,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           // remembered active entry.
           clearRemoteContentSelection();
         } else {
-          rememberedActiveSlot = undefined;
+          roster.forgetActive();
         }
         localViewerDirty = true;
         syncRosterAndSchedule();
@@ -8359,7 +7303,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         const editor = sidebar;
         if (!editor) return;
         let admission: NativeCodexNameEdit | undefined;
-        if (views.some((row) => row.id === action.id && row.backend === "codex")
+        if (roster.row(action.id)?.backend === "codex"
           && typeof owner?.openOwnedCodexNameEdit === "function"
           && typeof owner.submitOwnedCodexNameEdit === "function") {
           // Pin the exact provider selection on this E press. Do not reopen or
@@ -8396,7 +7340,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       }
       case "edit": {
         if (!sidebar) return;
-        const row = views.find((candidate) => candidate.id === action.id);
+        const row = roster.row(action.id);
         const observed = row?.nativeSession;
         if (!observed || observed.sessionId !== action.nativeSession.sessionId
           || observed.epoch !== action.nativeSession.epoch) {
@@ -8437,7 +7381,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         return;
       }
       case "remove": {
-        const unavailableSlot = slotIdFromRosterErrorItemId(action.id);
+        const unavailableSlot = slotIdFromUnavailableRowId(action.id);
         if (unavailableSlot !== undefined) {
           removeRosterEntry(unavailableSlot);
           return;
@@ -8783,7 +7727,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     createWorkspaceFrameProofs.clear();
     deferredSavedOpens.clear();
     deferredRowResumes.clear();
-    for (const slotId of [...autoRetries.keys()]) cancelAutoRetry(slotId);
+    autoRetries.cancelAll();
     // Abort an in-flight startup roster restoration; nothing it has not already
     // started is spawned, and an already-started child stays owned.
     try { restoreAbort?.abort(); } catch { /* abort is best-effort */ }
@@ -8986,7 +7930,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // refuses instead of racing children that may still be running.
       // Saves still waiting to be tried again finish, within their bound, before
       // another host can take ownership.
-      while (refusedRosterSave !== undefined || settingsSaves.size > 0) {
+      while (rosterPersistence.hasPendingSave() || settingsSaves.size > 0) {
         await new Promise((resolve) => setTimeout(resolve, REPLACE_RETRY_MS));
       }
       if (settingsLostAtExit) safeReport(dependencies, "Session host: the last settings change could not be saved; the previous settings remain");
@@ -9185,10 +8129,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         ...(hostState.problem !== undefined ? { level: "error", outcome: "failed", reason: "read-failed" } as const
           : hostState.roster ? { outcome: "succeeded", entries: hostState.roster.entries.length } as const
           : { outcome: "empty", reason: "missing" } as const) });
-      initializeRosterRecords(opened.state.roster);
-      if (opened.state.roster !== undefined && opened.state.problem === undefined) {
-        pruneCommittedRosterAssociations();
-      }
+      // Baseline the published projection so an unchanged roster is never rewritten.
+      roster.hydrate(opened.state.roster, () => rosterPersistence.seed());
+      rosterPersistence.pruneAfterRead();
     }
     const activeSessionSetup = sessionSetup;
     const createTextField = (options: SidebarFieldFactoryOptions) => {
@@ -9347,7 +8290,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // the sequence the canonical roster holds. The sidebar stores nothing from
       // it and owns no order of its own; a committed move comes back to Main as
       // one reorder action and is revalidated here.
-      getSessionOrder: currentSessionOrderView,
+      getSessionOrder: () => roster.order(),
       ...(reviewSettings === undefined ? {} : { reviewSettings }),
       onInvalidate: () => {
         // A gesture the Sidebar no longer holds must not leave this host's
@@ -9458,10 +8401,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           // The durable owner key is this host's roster slot, never the
           // per-launch row id: a restart resumes a conversation into its slot
           // under a fresh row id. Only a row the roster currently binds counts.
-          resolveSlotId: (rowId) => {
-            const slotId = rowSlots.get(rowId);
-            return slotId !== undefined && roster.getLocal(slotId)?.rowId === rowId ? slotId : undefined;
-          },
+          resolveSlotId: (rowId) => roster.slotHolding(rowId),
           onRestoreNotice: (backend, slotId, message) => {
             if (shutdownRequested) return;
             const report = `${backend === "claude" ? "Claude Code" : "Codex"} row ${printableRosterRow(slotId)}: ${message}`;
@@ -9634,10 +8574,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // A managed Windows Claude launch uses the same durable roster slot as POSIX.
       // Its launcher carries the route in hook arguments rather than the environment.
       ...(hostState === undefined || !managedClaudeInbox ? {} : {
-        claudeAttachSlot: (rowId: string) => {
-          const slot = rowSlots.get(rowId);
-          return slot !== undefined && roster.getLocal(slot)?.rowId === rowId ? slot : undefined;
-        },
+        claudeAttachSlot: (rowId: string) => roster.slotHolding(rowId),
       }),
       onTerminalDiagnostic: (id, event) => handleTerminalDiagnostic(id, event),
       onNativeClipboard: routeNativeClipboard,

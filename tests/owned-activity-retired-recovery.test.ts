@@ -24,6 +24,7 @@ import {
   type BackgroundInspection,
   type BackgroundTaskRecord,
 } from "../src/execution/background-controller";
+import type { OwnerLifecycle } from "../src/execution/owner-lifecycle";
 import type { RecoveryCommands } from "../src/execution/recovery-commands";
 import { transitionTaskState } from "../src/execution/task-state";
 import {
@@ -1417,7 +1418,7 @@ test("a retired intent census racing a late admission is discarded instead of pu
         associationRevision?: number,
       ): Promise<{ status: string }>;
       resolveExecutionTarget(workspace?: string): Promise<string>;
-      censusRevision: number;
+      lifecycle: OwnerLifecycle;
       retiredCensus?: { detachComplete?: boolean; detachedRevision?: number };
     };
     const group = internals.groups.get(started.executionId)!;
@@ -1516,7 +1517,7 @@ test("a retired intent census racing a late admission is discarded instead of pu
         `intentRevision=${retired?.intentRevision ?? -1}`,
         `refreshPasses=${ownedActivityTest.ownedActivityIntentRefreshPassCount()}`,
         `sealComplete=${internals.retiredCensus?.detachComplete === true}`,
-        `sealMatches=${internals.retiredCensus?.detachedRevision === internals.censusRevision}`,
+        `sealMatches=${internals.retiredCensus?.detachedRevision === internals.lifecycle.revision()}`,
       ].join(" "));
     }
     const admission = old.start([{

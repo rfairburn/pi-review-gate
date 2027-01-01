@@ -67,6 +67,7 @@ import {
   type HostActivityCensusRead,
 } from "../src/execution/background-controller";
 import { readGroup } from "../src/execution/background-group-store";
+import type { OwnerLifecycle } from "../src/execution/owner-lifecycle";
 import { createState } from "../src/state";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { EMPTY_ASSOCIATIONS, FixtureAdmission, SUBTASK_TOOL_NAMES, managedToolFixture, queuedTask } from "./managed-tool-fixtures";
@@ -278,7 +279,7 @@ function exactResolver(
 
 type ControllerInternals = {
   groups: Map<string, { tasks: Array<{ taskId: string; definition: { executorToolCatalog?: { allowedToolCatalog: string[] } } }> }>;
-  readonly startAdmissions: number;
+  readonly lifecycle: OwnerLifecycle;
   readonly journal: { readonly pending: boolean };
 };
 const controllerOf = (host: HostManager) => (host.manager as unknown as { controller: ControllerInternals }).controller;
@@ -2130,7 +2131,7 @@ function observeCensus(host: HostManager, census: HostActivityCensus) {
   const controller = controllerOf(host);
   const signalled: Array<Promise<CensusObservation>> = [];
   const unsubscribe = census.subscribe(() => {
-    const pending = controller.startAdmissions > 0 || controller.journal.pending;
+    const pending = controller.lifecycle.unsettledAdmissions().unidentified || controller.journal.pending;
     signalled.push(census.read().then((read) => ({ pending, read })));
   });
   return {

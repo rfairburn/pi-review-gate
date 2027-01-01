@@ -36,7 +36,6 @@ import {
   durabilityFailure,
   type BackgroundForceMergeInput,
   type BackgroundMarkCleanResult,
-  type GateChanges,
 } from "./recovery-commands";
 import {
   isExecutionPathPositivelyAbsent,
@@ -118,6 +117,7 @@ import {
 import { resolveUnverifiedForceMergeBundle, sameWorkspaceGate } from "./force-merge-salvage";
 import { deriveGroupConfig, resolveGroupRoute } from "./scheduled-group-config";
 import { ParentCheckpointLedger, type ParentReviewHost, type ParentCheckpointSaveResult } from "./parent-checkpoint-ledger";
+import { OwnerLifecycle, type OwnerRestore } from "./owner-lifecycle";
 import { WakeDelivery, type ManagedNativeEventSink } from "./wake-delivery";
 import { bindApplicationSession, logTaskEvent, logTasksAdmitted, readApplicationSession, transitionTask, type ApplicationSessionReader } from "./application-log";
 import { SubtaskIndicator } from "./subtask-indicator";
@@ -273,16 +273,6 @@ export interface BackgroundControllerRestoreOptions {
   authoritative?: boolean;
   /** Exact host session owner for this restore; retained roots keep their captured session cwd. */
   sessionOwner?: string;
-}
-
-/**
- * One restore() call as an owner handoff. It is current only while it is the
- * newest restore and nothing detached since its own initial detach.
- */
-interface RestoreOwner {
-  readonly restore: symbol;
-  /** The detach epoch this restore attaches under; unset until its initial detach began. */
-  epoch?: number;
 }
 
 /**
@@ -745,18 +735,6 @@ export class BackgroundExecutionController {
   private readonly hostActivity?: HostActivityCensus;
   /** Retained exact owner inventory survives restore/detach map clearing. */
   private retiredCensus?: RetiredExecutionCensusInventory;
-  /** Async read fence for controller-local mutation during a retired census. */
-  private censusRevision = 0;
-  /**
-   * Genuine activity lifecycle readiness: restores are the only event that can
-   * attach old work, so this is a direct in-flight count (never a flag that
-   * telemetry can leave stale). It is the single readiness gate the activity
-   * census honours; every other activity input is derived from the controller's
-   * own canonical runtime state.
-   */
-  private activityRestores = 0;
-  private startAdmissions = 0;
-  private recoveryAdmissions = 0;
   /**
    * Worker slots from claim to settlement (./worker-dispatch): capacity,
    * reservations, the pump, and live runs. The controller answers its questions
@@ -767,11 +745,9 @@ export class BackgroundExecutionController {
    * ForceMerge and MarkClean from admission to settled evidence
    * (./recovery-commands): waiting and crossed merges, the order of clearances,
    * and the gates either changed while still running. The controller resolves a
-   * merge target and keeps the owner epoch and the one set of owner commits.
+   * merge target; the owner epoch and the commits it drains are ./owner-lifecycle's.
    */
   private readonly recovery: RecoveryCommands;
-  /** Reserve command admission before recovery's first await, including bundle adoption. */
-  private readonly continuationAdmissions = new Set<string>();
   /**
    * Group persistence, archive residency, and restoration I/O
    * (./background-group-journal). The controller keeps the group registry and
@@ -829,47 +805,6 @@ export class BackgroundExecutionController {
   private readonly inplaceDeps: InPlaceLifecycleDeps;
   private readonly waveDeps: WaveLifecycleDeps;
   private recentActivity: RecentBackgroundActivity[] = [];
-  private shuttingDown = false;
-  /** #1415: save failures are recorded even when a best-effort caller catches
-   * them, so shutdown can finish cleanup and still report the failure. */
-  private shutdownFailureState?: {
-    errors: unknown[];
-  };
-  /** Depth of in-flight detach() calls; > 0 fences group attachment. */
-  private detaching = 0;
-  private detachEpoch = 0;
-  /**
-   * #682: identity of the restore that currently owns the owner handoff (the
-   * newest one), distinct from activityRestores, which also counts superseded
-   * restores still awaiting, e.g., an async diagnostic and stays a census
-   * signal only. Recovery admission and the shared restore reservations
-   * follow this identity, so a superseded restore can neither keep the
-   * current owner's recovery refused nor keep its roots blocked.
-   */
-  private activeOwnerRestore?: symbol;
-  /**
-   * Owner-bound operations that crossed an irreversible boundary (a
-   * force-merge holding the source lease, a markClean committing validated
-   * clearance). detach() drains them under their original owner before it
-   * clears state, so their mutations, gates, and saves can never land in the
-   * next owner's attachment. Nothing registers once detach has begun: each
-   * boundary checks the owner epoch in the same synchronous turn it
-   * registers.
-   */
-  private readonly ownerCommits = new Set<Promise<void>>();
-  /**
-   * #682: shared across overlapping restores until the current owner handoff
-   * settles (see finishOwnerRestore): the settlement records of every crossed
-   * operation any
-   * of them saw in flight, the execution group roots attached when each
-   * began, and the coordinator reservations they hold. A superseding restore
-   * therefore still reconciles changes an earlier restore already drained
-   * (and whose store it already cleared), and no reserved root is released
-   * until the latest restore has installed its gates.
-   */
-  private readonly restoringGateChanges = new Set<GateChanges>();
-  private readonly restoringGateGroupRoots = new Map<string, string>();
-  private readonly restoreGateReservations = new Map<string, () => void>();
   private scopedModels: string[] = [];
   /** #682: the validated, nonpersisted host-admitted Pi executable, or undefined. */
   private readonly admittedPiCommand: string | undefined;
@@ -886,6 +821,42 @@ export class BackgroundExecutionController {
    * for force-merge and markClean.
    */
   private readonly conflictGates = new ConflictGateStore();
+  /**
+   * Which session this controller works for, and what may begin, continue, or
+   * settle for it (./owner-lifecycle): the epoch, transitions, admissions, the
+   * commits a transition drains, and the restore handoff. The controller only
+   * supplies what each step does to its own records.
+   */
+  private readonly lifecycle = new OwnerLifecycle({
+    gates: this.conflictGates,
+    signals: {
+      readiness: () => this.signalActivityReadiness(),
+      // #682: only a host-local source needs these extra signals; the Pi
+      // registry source is deliberately left unchanged.
+      hostReadiness: () => { if (this.hostActivity !== undefined) this.signalActivityReadiness(); },
+    },
+    attachment: {
+      retain: () => {
+        this.retainRetiredCensus(this.associations(), false, true);
+        if (!this.retiredCensus?.ownershipComplete) this.ownedActivity.markUncertain();
+        if (!this.retiredCensus?.intentComplete) this.markCurrentIntentUncertain();
+      },
+      fence: () => {
+        this.recovery.fenceOwner();
+        this.wakes.clearWatches();
+      },
+      // L9: in-flight save tails finish their durable writes in order before the
+      // group state is dropped; saves attempted through detached groups are
+      // rejected by save()'s attachment guard.
+      quiesce: (finalize) => this.journal.quiesce(finalize),
+      clear: () => this.clearAttachment(),
+      sealed: (revision) => {
+        if (!this.retiredCensus) return;
+        this.retiredCensus.detachComplete = true;
+        this.retiredCensus.detachedRevision = revision;
+      },
+    },
+  });
   /** Indicator presentation state (./subtask-indicator); the controller
    *  feeds live projections only. */
   private readonly indicator: SubtaskIndicator;
@@ -935,9 +906,9 @@ export class BackgroundExecutionController {
     this.dispatch = new WorkerDispatch({
       config: () => this.input.config,
       ownership: {
-        lifetime: () => this.shuttingDown ? "shutdown" : this.detaching > 0 ? "detaching" : "open",
-        current: (restore) => ({ epoch: this.detachEpoch, restore }),
-        owns: (owner) => this.ownsDispatch(owner),
+        lifetime: () => this.lifecycle.lifetime(),
+        current: (restore) => this.lifecycle.dispatchOwner(restore),
+        owns: (owner) => this.lifecycle.ownsDispatch(owner),
       },
       work: {
         queued: () => [...this.activeTasks.values()].filter(({ task }) => task.state === "queued"),
@@ -957,11 +928,11 @@ export class BackgroundExecutionController {
           this.launchNotice(request, entry, preferredEntryId, settingsDigest),
         execute: (launch) => this.executeWorker(launch),
         runRegistered: () => {
-          this.censusRevision += 1;
+          this.lifecycle.changed();
           this.updateIndicator();
         },
         runRemoved: (task) => {
-          this.censusRevision += 1;
+          this.lifecycle.changed();
           // The owned executor runtime actually settled: reconcile its token
           // against the remaining ownership (state, force-merge, operation).
           this.syncOwnedTask(task);
@@ -1044,12 +1015,12 @@ export class BackgroundExecutionController {
       ledger: this.ledger,
       wakes: this.wakes,
       owner: {
-        epoch: () => this.detachEpoch,
-        current: (epoch) => this.ownerEpochCurrent(epoch),
-        inTransition: () => this.ownerTransitionInFlight(),
-        shuttingDown: () => this.shuttingDown,
+        epoch: () => this.lifecycle.epoch(),
+        current: (epoch) => this.lifecycle.current(epoch),
+        inTransition: () => this.lifecycle.inTransition(),
+        shuttingDown: () => this.lifecycle.shuttingDown(),
         attached: (group) => this.groups.get(group.executionId) === group,
-        commit: (operation) => this.trackOwnerCommit(operation),
+        commit: (operation) => this.lifecycle.commit(operation),
         mergeChanged: (task, at) => this.forceMergeChanged(task, at),
       },
       records: {
@@ -1351,7 +1322,8 @@ export class BackgroundExecutionController {
 
       for (const taskId of this.dispatch.runningTaskIds()) inventory.unresolvedTaskIds.add(taskId);
       for (const taskId of this.recovery.mergingTaskIds()) inventory.unresolvedTaskIds.add(taskId);
-      for (const taskId of this.continuationAdmissions) inventory.unresolvedTaskIds.add(taskId);
+      const admissions = this.lifecycle.unsettledAdmissions();
+      for (const taskId of admissions.taskIds) inventory.unresolvedTaskIds.add(taskId);
       for (const group of this.groups.values()) {
         for (const task of group.tasks) {
           // A persisted non-queued active state without its runtime map is a
@@ -1361,14 +1333,14 @@ export class BackgroundExecutionController {
           }
         }
       }
-      if (this.startAdmissions > 0) inventory.unresolvedAll = true;
+      if (admissions.unidentified) inventory.unresolvedAll = true;
     }
     if (inventory.unresolvedAll || inventory.unresolvedTaskIds.size > 0) {
       inventory.ownershipComplete = false;
       inventory.intentComplete = false;
     }
     inventory.revision += 1;
-    this.censusRevision += 1;
+    this.lifecycle.changed();
   }
 
   /** Read-only operation identity/liveness evidence for one exact task. */
@@ -1390,8 +1362,8 @@ export class BackgroundExecutionController {
   ): Promise<RetiredOwnedActivityReconciliation> {
     return reconcileRetiredActivityReader({
       retiredCensus: () => this.retiredCensus,
-      censusRevision: () => this.censusRevision,
-      detaching: () => this.detaching,
+      censusRevision: () => this.lifecycle.revision(),
+      detaching: () => this.lifecycle.detachesInFlight(),
       sessionCwdOf: (group) => this.sessionCwdOf(group),
       readCensusOperation: (group, task, associationRevision) =>
         this.readCensusOperation(group, task, associationRevision),
@@ -1449,9 +1421,7 @@ export class BackgroundExecutionController {
     // unknown. A census that cannot establish the exact set still returns
     // undefined so the caller can truthfully invalidate (never fabricate).
     if (this.ownedActivity.retired || !this.activitySourceActive()
-      || this.activityRestores > 0
-      || this.detaching > 0 || this.shuttingDown || this.startAdmissions > 0
-      || this.recoveryAdmissions > 0 || this.continuationAdmissions.size > 0
+      || !this.lifecycle.stable() || this.lifecycle.admitting()
       || this.journal.pending) return;
     let sessionCwd: string;
     try {
@@ -1460,25 +1430,14 @@ export class BackgroundExecutionController {
       return;
     }
 
-    const generation = this.censusRevision;
-    const detachEpoch = this.detachEpoch;
-    const sessionRestores = this.activityRestores;
+    const fresh = this.lifecycle.freshness();
     const currentGroups = new Map([...this.groups].map(([executionId, group]) => [executionId, {
       live: group,
       snapshot: { ...group, tasks: group.tasks.map(cloneTask) } as BackgroundExecutionGroup,
     }] as const));
     const runtimeIds = new Set(this.dispatch.runningTaskIds());
     const isCurrent = () => {
-      if (this.censusRevision !== generation
-        || this.detachEpoch !== detachEpoch
-        || this.activityRestores !== sessionRestores
-        || this.ownedActivity.retired
-        || this.detaching !== 0
-        || this.shuttingDown
-        || this.startAdmissions !== 0
-        || this.recoveryAdmissions !== 0
-        || this.continuationAdmissions.size !== 0
-        || this.journal.pending) return false;
+      if (!fresh() || this.ownedActivity.retired || this.journal.pending) return false;
       try {
         return resolve(this.input.cwd()) === sessionCwd;
       } catch {
@@ -1672,13 +1631,13 @@ export class BackgroundExecutionController {
       // registry re-evaluates it immediately before application and discards a
       // stale zero instead of publishing it.
       const inventory = this.retiredCensus;
-      const generation = this.censusRevision;
+      const generation = this.lifecycle.revision();
       const inventoryRevision = inventory?.revision;
       const isCurrent = (): boolean => inventory !== undefined
         && this.retiredCensus === inventory
-        && this.censusRevision === generation
+        && this.lifecycle.revision() === generation
         && inventory.revision === inventoryRevision
-        && this.detaching === 0
+        && this.lifecycle.detachesInFlight() === 0
         && inventory.detachComplete
         && inventory.detachedRevision === generation;
       let reconciled: RetiredOwnedActivityReconciliation;
@@ -1752,11 +1711,8 @@ export class BackgroundExecutionController {
   private hostActivitySettling(): boolean {
     return this.hostActivity !== undefined
       && !this.ownedActivity.retired
-      && this.activityRestores === 0
-      && this.detaching === 0
-      && !this.shuttingDown
-      && (this.startAdmissions > 0 || this.recoveryAdmissions > 0
-        || this.continuationAdmissions.size > 0 || this.journal.pending);
+      && this.lifecycle.stable()
+      && (this.lifecycle.admitting() || this.journal.pending);
   }
 
   /**
@@ -1781,72 +1737,31 @@ export class BackgroundExecutionController {
     this.ownedActivity.requestIntentRefresh();
   }
 
-  /**
-   * #682 host-only: an admission gate just opened and invalidated the census
-   * freshness fence. A host read already past its entry check would otherwise
-   * fail that fence with no newer signal to supersede it; this signal lets
-   * subscribers discard it and re-read (settling until the gate's own
-   * settlement signal). The Pi registry source is deliberately left unchanged.
-   */
-  private signalHostAdmissionOpened(): void {
-    if (this.hostActivity !== undefined) this.signalActivityReadiness();
-  }
-
   async restore(
     associations: ExecutionAssociationsSnapshot,
     options: BackgroundControllerRestoreOptions = {},
     notify: ((message: string) => void | Promise<void>) | undefined = this.input.notify,
   ): Promise<ExecutionRestoreResult> {
-    // A restore is the only event that attaches old work, so it is a genuine
-    // lifecycle fact the activity census honours directly: while one is in
-    // flight the current-runtime set is not yet settled. This is a counter, not
-    // a cached readiness/telemetry flag, so no stale value can keep activity
-    // unknown afterwards.
-    this.activityRestores += 1;
-    this.censusRevision += 1;
-    const owner: RestoreOwner = { restore: Symbol("owner-restore") };
-    this.activeOwnerRestore = owner.restore;
+    // A restore is the only event that attaches old work, so the current-runtime
+    // set is not settled while one is in flight.
+    const owner = this.lifecycle.beginRestore();
     // #781: everything this walk establishes and decides (./restore-walk). The
     // classification itself is one shared rule (./restore-reconciliation), so Pi
     // and a hosted native owner restore cannot diverge about collected work.
     const walk = new RestoreWalkStateMachine(associations);
-    // #682: temporary coordinator holds (one per resolved root) keep each
-    // incoming gate's root blocked across the owner handoff. They are shared
-    // by overlapping restores and released when the current handoff settles:
-    // the newest restore exits (after installing its gates, or on failure),
-    // or a standalone detach supersedes it.
     try {
       await this.restoreAdmitted(associations, options, notify, walk, owner);
       // #781: asked again at the outer boundary: a settled result can still be
       // superseded while it crosses the remaining awaits before this returns.
-      return walk.outcome(this.ownsRestore(owner));
+      return walk.outcome(owner.owns());
     } finally {
-      this.activityRestores -= 1;
-      this.finishOwnerRestore(owner.restore);
-      // The restore itself invalidated completeness before its first await and
-      // can only be re-established now that no restore is in flight: signal the
-      // registry's scheduler so a still-unproven activity set is freshly
-      // re-established from the canonical runtime state.
-      // The census revision is deliberately NOT bumped here: a completed detach
-      // seals the retained exact-owner revision that the retired census reads.
-      this.signalActivityReadiness();
+      owner.finish();
     }
-  }
-
-  /**
-   * Whether `owner` still holds the handoff. A detach superseding a restore must
-   * win: nothing may be attached, published, or given a save tail after a later
-   * detach completed its quiescence.
-   */
-  private ownsRestore(owner: RestoreOwner): boolean {
-    return !this.shuttingDown && this.detaching === 0 && this.detachEpoch === owner.epoch
-      && this.activeOwnerRestore === owner.restore;
   }
 
   /** Work admitted outside the restore that its walk did not observe. */
   private restoreAdmissionsOpen(): boolean {
-    return this.startAdmissions > 0 || this.recoveryAdmissions > 0
-      || this.continuationAdmissions.size > 0 || this.recovery.mergingTaskIds().length > 0;
+    return this.lifecycle.admitting() || this.recovery.mergingTaskIds().length > 0;
   }
 
   /**
@@ -1859,27 +1774,12 @@ export class BackgroundExecutionController {
     associations: ExecutionAssociationsSnapshot,
     walk: RestoreWalkStateMachine,
     claims: RestoreWalkClaims,
-    owner: RestoreOwner,
+    owner: OwnerRestore,
   ): Promise<void> {
     await this.input.faults?.restoreReconciling?.({ kind: "restore" });
     // A detach during that hook does not stop the classification, only its result.
     const result = await reconcileExecutionRestore(associations, this.associations(), walk.evidence(), this.restoreLiveState(claims));
-    if (walk.proceed(this.ownsRestore(owner))) walk.reconciled(result);
-  }
-
-  /**
-   * #682: settle the owner handoff owned by `ownerRestore` — only while it is
-   * still the current restore. Releases the shared reservations and drops the
-   * shared settlement records; a superseded restore finishing later is a
-   * no-op.
-   */
-  private finishOwnerRestore(ownerRestore: symbol): void {
-    if (this.activeOwnerRestore !== ownerRestore) return;
-    this.activeOwnerRestore = undefined;
-    for (const release of this.restoreGateReservations.values()) release();
-    this.restoreGateReservations.clear();
-    this.restoringGateChanges.clear();
-    this.restoringGateGroupRoots.clear();
+    if (walk.proceed(owner.owns())) walk.reconciled(result);
   }
 
   private async restoreAdmitted(
@@ -1887,9 +1787,8 @@ export class BackgroundExecutionController {
     options: BackgroundControllerRestoreOptions,
     notify: ((message: string) => void | Promise<void>) | undefined,
     walk: RestoreWalkStateMachine,
-    owner: RestoreOwner,
+    owner: OwnerRestore,
   ): Promise<void> {
-    this.censusRevision += 1;
     // The restoration boundary is the ONLY activity authority: the association
     // snapshot this call was handed is retained for cleanup-ownership recovery
     // below, but it never decides current-runtime activity. Restoring a saved
@@ -1905,48 +1804,27 @@ export class BackgroundExecutionController {
     // channel is invalidated independently of the ownership channel.
     this.ownedActivity.markUncertain();
     this.markCurrentIntentUncertain();
-    // #682: reserve every incoming root BEFORE the initial detach releases the
-    // prior owner's gates, so a coordinator waiter queued on that root cannot
-    // enter during the awaits before the incoming gate is installed.
-    const reserve = (root: string): void => {
-      if (!this.restoreGateReservations.has(root)) {
-        this.restoreGateReservations.set(root, this.conflictGates.reserve(root, "Conflict gate restore in progress."));
-      }
-    };
-    for (const root of walk.begin()) reserve(root);
-    // #682: crossed operations still in flight now (and drained by the
-    // initial detach) can create or clear a gate for an execution group this
-    // restore reattaches after the incoming snapshot was taken — before or
-    // during the drain. Their exact gate records are reconciled with the
-    // snapshot just before the store is cleared, so a drained conflict is not
+    // #682: every incoming root stays blocked from before the prior owner's
+    // gates are released until its incoming gate is installed. Crossed
+    // operations still in flight now (and drained by the detach) can create or
+    // clear a gate for an execution group this restore reattaches after the
+    // incoming snapshot was taken. Their exact gate records are reconciled with
+    // the snapshot just before the store is cleared, so a drained conflict is not
     // dropped and a drained clearance is not resurrected. A different gate the
     // snapshot itself supplies for that root is never overwritten.
-    for (const changes of this.recovery.crossedGateChanges()) this.restoringGateChanges.add(changes);
-    for (const group of this.groups.values()) {
-      this.restoringGateGroupRoots.set(group.executionId, resolve(group.root));
-    }
-    const initialDetach = this.detachOwner(() => {
-      const { blockedRoots, heldGates } = walk.drained({
-        changes: this.restoringGateChanges,
-        groupRoots: this.restoringGateGroupRoots,
-        installedGates: this.conflictGates.entries(),
-      });
-      for (const root of blockedRoots) reserve(root);
-      // #781: the outgoing owner's holds are dropped wholesale rather than
-      // merged: a sibling an earlier owner held must never make this owner's
-      // clearance refuse on that owner's task.
-      this.conflictGates.replaceHeld(heldGates);
-    });
-    owner.epoch = this.detachEpoch;
-    await initialDetach;
-    const proceed = (): boolean => walk.proceed(this.ownsRestore(owner));
+    await owner.detachPrior({
+      roots: walk.begin(),
+      changes: this.recovery.crossedGateChanges(),
+      groupRoots: [...this.groups.values()].map((group) => [group.executionId, resolve(group.root)] as const),
+    }, (drained) => walk.drained({ ...drained, installedGates: this.conflictGates.entries() }));
+    const proceed = (): boolean => walk.proceed(owner.owns());
     if (!proceed()) return;
     const gatedTaskIds = walk.detached();
     if (this.retiredCensus) {
       this.retiredCensus.detachComplete = false;
       this.retiredCensus.detachedRevision = undefined;
     }
-    this.censusRevision += 1;
+    this.lifecycle.changed();
     for (const root of associations.groupRoots ?? []) {
       if (!proceed()) return;
       let unsaved: { readonly group: BackgroundExecutionGroup; readonly error: unknown } | undefined;
@@ -2064,7 +1942,7 @@ export class BackgroundExecutionController {
           await notify?.(`review gate: background execution was not restored (${root}): ${messageOf(error)}`);
         }
       }
-      if (unsaved !== undefined && this.ownsRestore(owner) && this.groups.get(unsaved.group.executionId) === unsaved.group) {
+      if (unsaved !== undefined && owner.owns() && this.groups.get(unsaved.group.executionId) === unsaved.group) {
         try {
           await notify?.(`review gate: background execution was restored in memory but could not be durably saved (${root}): ${messageOf(unsaved.error)}`);
         } catch (error) {
@@ -2135,13 +2013,13 @@ export class BackgroundExecutionController {
     // #781: every incoming gate is installed by now, and the publication is still
     // made under this restore's own ownership.
     if (decision.publishAdoption) {
-      await this.publishAssociations(() => this.ownsRestore(owner));
+      await this.publishAssociations(() => owner.owns());
       if (!proceed()) return;
     }
     this.signalActivityReadiness();
     // The final pump is the sole exception to the restore fence. Passing the
     // exact owner token prevents a superseding restore from inheriting it.
-    void this.dispatch.pump(owner.restore);
+    void this.dispatch.pump(owner.token);
     if (decision.rejection) throw decision.rejection.error;
   }
 
@@ -2194,8 +2072,8 @@ export class BackgroundExecutionController {
    * send the host refuses is reported like any other failed wake, not retried.
    */
   async deliverRestoreNotices(ready: () => boolean = () => true): Promise<void> {
-    const attached = (group: BackgroundExecutionGroup): boolean => !this.shuttingDown && this.detaching === 0
-      && this.activeOwnerRestore === undefined && this.groups.get(group.executionId) === group;
+    const attached = (group: BackgroundExecutionGroup): boolean => !this.lifecycle.shuttingDown()
+      && !this.lifecycle.inTransition() && this.groups.get(group.executionId) === group;
     for (const group of [...this.groups.values()]) {
       let claimed = false;
       for (const task of [...group.tasks]) {
@@ -2294,17 +2172,13 @@ export class BackgroundExecutionController {
     workspace?: string,
     options?: ScheduledStartOptions,
   ): Promise<BackgroundInspection> {
-    this.startAdmissions += 1;
-    this.censusRevision += 1;
-    this.signalHostAdmissionOpened();
+    const admission = this.lifecycle.admitStart();
     const reserved = this.dispatch.reservation();
     try {
-      return await this.startAdmitted(tasks, kind, workspace, options, reserved);
+      return await this.startAdmitted(tasks, kind, workspace, options, reserved, admission.epoch);
     } finally {
       reserved.release();
-      this.startAdmissions -= 1;
-      this.censusRevision += 1;
-      this.signalActivityReadiness();
+      admission.settle();
     }
   }
 
@@ -2314,10 +2188,10 @@ export class BackgroundExecutionController {
     workspace: string | undefined,
     options: ScheduledStartOptions | undefined,
     reserved: WorkerReservation,
+    epoch: number,
   ): Promise<BackgroundInspection> {
     const evidencePolicy = captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(this.input.config), kind);
-    const detachEpoch = this.detachEpoch;
-    if (this.shuttingDown || this.detaching > 0) throw new Error("Application shutdown or controller detach is in progress.");
+    this.lifecycle.requireAccepting();
     // #682: an optional per-call guard is checked before each effect that
     // follows an await, up to and including group attachment, and never after.
     const effectGuard = options?.effectGuard;
@@ -2385,7 +2259,7 @@ export class BackgroundExecutionController {
     // (and completed its quiescence) meanwhile. Never attach a group — and
     // // never register a save tail — after lifecycle completion; discard the
     // unused root instead.
-    if (this.shuttingDown || this.detaching > 0 || this.detachEpoch !== detachEpoch) {
+    if (!this.lifecycle.accepts(epoch)) {
       return abandonStart("Application shutdown or controller detach began while the execution group was being created.");
     }
     const executionId = `exec-${randomUUID()}`;
@@ -2928,10 +2802,9 @@ export class BackgroundExecutionController {
    * census. An admission can already own work before its first row appears;
    * a force merge can land even though the task's row is terminal. */
   reviewActivityRevision(): number | undefined {
-    if (this.ownerTransitionInFlight() || this.shuttingDown || this.startAdmissions > 0
-      || this.recoveryAdmissions > 0 || this.continuationAdmissions.size > 0
+    if (this.lifecycle.inTransition() || this.lifecycle.shuttingDown() || this.lifecycle.admitting()
       || this.recovery.mergingTaskIds().length > 0 || this.dispatch.runningTaskIds().length > 0) return undefined;
-    return this.censusRevision;
+    return this.lifecycle.revision();
   }
 
   pendingReviewWakes(): readonly string[] { return this.wakes.pendingReviewWakes(); }
@@ -3015,26 +2888,22 @@ export class BackgroundExecutionController {
       throw new Error("A guarded continuation does not admit an explicit reattachment bundle; nothing was continued, adopted, or changed.");
     }
     const taskId = input.taskId ?? input.bundle?.taskId ?? this.resolveTask(input.executionId).task.taskId;
-    if (this.shuttingDown || this.detaching > 0) throw new Error("Application shutdown or controller detach is in progress.");
-    if (this.continuationAdmissions.has(taskId)) throw new Error(`Task ${taskId} has a continuation admission in progress.`);
+    this.lifecycle.requireAccepting();
+    this.lifecycle.requireNoContinuation(taskId);
     if (this.recovery.isMerging(taskId)) throw new Error(`Task ${taskId} has a force-merge in progress.`);
-    const epoch = this.detachEpoch;
-    this.continuationAdmissions.add(taskId);
-    this.censusRevision += 1;
-    this.signalHostAdmissionOpened();
+    const admission = this.lifecycle.admitContinuation(taskId);
     // The reservation is a concurrency guard only, never accepted activity: a
     // rejected or duplicate continuation must publish no positive intent. The
     // finally reconciles the exact record this admission observed — including an
     // archive-only task that was never inserted inline — so no token is stranded.
     let observedTarget: BackgroundTaskRecord | undefined;
     try {
-      return await this.admitContinuation(input, epoch, (task) => { observedTarget = task; }, effectGuard);
+      return await this.admitContinuation(input, admission.epoch, (task) => { observedTarget = task; }, effectGuard);
     } finally {
-      this.continuationAdmissions.delete(taskId);
-      this.censusRevision += 1;
-      const task = observedTarget ?? this.taskById(taskId);
-      if (task) this.syncActiveIntent(task);
-      this.signalActivityReadiness();
+      admission.settle(() => {
+        const task = observedTarget ?? this.taskById(taskId);
+        if (task) this.syncActiveIntent(task);
+      });
     }
   }
 
@@ -3268,7 +3137,7 @@ export class BackgroundExecutionController {
   }
 
   private assertContinuationAdmission(task: BackgroundTaskRecord, epoch: number, effectGuard?: ControllerEffectGuard): void {
-    if (this.shuttingDown || this.detaching > 0 || this.detachEpoch !== epoch) {
+    if (!this.lifecycle.accepts(epoch)) {
       throw new Error("Application shutdown or controller detach began during continuation admission.");
     }
     // #682: same synchronous turn as the epoch check and the mutation it fences.
@@ -3320,7 +3189,7 @@ export class BackgroundExecutionController {
       if (explicit || options?.verifyContinuationAdmission) throw new Error("Recovery task has no durable wave ownership anchor.");
       return;
     }
-    const epoch = this.detachEpoch;
+    const epoch = this.lifecycle.epoch();
     const ownedRoot = await realpath(task.waveRoot).catch((error) => {
       if (options?.verifyContinuationAdmission && (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
         throw new Error(`Task ${task.taskId} cannot continue: its durable wave directory is missing or cannot be resolved.`);
@@ -3427,7 +3296,7 @@ export class BackgroundExecutionController {
     if (options?.checkEvidence) {
       await verifyContinuationEvidence(inspection.record, durableTask ?? await readOperationTask(inspection.record.artifactDir));
     }
-    if (this.detachEpoch !== epoch || this.detaching > 0) throw new Error("Controller detached during recovery verification.");
+    if (!this.lifecycle.attached(epoch)) throw new Error("Controller detached during recovery verification.");
     options?.beforeUpdate?.();
     // A tolerated, unverified checkpoint is inspected for salvage but never
     // published as a durable continuation bundle. An in-place admission
@@ -3470,7 +3339,7 @@ export class BackgroundExecutionController {
     if (!task.waveRoot || !prior || !owned || !bundle) {
       throw new Error("Research continuation requires its owned operation and prior durable result.");
     }
-    const epoch = this.detachEpoch;
+    const epoch = this.lifecycle.epoch();
     if (bundle.version !== 1 || bundle.taskId !== task.taskId || prior.taskId !== task.taskId
       || bundle.operationId !== owned.operationId || bundle.waveId !== owned.waveId
       || !Number.isSafeInteger(bundle.expectedRevision) || bundle.expectedRevision < 0) {
@@ -3515,7 +3384,7 @@ export class BackgroundExecutionController {
         requireResearchContinuationCheckpoint(record.checkpoint, prior.checkpoint);
       }
     }
-    if (this.detachEpoch !== epoch || this.detaching > 0 || this.shuttingDown) {
+    if (!this.lifecycle.accepts(epoch)) {
       throw new Error("Controller detached or shut down during research recovery verification.");
     }
     beforeUpdate?.();
@@ -3539,16 +3408,12 @@ export class BackgroundExecutionController {
       deferUnverifiedRestoreRecovery?: boolean;
     },
   ): Promise<{ group: BackgroundExecutionGroup; task: BackgroundTaskRecord; archiveOnly?: boolean }> {
-    this.recoveryAdmissions += 1;
-    this.censusRevision += 1;
-    this.signalHostAdmissionOpened();
+    const admission = this.lifecycle.admitRecovery();
     try {
       return await this.resolveOrAdoptTaskAdmitted(executionId, taskId, bundle,
         options?.publishAdoption ?? (() => this.publishAssociations()), options?.deferUnverifiedRestoreRecovery, options?.restoring);
     } finally {
-      this.recoveryAdmissions -= 1;
-      this.censusRevision += 1;
-      this.signalActivityReadiness();
+      admission.settle();
     }
   }
 
@@ -3599,13 +3464,11 @@ export class BackgroundExecutionController {
         return { group, task: archived, archiveOnly: true };
       }
       if (!bundle) throw error;
-      const adoptionEpoch = this.detachEpoch;
-      if (this.shuttingDown || this.detaching > 0) {
-        throw new Error("Application shutdown or controller detach is in progress.");
-      }
+      this.lifecycle.requireAccepting();
+      const adoptionEpoch = this.lifecycle.epoch();
       const inspection = await inspectOperationForGit(bundle);
       const route = restoring ? await restoreRecoveryRoute(bundle) : undefined;
-      if (this.shuttingDown || this.detaching > 0 || this.detachEpoch !== adoptionEpoch) {
+      if (!this.lifecycle.accepts(adoptionEpoch)) {
         throw new Error("Application shutdown or controller detach began while the execution bundle was being adopted.");
       }
       if (inspection.record.state === "landed" && await this.settledArchiveOwner(inspection.bundle.taskId)) {
@@ -3649,7 +3512,7 @@ export class BackgroundExecutionController {
           throw new Error(`Recovery bundle belongs to ${inspection.manifest.sourceRoot}, not ${resolve(this.input.cwd())}.`);
         }
         const root = await realpath(await mkdtemp(join(tmpdir(), "pi-review-execution-")));
-        if (this.shuttingDown || this.detaching > 0 || this.detachEpoch !== adoptionEpoch) {
+        if (!this.lifecycle.accepts(adoptionEpoch)) {
           await rm(root, { recursive: true, force: true });
           throw new Error("Application shutdown or controller detach began while the execution bundle was being adopted.");
         }
@@ -3744,7 +3607,7 @@ export class BackgroundExecutionController {
   }): Promise<BackgroundMultiSteerResult> {
     requireEffectGuard(options?.effectGuard, EFFECT_GUARD_STEER_REVOKED);
     const group = this.resolveGroup(input.executionId);
-    const epoch = this.detachEpoch;
+    const epoch = this.lifecycle.epoch();
     const held = (taskId: string) => group.tasks.find((task) => task.taskId === taskId);
     const archived = new Map<string, BackgroundTaskRecord>();
     const requested = input.taskIds === "all" ? undefined : [...new Set(input.taskIds)];
@@ -3763,7 +3626,7 @@ export class BackgroundExecutionController {
         throw new Error(`Unknown task(s) in execution ${group.executionId}: ${unknown.join(", ")}. No task was steered.`);
       }
       requireEffectGuard(options?.effectGuard, EFFECT_GUARD_STEER_REVOKED);
-      if (!this.ownerEpochCurrent(epoch) || this.groups.get(group.executionId) !== group) {
+      if (!this.lifecycle.current(epoch) || this.groups.get(group.executionId) !== group) {
         throw new Error("The owning session changed while the targets were being resolved; no task was steered.");
       }
     }
@@ -3916,7 +3779,7 @@ export class BackgroundExecutionController {
     requireEffectGuard(effectGuard, EFFECT_GUARD_INTERRUPT_REVOKED);
     // Owner epoch this interrupt was admitted under; interrupt_with_merge's
     // follow-up merge is refused if the owner changed in between.
-    const interruptEpoch = this.detachEpoch;
+    const interruptEpoch = this.lifecycle.epoch();
     const { group, task } = this.resolveTask(input.executionId, input.taskId);
     if (isInPlaceKind(group.kind) && input.mode === "interrupt_with_merge") {
       throw new Error("In-place tasks cannot use interrupt_with_merge: writes were performed directly in the workspace, so there is no captured checkpoint to merge and no rollback of what already ran. Use interrupt_as_failure.");
@@ -3933,15 +3796,15 @@ export class BackgroundExecutionController {
     // drain it under this owner, so its durable outcome is never stranded
     // behind a cleared attachment. The separate merge below is not part of it.
     // No guard (Pi, /subtask-interrupt): untracked, exactly as before.
-    if (effectGuard !== undefined && !this.ownerEpochCurrent(interruptEpoch)) throw new Error(OWNER_TRANSITION_INTERRUPT_REFUSAL);
+    if (effectGuard !== undefined && !this.lifecycle.current(interruptEpoch)) throw new Error(OWNER_TRANSITION_INTERRUPT_REFUSAL);
     const settlement = this.settleInterrupt(input, group, task);
-    const settled = await (effectGuard === undefined ? settlement : this.trackOwnerCommit(settlement));
+    const settled = await (effectGuard === undefined ? settlement : this.lifecycle.commit(settlement));
     if (settled.kind === "settled") return settled.inspection;
     // interrupt_with_merge, writer quiesced and acknowledged. #682: a guarded
     // caller re-proves its owner and itself before anything about the merge
     // is recorded, so a stale call leaves no merge-attempt entry behind.
     if (effectGuard !== undefined) {
-      if (!this.ownerEpochCurrent(interruptEpoch)) throw new Error(OWNER_TRANSITION_FORCE_MERGE_REFUSAL);
+      if (!this.lifecycle.current(interruptEpoch)) throw new Error(OWNER_TRANSITION_FORCE_MERGE_REFUSAL);
       requireEffectGuard(effectGuard, EFFECT_GUARD_INTERRUPT_MERGE_REVOKED);
     }
     this.addActivity(task, "interrupt", "Interrupt-with-merge is attempting a mechanical checkpoint landing; workspace contents still require manual inspection afterward regardless of landing status.");
@@ -3954,7 +3817,7 @@ export class BackgroundExecutionController {
     // under. Checked in the same synchronous turn in which forceMerge
     // resolves the task, so an owner transition during the awaits above can
     // never redirect it to the next owner's same-id task.
-    if (!this.ownerEpochCurrent(interruptEpoch)) throw new Error(OWNER_TRANSITION_FORCE_MERGE_REFUSAL);
+    if (!this.lifecycle.current(interruptEpoch)) throw new Error(OWNER_TRANSITION_FORCE_MERGE_REFUSAL);
     // #682: the separate merge is a new effect; a guarded caller re-proves
     // itself here, in that same synchronous turn. The settled interrupt
     // above is kept either way.
@@ -4165,39 +4028,6 @@ export class BackgroundExecutionController {
     return shutdown?.message ?? ownership.message;
   }
 
-  /**
-   * True while an owner transition is in flight: a detach, or the current
-   * restore that has not yet finished attaching its groups and installing
-   * its persisted gates. Superseded restores are counted only for the
-   * activity census (activityRestores) and never fence recovery admission.
-   */
-  private ownerTransitionInFlight(): boolean {
-    return this.detaching > 0 || this.activeOwnerRestore !== undefined;
-  }
-
-  /** True while `epoch` is still the attached owner's epoch and no owner transition is in flight. */
-  private ownerEpochCurrent(epoch: number): boolean {
-    return !this.ownerTransitionInFlight() && this.detachEpoch === epoch;
-  }
-
-  /**
-   * Register an owner-bound operation that has crossed an irreversible
-   * boundary. Callers register in the same synchronous turn as their owner
-   * epoch check, so detach() — which advances the epoch synchronously before
-   * draining — either refuses the operation or drains it, never neither.
-   */
-  private trackOwnerCommit<T>(operation: Promise<T>): Promise<T> {
-    const settled = operation.then(() => undefined, () => undefined);
-    this.ownerCommits.add(settled);
-    void settled.then(() => this.ownerCommits.delete(settled));
-    return operation;
-  }
-
-  /** Settle every owner commit under its original owner (commits started while draining included). */
-  private async drainOwnerCommits(): Promise<void> {
-    while (this.ownerCommits.size > 0) await Promise.allSettled([...this.ownerCommits]);
-  }
-
   async forceMerge(input: BackgroundForceMergeInput, options?: {
     /**
      * #682: optional trusted per-call lifecycle guard (see
@@ -4222,12 +4052,12 @@ export class BackgroundExecutionController {
      */
     failureContext?: { read?: () => ForceMergeFailureContext };
   }): Promise<BackgroundInspection> {
-    if (this.shuttingDown) throw new Error("Application shutdown is in progress.");
+    if (this.lifecycle.shuttingDown()) throw new Error("Application shutdown is in progress.");
     const effectGuard = options?.effectGuard;
     requireEffectGuard(effectGuard, EFFECT_GUARD_FORCE_MERGE_REVOKED);
     // Owner epoch this request is admitted under: it may enter the source
     // workspace only while this epoch is still current.
-    const epoch = this.detachEpoch;
+    const epoch = this.lifecycle.epoch();
     const { group, task } = this.resolveTask(input.executionId, input.taskId);
     // #745: publish the exact attachment this merge targets — synchronously, as
     // part of the resolution itself — so a later failure formats from it.
@@ -4237,7 +4067,7 @@ export class BackgroundExecutionController {
       throw new Error("In-place tasks have no mergeable checkpoint: the worker wrote directly in its selected workspace, so there is nothing to land and no rollback of anything already written. Inspect that workspace directly.");
     }
     if (group.kind === "research") throw new Error("Research tasks have reports, not mergeable checkpoints; force-merge is unavailable.");
-    if (this.continuationAdmissions.has(task.taskId)) throw new Error(`Task ${task.taskId} has a continuation admission in progress.`);
+    this.lifecycle.requireNoContinuation(task.taskId);
     if (this.dispatch.isRunning(task.taskId) || isActiveTaskState(task.state)) {
       throw new Error(`Task ${task.taskId} still has a live or queued writer; interrupt and await acknowledgement before force-merge.`);
     }
@@ -4246,7 +4076,7 @@ export class BackgroundExecutionController {
 
   /** A force-merge was registered, or was removed after it settled: refresh the census and its tokens. */
   private forceMergeChanged(task: BackgroundTaskRecord, at: "admitted" | "settled"): void {
-    this.censusRevision += 1;
+    this.lifecycle.changed();
     if (at === "admitted") {
       // An actual force-merge operation is activity the moment it is registered,
       // even if the task's durable state is already terminal and has not changed.
@@ -4261,7 +4091,7 @@ export class BackgroundExecutionController {
     const live = this.taskById(task.taskId);
     if (live) this.syncOwnedTask(live);
     else {
-      this.censusRevision += 1;
+      this.lifecycle.changed();
       this.ownedActivity.releaseIntent(task.taskId);
     }
     this.signalActivityReadiness();
@@ -4318,7 +4148,7 @@ export class BackgroundExecutionController {
     task: BackgroundTaskRecord,
     epoch: number,
   ): ForceMergeFailureContext {
-    if (this.detachEpoch !== epoch || this.groups.get(group.executionId) !== group || !group.tasks.includes(task)) {
+    if (this.lifecycle.epoch() !== epoch || this.groups.get(group.executionId) !== group || !group.tasks.includes(task)) {
       return { resolved: false, reason: "the resolved force-merge target is no longer attached" };
     }
     const conflictPrompt = conflictGatePrompt(this.conflictGates.blockingGates(group.cwd));
@@ -4331,72 +4161,48 @@ export class BackgroundExecutionController {
   }
 
   async shutdown(): Promise<void> {
-    const state = { errors: [] as unknown[] };
-    this.shutdownFailureState = state;
-    const attempt = async (operation: () => Promise<unknown>): Promise<void> => {
-      try {
-        await operation();
-      } catch (error) {
-        this.recordShutdownFailure(error);
-      }
-    };
-    try {
-      this.wakes.clearReviewWakes("shutdown");
-      this.shuttingDown = true;
-      this.wakes.clearWatches("shutdown");
-      // Quiesce force-merges that are waiting for source workspace access so
-      // shutdown cannot hang behind another mutation or conflict gate. Each
-      // signal is independent: one refusal must not skip the other workers.
-      this.recovery.cancelAll(new Error(
-        "Force-merge cancelled: the application is shutting down while the merge waited for source workspace access; no checkpoint landed and the main workspace is unchanged.",
-      ), (error) => this.recordShutdownFailure(error));
-      for (const group of this.groups.values()) {
-        for (const task of group.tasks) {
-          if (!isActiveTaskState(task.state)) continue;
-          transitionTask(group, task, "stopped_for_application_exit", "shutdown");
-          task.summary = this.dispatch.isRunning(task.taskId)
-            ? "Stopping executor for application shutdown."
-            : "Queued task stopped before dispatch for application shutdown.";
-          task.updatedAt = new Date().toISOString();
+    await this.lifecycle.shutdown({
+      announce: () => this.wakes.clearReviewWakes("shutdown"),
+      stop: async (attempt) => {
+        this.wakes.clearWatches("shutdown");
+        // Quiesce force-merges that are waiting for source workspace access so
+        // shutdown cannot hang behind another mutation or conflict gate. Each
+        // signal is independent: one refusal must not skip the other workers.
+        this.recovery.cancelAll(new Error(
+          "Force-merge cancelled: the application is shutting down while the merge waited for source workspace access; no checkpoint landed and the main workspace is unchanged.",
+        ), (error) => this.lifecycle.recordShutdownFailure(error));
+        for (const group of this.groups.values()) {
+          for (const task of group.tasks) {
+            if (!isActiveTaskState(task.state)) continue;
+            transitionTask(group, task, "stopped_for_application_exit", "shutdown");
+            task.summary = this.dispatch.isRunning(task.taskId)
+              ? "Stopping executor for application shutdown."
+              : "Queued task stopped before dispatch for application shutdown.";
+            task.updatedAt = new Date().toISOString();
+          }
+          // A rejected save is a durability failure, not a reason to skip the
+          // remaining groups or the abort/settlement phase below.
+          await attempt(() => this.save(group));
         }
-        // A rejected save is a durability failure, not a reason to skip the
-        // remaining groups or the abort/settlement phase below.
-        await attempt(() => this.save(group));
-      }
-      await this.dispatch.stopAll("session_shutdown", (error) => this.recordShutdownFailure(error));
-      await this.recovery.settled();
-      // #682: a markClean already committing validated clearance settles under
-      // this owner before cleanup and final persistence, so a cleared gate is
-      // never left installed (and persisted) for a group cleanup then removes.
-      // New and post-validation markClean calls are refused while shutting down.
-      await attempt(() => this.drainOwnerCommits());
-      await attempt(() => this.journal.quiesce());
-      await attempt(() => this.cleanupSettledArtifacts((error) => {
-        this.recordShutdownFailure(error);
-      }));
-      // cleanupSettledArtifacts may itself save; quiesce again so shutdown alone
-      // guarantees no save-tail entries remain (settled tails prune themselves,
-      // but the prune callback can still be queued when cleanup returns).
-      await attempt(() => this.journal.quiesce());
-      try {
-        this.updateIndicator();
-      } catch (error) {
-        this.recordShutdownFailure(error);
-      }
-      if (state.errors.length === 1) throw state.errors[0];
-      if (state.errors.length > 1) {
-        throw new AggregateError(
-          state.errors,
-          `Application shutdown completed with ${state.errors.length} failures: ${state.errors.map(messageOf).join("; ")}`,
-        );
-      }
-      // Shutdown deliberately does NOT clear source uncertainty: settled runtime
-      // promises are not proof that a recoverable operation's owned writer is
-      // gone. Outstanding tokens stay owned and any uncertainty remains until an
-      // authoritative re-establishment, so this cannot publish a false zero.
-    } finally {
-      if (this.shutdownFailureState === state) this.shutdownFailureState = undefined;
-    }
+        await this.dispatch.stopAll("session_shutdown", (error) => this.lifecycle.recordShutdownFailure(error));
+        await this.recovery.settled();
+      },
+      settle: async (attempt) => {
+        await attempt(() => this.journal.quiesce());
+        await attempt(() => this.cleanupSettledArtifacts((error) => {
+          this.lifecycle.recordShutdownFailure(error);
+        }));
+        // cleanupSettledArtifacts may itself save; quiesce again so shutdown alone
+        // guarantees no save-tail entries remain (settled tails prune themselves,
+        // but the prune callback can still be queued when cleanup returns).
+        await attempt(() => this.journal.quiesce());
+        await attempt(async () => this.updateIndicator());
+        // Shutdown deliberately does NOT clear source uncertainty: settled runtime
+        // promises are not proof that a recoverable operation's owned writer is
+        // gone. Outstanding tokens stay owned and any uncertainty remains until an
+        // authoritative re-establishment, so this cannot publish a false zero.
+      },
+    });
   }
 
   async cleanupSettledArtifacts(onSaveError?: (error: unknown) => void): Promise<void> {
@@ -4482,7 +4288,7 @@ export class BackgroundExecutionController {
         // durable record is untouched.
         if (this.retiredCensus?.roots.delete(resolve(group.root))) {
           this.retiredCensus.revision += 1;
-          this.censusRevision += 1;
+          this.lifecycle.changed();
         }
         this.groups.delete(executionId);
         this.dropActiveTasks(executionId);
@@ -4529,108 +4335,52 @@ export class BackgroundExecutionController {
   }
 
   async detach(): Promise<void> {
-    // #682: a standalone detach that supersedes the current restore settles
-    // that handoff in its finalizer (only while it is still the latest
-    // detach), releasing the restore's reservations even if the superseded
-    // restore itself is still paused in an await.
-    const supersededRestore = this.activeOwnerRestore;
-    return this.detachOwner(() => {
-      if (supersededRestore !== undefined) this.finishOwnerRestore(supersededRestore);
-      // #781: an owner-specific hold never outlives its owner. The next owner's
-      // restore re-derives them from its own record; nothing is carried over.
-      this.conflictGates.clearHeld();
-    });
+    return this.lifecycle.detach();
   }
 
   /**
-   * detach() with an optional synchronous hook run in the finalizer — after
-   * crossed operations drained and save tails quiesced, immediately before
-   * state is cleared — only while this detach is still the latest one.
+   * Drop the detached owner's records, in the turn its last save tail settled.
+   * The returned step releases its source roots and reports what was lost.
    */
-  private async detachOwner(beforeClear?: () => void): Promise<void> {
-    this.censusRevision += 1;
+  private clearAttachment(): () => void {
+    // Capture ownership admitted or launched while save tails drained,
+    // before clearing the maps that provide its exact liveness evidence.
     this.retainRetiredCensus(this.associations(), false, true);
-    if (!this.retiredCensus?.ownershipComplete) this.ownedActivity.markUncertain();
-    if (!this.retiredCensus?.intentComplete) this.markCurrentIntentUncertain();
-    this.detaching += 1;
-    const epoch = ++this.detachEpoch;
-    // #682 owner lifecycle, same synchronous turn as the epoch advance: a
-    // force-merge still waiting for the source lease is cancelled (it never
-    // enters the workspace), and every operation that already crossed an
-    // irreversible boundary is registered to drain below.
-    this.recovery.fenceOwner();
-    this.wakes.clearWatches();
-    // #682: settle crossed operations under their ORIGINAL owner before any
-    // state is cleared. Ignoring a stale result would not roll back a landing,
-    // its materialized conflicts, or its gate; draining lets each one finish
-    // its gate install, saves, and association publication against this
-    // owner's attachment, so the next owner (restore installs its gates only
-    // after this detach completes) can never have its same-root gate replaced
-    // or forgotten by them.
-    // L9: let in-flight save tails finish their durable writes (preserving
-    // write ordering) before dropping the group state and tail bookkeeping, so
-    // no stale save-tail entry survives detach and no later write can overtake
-    // an earlier one. The clearing runs as the helper's synchronous finalizer,
-    // in the same turn as its final empty-tail check; saves attempted through
-    // detached groups are rejected by save()'s attachment guard.
-    try {
-      // Await only when something crossed: with nothing to drain, detach keeps
-      // its synchronous empty-tail clearance (no extra await gap before the
-      // finalizer in which another operation could attach work).
-      if (this.ownerCommits.size > 0) await this.drainOwnerCommits();
-      await this.journal.quiesce(() => {
-        if (this.detachEpoch === epoch) beforeClear?.();
-        // Capture ownership admitted or launched while save tails drained,
-        // before clearing the maps that provide its exact liveness evidence.
-        this.retainRetiredCensus(this.associations(), false, true);
-        const outstandingOwnedWork = [...this.groups.values()]
-          .some((group) => group.tasks.some((task) => this.taskOwnsUnsettledWork(task)))
-          || [...this.activeTasks.values()].some(({ task }) => this.taskOwnsUnsettledWork(task));
-        const outstandingIntent = this.dispatch.runningTaskIds().length > 0 || this.recovery.mergingTaskIds().length > 0
-          || this.continuationAdmissions.size > 0 || this.startAdmissions > 0
-          || [...this.groups.values()].some((group) => group.tasks.some((task) =>
-            task.state !== "queued" && isActiveTaskState(task.state) && !this.dispatch.isRunning(task.taskId)));
-        this.groups.clear();
-        this.activeTasks.clear();
-        // #682: crossed clearances were drained above; calls still queued or
-        // validating belong to the detached owner and refuse on their epoch,
-        // so the next owner's clearances never wait behind them.
-        this.recovery.forgetOwner();
-        this.censusRevision += 1;
-        this.journal.forgetAll();
-        // Issue #222: no pending launch-notice gate survives detach; a later
-        // session's notifications are never held behind this session's notice.
-        this.wakes.clearLaunchNoticeGates();
-        this.wakes.clearReviewWakes();
-        this.recentActivity = [];
-        this.dispatch.retire();
-        this.shuttingDown = false;
-        // #25 multi-target: release every outstanding root's block; the
-        // persisted snapshot re-blocks each gate on restore.
-        this.conflictGates.clear();
-        this.updateIndicator();
-        if (outstandingIntent) this.markCurrentIntentUncertain();
-        if (outstandingOwnedWork) {
-          // The in-memory index is gone but its owned work is not proven
-          // settled: the category stays UNKNOWN (never zero) until an
-          // authoritative re-establishment, while the outstanding tokens stay
-          // owned by this incarnation.
-          this.ownedActivity.markUncertain();
-        }
-      });
-    } finally {
-      this.detaching -= 1;
-      // #682 host-only: readiness observed while detach was in flight (for
-      // example a drained save tail) could only read incomplete, and nothing
-      // else signals once the guard is lowered. Host delivery is asynchronous,
-      // so subscribers re-read after the inventory seal below. The Pi registry
-      // source is deliberately left unchanged.
-      if (this.hostActivity !== undefined) this.signalActivityReadiness();
-    }
-    if (this.retiredCensus) {
-      this.retiredCensus.detachComplete = true;
-      this.retiredCensus.detachedRevision = this.censusRevision;
-    }
+    const outstandingOwnedWork = [...this.groups.values()]
+      .some((group) => group.tasks.some((task) => this.taskOwnsUnsettledWork(task)))
+      || [...this.activeTasks.values()].some(({ task }) => this.taskOwnsUnsettledWork(task));
+    const admissions = this.lifecycle.unsettledAdmissions();
+    const outstandingIntent = this.dispatch.runningTaskIds().length > 0 || this.recovery.mergingTaskIds().length > 0
+      || admissions.taskIds.length > 0 || admissions.unidentified
+      || [...this.groups.values()].some((group) => group.tasks.some((task) =>
+        task.state !== "queued" && isActiveTaskState(task.state) && !this.dispatch.isRunning(task.taskId)));
+    this.groups.clear();
+    this.activeTasks.clear();
+    // #682: crossed clearances were drained already; calls still queued or
+    // validating belong to the detached owner and refuse on their epoch,
+    // so the next owner's clearances never wait behind them.
+    this.recovery.forgetOwner();
+    this.journal.forgetAll();
+    // Issue #222: no pending launch-notice gate survives detach; a later
+    // session's notifications are never held behind this session's notice.
+    this.wakes.clearLaunchNoticeGates();
+    this.wakes.clearReviewWakes();
+    this.recentActivity = [];
+    this.dispatch.retire();
+    return () => {
+      // #25 multi-target: release every outstanding root's block; the
+      // persisted snapshot re-blocks each gate on restore.
+      this.conflictGates.clear();
+      this.updateIndicator();
+      if (outstandingIntent) this.markCurrentIntentUncertain();
+      if (outstandingOwnedWork) {
+        // The in-memory index is gone but its owned work is not proven
+        // settled: the category stays UNKNOWN (never zero) until an
+        // authoritative re-establishment, while the outstanding tokens stay
+        // owned by this incarnation.
+        this.ownedActivity.markUncertain();
+      }
+    };
   }
 
   /**
@@ -4690,10 +4440,8 @@ export class BackgroundExecutionController {
       // owner changes. Only this not-yet-started notice is owner-bound. The
       // final restore pump carries its own token; shutdown alone is not an
       // owner change.
-      const noticeOwnerCurrent = this.detachEpoch === owner.epoch
-        && this.detaching === 0
-        && this.groups.get(queued.group.executionId) === queued.group
-        && (this.activeOwnerRestore === undefined || this.activeOwnerRestore === owner.restore);
+      const noticeOwnerCurrent = this.lifecycle.attachedOwner(owner)
+        && this.groups.get(queued.group.executionId) === queued.group;
       if (noticeOwnerCurrent) {
         try {
           await this.input.notify?.([`review gate: ${message}${unsaved}`, ...runtimes].join("\n"));
@@ -4702,16 +4450,6 @@ export class BackgroundExecutionController {
         }
       }
     }
-  }
-
-  /**
-   * A failure during shutdown, detach, or a restore owner handoff ends a
-   * dispatch pass. The final restore pump carries its exact owner token: it may
-   * run after the gates are installed, but a superseding restore stays fenced.
-   */
-  private ownsDispatch({ epoch, restore }: DispatchOwner): boolean {
-    return !this.shuttingDown && this.detaching === 0 && this.detachEpoch === epoch
-      && (this.activeOwnerRestore === undefined || this.activeOwnerRestore === restore);
   }
 
   /**
@@ -4840,8 +4578,8 @@ export class BackgroundExecutionController {
           : task.pendingContinuation
             ? runWaveTaskContinuation(group, task, abort, lease, this.waveDeps)
             : runWaveTaskFresh(group, task, abort, lease, this.waveDeps);
-    const epoch = this.detachEpoch;
-    const ownsGroup = () => this.ownerEpochCurrent(epoch) && this.groups.get(group.executionId) === group;
+    const epoch = this.lifecycle.epoch();
+    const ownsGroup = () => this.lifecycle.current(epoch) && this.groups.get(group.executionId) === group;
     const active = () => launch.isRunning() && ownsGroup();
     // Corrections, retries and failover reuse this launch. Only a new launch
     // (including a continuation) takes a fresh settings snapshot.
@@ -5262,7 +5000,7 @@ export class BackgroundExecutionController {
 
   /** Acquire/release one task's owned-work token to match its unsettled ownership. */
   private syncOwnedTask(task: BackgroundTaskRecord): void {
-    this.censusRevision += 1;
+    this.lifecycle.changed();
     if (this.taskOwnsUnsettledWork(task)) this.ownedActivity.acquire(task.taskId);
     else this.ownedActivity.release(task.taskId);
     // The independent activity-intent channel is reconciled at exactly the same
@@ -5282,7 +5020,7 @@ export class BackgroundExecutionController {
    * directly and the controller keeps no mirror to stay synchronized with.
    */
   private syncActiveIntent(task: BackgroundTaskRecord): void {
-    this.censusRevision += 1;
+    this.lifecycle.changed();
     if (this.taskHasActiveIntent(task)) {
       this.ownedActivity.acquireIntent(task.taskId);
     } else {
@@ -5358,21 +5096,15 @@ export class BackgroundExecutionController {
       .slice(-RECENT_ACTIVITY_LIMIT);
   }
 
-  private recordShutdownFailure(error: unknown): void {
-    const state = this.shutdownFailureState;
-    if (!state) return;
-    if (!state.errors.includes(error)) state.errors.push(error);
-  }
-
   private async save(group: BackgroundExecutionGroup): Promise<PersistedGroupRevision> {
     try {
       if (this.groups.get(group.executionId) !== group) {
         throw new Error(`Execution ${group.executionId} was detached before it could be saved.`);
       }
-      this.censusRevision += 1;
+      this.lifecycle.changed();
       return await this.journal.save(group);
     } catch (error) {
-      this.recordShutdownFailure(error);
+      this.lifecycle.recordShutdownFailure(error);
       throw error;
     }
   }

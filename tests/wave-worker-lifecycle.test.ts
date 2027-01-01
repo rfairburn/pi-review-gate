@@ -15,6 +15,7 @@ import { normalizeConfig, type ActiveReviewerSelection, type ExternalAgentConfig
 import { agentCatalog } from "./helpers";
 import type { WaveWorkerTask } from "../src/execution/wave-worker";
 import { createCommittedRepository } from "./helpers/repository-copies";
+import { afterExecutorPrompt } from "./helpers/worker-executor-script";
 
 const factory = require("../src/execution/adapters/factory") as typeof import("../src/execution/adapters/factory");
 
@@ -85,13 +86,13 @@ function testTask(): WaveWorkerTask {
 /** Create a fake executor that writes a file and returns a response. */
 async function createFakeExecutor(root: string, fileName = "worker-output.txt", content = "worker done", sessionId = "test-session-id"): Promise<{ command: string }> {
   const command = join(root, "fake-executor.cjs");
-  await writeFile(command, [
+  await writeFile(command, afterExecutorPrompt([
     "const fs = require('node:fs');",
     "const path = require('node:path');",
     `fs.writeFileSync(path.join(process.cwd(), ${JSON.stringify(fileName)}), ${JSON.stringify(content)} + '\\n');`,
     `console.log(JSON.stringify({ type: 'session', sessionId: ${JSON.stringify(sessionId)} }));`,
     "console.log(JSON.stringify({ type: 'assistant', text: 'Implemented the change.' }));",
-  ].join("\n"), "utf8");
+  ]), "utf8");
   await chmod(command, 0o755);
   return { command };
 }
@@ -99,10 +100,10 @@ async function createFakeExecutor(root: string, fileName = "worker-output.txt", 
 /** Create a fake executor that does nothing. */
 async function createNoOpExecutor(root: string): Promise<{ command: string }> {
   const command = join(root, "noop-executor.cjs");
-  await writeFile(command, [
+  await writeFile(command, afterExecutorPrompt([
     "console.log(JSON.stringify({ type: 'session', sessionId: 'noop-session' }));",
     "console.log(JSON.stringify({ type: 'assistant', text: 'No changes needed.' }));",
-  ].join("\n"), "utf8");
+  ]), "utf8");
   await chmod(command, 0o755);
   return { command };
 }
@@ -455,7 +456,7 @@ test("lifecycle resolves current review settings after executor work completes",
     const oldReviewerMarker = join(root, "old-reviewer.txt");
     const newReviewerMarker = join(root, "new-reviewer.txt");
     const executor = join(root, "delayed-executor.cjs");
-    await writeFile(executor, [
+    await writeFile(executor, afterExecutorPrompt([
       "const fs=require('node:fs');const path=require('node:path');",
       `fs.writeFileSync(${JSON.stringify(startedMarker)},'started');`,
       "setTimeout(()=>{",
@@ -463,7 +464,7 @@ test("lifecycle resolves current review settings after executor work completes",
       "console.log(JSON.stringify({type:'session',sessionId:'live-settings-session'}));",
       "console.log(JSON.stringify({type:'assistant',text:'Implemented the change.'}));",
       "},250);",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     const reviewer = (id: string, marker: string) => ({
       id,
       adapter: "generic-cli" as const,
@@ -549,7 +550,7 @@ test("lifecycle: pass then mutation causes re-review", async () => {
     // Single executor: on start writes initial.txt; on resume also writes mutated.txt.
     // This simulates the executor making additional changes after the pass observation.
     const command = join(root, "mutate-executor.cjs");
-    await writeFile(command, [
+    await writeFile(command, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "const isResume = process.env.PI_REVIEW_EXECUTOR_OPERATION === 'resume';",
@@ -559,7 +560,7 @@ test("lifecycle: pass then mutation causes re-review", async () => {
       "}",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'mutate-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: isResume ? 'Mutated after pass.' : 'Initial changes.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(command, 0o755);
 
     const config = buildPassingReviewerConfig(command);
@@ -598,13 +599,13 @@ test("lifecycle: a repeated identical contribution pauses as no_progress, never 
     // The executor writes the same file and reports the same summary on every
     // turn: the correction contributes nothing new for a reviewer to assess.
     const firstCommand = join(root, "correct-first.cjs");
-    await writeFile(firstCommand, [
+    await writeFile(firstCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "fs.writeFileSync(path.join(process.cwd(), 'initial.txt'), 'initial' + String.fromCharCode(10));",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'correct-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Initial changes.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(firstCommand, 0o755);
 
     const config = buildNeedsChangesReviewerConfig(firstCommand);
@@ -647,13 +648,13 @@ test("lifecycle: steering during review aborts reviewers and resumes the executo
     const artifactDir = join(capture.waveRoot, "artifacts", "task-review-steer");
     await mkdir(artifactDir, { recursive: true });
     const executor = join(root, "review-steer-executor.cjs");
-    await writeFile(executor, [
+    await writeFile(executor, afterExecutorPrompt([
       "const fs=require('node:fs');",
       "const turn=Number(process.env.PI_REVIEW_EXECUTOR_TURN||'1');",
       "fs.writeFileSync('steered.txt',turn===1?'true\\n':'false\\n');",
       "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID||'review-steer-session'}));",
       "console.log(JSON.stringify({type:'assistant',text:'turn '+turn+' complete'}));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     const baseConfig = buildConfig(executor);
     const config: ReviewGateConfig = {
 ...baseConfig,
@@ -719,13 +720,13 @@ test("lifecycle: turn-interrupt steering during review supersedes the review lik
     const artifactDir = join(capture.waveRoot, "artifacts", "task-review-steer-interrupt");
     await mkdir(artifactDir, { recursive: true });
     const executor = join(root, "review-steer-interrupt-executor.cjs");
-    await writeFile(executor, [
+    await writeFile(executor, afterExecutorPrompt([
       "const fs=require('node:fs');",
       "const turn=Number(process.env.PI_REVIEW_EXECUTOR_TURN||'1');",
       "fs.writeFileSync('steered.txt',turn===1?'true\\n':'false\\n');",
       "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID||'review-steer-interrupt-session'}));",
       "console.log(JSON.stringify({type:'assistant',text:'turn '+turn+' complete'}));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     const baseConfig = buildConfig(executor);
     const config: ReviewGateConfig = {
 ...baseConfig,
@@ -795,14 +796,14 @@ test("lifecycle: correction cap reached", async () => {
     // Every turn contributes a distinct file and a distinct report, so no
     // reviewed contribution repeats: only the numeric budget can stop it.
     const command = join(root, "numeric-cap-executor.cjs");
-    await writeFile(command, [
+    await writeFile(command, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "const turn = process.env.PI_REVIEW_EXECUTOR_TURN || '1';",
       "fs.writeFileSync(path.join(process.cwd(), `distinct-${turn}.txt`), `content-${turn}` + String.fromCharCode(10));",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'numeric-cap-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: `Distinct turn ${turn} report.` }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(command, 0o755);
 
     const config = buildNeedsChangesReviewerConfig(command);
@@ -893,7 +894,7 @@ test("lifecycle: mode-only candidate is reviewed", async () => {
     // index (`update-index --chmod=+x`, checked status); POSIX keeps the real
     // filesystem chmod, and both must yield the same real mode-only candidate.
     const command = join(root, "mode-executor.cjs");
-    await writeFile(command, [
+    await writeFile(command, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "const { spawnSync } = require('node:child_process');",
@@ -908,7 +909,7 @@ test("lifecycle: mode-only candidate is reviewed", async () => {
       "}",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'mode-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Made executable.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(command, 0o755);
 
     const config = buildPassingReviewerConfig(command);
@@ -1980,14 +1981,14 @@ test("lifecycle: an executor completion report resolves review without a tree ch
 
     const completionMarker = "EXECUTOR-COMPLETION-REPORT-7A91";
     const executor = join(root, "response-evidence-executor.cjs");
-    await writeFile(executor, [
+    await writeFile(executor, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "const resumed = process.env.PI_REVIEW_EXECUTOR_OPERATION === 'resume';",
       "fs.writeFileSync(path.join(process.cwd(), 'worker-output.txt'), 'worker done\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'response-evidence-session' }));",
       `console.log(JSON.stringify({ type: 'assistant', text: resumed ? ${JSON.stringify(completionMarker)} : 'Initial implementation complete.' }));`,
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(executor, 0o755);
 
     const reviewerScript = [
@@ -2201,14 +2202,14 @@ test("lifecycle: completed review cycles persist durable official records before
     // file on correction turns (PI_REVIEW_EXECUTOR_TURN), so the second cycle
     // reviews a new candidate instead of tripping no-progress detection.
     const firstCommand = join(root, "durable-first.cjs");
-    await writeFile(firstCommand, [
+    await writeFile(firstCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const turn = Number(process.env.PI_REVIEW_EXECUTOR_TURN || '1');",
       "if (turn === 1) fs.writeFileSync('initial.txt', 'initial\\n');",
       "else fs.writeFileSync('corrected.txt', 'corrected\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'durable-review-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Turn ' + turn + ' complete.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(firstCommand, 0o755);
 
     const config = buildNeedsChangesReviewerConfig(firstCommand);
@@ -2292,14 +2293,14 @@ test("lifecycle: a failed record publication leaves an explicit marker and never
     // detection. With maxCorrectionCycles = 2, a correction turn is still
     // active after cycle 2's failed publication.
     const firstCommand = join(root, "pubfail-first.cjs");
-    await writeFile(firstCommand, [
+    await writeFile(firstCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const turn = Number(process.env.PI_REVIEW_EXECUTOR_TURN || '1');",
       "if (turn === 1) fs.writeFileSync('initial.txt', 'initial\\n');",
       "else fs.writeFileSync('corrected-' + turn + '.txt', 'corrected\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'pubfail-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Turn ' + turn + ' complete.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(firstCommand, 0o755);
 
     const config = buildNeedsChangesReviewerConfig(firstCommand);
@@ -2398,14 +2399,14 @@ test("lifecycle: when both record and marker publication fail, currentness is ne
     // detection. With maxCorrectionCycles = 2, a correction turn is still
     // active after cycle 2's failed publications.
     const firstCommand = join(root, "pubfail2-first.cjs");
-    await writeFile(firstCommand, [
+    await writeFile(firstCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const turn = Number(process.env.PI_REVIEW_EXECUTOR_TURN || '1');",
       "if (turn === 1) fs.writeFileSync('initial.txt', 'initial\\n');",
       "else fs.writeFileSync('corrected-' + turn + '.txt', 'corrected\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'pubfail2-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Turn ' + turn + ' complete.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(firstCommand, 0o755);
 
     const config = buildNeedsChangesReviewerConfig(firstCommand);
@@ -2873,7 +2874,7 @@ test("lifecycle: workspace-validity defect blocks acceptance until the candidate
     // Synthetic executor: initial turn leaves a task-generated diagnostic file
     // in the candidate; the correction turn removes it.
     const executor = join(root, "validity-defect-executor.cjs");
-    await writeFile(executor, [
+    await writeFile(executor, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "const resumed = process.env.PI_REVIEW_EXECUTOR_OPERATION === 'resume';",
@@ -2882,7 +2883,7 @@ test("lifecycle: workspace-validity defect blocks acceptance until the candidate
       "else { fs.writeFileSync(path.join(process.cwd(), 'scratch-diagnostic.txt'), 'internal diagnostic noise\\n'); }",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'validity-defect-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: resumed ? 'Removed the unwanted diagnostic file.' : 'Implemented the change.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(executor, 0o755);
 
     // Deterministic reviewer: when the candidate patch contains the unwanted

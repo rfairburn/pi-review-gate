@@ -10,6 +10,7 @@ import { readGroup } from "../src/execution/background-group-store";
 import { normalizeConfig } from "../src/config";
 import { createState } from "../src/state";
 import { ConflictGateStore, type ConflictGate } from "../src/execution/conflict-gate-store";
+import type { OwnerLifecycle } from "../src/execution/owner-lifecycle";
 import { sourceMutationCoordinator } from "../src/execution/source-mutation-lease";
 import { readWaveCaptureRecord } from "../src/execution/wave-repository";
 import { setupInterruptedMergeTask, waitFor } from "./helpers/background-controller-fixtures";
@@ -758,8 +759,8 @@ test("a crossed merge whose parent checkpoint fails after materializing still in
 
 /** True only during a restore's own group saves (its initial detach has finished). */
 function restoringGroupSave(controller: BackgroundExecutionController): boolean {
-  const internals = controller as unknown as { detaching: number; activityRestores: number };
-  return internals.detaching === 0 && internals.activityRestores > 0;
+  const { lifecycle } = controller as unknown as { lifecycle: OwnerLifecycle };
+  return lifecycle.detachesInFlight() === 0 && lifecycle.inTransition();
 }
 
 test("a superseding restore from the same pre-merge snapshot still carries a gate an earlier restore drained, and blocks a real waiter (#682)", async () => {

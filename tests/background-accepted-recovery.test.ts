@@ -11,6 +11,7 @@ import { BackgroundExecutionController, type BackgroundExecutionGroup } from "..
 import { readGroup, serializeGroupSnapshot, writeGroupSnapshot } from "../src/execution/background-group-store";
 import { inspectOperation } from "../src/execution/operation-actions";
 import { createIncident, createReattachmentBundle, operationOwnershipStatus, readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
+import type { OwnerLifecycle } from "../src/execution/owner-lifecycle";
 import type { RecoveryCommands } from "../src/execution/recovery-commands";
 import { transitionTaskState } from "../src/execution/task-state";
 import { createTestSignedManifest } from "../src/execution/wave-landing";
@@ -301,7 +302,7 @@ test("recovery reserves continuation admission against overlapping continuations
   let release: (() => void) | undefined;
   const controller = f.controller as unknown as {
     recoverTaskAssociation: (group: BackgroundExecutionGroup, task: BackgroundExecutionGroup["tasks"][number], bundle?: ReattachmentBundle) => Promise<void>;
-    continuationAdmissions: Set<string>;
+    lifecycle: OwnerLifecycle;
     recovery: RecoveryCommands;
   };
   const recover = controller.recoverTaskAssociation.bind(f.controller);
@@ -330,7 +331,7 @@ test("recovery reserves continuation admission against overlapping continuations
     const verifying = pauseRecovery();
     const first = request("only-admitted-continuation");
     await verifying;
-    assert.ok(controller.continuationAdmissions.has(f.taskId));
+    assert.ok(controller.lifecycle.unsettledAdmissions().taskIds.includes(f.taskId));
     await assert.rejects(request("overlapping-implicit-continuation"), /continuation admission in progress/);
     await assert.rejects(request("overlapping-explicit-continuation", f.bundle), /continuation admission in progress/);
     await assert.rejects(force("overlapping-force"), /continuation admission in progress/);
@@ -341,9 +342,9 @@ test("recovery reserves continuation admission against overlapping continuations
     assert.equal(admitted.state, "queued");
     assert.equal(admitted.pendingContinuation?.instructionId, "only-admitted-continuation");
     assert.deepEqual(admitted.commands.map((command) => command.instructionId), ["only-admitted-continuation"]);
-    assert.equal(controller.continuationAdmissions.size, 0);
+    assert.equal(controller.lifecycle.unsettledAdmissions().taskIds.length, 0);
     await assert.rejects(request("after-admission"), /already active/);
-    assert.equal(controller.continuationAdmissions.size, 0, "rejected admissions release their reservation");
+    assert.equal(controller.lifecycle.unsettledAdmissions().taskIds.length, 0, "rejected admissions release their reservation");
 
     await f.controller.interrupt({ executionId: f.started.executionId, taskId: f.taskId,
       mode: "interrupt_as_failure", instructionId: "stop-admitted", actor: "user" });
@@ -354,7 +355,7 @@ test("recovery reserves continuation admission against overlapping continuations
     await forceVerifying;
     assert.ok(controller.recovery.isMerging(f.taskId));
     await assert.rejects(request("continue-during-force"), /force-merge in progress/);
-    assert.equal(controller.continuationAdmissions.size, 0);
+    assert.equal(controller.lifecycle.unsettledAdmissions().taskIds.length, 0);
     release!();
     await merging;
     const stopped = f.controller.inspect(f.started.executionId).tasks[0]!;

@@ -170,7 +170,7 @@ const installGate = (controller: BackgroundExecutionController, value: ConflictG
 const recoveryOf = (controller: BackgroundExecutionController) => (controller as unknown as { recovery: RecoveryCommands }).recovery;
 
 const MERGE_ATTEMPT = /Interrupt-with-merge is attempting/;
-const ownerCommits = (controller: BackgroundExecutionController) => (controller as unknown as { ownerCommits: Set<Promise<void>> }).ownerCommits;
+const ownerCommits = (controller: BackgroundExecutionController) => (controller as unknown as { lifecycle: { commits: Set<Promise<void>> } }).lifecycle.commits;
 
 async function durableCommand(root: string, taskId: string, instructionId: string) {
   return (await readGroup(root)).group.tasks.find((task) => task.taskId === taskId)?.commands.find((command) => command.instructionId === instructionId);
@@ -437,15 +437,15 @@ test("Interrupt: a guarded interrupt is refused during an owner transition; an u
   const scenario = await setupInterruptedMergeTask("guard-interrupt-transition", undefined, { interruptInSetup: false });
   const { controller, started, taskId } = scenario;
   try {
-    const internals = controller as unknown as { detaching: number };
-    internals.detaching += 1;
+    const { lifecycle } = controller as unknown as { lifecycle: { detaches: number } };
+    lifecycle.detaches += 1;
     try {
       await assert.rejects(
         controller.interrupt({ executionId: started.executionId, taskId, mode: "interrupt_as_failure", instructionId: "interrupt-transition", actor: "model" }, { effectGuard: { isCurrent: () => true } }),
         /Interrupt refused: the owning session is changing/,
       );
     } finally {
-      internals.detaching -= 1;
+      lifecycle.detaches -= 1;
     }
     assert.equal(controller.inspect(started.executionId, taskId).tasks[0]!.commands.some((command) => command.instructionId === "interrupt-transition"), false, "nothing recorded");
     // Pi: untracked, exactly as before.

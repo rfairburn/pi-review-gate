@@ -24,6 +24,7 @@ import {
   type BackgroundInspection,
   type BackgroundTaskRecord,
 } from "../src/execution/background-controller";
+import type { RecoveryCommands } from "../src/execution/recovery-commands";
 import { transitionTaskState } from "../src/execution/task-state";
 import {
   acquireOperationOwner,
@@ -915,7 +916,7 @@ test("detach recaptures a force-merge admitted while save tails drain", async ()
       save(group: BackgroundExecutionGroup): Promise<unknown>;
       journal: { tails: Map<string, Promise<void>> };
       recoverTaskAssociation(...args: unknown[]): Promise<unknown>;
-      pendingForceMerges: Map<string, unknown>;
+      recovery: RecoveryCommands;
     };
     const group = internals.groups.get(started.executionId)!;
     const task = group.tasks[0]!;
@@ -962,7 +963,7 @@ test("detach recaptures a force-merge admitted while save tails drain", async ()
       actor: "user",
     });
     await recoveryEntered;
-    assert.equal(internals.pendingForceMerges.has(task.taskId), true);
+    assert.equal(internals.recovery.isMerging(task.taskId), true);
     assert.equal(activeActivitySnapshot().activeTasks, 1, "the in-flight merge owns a positive intent token");
 
     releaseSaveTail();
@@ -1190,12 +1191,26 @@ test("lost runtime and force-merge owners remain unknown instead of being suppre
       const started = await old.start([{ title: lostOwner, instructions: "work", acceptanceCriteria: ["done"] }]);
       const internals = old as unknown as {
         groups: Map<string, BackgroundExecutionGroup>;
-        pendingForceMerges: Map<string, unknown>;
+        recoverTaskAssociation(...args: unknown[]): Promise<unknown>;
       };
       const group = internals.groups.get(started.executionId)!;
       const task: BackgroundTaskRecord = group.tasks[0]!;
+      let releaseMerge = (): void => undefined;
+      let merge: Promise<unknown> = Promise.resolve();
       if (lostOwner === "runtime") simulateRun(old, task.taskId);
-      else internals.pendingForceMerges.set(task.taskId, {});
+      else {
+        // A stopped task whose admitted force-merge never settles before the detach.
+        task.waveRoot = group.root;
+        transitionTaskState(task, "failed");
+        const held = new Promise<void>((resolve) => { releaseMerge = resolve; });
+        internals.recoverTaskAssociation = async () => {
+          await held;
+          throw new Error("synthetic lost force-merge released");
+        };
+        merge = assert.rejects(old.forceMerge({
+          executionId: group.executionId, taskId: task.taskId, mergeAnyhow: true, instructionId: "lost-force-merge", actor: "user",
+        }), /synthetic lost force-merge released/);
+      }
       await old.detach();
       assert.equal(ownedActivitySnapshot().backgroundTasks, null);
 
@@ -1207,6 +1222,8 @@ test("lost runtime and force-merge owners remain unknown instead of being suppre
       assert.equal(activeActivitySnapshot().activeTasks, null,
         `${lostOwner} liveness is not inferred stopped`);
       await replacement.detach();
+      releaseMerge();
+      await merge;
     } finally {
       ownedActivityTest.resetOwnedActivityForTests();
       await rm(root, { recursive: true, force: true });

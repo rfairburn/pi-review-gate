@@ -34,6 +34,25 @@ export function cloneConflictGate(gate: ConflictGate): ConflictGate {
   return { ...gate, paths: [...gate.paths] };
 }
 
+/**
+ * The mandatory priority instruction for conflict gates: one block per gate
+ * naming its execution/task identity and conflicted paths, or undefined when
+ * there is none.
+ */
+export function conflictGatePrompt(gates: readonly ConflictGate[]): string | undefined {
+  if (gates.length === 0) return undefined;
+  return [
+    "CRITICAL REVIEW-GATE WORKSPACE CONFLICT:",
+    ...gates.flatMap((target) => [
+      `Execution ${target.executionId}, task ${target.taskId} materialized merge conflicts in the source workspace ${target.sourceRoot}.`,
+      `Conflicted paths: ${target.paths.join(", ")}.`,
+      `Gate detail: ${target.reason}`,
+    ]),
+    "Automatic task landings into these targets are blocked. Resolve these files now, verify each workspace, then call SubtasksMarkClean.",
+    "Do not claim any of these workspaces is clean or continue unrelated source mutations while a gate remains active.",
+  ].join("\n");
+}
+
 /** One outstanding gate plus the handle that releases its source-mutation block. */
 export interface ConflictGateEntry {
   key: string;
@@ -46,18 +65,25 @@ export interface ConflictGateEntry {
  * outstanding conflict gates. The store owns only gate bookkeeping: it holds
  * one gate per resolved source root, blocks and releases that root in the
  * source-mutation coordinator, and validates whether unresolved conflict
- * markers or preserved sidecars still block clearance. Lifecycle decisions —
- * task transitions, persistence, notifications, aggregates, and the
- * force-merge transaction — remain with the controller, which sequences this
- * store's operations.
+ * markers or preserved sidecars still block clearance. Lifecycle decisions
+ * remain with its callers: the controller, and ./recovery-commands for the
+ * force-merge and mark-clean transactions.
  *
  * Each install adds this store's own holder in the process-wide coordinator,
  * so releasing (markClean, same-root replacement, or detach via clear()) frees
  * only this store's block; another store's gate on the same or an overlapping
  * root keeps that root blocked.
+ *
+ * A held gate (#781) is a distinct same-root gate that one-gate-per-root could
+ * not install. It answers {@linkcode forTask} and {@linkcode forExecution}, so
+ * its task and group stay protected, and {@linkcode heldForRoot}, so its root is
+ * not cleared. It is not outstanding here: it blocks nothing in the coordinator
+ * and no listing, count, or prompt includes it.
  */
 export class ConflictGateStore {
   private readonly gates = new Map<string, { gate: ConflictGate; release: () => void }>();
+  /** Gate identity -> held gate. Kept across clear(): its owner drops it explicitly. */
+  private readonly held = new Map<string, ConflictGate>();
 
   /** Number of outstanding gates (one per gated source root). */
   get size(): number {
@@ -105,20 +131,35 @@ export class ConflictGateStore {
     return this.entries().filter((entry) => pathsOverlap(entry.key, key)).map((entry) => entry.gate);
   }
 
-  /** The outstanding gate for one execution group, if any (at most one per group). */
+  /** The outstanding gate for one execution group (at most one per group), else one held for it. */
   forExecution(executionId: string): ConflictGate | undefined {
-    for (const { gate } of this.gates.values()) {
-      if (gate.executionId === executionId) return gate;
-    }
-    return undefined;
+    return this.find((gate) => gate.executionId === executionId);
   }
 
-  /** The outstanding gate for one exact task, if any. */
+  /** The outstanding gate for one exact task, else one held for it. */
   forTask(executionId: string, taskId: string): ConflictGate | undefined {
-    for (const { gate } of this.gates.values()) {
-      if (gate.executionId === executionId && gate.taskId === taskId) return gate;
-    }
-    return undefined;
+    return this.find((gate) => gate.executionId === executionId && gate.taskId === taskId);
+  }
+
+  private find(matches: (gate: ConflictGate) => boolean): ConflictGate | undefined {
+    return this.list().find(matches) ?? [...this.held.values()].find(matches);
+  }
+
+  /** #781: replace every held gate with this owner's own, keyed by gate identity. Nothing is merged. */
+  replaceHeld(gates: ReadonlyMap<string, ConflictGate>): void {
+    this.held.clear();
+    for (const [identity, gate] of gates) this.held.set(identity, gate);
+  }
+
+  /** #781: held gates never outlive their owner. */
+  clearHeld(): void {
+    this.held.clear();
+  }
+
+  /** #781: a held gate on exactly this source root, if any. */
+  heldForRoot(sourceRoot: string): ConflictGate | undefined {
+    const key = resolve(sourceRoot);
+    return [...this.held.values()].find((gate) => resolve(gate.sourceRoot) === key);
   }
 
   /** Every outstanding gate (snapshot of the gates only, no release handles). */
@@ -167,9 +208,10 @@ export class ConflictGateStore {
   }
 
   /**
-   * Release every block this store holds and drop all its gates. Detach uses
-   * this; the persisted snapshot re-blocks each gate on restore. Another
-   * store's holders are never released.
+   * Release every block this store holds and drop all its installed gates.
+   * Detach uses this; the persisted snapshot re-blocks each gate on restore.
+   * Held gates stay: a restore fills them for the next owner just before this
+   * runs. Another store's holders are never released.
    */
   clear(): void {
     for (const { release } of this.gates.values()) release();

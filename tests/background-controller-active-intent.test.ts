@@ -22,7 +22,6 @@ import {
   BackgroundExecutionController,
   taskHasActiveIntent,
   type BackgroundExecutionGroup,
-  type BackgroundTaskRecord,
 } from "../src/execution/background-controller";
 import { transitionTaskState } from "../src/execution/task-state";
 import { createState } from "../src/state";
@@ -90,8 +89,7 @@ test("Start, stop/failure, Continue, and force-merge move activity intent indepe
     await controller.restore({ waveRoots: [], bundles: [], groupRoots: [] });
     const internals = controller as unknown as {
       groups: Map<string, BackgroundExecutionGroup>;
-      pendingForceMerges: Map<string, unknown>;
-      syncActiveIntent: (task: BackgroundTaskRecord) => void;
+      recoverTaskAssociation: () => Promise<void>;
       save: (group: BackgroundExecutionGroup) => Promise<unknown>;
     };
     assert.equal(activeActivitySnapshot().activeTasks, 0, "a clean restore establishes zero activity");
@@ -189,11 +187,19 @@ test("Start, stop/failure, Continue, and force-merge move activity intent indepe
 
     // An actual force-merge operation is activity while it executes, even though
     // the task's terminal state has not changed.
-    internals.pendingForceMerges.set(task.taskId, { abort: new AbortController(), done: Promise.resolve(), acquired: false });
-    internals.syncActiveIntent(task);
+    let failRecovery!: (error: Error) => void;
+    const recovery = new Promise<void>((_resolve, reject) => { failRecovery = reject; });
+    internals.recoverTaskAssociation = () => recovery;
+    const merging = controller.forceMerge({
+      executionId: group.executionId,
+      taskId: task.taskId,
+      mergeAnyhow: true,
+      instructionId: "intent-force-merge",
+      actor: "user",
+    });
     assert.equal(activeActivitySnapshot().activeTasks, 1, "an executing force-merge counts");
-    internals.pendingForceMerges.delete(task.taskId);
-    internals.syncActiveIntent(task);
+    failRecovery(new Error("synthetic force-merge settlement"));
+    await assert.rejects(merging, /synthetic force-merge settlement/);
     assert.equal(activeActivitySnapshot().activeTasks, 0, "the settled force-merge releases activity");
 
     await controller.detach();

@@ -4536,6 +4536,50 @@ test("a transcript written just after a read missed it is read without another c
   }
 });
 
+test("#1685 a creation callback before a held initial ENOENT still reads the first completion", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ createEmpty: true, watchFile: manualWatch(received) });
+  let opens = observeOpens();
+  let missed: ObservedOpen | undefined;
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "p" });
+    h.hook("PostToolUse", {
+      tool_name: "Bash", tool_use_id: "b", prompt_id: "p",
+      background_started: { id: SHELL_1, kind: "shell" },
+    });
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+
+    // Hold the failed open until the creation watch has seen the new file.
+    opens = observeOpens([h.transcript]);
+    readNow(received);
+    missed = opens.of(h.transcript)[0]!;
+    await missed.closing;
+    await assert.rejects(fs.stat(h.transcript), { code: "ENOENT" });
+    await fs.writeFile(h.transcript,
+      queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "b") }));
+
+    // The latest watch is the creation watch. Let it establish the floor and
+    // queue its read before releasing the superseded initial missing result.
+    readNow(received);
+    missed.release();
+    await drainObservedReads(() => opens.of(h.transcript));
+
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 },
+      "the follow-up read settles the first completion without another hook");
+    assert.ok(opens.of(h.transcript).length > 1, "the stale miss did not strand the follow-up read");
+    assert.deepEqual(h.gaps, []);
+    assert.deepEqual(h.withdrawals, []);
+  } finally {
+    missed?.release();
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
 test("an agent start with no usable id still reads a transcript that just appeared", async () => {
   const received: NativeClaudeWatchHandlers[] = [];
   const h = await createHarness({ createEmpty: true, watchFile: manualWatch(received) });

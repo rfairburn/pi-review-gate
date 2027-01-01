@@ -4115,6 +4115,10 @@ export class NativeClaudeAcquisitionController {
     const armedFor = this.#armed;
     let compactionFor = this.#activeCompaction();
     const boundIdentity = this.#identity;
+    // Only an ordinary read waiting for first creation can have its miss superseded.
+    const awaitingCreation = armedFor === null && compactionFor === null
+      && this.#awaitedTranscriptPath === path && boundIdentity === null
+      && this.#cursor === null && !this.#transcriptSeen();
     const sizeFloorFor = this.#compactionSizeFloor();
     // Even though a compact scan starts at the earlier cursor, Stop attests
     // that the unread suffix existed. Losing it is a gap, not an empty read.
@@ -4289,7 +4293,16 @@ export class NativeClaudeAcquisitionController {
         else observedSize = bound.stats.size;
       }
       if (gap !== null) {
-        this.#monitoringFailure(gap, armedFor !== null);
+        if (gap === "unavailable" && awaitingCreation && this.#transcriptPath === path
+          && this.#cursor === 0 && this.#identity !== null) {
+          // This ENOENT describes the absent state the read started in, not the
+          // file whose floor was established while it was in flight. Keep that
+          // floor and drain a read of the current file; a later disappearance is
+          // still judged by the follow-up read.
+          this.#readAgain = true;
+        } else {
+          this.#monitoringFailure(gap, armedFor !== null);
+        }
       } else if (scan !== null && scannedTo !== null && readIdentity !== null) {
         this.#noteCompactionSize(readIdentity, observedSize);
         // A question can open or close while this window is being read, so the same

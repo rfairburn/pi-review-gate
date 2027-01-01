@@ -662,7 +662,7 @@
     },
     "tests/entrypoint-checkpoint-transition.test.ts": {
       "triage": "a",
-      "reason": "The two manual-review cases that defer a proven Git-loss adoption while tracked background work runs, and adopt on retry, launch their tracked writer as one detached, shell-free host-Node child (process.execPath; a native Windows host has no sleep binary) and hand the ShellStart event the pid that launch actually reported, so Windows answers through the documented legacy readiness route — the actual child pid rather than a detached POSIX process group. The deferral is a live-child decision and the retry depends on that same child's exit and handle release being observed through its own handle, so only a real Windows runner proves them. The canonical-path candidate case now runs natively too: its fixture plants the workspace's alias ancestor with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so a Git-loss candidate named by its canonical path stays in-workspace through a genuine aliased ancestor. Only those three cases are scheduled; the rest of the file stays in the Linux full suite. Retention is wrapper-scoped and is not claimed for this lane: when the suite runs through scripts/test-scratch.cjs an unresolved cleanup refusal makes that wrapper retain its invocation root and any artifacts still present, while the direct Windows step runs node --test with no PI_TEST_SCRATCH_ROOT, so the fixture's refusal hook is inert there and the fixture's teardown still attempts to remove its own case root. Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32.",
+      "reason": "The two manual-review cases that defer a proven Git-loss adoption while tracked background work runs, and adopt on retry, launch their tracked writer as one detached, shell-free host-Node child (process.execPath; a native Windows host has no sleep binary) and hand the ShellStart event the pid that launch actually reported, so Windows answers through the documented legacy readiness route — the actual child pid rather than a detached POSIX process group. The deferral is a live-child decision and the retry depends on that same child's exit and handle release being observed through its own handle, so only a real Windows runner proves them. The canonical-path candidate case now runs natively too: its fixture plants the workspace's alias ancestor with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so a Git-loss candidate named by its canonical path stays in-workspace through a genuine aliased ancestor. The automatic settlement case verifies that review activity stays owned across a manual review on Windows. Only these four cases are scheduled; the rest of the file stays in the Linux full suite. Retention is wrapper-scoped and is not claimed for this lane: when the suite runs through scripts/test-scratch.cjs an unresolved cleanup refusal makes that wrapper retain its invocation root and any artifacts still present, while the direct Windows step runs node --test with no PI_TEST_SCRATCH_ROOT, so the fixture's refusal hook is inert there and the fixture's teardown still attempts to remove its own case root. Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32.",
       "via": "tests/helpers/scratch-fixture-base.ts",
       "invocations": [
         {
@@ -670,14 +670,16 @@
           "filter": [
             "^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback Off$",
             "^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On$",
-            "^a Git-loss candidate named by its canonical path stays in-workspace through a symlinked ancestor$"
+            "^a Git-loss candidate named by its canonical path stays in-workspace through a symlinked ancestor$",
+            "^a /review-now that an automatic settlement waited for leaves that review\\x27s activity in progress$"
           ]
         }
       ],
       "nativeCases": [
         "a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback Off",
         "a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On",
-        "a Git-loss candidate named by its canonical path stays in-workspace through a symlinked ancestor"
+        "a Git-loss candidate named by its canonical path stays in-workspace through a symlinked ancestor",
+        "a /review-now that an automatic settlement waited for leaves that review's activity in progress"
       ]
     },
     "tests/entrypoint-native-tools.test.ts": {

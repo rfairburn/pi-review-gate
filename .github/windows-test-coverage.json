@@ -3966,6 +3966,13 @@
         }
       ]
     },
+    "tests/domain-activity.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Reporter activity authority.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/ownership-reporter.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Reporter request admission and settlement.",

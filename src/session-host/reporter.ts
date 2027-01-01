@@ -44,15 +44,22 @@
 
 import net from "node:net";
 import { NativePersistenceTracker, parseNativePersistenceReceipt, readNativePersistence, type NativePersistenceReceipt } from "./native-persistence";
-import { extractContext, extractToolName, registerHook, type HookHandler } from "../pi";
+import { extractContext, registerHook, type HookHandler } from "../pi";
+import { activateOwnedActivity } from "./owned-activity";
 import {
-  activateOwnedActivity,
-  activeActivitySnapshot,
-  ownedActivitySnapshot,
-  refreshOwnedActivityIntent,
-  reconcileRetiredExecutionActivity,
-  subscribeOwnedActivity,
-} from "./owned-activity";
+  ReporterActivity,
+  beginSessionHostRestore,
+  completeSessionHostRestore,
+  SESSION_HOST_RESTORE_STATE_KEY,
+  type SessionHostRestoreCompletion,
+} from "./reporter-activity";
+
+export {
+  beginSessionHostRestore,
+  completeSessionHostRestore,
+  SESSION_HOST_RESTORE_STATE_KEY,
+};
+export type { SessionHostRestoreCompletion };
 import {
   publishSessionHostSpawnCapability,
   revokeSessionHostSpawnCapability,
@@ -79,12 +86,10 @@ import {
   isValidNativeSessionId,
   isValidNativeSessionFile,
   isValidRenameName,
-  hasCompleteSessionIdle,
   parseBootstrap,
   SESSION_MESSAGING_CAPABILITY,
   type SessionHostPeerDeliverRequest,
   type SessionHostPeerDeliverResult,
-  sanitizeActivityLine,
   type SessionHostBootstrap,
   type SessionHostActivityRequest,
   type SessionHostActivityResult,
@@ -99,7 +104,7 @@ import {
   type SessionSpawnInput,
 } from "./protocol";
 import { isRecord } from "../record-guard";
-import { deliverSessionPeerMessageToPi, readPiModelId } from "./session-peer-pi";
+import { deliverSessionPeerMessageToPi } from "./session-peer-pi";
 
 declare const module: {
   exports: unknown;
@@ -115,96 +120,6 @@ const PENDING_QUESTIONS_WIDGET_KEY = "review-gate-pending-questions";
  * instead of attaching to anything else.
  */
 export const SESSION_HOST_STICKY_STATE_KEY = Symbol.for("pi-review-gate.session-host.state.v1");
-
-/**
- * Process-local coordination between the authenticated reporter and the review
- * gate's own session_start restore. The reporter is loaded first, so its hook
- * resolves before the gate starts restoring. The reporter therefore defers its
- * FIRST loaded/Ready status until the gate reports that this exact session's
- * restore boundary settled. A fresh runtime never replays a prior busy/unknown
- * history; a restored conversation with no current admitted/resumed work then
- * reaches its first Ready state as actual idle/zero. Genuine source
- * unreadability still publishes unknown, never a fabricated zero.
- */
-export const SESSION_HOST_RESTORE_STATE_KEY = Symbol.for(
-  "pi-review-gate.session-host.restore-coordination.v1",
-);
-
-interface RestoreCoordinationState {
-  epoch: number;
-  phase: "idle" | "in-progress" | "complete";
-  sessionId: string | undefined;
-  token: object | undefined;
-  listeners: Set<() => void>;
-}
-
-export interface SessionHostRestoreCompletion {
-  readonly epoch: number;
-  readonly token: object;
-}
-
-function restoreCoordinationState(create: boolean): RestoreCoordinationState | undefined {
-  try {
-    const storage = globalThis as Record<PropertyKey, unknown>;
-    const existing = storage[SESSION_HOST_RESTORE_STATE_KEY];
-    if (existing !== undefined) {
-      if (typeof existing !== "object" || existing === null) return undefined;
-      const candidate = existing as Partial<RestoreCoordinationState>;
-      if (typeof candidate.epoch !== "number" || !Number.isSafeInteger(candidate.epoch)
-        || (candidate.phase !== "idle" && candidate.phase !== "in-progress" && candidate.phase !== "complete")
-        || !(candidate.listeners instanceof Set)) return undefined;
-      return candidate as RestoreCoordinationState;
-    }
-    if (!create) return undefined;
-    const state: RestoreCoordinationState = {
-      epoch: 0,
-      phase: "idle",
-      sessionId: undefined,
-      token: undefined,
-      listeners: new Set(),
-    };
-    storage[SESSION_HOST_RESTORE_STATE_KEY] = state;
-    return state;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Begin one gate restore for an exact native session, superseding any stale in-flight marker. */
-export function beginSessionHostRestore(sessionId?: string): SessionHostRestoreCompletion {
-  const state = restoreCoordinationState(true);
-  if (!state) return { epoch: 0, token: Object.freeze({}) };
-  state.epoch += 1;
-  state.phase = "in-progress";
-  state.sessionId = sessionId;
-  const token = Object.freeze({ restoreEpoch: state.epoch });
-  state.token = token;
-  return { epoch: state.epoch, token };
-}
-
-/** Mark exactly that restore complete; a superseded token is ignored. */
-export function completeSessionHostRestore(completion: SessionHostRestoreCompletion): void {
-  const state = restoreCoordinationState(false);
-  if (!state || state.phase !== "in-progress" || state.token !== completion.token) return;
-  state.phase = "complete";
-  state.token = undefined;
-  for (const listener of [...state.listeners]) {
-    try {
-      listener();
-    } catch {
-      // A reader failure must never change the gate's native startup path.
-    }
-  }
-}
-
-function subscribeSessionHostRestore(listener: () => void): () => void {
-  const state = restoreCoordinationState(true);
-  if (!state) return () => undefined;
-  state.listeners.add(listener);
-  return () => {
-    state.listeners.delete(listener);
-  };
-}
 
 const EXIT_HANDLER_FLAG = Symbol.for("pi-review-gate.session-host.exit-handler");
 const SPAWN_PAYLOAD_OWNERSHIP_KEY = Symbol.for("pi-review-gate.session-host.spawn-payload-ownership.v1");
@@ -270,8 +185,6 @@ function applicationEventOutbox(instanceId: string): ApplicationEventOutbox {
 const DEFAULT_RECONNECT_DELAY_MS = 1_000;
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 3;
 const CONNECT_TIMEOUT_MS = 3_000;
-/** Single bounded fallback if a gate restore never reaches its completion boundary. */
-const STARTUP_RESTORE_DEADLINE_MS = 15_000;
 /** Encoded rename/shutdown replies waiting outside Node's bounded writable buffer. */
 const MAX_QUEUED_RENAME_ACKS = 4;
 const MAX_CONCURRENT_SHUTDOWN_REQUESTS = 1;
@@ -507,11 +420,6 @@ function contextModeIsTui(ctx: unknown): boolean {
   }
 }
 
-/** Native nested tool calls carry a parent marker on the event args. */
-function hasNativeParentMarker(args: unknown[]): boolean {
-  return args.some((arg) => isRecord(arg) && typeof arg.parentToolCallId === "string" && arg.parentToolCallId.length > 0);
-}
-
 /**
  * Consume the one-shot bootstrap env and prime this process's sticky state.
  * Used by BOTH the Node preload (src/session-host/bootstrap-preload.ts,
@@ -658,18 +566,6 @@ function createReporter(
   let active = false;
   /** Process-wide monotonic guard: stale async callbacks never act. */
   let sessionGeneration = 0;
-  let busy: boolean | null = null;
-  let pendingInput: boolean | null = null;
-  let inputSurface = false;
-  // Process-local owned-work counts. Unknown (null) until the registry is
-  // active and complete; a cleared tracker is never published as zero.
-  let backgroundTasks: number | null = null;
-  let backgroundShells: number | null = null;
-  // Independent activity-intent counts: admitted/running work, released when
-  // work is observed stopped even if it still owns unsettled cleanup.
-  let activeTasks: number | null = null;
-  let activeShells: number | null = null;
-  let activity: string[] = [];
   let sessionEpoch = sticky.sessionEpoch;
   let nativeSessionId = sticky.nativeSessionId;
   const nativePersistenceTracker = new NativePersistenceTracker(sticky.nativePersistence);
@@ -680,29 +576,15 @@ function createReporter(
   let shutdownRequested = sticky.shutdownRequested === true;
   let shutdownInProgress = false;
   let currentContext: unknown;
-  let lastSnapshot: SessionHostStatus | undefined;
-  /**
-   * True from installSession until the first authoritative loaded status is
-   * ready: the owning-source refresh has settled AND this exact session's gate
-   * restore boundary completed (or the single fallback deadline fired). No
-   * status frame is pushed before then, so a fresh runtime cannot show a stale
-   * Ready/unknown snapshot from before restoration.
-   */
-  let startupStatusPending = false;
-  /** True while the final post-restore authoritative read is in flight. */
-  let startupFinishing = false;
-  let startupWaiters: Array<() => void> = [];
-  let startupDeadline: NodeJS.Timeout | undefined;
-  let unsubscribeRestore: (() => void) | undefined;
-  let startupRestoreBaseline = 0;
-  let startupRestoreSessionId: string | undefined;
+  /** Transport-owned cursor for backpressure and sender proof; not activity state. */
+  let statusCursor: SessionHostStatus | undefined;
 
   let socket: net.Socket | undefined;
   let connecting = false;
   /** False until this reporter incarnation's first successful connection. */
   let connectedOnce = false;
   let drainPending = false;
-  /** True when lastSnapshot is already queued in the socket buffer. */
+  /** True when statusCursor is already queued in the socket buffer. */
   let snapshotQueued = false;
   let reconnectAttempts = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -775,8 +657,7 @@ function createReporter(
         if (!observing || generation !== observerGeneration || !active
           || args[0] !== PENDING_QUESTIONS_WIDGET_KEY) return;
         try {
-          pendingInput = value;
-          emit();
+          activity.observePendingInput(value);
         } catch {
           // Observation must never change the native call.
         }
@@ -850,14 +731,14 @@ function createReporter(
       // verifiable. Disable/reset without overwriting the foreign property
       // (restoreObserver never writes when ownership is not ours).
       restoreObserver();
-      pendingInput = null;
+      activity.invalidatePendingInput();
       return false;
     }
     restoreObserver(); // Release any prior object, only when still ours.
     // The observing surface changed: a new UI has not published the known key
     // yet, so confirmed presence from another surface is no longer verifiable.
     // Unknown until observed (or forever, if installation fails below).
-    pendingInput = null;
+    activity.invalidatePendingInput();
     const original = candidate as (...args: unknown[]) => unknown;
     observerGeneration += 1;
     const wrapper = makeObserverWrapper(original, observerGeneration);
@@ -898,18 +779,9 @@ function createReporter(
    * (the wrapper was replaced, or the sink resolves to another surface) the
    * cached clear is invalidated and unknown is published.
    */
-  const peerQuestionStateUnknown = (): boolean => {
-    if (pendingInput !== false) return true;
-    try {
-      if (wrappedUi && currentWrapper && isRecord(questionPanelContext)
-        && questionPanelContext.ui === wrappedUi && wrappedUi.setWidget === currentWrapper) return false;
-    } catch {
-      // The live sink can no longer be verified.
-    }
-    pendingInput = null;
-    emit();
-    return true;
-  };
+  const peerQuestionStateUnknown = (): boolean => activity.questionStateUnknown(() =>
+    wrappedUi !== undefined && currentWrapper !== undefined && isRecord(questionPanelContext)
+      && questionPanelContext.ui === wrappedUi && wrappedUi.setWidget === currentWrapper);
 
   // ------------------------------------------------------------------
   // Socket transport (bounded status snapshots plus bounded control replies)
@@ -1020,10 +892,10 @@ function createReporter(
    */
   const provenSenderTuple = (): PeerSender | undefined => {
     // A shutdown still being decided already refuses to speak for this conversation.
-    if (shutdownInProgress || startupStatusPending || drainPending || !contextModeIsTui(currentContext)) return undefined;
+    if (shutdownInProgress || activity.startupPending() || drainPending || !contextModeIsTui(currentContext)) return undefined;
     refreshNativeSession(currentContext);
-    if (!nativeSession || !lastSnapshot || !snapshotQueued) return undefined;
-    const observed = lastSnapshot.nativeSession;
+    if (!nativeSession || !statusCursor || !snapshotQueued) return undefined;
+    const observed = statusCursor.nativeSession;
     if (!observed || observed.sessionId !== nativeSession.sessionId || observed.epoch !== nativeSession.epoch) {
       return undefined;
     }
@@ -1041,6 +913,39 @@ function createReporter(
   const hostsCalls = new ReporterHostsCalls(bootstrap, outbound, () => options.hostsTimeoutMs);
   const peerCalls = new ReporterPeerCalls(bootstrap, { ...outbound, provenSender: provenSenderTuple }, () => options.peerTimeoutMs);
   const messagingEnabled = peerCalls.granted;
+
+  // Activity/state authority lives in ReporterActivity. These two callbacks are
+  // the only transport events it receives: ordinary status publication and a
+  // correlated census commit. The cursor is transport backpressure/sender-proof
+  // state, not a duplicate activity projection.
+  const activity = new ReporterActivity({
+    instanceId: bootstrap.instanceId,
+    generation: bootstrap.generation,
+    sessionGeneration: () => sessionGeneration,
+    messagingEnabled,
+    isActive: () => active,
+    isShutdownRequested: () => shutdownRequested,
+    context: () => currentContext,
+    nativeStatus: () => ({ session: nativeSession, explicitName: explicitSessionName }),
+    nextSequence,
+    publishStatus: (snapshot) => {
+      statusCursor = snapshot;
+      snapshotQueued = false;
+      writeStickyState({ bootstrap, sequence, sessionEpoch, nativeSessionId, nativePersistence: nativePersistenceTracker.snapshot(), shutdownRequested, teardown });
+      // While backpressured nothing more is queued: the latest snapshot is
+      // retained in statusCursor and flushes once on drain.
+      if (socket && !connecting && !drainPending) {
+        snapshotQueued = tryWriteMessage(snapshot);
+      }
+    },
+    commitCorrelated: (snapshot) => {
+      statusCursor = snapshot;
+      // The correlated result carries this exact snapshot. Mark it queued so a
+      // later drain cannot resend it as an ordinary status.
+      snapshotQueued = true;
+      writeStickyState({ bootstrap, sequence, sessionEpoch, nativeSessionId, nativePersistence: nativePersistenceTracker.snapshot(), shutdownRequested, teardown });
+    },
+  });
 
   /** Calls written on a lost connection can never be answered; each operation settles its own. */
   const settleCallsOn = (lost: net.Socket, generation?: number): void => {
@@ -1114,7 +1019,7 @@ function createReporter(
     const result = deliverSessionPeerMessageToPi(pi, request.envelope, {
       owns,
       shuttingDown: () => shutdownRequested || shutdownInProgress,
-      humanInputPending: () => inputSurface || pendingInput === true,
+      humanInputPending: () => activity.humanInputPending(),
       // Unknown, or no longer verifiably observed, question-panel state is never clear.
       humanInputUnknown: peerQuestionStateUnknown,
       provesConversation: () => {
@@ -1240,12 +1145,12 @@ function createReporter(
           : [ACTIVITY_CENSUS_CAPABILITY],
       };
       if (!tryWriteMessage(hello)) return;
-      if (firstConnection && lastSnapshot && !drainPending) {
+      if (firstConnection && statusCursor && !drainPending) {
         // The first connection may be established after the authoritative
         // first status was built while still connecting; deliver that exact
         // snapshot once. A reconnect never replays it (the registration
         // retains its sequence and would reject an unchanged duplicate).
-        snapshotQueued = tryWriteMessage(lastSnapshot);
+        snapshotQueued = tryWriteMessage(statusCursor);
       }
       // A safe reconnect never replays the pre-disconnect snapshot: the host's
       // registration already retains its last sequence, and an unchanged replay
@@ -1253,22 +1158,16 @@ function createReporter(
       // authoritative owning-source refresh and publish a genuinely fresh
       // snapshot (or let the host's own reconnect request do so). The pass is a
       // no-op while every source is already complete and known.
-      if (startupStatusPending || firstConnection) return; // Startup/initial delivery owns the first status.
+      if (activity.startupPending() || firstConnection) return; // Startup/initial delivery owns the first status.
       void (async () => {
-        try {
-          await refreshOwnedActivityIntent();
-        } catch {
-          // A failed read stays truthful unknown; emit whatever is observable.
-        }
+        await activity.refreshRegistry();
         if (!active || shutdownRequested || generation !== sessionGeneration
-          || candidate !== socket || startupStatusPending) return;
-        syncOwnedActivity();
-        applyReadiness(probeReadiness(currentContext));
+          || candidate !== socket || activity.startupPending()) return;
         // Force one freshly sequenced frame even when the rebuilt values match
         // the pre-disconnect cache: the host registration must observe a newer
         // sequence than it already retained, and the frame is still built from
         // the actual post-refresh readiness/owning-source state.
-        emit(true);
+        activity.refreshFromSources(true);
       })();
     });
     candidate.on("drain", () => {
@@ -1277,8 +1176,8 @@ function createReporter(
       if (renameAckQueue.length > 0 && !flushQueuedRenameAcks(candidate, generation)) return;
       // Status backpressure retains only the latest snapshot; flush it once,
       // and never retransmit a snapshot already queued in the buffer.
-      if (!lastSnapshot || snapshotQueued) return;
-      snapshotQueued = tryWriteMessage(lastSnapshot);
+      if (!statusCursor || snapshotQueued) return;
+      snapshotQueued = tryWriteMessage(statusCursor);
     });
     candidate.on("data", (chunk: Buffer) => {
       processInbound(candidate, generation, chunk);
@@ -1299,209 +1198,6 @@ function createReporter(
     });
   };
 
-  // ------------------------------------------------------------------
-  // State and emission
-  // ------------------------------------------------------------------
-
-  const clearStartupCoordination = (): void => {
-    if (startupDeadline) {
-      clearTimeout(startupDeadline);
-      startupDeadline = undefined;
-    }
-    try {
-      unsubscribeRestore?.();
-    } catch {
-      // Listener detach is best effort; the coordination state is process-local.
-    }
-    unsubscribeRestore = undefined;
-    startupStatusPending = false;
-    startupFinishing = false;
-    const waiters = startupWaiters.splice(0);
-    for (const resolve of waiters) {
-      try {
-        resolve();
-      } catch {
-        // A request waiter's Promise machinery is outside the reporter contract.
-      }
-    }
-  };
-
-  /** Resolve after the first authoritative loaded status has been emitted. */
-  const waitForStartupAuthoritative = (): Promise<void> => {
-    if (!startupStatusPending) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      startupWaiters.push(resolve);
-    });
-  };
-
-  /**
-   * Emit the FIRST authoritative loaded status. Readiness is probed from the
-   * actual current context and the activity-intent counts are read only after
-   * the awaited authoritative refresh plus the gate's restore boundary, so a
-   * restored conversation with no current work publishes actual idle/zero.
-   */
-  const finishStartup = (): void => {
-    if (!startupStatusPending || startupFinishing) return;
-    startupFinishing = true;
-    const generation = sessionGeneration;
-    void (async () => {
-      // The pre-restore pass ran before the gate's association restore. Run
-      // ONE final explicit owning-source pass now, at the true restored
-      // boundary, so a restored idle/zero or restored current work is observed
-      // from the source's own post-restore state before the first Ready frame.
-      try {
-        await refreshOwnedActivityIntent();
-      } catch {
-        // A failed read stays truthful unknown; never infer zero.
-      }
-      if (!startupStatusPending || !active || shutdownRequested || generation !== sessionGeneration) {
-        startupFinishing = false;
-        return;
-      }
-      const waiters = startupWaiters;
-      startupWaiters = [];
-      clearStartupCoordination();
-      syncOwnedActivity();
-      // An explicit lifecycle/tool event observed while the authoritative
-      // startup pass was settling is real current work; never overwrite it
-      // with a possibly stale idle probe. With no such event, probe readiness.
-      const eventObserved = busy === true || activity.length > 0;
-      if (!eventObserved) applyReadiness(probeReadiness(currentContext));
-      emit();
-      // Request handlers waiting on startup now rebuild their own fresh
-      // correlated snapshot (including another explicit read).
-      for (const resolve of waiters) {
-        try {
-          resolve();
-        } catch {
-          // A request waiter's Promise machinery is outside this contract.
-        }
-      }
-    })();
-  };
-
-  const restoreMatchesStartup = (): boolean => {
-    const state = restoreCoordinationState(false);
-    if (!state || state.epoch <= startupRestoreBaseline) return false;
-    if (state.sessionId !== undefined && startupRestoreSessionId !== undefined
-      && state.sessionId !== startupRestoreSessionId) return false;
-    return true;
-  };
-
-  /** Build one complete status snapshot with a fresh monotonic sequence. */
-  const createSnapshot = (): SessionHostStatus => ({
-    version: 1,
-    type: "status",
-    instanceId: bootstrap.instanceId,
-    generation: bootstrap.generation,
-    sequence: nextSequence(),
-    busy,
-    pendingInput,
-    inputSurface,
-    backgroundTasks,
-    backgroundShells,
-    activeTasks,
-    activeShells,
-    activity: [...activity],
-    // Model display metadata is published only under the messaging opt-in.
-    ...(messagingEnabled ? { model: readPiModelId(currentContext) } : {}),
-    ...(messagingEnabled && nativeSession && explicitSessionName ? { explicitSessionName: true as const } : {}),
-    nativeSession: nativeSession ? { ...nativeSession } : null,
-  });
-
-  /**
-   * Wait for this exact session's gate restore to settle. The gate hook begins
-   * after this reporter's hook resolves; one macrotask of slack lets that
-   * synchronous begin marker land. The single fallback deadline prevents a
-   * permanently latched first status if the gate path is unavailable.
-   */
-  const awaitStartupRestore = (): void => {
-    const generation = sessionGeneration;
-    const waiting = (): boolean => startupStatusPending
-      && active && !shutdownRequested && generation === sessionGeneration;
-    const state = restoreCoordinationState(false);
-    if (state?.phase === "in-progress" && restoreMatchesStartup()) {
-      if (startupDeadline === undefined) {
-        startupDeadline = setTimeout(() => {
-          startupDeadline = undefined;
-          if (waiting()) finishStartup();
-        }, STARTUP_RESTORE_DEADLINE_MS);
-        startupDeadline.unref?.();
-      }
-      if (unsubscribeRestore === undefined) {
-        unsubscribeRestore = subscribeSessionHostRestore(() => {
-          const current = restoreCoordinationState(false);
-          if (current?.phase === "complete" && restoreMatchesStartup() && waiting()) finishStartup();
-        });
-      }
-      return;
-    }
-    if (state?.phase === "complete" && restoreMatchesStartup()) {
-      finishStartup();
-      return;
-    }
-    setImmediate(() => {
-      if (!waiting()) return;
-      const current = restoreCoordinationState(false);
-      if (current?.phase === "in-progress" && restoreMatchesStartup()) {
-        awaitStartupRestore();
-        return;
-      }
-      // No gate restore phase is present (for example a standalone reporter
-      // harness): the authoritative source refresh was the only boundary.
-      finishStartup();
-    });
-  };
-
-  const emit = (force = false): void => {
-    if (!active || shutdownRequested) return;
-    // The first loaded status is emitted only by finishStartup after the
-    // authoritative refresh and this session's restore boundary; later events
-    // may update local state meanwhile without publishing a premature Ready.
-    if (startupStatusPending) return;
-    if (!force && lastSnapshot
-      && lastSnapshot.busy === busy
-      && lastSnapshot.pendingInput === pendingInput
-      && lastSnapshot.inputSurface === inputSurface
-      && (lastSnapshot.backgroundTasks ?? null) === backgroundTasks
-      && (lastSnapshot.backgroundShells ?? null) === backgroundShells
-      && (lastSnapshot.activeTasks ?? null) === activeTasks
-      && (lastSnapshot.activeShells ?? null) === activeShells
-      && lastSnapshot.activity.join("\u0000") === activity.join("\u0000")
-      && (!messagingEnabled || (lastSnapshot.model ?? null) === readPiModelId(currentContext))
-      && (!messagingEnabled || (lastSnapshot.explicitSessionName === true) === (nativeSession !== null && explicitSessionName))
-      && JSON.stringify(lastSnapshot.nativeSession ?? null) === JSON.stringify(nativeSession)) {
-      return; // Unchanged: no new frame.
-    }
-    const snapshot = createSnapshot();
-    lastSnapshot = snapshot;
-    snapshotQueued = false;
-    writeStickyState({ bootstrap, sequence, sessionEpoch, nativeSessionId, nativePersistence: nativePersistenceTracker.snapshot(), shutdownRequested, teardown });
-    // While backpressured nothing more is queued: the latest snapshot is
-    // retained in lastSnapshot and flushes once on drain.
-    if (socket && !connecting && !drainPending) {
-      snapshotQueued = tryWriteMessage(snapshot);
-    }
-  };
-
-  /** Mirror both process-local channels into the next status frame. */
-  const syncOwnedActivity = (): void => {
-    const owned = ownedActivitySnapshot();
-    backgroundTasks = owned.backgroundTasks;
-    backgroundShells = owned.backgroundShells;
-    const active = activeActivitySnapshot();
-    activeTasks = active.activeTasks;
-    activeShells = active.activeShells;
-  };
-
-  // Event-driven only: the registry notifies on a real ownership change, so no
-  // timer or polling ever runs. A late reload event is fenced by `active`.
-  const unsubscribeOwnedActivity = subscribeOwnedActivity(() => {
-    if (!active) return;
-    syncOwnedActivity();
-    emit();
-  });
-
   const refreshNativeSession = (
     ctx: unknown,
     epochAlreadyAdvanced = false,
@@ -1511,7 +1207,7 @@ function createReporter(
     const read = readNativeSession(ctx);
     if (!read) {
       nativeSession = null;
-      if (emitUpdate) emit();
+      if (emitUpdate) activity.emit();
       return undefined;
     }
     if (nativeSessionId !== read.sessionId) {
@@ -1528,7 +1224,7 @@ function createReporter(
     };
     if (sessionEpoch < 1) sessionEpoch = nativeSession.epoch;
     writeStickyState({ bootstrap, sequence, sessionEpoch, nativeSessionId, nativePersistence: nativePersistenceTracker.snapshot(), shutdownRequested, teardown });
-    if (emitUpdate) emit();
+    if (emitUpdate) activity.emit();
     return read;
   };
 
@@ -1688,8 +1384,8 @@ function createReporter(
 
   /**
    * One authenticated request for a complete freshly observed status. The
-   * response is never built from `lastSnapshot` or the reporter's cached
-   * aggregate: after the startup authority fence and an awaited explicit
+   * response is never built from the transport cursor or a cached aggregate:
+   * after the startup authority fence and an awaited explicit
    * owning-source refresh, readiness is probed from the actual current
    * context and the activity counts are read from the owning-source registry
    * at that moment. Work that starts or settles while this read is in flight
@@ -1722,14 +1418,9 @@ function createReporter(
     pendingActivityRequestIds.add(request.requestId);
     void (async () => {
       try {
-        await waitForStartupAuthoritative();
+        await activity.waitForStartupAuthoritative();
         if (!active || shutdownRequested || generation !== sessionGeneration || candidate !== socket) return;
-        let refreshed = true;
-        try {
-          await refreshOwnedActivityIntent();
-        } catch {
-          refreshed = false; // A failed read is truthful unknown, never cached success.
-        }
+        const refreshed = await activity.refreshRegistry();
         if (!active || shutdownRequested || generation !== sessionGeneration || candidate !== socket) return;
         const ctx = currentContext;
         // Re-read the exact current native tuple from the live context. A
@@ -1752,20 +1443,8 @@ function createReporter(
           });
           return;
         }
-        syncOwnedActivity();
-        // This is an authoritative census, not an ordinary lifecycle
-        // notification: a failed/unavailable readiness read must report
-        // unknown rather than certifying cached busy/activity. Ordinary
-        // agent_settled behavior keeps its existing cached-busy semantics.
-        const readiness = probeReadiness(ctx);
-        if (readiness === "unknown") {
-          busy = null;
-          activity = [];
-        } else {
-          applyReadiness(readiness);
-        }
-        const snapshot = createSnapshot();
-        if (snapshot.sequence <= request.afterSequence) {
+        const snapshot = activity.census(ctx, request.afterSequence);
+        if (!snapshot) {
           // Defensive: the fresh build always advances the shared sequence.
           sendActivityResult(candidate, generation, {
             version: 1,
@@ -1779,19 +1458,10 @@ function createReporter(
           });
           return;
         }
-        // Commit the fresh snapshot as the latest local/sticky state without
-        // also pushing it as an ordinary status: the correlated result is the
-        // one authoritative delivery, and the registration sequence stays
+        // ReporterActivity committed the fresh snapshot as the latest local/sticky
+        // state without also pushing an ordinary status. The correlated result
+        // is the one authoritative delivery, and the registration sequence stays
         // monotonic for both paths.
-        lastSnapshot = snapshot;
-        // The correlated result carries this exact snapshot. Mark it queued so
-        // a later drain can never re-send lastSnapshot as an ordinary status
-        // with the same sequence (which the broker would reject as
-        // non-monotonic and close the authenticated connection). This holds
-        // whether sendActivityResult writes directly or queues behind existing
-        // backpressure. A genuinely newer emit() resets this flag itself.
-        snapshotQueued = true;
-        writeStickyState({ bootstrap, sequence, sessionEpoch, nativeSessionId, nativePersistence: nativePersistenceTracker.snapshot(), shutdownRequested, teardown });
         sendActivityResult(candidate, generation, {
           version: 1,
           type: "activity_result",
@@ -1974,24 +1644,14 @@ function createReporter(
         return;
       }
 
-      const completelyIdleNow = (): boolean => {
-        const readiness = probeReadiness(ctx);
-        if (!ownsTransport() || currentContext !== ctx) return false;
-        const owned = ownedActivitySnapshot();
-        applyReadiness(readiness);
-        backgroundTasks = owned.backgroundTasks;
-        backgroundShells = owned.backgroundShells;
-        // Keep the intent channel current for the frame; the idle-only stop
-        // gate below remains the conservative ownership channel.
-        const active = activeActivitySnapshot();
-        activeTasks = active.activeTasks;
-        activeShells = active.activeShells;
-        return hasCompleteSessionIdle({ busy, pendingInput, inputSurface, backgroundTasks, backgroundShells });
-      };
+      const completelyIdleNow = (): boolean => activity.observeIdle(
+        ctx,
+        () => ownsTransport() && currentContext === ctx,
+      );
       if (request.requireIdle === true) {
         const clear = completelyIdleNow();
         if (!ownsTransport() || currentContext !== ctx) return;
-        if (!clear) { emit(); reject("not-idle"); return; }
+        if (!clear) { activity.emit(); reject("not-idle"); return; }
       }
 
       // Commit the terminal fence immediately before invoking the public API.
@@ -2036,7 +1696,7 @@ function createReporter(
         const clear = completelyIdleNow();
         if (!ownsTransport() || currentContext !== ctx) return;
         if (!clear) {
-          if (restoreUninvokedFence()) { emit(); reject("not-idle"); }
+          if (restoreUninvokedFence()) { activity.emit(); reject("not-idle"); }
           return;
         }
       }
@@ -2276,48 +1936,12 @@ function createReporter(
     }
   };
 
-  // Shared exception-safe readiness probe (session_start + agent_settled).
-  // A valid false isIdle result establishes busy; a missing or throwing
-  // probe is unknown and must never establish idle.
-  const probeReadiness = (ctx: unknown): "idle" | "busy" | "unknown" => {
-    if (!isRecord(ctx)) return "unknown";
-    let isIdle: unknown;
-    try {
-      isIdle = (ctx as { isIdle?: unknown }).isIdle;
-    } catch {
-      return "unknown"; // A stale context getter may throw.
-    }
-    if (typeof isIdle !== "function") return "unknown";
-    try {
-      // Only actual boolean probe results are interpreted, and the context
-      // receiver is preserved for methods that use `this`.
-      const idle = (isIdle as () => unknown).call(ctx);
-      return idle === true ? "idle" : idle === false ? "busy" : "unknown";
-    } catch {
-      return "unknown"; // A throwing probe must not establish idle.
-    }
-  };
-
-  const applyReadiness = (readiness: "idle" | "busy" | "unknown"): void => {
-    if (readiness === "idle") {
-      busy = false;
-      activity = ["Ready"];
-    } else if (readiness === "busy") {
-      busy = true;
-      activity = ["Working"];
-    } else if (busy !== true) {
-      // Unknown may retain an established busy state, but never an idle claim.
-      busy = null;
-      activity = [];
-    }
-  };
-
   const installSession = (ctx: unknown): void => {
     if (shutdownRequested) {
       deactivate();
       return;
     }
-    clearStartupCoordination();
+    activity.beginSession();
     restoreObserver(); // Every session gets a fresh observation generation.
     cancelPendingStoredUserRefresh();
     sessionGeneration += 1;
@@ -2325,43 +1949,33 @@ function createReporter(
     nativeSessionId = undefined;
     nativeSession = null;
     active = true;
+    activity.activateSession();
     subscribeApplicationEvents();
-    busy = null;
+    activity.resetSession();
     // The decorator only observes future setWidget calls and nothing queries
     // an already-present panel: pending presence is unknown until the first
     // observed set/clear of the known key (or forever, if observation is
     // unavailable — no fabricated "clear").
-    pendingInput = null;
-    inputSurface = false;
-    activity = [];
-    lastSnapshot = undefined;
+    statusCursor = undefined;
     snapshotQueued = false;
     reconnectAttempts = 0;
     // Process-owned work survives a native session change: read the current
     // registry snapshot rather than resetting counts to zero.
-    syncOwnedActivity();
+    activity.syncCounts();
     questionPanelContext = ctx;
     installObserver(ctx);
     refreshNativeSession(ctx, true, false);
     // Defer the FIRST loaded status until the awaited authoritative refresh and
-    // this exact session's restore boundary. The baseline is captured before
-    // the gate's later session_start hook can begin its restore marker.
-    const initialRestoreState = restoreCoordinationState(false);
-    // A reload can replace the reporter while the same session's restore is
-    // still in flight. Treat that exact marker as the boundary to await rather
-    // than publishing a pre-restore first status.
-    startupRestoreBaseline = initialRestoreState?.phase === "in-progress"
-      ? Math.max(0, initialRestoreState.epoch - 1)
-      : (initialRestoreState?.epoch ?? 0);
-    startupRestoreSessionId = nativeSessionId;
-    startupStatusPending = true;
+    // this exact session's restore boundary. The owner captures the baseline
+    // before the gate's later session_start hook can begin its restore marker.
+    activity.startStartup(nativeSessionId);
     connectSocket();
     // Local readiness is probed when the authoritative first status is built;
     // emitting here would publish Ready before index restoration.
   };
 
   const deactivate = (): void => {
-    clearStartupCoordination();
+    activity.stopSession();
     sessionGeneration += 1;
     cancelPendingStoredUserRefresh();
     active = false;
@@ -2371,19 +1985,12 @@ function createReporter(
     nativeSession = null;
     restoreObserver();
     teardownSocket();
-    busy = null;
-    pendingInput = null;
-    inputSurface = false;
+    activity.resetStopped();
+    statusCursor = undefined;
     // Counts are unknown while no reporter incarnation observes them; the
     // process-local registry keeps its tokens for the next incarnation.
-    backgroundTasks = null;
-    backgroundShells = null;
-    activeTasks = null;
-    activeShells = null;
     pendingActivityRequestIds.clear();
     recentActivityRequestIds.clear();
-    activity = [];
-    lastSnapshot = undefined;
   };
 
   const spawnCapability: SessionHostSpawnCapability | undefined = bootstrap.payloadDir === undefined
@@ -2403,11 +2010,14 @@ function createReporter(
 
   const teardown = (): void => {
     try {
-      unsubscribeOwnedActivity();
+      activity.detach();
     } catch {
       // Best-effort reader detach; the registry contains listener failures.
     }
     deactivate();
+    // Restoring the observer can synchronously admit a new session. Its
+    // startup work still belongs to that admission, not this teardown.
+    if (!active) activity.dispose();
     if (spawnCapability) revokeSessionHostSpawnCapability(spawnCapability);
   };
 
@@ -2435,27 +2045,14 @@ function createReporter(
       // Fence the prior session synchronously before the first await: a public
       // getter can re-enter session_start while a shutdown request is handled.
       installSession(ctx);
-      // The reporter extension is loaded before the review-gate extension, so
-      // this awaited, read-only census completes before its ordinary
-      // restoreAssociations hook can detach/rebuild controller state.
-      await reconcileRetiredExecutionActivity();
-      // One bounded coalesced pass over every current source that is still
-      // intent-uncertain: each refresher returns its complete exact activity
-      // tokens or incomplete, so a deliberately stale/unknown loaded status
-      // recovers to the actual idle/zero or running/nonzero value at startup
-      // without polling, manual refresh, a new prompt, or a new task.
-      await refreshOwnedActivityIntent();
-      // The public explicit refresh above is authoritative for owning-source
-      // activity. The FIRST loaded status still waits for the gate's own
-      // restore boundary (or the single fallback deadline), so a restored
-      // conversation with no current work is first shown as idle/zero rather
-      // than a pre-restore guess.
-      awaitStartupRestore();
+      // The owner awaits the read-only retired/current-source census before
+      // ordinary restoration, then arms the exact gate restore boundary.
+      await activity.recoverSession();
     } catch {
       // Telemetry recovery/reporting never changes native session startup.
       // A failed recovery must not latch the first status forever: publish the
       // honestly unknown/observable state after the same restore boundary.
-      awaitStartupRestore();
+      activity.awaitStartupRestore();
     }
   });
 
@@ -2476,7 +2073,7 @@ function createReporter(
     const ctx = contextModeIsTui(eventContext) ? eventContext : currentContext;
     if (!contextModeIsTui(ctx)) {
       nativeSession = null;
-      emit();
+      activity.emit();
       return;
     }
     refreshNativeSession(ctx);
@@ -2502,8 +2099,7 @@ function createReporter(
 
   registerHook(pi, "agent_start", safe(() => {
     if (!active) return;
-    applyReadiness("busy");
-    emit();
+    activity.accept({ type: "agent_start" });
   }));
 
   // agent_settled is the only boundary where Pi guarantees no automatic
@@ -2516,31 +2112,22 @@ function createReporter(
     // unavailable or throwing probe (or context) cannot preserve an idle claim.
     const ctx = extractSafeContext(args);
     if (contextModeIsTui(ctx)) refreshNativeSession(ctx);
-    applyReadiness(probeReadiness(ctx));
-    emit();
+    activity.accept({ type: "agent_settled", context: ctx });
   }));
 
   registerHook(pi, "tool_execution_start", safe((...args) => {
     if (!active) return;
-    // Top-level executions only: native nested calls carry a parent marker,
-    // and task children are never introspected.
-    if (hasNativeParentMarker(args)) return;
-    const line = sanitizeActivityLine(extractToolName(args));
-    if (!line) return;
-    activity = [line];
-    emit();
+    activity.accept({ type: "tool_execution_start", args });
   }));
 
   registerHook(pi, "ui_prompt_start", safe(() => {
     if (!active) return;
-    inputSurface = true;
-    emit();
+    activity.accept({ type: "ui_prompt_start" });
   }));
 
   registerHook(pi, "ui_prompt_end", safe(() => {
     if (!active) return;
-    inputSurface = false;
-    emit();
+    activity.accept({ type: "ui_prompt_end" });
   }));
 
   // Compaction may recreate the session context object; re-probe the widget
@@ -2553,8 +2140,8 @@ function createReporter(
       // Unavailable or non-interactive replacement surface: the old observer
       // is stale; unknown until a TUI surface is observed again.
       restoreObserver();
-      pendingInput = null;
-      emit();
+      activity.invalidatePendingInput();
+      activity.emit();
       return;
     }
     // Under messaging the observer stays on the session's question-panel sink
@@ -2562,18 +2149,18 @@ function createReporter(
     // native session and readiness observations.
     if (installObserver(messagingEnabled ? questionPanelContext : ctx)) {
       refreshNativeSession(ctx);
-      emit();
+      activity.emit();
     } else {
-      pendingInput = null; // Observation no longer available: unknown.
+      activity.invalidatePendingInput(); // Observation no longer available: unknown.
       refreshNativeSession(ctx);
-      emit();
+      activity.emit();
     }
   });
   // Public Pi model change: republish the bounded model id under the messaging opt-in.
   registerHook(pi, "model_select", safe(() => {
     if (!active || !messagingEnabled) return;
     // The model is read from the live current context at emit time.
-    emit();
+    activity.emit();
   }));
   registerHook(pi, "session_compact", reprobesReadiness);
   registerHook(pi, "session_compact_failed", reprobesReadiness);

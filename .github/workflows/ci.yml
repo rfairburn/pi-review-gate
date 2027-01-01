@@ -1885,6 +1885,8 @@ jobs:
           --test-name-pattern="^Codex projector retains redacted SessionSend input and withholds SessionSpawn payloads$"
           --test-name-pattern="^Claude executor forwards SDK tool_use and tool_result blocks with their call identity$"
           dist-test/tests/executor-adapters.test.js
+      - name: Peer receiving authority and listener lifecycle (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/arch-receiving.test.js
       # #833: the two real-launch Codex research cases keep the owned shebang
       # .cjs app-server fixture as the adapter command; on native Windows a
       # test-scoped node:child_process seam relaunches exactly that fixture

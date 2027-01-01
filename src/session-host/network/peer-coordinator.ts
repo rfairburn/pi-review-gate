@@ -4,8 +4,9 @@
  * This is the single backend authority behind the pure sidebar DTOs in
  * `peer-ui-protocol.ts`. It owns, for one host lifecycle:
  *
- * - the optional receiving listener and the roster metadata bridge attached to
- *   the SAME owning-host inventory service (never a second roster);
+ * - the optional receiving side (see `peer-receiving.ts`, which owns the listener,
+ *   inbound bindings, and receiving authority) and the roster metadata bridge
+ *   attached to the SAME owning-host inventory service (never a second roster);
  * - every outgoing client, its one roster viewer, and its owned reconnect timers;
  * - the exact live consent handles (an incoming {@link PeerPairingRequest} or the
  *   first-use server-key approval) that an opaque DTO id maps onto;
@@ -37,15 +38,9 @@
  *   closes the owning-host manager, or changes the opposite direction.
  * - One owned attempt/timer per destination, fenced by an epoch, so a late
  *   completion can never resurrect a removed or suppressed destination.
- * - Every listener retirement (Disable, re-Enable, a superseded or failed
- *   start, shutdown) is owned and tracked work guarded by an explicit pending
- *   barrier, so no bind starts while one is undecided, and a detached retirement
- *   starts its own bounded settlement without waiting for a later command.
- *   Retirement is bounded by the existing ownership deadline; expiry or an
- *   unconfirmed close is sticky for the lifecycle: the snapshot never claims a
- *   settled "off", no later Enable may bind a second listener over the unknown
- *   port, and shutdown rejects with the fixed close error so the caller keeps
- *   ownership.
+ * - An unconfirmed retirement — of the receiving side, an outgoing connection, or a
+ *   content endpoint — is sticky for the lifecycle: shutdown rejects with the fixed
+ *   close error so the caller keeps ownership.
  *
  * The UI-facing consent windows are deliberate: a receiving human window of two
  * minutes, the same window for the local first-use server-key confirmation, and a
@@ -163,7 +158,7 @@
  * this path queues, retries, replays, cancels, or implicitly connects anything.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 import type { OwningHostService } from "../owning-host-service";
 import type { TerminalInputModes } from "../terminal-surface";
@@ -186,18 +181,16 @@ import { hostname } from "node:os";
 import type { SessionPeerNetwork } from "../session-peer-directory";
 import { sessionPeerHostId, type SessionPeerRequest, type SessionPeerResponse } from "../session-peer";
 import { PeerRoutes, type PeerRoute } from "./peer-routes";
-import { peerKeysEqual, peerKeyFromSpki, type OwnedPeerIdentity, type PeerKey } from "./identity";
+import { peerKeysEqual, peerKeyFromSpki, type PeerKey } from "./identity";
+import { ownedTimer, settledWithinDeadline } from "./owned-deadline";
 import {
 	createPeerClient,
 	type PeerClient,
 	type PeerPairResult,
 } from "./peer-client";
-import {
-	createPeerHost,
-	type PeerHost,
-	type PeerPairingRequest,
-} from "./peer-host";
+import { createPeerHost, type PeerPairingRequest } from "./peer-host";
 import { PeerConsents, UNKNOWN_PEER_LABEL } from "./peer-consents";
+import { PeerReceiving, peerHandleFor, type ListenerFailure } from "./peer-receiving";
 import {
 	DEFAULT_SESSION_CONTENT_BOUNDS,
 	nativeIoSourceEquals,
@@ -329,8 +322,6 @@ import {
 	type PeerStorageRepairReport,
 } from "./peer-storage-remediation";
 import {
-	GRANT_CAPABILITY,
-	GRANT_DIRECTION,
 	isPeerTransportError,
 	isValidPeerLabel,
 	peerError,
@@ -380,7 +371,6 @@ import {
 	type RosterBridgeHost,
 } from "./roster-bridge-host";
 import type { RemoteSessionMetadata } from "./roster-metadata";
-import type { AcceptedPeerRecord, DirectionalGrantRecord } from "./trust";
 import { parseHostObservation, type HostObservation } from "../host-observation";
 
 export function machineLabel(): string {
@@ -405,15 +395,6 @@ export const PEER_UI_PAIRING_RESPONSE_TIMEOUT_MS =
 export const DEFAULT_AUTO_RECONNECT_DELAYS_MS: readonly number[] = Object.freeze([
 	1_000, 2_000, 4_000, 8_000, 15_000, 30_000,
 ]);
-
-/** Bound on awaiting one explicit listener bind before reporting it. */
-const LISTENER_START_TIMEOUT_MS = 10_000;
-
-/**
- * Bound on waiting for accepted start/perform work to finish after shutdown
- * cancelled it. Exceeding it is unconfirmed cleanup, never a silent success.
- */
-const SHUTDOWN_OPERATION_SETTLE_TIMEOUT_MS = 10_000;
 
 /**
  * Fixed shutdown failure: at least one owned local network resource could not be
@@ -597,6 +578,14 @@ const NOTICE = Object.freeze({
 	storageRepairUnavailable: "The permission repair is not available now; nothing was changed.",
 	storageRepairUnchanged: "No permission was changed; see the storage status above.",
 	storageRestartRequired: "Restart Pi to reopen Network; no Network action runs before that.",
+});
+
+const LISTENER_NOTICE: Readonly<Record<ListenerFailure, string>> = Object.freeze({
+	"bind-failed": NOTICE.listenerBindFailed,
+	"identity-missing": NOTICE.listenerIdentityMissing,
+	"identity-unavailable": NOTICE.identityUnavailable,
+	"trust-unavailable": NOTICE.trustUnavailable,
+	"close-unconfirmed": NOTICE.listenerCloseUnconfirmed,
 });
 
 const HOST_MESSAGE = Object.freeze({
@@ -881,25 +870,6 @@ interface RosterObservation {
 }
 
 /**
- * Structural retirement contract shared by every inbound lane binding this
- * coordinator owns. Both the roster metadata bridge and the native viewport
- * content endpoint retire the same way: a bounded local `stop()`, and a `closed`
- * that settles only once that retirement is positively confirmed (a content
- * binding rejects it with the endpoint's fixed close error when it is not).
- */
-interface InboundBinding {
-	/** Exact verified peer identity of the channel this binding serves. */
-	readonly peerKey: PeerKey;
-	/**
-	 * Bounded LOCAL retirement. It resolves only once the endpoint's own resources
-	 * are confirmed released and rejects with the endpoint's fixed close error when
-	 * they are not; it never means the peer saw anything.
-	 */
-	stop(): Promise<void>;
-	readonly closed: Promise<void>;
-}
-
-/**
  * One live outgoing content endpoint, plus EVERY borrowed fact the attempt was
  * authorized against. The authority facts are retained precisely so publication
  * can revalidate them after each await: an endpoint may only publish while the
@@ -1028,24 +998,8 @@ interface RosterInterruption {
 	readonly reason: NetworkEventReason;
 }
 
-interface ListenerSnapshot {
-	state: "off" | "starting" | "listening" | "error";
-	host: string | null;
-	port: number | null;
-	message: string | null;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * Opaque display/action handle for one receiving permission. It is derived from
- * the public key id only so the DTO never carries key material as an action
- * name, and it grants nothing by itself.
- */
-function peerHandleFor(keyId: string): string {
-	return createHash("sha256").update(keyId, "utf8").digest("base64url").slice(0, 22);
 }
 
 function parsePeerPortText(value: string, allowZero: boolean): number | null {
@@ -1558,28 +1512,6 @@ function describePeerFailureMessage(error: unknown): Omit<PeerFailure, "reason">
 	}
 }
 
-function ownedTimer(operation: () => void, ms: number): NodeJS.Timeout {
-	const timer = setTimeout(operation, ms);
-	timer.unref?.();
-	return timer;
-}
-
-function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
-	return new Promise<T>((resolve, reject) => {
-		const timer = ownedTimer(() => reject(new Error("operation timed out")), ms);
-		promise.then(
-			(value) => {
-				clearTimeout(timer);
-				resolve(value);
-			},
-			(error: unknown) => {
-				clearTimeout(timer);
-				reject(error);
-			},
-		);
-	});
-}
-
 /** One fixed, truthful pre-delegate refusal; never a claim that nothing happened later. */
 function nativeInputNotSent(reason: NativeInputNotSentReason): NativeInputSendResult {
 	return { status: "not-sent", reason };
@@ -1836,7 +1768,6 @@ class OwnedPeerCoordinator implements
 	readonly #autoRetryScheduler: typeof scheduleAutoRetry;
 	readonly #preferencesPermissions: PeerStatePermissionPolicy;
 	readonly #peerStatePermissions: PeerStatePermissionPolicy | undefined;
-	readonly #hostBounds: Partial<PeerTransportBounds>;
 	readonly #clientBounds: Partial<PeerTransportBounds>;
 	/**
 	 * The caller's optional native IO proof/observation seam, or null for the exact
@@ -1878,37 +1809,13 @@ class OwnedPeerCoordinator implements
 	 */
 	readonly #reviewSettingsWaits = new Set<() => void>();
 	readonly #consents: PeerConsents;
-	readonly #inboundBindings = new Map<string, InboundBinding[]>();
-	// Reverse streams on a connection we dialed outlive unrelated listener
-	// restarts. They remain in the key index for Revoke and shutdown.
-	readonly #outgoingBindings = new WeakSet<InboundBinding>();
+	/** Listener, inbound bindings, and this side's receiving authority. */
+	readonly #receiving: PeerReceiving;
 	readonly #suppressionOverride = new Set<string>();
-	/**
-	 * Lifecycle-local receiving denials. A Revoke whose persistence fails must
-	 * still be restrictive for this host lifetime, so the exact denied key is
-	 * refused at every admission/metadata authorization until an explicit new
-	 * inbound approval re-establishes it. This changes no persisted trust and no
-	 * opposite direction.
-	 */
-	readonly #receiverDenials = new Set<string>();
 	/** Every accepted start/perform and owned retirement; shutdown settles them. */
 	readonly #activeOperations = new Set<Promise<void>>();
-	/** Set when an owned retirement could not be confirmed; shutdown must reject. */
+	/** Set when an owned outgoing retirement could not be confirmed; shutdown must reject. */
 	#resourceCleanupFailed = false;
-	/**
-	 * Every listener retirement that has started but is not decided yet. It is an
-	 * explicit barrier: no bind may start while one of these is still owned, and
-	 * an undecided retirement must never be displayed as a settled stop.
-	 */
-	readonly #listenerRetirements = new Set<Promise<void>>();
-	/**
-	 * Sticky listener-retirement uncertainty. Set when an owned listener transport
-	 * could not be confirmed stopped, so its port may still be bound by this
-	 * process. It is never cleared inside this lifecycle: no later Enable may bind
-	 * a second listener over that unknown state, the snapshot never claims a
-	 * settled "off", and shutdown rejects instead of releasing ownership.
-	 */
-	#listenerRetirementUnconfirmed = false;
 
 	#preferencesStore: PeerPreferencesStore | null = null;
 	#trustStore: PeerStateStore | null = null;
@@ -2019,13 +1926,8 @@ class OwnedPeerCoordinator implements
 		remove: (target: PeerSavedDeleteTarget, options: PeerSavedControllerOptions) =>
 			this.#savedRequest("remove", target, options) as Promise<PeerSavedResult<OwnerSavedDeleteFacts>>,
 	});
-	#host: PeerHost | null = null;
 	#preferences: PeerPreferences | null = null;
 	#preferencesLoaded = false;
-	#listener: ListenerSnapshot = { state: "off", host: null, port: null, message: null };
-	#listenerEpoch = 0;
-	/** Fences one listener command's intent across every await it performs. */
-	#listenerIntentEpoch = 0;
 	#transientNotice: string | null = null;
 	#snapshot: PeerUiSnapshot;
 	#revision = 0;
@@ -2045,7 +1947,6 @@ class OwnedPeerCoordinator implements
 		this.#autoRetryScheduler = hooks.autoRetryScheduler ?? scheduleAutoRetry;
 		this.#preferencesPermissions = hooks.preferencesPermissions ?? createPeerStatePermissionPolicy();
 		this.#peerStatePermissions = hooks.peerStatePermissions;
-		this.#hostBounds = hooks.hostBounds ?? {};
 		this.#clientBounds = hooks.clientBounds ?? {};
 		this.#storageAssess = hooks.storageRemediation?.assess
 			?? ((remediation) => assessPeerStorageProtection(remediation));
@@ -2063,6 +1964,42 @@ class OwnedPeerCoordinator implements
 			ownedTimer,
 			emit: () => this.#emit(),
 			onIncomingConsentArrival: (consentId) => this.#options.onIncomingConsentArrival(consentId),
+		});
+		this.#receiving = new PeerReceiving({
+			createTransport: createPeerHost,
+			bounds: {
+				consentTimeoutMs: this.#consentWindowMs,
+				// The first-use server-key decision happens BEFORE any HTTP byte is
+				// written, so the server's own header/request timers must cover the
+				// whole human window. These are finite and coordinator-specific;
+				// global transport defaults are unchanged.
+				httpHeadersTimeoutMs: this.#consentWindowMs + PEER_UI_PAIRING_RESPONSE_OVERHEAD_MS,
+				requestTimeoutMs: this.#consentWindowMs + PEER_UI_PAIRING_RESPONSE_OVERHEAD_MS,
+				...hooks.hostBounds,
+			},
+			trust: () => this.#trustStore,
+			receivers: () => {
+				// The content lane is offered only while this coordinator owns an owner-side
+				// content endpoint. Without one the transport keeps its existing
+				// `unsupported_subprotocol` refusal, so an opt-out host stays metadata-only
+				// and no content channel can ever reach a receiver.
+				const contentHost = this.#contentHost;
+				return {
+					onPairingRequest: (request) => this.#onPairingRequest(request),
+					onAppChannel: (channel) => this.#onAppChannel(channel),
+					...(contentHost === null
+						? {}
+						: { onContentChannel: (channel: PeerByteChannel): void => this.#onContentChannel(contentHost, channel) }),
+				};
+			},
+			storageRefused: (error) => this.#noteStorageRefusal("trust", error, true),
+			authorityChanged: (persisted) => {
+				// Set before the refresh, which can publish synchronously.
+				if (!persisted) this.#transientNotice = NOTICE.revokeFailed;
+				this.#routes?.refresh();
+			},
+			trackRetirement: (retirement) => this.#trackNetworkRetirement(retirement),
+			changed: () => this.#emit(),
 		});
 		this.#snapshot = this.#buildSnapshot(0);
 	}
@@ -2305,6 +2242,7 @@ class OwnedPeerCoordinator implements
 	close(): Promise<void> {
 		if (this.#closePromise !== null) return this.#closePromise;
 		this.#closed = true;
+		this.#receiving.latchClosed();
 		this.#messaging.abort();
 		// A closing coordinator forwards nothing: the viewer preference is now
 		// effectively Off, which is an actual change for any in-flight admission.
@@ -2367,7 +2305,7 @@ class OwnedPeerCoordinator implements
 		try {
 			this.#bridge = createRosterBridgeHost({
 				inventory: this.#options.inventory,
-				authorizePeer: (peerKey) => this.#authorizePeer(peerKey),
+				authorizePeer: (peerKey) => this.#receiving.isGranted(peerKey),
 				...(this.#options.closeOwnedSession === undefined
 					? {}
 					: { closeOwnedSession: this.#options.closeOwnedSession }),
@@ -2459,7 +2397,7 @@ class OwnedPeerCoordinator implements
 			// byte the previous ones.
 			const hostOptions: OwnerContentHostOptions = {
 				source: this.#options.contentSource,
-				authorizePeer: (peerKey) => this.#authorizeContentPeer(peerKey),
+				authorizePeer: (peerKey) => this.#receiving.mayEnter(peerKey),
 				...(this.#nativeIo === null ? {} : { nativeIo: true }),
 			};
 			try {
@@ -2476,7 +2414,11 @@ class OwnedPeerCoordinator implements
 			const preferences = this.#preferences;
 			if (preferences?.interSessionCommunicationEnabled && this.#networkPolicyAuthorityAvailable()) await this.#ensureIdentity();
 			if (this.#closed) return;
-			if (preferences !== null && preferences.hosting.enabled) await this.#restoreListener();
+			if (preferences !== null && preferences.hosting.enabled) {
+				// The awaited identity work may have overlapped a hosting change.
+				const latest = this.#preferences;
+				if (latest !== null) await this.#receiving.restore(latest.hosting);
+			}
 			// Close may have latched while starting; owned roles are never applied then.
 			if (this.#closed) return;
 			if (preferences !== null && preferences.autoReconnect) this.#scheduleEligibleAutoAttempts();
@@ -2527,7 +2469,7 @@ class OwnedPeerCoordinator implements
 		//    an unbounded shutdown; the desired off intent is still persisted by the
 		//    command that asked for it.
 		this.#retireAllDestinations();
-		if (!await this.#stopListener()) confirmed = false;
+		if (!await this.#receiving.stop()) confirmed = false;
 		const bridge = this.#bridge;
 		this.#bridge = null;
 		if (bridge !== null) {
@@ -2568,7 +2510,7 @@ class OwnedPeerCoordinator implements
 		// A continuation that raced the first sweep may have produced a resource;
 		// retire it and barrier again before deciding the outcome.
 		this.#retireAllDestinations();
-		if (!await this.#stopListener()) confirmed = false;
+		if (!await this.#receiving.stop()) confirmed = false;
 		if (!await this.#settleInFlightOperations()) confirmed = false;
 
 		// 4. Publish the settled local display state (listener off, no connected
@@ -2588,15 +2530,13 @@ class OwnedPeerCoordinator implements
 		const settled =
 			confirmed
 			&& !this.#resourceCleanupFailed
-			&& !this.#listenerRetirementUnconfirmed
+			&& this.#receiving.read().settled
 			&& !this.#contentCleanupUnconfirmed
 			&& this.#content.endpoint === null
 			&& resourcesSettled
-			&& this.#host === null
 			&& this.#bridge === null
 			&& this.#contentHost === null
-			&& this.#consents.size === 0
-			&& this.#listener.state !== "listening";
+			&& this.#consents.size === 0;
 		if (!settled) throw new PeerCoordinatorCloseError();
 	}
 
@@ -2604,424 +2544,10 @@ class OwnedPeerCoordinator implements
 	async #settleInFlightOperations(): Promise<boolean> {
 		const pending = [...this.#activeOperations];
 		if (pending.length === 0) return true;
-		return this.#settledWithinDeadline(Promise.all(pending));
-	}
-
-	/**
-	 * Race owned work against the one existing ownership deadline. `true` means it
-	 * settled; `false` is the deadline expiring, which is unconfirmed cleanup.
-	 */
-	async #settledWithinDeadline(work: Promise<unknown>): Promise<boolean> {
-		let timer: NodeJS.Timeout | null = null;
-		const timedOut = new Promise<boolean>((resolve) => {
-			timer = ownedTimer(() => resolve(false), SHUTDOWN_OPERATION_SETTLE_TIMEOUT_MS);
-		});
-		const settled = work.then(() => true, () => true);
-		const outcome = await Promise.race([settled, timedOut]);
-		if (timer !== null) clearTimeout(timer);
-		return outcome;
-	}
-
-	/**
-	 * Bounded barrier over every listener retirement that is still undecided. A
-	 * new bind must settle these first, so a Disable whose close is still pending
-	 * can never be bypassed by a concurrent Enable. Deadline expiry decides the
-	 * outcome as sticky unconfirmed cleanup and stops waiting for it; the
-	 * transport stays owned until the process ends and is never reported settled.
-	 */
-	async #settleListenerRetirements(): Promise<boolean> {
-		const pending = [...this.#listenerRetirements];
-		if (pending.length === 0) return true;
-		const settled = await this.#settledWithinDeadline(Promise.all(pending));
-		if (settled) return true;
-		this.#noteListenerRetirementUnconfirmed();
-		this.#listenerRetirements.clear();
-		return false;
-	}
-
-	/** True only while the newest listener command (or startup restore) owns intent. */
-	#listenerIntentCurrent(intent: number): boolean {
-		return !this.#closed && this.#listenerIntentEpoch === intent;
-	}
-
-	/** Report a listener failure only for the command/restore that still owns intent. */
-	#setListenerError(intent: number, message: string): void {
-		if (!this.#listenerIntentCurrent(intent)) return;
-		this.#listener = { state: "error", host: null, port: null, message };
-		this.#logListener("failed", message === NOTICE.listenerBindFailed ? "unavailable"
-			: message === NOTICE.listenerIdentityMissing ? "missing" : "storage");
-		this.#emit();
-	}
-
-	async #restoreListener(): Promise<void> {
-		// Startup restore takes the current intent; any later listener command
-		// invalidates it so a Disable that lands during startup still wins.
-		const intent = this.#listenerIntentEpoch;
-		const preferences = this.#preferences;
-		if (preferences === null) return;
-		const hosting = preferences.hosting;
-		if (hosting.bindHost === null || hosting.bindPort === null) {
-			this.#setListenerError(intent, NOTICE.listenerBindFailed);
-			return;
-		}
-		const store = this.#trustStore;
-		if (store === null) {
-			this.#setListenerError(intent, NOTICE.trustUnavailable);
-			return;
-		}
-		let identityMissing = false;
-		try {
-			identityMissing = store.identity === null;
-		} catch {
-			this.#setListenerError(intent, NOTICE.trustUnavailable);
-			return;
-		}
-		if (identityMissing) {
-			// Startup never generates an identity; only explicit Enable/Connect does.
-			this.#setListenerError(intent, NOTICE.listenerIdentityMissing);
-			return;
-		}
-		await this.#startListener(hosting.bindHost, hosting.bindPort, intent);
-	}
-
-	async #startListener(host: string, port: number, intent: number): Promise<void> {
-		// An earlier listener whose retirement is still owned — or was never
-		// confirmed — may still hold its port. Settling it first (bounded) keeps a
-		// new bind from racing cleanup, and the sticky check is repeated after every
-		// await so an outcome that lands meanwhile still blocks this bind.
-		if (this.#listenerRetirementUnconfirmed) {
-			if (this.#listenerIntentCurrent(intent)) this.#emit();
-			return;
-		}
-		if (!await this.#stopListener()) {
-			// The barrier already published the sticky failure; nothing may be
-			// created or bound over the unknown port.
-			if (this.#listenerIntentCurrent(intent)) this.#emit();
-			return;
-		}
-		if (this.#listenerRetirementUnconfirmed || this.#listenerRetirements.size > 0) {
-			if (this.#listenerIntentCurrent(intent)) this.#emit();
-			return;
-		}
-		// A Disable (or any newer listener command) that landed during teardown
-		// invalidates this Enable before it can create or bind anything.
-		if (!this.#listenerIntentCurrent(intent)) return;
-		const store = this.#trustStore;
-		if (store === null) {
-			this.#setListenerError(intent, NOTICE.trustUnavailable);
-			return;
-		}
-		let identity: OwnedPeerIdentity;
-		try {
-			const current = store.identity;
-			if (current === null) {
-				this.#setListenerError(intent, NOTICE.listenerIdentityMissing);
-				return;
-			}
-			identity = current;
-		} catch {
-			this.#setListenerError(intent, NOTICE.trustUnavailable);
-			return;
-		}
-		if (!this.#listenerIntentCurrent(intent)) return;
-
-		const epoch = ++this.#listenerEpoch;
-		this.#listener = { state: "starting", host: null, port: null, message: null };
-		this.#emit();
-
-		let hostInstance: PeerHost;
-		// The content lane is offered only while this coordinator owns an owner-side
-		// content endpoint. Without one the transport keeps its existing
-		// `unsupported_subprotocol` refusal, so an opt-out host stays metadata-only and
-		// no content channel can ever reach a receiver.
-		const contentHost = this.#contentHost;
-		try {
-			hostInstance = createPeerHost({
-				routes: true,
-				messaging: true,
-				identity,
-				// The transport answers a receiving-side write failure with its own
-				// fixed pairing failure, so the ORIGINAL refusal's sanitized diagnostic
-				// is recorded at the write itself and the same error is rethrown.
-				acceptedPeers: {
-					get: (keyId: string) => store.acceptedPeers.get(keyId),
-					set: (record: AcceptedPeerRecord) => {
-						try {
-							store.acceptedPeers.set(record);
-						} catch (error) {
-							this.#noteStorageRefusal("trust", error, true);
-							throw error;
-						}
-					},
-					delete: (keyId: string) => store.acceptedPeers.delete(keyId),
-				},
-				grants: {
-					get: (peerKeyId: string) => store.grants.get(peerKeyId),
-					set: (record: DirectionalGrantRecord) => {
-						try {
-							store.grants.set(record);
-						} catch (error) {
-							this.#noteStorageRefusal("trust", error, true);
-							throw error;
-						}
-					},
-					delete: (peerKeyId: string) => store.grants.delete(peerKeyId),
-				},
-				onPairingRequest: (request) => this.#onPairingRequest(request),
-				onAppChannel: (channel) => this.#onAppChannel(channel),
-				...(contentHost === null
-					? {}
-					: { onContentChannel: (channel: PeerByteChannel): void => this.#onContentChannel(contentHost, channel) }),
-				bounds: {
-					consentTimeoutMs: this.#consentWindowMs,
-					// The first-use server-key decision happens BEFORE any HTTP byte is
-					// written, so the server's own header/request timers must cover the
-					// whole human window. These are finite and coordinator-specific;
-					// global transport defaults are unchanged.
-					httpHeadersTimeoutMs: this.#consentWindowMs + PEER_UI_PAIRING_RESPONSE_OVERHEAD_MS,
-					requestTimeoutMs: this.#consentWindowMs + PEER_UI_PAIRING_RESPONSE_OVERHEAD_MS,
-					...this.#hostBounds,
-				},
-			});
-		} catch {
-			this.#setListenerError(intent, NOTICE.listenerBindFailed);
-			return;
-		}
-		this.#host = hostInstance;
-
-		let bound: { host: string; port: number };
-		try {
-			bound = await withDeadline(hostInstance.listen({ host, port }), LISTENER_START_TIMEOUT_MS);
-		} catch {
-			if (this.#listenerEpoch === epoch) this.#setListenerError(intent, NOTICE.listenerBindFailed);
-			if (this.#host === hostInstance) this.#host = null;
-			this.#retireDetachedListener(hostInstance);
-			return;
-		}
-		if (this.#listenerEpoch !== epoch || !this.#listenerIntentCurrent(intent)) {
-			if (this.#host === hostInstance) this.#host = null;
-			this.#retireDetachedListener(hostInstance);
-			return;
-		}
-		this.#listener = { state: "listening", host: bound.host, port: bound.port, message: null };
-		this.#logListener("succeeded");
-		this.#emit();
-	}
-
-	/**
-	 * Take every inbound binding currently owned by the listener transport — metadata
-	 * and content lane alike. The caller retires them as part of the same owned,
-	 * settled teardown, and re-registers any whose retirement was not confirmed.
-	 */
-	#takeInboundBindings(): InboundBinding[] {
-		const bindings: InboundBinding[] = [];
-		for (const [key, list] of this.#inboundBindings) {
-			const retained = [];
-			for (const binding of list) {
-				if (!this.#tearingDown && this.#outgoingBindings.has(binding)) retained.push(binding);
-				else bindings.push(binding);
-			}
-			if (retained.length > 0) this.#inboundBindings.set(key, retained);
-			else this.#inboundBindings.delete(key);
-		}
-		return bindings;
-	}
-
-	/**
-	 * Re-register bindings whose bounded retirement could not be confirmed, so the
-	 * next listener sweep or shutdown still owns them. Ownership is released only by a
-	 * positively confirmed settlement, never by an error being noticed and dropped.
-	 */
-	#retainInboundBindings(bindings: readonly InboundBinding[]): void {
-		for (const binding of bindings) {
-			const keyId = binding.peerKey.keyId;
-			const list = this.#inboundBindings.get(keyId) ?? [];
-			if (!list.includes(binding)) list.push(binding);
-			this.#inboundBindings.set(keyId, list);
-		}
-	}
-
-	/**
-	 * Register one admitted inbound binding under its exact verified key id. Its
-	 * `closed` promise settles only after that endpoint's own bounded retirement, so a
-	 * fulfillment is the only thing that releases local ownership here; a rejection is
-	 * recorded as sticky unconfirmed cleanup — the binding stays registered, a later
-	 * sweep still owns it, shutdown rejects, and no further listener bind is allowed
-	 * over resources this process cannot prove it released.
-	 */
-	#trackInboundBinding(keyId: string, binding: InboundBinding): void {
-		const list = this.#inboundBindings.get(keyId) ?? [];
-		list.push(binding);
-		this.#inboundBindings.set(keyId, list);
-		void binding.closed.then(
-			() => this.#releaseInboundBinding(keyId, binding),
-			() => {
-				this.#resourceCleanupFailed = true;
-				this.#noteListenerRetirementUnconfirmed();
-				this.#retainInboundBindings([binding]);
-				this.#emit();
-			},
-		);
-	}
-
-	#releaseInboundBinding(keyId: string, binding: InboundBinding): void {
-		const current = this.#inboundBindings.get(keyId);
-		if (current === undefined) return;
-		const index = current.indexOf(binding);
-		if (index >= 0) current.splice(index, 1);
-		if (current.length === 0) this.#inboundBindings.delete(keyId);
-	}
-
-	/**
-	 * Start one listener retirement synchronously, so the pending state is visible
-	 * to every barrier before any caller awaits it, and return whether it was
-	 * positively confirmed.
-	 */
-	#startListenerRetirement(
-		hostInstance: PeerHost | null,
-		bindings: readonly InboundBinding[],
-	): Promise<boolean> {
-		const retirement = this.#retireListener(hostInstance, bindings);
-		const pending = retirement.then(() => undefined, () => undefined);
-		this.#listenerRetirements.add(pending);
-		void pending.then(() => this.#listenerRetirements.delete(pending));
-		return retirement;
-	}
-
-	/**
-	 * Retire one listener transport and its bindings as owned work. `true` only
-	 * when the transport is positively stopped; anything else is recorded as the
-	 * sticky lifecycle uncertainty rather than discarded. The display is never
-	 * touched here: only a settled barrier may publish a stop.
-	 */
-	async #retireListener(
-		hostInstance: PeerHost | null,
-		bindings: readonly InboundBinding[],
-	): Promise<boolean> {
-		let confirmed = true;
-		if (hostInstance !== null) {
-			try {
-				await hostInstance.close();
-			} catch {
-				confirmed = false;
-			}
-			// `close()` caches its own outcome; a still-listening server is not a
-			// confirmed teardown.
-			if (hostInstance.listening) confirmed = false;
-		}
-		const results = await Promise.allSettled(bindings.map((binding) => binding.stop()));
-		if (results.some((result) => result.status === "rejected")) confirmed = false;
-		// A binding that refused to settle is still owned: put it back so a later sweep
-		// or shutdown retires it again rather than forgetting it with the failure.
-		const retained = bindings.filter((_binding, index) => results[index]?.status === "rejected");
-		if (retained.length > 0) this.#retainInboundBindings(retained);
-		if (!confirmed) this.#noteListenerRetirementUnconfirmed();
-		return confirmed;
-	}
-
-	/**
-	 * Retire a listener transport that never became (or no longer owns) the
-	 * current listener, as tracked owned work. Its bounded settlement starts here
-	 * too: a held close must reach the sticky deadline even when no later listener
-	 * command or shutdown ever runs, so the snapshot can never keep reporting a
-	 * settled "off" over a transport that is still bound.
-	 */
-	#retireDetachedListener(hostInstance: PeerHost): void {
-		this.#startListenerRetirement(hostInstance, []);
-		void this.#settleListenerRetirements().then(() => this.#emit());
-	}
-
-	/**
-	 * Record — never soften — a listener retirement the transport did not confirm.
-	 * The last positively observed binding is kept because that port may still be
-	 * held; the state is an error, never a settled "off".
-	 */
-	#noteListenerRetirementUnconfirmed(): void {
-		if (!this.#listenerRetirementUnconfirmed) this.#logListener("unknown", "incomplete");
-		this.#listenerRetirementUnconfirmed = true;
-		this.#listener = {
-			state: "error",
-			// The last positively observed binding is kept (a null one stays null):
-			// that address/port may still be owned by this process.
-			host: this.#listener.host,
-			port: this.#listener.port,
-			message: NOTICE.listenerCloseUnconfirmed,
-		};
-	}
-
-	/**
-	 * Detach the current listener transport and start its owned retirement. The
-	 * display keeps its last confirmed state until a settled barrier decides the
-	 * outcome, so no concurrent redraw can publish a stop that is still owned.
-	 */
-	#detachListener(): void {
-		this.#listenerEpoch += 1;
-		const hostInstance = this.#host;
-		this.#host = null;
-		const bindings = this.#takeInboundBindings();
-		if (hostInstance === null && bindings.length === 0) return;
-		this.#startListenerRetirement(hostInstance, bindings);
-	}
-
-	/**
-	 * Stop the listener and retire its bindings; false means unconfirmed. Every
-	 * owned listener retirement (this one and any detached earlier one) is settled
-	 * under the existing deadline before a stop may be published or a bind allowed.
-	 * The sweep repeats because a superseded start can still acquire its transport
-	 * while the barrier is awaited; each detach re-fences that start's epoch, so the
-	 * loop terminates once nothing owned remains.
-	 */
-	async #stopListener(): Promise<boolean> {
-		do {
-			this.#detachListener();
-			if (!await this.#settleListenerRetirements()) return false;
-			if (this.#listenerRetirementUnconfirmed) return false;
-		} while (
-			this.#host !== null
-			|| [...this.#inboundBindings.values()].some((list) =>
-				list.some((binding) => this.#tearingDown || !this.#outgoingBindings.has(binding)))
-			|| this.#listenerRetirements.size > 0
-		);
-		// Every owned retirement is positively settled, so this stop is real.
-		if (this.#listener.state === "listening") this.#logListener("succeeded", this.#tearingDown ? "shutdown" : "closed");
-		this.#listener = { state: "off", host: null, port: null, message: null };
-		return true;
+		return settledWithinDeadline(Promise.all(pending));
 	}
 
 	// ------------------------------------------------------------ receiving side
-
-	/**
-	 * Incoming content authority is the SAME current directional receiving grant as
-	 * metadata, plus the lifecycle the grant read alone does not observe: a closing
-	 * or tearing-down coordinator authorizes nothing new. It never reads the opposite
-	 * direction, never consults a selected outgoing target, and creates no grant.
-	 */
-	#authorizeContentPeer(peerKey: PeerKey): boolean {
-		if (this.#closed || this.#tearingDown) return false;
-		return this.#authorizePeer(peerKey);
-	}
-
-	#authorizePeer(peerKey: PeerKey): boolean {
-		if (this.#receiverDenials.has(peerKey.keyId)) return false;
-		const store = this.#trustStore;
-		if (store === null) return false;
-		try {
-			const identity = store.identity;
-			if (identity === null) return false;
-			const accepted = store.acceptedPeers.get(peerKey.keyId);
-			const grant = store.grants.get(peerKey.keyId);
-			return (
-				accepted !== undefined
-				&& accepted.receiverKeyId === identity.key.keyId
-				&& peerKeysEqual(accepted.key, peerKey)
-				&& grant !== undefined
-				&& grant.receiverKeyId === identity.key.keyId
-				&& grant.peerKeyId === peerKey.keyId
-			);
-		} catch {
-			return false;
-		}
-	}
 
 	#onPairingRequest(request: PeerPairingRequest): void {
 		if (this.#closed || this.#tearingDown) {
@@ -3036,16 +2562,7 @@ class OwnedPeerCoordinator implements
 			live: () => !this.#closed && request.isPending(),
 			apply: (decision) => {
 				try {
-					if (decision !== "approve") return request.deny();
-					const applied = request.approve();
-					// An explicit fresh approval re-establishes this exact key, so a
-					// lifecycle-local denial from an earlier failed Revoke no longer
-					// applies to it.
-					if (applied) {
-						this.#receiverDenials.delete(request.peerKey.keyId);
-						this.#routes?.refresh();
-					}
-					return applied;
+					return decision === "approve" ? this.#receiving.approve(request) : request.deny();
 				} catch {
 					return false;
 				}
@@ -3096,7 +2613,7 @@ class OwnedPeerCoordinator implements
 			this.#routes = new PeerRoutes({
 				ownKey: identity.key,
 				label: machineLabel(),
-				authorize: (key) => this.#authorizeContentPeer(key),
+				authorize: (key) => this.#receiving.mayEnter(key),
 				requestReverse: (key, label, signal) => this.#requestReverse(key, label, signal),
 				accept: (stream, outbound) => {
 					if (stream.lane === "app") this.#acceptRoster(stream, outbound);
@@ -3141,14 +2658,7 @@ class OwnedPeerCoordinator implements
 					&& Date.now() < expiresAt,
 				apply: (decision) => {
 					try {
-						if (decision === "approve") {
-							const receiverKeyId = identity.key.keyId;
-							store.acceptedPeers.set({ key, label, receiverKeyId, acceptedAt: Date.now() });
-							store.grants.set({ receiverKeyId, peerKeyId: key.keyId, direction: GRANT_DIRECTION,
-								capability: GRANT_CAPABILITY, grantedAt: Date.now() });
-							this.#receiverDenials.delete(key.keyId);
-							this.#routes?.refresh();
-						}
+						if (decision === "approve") this.#receiving.grantReverse(key, label, identity.key.keyId);
 						return true;
 					} catch (error) {
 						this.#noteStorageRefusal("trust", error, true);
@@ -3365,7 +2875,7 @@ class OwnedPeerCoordinator implements
 
 	#onAppChannel(channel: PeerByteChannel): void {
 		try {
-			if (!this.#authorizeContentPeer(channel.peerKey)) throw peerError("APP_REFUSED");
+			if (!this.#receiving.mayEnter(channel.peerKey)) throw peerError("APP_REFUSED");
 			const roster = this.#attachRoutes(channel, false);
 			this.#logAcceptedConnection(channel);
 			this.#acceptRoster(roster);
@@ -3380,20 +2890,7 @@ class OwnedPeerCoordinator implements
 
 	#acceptRoster(channel: PeerByteChannel, outbound = false): void {
 		const bridge = this.#bridge;
-		// The transport gate already checked its current store facts; re-check the
-		// exact channel key here so a lifecycle-local receiving denial (for example
-		// an unsaved Revoke) refuses metadata even when persistence failed.
-		if (bridge === null || this.#closed || !this.#authorizePeer(channel.peerKey)) {
-			void channel.close().catch(() => undefined);
-			return;
-		}
-		try {
-			const binding = bridge.attach(channel);
-			if (outbound) this.#outgoingBindings.add(binding);
-			this.#trackInboundBinding(channel.peerKey.keyId, binding);
-		} catch {
-			void channel.close().catch(() => undefined);
-		}
+		this.#receiving.admit(channel, outbound, bridge === null ? null : () => bridge.attach(channel));
 	}
 
 	/**
@@ -3405,25 +2902,11 @@ class OwnedPeerCoordinator implements
 	 * protected write.
 	 */
 	#onContentChannel(contentHost: SessionContentHost, channel: PeerByteChannel, outbound = false): void {
-		if (
-			this.#contentHost !== contentHost
-			|| this.#closed
-			|| this.#tearingDown
-			|| !this.#authorizeContentPeer(channel.peerKey)
-		) {
-			void channel.close().catch(() => undefined);
-			return;
-		}
-		try {
-			const binding = contentHost.attach(channel);
-			if (outbound) this.#outgoingBindings.add(binding);
-			this.#trackInboundBinding(channel.peerKey.keyId, binding);
-		} catch {
+		this.#receiving.admit(channel, outbound, this.#contentHost === contentHost
 			// The endpoint refuses a channel that is not on the content lane, and refuses
-			// while its own retirement is unconfirmed. Either way nothing is installed and
-			// only this channel is closed.
-			void channel.close().catch(() => undefined);
-		}
+			// while its own retirement is unconfirmed.
+			? () => contentHost.attach(channel)
+			: null);
 	}
 
 	// --------------------------------------------------------------- consent UI
@@ -6795,14 +6278,6 @@ class OwnedPeerCoordinator implements
 		void channel.closed.then((info) => ended(channelCloseReason(info)), () => ended("other"));
 	}
 
-	#logListener(outcome: "succeeded" | "failed" | "unknown", reason?: NetworkEventReason): void {
-		const failed = outcome !== "succeeded";
-		logApplicationEvent({
-			event: "network.connection", kind: "lifecycle", level: failed ? "warn" : "info", outcome, reason,
-			current: failed ? "error" : reason === undefined ? "open" : "closed", ownerId: this.#currentIdentity()?.key.keyId,
-		});
-	}
-
 	#logViewerRefused(runtime: DestinationRuntime, reason: NetworkEventReason): void {
 		const route = this.#routed.get(runtime.id);
 		const retrying = route?.runtime === runtime && this.#routeRetries.has(route.route);
@@ -6876,7 +6351,7 @@ class OwnedPeerCoordinator implements
 		}
 		// Every listener command owns exactly one intent, and taking it invalidates
 		// any earlier Enable that is still waiting on identity or teardown.
-		const intent = ++this.#listenerIntentEpoch;
+		const intent = this.#receiving.claimIntent();
 		const host = hostText.trim();
 		const port = parsePeerPortText(portText, true);
 
@@ -6885,8 +6360,8 @@ class OwnedPeerCoordinator implements
 			// teardown outcome is tracked and displayed separately (an unconfirmed
 			// stop keeps an error state), so a saved "off" never claims a settled
 			// release of the port.
-			await this.#stopListener();
-			if (!this.#listenerIntentCurrent(intent)) return;
+			await this.#receiving.stop();
+			if (!this.#receiving.isCurrent(intent)) return;
 			// Apply the hosting change to the LATEST document: teardown may have
 			// overlapped a destination, suppression, history, or bell change that
 			// must survive instead of being overwritten by this captured copy.
@@ -6913,12 +6388,12 @@ class OwnedPeerCoordinator implements
 		// starts nothing rather than leaving an unsaved background listener.
 		if (!this.#savePreferences({ ...preferences, hosting }, { applyOnFailure: false })) return;
 		const identity = await this.#ensureIdentity();
-		if (!this.#listenerIntentCurrent(intent)) return;
+		if (!this.#receiving.isCurrent(intent)) return;
 		if (identity === null) {
-			this.#setListenerError(intent, NOTICE.identityUnavailable);
+			this.#receiving.fail(intent, "identity-unavailable");
 			return;
 		}
-		await this.#startListener(host, port, intent);
+		await this.#receiving.start(host, port, intent);
 	}
 
 	#commandAutoReconnect(command: Record<string, unknown>): void {
@@ -7291,91 +6766,10 @@ class OwnedPeerCoordinator implements
 			this.#emit();
 			return;
 		}
-		const store = this.#trustStore;
-		if (store === null) {
-			this.#transientNotice = NOTICE.trustUnavailable;
-			this.#emit();
-			return;
-		}
-		let trust: ReturnType<PeerStateStore["readTrustSnapshot"]>;
-		try {
-			trust = store.readTrustSnapshot();
-		} catch {
-			this.#transientNotice = NOTICE.trustUnavailable;
-			this.#emit();
-			return;
-		}
-		if (trust === null) {
-			this.#transientNotice = NOTICE.unknownPeer;
-			this.#emit();
-			return;
-		}
-		const keyIds = new Set<string>([
-			...trust.acceptedPeers.map((record) => record.key.keyId),
-			...trust.grants.map((record) => record.peerKeyId),
-		]);
-		let target: string | null = null;
-		for (const keyId of keyIds) {
-			let handle: string;
-			try {
-				handle = peerHandleFor(keyId);
-			} catch {
-				continue;
-			}
-			if (handle === peerId) {
-				target = keyId;
-				break;
-			}
-		}
-		if (target === null) {
-			this.#transientNotice = NOTICE.unknownPeer;
-			this.#emit();
-			return;
-		}
-		// This side's receiving permission only: no opposite-direction change, no
-		// session stop, no manager shutdown. The lifecycle-local denial is recorded
-		// BEFORE persistence so a failed save is still restrictive now; a fresh
-		// explicit inbound approval is what lifts it again.
-		this.#receiverDenials.add(target);
-		let failed = false;
-		try {
-			store.grants.delete(target);
-		} catch (error) {
-			failed = true;
-			this.#noteStorageRefusal("trust", error, true);
-		}
-		if (!failed) {
-			try {
-				store.acceptedPeers.delete(target);
-			} catch (error) {
-				failed = true;
-				this.#noteStorageRefusal("trust", error, true);
-			}
-		}
-		if (failed) this.#transientNotice = NOTICE.revokeFailed;
-		this.#routes?.refresh();
-		this.#stopInboundBindings(target);
+		const outcome = this.#receiving.revoke(peerId);
+		if (outcome === "unavailable") this.#transientNotice = NOTICE.trustUnavailable;
+		else if (outcome === "unknown") this.#transientNotice = NOTICE.unknownPeer;
 		this.#emit();
-	}
-
-	#stopInboundBindings(keyId: string): void {
-		const bindings = this.#inboundBindings.get(keyId);
-		if (bindings === undefined) return;
-		// Ownership is released only by a confirmed settlement. A binding whose bounded
-		// local stop could not be confirmed stays registered, marks this lifecycle's
-		// cleanup unconfirmed so shutdown rejects rather than claiming a settled revoke,
-		// and is retired again by the next listener sweep instead of having its failure
-		// swallowed here.
-		this.#inboundBindings.delete(keyId);
-		const retirement = (async (): Promise<void> => {
-			const results = await Promise.allSettled(bindings.map((binding) => binding.stop()));
-			const retained = bindings.filter((_binding, index) => results[index]?.status === "rejected");
-			if (retained.length === 0) return;
-			this.#resourceCleanupFailed = true;
-			this.#retainInboundBindings(retained);
-			this.#emit();
-		})();
-		this.#trackNetworkRetirement(retirement);
 	}
 
 	// --------------------------------------------------------------- snapshots
@@ -7619,8 +7013,7 @@ class OwnedPeerCoordinator implements
 	 * may be cancelled; everything else refuses the repair instead.
 	 */
 	#networkQuiescent(): boolean {
-		if (this.#host !== null || this.#listener.state === "listening" || this.#listener.state === "starting") return false;
-		if (this.#listenerRetirements.size > 0 || this.#listenerRetirementUnconfirmed) return false;
+		if (!this.#receiving.read().quiescent) return false;
 		// A connection or inbound binding that is still closing owns state too.
 		if (this.#pendingNetworkRetirements.size > 0) return false;
 		if (this.#resourceCleanupFailed || this.#contentCleanupUnconfirmed) return false;
@@ -7631,7 +7024,6 @@ class OwnedPeerCoordinator implements
 			}
 			if (runtime.state === "connected" || runtime.state === "connecting" || runtime.state === "pairing") return false;
 		}
-		for (const bindings of this.#inboundBindings.values()) if (bindings.length > 0) return false;
 		return true;
 	}
 
@@ -8182,6 +7574,7 @@ class OwnedPeerCoordinator implements
 			} : {}),
 		});
 		const consents = this.#consents.snapshot();
+		const { state, host, port, failure } = this.#receiving.read().listener;
 		const storage = this.#storageSnapshot();
 		const savedHosts = preferences && Object.freeze(preferences.destinations.map((d) => this.#hostSnapshot(d)));
 		const hosts = savedHosts && this.#ownerHosts(savedHosts);
@@ -8190,7 +7583,7 @@ class OwnedPeerCoordinator implements
 			status: this.#status(),
 			settings,
 			identityFingerprint: latched ? null : this.#identityFingerprint(),
-			listener: Object.freeze({ ...this.#listener }),
+			listener: Object.freeze({ state, host, port, message: failure === null ? null : LISTENER_NOTICE[failure] }),
 			hosts,
 			...(savedHosts && hosts !== savedHosts ? { savedHosts } : {}),
 			trustedPeers: latched ? null : this.#trustedPeers(),

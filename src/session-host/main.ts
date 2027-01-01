@@ -22,6 +22,12 @@ import {
 import { composeHostFrame, computeHostLayout, type HostFocus, type HostLayout, type HostPaneRect, type RenderedSidebar } from "./compositor";
 import { chooseExitedRestart } from "./exited-restart";
 import {
+  createFeatureFrameOwner,
+  type FormGeometry,
+  type RemoteCloseTarget,
+  type RemoteDeleteTarget,
+} from "./feature-frame-owner";
+import {
   createSessionHostFrameWriter,
   type SessionHostFrameDisposition,
   type SessionHostFrameWriter,
@@ -32,8 +38,16 @@ import { openLocalReviewSettings, openLocalReviewSettingsForTarget, type LocalRe
 import { createOwnerReviewSettingsHandler } from "./remote-review-settings-owner";
 import { openRemoteReviewSettings } from "./remote-review-settings-viewer";
 import { runTargetedReviewSettings, type ReviewSettingsRemoteTarget, type SidebarReviewSettingsHost } from "./review-settings-ui";
-import type { SidebarReviewSettingsPresentation } from "./sidebar";
 import { normalizeNativeSourceInput, parseMouseInput, translateInput, KeyboardCapabilityObserver, type ParsedMouseInput } from "./input";
+import {
+  samePaneGeometry,
+  sameRemoteCloseRow,
+  sameRemoteEditRow,
+  sameRemoteNativeEditRow,
+  type MouseFramePresentation,
+  type RemoteDrawnContent,
+} from "./mouse-presentation";
+import { createOuterPointer } from "./outer-pointer";
 import {
   InstanceManager,
   type CreateInstanceOptions,
@@ -116,8 +130,6 @@ import type {
 } from "./network/peer-saved";
 import type {
   PeerCoordinator,
-  PeerConsentPresentation,
-  PeerStorageRepairPresentation,
   PeerSavedUiDeleteIntent,
   PeerSavedUiDeletePrepareIntent,
   PeerSavedUiResumeIntent,
@@ -135,7 +147,6 @@ import {
 import {
   readRemoteInputModes,
   readRemoteNativeIoSource,
-  sameNativeIoReceipt,
   sameTerminalInputModes,
   type CanonicalSessionGeometry,
   type WrittenRemoteNativeInput,
@@ -227,20 +238,13 @@ import {
   REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE,
   type SidebarAction,
   type SidebarHostResourcesTarget,
-  type SidebarCreateFormPresentation,
-  type SidebarEditFormPresentation,
   type SidebarFieldFactoryOptions,
   type SidebarItem,
   type SidebarMainOwnerKey,
-  type SidebarMousePresentation,
   type SidebarNativeCliTarget,
   type SidebarNativeRefreshResult,
   type SidebarRemoteCloseRow,
-  type SidebarRemoteEditRow,
-  type SidebarRemoteNativeEditRow,
-  type SidebarSavedPickerPresentation,
   type SidebarSavedRow,
-  type SidebarScrollDirection,
 } from "./sidebar";
 import {
   createRemoteSavedOperations,
@@ -373,13 +377,6 @@ function currentDay(): number {
  * nothing is saved, selected, stopped, removed, or retargeted.
  */
 const ROSTER_REORDER_REFUSED_MESSAGE = "Session order change refused; the roster order is unchanged";
-/**
- * Delay of one stationary edge-hold step of a session-card drag (#477). Main
- * owns the ONE timer; every step is bound to the presentation the frame writer
- * actually wrote, the Sidebar performs the scroll, and a step that cannot scroll
- * stops rather than spinning.
- */
-const SESSION_POINTER_EDGE_STEP_MS = 120;
 const ROSTER_OWNERSHIP_MESSAGE = "Session host ownership was not confirmed released; a later host will refuse to start until it is resolved.";
 const ROSTER_RETAINED_MESSAGE = "Session host ownership is retained because shutdown did not settle.";
 /** How many native managed handoff failures one shutdown report may name. */
@@ -518,85 +515,6 @@ type MainObserver = Pick<KeyboardCapabilityObserver, "flags" | "wait" | "dispose
 type MainWriter = Pick<SessionHostFrameWriter, "start" | "submit" | "close">
   & Partial<Pick<SessionHostFrameWriter, "invalidate" | "hasPendingFrame" | "requestFrameRefresh" | "expedite">>;
 
-interface MouseFramePresentation {
-  readonly layout: HostLayout;
-  readonly focus: SidebarController["focus"];
-  readonly sidebar: SidebarMousePresentation;
-  /** Current active LOCAL owner only when its complete native frame matched this layout. */
-  readonly nativeOwnerId: string | undefined;
-  /**
-   * The rectangle the owner's frame actually filled inside the native pane (#474).
-   * A session smaller than this pane is drawn at the pane's top-left corner and
-   * padded, so positional authority ends where this rectangle ends.
-   */
-  readonly nativeContent: HostPaneRect | undefined;
-  /**
-   * The uncovered rectangle the selected REMOTE viewport filled in this frame and
-   * the exact subscription that viewport was drawn from, only when the compositor
-   * actually drew that remote source in Main: never for a form-replaced or
-   * overlay-covered pane, a status-only (no-surface) remote frame, or a local row.
-   * It is the remote counterpart of `nativeContent` for the host-owned roster
-   * focus-only click, and never input or copy authority. The publish sequence is
-   * deliberately absent, so ordinary output never revokes it.
-   */
-  readonly remoteContent: RemoteDrawnContent | undefined;
-  /** Canonical size/revision the drawn content came from, when the manager reported one. */
-  readonly nativeGeometry: CanonicalSessionGeometry | undefined;
-  /**
-   * Generalized identity of the ONE source this frame actually drew: `local|<row>`
-   * for a live local owner, or the exact remote kind/host/run/row/generation and
-   * native conversation epoch for a selected remote viewport. Undefined when
-   * nothing defensible was drawn. `nativeOwnerId` stays local-only for the
-   * existing positional/clipboard validators; this key is what makes a source
-   * replacement (a different host, row, run, selection, or conversation) a
-   * semantic boundary even when the composed bytes are identical.
-   */
-  readonly contentKey: string | undefined;
-  /**
-   * The full drawn-source receipt descriptor: the content key plus the exact
-   * subscription, publish sequence, canonical geometry revision, and the actual
-   * uncovered rectangle. Only the copy carried by the presentation the writer
-   * reported as `written` is a receipt; a queued, held, or superseded candidate
-   * never becomes one.
-   */
-  readonly contentSource: string | undefined;
-  /**
-   * Geometry epoch of the remote-close highlight receipt. A resize advances the
-   * live epoch, so a presentation written before it can never authorize a Close
-   * after the terminal reflowed — even when the reflow returns to the same size
-   * before anything is repainted, and even if an older in-flight write settles.
-   */
-  readonly remoteCloseEpoch: number;
-  /**
-   * Actual-written remote native IO receipt of THIS frame, only while the frame
-   * drew the selected remote viewport uncovered inside Main. Absent for local
-   * rows, covered panes, and for legacy display-only streams that publish no
-   * host-written source. Never authority: the input and copy paths re-prove every
-   * current fact on each protected attempt.
-   */
-  readonly nativeInput: WrittenRemoteNativeInput | undefined;
-}
-
-/**
- * What one frame drew of the selected remote viewport: its rectangle, the
- * subscription, and the owner's canonical geometry revision. An owner-side
- * reflow back to the same size is a new revision even when nothing on this
- * viewer moved.
- */
-interface RemoteDrawnContent {
-  readonly rect: HostPaneRect;
-  readonly subscriptionId: string;
-  readonly geometryRevision: number;
-}
-
-function sameRemoteDrawnContent(a: RemoteDrawnContent | undefined, b: RemoteDrawnContent | undefined): boolean {
-  return a === undefined
-    ? b === undefined
-    : b !== undefined && a.subscriptionId === b.subscriptionId
-      && a.geometryRevision === b.geometryRevision
-      && samePaneGeometry(a.rect, b.rect);
-}
-
 /**
  * The ONE content source Main displays: one local manager row, or one exact
  * remote owner run/row observed in a connected destination's roster. A remote
@@ -672,158 +590,12 @@ type MainPeerCoordinator = PeerCoordinator
   & Partial<Pick<PeerCoordinatorWithSaved, "ownerSaved">>
   & Partial<PeerCoordinatorWithRemoteReviewSettingsExchange>;
 
-interface SavedDeleteConfirmationFrame {
-  readonly renderToken: number;
-  readonly cols: number;
-  readonly rows: number;
-  /**
-   * REMOTE Saved delete only: the exact owner target Main itself prepared (never
-   * a file path, caption, or token alone) plus the form-slot pane and Main epochs
-   * this dialog frame was composed under. A Local delete confirmation never
-   * carries it, and the Local delete path never accepts a frame that does.
-   */
-  readonly remote?: RemoteSavedDeleteFrameContext;
-  settled: boolean;
-}
-
-/**
- * The one owner Delete target Main prepared: the exact frozen picker, query
- * revision, destination, owner run, and owner catalog/result/entry handles of a
- * Delete-prepare the owner answered with `confirmation-required`. `serial` makes
- * every new preparation (even of the same entry) a different confirmation source.
- */
-interface RemoteSavedPrepared {
-  readonly serial: number;
-  readonly pickerId: number;
-  readonly revision: number;
-  readonly hostId: string;
-  readonly hostRunId: string;
-  readonly catalogId: string;
-  readonly resultId: string;
-  readonly entryId: string;
-}
-
-interface RemoteSavedDeleteFrameContext {
-  readonly prepared: RemoteSavedPrepared;
-  readonly pane: HostPaneRect;
-  readonly epoch: number;
-  /** Semantic source identity of this remote confirmation (never a render token). */
-  readonly sourceKey: string;
-}
-
-/**
- * One remote Saved picker frame Main handed the writer: the Sidebar's own frozen
- * presentation (token, view epoch, picker, revision, destination, run, catalog,
- * result, selection, drawn entry ids, pane size) plus the outer terminal size,
- * the form-slot pane rectangle, and Main's remote Saved epoch it was composed
- * under. It becomes a receipt only when the writer reports THIS frame written
- * (or an unchanged repaint of this same already-settled frame).
- */
-interface RemoteSavedPickerFrame {
-  readonly presentation: SidebarSavedPickerPresentation;
-  readonly terminalCols: number;
-  readonly terminalRows: number;
-  readonly pane: HostPaneRect;
-  readonly epoch: number;
-  settled: boolean;
-}
-
-interface PeerConsentConfirmationFrame extends PeerConsentPresentation {
-  readonly cols: number;
-  readonly rows: number;
-  settled: boolean;
-}
-
-/**
- * One storage-repair confirmation candidate (Refs #494): the frozen assessment
- * generation and the sidebar's token for this exact drawn Repair frame, plus the
- * terminal geometry it was composed at. Only a frame the actual writer reported
- * as written (or an unchanged repaint of this already-settled candidate) is
- * repair authority; the coordinator still re-proves eligibility itself.
- */
-interface PeerRepairConfirmationFrame extends PeerStorageRepairPresentation {
-  readonly cols: number;
-  readonly rows: number;
-  settled: boolean;
-}
-
-/**
- * One drawn Network opt-in highlight (#788) at the terminal geometry it was
- * composed at. Only a frame the actual writer reported as written (or an
- * unchanged repaint of this already-settled candidate) lets Enter toggle it.
- */
-interface PeerOptInFrame {
-  readonly renderToken: number;
-  readonly cols: number;
-  readonly rows: number;
-  settled: boolean;
-}
-
-/**
- * One frozen remote-close confirmation candidate: the minimal owner target and
- * the monotonic generation the dialog was opened with, plus the token the
- * sidebar minted for this exact drawn frame and the terminal geometry it was
- * composed at. Only a frame the actual writer reported as written (or as an
- * unchanged repaint of a frame this same candidate already settled) is proof.
- */
-interface RemoteCloseConfirmationFrame {
-  readonly target: {
-    readonly hostId: string;
-    readonly hostRunId: string;
-    readonly rowId: string;
-  };
-  /** Bounded display title of the frozen target. Never part of any identity. */
-  readonly title: string;
-  readonly generation: number;
-  readonly renderToken: number;
-  readonly cols: number;
-  readonly rows: number;
-  settled: boolean;
-}
-
-type ReviewSettingsFrame = SidebarReviewSettingsPresentation & {
-  readonly terminalCols: number;
-  readonly terminalRows: number;
-  readonly epoch: number;
-  settled: boolean;
-};
-
-/** Exact written Edit form, fenced by a Pi tuple or the drawn Codex selection. */
-type EditFormFrame = SidebarEditFormPresentation & {
-  readonly terminalCols: number;
-  readonly terminalRows: number;
-  readonly epoch: number;
-  settled: boolean;
-};
-
-/**
- * One frozen New-form frame: exactly what the sidebar drew (host identity, the
- * DTO's observed owner run, and the canonical workspace the field held), the
- * OUTER terminal geometry it was composed at, the form PANE rectangle the
- * sidebar actually rendered into, the geometry epoch it belongs to, and the
- * monotonic token that names it. Only a frame the actual writer reported as
- * written (or an unchanged repaint of a candidate this same frame already
- * settled) is proof that the operator sees this exact form.
- *
- * Terminal and pane geometry are deliberately separate facts: the pane is the
- * layout's form rect (wide) or its overlay rect (narrow), never the terminal
- * size, and a comparison across the two can never settle.
- */
-interface CreateFormFrame extends SidebarCreateFormPresentation {
-  /** Outer terminal columns/rows this composition was made at. */
-  readonly terminalCols: number;
-  readonly terminalRows: number;
-  /** Geometry epoch; a resize retires every frame composed before it. */
-  readonly epoch: number;
-  settled: boolean;
-}
-
 /**
  * One bounded remote New attempt: the exact submitted destination, owner run,
- * workspace, form generation, and written receipt, plus the terminal AND form
- * pane geometry and the geometry epoch that receipt belonged to. Every fact was
- * captured at submission and is never re-derived from a later roster index,
- * label, selection, or layout; the owner host revalidates its own run.
+ * workspace, form generation, and written receipt, plus the exact geometry that
+ * receipt was written at. Every fact was captured at submission and is never
+ * re-derived from a later roster index, label, selection, or layout; the owner
+ * host revalidates its own run.
  */
 interface CreateOnPeerAttempt {
   readonly requestId: number;
@@ -832,11 +604,7 @@ interface CreateOnPeerAttempt {
   readonly workspace: string;
   readonly formGeneration: number;
   readonly renderToken: number;
-  readonly terminalCols: number;
-  readonly terminalRows: number;
-  readonly paneCols: number;
-  readonly paneRows: number;
-  readonly epoch: number;
+  readonly geometry: FormGeometry;
   /** Present only for an explicit native remote create; never defaulted or inferred. */
   readonly backend?: NativeCliBackend;
   /** The exact owner-advertised target id this attempt was built for. */
@@ -847,122 +615,6 @@ interface CreateOnPeerAttempt {
    * attempt uses, re-proved by every `stillCurrent`, and never dropped.
    */
   readonly createWorkspace?: true | WorkspaceClone;
-}
-
-function sameMouseAuthorization(a: MouseFramePresentation, b: MouseFramePresentation): boolean {
-  // Focus and owner are part of native click authorization even when a
-  // too-small fallback and a hidden native cursor make the composed bytes
-  // identical. Keep their transitions behind the writer's written boundary.
-  if (a.focus !== b.focus || a.nativeOwnerId !== b.nativeOwnerId) return false;
-  const pane = (rect: HostPaneRect | undefined): readonly number[] | null => rect === undefined
-    ? null
-    : [rect.column, rect.row, rect.cols, rect.rows];
-  if (a.layout.sidebarOverlay !== b.layout.sidebarOverlay
-    || pane(a.layout.sidebar)?.join(",") !== pane(b.layout.sidebar)?.join(",")
-    || pane(a.layout.form)?.join(",") !== pane(b.layout.form)?.join(",")) return false;
-  // The drawn content rectangle and the canonical size it was drawn from are part
-  // of positional authority (#474). A session that grew or shrank behind a queued
-  // replacement frame crosses the writer's written boundary before newly exposed
-  // padding, or a new size, authorizes anything at all.
-  const rect = (value: HostPaneRect | undefined): string => value === undefined
-    ? ""
-    : `${value.column}:${value.row}:${value.cols}:${value.rows}`;
-  const geometry = (value: CanonicalSessionGeometry | undefined): string => value === undefined
-    ? ""
-    : `${value.cols}x${value.rows}@${value.revision}`;
-  if (rect(a.nativeContent) !== rect(b.nativeContent)
-    || !sameRemoteDrawnContent(a.remoteContent, b.remoteContent)
-    || geometry(a.nativeGeometry) !== geometry(b.nativeGeometry)) return false;
-  // The drawn source itself is part of authorization: a different local row, a
-  // different remote host/run/row/selection, or a new native conversation epoch
-  // needs its own written frame before anything is authorized against it, even
-  // when the composed bytes happen to match.
-  if (a.contentKey !== b.contentKey) return false;
-  if (a.layout.sidebar === undefined && a.layout.form === undefined) return true;
-  return a.sidebar.authorizationKey === b.sidebar.authorizationKey;
-}
-
-/** Native tuple and owner labels are part of the written Edit intent. */
-function sameRemoteEditRow(a: SidebarRemoteEditRow | undefined, b: SidebarRemoteEditRow | undefined): boolean {
-  if (a === undefined || b === undefined) return a === b;
-  return a.hostId === b.hostId && a.hostRunId === b.hostRunId && a.rowId === b.rowId
-    && a.nativeSessionId === b.nativeSessionId && a.nativeSessionEpoch === b.nativeSessionEpoch
-    && a.row === b.row && a.height === b.height && a.cols === b.cols && a.rows === b.rows
-    && a.focus === b.focus
-    && a.title === b.title && a.hostLabel === b.hostLabel;
-}
-
-/** A selection-only change needs its own write, even when the card text is identical. */
-function sameRemoteNativeEditRow(
-  a: SidebarRemoteNativeEditRow | undefined,
-  b: SidebarRemoteNativeEditRow | undefined,
-): boolean {
-  if (a === undefined || b === undefined) return a === b;
-  return a.hostId === b.hostId && a.hostRunId === b.hostRunId && a.rowId === b.rowId
-    && a.backend === b.backend && a.nativeNameSelection === b.nativeNameSelection
-    && a.row === b.row && a.height === b.height && a.cols === b.cols && a.rows === b.rows
-    && a.focus === b.focus
-    && a.title === b.title && a.hostLabel === b.hostLabel;
-}
-
-/**
- * Value equality for one written remote-close highlight. Only the minimal owner
- * target, the drawn row/height, the pane geometry, the focus domain, and the
- * condensed preflight facts matter: never object identity, never the sidebar's
- * mouse-authorization key, and never the native conversation tuple, labels, or
- * content stream. A moved highlight, a reordered/reflowed row, or a changed
- * idleness/progress observation is a different written frame.
- */
-function sameRemoteCloseRow(a: SidebarRemoteCloseRow | undefined, b: SidebarRemoteCloseRow | undefined): boolean {
-  if (a === undefined || b === undefined) return a === b;
-  return a.hostId === b.hostId
-    && a.hostRunId === b.hostRunId
-    && a.rowId === b.rowId
-    && a.row === b.row
-    && a.height === b.height
-    && a.cols === b.cols
-    && a.rows === b.rows
-    && a.focus === b.focus
-    && a.lifecycle === b.lifecycle
-    && a.hasLiveProcess === b.hasLiveProcess
-    && a.idle === b.idle;
-}
-
-function sameRemoteCloseTarget(
-  a: { readonly hostId: string; readonly hostRunId: string; readonly rowId: string },
-  b: { readonly hostId: string; readonly hostRunId: string; readonly rowId: string },
-): boolean {
-  return a.hostId === b.hostId && a.hostRunId === b.hostRunId && a.rowId === b.rowId;
-}
-
-function samePaneGeometry(a: HostPaneRect | undefined, b: HostPaneRect | undefined): boolean {
-  return a === undefined
-    ? b === undefined
-    : b !== undefined && a.column === b.column && a.row === b.row && a.cols === b.cols && a.rows === b.rows;
-}
-
-function sameNativePaneGeometry(a: HostLayout, b: HostLayout): boolean {
-  return a.cols === b.cols && a.rows === b.rows
-    && a.sidebarOverlay === b.sidebarOverlay
-    && !a.sidebarOverlay && a.sidebar !== undefined && b.sidebar !== undefined
-    && a.form === undefined && b.form === undefined
-    && samePaneGeometry(a.native, b.native)
-    && samePaneGeometry(a.sidebar, b.sidebar);
-}
-
-/**
- * The roster-focused frame drew the same ONE Main content source (a live local
- * owner or the selected remote viewport) in the same uncovered rectangle and pane
- * geometry as `b`. Shared by the local and remote focus-only click; each source
- * still proves its own current target separately.
- */
-function sameMainFocusClickTarget(a: MouseFramePresentation, b: MouseFramePresentation): boolean {
-  return a.focus === "sidebar" && b.focus === "sidebar"
-    && a.contentKey !== undefined && a.contentKey === b.contentKey
-    && a.nativeOwnerId === b.nativeOwnerId
-    && samePaneGeometry(a.nativeContent, b.nativeContent)
-    && sameRemoteDrawnContent(a.remoteContent, b.remoteContent)
-    && sameNativePaneGeometry(a.layout, b.layout);
 }
 
 type MainStdin = EventEmitter & { isTTY?: boolean; readableEnded?: boolean };
@@ -1230,11 +882,6 @@ class HostShortcutStartupFailure extends Error {}
 
 type RowResumeReadiness = "ready" | "pending" | "failed";
 
-function containsHostPoint(rect: HostPaneRect, column: number, row: number): boolean {
-  return column >= rect.column && column < rect.column + rect.cols
-    && row >= rect.row && row < rect.row + rect.rows;
-}
-
 /**
  * The rectangle a native frame actually filled inside the native pane (#474).
  *
@@ -1255,89 +902,6 @@ function nativeContentRect(pane: HostPaneRect, frame: { cols: number, rows: numb
 function sameCanonicalGeometry(a: CanonicalSessionGeometry | undefined, b: CanonicalSessionGeometry | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   return a.cols === b.cols && a.rows === b.rows && a.revision === b.revision;
-}
-
-/**
- * Outer terminal mouse-reporting mode number for one observed tracking mode; the
- * same mapping the local child path already uses. `none` requests no capture, and
- * `sgr-pixels` is never requested because positional input is expressed in cells.
- */
-function mouseTrackingNumber(tracking: TerminalInputModes["mouseTracking"]): number | undefined {
-  return tracking === "x10" ? 9
-    : tracking === "vt200" ? 1000
-      : tracking === "drag" ? 1002
-        : tracking === "any" ? 1003
-          : undefined;
-}
-
-/**
- * The ONE terminal-ownership state Main holds for a pressed mouse button. The
- * states are mutually exclusive per button, which is what makes
- * `mouseButtonOwnership` the only held-button authority (see its declaration).
- *
- * `"scrollbar"` is the held thumb drag of the roster's drawn scrollbar lane
- * (#613): like the session-card gesture it owns its button's motion and release
- * for the whole gesture wherever the pointer travels, and it upgrades outer
- * reporting only for that one gesture. `"retired-scrollbar"` is the same
- * abandoned-press fence for that gesture. Both retired fences outlive their
- * gesture only until that button's matching release, a replacement press, or
- * teardown, so a release can never reach a child without its press.
- *
- * `"review-list"` is one held Review-settings list row press (#723): like the
- * card and lane gestures it owns its button's motion and release for the whole
- * gesture wherever the pointer travels, and it raises outer reporting to drag
- * mode only for that one gesture — that is what lets Main see the pointer leave
- * the row and retire the press, so a drag away and back can never activate it.
- * `"retired-review-list"` is the same abandoned-press fence for that gesture.
- * Neither activates anything on its own: only the Sidebar's completed click can.
- *
- * `"main-focus"` is the roster focus-only click on Main content (local or remote).
- * Its press was consumed by the host, and the focus change can raise outer
- * reporting to the owner's own drag/any mode, so unlike ordinary `"host"` press
- * bookkeeping it is never discarded by the mouse-mode rules: it fences that
- * button's motion and release until the matching release, a replacement press,
- * or teardown. `"main-focus-legacy"` is the same fence for a press received in
- * legacy X10 encoding, whose release never names its button: it also ends once
- * the anonymous legacy releases account for every button reported down.
- */
-type MouseButtonOwnership =
-  | "host"
-  | "main-focus"
-  | "main-focus-legacy"
-  | "session"
-  | "retired-session"
-  | "scrollbar"
-  | "retired-scrollbar"
-  | "review-list"
-  | "retired-review-list";
-
-function mouseButtonId(mouse: ParsedMouseInput, legacyMouse = false): number | undefined {
-  if (mouse.wheel) return undefined;
-  // Keep the extended-button bit (SGR buttons 8-11) so a side button never
-  // aliases the left/middle/right button it shares low bits with; strip only the
-  // modifier and motion flags. Button code 3 is the unidentified release; only a
-  // legacy packet uses low bits 3 alone (an extended legacy release) for it.
-  const id = mouse.button & 0x83;
-  return id === 3 || (legacyMouse && (id & 3) === 3) ? undefined : id;
-}
-
-function isMouseButtonPress(mouse: ParsedMouseInput): boolean {
-  return !mouse.release && !mouse.motion && !mouse.wheel && mouseButtonId(mouse) !== undefined;
-}
-
-function isLeftMousePress(mouse: ParsedMouseInput): boolean {
-  return isMouseButtonPress(mouse) && mouse.button === 0;
-}
-
-/**
- * Wheel notch direction of one parsed report: -1 up, +1 down, undefined for a
- * horizontal notch. SGR and X10 encode the notch in the two low button bits
- * (0 up, 1 down, 2 right, 3 left); motion and modifier bits sit above them.
- */
-function wheelNotchDirection(mouse: ParsedMouseInput): SidebarScrollDirection | undefined {
-  if (!mouse.wheel) return undefined;
-  const notch = mouse.button & 3;
-  return notch === 0 ? -1 : notch === 1 ? 1 : undefined;
 }
 
 /**
@@ -1877,9 +1441,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let peerUiSnapshot: PeerUiSnapshot | undefined;
   let peerNetworkSettled = true;
   const peerBellAttempts = new Set<string>();
-  let peerConsentConfirmationFrame: PeerConsentConfirmationFrame | undefined;
-  let peerRepairConfirmationFrame: PeerRepairConfirmationFrame | undefined;
-  let peerOptInFrame: PeerOptInFrame | undefined;
   let terminalStartAttempted = false;
   let terminalStarted = false;
   let observerListenerAttached = false;
@@ -2034,34 +1595,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let nativeManagedLane: NativeManagedHostLane | undefined;
   let nativeManagedDrain: Promise<NativeManagedOwnerCustodyDrainResult> | undefined;
   let layout: HostLayout | undefined;
-  let displayedMousePresentation: MouseFramePresentation | undefined;
-  let latestMousePresentation: MouseFramePresentation | undefined;
-  let savedDeleteConfirmationFrame: SavedDeleteConfirmationFrame | undefined;
-  /** The one frozen remote-close confirmation candidate of the last composition. */
-  let remoteCloseConfirmationFrame: RemoteCloseConfirmationFrame | undefined;
-  /**
-   * The one New-form frame the last composition actually handed the writer, and
-   * the ONLY proof a remote New submission may rely on: it becomes authority
-   * only when that exact candidate is reported written.
-   */
-  let createFormFrame: CreateFormFrame | undefined;
-  let editFormFrame: EditFormFrame | undefined;
-  /**
-   * The review-settings frame (#653) Main composed and is waiting to see
-   * written: its sidebar token plus the outer geometry/epoch it belongs to.
-   * Only an actual write of THIS frame settles the sidebar's action receipt.
-   */
-  let reviewSettingsFrame: ReviewSettingsFrame | undefined;
-  /** Consumed UI frame tokens never authorize another send, including redraws. */
-  let consumedRemoteRenameToken = 0;
-  /**
-   * Advances on every terminal reflow/geometry retirement. A remote-New receipt
-   * carries the epoch it was composed under, so a resize that returns to the same
-   * dimensions before anything is repainted can never revive a stale receipt.
-   * Ordinary renders, roster updates, and the pending-status repaint of an
-   * already submitted form deliberately do NOT advance it.
-   */
-  let createFormEpoch = 0;
   /**
    * The ONE remote New request in flight on this host. It is deliberately not a
    * queue: a second submission while it is outstanding is refused truthfully
@@ -2115,106 +1648,42 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let negotiationReady = false;
   let observedFlags = 0;
   let passiveInputListener: ((data: string | Buffer) => void) | undefined;
-  let mouseTrackingMode: number | undefined;
-  let mouseSgrEnabled = false;
   /**
-   * Main's ONE held-button authority: a button id in this map names a press Main
-   * owns, in exactly one state.
-   * - "host": a press over a host pane (or a host Main-pane focus click) stays
-   *   host-owned through drag/motion and release, even if the pointer crosses
-   *   into Main after activation.
-   * - "session": the one host-owned session-card pointer gesture (#477), a left
-   *   press the Sidebar accepted against the roster the written frame actually
-   *   drew. Main holds only that the terminal must keep fencing this button;
-   *   the pending press, the transient source/target, the preview, and the list
-   *   window stay in the Sidebar, so this is never a second copy of the order.
-   * - "retired-session": a captured session gesture Main abandoned (hide or
-   *   coverage, a reflow, TTY handoff, a Sidebar membership/lifecycle
-   *   retirement, or maps that stopped authorizing pointer input). The physical
-   *   release of such a press must never reach a local or remote child without
-   *   its press, so the fence outlives the gesture until that matching release,
-   *   a replacement press of that button, or terminal teardown.
-   * - "scrollbar" / "retired-scrollbar": the same two states for the roster's
-   *   drawn scrollbar lane (#613). A captured thumb press owns its button for
-   *   the whole drag, and a lane gesture Main abandoned keeps fencing that
-   *   button until its matching release, so neither the drag nor its release
-   *   can reach a local or remote session. The lane moves only the roster's own
-   *   list window; it activates nothing.
-   * Because a button has exactly one state, a release consumes one entry and no
-   * consumer has to keep overlapping holders synchronized. Only the bounded
-   * terminal button ids can ever be present, so the derived reads below scan a
-   * bounded map rather than maintaining a second session-button mirror.
+   * The ONE owner of pointer input: written-frame evidence, held buttons, the
+   * outer reporting modes, and the edge-hold timer. Main offers it frames and
+   * lifecycle events, and applies what each routed report asks for.
    */
-  const mouseButtonOwnership = new Map<number, MouseButtonOwnership>();
-  // Legacy releases do not name a button. Every observed press is noted (owned
-  // or not) so a legacy focus fence retires only when the anonymous releases
-  // account for all reported buttons, never when an unrelated button might have
-  // ended. This only resolves anonymous releases; it never authorizes routing.
-  const reportedDownButtons = new Set<number>();
-  let anonymousMouseReleases = 0;
-
-  /** True while a legacy-encoded focus-only press still waits for its release. */
-  function hasLegacyMainFocusFence(): boolean {
-    return [...mouseButtonOwnership.values()].includes("main-focus-legacy");
-  }
-  /** Main's ONE edge-hold timer for a captured session drag; re-armed only by written frames. */
-  let sessionPointerEdgeTimer: ReturnType<typeof setTimeout> | undefined;
-
-  /** The button of Main's one live session-card gesture, derived from the store. */
-  function sessionPointerHeldButton(): number | undefined {
-    for (const [button, owner] of mouseButtonOwnership) {
-      if (owner === "session") return button;
-    }
-    return undefined;
-  }
-
+  const pointer = createOuterPointer({
+    facts: () => ({
+      phase: shutdownRequested ? "stopped" : externalEditorActive ? "suspended" : "active",
+      terminalStarted: terminal !== undefined && terminalStarted,
+      layout,
+      sidebar,
+    }),
+    requestedCapture: requestedMouseCapture,
+    sourceIsCurrent: focusClickSourceIsCurrent,
+    write: writeOwnedMouseSequence,
+    requestRedraw: scheduleRedraw,
+  });
   /**
-   * The button of Main's one live scrollbar-thumb drag (#613), derived from the
-   * same store. A button has exactly one owner, so a held card drag and a held
-   * lane drag can never both claim it, and neither gesture has a second mirror
-   * of its state to keep in sync.
+   * The ONE owner of what a confirming action may still name: which drawn
+   * dialogs, forms, and pickers the writer actually wrote. Main offers it every
+   * composition and lifecycle event, and hands each claim to it before acting.
    */
-  function scrollbarPointerHeldButton(): number | undefined {
-    for (const [button, owner] of mouseButtonOwnership) {
-      if (owner === "scrollbar") return button;
-    }
-    return undefined;
-  }
-
-  /**
-   * The button of Main's one held Review-settings list press (#723), derived
-   * from the same store. A button has exactly one owner, so a held card drag,
-   * a held lane drag, and a held list press can never share one button, and
-   * none of them keeps a second mirror of its state.
-   */
-  function reviewPointerHeldButton(): number | undefined {
-    for (const [button, owner] of mouseButtonOwnership) {
-      if (owner === "review-list") return button;
-    }
-    return undefined;
-  }
-
-  /**
-   * Drops only ordinary host-pane press bookkeeping. A retired session fence is
-   * deliberately NOT part of it: the mouse-mode rules may discard a host-pane
-   * press they can never see the release of, while a captured session press
-   * keeps fencing its button until that release arrives.
-   */
-  function clearHostButtonOwnership(): void {
-    for (const [button, owner] of [...mouseButtonOwnership]) {
-      if (owner === "host") mouseButtonOwnership.delete(button);
-    }
-  }
-  /**
-   * Session-pointer authority is fenced by a geometry generation, the same way
-   * the remote form/input receipts are: any outer reflow — including one that
-   * returns to the previous size before anything is repainted — revokes it until
-   * a frame SUBMITTED after that reflow is actually written. Authorization
-   * equality alone cannot prove that, because a roundtrip reflow composes a
-   * candidate whose panes match the last written frame.
-   */
-  let pointerGeometryGeneration = 0;
-  let pointerMapsWrittenGeneration = 0;
+  const features = createFeatureFrameOwner({
+    facts: () => ({
+      phase: shutdownRequested ? "stopped" : externalEditorActive ? "suspended" : "active",
+      terminalStarted: terminal !== undefined && terminalStarted,
+      sidebar,
+    }),
+    screen: () => terminal === undefined ? undefined : {
+      cols: clampDimension(terminal.columns, 80),
+      rows: clampDimension(terminal.rows, 24),
+    },
+    layoutAt: currentHostLayout,
+    preparedDelete: () => remoteSavedPrepared,
+    requireWrite: () => writer?.invalidate?.(),
+  });
   let forcedCount = 0;
   let remainingCount = 0;
   let shutdownPromise: Promise<void> | undefined;
@@ -2252,17 +1721,11 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   /**
    * The frozen written-frame geometry of each checked Local create (#493) whose
    * one-shot receipt was consumed, keyed by request id until it launches or is
-   * refused. A request queued for negotiation keeps the exact terminal size, form
-   * pane size, and geometry epoch its receipt belonged to, so a resize (even one
-   * that returns to the same size) retires it before anything is created.
+   * refused. A request queued for negotiation keeps the exact geometry its receipt
+   * belonged to, so a resize (even one that returns to the same size) retires it
+   * before anything is created.
    */
-  const createWorkspaceFrameProofs = new Map<number, {
-    readonly terminalCols: number;
-    readonly terminalRows: number;
-    readonly paneCols: number;
-    readonly paneRows: number;
-    readonly epoch: number;
-  }>();
+  const createWorkspaceFrameProofs = new Map<number, FormGeometry>();
   // Deliberate saved-conversation picker (issue 323): the last accepted
   // catalog mints admissions; listing controllers are aborted on dismiss and
   // shutdown so late completions never contribute.
@@ -2286,22 +1749,12 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     prepareDelete: prepareRemoteSavedDelete,
     relayout: () => reconcileLayout(true),
   });
-  /** The remote Saved picker frame the last composition handed the writer. */
-  let remoteSavedPickerFrame: RemoteSavedPickerFrame | undefined;
-  /** The one owner Delete target Main prepared and the Sidebar opened a dialog for. */
-  let remoteSavedPrepared: RemoteSavedPrepared | undefined;
-  let remoteSavedPreparedSerial = 0;
-  /** Source key of the last ACTUALLY WRITTEN remote delete confirmation. */
-  let remoteSavedConfirmSettledKey: string | undefined;
   /**
-   * Main's remote Saved lifetime epoch. It advances on GENUINE authority
-   * changes only — an outer resize, an external-editor handoff, a visibility
-   * change, a change of the form-slot pane (cover, banner, layout), and teardown —
-   * never on an ordinary identical repaint, so a geometry A -> B -> A return can
-   * never revive a receipt or a queued admission.
+   * The one owner Delete target Main prepared and the Sidebar opened a dialog for:
+   * the exact frozen picker, query revision, destination, owner run, and owner
+   * handles of a Delete-prepare the owner answered with `confirmation-required`.
    */
-  let remoteSavedEpoch = 0;
-  let remoteSavedLayoutKey: string | undefined;
+  let remoteSavedPrepared: RemoteDeleteTarget | undefined;
   // Terminal parser diagnostics (#428): a host-owned clearable warning plus a
   // private bounded log. Clearing the warning never touches the log.
   const diagnosticsWarning = new TerminalDiagnosticsWarning();
@@ -2467,7 +1920,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    * identical-bytes replacement of a different source cannot inherit authority.
    */
   function writtenSourceIsRemote(): boolean {
-    return displayedMousePresentation?.contentSource?.startsWith("remote|") === true;
+    return pointer.evidence().written?.contentSource?.startsWith("remote|") === true;
   }
 
   /** Release the single global stream; never a remote stop, retry, or notice. */
@@ -2496,7 +1949,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     releaseSelectedContent();
     // Releasing the remote source returns pointer capture to the ordinary host
     // path; nothing is submitted without a written remote source.
-    if (nativeIoBridgeEnabled) syncOuterMouseModes();
+    if (nativeIoBridgeEnabled) pointer.syncCapture();
   }
 
   /**
@@ -2599,7 +2052,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     remoteContentView = undefined;
     // A retired or not-yet-current view stops defining pointer capture, so the
     // ordinary host path resumes until this owner publishes again.
-    if (nativeIoBridgeEnabled) syncOuterMouseModes();
+    if (nativeIoBridgeEnabled) pointer.syncCapture();
     if (observation.state === "connecting" || observation.state === "current") {
       remoteContentStatus = { state: "waiting", message: REMOTE_CONTENT_WAITING_MESSAGE };
       scheduleRedraw();
@@ -2724,7 +2177,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     remoteContentStatus = undefined;
     // A freshly published view's own retained reporting mode (including a
     // mode-only change) is what the outer capture must follow.
-    if (nativeIoBridgeEnabled) syncOuterMouseModes();
+    if (nativeIoBridgeEnabled) pointer.syncCapture();
     // A published viewport is the only reason this frame appears: an arriving
     // frame repaints on its own, with no keyboard, roster, or resize event.
     scheduleContentRedraw();
@@ -2846,10 +2299,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     for (const id of peerBellAttempts) {
       if (!snapshot.consents.some((consent) => consent.id === id)) peerBellAttempts.delete(id);
     }
-    const shown = peerConsentConfirmationFrame;
-    if (shown && !isCurrentPeerConsentFrame(shown)) invalidatePeerConsentDisplay();
-    const shownRepair = peerRepairConfirmationFrame;
-    if (shownRepair && !isCurrentPeerRepairFrame(shownRepair)) invalidatePeerRepairDisplay();
+    features.peerStateChanged();
     // A hidden/narrow sidebar may need a visible non-focusing alert band. Only
     // the compositor/one viewer owner changes geometry; this never selects a row.
     if (!externalEditorActive) reconcileLayout(true);
@@ -3043,66 +2493,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       : basic;
   }
 
-  function invalidatePeerConsentDisplay(): void {
-    peerConsentConfirmationFrame = undefined;
-    sidebar?.invalidatePeerConsentDisplay();
-  }
-
-  function isCurrentPeerConsentFrame(frame: PeerConsentConfirmationFrame): boolean {
-    return !shutdownRequested && terminal !== undefined && terminalStarted && sidebar !== undefined
-      && sidebar.visible && sidebar.peerConsentConfirmationActive
-      && clampDimension(terminal.columns, 80) === frame.cols
-      && clampDimension(terminal.rows, 24) === frame.rows
-      && sidebar.isPeerConsentRenderCurrent(frame.renderToken)
-      && sidebar.capturePeerConsentPresentation()?.consentId === frame.consentId;
-  }
-
-  function invalidatePeerRepairDisplay(): void {
-    peerRepairConfirmationFrame = undefined;
-    sidebar?.invalidatePeerRepairDisplay();
-  }
-
-  function isCurrentPeerOptInFrame(frame: PeerOptInFrame): boolean {
-    return !shutdownRequested && terminal !== undefined && terminalStarted && sidebar !== undefined
-      && sidebar.visible
-      && clampDimension(terminal.columns, 80) === frame.cols
-      && clampDimension(terminal.rows, 24) === frame.rows
-      && sidebar.isPeerOptInRenderCurrent(frame.renderToken);
-  }
-
-  function isCurrentPeerRepairFrame(frame: PeerRepairConfirmationFrame): boolean {
-    if (shutdownRequested || terminal === undefined || !terminalStarted || sidebar === undefined) return false;
-    if (!sidebar.visible || !sidebar.peerRepairConfirmationActive) return false;
-    if (clampDimension(terminal.columns, 80) !== frame.cols || clampDimension(terminal.rows, 24) !== frame.rows) {
-      return false;
-    }
-    if (!sidebar.isPeerRepairRenderCurrent(frame.renderToken)) return false;
-    const current = sidebar.capturePeerRepairPresentation();
-    return current?.renderToken === frame.renderToken && current.generation === frame.generation;
-  }
-
-  /**
-   * Main's own written-frame fence for the storage repair, independent of the
-   * sidebar's: the exact frozen generation and token must name a frame the
-   * actual writer settled, at the current geometry, still drawn and uncovered.
-   */
-  function hasWrittenPeerRepairFrame(generation: number, renderToken: number): boolean {
-    const frame = peerRepairConfirmationFrame;
-    if (!frame || !frame.settled || frame.generation !== generation || frame.renderToken !== renderToken) return false;
-    if (isCurrentPeerRepairFrame(frame)) return true;
-    invalidatePeerRepairDisplay();
-    return false;
-  }
-
-  function hasWrittenPeerConsentFrame(consentId: string, renderToken: number, decision: "approve" | "deny"): boolean {
-    const frame = peerConsentConfirmationFrame;
-    if (!frame || !frame.settled || frame.consentId !== consentId
-      || frame.renderToken !== renderToken || frame.decision !== decision) return false;
-    if (isCurrentPeerConsentFrame(frame)) return true;
-    invalidatePeerConsentDisplay();
-    return false;
-  }
-
   function writeOwnedMouseSequence(sequence: string): boolean {
     if (!terminal || !terminalStarted) return false;
     try {
@@ -3116,120 +2506,35 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     }
   }
 
-  function syncOuterMouseModes(): void {
-    if (!terminal || !terminalStarted || !sidebar || shutdownRequested) return;
+  /** What the focused Main content asks the outer terminal to report right now. */
+  function requestedMouseCapture(): {
+    local: TerminalMouseReportingRequest | undefined;
+    remote: TerminalMouseReportingRequest | undefined;
+  } {
     const view = findActiveView();
     const surface = view?.hasLiveProcess && view.lifecycle === "alive" ? manager?.surface(view.id) : undefined;
-    const hostPaneVisible = layout?.sidebar !== undefined || layout?.form !== undefined;
-    let desiredTracking: number | undefined;
-    let useSgr = false;
-    if (sidebar.focus === "main" && surface) {
+    const mainFocused = sidebar?.focus === "main";
+    let local: TerminalMouseReportingRequest | undefined;
+    if (mainFocused && surface) {
       // Outer capture follows the child's requested reporting, which stays at
       // the committed frame's request while a synchronized frame is held, so
       // a sibling or roster sync mid-frame cannot drop or downgrade capture.
       // Packet forwarding remains gated per packet by inputModes(), which
       // withholds mouse reporting until the frame commits.
-      let modes: TerminalMouseReportingRequest | undefined;
       try {
-        modes = surface.requestedMouseReporting();
+        local = surface.requestedMouseReporting();
       } catch {
-        modes = undefined;
-      }
-      if (modes && modes.mouseTracking !== "none" && modes.mouseEncoding !== "sgr-pixels") {
-        desiredTracking = modes.mouseTracking === "x10" ? 9
-          : modes.mouseTracking === "vt200" ? 1000
-            : modes.mouseTracking === "drag" ? 1002
-              : modes.mouseTracking === "any" ? 1003 : undefined;
-        useSgr = desiredTracking !== undefined;
+        local = undefined;
       }
     }
-    // The host needs cell-coordinate button reports for every visible pane,
-    // including a wide sidebar beside Main and an empty session roster. Use
-    // the least permissive mode that still reports presses; retain a child's
-    // stronger drag/any mode when Main owns the native viewport.
-    if (hostPaneVisible) {
-      if (desiredTracking === undefined || desiredTracking === 9) desiredTracking = 1000;
-      useSgr = true;
-    } else if (desiredTracking === undefined || desiredTracking === 9) {
-      // With no host pane and no release-capable native mode, a retained
-      // press cannot receive its matching release; discard that stale owner.
-      // A retired session fence stays: it outlives the mode rules so that
-      // release still cannot reach a child.
-      clearHostButtonOwnership();
-    }
-    // A remote-enabled Main displaying a selected remote owner must capture the
-    // pointer for THAT owner's own retained reporting mode: a drag/any gesture,
-    // and every gesture in a narrow or hidden-sidebar Main pane, has to reach the
-    // written-source gate instead of being limited to (or losing) the host's
-    // press-only capture. Only the bridge plus this viewer's CURRENT enabled
-    // preference with a current remote view changes anything; local rows, a
-    // viewer that turned remote input/copy Off, and the legacy display-only path
-    // keep their exact capture, and packet forwarding stays gated per attempt.
-    if (enabledViewerInputPolicy() !== undefined && sidebar.focus === "main") {
-      const remoteModes = currentRemoteContentView()?.inputModes;
-      if (remoteModes !== undefined
-        && remoteModes.mouseTracking !== "none"
-        && remoteModes.mouseEncoding !== "sgr-pixels") {
-        const remoteTracking = mouseTrackingNumber(remoteModes.mouseTracking);
-        if (remoteTracking !== undefined) {
-          desiredTracking = remoteTracking;
-          useSgr = true;
-        }
-      }
-    }
-
-    // A captured session-card press OR a captured scrollbar-thumb drag needs
-    // MOTION for the gesture to exist (#477, #613). For the lifetime of that ONE
-    // gesture the host pane's press-only capture is raised to drag reporting
-    // with cell SGR encoding, applied AFTER the local and remote native choices
-    // so a child's stronger drag/any request is never downgraded. Releasing or
-    // cancelling the gesture returns to the reporting these same rules ask for;
-    // nothing here changes wheel behaviour, and no any-event (1003) hover
-    // capture is ever requested for the lane.
-    // A captured session-card press, a captured scrollbar-thumb drag, OR a held
-    // Review-settings list press (#723) needs MOTION for the gesture to exist.
-    // For the lifetime of that ONE gesture the host pane's press-only capture is
-    // raised to drag reporting with cell SGR encoding, applied AFTER the local
-    // and remote native choices so a child's stronger drag/any request is never
-    // downgraded. Releasing or cancelling the gesture returns to the reporting
-    // these same rules ask for; nothing here changes wheel behaviour, and no
-    // any-event (1003) hover capture is ever requested.
-    if (desiredTracking !== undefined
-      && (sessionPointerHeldButton() !== undefined || scrollbarPointerHeldButton() !== undefined
-        || reviewPointerHeldButton() !== undefined)) {
-      if (desiredTracking < 1002) desiredTracking = 1002;
-      useSgr = true;
-    }
-
-    // Mode 9 and disabled tracking cannot report releases. While a legacy focus
-    // press still waits for its release, keep release-capable reporting so Main
-    // can retire that fence, then restore the ordinary mode. Capture only: no
-    // packet is forwarded or authorized by this.
-    if ((desiredTracking === undefined || desiredTracking === 9) && hasLegacyMainFocusFence()) {
-      desiredTracking = 1000;
-      useSgr = true;
-    }
-
-    if (mouseTrackingMode !== desiredTracking) {
-      // A button reported down before entering a release-less mode can go up
-      // unreported; it must not count against a later legacy focus gesture.
-      if (desiredTracking === undefined || desiredTracking === 9) {
-        reportedDownButtons.clear();
-        anonymousMouseReleases = 0;
-      }
-      if (mouseTrackingMode !== undefined) {
-        if (!writeOwnedMouseSequence(`\x1b[?${mouseTrackingMode}l`)) return;
-        mouseTrackingMode = undefined;
-      }
-      if (desiredTracking !== undefined) {
-        if (!writeOwnedMouseSequence(`\x1b[?${desiredTracking}h`)) return;
-        mouseTrackingMode = desiredTracking;
-      }
-    }
-    if (mouseSgrEnabled !== useSgr) {
-      if (!writeOwnedMouseSequence(useSgr ? "\x1b[?1006h" : "\x1b[?1006l")) return;
-      mouseSgrEnabled = useSgr;
-    }
+    // Only the bridge plus this viewer's CURRENT enabled preference with a
+    // current remote view asks for anything; local rows, a viewer that turned
+    // remote input/copy Off, and the legacy display-only path keep their exact
+    // capture, and packet forwarding stays gated per attempt.
+    const remote = enabledViewerInputPolicy() !== undefined && mainFocused
+      ? currentRemoteContentView()?.inputModes
+      : undefined;
+    return { local, remote };
   }
 
   /**
@@ -3272,11 +2577,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         const cols = clampDimension(terminal.columns, 80);
         const rows = clampDimension(terminal.rows, 24);
         const currentLayout = currentHostLayout(cols, rows);
-        savedDeleteConfirmationFrame = undefined;
-        sidebar.invalidateSavedDeleteConfirmationDisplay();
-        cancelReviewPointerOnLayoutChange(currentLayout);
+        features.revokeSavedDelete();
+        pointer.layoutChanging(currentLayout, "compose");
         layout = currentLayout;
-        noteRemoteSavedLayout(currentLayout);
+        features.layoutChanged(currentLayout);
         const view = findActiveView();
         const surface = view ? manager?.surface(view.id) : undefined;
         // Exactly ONE selected source is displayed: the local owner's own surface
@@ -3393,20 +2697,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
           && nativeContent !== undefined
           ? { ownerId: nativeGraphicsOwnerId, pane: nativeContent, frame: mainFrame.graphics }
           : undefined;
-        const savedDeleteRenderToken = sidebar.savedDeleteConfirmationRenderTokenNumber;
-        // The remote-close dialog replaces the left roster, so its candidate is
-        // captured AFTER that render and before the writer sees this frame.
-        const remoteClosePresentation = sidebar.captureRemoteCloseConfirmationPresentation();
-        // The New form's own drawn candidate (host line + live workspace body)
-        // is captured the same way, so a remote submission can require the
+        // A drawn dialog, form, or picker is captured AFTER the renders above and
+        // before the writer sees this frame, so a later action can require the
         // writer's receipt for THIS frame rather than a later render.
-        const createFormPresentation = sidebar.captureCreateFormPresentation();
-        const editFormPresentation = sidebar.captureEditFormPresentation();
-        const reviewSettingsPresentation = sidebar.captureReviewSettingsPresentation();
-        // The remote Saved picker's own drawn frame (Local pickers have none),
-        // captured the same way beside this exact composition.
-        const savedPickerPresentation = sidebar.captureSavedPickerPresentation();
-        const formSlot = currentFormSlotRect(currentLayout);
+        const drawnFeatures = features.capture(sidebar, currentLayout);
         // Title only. Lifecycle, activity and input ownership belong below
         // session-card titles, never on the active conversation's title line. A
         // remote owner is identified by its own sanitized roster labels.
@@ -3470,353 +2764,15 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
           // becomes authority only when the writer reports THIS candidate written.
           nativeInput: nativeIoReceipt,
         };
-        // Distinct targets can render identical bytes (for example Saved
-        // conversations with matching captions and workspaces). Their maps
-        // still need a written boundary before mouse authorization changes.
-        //
-        // The remote-close highlight is its own written value: an ownership
-        // count can take a card from "not idle" to "idle" without changing a
-        // single rendered byte or the mouse authorization identity, so it is
-        // compared separately and invalidates the writer on its own.
-        if ((displayedMousePresentation !== undefined
-          && (!sameMouseAuthorization(displayedMousePresentation, mousePresentation)
-            || !sameRemoteCloseRow(
-              displayedMousePresentation.sidebar.remoteClose, mousePresentation.sidebar.remoteClose,
-            )
-            || !sameRemoteEditRow(displayedMousePresentation.sidebar.remoteEdit, mousePresentation.sidebar.remoteEdit)
-             || !sameRemoteNativeEditRow(
-               displayedMousePresentation.sidebar.remoteNativeEdit, mousePresentation.sidebar.remoteNativeEdit,
-             )
-            || displayedMousePresentation.remoteCloseEpoch !== mousePresentation.remoteCloseEpoch
-            // A mode- or source-only change can render identical bytes. It is still
-            // a new native IO boundary, so the next frame must be actually written
-            // before it authorizes any input or copy. This is separate from the
-            // shared UI identity above and never becomes a Close prerequisite.
-            || !sameNativeIoReceipt(displayedMousePresentation.nativeInput, mousePresentation.nativeInput)))
-          || (latestMousePresentation !== undefined
-            && (!sameMouseAuthorization(latestMousePresentation, mousePresentation)
-              || !sameRemoteCloseRow(
-                latestMousePresentation.sidebar.remoteClose, mousePresentation.sidebar.remoteClose,
-              )
-              || !sameRemoteEditRow(latestMousePresentation.sidebar.remoteEdit, mousePresentation.sidebar.remoteEdit)
-               || !sameRemoteNativeEditRow(
-                 latestMousePresentation.sidebar.remoteNativeEdit, mousePresentation.sidebar.remoteNativeEdit,
-               )
-              || latestMousePresentation.remoteCloseEpoch !== mousePresentation.remoteCloseEpoch
-              || !sameNativeIoReceipt(latestMousePresentation.nativeInput, mousePresentation.nativeInput)))) {
-          writer.invalidate?.();
-        }
-        latestMousePresentation = mousePresentation;
-        const activeSidebar = sidebar;
-        // A REMOTE Saved delete dialog carries the exact owner target Main itself
-        // prepared, the form-slot pane, and Main's epochs. A remote dialog that
-        // matches no prepared target gets no frame at all (it can never settle),
-        // and a Local dialog is exactly the existing frame with no remote context.
-        const remoteSavedDialog = savedDeleteRenderToken !== undefined && sidebar.savedRemoteContext() !== undefined;
-        const preparedTarget = remoteSavedPrepared;
-        const remoteDeleteContext: RemoteSavedDeleteFrameContext | undefined = remoteSavedDialog
-          && preparedTarget !== undefined && formSlot !== undefined
-          && remoteSavedContextMatchesPrepared(preparedTarget)
-          ? Object.freeze({
-            prepared: preparedTarget,
-            pane: Object.freeze({ column: formSlot.column, row: formSlot.row, cols: formSlot.cols, rows: formSlot.rows }),
-            epoch: remoteSavedEpoch,
-            sourceKey: JSON.stringify([
-              preparedTarget.serial, preparedTarget.pickerId, preparedTarget.revision, preparedTarget.hostId,
-              preparedTarget.hostRunId, preparedTarget.catalogId, preparedTarget.resultId, preparedTarget.entryId,
-              cols, rows, formSlot.column, formSlot.row, formSlot.cols, formSlot.rows,
-              remoteSavedEpoch,
-            ]),
-          })
-          : undefined;
-        // Identical bytes are not proof that this exact owner target was written:
-        // until this semantic source has an actual written receipt, every
-        // composition crosses the writer's own boundary.
-        if (remoteDeleteContext !== undefined && remoteDeleteContext.sourceKey !== remoteSavedConfirmSettledKey) {
-          writer.invalidate?.();
-        }
-        const confirmationFrame: SavedDeleteConfirmationFrame | undefined = savedDeleteRenderToken === undefined
-          || (remoteSavedDialog && remoteDeleteContext === undefined)
-          ? undefined
-          : {
-            renderToken: savedDeleteRenderToken,
-            cols,
-            rows,
-            ...(remoteDeleteContext === undefined ? {} : { remote: remoteDeleteContext }),
-            settled: false,
-          };
-        savedDeleteConfirmationFrame = confirmationFrame;
-        const peerPresentation = sidebar.capturePeerConsentPresentation();
-        let peerFrame: PeerConsentConfirmationFrame | undefined;
-        if (peerPresentation !== undefined) {
-          const previous = peerConsentConfirmationFrame;
-          if (previous?.consentId === peerPresentation.consentId && previous.decision === peerPresentation.decision
-            && previous.renderToken === peerPresentation.renderToken && previous.cols === cols && previous.rows === rows) {
-            peerFrame = previous;
-          } else {
-            peerFrame = { ...peerPresentation, cols, rows, settled: false };
-            // Identical rendered text is not proof that a different request or
-            // confirmation choice was written. Force that new semantic boundary.
-            writer.invalidate?.();
-          }
-        }
-        peerConsentConfirmationFrame = peerFrame;
-        const repairPresentation = sidebar.capturePeerRepairPresentation();
-        let repairFrame: PeerRepairConfirmationFrame | undefined;
-        if (repairPresentation !== undefined) {
-          const previous = peerRepairConfirmationFrame;
-          if (previous?.generation === repairPresentation.generation
-            && previous.renderToken === repairPresentation.renderToken && previous.cols === cols && previous.rows === rows) {
-            repairFrame = previous;
-          } else {
-            repairFrame = { ...repairPresentation, cols, rows, settled: false };
-            // Identical rendered text is not proof that this frozen assessment
-            // and Repair choice were written: force that semantic boundary.
-            writer.invalidate?.();
-          }
-        }
-        peerRepairConfirmationFrame = repairFrame;
-        const optInPresentation = sidebar.capturePeerOptInPresentation();
-        let optInFrame: PeerOptInFrame | undefined;
-        if (optInPresentation !== undefined) {
-          const previous = peerOptInFrame;
-          if (previous?.renderToken === optInPresentation.renderToken && previous.cols === cols && previous.rows === rows) {
-            optInFrame = previous;
-          } else {
-            optInFrame = { ...optInPresentation, cols, rows, settled: false };
-            // A flipped Network opt-in can compose identical bytes elsewhere: only
-            // an ACTUAL write of this highlight may become its keyboard receipt.
-            writer.invalidate?.();
-          }
-        }
-        peerOptInFrame = optInFrame;
-        let remoteCloseFrame: RemoteCloseConfirmationFrame | undefined;
-        if (remoteClosePresentation !== undefined) {
-          const previous = remoteCloseConfirmationFrame;
-          if (previous !== undefined
-            && previous.generation === remoteClosePresentation.generation
-            && previous.renderToken === remoteClosePresentation.renderToken
-            && sameRemoteCloseTarget(previous.target, remoteClosePresentation.target)
-            && previous.title === remoteClosePresentation.title
-            && previous.cols === cols && previous.rows === rows) {
-            // The identical semantic dialog is being redrawn: keep the receipt
-            // this exact candidate already earned instead of revoking it.
-            remoteCloseFrame = previous;
-          } else {
-            remoteCloseFrame = {
-              target: remoteClosePresentation.target,
-              title: remoteClosePresentation.title,
-              generation: remoteClosePresentation.generation,
-              renderToken: remoteClosePresentation.renderToken,
-              cols,
-              rows,
-              settled: false,
-            };
-            // Identical drawn bytes are not proof that a different frozen target
-            // or a new confirmation generation was written: force the boundary.
-            writer.invalidate?.();
-          }
-        }
-        remoteCloseConfirmationFrame = remoteCloseFrame;
-        let nextCreateFormFrame: CreateFormFrame | undefined;
-        if (createFormPresentation !== undefined) {
-          const previous = createFormFrame;
-          if (previous !== undefined
-            // The identical drawn form, at the same outer geometry, in the same
-            // geometry epoch: keep the receipt this candidate already earned
-            // instead of revoking it. The pane rectangle is part of the drawn
-            // presentation itself.
-            && previous.renderToken === createFormPresentation.renderToken
-            && previous.formGeneration === createFormPresentation.formGeneration
-            && previous.hostKind === createFormPresentation.hostKind
-            && previous.hostId === createFormPresentation.hostId
-            && previous.hostRunId === createFormPresentation.hostRunId
-            && previous.workspace === createFormPresentation.workspace
-            && previous.providerKey === createFormPresentation.providerKey
-            // Creation method, source and branch belong to this exact frame.
-            && sameCreation(previous.createWorkspace, createFormPresentation.createWorkspace)
-            && previous.cols === createFormPresentation.cols
-            && previous.rows === createFormPresentation.rows
-            && previous.terminalCols === cols
-            && previous.terminalRows === rows
-            && previous.epoch === createFormEpoch) {
-            nextCreateFormFrame = previous;
-          } else {
-            nextCreateFormFrame = {
-              ...createFormPresentation,
-              terminalCols: cols,
-              terminalRows: rows,
-              epoch: createFormEpoch,
-              settled: false,
-            };
-            // Identical drawn bytes are not proof that a different host line,
-            // owner run, workspace, or form generation was written: force the
-            // writer's own boundary before anything may be submitted.
-            writer.invalidate?.();
-          }
-        }
-        createFormFrame = nextCreateFormFrame;
-        let nextEditFormFrame: EditFormFrame | undefined;
-        if (editFormPresentation !== undefined) {
-          const previous = editFormFrame;
-          if (previous !== undefined && previous.renderToken === editFormPresentation.renderToken
-            && previous.terminalCols === cols && previous.terminalRows === rows
-            && previous.epoch === createFormEpoch) {
-            nextEditFormFrame = previous;
-          } else {
-            nextEditFormFrame = { ...editFormPresentation, terminalCols: cols, terminalRows: rows,
-              epoch: createFormEpoch, settled: false };
-            writer.invalidate?.();
-          }
-        }
-        editFormFrame = nextEditFormFrame;
-        let nextReviewSettingsFrame: ReviewSettingsFrame | undefined;
-        if (reviewSettingsPresentation !== undefined) {
-          const previous = reviewSettingsFrame;
-          if (previous !== undefined && previous.renderToken === reviewSettingsPresentation.renderToken
-            && previous.terminalCols === cols && previous.terminalRows === rows
-            && previous.epoch === createFormEpoch) {
-            nextReviewSettingsFrame = previous;
-          } else {
-            nextReviewSettingsFrame = { ...reviewSettingsPresentation, terminalCols: cols, terminalRows: rows,
-              epoch: createFormEpoch, settled: false };
-            // A changed selection can compose identical bytes elsewhere in the
-            // frame: only an ACTUAL write may become this frame's receipt.
-            writer.invalidate?.();
-          }
-        }
-        reviewSettingsFrame = nextReviewSettingsFrame;
-        let nextSavedPickerFrame: RemoteSavedPickerFrame | undefined;
-        if (savedPickerPresentation !== undefined && formSlot !== undefined
-          && formSlot.cols === savedPickerPresentation.cols && formSlot.rows === savedPickerPresentation.rows) {
-          const previous = remoteSavedPickerFrame;
-          if (previous !== undefined
-            // The Sidebar keeps the same token for the identical drawn picker
-            // (same view epoch, picker, query, destination, run, catalog, result,
-            // selection, drawn entries, and pane), so an ordinary repaint at the
-            // same outer geometry and Main epoch keeps the receipt it earned.
-            && previous.presentation.renderToken === savedPickerPresentation.renderToken
-            && previous.terminalCols === cols
-            && previous.terminalRows === rows
-            && previous.epoch === remoteSavedEpoch
-            && samePaneGeometry(previous.pane, formSlot)) {
-            nextSavedPickerFrame = previous;
-          } else {
-            nextSavedPickerFrame = {
-              presentation: savedPickerPresentation,
-              terminalCols: cols,
-              terminalRows: rows,
-              pane: Object.freeze({ column: formSlot.column, row: formSlot.row, cols: formSlot.cols, rows: formSlot.rows }),
-              epoch: remoteSavedEpoch,
-              settled: false,
-            };
-            // A new owner source, host, query, result, selection, entry, or view
-            // epoch can compose identical bytes: force the writer's own boundary
-            // so only an ACTUAL write can become its receipt.
-            writer.invalidate?.();
-          }
-        }
-        remoteSavedPickerFrame = nextSavedPickerFrame;
-        const pointerGenerationAtSubmit = pointerGeometryGeneration;
+        // A frame that authorizes something else than the last one needs its own
+        // actual write, even when the composed bytes are identical.
+        const pointerFrame = pointer.offer(mousePresentation);
+        if (pointerFrame.requiresWrite) writer.invalidate?.();
+        const featureFrame = drawnFeatures.offer();
         writer.submit(composed, cols, rows, (disposition: SessionHostFrameDisposition) => {
-          // Retain what ACTUALLY completed writing, even when a newer identical
-          // candidate is already queued: discarding the only real write would
-          // close the pointer/clipboard paths over a screen the operator sees.
-          // Consumers re-read it against the latest candidate by value, and the
-          // remote-close receipt additionally checks its geometry epoch, so a
-          // stale or reflowed write never authorizes anything.
-          if (disposition === "written") {
-            displayedMousePresentation = mousePresentation;
-            // Session-pointer authority crosses the same written boundary: only a
-            // frame submitted after the last reflow can authorize a card gesture.
-            pointerMapsWrittenGeneration = pointerGenerationAtSubmit;
-            // A stationary edge hold advances only from a frame that really
-            // reached the sink: this is the only re-arm after a scroll, so a
-            // held, refused, or superseded candidate never moves the window.
-            if (sessionPointerHeldButton() !== undefined) scheduleSessionPointerEdgeStep();
-          }
-          // The Sidebar owns the membership/run baseline that retires an
-          // unfinished press or drag; Main follows it on this frame boundary to
-          // restore the ordinary mouse reporting and stop any edge hold.
-          reconcileSessionPointerGesture();
-          // The same boundary for the scrollbar lane: a render that drew no track
-          // (the list stopped overflowing, the roster hid, an overlay replaced it)
-          // or whose content/usable range changed under a held grab ends the drag,
-          // so the outer terminal never stays in temporary drag reporting and the
-          // pressed button never stays claimed by a gesture that no longer exists.
-          reconcileScrollbarGesture();
-          // The same boundary for a held Review-settings list press: a screen
-          // change, a notice, or a pane that stopped owning the form slot ends
-          // it, so the outer terminal never stays in temporary drag reporting and
-          // the pressed button never stays claimed by a press that no longer
-          // exists (#723).
-          reconcileReviewPointerGesture();
-          if (peerFrame !== undefined && peerConsentConfirmationFrame === peerFrame
-            && isCurrentPeerConsentFrame(peerFrame)
-            && (disposition === "written" || (disposition === "unchanged" && peerFrame.settled))) {
-            if (activeSidebar.settlePeerConsentRender(peerFrame.renderToken)) peerFrame.settled = true;
-          }
-          if (repairFrame !== undefined && peerRepairConfirmationFrame === repairFrame
-            && isCurrentPeerRepairFrame(repairFrame)
-            && (disposition === "written" || (disposition === "unchanged" && repairFrame.settled))) {
-            if (activeSidebar.settlePeerRepairRender(repairFrame.renderToken)) repairFrame.settled = true;
-          }
-          if (optInFrame !== undefined && peerOptInFrame === optInFrame
-            && isCurrentPeerOptInFrame(optInFrame)
-            && (disposition === "written" || (disposition === "unchanged" && optInFrame.settled))) {
-            if (activeSidebar.settlePeerOptInRender(optInFrame.renderToken)) optInFrame.settled = true;
-          }
-          if (remoteCloseFrame !== undefined && remoteCloseConfirmationFrame === remoteCloseFrame
-            && isCurrentRemoteCloseConfirmationFrame(remoteCloseFrame)
-            && (disposition === "written" || (disposition === "unchanged" && remoteCloseFrame.settled))) {
-            if (activeSidebar.settleRemoteCloseConfirmationRender(
-              remoteCloseFrame.generation, remoteCloseFrame.renderToken,
-            )) remoteCloseFrame.settled = true;
-          }
-          if (createFormFrame !== undefined && nextCreateFormFrame === createFormFrame
-            && isCurrentCreateFormFrame(createFormFrame)
-            && (disposition === "written" || (disposition === "unchanged" && createFormFrame.settled))) {
-            if (activeSidebar.settleCreateFormRender(createFormFrame.renderToken)) createFormFrame.settled = true;
-          }
-          if (nextEditFormFrame !== undefined && editFormFrame === nextEditFormFrame
-            && isCurrentEditFormFrame(nextEditFormFrame)
-            && (disposition === "written" || (disposition === "unchanged" && nextEditFormFrame.settled))) {
-            if (activeSidebar.settleEditFormRender(nextEditFormFrame.renderToken)) nextEditFormFrame.settled = true;
-          }
-          if (nextReviewSettingsFrame !== undefined && reviewSettingsFrame === nextReviewSettingsFrame
-            && isCurrentReviewSettingsFrame(nextReviewSettingsFrame)
-            && (disposition === "written" || (disposition === "unchanged" && nextReviewSettingsFrame.settled))) {
-            if (activeSidebar.settleReviewSettingsRender(nextReviewSettingsFrame.renderToken)) {
-              nextReviewSettingsFrame.settled = true;
-            }
-          }
-          // The remote Saved picker receipt: ONLY an actual write of this exact
-          // frame, or an unchanged repaint of this same already-settled frame.
-          if (nextSavedPickerFrame !== undefined && remoteSavedPickerFrame === nextSavedPickerFrame
-            && isCurrentRemoteSavedPickerFrame(nextSavedPickerFrame)
-            && (disposition === "written" || (disposition === "unchanged" && nextSavedPickerFrame.settled))) {
-            if (activeSidebar.settleSavedPickerRender(nextSavedPickerFrame.presentation.renderToken)) {
-              nextSavedPickerFrame.settled = true;
-            }
-          }
-          if (confirmationFrame === undefined || savedDeleteConfirmationFrame !== confirmationFrame) return;
-          if (!isCurrentSavedDeleteConfirmationFrame(confirmationFrame)) {
-            invalidateSavedDeleteConfirmationDisplay();
-            return;
-          }
-          const remoteConfirmation = confirmationFrame.remote;
-          // A remote confirmation settles ONLY on an actual write, or on an
-          // unchanged repaint of the very source that was already actually written.
-          if (remoteConfirmation !== undefined
-            && (!isCurrentRemoteSavedDeleteFrame(remoteConfirmation)
-              || !(disposition === "written"
-                || (disposition === "unchanged" && remoteSavedConfirmSettledKey === remoteConfirmation.sourceKey)))) {
-            return;
-          }
-          if (activeSidebar.settleSavedDeleteConfirmationRender(confirmationFrame.renderToken)) {
-            confirmationFrame.settled = true;
-            if (remoteConfirmation !== undefined) remoteSavedConfirmSettledKey = remoteConfirmation.sourceKey;
-          }
+          // Pointer evidence and held gestures settle first, on every disposition.
+          pointerFrame.settle(disposition);
+          featureFrame.settle(disposition);
         });
       } catch {
         requestShutdown(true);
@@ -3824,45 +2780,11 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     });
   }
 
-  /** Revoke confirmation authority synchronously before any Saved target or geometry invalidation. */
-  function invalidateSavedDeleteConfirmationDisplay(): void {
-    savedDeleteConfirmationFrame = undefined;
-    sidebar?.invalidateSavedDeleteConfirmationDisplay();
-  }
-
-  function isCurrentSavedDeleteConfirmationFrame(frame: SavedDeleteConfirmationFrame): boolean {
-    return terminal !== undefined && sidebar !== undefined && sidebar.visible && sidebar.focus === "confirm"
-      && clampDimension(terminal.columns, 80) === frame.cols
-      && clampDimension(terminal.rows, 24) === frame.rows
-      && sidebar.isSavedDeleteConfirmationRenderCurrent(frame.renderToken);
-  }
-
-  function hasSettledSavedDeleteConfirmationFrame(): boolean {
-    const frame = savedDeleteConfirmationFrame;
-    if (!frame) return false;
-    if (!isCurrentSavedDeleteConfirmationFrame(frame)) {
-      if (savedDeleteConfirmationFrame === frame) invalidateSavedDeleteConfirmationDisplay();
-      return false;
-    }
-    return frame.settled;
-  }
-
-  /** The Local delete route's receipt: a settled frame that carries NO remote context. */
-  function hasSettledLocalSavedDeleteConfirmationFrame(): boolean {
-    return hasSettledSavedDeleteConfirmationFrame() && savedDeleteConfirmationFrame?.remote === undefined;
-  }
-
   /** Revoke old draw-derived mouse authority before picker rows/query change. */
   function invalidateMouseAuthorization(): void {
-    displayedMousePresentation = undefined;
-    latestMousePresentation = undefined;
-    // A held session-card gesture is authorized by exactly those maps, so it
-    // cannot outlive them: abandon it here rather than leave the Sidebar holding
-    // a press and the outer terminal in temporary drag reporting until the next
-    // motion or release happens to arrive. The pressed button stays fenced.
-    cancelSessionPointerGesture();
-    cancelScrollbarGesture();
-    cancelReviewPointerGesture();
+    // A held gesture is authorized by exactly those maps, so it ends with them
+    // while its pressed button stays fenced.
+    pointer.revoke();
     writer?.invalidate?.();
   }
 
@@ -5171,7 +4093,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       sidebar.setActiveMainOwnerKey(contentTarget);
       sidebar.updateItems(currentRosterItems());
       outcome = persistRoster();
-      syncOuterMouseModes();
+      pointer.syncCapture();
       if (content) scheduleContentRedraw();
       else scheduleRedraw();
     } catch {
@@ -5286,8 +4208,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
    * unaffected.
    */
   function nativeInputAuthority(id: string): HostPaneRect | undefined {
-    const shown = displayedMousePresentation;
-    const latest = latestMousePresentation;
+    const { written: shown, latest } = pointer.evidence();
     if (layout === undefined || shown === undefined || latest === undefined) return undefined;
     // Coverage, not overlay capability: a narrow layout keeps `sidebarOverlay`
     // set while Main is focused, but draws no sidebar rectangle there, and Main
@@ -5348,8 +4269,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     if (!nativeIoBridgeEnabled || shutdownRequested || externalEditorActive) return undefined;
     if (terminal === undefined || !terminalStarted || sidebar === undefined) return undefined;
     if (sidebar.focus !== "main") return undefined;
-    const shown = displayedMousePresentation;
-    const latest = latestMousePresentation;
+    const { written: shown, latest } = pointer.evidence();
     const currentLayout = layout;
     if (shown === undefined || latest === undefined || currentLayout === undefined) return undefined;
     const receipt = shown.nativeInput;
@@ -5477,7 +4397,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     try {
       if (!nativeIoBridgeEnabled) return;
       if (refuseWhileViewerInputOff()) return;
-      const written = displayedMousePresentation?.nativeInput;
+      const written = pointer.evidence().written?.nativeInput;
       if (written === undefined) {
         showRemoteInputNotice(REMOTE_INPUT_NOT_SENT_MESSAGE);
         return;
@@ -5597,7 +4517,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     try {
       if (!nativeIoBridgeEnabled) return;
       if (refuseWhileViewerInputOff()) return;
-      const written = displayedMousePresentation?.nativeInput;
+      const written = pointer.evidence().written?.nativeInput;
       if (written === undefined) {
         showRemoteInputNotice(REMOTE_INPUT_NOT_SENT_MESSAGE);
         return;
@@ -5709,23 +4629,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       const cols = clampDimension(terminal.columns, 80);
       const rows = clampDimension(terminal.rows, 24);
       const next = currentHostLayout(cols, rows);
-      // A pane change that stops drawing the roster — hide, a replacing
-      // confirmation, a narrow overlay form — abandons an in-flight session
-      // gesture: nothing is committed or activated, and the ordinary mouse
-      // reporting returns to what the existing rules ask for. The scrollbar lane
-      // is drawn by that same roster, so its held drag ends here too.
-      if (sessionPointerHeldButton() !== undefined && (next.sidebar === undefined || !sidebar.visible)) {
-        cancelSessionPointerGesture();
-      }
-      if (scrollbarPointerHeldButton() !== undefined && (next.sidebar === undefined || !sidebar.visible)) {
-        cancelScrollbarGesture();
-      }
-      // A Review-settings press is bound to the form slot: any layout that stops
-      // drawing that slot, or MOVES or resizes it, abandons the press — exactly
-      // like the roster-bound gestures above (#723).
-      cancelReviewPointerOnLayoutChange(next);
+      // Abandons any held gesture this layout no longer draws.
+      pointer.layoutChanging(next, "reconcile");
       layout = next;
-      noteRemoteSavedLayout(next);
+      features.layoutChanged(next);
       const changed = next.native.cols !== lastNativeCols || next.native.rows !== lastNativeRows;
       if (manager && !resizeInProgress && (resizeChildren || localViewerNeedsSync(next.native))) {
         resizeInProgress = true;
@@ -5746,7 +4653,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       // only this viewer's request; what is displayed stays the owner's own
       // canonical frame geometry.
       syncRemoteContentViewport(next.native);
-      syncOuterMouseModes();
+      pointer.syncCapture();
       scheduleRedraw();
     } catch {
       requestShutdown(true);
@@ -5761,8 +4668,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
    * producer, only about what this terminal currently displays.
    */
   function nativeClipboardMainGuards(id: string): boolean {
-    const shown = displayedMousePresentation;
-    const latest = latestMousePresentation;
+    const { written: shown, latest } = pointer.evidence();
     return terminal !== undefined && terminalStarted && !shutdownRequested && !externalEditorActive
       && sidebar?.focus === "main" && localActiveId() === id && layout !== undefined
       && layout.form === undefined
@@ -5875,30 +4781,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     }
   }
 
-  /**
-   * The ONE roster focus-only click gate for Main content, local or remote. The
-   * written frame and the latest candidate must agree on the same drawn source,
-   * uncovered rectangle, and pane geometry, the click must land on content that
-   * frame actually drew (padding belongs to the host, #474), and then the drawn
-   * source must still be the current target. This grants focus only: it never
-   * selects, writes, forwards, or proves input authority for either source.
-   */
-  function canFocusMainFromContentClick(
-    mouse: ParsedMouseInput,
-    presentation: MouseFramePresentation | undefined,
-  ): boolean {
-    const latest = latestMousePresentation;
-    const currentLayout = layout;
-    if (!sidebar || !presentation || !latest || !currentLayout
-      || !sidebar.visible || sidebar.focus !== "sidebar"
-      || !sameMainFocusClickTarget(presentation, latest)
-      || !sameNativePaneGeometry(presentation.layout, currentLayout)) return false;
-    const localOwnerId = presentation.nativeOwnerId;
-    const remote = presentation.remoteContent;
-    const drawn = localOwnerId !== undefined ? presentation.nativeContent : remote?.rect;
-    if (drawn === undefined || !containsHostPoint(drawn, mouse.x, mouse.y)) return false;
-    if (localOwnerId !== undefined) return localFocusClickTargetIsCurrent(localOwnerId);
-    return remote !== undefined && remoteFocusClickTargetIsCurrent(presentation, remote, currentLayout);
+  /** Main's half of the focus-only click: what that frame drew is still current and live. */
+  function focusClickSourceIsCurrent(shown: MouseFramePresentation): boolean {
+    if (shown.nativeOwnerId !== undefined) return localFocusClickTargetIsCurrent(shown.nativeOwnerId);
+    return shown.remoteContent !== undefined && layout !== undefined
+      && remoteFocusClickTargetIsCurrent(shown, shown.remoteContent, layout);
   }
 
   /** The drawn local owner is still the active, live row with a surface. */
@@ -5918,7 +4805,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
    * the compositor's own written presentation and the current accepted viewport —
    * never from the native IO receipt, which depends on Main focus and on this
    * viewer's Remote input/copy preference: focusing is UI-only and needs neither.
-   * The written frame must post-date any reflow (even a same-size roundtrip), and
+   * The pointer has already required a frame written after any reflow; here
    * the current accepted viewport must be the same host/run/row/selection/
    * conversation source on the same subscription and canonical geometry revision
    * and still fill exactly the rectangle that frame drew.
@@ -5928,8 +4815,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     drawn: RemoteDrawnContent,
     currentLayout: HostLayout,
   ): boolean {
-    if (presentation.contentSource?.startsWith("remote|") !== true) return false;
-    if (pointerMapsWrittenGeneration !== pointerGeometryGeneration) return false;
     const view = currentRemoteContentView();
     if (view === undefined || view.contentKey !== presentation.contentKey
       || view.subscriptionId !== drawn.subscriptionId
@@ -5937,823 +4822,23 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     return samePaneGeometry(nativeContentRect(currentLayout.native, view.frame), drawn.rect);
   }
 
-  /** Stops Main's ONE edge-hold timer without touching the Sidebar's own state. */
-  function clearSessionPointerEdgeTimer(): void {
-    if (sessionPointerEdgeTimer === undefined) return;
-    clearTimeout(sessionPointerEdgeTimer);
-    sessionPointerEdgeTimer = undefined;
-  }
-
-  /**
-   * Arms one stationary edge-hold step for the drag in flight. It is scheduled
-   * only from routed motion and from a frame the writer actually wrote, so a
-   * held, refused, queued, or superseded frame never advances the list window,
-   * and a step that cannot scroll leaves no timer behind.
-   */
-  function scheduleSessionPointerEdgeStep(): void {
-    if (sessionPointerHeldButton() === undefined || sessionPointerEdgeTimer !== undefined) return;
-    if (shutdownRequested || externalEditorActive || !terminal || !terminalStarted) return;
-    const timer = setTimeout(() => {
-      if (sessionPointerEdgeTimer !== timer) return;
-      sessionPointerEdgeTimer = undefined;
-      stepSessionPointerEdge();
-    }, SESSION_POINTER_EDGE_STEP_MS);
-    sessionPointerEdgeTimer = timer;
-    // A pending hold never keeps the process alive on its own; shutdown, resize,
-    // hide, and handoff all retire the gesture explicitly.
-    timer.unref?.();
-  }
-
-  /** One edge step, taken only against the presentation the writer reported written. */
-  function stepSessionPointerEdge(): void {
-    if (sessionPointerHeldButton() === undefined || shutdownRequested || externalEditorActive) return;
-    const shown = displayedMousePresentation;
-    if (shown === undefined || sidebar === undefined || !sidebar.sessionPointerActive) return;
-    if (!sessionPointerMapsAreCurrent(shown)) {
-      cancelSessionPointerGesture();
-      return;
-    }
-    if (shown.layout.sidebar === undefined) return;
-    if (shown.sidebar.tickSessionPointerEdge()) {
-      // The Sidebar scrolled its window and asked for a redraw. The next step
-      // waits for that scrolled frame to become the written one, which re-arms
-      // this timer from the writer's own settlement.
-      scheduleRedraw();
-    }
-  }
-
-  /**
-   * Retires Main's record of the gesture and returns the outer capture to the
-   * reporting the existing native/host rules ask for. The pressed button stays
-   * host-owned, so a release of a gesture Main already retired is still consumed
-   * rather than forwarded to a local or remote session.
-   */
-  function retireSessionPointerGesture(): void {
-    clearSessionPointerEdgeTimer();
-    const button = sessionPointerHeldButton();
-    if (button === undefined) return;
-    // The gesture is over but the press was host-owned: that button's ONE state
-    // moves from the live gesture to the retired fence, so the physical release
-    // cannot reach a child without its press.
-    mouseButtonOwnership.set(button, "retired-session");
-    syncOuterMouseModes();
-  }
-
-  /**
-   * Abandons an unfinished gesture for a lifecycle change (resize including a
-   * reflow that returns to the same size, hide or coverage, TTY handoff,
-   * shutdown, membership change). Nothing is committed, activated, or emitted,
-   * and the transient preview the Sidebar holds is dropped there, not here.
-   */
-  function cancelSessionPointerGesture(): void {
-    const button = sessionPointerHeldButton();
-    if (button === undefined) return;
-    clearSessionPointerEdgeTimer();
-    mouseButtonOwnership.set(button, "retired-session");
-    sidebar?.cancelSessionPointer();
-    syncOuterMouseModes();
-  }
-
-  /**
-   * The Sidebar retires an unfinished press or drag when the roster's session
-   * membership or an owner run changes; a status, name, or activity update does
-   * not. Main follows that decision on the frame boundary: it keeps fencing the
-   * pressed button, restores the ordinary mouse reporting, and keeps the order
-   * the roster already committed.
-   */
-  function reconcileSessionPointerGesture(): void {
-    const button = sessionPointerHeldButton();
-    if (button === undefined) return;
-    if (sidebar?.sessionPointerActive === true) return;
-    clearSessionPointerEdgeTimer();
-    mouseButtonOwnership.set(button, "retired-session");
-    syncOuterMouseModes();
-  }
-
-  /**
-   * True only while the WRITTEN presentation may authorize session-pointer
-   * input: it exists, carries a written receipt from the current geometry
-   * generation, and its roster pane still matches the layout this host currently
-   * holds. Every session-pointer call (begin, update, finish, and an edge tick)
-   * is validated against it, so a revoked or reflowed map never moves the order
-   * or the list window. A newer UNWRITTEN candidate is deliberately not part of
-   * this test: a held, refused, or superseded frame must not retarget a drop that
-   * the operator can still see on screen.
-   */
-  function sessionPointerMapsAreCurrent(presentation: MouseFramePresentation | undefined): boolean {
-    if (presentation === undefined) return false;
-    if (pointerMapsWrittenGeneration !== pointerGeometryGeneration) return false;
-    const shown = presentation.layout.sidebar;
-    const current = layout?.sidebar;
-    if (shown === undefined || current === undefined) return false;
-    return shown.column === current.column && shown.row === current.row
-      && shown.cols === current.cols && shown.rows === current.rows;
-  }
-
-  /**
-   * One motion packet of the held session gesture. It always goes to the Sidebar
-   * method of the presentation this host actually WROTE, with that frame's own
-   * pane geometry: a map that no longer describes the drawn roster keeps the
-   * drag alive and retargets nothing, and every packet stays host-owned.
-   */
-  function routeSessionPointerMotion(mouse: ParsedMouseInput): void {
-    clearSessionPointerEdgeTimer();
-    const shown = displayedMousePresentation;
-    const pane = shown?.layout.sidebar;
-    if (sessionPointerHeldButton() === undefined || shown === undefined || pane === undefined
-      || !sessionPointerMapsAreCurrent(shown)) {
-      // No usable written map (a Saved listing, a reflow, or an invalidation
-      // revoked it mid-drag): abandon the Sidebar interaction too, restore the
-      // ordinary mouse reporting, and keep fencing the pressed button.
-      cancelSessionPointerGesture();
-      return;
-    }
-    if (!shown.sidebar.updateSessionPointerAt(
-      mouse.x - pane.column, mouse.y - pane.row, pane.cols, pane.rows,
-    )) {
-      // The Sidebar holds no pending press for this gesture (its own membership
-      // or lifecycle rule retired it). Consume the packet; never fall back to
-      // activation for a gesture the pointer interaction already owns.
-      retireSessionPointerGesture();
-      return;
-    }
-    scheduleSessionPointerEdgeStep();
-  }
-
-  /**
-   * One release of the held session gesture: exactly once, against the written
-   * frame's own maps. A release over the pressed card with no motion performs
-   * that card's ordinary activation; a release over the previewed destination
-   * commits one reorder through the existing action route; every other release
-   * cancels. Main never re-derives a target and never re-activates a card.
-   */
-  function routeSessionPointerRelease(mouse: ParsedMouseInput): void {
-    clearSessionPointerEdgeTimer();
-    const gesture = sessionPointerHeldButton();
-    // The release is the end of that button's ownership: one entry is removed,
-    // so no fence can outlive the release it was waiting for.
-    if (gesture !== undefined) mouseButtonOwnership.delete(gesture);
-    const shown = displayedMousePresentation;
-    const pane = shown?.layout.sidebar;
-    if (gesture === undefined) return;
-    if (shown === undefined || pane === undefined || !sessionPointerMapsAreCurrent(shown)) {
-      // Cleanup runs even with no written map: the Sidebar drops its unfinished
-      // press and preview, the temporary drag reporting comes back down, and this
-      // release is consumed rather than forwarded or turned into an activation.
-      sidebar?.cancelSessionPointer();
-      syncOuterMouseModes();
-      scheduleRedraw();
-      return;
-    }
-    const previousFocus = sidebar?.focus;
-    const previousSelection = sidebar?.selectedId;
-    const previousVisibility = sidebar?.visible;
-    shown.sidebar.finishSessionPointerAt(mouse.x - pane.column, mouse.y - pane.row, pane.cols, pane.rows);
-    if (sidebar !== undefined && (sidebar.focus !== previousFocus || sidebar.selectedId !== previousSelection
-      || sidebar.visible !== previousVisibility)) {
-      deliberateActionGeneration += 1;
-    }
-    reconcileLayout(false);
-    scheduleRedraw();
-  }
-
-  /**
-   * One motion packet of the held scrollbar drag. Like the card drag it always
-   * goes to the Sidebar method of the presentation this host actually WROTE, and
-   * the pointer may be anywhere on the screen: the lane follows it and clamps to
-   * the ends of the range that frame painted. A map that no longer describes the
-   * drawn roster retires the drag and keeps fencing the pressed button; nothing
-   * here activates, selects, focuses, or forwards.
-   */
-  function routeScrollbarPointerMotion(mouse: ParsedMouseInput): void {
-    const shown = displayedMousePresentation;
-    const pane = shown?.layout.sidebar;
-    if (scrollbarPointerHeldButton() === undefined || shown === undefined || pane === undefined
-      || !sessionPointerMapsAreCurrent(shown)) {
-      // No usable written map (a reflow, a hide, or an invalidation revoked it
-      // mid-drag): end the Sidebar drag, restore the ordinary mouse reporting,
-      // and keep fencing the pressed button.
-      cancelScrollbarGesture();
-      return;
-    }
-    if (!shown.sidebar.moveScrollbarAt(
-      mouse.x - pane.column, mouse.y - pane.row, pane.cols, pane.rows,
-    )) {
-      // The Sidebar holds no live drag for this token (the roster hid, an overlay
-      // replaced it, or the lane stopped overflowing). Consume the packet; never
-      // fall back to activation for a gesture the lane already owned.
-      retireScrollbarGesture();
-      return;
-    }
-    scheduleRedraw();
-  }
-
-  /**
-   * One release of the held scrollbar drag: exactly once. The release itself
-   * moves nothing — the viewport keeps whatever the last motion packet set — and
-   * no coordinate of it is interpreted: a release inside the roster pane, over
-   * the native pane, or outside the terminal grid ends the same drag. The
-   * pressed button's single ownership entry is removed here, so no fence
-   * outlives the release it was waiting for, and nothing is activated or
-   * forwarded either way.
-   */
-  function routeScrollbarPointerRelease(): void {
-    const gesture = scrollbarPointerHeldButton();
-    if (gesture !== undefined) mouseButtonOwnership.delete(gesture);
-    if (gesture === undefined) return;
-    const shown = displayedMousePresentation;
-    const pane = shown?.layout.sidebar;
-    if (shown !== undefined && pane !== undefined && sessionPointerMapsAreCurrent(shown)) {
-      shown.sidebar.endScrollbarAt();
-    } else {
-      sidebar?.cancelScrollbarDrag();
-    }
-    // The temporary drag reporting comes back down to what the local and remote
-    // rules ask for; a child's stronger request is left exactly as it was.
-    syncOuterMouseModes();
-    scheduleRedraw();
-  }
-
-  /**
-   * Ends Main's record of a lane drag whose Sidebar interaction is already over,
-   * and returns the outer capture to the ordinary reporting. The pressed button
-   * stays host-fenced (retired), so a physical release of a drag Main abandoned
-   * still cannot reach a child without its press.
-   */
-  function retireScrollbarGesture(): void {
-    const button = scrollbarPointerHeldButton();
-    if (button === undefined) return;
-    mouseButtonOwnership.set(button, "retired-scrollbar");
-    syncOuterMouseModes();
-  }
-
-  /**
-   * Abandons an in-flight lane drag for a lifecycle change (a reflow including a
-   * roundtrip to the same size, hide or coverage, TTY handoff, shutdown). The
-   * Sidebar drops its grab, the button stays fenced, and the roster's viewport
-   * and every selection/routing fact stay exactly as they were.
-   */
-  function cancelScrollbarGesture(): void {
-    const button = scrollbarPointerHeldButton();
-    if (button === undefined) return;
-    mouseButtonOwnership.set(button, "retired-scrollbar");
-    sidebar?.cancelScrollbarDrag();
-    syncOuterMouseModes();
-  }
-
-  /**
-   * The Sidebar retires a lane drag on its own when the roster hides, an overlay
-   * replaces it, or its content stops overflowing. Main follows that decision on
-   * the frame boundary: it keeps fencing the pressed button and restores the
-   * ordinary mouse reporting.
-   */
-  function reconcileScrollbarGesture(): void {
-    const button = scrollbarPointerHeldButton();
-    if (button === undefined) return;
-    if (sidebar?.scrollbarDragActive === true) return;
-    mouseButtonOwnership.set(button, "retired-scrollbar");
-    syncOuterMouseModes();
-  }
-
-  /**
-   * The pane a Review-settings list can occupy (#723): the form slot in a wide
-   * layout, or the whole sidebar where a narrow overlay replaced the roster with
-   * the form. The SAME rule the existing form-slot activation uses, so a wide
-   * and a narrow Review-settings pane route identically.
-   */
-  function reviewSlotRect(value: HostLayout | undefined): HostPaneRect | undefined {
-    if (value === undefined) return undefined;
-    return value.form ?? (value.sidebarOverlay ? value.sidebar : undefined);
-  }
-
-  /**
-   * True while the WRITTEN presentation's Review-settings slot still sits where
-   * this host's current layout puts it (#723). The press is bound to the frame
-   * it was authorized against, so a reflow that moved or removed the pane
-   * retires it rather than retargeting a row the operator never saw. The press's
-   * own highlight redraws the SAME rectangle with a different row marked, which
-   * is exactly the change this allows.
-   */
-  function reviewPointerMapsAreCurrent(presentation: MouseFramePresentation | undefined): boolean {
-    if (presentation === undefined || layout === undefined) return false;
-    return samePaneGeometry(currentFormSlotRect(presentation.layout), currentFormSlotRect(layout));
-  }
-
-  /**
-   * Abandon a held Review-settings press when a layout update moves the form slot
-   * it was authorized against (#723). A non-focusing peer alert band can shrink
-   * and relocate the pane without a terminal resize, without changing focus, the
-   * screen's identity, or its view revision — and when the band clears, the slot
-   * returns to the very rectangle the press was drawn in. So the transition is
-   * what retires the gesture: a release-time comparison alone could never see the
-   * reflow that happened in between. The existing cancellation helper is used, so
-   * the temporary drag claim stops immediately while the pressed button stays
-   * host-fenced until its own release.
-   */
-  function cancelReviewPointerOnLayoutChange(next: HostLayout): void {
-    if (reviewPointerHeldButton() === undefined) return;
-    const before = layout === undefined ? undefined : currentFormSlotRect(layout);
-    const after = currentFormSlotRect(next);
-    if (sidebar?.focus !== "form" || after === undefined || !samePaneGeometry(before, after)) {
-      cancelReviewPointerGesture();
-    }
-  }
-
-  /**
-   * One motion packet of a held Review-settings list press (#723). It goes to
-   * the Sidebar method of the presentation this host actually WROTE, with that
-   * frame's own slot geometry, and the pointer may be anywhere on the screen.
-   * ANY motion retires the press's eligibility to activate, so a pointer that
-   * wanders away and returns to the same row cannot complete a click. Nothing
-   * here activates, selects, focuses, or forwards.
-   */
-  function routeReviewPointerMotion(mouse: ParsedMouseInput): void {
-    const shown = displayedMousePresentation;
-    const pane = shown === undefined ? undefined : currentFormSlotRect(shown.layout);
-    if (reviewPointerHeldButton() === undefined || shown === undefined || pane === undefined
-      || !reviewPointerMapsAreCurrent(shown)) {
-      // No usable written slot (a reflow, a hide, or an invalidation revoked it
-      // mid-press): end the Sidebar press, restore the ordinary mouse reporting,
-      // and keep fencing the pressed button.
-      cancelReviewPointerGesture();
-      return;
-    }
-    if (!shown.sidebar.updateReviewPointerAt(
-      mouse.x - pane.column, mouse.y - pane.row, pane.cols, pane.rows,
-    )) {
-      // The Sidebar holds no live press (the screen changed, a notice arrived,
-      // the pane hid). Consume the packet; never fall back to activation for a
-      // gesture this press already owned.
-      retireReviewPointerGesture();
-      return;
-    }
-  }
-
-  /**
-   * One release of a held Review-settings list press, exactly once. Only the
-   * Sidebar can decide whether it completes the native click, and it does so
-   * only for a stationary release over the row the press highlighted with
-   * nothing unrelated changed since. The pressed button's single ownership entry
-   * is removed here, so no fence outlives the release it was waiting for, and
-   * the temporary drag reporting comes back down either way.
-   */
-  function routeReviewPointerRelease(mouse: ParsedMouseInput): void {
-    const gesture = reviewPointerHeldButton();
-    if (gesture !== undefined) mouseButtonOwnership.delete(gesture);
-    if (gesture === undefined) return;
-    const shown = displayedMousePresentation;
-    const pane = shown === undefined ? undefined : currentFormSlotRect(shown.layout);
-    if (shown !== undefined && pane !== undefined && reviewPointerMapsAreCurrent(shown)) {
-      shown.sidebar.finishReviewPointerAt(mouse.x - pane.column, mouse.y - pane.row, pane.cols, pane.rows);
-    } else {
-      sidebar?.cancelReviewPointer();
-    }
-    reconcileLayout(false);
-    scheduleRedraw();
-  }
-
-  /**
-   * Ends Main's record of a Review-settings press whose Sidebar gesture is
-   * already over, and returns the outer capture to the ordinary reporting. The
-   * pressed button stays host-fenced (retired), so a physical release of a press
-   * Main abandoned still cannot reach a child without its press.
-   */
-  function retireReviewPointerGesture(): void {
-    const button = reviewPointerHeldButton();
-    if (button === undefined) return;
-    mouseButtonOwnership.set(button, "retired-review-list");
-    syncOuterMouseModes();
-  }
-
-  /**
-   * Abandons an in-flight Review-settings press for a lifecycle change (a
-   * reflow, hide or coverage, TTY handoff, shutdown). The Sidebar drops its
-   * press, the button stays fenced, and nothing is activated or saved.
-   */
-  function cancelReviewPointerGesture(): void {
-    const button = reviewPointerHeldButton();
-    if (button === undefined) return;
-    mouseButtonOwnership.set(button, "retired-review-list");
-    sidebar?.cancelReviewPointer();
-    syncOuterMouseModes();
-  }
-
-  /**
-   * The Sidebar retires a held Review-settings press on its own when the screen
-   * changes, a notice reflows the pane, or the pane stops owning the form slot.
-   * Main follows that decision on the frame boundary: it keeps fencing the
-   * pressed button and restores the ordinary mouse reporting.
-   */
-  function reconcileReviewPointerGesture(): void {
-    const button = reviewPointerHeldButton();
-    if (button === undefined) return;
-    if (sidebar?.reviewPointerActive === true) return;
-    mouseButtonOwnership.set(button, "retired-review-list");
-    syncOuterMouseModes();
-  }
-
-  /**
-   * Unrelated pointer input arrived while a Review-settings press was held
-   * (#723): the Sidebar's press is dropped, so no later release can activate the
-   * row it highlighted, and the outer capture comes back down. The pressed button
-   * stays fenced until its own release, which is consumed here rather than
-   * forwarded or used for activation.
-   */
-  function retireReviewPointerPress(): void {
-    sidebar?.cancelReviewPointer();
-    reconcileReviewPointerGesture();
-  }
-
   function handleMouseInput(data: string, mouse: ParsedMouseInput): void {
-    if (shutdownRequested || externalEditorActive || !sidebar || !layout) return;
-    const presentation = displayedMousePresentation;
-    const hitLayout = presentation?.layout ?? layout;
-    const hitMapPending = presentation === undefined || latestMousePresentation === undefined
-      || !sameMouseAuthorization(presentation, latestMousePresentation);
-    const legacyMouse = data.startsWith("\x1b[M");
-    const buttonId = mouseButtonId(mouse, legacyMouse);
-    const press = isMouseButtonPress(mouse);
-    // A legacy release names NO button, so the only fact that can tie such a
-    // packet to the held gesture is that exactly one button was reported down
-    // (#723). Snapshot it before the bookkeeping below can clear that set.
-    const soleLegacyReleaseButton = legacyMouse && mouse.release && !mouse.wheel
-      && buttonId === undefined && reportedDownButtons.size === 1
-      ? reportedDownButtons.values().next().value
-      : undefined;
-    // Press-only mode 9 never reports a release, so its presses are not listed.
-    if (press && buttonId !== undefined && mouseTrackingMode !== 9) {
-      // A new press of a still-listed button accounts for an earlier anonymous release.
-      if (reportedDownButtons.has(buttonId) && anonymousMouseReleases > 0) anonymousMouseReleases -= 1;
-      reportedDownButtons.add(buttonId);
-    } else if (mouse.release && !mouse.wheel) {
-      if (buttonId !== undefined) reportedDownButtons.delete(buttonId);
-      else if (legacyMouse) anonymousMouseReleases += 1;
-      if (anonymousMouseReleases >= reportedDownButtons.size) {
-        reportedDownButtons.clear();
-        anonymousMouseReleases = 0;
-      }
-    }
-    // A replacement press of a button whose captured gesture Main already
-    // abandoned (or whose focus-only click never reported its release) ends that
-    // stale fence; the new press belongs to whichever route takes it below.
-    if (press && buttonId !== undefined
-      && (mouseButtonOwnership.get(buttonId) === "retired-session"
-        || mouseButtonOwnership.get(buttonId) === "retired-scrollbar"
-        || mouseButtonOwnership.get(buttonId) === "retired-review-list"
-        || mouseButtonOwnership.get(buttonId) === "main-focus"
-        || mouseButtonOwnership.get(buttonId) === "main-focus-legacy")) {
-      const wasLegacyFocus = mouseButtonOwnership.get(buttonId) === "main-focus-legacy";
-      mouseButtonOwnership.delete(buttonId);
-      if (wasLegacyFocus) syncOuterMouseModes();
-    }
-    // A session-card press Main is holding owns its button's motion and release
-    // for the whole gesture, wherever the pointer travelled: no fragment of it
-    // reaches a local or remote session, and no release of it re-activates a card.
-    const heldGestureButton = sessionPointerHeldButton();
-    if (heldGestureButton !== undefined) {
-      // A wheel report is never this gesture's release: wheel packets carry no
-      // button id, so only a real button release (or a legacy X10 release that
-      // names no button) may end the held card gesture. Wheel input keeps its
-      // existing route and the left-button fence stays held.
-      const ambiguousButtonRelease = buttonId === undefined && mouse.release && !mouse.wheel;
-      if (buttonId === heldGestureButton || ambiguousButtonRelease) {
-        if (mouse.release) routeSessionPointerRelease(mouse);
-        else if (mouse.motion) routeSessionPointerMotion(mouse);
-        return;
-      }
-    }
-    // A scrollbar-thumb drag Main is holding owns its button's motion and release
-    // for the whole gesture, wherever the pointer travelled (#613): no fragment
-    // of it reaches a local or remote session, no release activates a row or
-    // moves focus, selection, or the Main content owner, and no packet reaches a
-    // form, picker, or popup. A wheel report is never this drag's release: it
-    // carries no button id, so wheel keeps its existing route and the pressed
-    // button stays fenced.
-    const heldLaneButton = scrollbarPointerHeldButton();
-    if (heldLaneButton !== undefined) {
-      const ambiguousButtonRelease = buttonId === undefined && mouse.release && !mouse.wheel;
-      if (buttonId === heldLaneButton || ambiguousButtonRelease) {
-        if (mouse.release) routeScrollbarPointerRelease();
-        else if (mouse.motion) routeScrollbarPointerMotion(mouse);
-        return;
-      }
-    }
-    // A held Review-settings list press owns its button's motion and release for
-    // the whole gesture (#723): no fragment of it reaches a local or remote
-    // session, and no release of it reaches an ordinary row activation. A wheel
-    // report is never this press's release — it carries no button id — so wheel
-    // keeps its own route (scrolling the same list); it is unrelated input for the
-    // press, and the pressed button stays fenced either way.
-    const heldReviewButton = reviewPointerHeldButton();
-    if (heldReviewButton !== undefined) {
-      const ambiguousButtonRelease = buttonId === undefined && mouse.release && !mouse.wheel;
-      if (press && buttonId === heldReviewButton) {
-        // A fresh press of the held button ENDS the previous gesture (#723): the
-        // press Main is holding cannot be the one this packet starts, so it is
-        // retired and its button released from the live gesture. The new press
-        // then goes through the ordinary written-frame authorization below, which
-        // may accept it as its own gesture or refuse it entirely.
-        retireReviewPointerPress();
-        mouseButtonOwnership.delete(heldReviewButton);
-      } else if (ambiguousButtonRelease) {
-        // A legacy release identifies no button, so it completes the held press
-        // ONLY when the Review button was the sole button reported down. With any
-        // other button also down this packet may be that button's release: the
-        // press is retired instead, and the pressed button keeps its release
-        // fence, so neither this packet nor the real release can activate a row.
-        if (soleLegacyReleaseButton === heldReviewButton) routeReviewPointerRelease(mouse);
-        else retireReviewPointerPress();
-        return;
-      } else if (buttonId === heldReviewButton) {
-        if (mouse.release) routeReviewPointerRelease(mouse);
-        else if (mouse.motion) routeReviewPointerMotion(mouse);
-        return;
-      }
-      // Any OTHER button, or any wheel report, is unrelated input for this press
-      // (#723): the Sidebar drops the press so a later stationary release of the
-      // original button can no longer activate the row it highlighted, while the
-      // pressed button stays host-fenced so its own release still cannot reach a
-      // child without its press. The unrelated packet keeps its existing route.
-      if (buttonId !== undefined || mouse.wheel) retireReviewPointerPress();
-    }
-    // Legacy releases cannot distinguish an overlapping button from the focus
-    // button. While a focus fence is held, an overlapping legacy press stays
-    // host-owned too, rather than forwarding a press whose release could never be
-    // forwarded safely. Named SGR buttons keep their own route.
-    if (legacyMouse && press && buttonId !== undefined
-      && [...mouseButtonOwnership.values()].some((owner) => owner === "main-focus" || owner === "main-focus-legacy")) {
-      mouseButtonOwnership.set(buttonId, "main-focus-legacy");
-      syncOuterMouseModes();
-      return;
-    }
-    if (mouse.release) {
-      if (buttonId !== undefined) {
-        const wasLegacyFocus = mouseButtonOwnership.get(buttonId) === "main-focus-legacy";
-        if (mouseButtonOwnership.delete(buttonId)) {
-          if (wasLegacyFocus) syncOuterMouseModes();
-          return;
-        }
-      }
-      // Legacy X10 release reports button 3 without identifying which button
-      // ended; the host can only own this ambiguous release if it owns a press.
-      // A wheel report is not that release, so it never drops a host fence. A
-      // named (SGR) focus press still needs its named release, and a fresh press
-      // of that button clears a stale fence. A legacy focus press ends once the
-      // legacy releases account for every button reported down.
-      if (buttonId === undefined && !mouse.wheel && mouseButtonOwnership.size > 0) {
-        const hadLegacyFocus = hasLegacyMainFocusFence();
-        for (const [button, owner] of [...mouseButtonOwnership]) {
-          if (owner === "main-focus"
-            // A retired Review gesture keeps its fence against an anonymous
-            // legacy release while any button is still reported down (#723).
-            || (owner === "retired-review-list" && (!legacyMouse || reportedDownButtons.size !== 0))
-            || (owner === "main-focus-legacy" && (!legacyMouse || reportedDownButtons.size !== 0))) continue;
-          mouseButtonOwnership.delete(button);
-        }
-        if (hadLegacyFocus && !hasLegacyMainFocusFence()) syncOuterMouseModes();
-        return;
-      }
-    }
-    if (mouse.motion && buttonId !== undefined && mouseButtonOwnership.has(buttonId)) return;
-
-    const formPane = hitLayout.form !== undefined && containsHostPoint(hitLayout.form, mouse.x, mouse.y)
-      ? hitLayout.form
-      : undefined;
-    const sidebarPane = hitLayout.sidebar !== undefined && containsHostPoint(hitLayout.sidebar, mouse.x, mouse.y)
-      ? hitLayout.sidebar
-      : undefined;
-    const pane = formPane ?? sidebarPane;
-    // The slot a Review-settings list can be drawn in (#723): the form slot in
-    // a wide layout, or the whole sidebar where a narrow overlay replaced the
-    // roster with the form — the SAME rule the form-slot activation uses, so a
-    // wide and a narrow Review-settings pane route identically.
-    const reviewSlot = reviewSlotRect(hitLayout);
-    if (pane !== undefined) {
-      if (isMouseButtonPress(mouse) && buttonId !== undefined) mouseButtonOwnership.set(buttonId, "host");
-      if (mouse.wheel) {
-        // A wheel report inside a visible host pane is host-owned and never
-        // reaches the child, so scrolling the sidebar can never scroll Main as
-        // well. Over the LEFT roster it scrolls that pane's own viewport (#439):
-        // it activates no row, moves no highlight, and changes no focus,
-        // visibility, or Main content owner, and it is fenced to the roster the
-        // current written frame actually drew at this geometry. The form slot
-        // keeps its existing consumed-no-op behavior. A wheel report is never a
-        // session-card gesture: it carries no button id, so it neither starts,
-        // moves, nor ends a held press, and it scrolls the window the written
-        // frame drew even while a drag preview is on screen.
-        const direction = wheelNotchDirection(mouse);
-        // Over a drawn Review-settings list the same report steps that list's
-        // highlight exactly one row, clamped, and activates nothing (#723) —
-        // routed only through the rows the WRITTEN frame drew, and fenced so a
-        // row click can never be reached by the same packet. Anywhere else in a
-        // host pane the report stays the existing consumed no-op.
-        if (direction !== undefined && presentation !== undefined && reviewSlot !== undefined
-          // The same written-frame fence the row press uses: a reflow whose
-          // frame has not been written yet, and a pane the current layout no
-          // longer draws where the written frame drew it, authorize no notch.
-          && pointerMapsWrittenGeneration === pointerGeometryGeneration
-          && reviewPointerMapsAreCurrent(presentation)
-          && presentation.sidebar.scrollReviewSettingsAt(
-            mouse.x - reviewSlot.column,
-            mouse.y - reviewSlot.row,
-            reviewSlot.cols,
-            reviewSlot.rows,
-            direction,
-          )) {
-          scheduleRedraw();
-          return;
-        }
-        // The New form's open Host list steps the same way, under the same fences.
-        if (direction !== undefined && presentation !== undefined && reviewSlot !== undefined
-          && pointerMapsWrittenGeneration === pointerGeometryGeneration
-          && reviewPointerMapsAreCurrent(presentation)
-          && presentation.sidebar.scrollFormHostPickerAt?.(
-            mouse.x - reviewSlot.column, mouse.y - reviewSlot.row, reviewSlot.cols, reviewSlot.rows, direction,
-          )) {
-          scheduleRedraw();
-          return;
-        }
-        if (formPane === undefined && presentation !== undefined && direction !== undefined
-          && presentation.sidebar.scrollRosterAt(
-            mouse.x - pane.column,
-            mouse.y - pane.row,
-            pane.cols,
-            pane.rows,
-            direction,
-          )) {
-          scheduleRedraw();
-        }
-        return;
-      }
-      // The roster's own draw-derived maps own this gesture only where the
-      // written frame actually drew the roster: not the form slot, and not a
-      // narrow overlay whose form replaced the roster.
-      const rosterOwnsPointer = formPane === undefined
-        && !(hitLayout.sidebarOverlay && presentation?.focus === "form");
-      // A left press over the roster needs the WRITTEN roster maps for either
-      // route: the held session-card gesture or the ordinary press-time row
-      // activation. Maps revoked by an invalidation, or written before a reflow
-      // that has not been repainted yet, authorize neither, so this press is
-      // consumed (it stays host-owned above) instead of falling through to the
-      // activation path. A valid press over an action row, diagnostic row, or
-      // session card is untouched: those maps are current.
-      if (isLeftMousePress(mouse) && rosterOwnsPointer && !sessionPointerMapsAreCurrent(presentation)) return;
-      // The drawn scrollbar lane is checked BEFORE any row or session-pointer
-      // target (#613): a press on the lane this written frame painted belongs to
-      // the viewport, never to a card. A thumb press begins a held drag — the
-      // button moves from the ordinary host-pane state to the lane gesture, the
-      // same pattern the card drag uses, so motions outside the pane keep driving
-      // the same window and the release cannot reach a child. A bare-track press
-      // jumps that same window and is not held. Either way nothing is activated,
-      // no highlight, focus, visibility, or Main content owner moves, no
-      // right-hand form, picker, or popup is cancelled or receives bytes, and no
-      // packet is forwarded. A lane with no painted track (a fitting list, a
-      // tiny/hidden/overlaid roster, a stale map) falls through untouched.
-      if (isLeftMousePress(mouse) && rosterOwnsPointer && presentation !== undefined && !hitMapPending
-        && hitLayout.sidebar !== undefined && buttonId !== undefined
-        && sessionPointerMapsAreCurrent(presentation)) {
-        const laneColumn = mouse.x - hitLayout.sidebar.column;
-        const laneRow = mouse.y - hitLayout.sidebar.row;
-        if (presentation.sidebar.beginScrollbarAt(
-          laneColumn, laneRow, hitLayout.sidebar.cols, hitLayout.sidebar.rows,
-        )) {
-          mouseButtonOwnership.set(buttonId, "scrollbar");
-          // Press-only capture reports no motion, so the drag needs the outer
-          // terminal to report it for the lifetime of this one gesture. The
-          // upgrade never downgrades a child's or remote owner's stronger request.
-          syncOuterMouseModes();
-          // The held thumb is drawn with the block glyph, so the operator can see
-          // which thumb their button owns.
-          scheduleRedraw();
-          return;
-        }
-        if (presentation.sidebar.jumpScrollbarAt(
-          laneColumn, laneRow, hitLayout.sidebar.cols, hitLayout.sidebar.rows,
-        )) {
-          scheduleRedraw();
-          return;
-        }
-      }
-      if (isLeftMousePress(mouse) && presentation !== undefined && !hitMapPending && rosterOwnsPointer
-        && hitLayout.sidebar !== undefined && buttonId !== undefined
-        && sessionPointerMapsAreCurrent(presentation)
-        && presentation.sidebar.beginSessionPointerAt(
-          mouse.x - hitLayout.sidebar.column, mouse.y - hitLayout.sidebar.row,
-          hitLayout.sidebar.cols, hitLayout.sidebar.rows,
-        )) {
-        // A session-card press is HELD here, never activated: the Sidebar decided
-        // whether this coordinate is a completely drawn session card of the
-        // roster this written frame drew. A host action or diagnostic row, a
-        // blank or clipped row, a too-small pane, a hidden or replaced roster, and
-        // a map that no longer matches this projection all refuse and keep the
-        // unchanged press-activation path below. A session card beside an open
-        // right-hand form, picker, or Network review holds the press exactly like
-        // a bare roster, so that UI is still cancelled at RELEASE, never on press.
-        // The pressed button's ONE ownership entry moves from the ordinary
-        // host-pane state to the live session gesture.
-        mouseButtonOwnership.set(buttonId, "session");
-        // A deliberate pointer gesture invalidates a pending automatic activation
-        // like any other human action, even when no focus or selection snapshot
-        // visibly moved.
-        deliberateActionGeneration += 1;
-        // Press-only capture reports no motion, so the drag needs the outer
-        // terminal to report it for the lifetime of this one gesture. The upgrade
-        // never downgrades a child's or remote owner's stronger request.
-        syncOuterMouseModes();
-        return;
-      }
-      if (isLeftMousePress(mouse) && presentation !== undefined && !hitMapPending && buttonId !== undefined
-        && reviewSlot !== undefined
-        && presentation.sidebar.beginReviewPointerAt(
-          mouse.x - reviewSlot.column, mouse.y - reviewSlot.row, reviewSlot.cols, reviewSlot.rows,
-        )) {
-        // A Review-settings list row press is HELD here, never activated (#723):
-        // the Sidebar accepted it against the rows the written frame actually
-        // drew, and the native list only highlighted that row. The pressed
-        // button's ONE ownership entry moves from ordinary host-pane
-        // bookkeeping to the live gesture, and press-only capture is raised to
-        // drag reporting for this gesture's lifetime — that is what lets a
-        // pointer leaving the row retire the press instead of completing a click
-        // when it comes back. A query row, a title, a hint, a border, a
-        // confirmation whose disclosure is not shown whole, and a frame the
-        // writer never wrote all refuse and keep the unchanged press-time routes.
-        mouseButtonOwnership.set(buttonId, "review-list");
-        syncOuterMouseModes();
-        scheduleRedraw();
-        return;
-      }
-      if (isLeftMousePress(mouse) && presentation !== undefined && !hitMapPending) {
-        const previousFocus = sidebar.focus;
-        const previousSelection = sidebar.selectedId;
-        const previousVisibility = sidebar.visible;
-        // A host confirmation owns the pointer inside its own pane: while
-        // confirm focus the right-hand slot belongs to the dialog, so only the
-        // actually written left roster may act on a press. The Sidebar still
-        // refuses any click whose written frame drew no visible roster.
-        const confirmationOwnsRightPane = presentation.focus === "confirm";
-        // Keep the emitted frame's source pane identity and its render-derived
-        // maps: a newer coalesced render must never retarget this coordinate.
-        // Inside the form slot the Sidebar dispatches to whichever pane that
-        // captured render actually drew — the Saved picker or the Network menu —
-        // and a Network row's press performs that row's ordinary Enter action
-        // once through the pane's own activation routine.
-        const activated = formPane !== undefined
-          ? !confirmationOwnsRightPane
-            && presentation.sidebar.activateFormRowAt(mouse.x - pane.column, mouse.y - pane.row, pane.cols, pane.rows)
-          : hitLayout.sidebarOverlay && presentation.focus === "form"
-            ? presentation.sidebar.activateFormRowAt(mouse.x - pane.column, mouse.y - pane.row, pane.cols, pane.rows)
-            : presentation.sidebar.activateRosterAt(mouse.x - pane.column, mouse.y - pane.row, pane.cols, pane.rows);
-        if (activated) {
-          if (sidebar.focus !== previousFocus || sidebar.selectedId !== previousSelection
-            || sidebar.visible !== previousVisibility) {
-            deliberateActionGeneration += 1;
-          }
-          reconcileLayout(false);
-          scheduleRedraw();
-        }
-      }
-      // The visible host pane owns every mouse gesture, including releases,
-      // motion and wheel input; only an initial left-button press above can
-      // activate a draw-derived row.
-      return;
-    }
-    // With the roster focused, a left click on the actually displayed, current
-    // Main content — a live local owner or the selected remote viewport — is a
-    // focus gesture only. The activation press and its matching release/motion
-    // stay host-owned; no part of that first click reaches Pi or the peer, and
-    // selection, owner, and visibility are unchanged.
-    if (isLeftMousePress(mouse) && buttonId !== undefined
-      && canFocusMainFromContentClick(mouse, presentation)) {
-      // Its own fence, not ordinary host-pane bookkeeping: a later layout or
-      // reporting change (for example narrow Main restoring the owner's drag
-      // capture) must not release this press's motion or release to the owner.
-      // Set before the focus change, so any capture sync it triggers sees it.
-      mouseButtonOwnership.set(buttonId, legacyMouse ? "main-focus-legacy" : "main-focus");
-      const focused = sidebar.focusMainFromNativeClick();
-      if (focused) {
-        deliberateActionGeneration += 1;
-        reconcileLayout(false);
-        scheduleRedraw();
-      }
-      // Even if the focus recheck refuses a raced state change, never replay
-      // the click that was evaluated as a host-owned focus gesture.
-      return;
-    }
+    const outcome = pointer.route(data, mouse);
+    if (outcome.deliberate) deliberateActionGeneration += 1;
+    if (outcome.refresh === "layout") reconcileLayout(false);
+    if (outcome.refresh !== "none") scheduleRedraw();
+    // No mouse packet reaches a session while a host form, dialog, or roster
+    // owns focus.
+    if (!outcome.forwardToMain || sidebar?.focus !== "main") return;
     // A written remote viewport is display-only under the explicit-false legacy
-    // seam or while this viewer's remote input/copy preference is Off; otherwise a
-    // Main-focused pointer packet is submitted as one canonical content-space SGR
-    // report for the exact written source. A deliberately selected remote target whose new viewport is not
-    // written yet has no pointer authority either — its packet is refused rather
-    // than reinterpreted as keyboard input or forwarded to a local row. Any other
-    // roster-focused packet keeps the existing non-activating drop.
-    if (writtenSourceIsRemote() || contentTarget?.kind === "remote") {
-      if (sidebar.focus === "main") routeRemoteMouseInput(mouse);
-      return;
-    }
-    // Native mouse packets never reach Pi while a host form, dialog, or roster
-    // owns focus; the roster's eligible Main-pane click above is focus-only.
-    // Main-focused packets keep the existing translator and viewport clipping.
-    if (sidebar.focus === "main") routeForward(data);
+    // seam or while this viewer's remote input/copy preference is Off; otherwise
+    // the packet is submitted as one canonical content-space SGR report for the
+    // exact written source. A deliberately selected remote target whose new
+    // viewport is not written yet has no pointer authority either: its packet is
+    // refused rather than reinterpreted as keyboard input or forwarded to a local
+    // row.
+    if (writtenSourceIsRemote() || contentTarget?.kind === "remote") routeRemoteMouseInput(mouse);
+    else routeForward(data);
   }
 
   function handleTerminalInput(data: string): void {
@@ -6795,48 +4880,21 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   }
 
   function handleTerminalResize(): void {
-    // A reflow — including one that returns to the previous size before anything
-    // is repainted — retires the in-flight session gesture with its written maps.
-    // The scrollbar lane is bound to the same written geometry, so a held thumb
-    // drag ends here rather than driving a window against rows the reflow removed.
-    cancelSessionPointerGesture();
-    cancelScrollbarGesture();
-    cancelReviewPointerGesture();
-    invalidatePeerConsentDisplay();
-    invalidatePeerRepairDisplay();
-    // A reflow revokes the Network opt-in keyboard receipt and pointer map (#788):
-    // only a frame written after it may authorize a toggle again.
-    peerOptInFrame = undefined;
-    sidebar?.invalidatePeerOptInDisplay();
-    invalidateSavedDeleteConfirmationDisplay();
-    // A resize can reflow the terminal before the next coalesced redraw: no
-    // pending remote close may keep a confirmable token at the old geometry,
-    // and no highlight written at the old geometry may authorize a request.
-    invalidateRemoteCloseConfirmationDisplay();
+    // A reflow, including one that returns to the previous size before anything is
+    // repainted, ends every held gesture and revokes pointer authority until a
+    // frame composed after it is actually written.
+    pointer.reflow();
+    // The same holds for every drawn dialog, form, and picker, and for whatever
+    // was admitted from one but not sent yet: only a frame written after the
+    // reflow may authorize anything again.
+    features.reflow();
+    // No highlight written at the old geometry may authorize a remote close.
     remoteCloseHighlightEpoch += 1;
-    // A remote New submission's written form receipt belongs to the geometry it
-    // was written at. Physical reflow retires it (and any in-flight request's
-    // last-instant proof) until a replacement frame in this new epoch is written,
-    // including a resize that returns to the previous size before repainting.
-    createFormEpoch += 1;
-    // The review-settings action receipt (#653) is geometry-bound the same way.
-    reviewSettingsFrame = undefined;
-    sidebar?.invalidateReviewSettingsPresentation();
     // Physical reflow revokes every remote native IO receipt until a post-resize
     // frame is actually written, including a resize that returns to the previous
     // size before anything is repainted. Remote input/copy only; Close and
     // ordinary host UI keep their own independent written proofs.
     remoteInputEpoch += 1;
-    // The remote Saved picker/confirmation receipts and every admitted-but-unsent
-    // remote Saved intent belong to the geometry they were proved at: a reflow
-    // (even one that returns to the same size) retires them for good.
-    remoteSavedEpoch += 1;
-    remoteSavedPickerFrame = undefined;
-    // A session-card gesture is geometry-bound the same way: a reflow (even a
-    // roundtrip to the same size) revokes pointer authority until a post-reflow
-    // frame is actually written, because the reflow's candidate can stay
-    // authorization-equal to the last written frame.
-    pointerGeometryGeneration += 1;
     // A real outer resize can reflow the physical screen and then return to
     // the same final geometry before the next coalesced redraw (for example
     // 80 -> 40 -> 80). Invalidate the known baseline before recomputing so the
@@ -6858,19 +4916,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     externalEditorActive = true;
     // The handoff retires every geometry-bound receipt: the terminal is handed to
     // the editor and repainted, so a remote New receipt composed before it is dead.
-    createFormEpoch += 1;
-    reviewSettingsFrame = undefined;
-    sidebar?.invalidateReviewSettingsPresentation();
-    remoteSavedEpoch += 1;
-    remoteSavedPickerFrame = undefined;
-    // No ordinary host-pane ownership survives a TTY handoff. The abandoned
-    // session press keeps its retired fence — its own state in the one store —
-    // so its release still cannot reach a child without its press. The same
-    // fence applies to an abandoned scrollbar-thumb drag.
-    cancelSessionPointerGesture();
-    cancelScrollbarGesture();
-    cancelReviewPointerGesture();
-    clearHostButtonOwnership();
+    features.suspend();
+    // No held gesture or host-pane press survives a TTY handoff; an abandoned
+    // gesture's button stays fenced, so its release still cannot reach a child.
+    pointer.suspend();
     const controller = new AbortController();
     externalEditorAbort = controller;
     let terminalPaused = false;
@@ -6879,8 +4928,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       if (shutdownRequested || controller.signal.aborted) return undefined;
       const activeWriter = writer;
       writer = undefined;
-      displayedMousePresentation = undefined;
-      latestMousePresentation = undefined;
+      pointer.forgetFrames();
       if (!activeWriter) {
         requestShutdown(true);
         throw new Error("external editor handoff is unavailable");
@@ -6896,19 +4944,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         throw new Error("external editor handoff could not settle terminal output");
       }
       if (shutdownRequested || controller.signal.aborted) return undefined;
-      if (mouseTrackingMode !== undefined) {
-        if (!writeOwnedMouseSequence(`\x1b[?${mouseTrackingMode}l`)) {
-          requestShutdown(true);
-          throw new Error("terminal handoff failed");
-        }
-        mouseTrackingMode = undefined;
-      }
-      if (mouseSgrEnabled) {
-        if (!writeOwnedMouseSequence("\x1b[?1006l")) {
-          requestShutdown(true);
-          throw new Error("terminal handoff failed");
-        }
-        mouseSgrEnabled = false;
+      if (!pointer.releaseCapture("stop-on-failure")) {
+        requestShutdown(true);
+        throw new Error("terminal handoff failed");
       }
       try {
         terminal.stop();
@@ -6939,7 +4977,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           if (shutdownRequested) throw new Error("terminal output could not be restored");
           terminal.start(handleTerminalInput, handleTerminalResize);
           terminalStarted = true;
-          syncOuterMouseModes();
+          pointer.syncCapture();
         } catch {
           requestShutdown(true);
         }
@@ -7125,16 +5163,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     }
   }
 
-  // Compare the exact creation method and both fields. A freshly rendered
-  // object can represent the same intent without sharing its identity.
-  function sameCreation(a: unknown, b: unknown): boolean {
-    if (isWorkspaceClone(a)) {
-      return isWorkspaceClone(b) && a.clone.url === b.clone.url && a.clone.branch === b.clone.branch;
-    }
-    if (a === true) return b === true;
-    return (a === undefined || a === false) && (b === undefined || b === false);
-  }
-
   /**
    * The written-frame proof for one local New submission that requested
    * a directory or clone. The sidebar's action names
@@ -7148,30 +5176,21 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   function proveLocalCreateWorkspaceFrame(action: Extract<SidebarAction, { type: "create" }>): boolean {
     const activeSidebar = sidebar;
     if (activeSidebar === undefined || shutdownRequested) return false;
-    const frame = createFormFrame;
-    const expectedProvider = action.backend === undefined ? "pi" : `native:${action.nativeCliTarget ?? ""}`;
-    if (frame === undefined || !frame.settled
-      || typeof action.renderToken !== "number" || typeof action.formGeneration !== "number"
-      || frame.renderToken !== action.renderToken
-      || frame.formGeneration !== action.formGeneration
-      || frame.hostKind !== "local"
-      || frame.workspace !== action.workspace
-      || !sameCreation(frame.createWorkspace, action.createWorkspace)
-      || (frame.providerKey === undefined ? action.backend !== undefined : frame.providerKey !== expectedProvider)
-      || !isCurrentCreateFormFrame(frame)) {
+    const proof = features.consumeCreateForm({
+      hostKind: "local",
+      renderToken: action.renderToken,
+      formGeneration: action.formGeneration,
+      workspace: action.workspace,
+      providerKey: action.backend === undefined ? "pi" : `native:${action.nativeCliTarget ?? ""}`,
+      createWorkspace: action.createWorkspace,
+    });
+    if (proof === undefined) {
       activeSidebar.failCreate(action.requestId, CREATE_ON_PEER_UNWRITTEN_NOTICE);
       return false;
     }
-    createFormFrame = undefined;
     // Keep the consumed receipt's geometry with the request: the launch re-proves
     // it, so a request queued for negotiation can never outlive a reflow.
-    createWorkspaceFrameProofs.set(action.requestId, {
-      terminalCols: frame.terminalCols,
-      terminalRows: frame.terminalRows,
-      paneCols: frame.cols,
-      paneRows: frame.rows,
-      epoch: frame.epoch,
-    });
+    createWorkspaceFrameProofs.set(action.requestId, proof.geometry);
     return true;
   }
 
@@ -7182,14 +5201,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
    * no external-editor handoff, and the form pane drawn at the same rectangle.
    */
   function createWorkspaceFrameStillCurrent(requestId: number): boolean {
-    const proof = createWorkspaceFrameProofs.get(requestId);
-    if (proof === undefined || shutdownRequested || externalEditorActive) return false;
-    if (terminal === undefined || !terminalStarted) return false;
-    if (clampDimension(terminal.columns, 80) !== proof.terminalCols
-      || clampDimension(terminal.rows, 24) !== proof.terminalRows) return false;
-    if (proof.epoch !== createFormEpoch) return false;
-    const pane = currentCreateFormPane(proof.terminalCols, proof.terminalRows);
-    return pane !== undefined && pane.cols === proof.paneCols && pane.rows === proof.paneRows;
+    const geometry = createWorkspaceFrameProofs.get(requestId);
+    if (geometry === undefined || shutdownRequested || externalEditorActive || !terminalStarted) return false;
+    return features.formGeometryIsCurrent(geometry);
   }
 
   function launchCreate(action: Extract<SidebarAction, { type: "create" }>): void {
@@ -7374,7 +5388,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const activePi = pi;
     const agentDir = sessionSetup?.nativeAgentDir;
     if (!activeSidebar || shutdownRequested) return;
-    invalidateSavedDeleteConfirmationDisplay();
+    features.revokeSavedDelete();
     if (!owner || !activePi || !agentDir) {
       activeSidebar.failSavedList(requestId, SAVED_UNAVAILABLE);
       scheduleRedraw();
@@ -9107,8 +7121,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     if (target.hostRunId === null || target.hostRunId.length === 0) return undefined;
     if (sidebar.focus !== "sidebar" || !sidebar.visible) return undefined;
     if (layout === undefined) return undefined;
-    const shown = displayedMousePresentation;
-    const latest = latestMousePresentation;
+    const { written: shown, latest } = pointer.evidence();
     if (shown === undefined || latest === undefined) return undefined;
     // The written receipt must belong to the CURRENT geometry epoch: a reflow
     // revokes highlight authority until a replacement frame is actually written.
@@ -9165,10 +7178,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
    * nothing, confirms nothing, and leaves every other surface untouched.
    */
   function abandonVanishedRemoteCloseTarget(): void {
-    const frame = remoteCloseConfirmationFrame;
-    if (frame === undefined) return;
-    if (remoteCloseTargetPresence(frame.target) !== "absent") return;
-    invalidateRemoteCloseConfirmationDisplay();
+    if (!features.revokeRemoteCloseIf((target) => remoteCloseTargetPresence(target) === "absent")) return;
     sidebar?.abandonRemoteCloseConfirmation();
     sidebar?.showError(REMOTE_CLOSE_TARGET_GONE_MESSAGE);
     reconcileLayout(true);
@@ -9240,63 +7250,39 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     })();
   }
 
-  /** True only while this exact written dialog frame is still the current one. */
-  function isCurrentRemoteCloseConfirmationFrame(frame: RemoteCloseConfirmationFrame): boolean {
-    return terminal !== undefined && sidebar !== undefined && sidebar.visible && sidebar.focus === "confirm"
-      && sidebar.remoteCloseConfirmationActive
-      && clampDimension(terminal.columns, 80) === frame.cols
-      && clampDimension(terminal.rows, 24) === frame.rows
-      && sidebar.isRemoteCloseConfirmationRenderCurrent(frame.generation, frame.renderToken);
-  }
-
-  /** Revoke remote-close confirmation authority before any target/focus invalidation. */
-  function invalidateRemoteCloseConfirmationDisplay(): void {
-    remoteCloseConfirmationFrame = undefined;
-    sidebar?.invalidateRemoteCloseConfirmationDisplay();
-  }
-
   /** The one deliberately confirmed remote Close, rechecked synchronously. */
-  function confirmRemoteClose(action: {
-    readonly hostId: string;
-    readonly hostRunId: string;
-    readonly rowId: string;
+  function confirmRemoteClose(action: RemoteCloseTarget & {
     readonly generation: number;
     readonly renderToken: number;
   }): void {
     const activeSidebar = sidebar;
-    const frame = remoteCloseConfirmationFrame;
-    if (!activeSidebar || frame === undefined) {
-      sidebar?.showError(REMOTE_CLOSE_DIALOG_CHANGED_MESSAGE);
+    if (!activeSidebar) return;
+    // The receipt is one-shot and is consumed BEFORE dispatch, so this same
+    // generation can never be confirmed twice.
+    const proof = features.consumeRemoteClose(action);
+    if (proof === "none") {
+      activeSidebar.showError(REMOTE_CLOSE_DIALOG_CHANGED_MESSAGE);
       scheduleRedraw();
       return;
     }
-    if (!frame.settled
-      || frame.generation !== action.generation
-      || frame.renderToken !== action.renderToken
-      || !sameRemoteCloseTarget(frame.target, action)
-      || !isCurrentRemoteCloseConfirmationFrame(frame)) {
+    if (proof === "stale") {
       // A forged, stale, superseded, resized, queued, held, or unwritten DTO can
       // never confirm anything: the exact written frame is the only authority.
-      invalidateRemoteCloseConfirmationDisplay();
       activeSidebar.showError(REMOTE_CLOSE_DIALOG_CHANGED_MESSAGE);
       reconcileLayout(true);
       scheduleRedraw();
       return;
     }
-    const target = frame.target;
+    const target = proof.target;
     if (remoteCloseTargetPresence(target) === "absent") {
       // The written dialog can outlive its row or its owner run. Submission
       // revalidates that minimal target, so an obsolete one is never sent.
-      invalidateRemoteCloseConfirmationDisplay();
+      features.revokeRemoteClose();
       activeSidebar.showError(REMOTE_CLOSE_TARGET_GONE_MESSAGE);
       reconcileLayout(true);
       scheduleRedraw();
       return;
     }
-    // Consume the one-shot receipt BEFORE dispatch so this same generation can
-    // never be confirmed twice, while a duplicate that arrives later has no
-    // current frame to match.
-    remoteCloseConfirmationFrame = undefined;
     const controller = ownerCloseController();
     if (controller === undefined) {
       activeSidebar.showError(REMOTE_CLOSE_UNSUPPORTED_MESSAGE);
@@ -9309,7 +7295,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       hostId: target.hostId,
       hostRunId: target.hostRunId,
       rowId: target.rowId,
-      title: frame.title,
+      title: proof.title,
       confirmed: true,
       cachedIdle: false,
     }, controller);
@@ -9432,8 +7418,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
 
   function openRemoteNameEdit(action: Extract<SidebarAction, { type: "edit-remote" }>): void {
     if (sidebar === undefined) return;
-    const shown = displayedMousePresentation?.sidebar.remoteEdit;
-    const latest = latestMousePresentation?.sidebar.remoteEdit;
+    const evidence = pointer.evidence();
+    const shown = evidence.written?.sidebar.remoteEdit;
+    const latest = evidence.latest?.sidebar.remoteEdit;
     if (writtenRemoteCloseRow(action) === undefined || shown === undefined
       || !sameRemoteEditRow(shown, latest)
       || shown.hostId !== action.hostId || shown.hostRunId !== action.hostRunId || shown.rowId !== action.rowId
@@ -9460,8 +7447,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     action: Extract<SidebarAction, { type: "edit-remote-native" }>,
   ): void {
     if (sidebar === undefined || shutdownRequested || externalEditorActive || !terminal || !terminalStarted) return;
-    const written = displayedMousePresentation;
-    const latest = latestMousePresentation;
+    const { written, latest } = pointer.evidence();
     const shown = written?.sidebar.remoteNativeEdit;
     if (shown === undefined || !sameRemoteNativeEditRow(shown, latest?.sidebar.remoteNativeEdit)
       || written?.remoteCloseEpoch !== remoteCloseHighlightEpoch || latest?.remoteCloseEpoch !== remoteCloseHighlightEpoch
@@ -9517,21 +7503,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   ): void {
     const activeSidebar = sidebar;
     if (activeSidebar === undefined || shutdownRequested) return;
-    if (action.renderToken <= consumedRemoteRenameToken) return; // No duplicate send or draft mutation.
-    const frame = editFormFrame;
-    if (frame === undefined || frame.kind !== "codex" || !frame.settled
-      || frame.renderToken !== action.renderToken
-      || frame.formGeneration !== action.formGeneration || frame.hostId !== action.hostId
-      || frame.hostRunId !== action.hostRunId || frame.rowId !== action.rowId
-      || frame.backend !== action.backend || frame.nativeNameSelection !== action.nativeNameSelection || frame.name !== action.name
-      || !isCurrentEditFormFrame(frame)
-      || !activeSidebar.renameCodexOnPeerStillCurrent(action)) {
+    const proof = features.consumeEditForm(
+      { ...action, kind: "codex" },
+      () => activeSidebar.renameCodexOnPeerStillCurrent(action),
+    );
+    if (proof === "repeated") return; // No duplicate send or draft mutation.
+    if (proof === "unproved") {
       activeSidebar.failRename(action.requestId, REMOTE_EDIT_UNWRITTEN_NOTICE);
       scheduleRedraw();
       return;
     }
-    consumedRemoteRenameToken = action.renderToken;
-    editFormFrame = undefined;
     let renameCodex: NonNullable<Partial<PeerCoordinatorWithRename>["ownerRename"]>["renameCodexSession"];
     try {
       const controller = (peerCoordinator as Partial<PeerCoordinatorWithRename> | undefined)?.ownerRename;
@@ -9543,7 +7524,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       scheduleRedraw();
       return;
     }
-    const stillCurrent = (): boolean => isCurrentEditFormFrame(frame) && activeSidebar === sidebar
+    const stillCurrent = (): boolean => features.editFormIsCurrent(proof) && activeSidebar === sidebar
       && activeSidebar.renameCodexOnPeerStillCurrent(action);
     void (async () => {
       let result: PeerCodexRenameResult;
@@ -9570,26 +7551,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     })();
   }
 
-  function isCurrentReviewSettingsFrame(frame: ReviewSettingsFrame): boolean {
-    if (shutdownRequested || externalEditorActive || terminal === undefined || !terminalStarted
-      || sidebar === undefined || !sidebar.visible || sidebar.focus !== "form") return false;
-    if (clampDimension(terminal.columns, 80) !== frame.terminalCols
-      || clampDimension(terminal.rows, 24) !== frame.terminalRows || frame.epoch !== createFormEpoch) return false;
-    const pane = currentCreateFormPane(frame.terminalCols, frame.terminalRows);
-    return pane !== undefined && pane.cols === frame.cols && pane.rows === frame.rows
-      && sidebar.isReviewSettingsRenderCurrent(frame.renderToken);
-  }
-
-  function isCurrentEditFormFrame(frame: EditFormFrame): boolean {
-    if (shutdownRequested || externalEditorActive || terminal === undefined || !terminalStarted
-      || sidebar === undefined || !sidebar.visible || sidebar.focus !== "form") return false;
-    if (clampDimension(terminal.columns, 80) !== frame.terminalCols
-      || clampDimension(terminal.rows, 24) !== frame.terminalRows || frame.epoch !== createFormEpoch) return false;
-    const pane = currentCreateFormPane(frame.terminalCols, frame.terminalRows);
-    return pane !== undefined && pane.cols === frame.cols && pane.rows === frame.rows
-      && sidebar.isEditFormRenderCurrent(frame.renderToken);
-  }
-
   function remoteRenameNotice(result: PeerRenameResult): string {
     if (result.kind === "not-sent") {
       if (result.reason === "capability-unsupported") return REMOTE_EDIT_UNSUPPORTED_NOTICE;
@@ -9607,21 +7568,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
   function launchRemoteRename(action: Extract<SidebarAction, { type: "rename-remote" }>): void {
     const activeSidebar = sidebar;
     if (activeSidebar === undefined || shutdownRequested) return;
-    if (action.renderToken <= consumedRemoteRenameToken) return; // No duplicate send or draft mutation.
-    const frame = editFormFrame;
-    if (frame === undefined || frame.kind !== "pi" || !frame.settled
-      || frame.renderToken !== action.renderToken
-      || frame.formGeneration !== action.formGeneration || frame.hostId !== action.hostId
-      || frame.hostRunId !== action.hostRunId || frame.rowId !== action.rowId
-      || frame.nativeSessionId !== action.nativeSessionId || frame.nativeSessionEpoch !== action.nativeSessionEpoch
-      || frame.name !== action.name || !isCurrentEditFormFrame(frame)
-      || !activeSidebar.renameOnPeerStillCurrent(action)) {
+    const proof = features.consumeEditForm(
+      { ...action, kind: "pi" },
+      () => activeSidebar.renameOnPeerStillCurrent(action),
+    );
+    if (proof === "repeated") return; // No duplicate send or draft mutation.
+    if (proof === "unproved") {
       activeSidebar.failRename(action.requestId, REMOTE_EDIT_UNWRITTEN_NOTICE);
       scheduleRedraw();
       return;
     }
-    consumedRemoteRenameToken = action.renderToken;
-    editFormFrame = undefined;
     let controller: Partial<PeerCoordinatorWithRename>["ownerRename"];
     try { controller = (peerCoordinator as Partial<PeerCoordinatorWithRename> | undefined)?.ownerRename; }
     catch { controller = undefined; }
@@ -9630,7 +7586,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       scheduleRedraw();
       return;
     }
-    const stillCurrent = (): boolean => isCurrentEditFormFrame(frame) && activeSidebar === sidebar
+    const stillCurrent = (): boolean => features.editFormIsCurrent(proof) && activeSidebar === sidebar
       && activeSidebar.renameOnPeerStillCurrent(action);
     void (async () => {
       let result: PeerRenameResult;
@@ -9671,41 +7627,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     } catch {
       return undefined;
     }
-  }
-
-  /**
-   * The form PANE the New form would occupy right now, or `undefined` when that
-   * pane is not drawn at all (hidden sidebar, a covering dialog, or focus away
-   * from the form). It is the layout's form rect on a wide layout and the
-   * overlay rect on a narrow one — never the outer terminal size.
-   */
-  function currentCreateFormPane(
-    terminalCols: number,
-    terminalRows: number,
-  ): { readonly cols: number; readonly rows: number } | undefined {
-    const currentLayout = currentHostLayout(terminalCols, terminalRows);
-    const rect = currentLayout.form
-      ?? (currentLayout.sidebarOverlay ? currentLayout.sidebar : undefined);
-    return rect === undefined ? undefined : { cols: rect.cols, rows: rect.rows };
-  }
-
-  /** True only while this exact drawn New-form frame is still the current one. */
-  function isCurrentCreateFormFrame(frame: CreateFormFrame): boolean {
-    if (shutdownRequested || externalEditorActive || terminal === undefined || !terminalStarted) return false;
-    const activeSidebar = sidebar;
-    if (activeSidebar === undefined || !activeSidebar.visible) return false;
-    if (activeSidebar.focus !== "form") return false;
-    if (clampDimension(terminal.columns, 80) !== frame.terminalCols
-      || clampDimension(terminal.rows, 24) !== frame.terminalRows) return false;
-    // A pre-reflow frame never authorizes anything until a replacement frame in
-    // the current epoch is actually written, even when the terminal returned to
-    // the same dimensions before anything was repainted.
-    if (frame.epoch !== createFormEpoch) return false;
-    // The pane must be drawn now, at the same pane rectangle it was drawn at.
-    const pane = currentCreateFormPane(frame.terminalCols, frame.terminalRows);
-    if (pane === undefined) return false;
-    if (pane.cols !== frame.cols || pane.rows !== frame.rows) return false;
-    return activeSidebar.isCreateFormRenderCurrent(frame.renderToken);
   }
 
   /** The fixed notice for one settled owner/not-sent Create result. */
@@ -9810,14 +7731,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       if (shutdownRequested || externalEditorActive) return false;
       if (createOnPeerAttempt !== attempt) return false;
       const activeSidebar = sidebar;
-      if (activeSidebar === undefined || terminal === undefined) return false;
-      if (clampDimension(terminal.columns, 80) !== attempt.terminalCols
-        || clampDimension(terminal.rows, 24) !== attempt.terminalRows) return false;
+      if (activeSidebar === undefined) return false;
       // The geometry epoch, not the dimensions alone: a resize that returned to
       // the submitted size before anything was repainted retires this attempt.
-      if (attempt.epoch !== createFormEpoch) return false;
-      const pane = currentCreateFormPane(attempt.terminalCols, attempt.terminalRows);
-      if (pane === undefined || pane.cols !== attempt.paneCols || pane.rows !== attempt.paneRows) return false;
+      if (!features.formGeometryIsCurrent(attempt.geometry)) return false;
       return activeSidebar.createOnPeerStillCurrent({
         requestId: attempt.requestId,
         formGeneration: attempt.formGeneration,
@@ -9879,26 +7796,21 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const activeSidebar = sidebar;
     if (activeSidebar === undefined || shutdownRequested || terminal === undefined) return;
     const native = action.type === "create-native-on-peer";
-    const frame = createFormFrame;
-    if (frame === undefined || !frame.settled
-      || frame.renderToken !== action.renderToken
-      || frame.formGeneration !== action.formGeneration
-      || frame.hostKind !== "remote"
-      || frame.hostId !== action.hostId
-      || frame.hostRunId !== action.hostRunId
-      || frame.workspace !== action.workspace
+    // The one-shot receipt is consumed BEFORE dispatch, so this same submission
+    // can never be sent twice.
+    const proof = features.consumeCreateForm({
+      hostKind: "remote",
+      hostId: action.hostId,
+      hostRunId: action.hostRunId,
+      renderToken: action.renderToken,
+      formGeneration: action.formGeneration,
+      workspace: action.workspace,
       // The drawn Provider line is part of the written form: a native submission
-      // must name exactly the backend and owner-advertised target that frame showed.
-      // The key form is the sidebar's own (`native:<targetId>`), so a written frame
-      // that drew Pi, another target, or another backend can never authorize this.
-      // A Pi submission is authorized by a frame that drew Pi, or by one that drew
-      // no Provider line at all — that frame is the ordinary native-less New form.
-      || (native
-        ? frame.providerKey !== `native:${action.targetId}`
-        : frame.providerKey !== undefined && frame.providerKey !== "pi")
-      // The written Workspace selection must authorize this exact creation intent.
-      || !sameCreation(frame.createWorkspace, action.createWorkspace)
-      || !isCurrentCreateFormFrame(frame)) {
+      // must name exactly the owner-advertised target that frame showed.
+      providerKey: action.type === "create-native-on-peer" ? `native:${action.targetId}` : "pi",
+      createWorkspace: action.createWorkspace,
+    });
+    if (proof === undefined) {
       // A forged, stale, superseded, resized, queued, held, or unwritten DTO can
       // never send anything: the exact written form is the only authority.
       activeSidebar.failCreateOnPeer(action.requestId, CREATE_ON_PEER_UNWRITTEN_NOTICE);
@@ -9906,10 +7818,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       scheduleRedraw();
       return;
     }
-    // Consume the one-shot receipt BEFORE dispatch so this same submission can
-    // never be sent twice, while a duplicate that arrives later has no current
-    // frame to match.
-    createFormFrame = undefined;
     if (createOnPeerAttempt !== undefined) {
       activeSidebar.failCreateOnPeer(action.requestId, CREATE_ON_PEER_BUSY_MESSAGE);
       reconcileLayout(true);
@@ -9954,11 +7862,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       workspace: action.workspace,
       formGeneration: action.formGeneration,
       renderToken: action.renderToken,
-      terminalCols: frame.terminalCols,
-      terminalRows: frame.terminalRows,
-      paneCols: frame.cols,
-      paneRows: frame.rows,
-      epoch: frame.epoch,
+      geometry: proof.geometry,
       ...(native
         ? { backend: action.backend, targetId: action.targetId }
         : {}),
@@ -10045,68 +7949,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     }
   }
 
-  /** The form-slot pane (wide right pane, or the narrow overlay), if one is drawn. */
-  function currentFormSlotRect(value: HostLayout): HostPaneRect | undefined {
-    return value.form ?? (value.sidebarOverlay ? value.sidebar : undefined);
-  }
-
-  /** The live form-slot pane at the current outer geometry. */
-  function liveFormSlotRect(): HostPaneRect | undefined {
-    return currentFormSlotRect(currentHostLayout(clampDimension(terminal?.columns, 80), clampDimension(terminal?.rows, 24)));
-  }
-
-  /**
-   * Advance the remote Saved epoch when the form-slot pane (and the outer size it
-   * sits in) actually changes: a cover, a banner, a layout switch, or a return to
-   * an earlier geometry can never revive anything proved before it.
-   */
-  function noteRemoteSavedLayout(next: HostLayout): void {
-    const rect = currentFormSlotRect(next);
-    const key = JSON.stringify([
-      next.cols, next.rows, next.sidebarOverlay,
-      rect === undefined ? null : [rect.column, rect.row, rect.cols, rect.rows],
-    ]);
-    if (remoteSavedLayoutKey !== undefined && remoteSavedLayoutKey !== key) remoteSavedEpoch += 1;
-    remoteSavedLayoutKey = key;
-  }
-
-  /** True only while this exact remote picker frame is still the current one. */
-  function isCurrentRemoteSavedPickerFrame(frame: RemoteSavedPickerFrame): boolean {
-    if (shutdownRequested || externalEditorActive || terminal === undefined || !terminalStarted) return false;
-    const activeSidebar = sidebar;
-    if (activeSidebar === undefined || !activeSidebar.visible || activeSidebar.focus !== "form") return false;
-    if (clampDimension(terminal.columns, 80) !== frame.terminalCols
-      || clampDimension(terminal.rows, 24) !== frame.terminalRows) return false;
-    if (frame.epoch !== remoteSavedEpoch) return false;
-    const pane = currentFormSlotRect(currentHostLayout(frame.terminalCols, frame.terminalRows));
-    if (!samePaneGeometry(pane, frame.pane)) return false;
-    if (frame.pane.cols !== frame.presentation.cols || frame.pane.rows !== frame.presentation.rows) return false;
-    return activeSidebar.isSavedPickerRenderCurrent(frame.presentation.renderToken);
-  }
-
-  /** The open remote picker still names exactly the target Main prepared. */
-  function remoteSavedContextMatchesPrepared(prepared: RemoteSavedPrepared): boolean {
-    const activeSidebar = sidebar;
-    if (activeSidebar === undefined || !activeSidebar.savedDeleteConfirmationActive) return false;
-    const context = activeSidebar.savedRemoteContext();
-    return context !== undefined
-      && context.pickerId === prepared.pickerId
-      && context.revision === prepared.revision
-      && context.hostId === prepared.hostId
-      && context.hostRunId === prepared.hostRunId
-      && context.catalogId === prepared.catalogId
-      && context.resultId === prepared.resultId;
-  }
-
-  /** True only while this exact remote confirmation context is still the current one. */
-  function isCurrentRemoteSavedDeleteFrame(remote: RemoteSavedDeleteFrameContext): boolean {
-    if (shutdownRequested || externalEditorActive || terminal === undefined || !terminalStarted) return false;
-    if (remoteSavedPrepared !== remote.prepared) return false;
-    if (remote.epoch !== remoteSavedEpoch) return false;
-    if (!samePaneGeometry(liveFormSlotRect(), remote.pane)) return false;
-    return remoteSavedContextMatchesPrepared(remote.prepared);
-  }
-
   /** A closed, frozen copy of one entry intent: no extra UI field survives. */
   function freezeRemoteSavedEntryIntent<T extends RemoteSavedEntryIntent>(intent: T): T {
     return Object.freeze({
@@ -10139,28 +7981,22 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const activeSidebar = sidebar;
     if (activeSidebar === undefined || shutdownRequested || externalEditorActive
       || terminal === undefined || !terminalStarted) return undefined;
-    const frame = remoteSavedPickerFrame;
-    if (frame === undefined || !frame.settled) return undefined;
-    const drawn = frame.presentation;
-    if (drawn.renderToken !== intent.renderToken
-      || drawn.pickerId !== intent.pickerId
-      || drawn.revision !== intent.revision
-      || drawn.hostId !== intent.hostId
-      || drawn.hostRunId !== intent.hostRunId
-      || drawn.catalogId !== intent.catalogId
-      || drawn.resultId !== intent.resultId
-      || !drawn.drawn.some((row) => row.entryId === intent.entryId)) return undefined;
-    if (intent.type === "saved-remote-delete-prepare" && !drawn.deleteExposed) return undefined;
-    if (!isCurrentRemoteSavedPickerFrame(frame)) return undefined;
-    if (!activeSidebar.remoteSavedIntentStillCurrent(intent)) return undefined;
-    remoteSavedPickerFrame = undefined;
+    const proof = features.consumeSavedPicker({
+      pickerId: intent.pickerId,
+      revision: intent.revision,
+      hostId: intent.hostId,
+      hostRunId: intent.hostRunId,
+      catalogId: intent.catalogId,
+      resultId: intent.resultId,
+      entryId: intent.entryId,
+      renderToken: intent.renderToken,
+      needsDelete: intent.type === "saved-remote-delete-prepare",
+    }, () => activeSidebar.remoteSavedIntentStillCurrent(intent));
+    if (proof === undefined) return undefined;
     markAdmitted(intent.requestId);
     return Object.freeze({
       intent: freezeRemoteSavedEntryIntent(intent),
-      terminalCols: frame.terminalCols,
-      terminalRows: frame.terminalRows,
-      pane: frame.pane,
-      epoch: remoteSavedEpoch,
+      ...proof.geometry,
     });
   }
 
@@ -10179,27 +8015,22 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const activeSidebar = sidebar;
     if (activeSidebar === undefined || shutdownRequested || externalEditorActive
       || terminal === undefined || !terminalStarted) return undefined;
-    const frame = savedDeleteConfirmationFrame;
     const prepared = remoteSavedPrepared;
-    const remote = frame?.remote;
-    if (frame === undefined || !frame.settled || remote === undefined || prepared === undefined
-      || remote.prepared !== prepared || frame.renderToken !== intent.renderToken) return undefined;
-    if (prepared.pickerId !== intent.pickerId || prepared.revision !== intent.revision
+    if (prepared === undefined
+      || prepared.pickerId !== intent.pickerId || prepared.revision !== intent.revision
       || prepared.hostId !== intent.hostId || prepared.hostRunId !== intent.hostRunId
       || prepared.catalogId !== intent.catalogId || prepared.resultId !== intent.resultId
       || prepared.entryId !== intent.entryId) return undefined;
-    if (!isCurrentSavedDeleteConfirmationFrame(frame) || !isCurrentRemoteSavedDeleteFrame(remote)) return undefined;
-    if (!activeSidebar.remoteSavedIntentStillCurrent(intent)) return undefined;
-    savedDeleteConfirmationFrame = undefined;
+    const proof = features.consumeRemoteDelete(
+      { renderToken: intent.renderToken, target: prepared },
+      () => activeSidebar.remoteSavedIntentStillCurrent(intent),
+    );
+    if (proof === undefined) return undefined;
     remoteSavedPrepared = undefined;
-    remoteSavedConfirmSettledKey = undefined;
     markAdmitted(intent.requestId);
     return Object.freeze({
       intent: freezeRemoteSavedEntryIntent(intent),
-      terminalCols: frame.cols,
-      terminalRows: frame.rows,
-      pane: remote.pane,
-      epoch: remote.epoch,
+      ...proof.geometry,
     });
   }
 
@@ -10235,11 +8066,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     const activeSidebar = sidebar;
     if (activeSidebar === undefined) return false;
     if (!slotCurrent()) return false;
-    if (admission.epoch !== remoteSavedEpoch) return false;
-    const cols = clampDimension(terminal.columns, 80);
-    const rows = clampDimension(terminal.rows, 24);
-    if (cols !== admission.terminalCols || rows !== admission.terminalRows) return false;
-    if (!samePaneGeometry(currentFormSlotRect(currentHostLayout(cols, rows)), admission.pane)) return false;
+    if (!features.savedGeometryIsCurrent(admission)) return false;
     return activeSidebar.remoteSavedAdmittedIntentStillOwned(admission.intent);
   }
 
@@ -10271,9 +8098,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     activeSidebar: RemoteSavedOperationsSidebar,
     intent: PeerSavedUiDeletePrepareIntent,
   ): void {
-    remoteSavedPreparedSerial += 1;
-    const prepared: RemoteSavedPrepared = Object.freeze({
-      serial: remoteSavedPreparedSerial,
+    // A new object for every preparation, even of the same entry: its identity is
+    // what a written confirmation is bound to.
+    const prepared: RemoteDeleteTarget = Object.freeze({
       pickerId: intent.pickerId,
       revision: intent.revision,
       hostId: intent.hostId,
@@ -10283,7 +8110,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       entryId: intent.entryId,
     });
     remoteSavedPrepared = prepared;
-    remoteSavedConfirmSettledKey = undefined;
     let opened = false;
     try {
       opened = activeSidebar.completeRemoteSavedDeletePrepare(intent.requestId, true);
@@ -10328,7 +8154,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         scheduleRedraw();
         return;
       case "peer-consent": {
-        if (!hasWrittenPeerConsentFrame(action.consentId, action.renderToken, action.decision)) {
+        if (features.provePeerConsent(action) === undefined) {
           sidebar?.showError("Pairing confirmation changed or is not yet displayed; review it again");
           scheduleRedraw();
           return;
@@ -10344,12 +8170,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       case "peer-storage-repair": {
         // A distinct entry point, never the ordinary command path: Main proves its
         // own actual-written confirmation frame for the frozen generation first.
-        if (!hasWrittenPeerRepairFrame(action.generation, action.renderToken)) {
+        if (features.consumePeerRepair(action) === undefined) {
           sidebar?.showError("The repair confirmation changed or is not yet displayed; review it again");
           scheduleRedraw();
           return;
         }
-        invalidatePeerRepairDisplay();
         const coordinator = peerCoordinator;
         const repair = coordinator?.repairStorageProtection;
         if (!coordinator || typeof repair !== "function") {
@@ -10668,11 +8493,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         // cancelled or replayed, and a just-staged owner row awaiting its first
         // roster observation (a completing Resume) is deliberately kept.
         remoteSavedOperations.dismiss(action.pickerId);
-        if (remoteSavedPrepared?.pickerId === action.pickerId) {
-          remoteSavedPrepared = undefined;
-          remoteSavedConfirmSettledKey = undefined;
-        }
-        if (remoteSavedPickerFrame?.presentation.pickerId === action.pickerId) remoteSavedPickerFrame = undefined;
+        if (remoteSavedPrepared?.pickerId === action.pickerId) remoteSavedPrepared = undefined;
+        features.savedPickerDismissed(action.pickerId);
         return;
       case "saved-list": {
         if (!sidebar || sidebar.savedPickerRequestId !== action.requestId) return;
@@ -10694,7 +8516,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           || action.query !== activeSidebar.savedQuery
           || !isSavedSessionCatalog(catalog) || savedCatalogPickerId !== action.pickerId
           || savedCatalogRequestId === undefined) return;
-        invalidateSavedDeleteConfirmationDisplay();
+        features.revokeSavedDelete();
         const filtered = searchSavedSessions(catalog, action.query);
         invalidateMouseAuthorization();
         activeSidebar.completeSavedSearch(
@@ -10707,7 +8529,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       }
       case "saved-dismiss": {
         if (sidebar?.savedPickerRequestId !== action.pickerId) return;
-        invalidateSavedDeleteConfirmationDisplay();
+        features.revokeSavedDelete();
         if (savedCatalogPickerId === action.pickerId) {
           savedCatalog = undefined;
           savedCatalogPickerId = undefined;
@@ -10721,7 +8543,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         return;
       }
       case "saved-delete-prepare": {
-        invalidateSavedDeleteConfirmationDisplay();
+        features.revokeSavedDelete();
         invalidateMouseAuthorization();
         const activeSidebar = sidebar;
         const owner = manager;
@@ -10756,7 +8578,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         const catalog = savedCatalog;
         if (!activeSidebar || !owner || !activeSidebar.isSavedDeleteConfirmationCurrent(
           action.requestId, action.pickerId, action.id, action.file, action.revision,
-        ) || !hasSettledLocalSavedDeleteConfirmationFrame()) return;
+        ) || !features.provesLocalSavedDelete()) return;
         if (!isSavedSessionCatalog(catalog) || savedCatalogPickerId !== action.pickerId
           || savedCatalogRequestId === undefined) {
           activeSidebar.completeSavedDelete(action.requestId, "The saved list changed; no file was deleted", false);
@@ -10775,7 +8597,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
             || activeSidebar.savedPickerRequestId !== action.pickerId
             || !activeSidebar.isSavedDeleteConfirmationCurrent(
               action.requestId, action.pickerId, action.id, action.file, action.revision,
-            ) || !hasSettledLocalSavedDeleteConfirmationFrame()
+            ) || !features.provesLocalSavedDelete()
             || savedCatalog !== catalog || savedCatalogPickerId !== action.pickerId
             || savedCatalogRequestId !== expectedCatalogRequestId
             || !searchSavedSessions(catalog, activeSidebar.savedQuery).includes(row)) {
@@ -10898,13 +8720,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         return;
       }
       case "visibility":
-        invalidateSavedDeleteConfirmationDisplay();
         // Showing or hiding the pane is a genuine visibility change for every
         // remote Saved receipt and admitted-but-unsent remote Saved intent.
-        remoteSavedEpoch += 1;
-        remoteSavedPickerFrame = undefined;
+        features.visibilityChanged();
         reconcileLayout(true);
-        syncOuterMouseModes();
+        pointer.syncCapture();
         scheduleRedraw();
         return;
       case "terminal-diagnostics-clear":
@@ -10927,28 +8747,18 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     // advance through its next native-launch checkpoint.
     shutdownPromise = Promise.resolve();
     shutdownRequested = true;
-    // Teardown ends every held-button state at once: no ordinary host-pane
-    // press, live session gesture, or retired session fence survives this run.
-    mouseButtonOwnership.clear();
-    // An in-flight session-card gesture never survives teardown: its ONE timer is
-    // cleared and no reorder, activation, or preview is committed on the way out.
-    // Shutdown disables whatever tracking mode this host last owned, including a
-    // drag's temporary drag-reporting upgrade.
-    clearSessionPointerEdgeTimer();
+    // Teardown ends every held button and the edge-hold timer at once; no reorder,
+    // activation, or preview is committed on the way out. The reporting modes,
+    // including a drag's temporary upgrade, are disabled below.
+    pointer.dispose();
     savedCatalog = undefined;
     savedCatalogPickerId = undefined;
     savedCatalogRequestId = undefined;
-    invalidateSavedDeleteConfirmationDisplay();
-    invalidatePeerConsentDisplay();
-    invalidatePeerRepairDisplay();
-    invalidateRemoteCloseConfirmationDisplay();
-    // A drawn New form's receipt and Host line map never survive teardown; an
-    // already-handed remote create is not cancelled or re-sent here.
-    createFormFrame = undefined;
+    // No drawn dialog, form, or picker receipt survives teardown, and nothing
+    // admitted from one but still unsent can be sent. An already-handed remote
+    // create is not cancelled or re-sent here.
+    features.dispose();
     pendingCreatedRemote = undefined;
-    sidebar?.invalidateCreateFormPresentation();
-    editFormFrame = undefined;
-    sidebar?.invalidateEditFormPresentation();
     sidebar?.discardOwnedCodexNameAdmission();
     // An open LOCAL review settings never survives teardown: its unsaved draft
     // is discarded and its outstanding screens/edits settle as cancels (#653).
@@ -10956,13 +8766,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     // Ephemeral per-target reminders never outlive this host run. An in-flight
     // close already handed to the owner is never re-sent or cancelled here.
     remoteCloseTracker.clear();
-    // Remote Saved: every receipt, preparation, and unsent read is dropped and the
-    // epoch retires any admitted-but-unsent intent. A request already handed to
-    // the coordinator is never cancelled, re-sent, or claimed stopped here.
-    remoteSavedEpoch += 1;
-    remoteSavedPickerFrame = undefined;
+    // Remote Saved: the preparation and every unsent read are dropped. A request
+    // already handed to the coordinator is never cancelled, re-sent, or claimed
+    // stopped here.
     remoteSavedPrepared = undefined;
-    remoteSavedConfirmSettledKey = undefined;
     remoteSavedOperations.dispose();
     sidebar?.disposeSavedPicker();
     invalidateMouseAuthorization();
@@ -11038,16 +8845,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
 
       // Stop only mouse modes this host enabled. Unknown pre-existing modes
       // and foreign listeners are never guessed at or reset.
-      if (terminalStarted) {
-        if (mouseTrackingMode !== undefined) {
-          if (writeOwnedMouseSequence(`\x1b[?${mouseTrackingMode}l`)) mouseTrackingMode = undefined;
-          else cleanupFailure = true;
-        }
-        if (mouseSgrEnabled) {
-          if (writeOwnedMouseSequence("\x1b[?1006l")) mouseSgrEnabled = false;
-          else cleanupFailure = true;
-        }
-      }
+      if (terminalStarted && !pointer.releaseCapture("attempt-all")) cleanupFailure = true;
 
       if (observerListenerAttached && passiveInputListener) {
         try {
@@ -11279,7 +9077,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     observer = dependencies.createObserver({
       onChange: (flags) => {
         observedFlags = flags & 7;
-        syncOuterMouseModes();
+        pointer.syncCapture();
         scheduleRedraw();
       },
     });
@@ -11556,9 +9354,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
         // temporary drag claim raised (#723): the reconciliation is independent
         // of frame delivery, so a blocked or throttled writer cannot keep the
         // outer capture in drag reporting after the press was retired.
-        reconcileReviewPointerGesture();
-        invalidateSavedDeleteConfirmationDisplay();
-        invalidateRemoteCloseConfirmationDisplay();
+        pointer.sidebarInvalidated();
+        features.sidebarInvalidated();
         scheduleRedraw();
       },
     });
@@ -11977,7 +9774,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
           void launchRowResume(deferred.requestId, deferred.id, deferred.retryNative === true);
         }
         deferredRowResumes.clear();
-        syncOuterMouseModes();
+        pointer.syncCapture();
         scheduleRedraw();
       }
     }

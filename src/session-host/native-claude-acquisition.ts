@@ -119,7 +119,7 @@
  *    and any in-flight result, independently of whether any prompt correlation
  *    was carried. Optional metadata is never the only fence.
  * 5. `sourceToken` is local hygiene. The token passed to the reducer identifies
- *    THIS controller's generation and read attempt, so a re-read is idempotent
+ *    the transcript lane's generation and read attempt, so a re-read is idempotent
  *    and a stale callback is fenceable. It is never presented as, and cannot
  *    become, proof of a native conversation identity.
  * 6. Counts are what this process is known to be running. One set holds every task,
@@ -329,8 +329,8 @@
  * failure of the lane itself withdraws everything the lane supported.
  */
 
-import { lstatSync, realpathSync, statSync, watch, type BigIntStats } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 
 import { isRecord } from "../record-guard";
 import { isNativeConversationId } from "./native-conversation";
@@ -354,9 +354,21 @@ import {
   MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES,
   readNativeJsonlTail,
   type NativeJsonlFileIdentity,
-  type NativeJsonlTailFailureReason,
   type NativeJsonlTailSuccess,
 } from "./native-jsonl-tail";
+import {
+  NativeClaudeTranscriptLane,
+  mapNativeJsonlTailFailure,
+  nativeTranscriptSourceToken,
+  type NativeClaudeTranscriptArmedRead,
+  type NativeClaudeTranscriptGapReason,
+  type NativeClaudeTranscriptReadRequest,
+  type NativeClaudeTranscriptReadResult,
+  type NativeClaudeTranscriptReadTicket,
+  type NativeClaudeTranscriptSnapshot,
+  type NativeClaudeTranscriptWatchFailure,
+  type NativeClaudeWatchFactory,
+} from "./native-claude-transcript-lane";
 import { NativeClaudeTitleLedger, type NativeClaudeTitleFacts } from "./native-claude-title-ledger";
 import { nativePeerModel } from "./native-peer-model";
 import { nativeHookMonotonicMs, type ClaudeStatusLineObservation,
@@ -396,26 +408,7 @@ export interface NativeClaudeAcquisitionSnapshot extends NativeStatusObservation
  * kind of loss only: no path, provider field, record text, or reason string from a
  * provider crosses this boundary.
  */
-export type NativeClaudeAcquisitionGapReason =
-  /** The authenticated lane reported a closed failure for this run's own hook. */
-  | "hook-failure"
-  /** No transcript path was ever positively bound for this run's own scope. */
-  | "unbound-transcript"
-  | "unavailable"
-  | "unreadable"
-  | "not-a-regular-file"
-  | "symlink"
-  /** The bound path's device/inode changed: the file behind the barrier is gone. */
-  | "replaced"
-  | "truncated"
-  /** A record inside the scanned window was not readable JSON. */
-  | "malformed"
-  /** A record inside the scanned window exceeded the per-record bound. */
-  | "oversized"
-  /** The bounded window could not cover the barrier: records in between went unread. */
-  | "skipped-window"
-  | "watch-error"
-  | "watch-unavailable";
+export type NativeClaudeAcquisitionGapReason = NativeClaudeTranscriptGapReason;
 
 /**
  * Closed codes for why a published count became unknown. Like a gap reason, each
@@ -529,34 +522,12 @@ export interface NativeClaudeAcquisitionOptions {
   readonly onRootTranscriptRebound?: (conversationId: string) => void;
 }
 
-/** One file watch this controller owns. `close` is idempotent by contract. */
-export interface NativeClaudeFileWatch {
-  close(): void;
-}
+export type {
+  NativeClaudeFileWatch,
+  NativeClaudeWatchHandlers,
+  NativeClaudeWatchFactory,
+} from "./native-claude-transcript-lane";
 
-/** Callbacks the supplied watcher invokes for the bound path. */
-export interface NativeClaudeWatchHandlers {
-  onChange(): void;
-  onError(error: unknown): void;
-}
-
-/** Creates one watch on one already-bound path; throwing means "cannot monitor". */
-export type NativeClaudeWatchFactory = (path: string, handlers: NativeClaudeWatchHandlers) => NativeClaudeFileWatch;
-
-/** One armed terminal read: the barrier, the file identity, and the turn it belongs to. */
-interface ArmedRead {
-  readonly hasCensus: boolean;
-  readonly generation: number;
-  readonly byteOffset: number;
-  readonly identity: NativeJsonlFileIdentity;
-  /**
-   * The prompt correlation this run's own hook payload carried for the turn this
-   * boundary belongs to, when it carried one. It is native hook metadata, never a
-   * field invented in the transcript, and it lets the reducer refuse a witness
-   * whose turn has already been superseded by newer observed work.
-   */
-  readonly promptId: string | null;
-}
 
 /**
  * One agent's named child transcript, as this run was told about it.
@@ -665,17 +636,6 @@ interface WindowScan {
    */
   readonly customTitleOffset: number;
   readonly aiTitleOffset: number;
-}
-
-/** One live watcher plus the generation that attached it. */
-interface ActiveWatch {
-  readonly generation: number;
-  readonly handle: NativeClaudeFileWatch;
-}
-
-/** One path observation of the bound transcript, comparable with an opened handle's. */
-interface BoundTranscriptStat extends NativeJsonlFileIdentity {
-  readonly size: number;
 }
 
 /**
@@ -833,16 +793,6 @@ const STALE_REDUCTION_REASONS: ReadonlySet<NativeClaudeReduceReason> = new Set([
 ]);
 
 /**
- * The default file-watch seam: exactly one non-persistent `fs.watch` on the one
- * positively bound path.
- */
-const defaultWatchFile: NativeClaudeWatchFactory = (path, handlers) => {
-  const watcher = watch(path, { persistent: false }, () => handlers.onChange());
-  watcher.on("error", (error) => handlers.onError(error));
-  return { close: () => watcher.close() };
-};
-
-/**
  * Acquires source-confirmed root completion and real native count snapshots for
  * ONE owned native Claude run. Constructed per owned run; never shared, never a
  * registry, and never reachable from a wire frame or a child.
@@ -856,7 +806,6 @@ export class NativeClaudeAcquisitionController {
   readonly #onCountsWithdrawn: ((withdrawal: NativeClaudeCountWithdrawal) => void) | undefined;
   readonly #maxTailBytes: number | undefined;
   readonly #maxLineBytes: number | undefined;
-  readonly #watchFile: NativeClaudeWatchFactory;
   /** Owner-selected workspace for identity proof, or null (nothing provable). */
   readonly #workspace: string | null;
   readonly #onConversationIdentity: ((conversationId: string | null) => boolean | void) | undefined;
@@ -959,6 +908,8 @@ export class NativeClaudeAcquisitionController {
   readonly #reducer = new NativeClaudeStatusReducer();
   /** What this run's process is known to be running. Never published as ownership. */
   readonly #census: NativeClaudeBackgroundCensus;
+  /** The one bound root transcript and its complete I/O lifetime. */
+  readonly #transcript: NativeClaudeTranscriptLane;
 
   /**
    * One named child transcript per agent identity this run's own `SubagentStop`
@@ -970,12 +921,6 @@ export class NativeClaudeAcquisitionController {
    */
   readonly #childLanes = new Map<string, NativeChildTranscriptLane>();
 
-  /**
-   * Local generation fence. Bumped by a scope rebind, accepted new root work, an
-   * invalidation, a source failure, and disposal, so a read that started earlier,
-   * or a watch callback queued earlier, can never write anything.
-   */
-  #generation = 0;
   #disposed = false;
 
   /** Root native session identity positively bound from this run's own events. */
@@ -989,10 +934,6 @@ export class NativeClaudeAcquisitionController {
    * never restores a count.
    */
   #lastBoundSessionId: string | null = null;
-  /** The ONE transcript path the provider named for that scope. */
-  #transcriptPath: string | null = null;
-  /** Absolute offset through the last complete record positively scanned. */
-  #cursor: number | null = null;
   /**
    * A local command whose rows the last committed read ended in, so a read that
    * lands between its notice and its other rows still recognizes them. Used only by
@@ -1014,18 +955,6 @@ export class NativeClaudeAcquisitionController {
    * the foreground contradiction is fenced by position.
    */
   #foregroundFloor = 0;
-  /** Identity of the file the cursor belongs to; a change is a replacement. */
-  #identity: NativeJsonlFileIdentity | null = null;
-  /**
-   * The path of the transcript this controller has actually read from — a scan
-   * floor established or a window consumed. Unlike the scan cursor it survives a
-   * retire, because it answers a different question: has this file ever existed
-   * for us at all. A provider creates its root JSONL when the conversation
-   * begins, so a bound path that has never been read and is not there yet holds
-   * no records, while a path once read and now missing is a hole.
-   */
-  #transcriptSeenPath: string | null = null;
-  #armed: ArmedRead | null = null;
   /**
    * What the current Stop pass's terminal witness decided: `ended` once a
    * sufficient summary published `Ready` (no second witness is sought), or
@@ -1067,26 +996,6 @@ export class NativeClaudeAcquisitionController {
    * call claiming it is refused.
    */
   #baselineRetired = false;
-  /** The latest transcript read that actually started. */
-  #tailRead: Promise<void> = Promise.resolve();
-
-  #watcher: ActiveWatch | null = null;
-  /**
-   * One bounded watch on the PARENT of the bound transcript, armed only while that
-   * path is absent and has never been read. The provider creates its root JSONL
-   * when the conversation begins, so the creation itself is the only event that
-   * can say monitoring can start; a file that does not exist yet cannot be watched
-   * directly. It is closed the moment the file appears (the file watch takes over)
-   * and never outlives the lane it belongs to.
-   */
-  #pendingFileWatch: ActiveWatch | null = null;
-  /** The path whose creation {@link #pendingFileWatch} waits for. */
-  #awaitedTranscriptPath: string | null = null;
-  #reading = false;
-  /** A failed watcher was replaced and no read has made progress since. */
-  #watchResumed = false;
-  #readAgain = false;
-  #readSeq = 0;
   #last: NativeClaudeAcquisitionSnapshot | null = null;
 
   constructor(options: NativeClaudeAcquisitionOptions) {
@@ -1106,8 +1015,22 @@ export class NativeClaudeAcquisitionController {
     this.#onCountsWithdrawn = options.onCountsWithdrawn;
     this.#maxTailBytes = options.maxTailBytes;
     this.#maxLineBytes = options.maxLineBytes ?? MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES;
-    this.#watchFile = typeof options.watchFile === "function" ? options.watchFile : defaultWatchFile;
     this.#census = new NativeClaudeBackgroundCensus();
+    this.#transcript = new NativeClaudeTranscriptLane({
+      maxTailBytes: options.maxTailBytes,
+      maxLineBytes: this.#maxLineBytes,
+      watchFile: options.watchFile,
+      onRead: () => { void this.#requestTranscriptRead(); },
+      onFloor: (floor) => {
+        this.#noteCompactionSize(floor.identity, floor.size);
+        this.#syncTitleHydration();
+      },
+      onFloorGap: (reason) => {
+        if (this.#reducer.transcriptIdlePublished()) this.#transcriptFailure(reason);
+      },
+      onWatchFailure: (failure) => this.#handleTranscriptWatchFailure(failure),
+      readInterest: () => this.#shouldRead(),
+    });
     this.#workspace = typeof options.workspace === "string" && options.workspace !== "" ? options.workspace : null;
     this.#onConversationIdentity = typeof options.onConversationIdentity === "function"
       ? options.onConversationIdentity
@@ -1234,7 +1157,7 @@ export class NativeClaudeAcquisitionController {
     const ownsChildSource = !isRoot
       && this.#sessionId !== null
       && eventSession === this.#sessionId
-      && (nextPath === null || nextPath === this.#transcriptPath);
+      && (nextPath === null || nextPath === this.#transcript.snapshot().path);
 
     // A keyed child request this run already settled is not newer work, whatever
     // edge it now replays as. The reducer remembers request identities for a
@@ -1268,19 +1191,19 @@ export class NativeClaudeAcquisitionController {
       const pending = this.#autoCompaction;
       const unreported = pending?.stage === "gap" ? pending.unreported : undefined;
       // A replay cannot move the match's offsets, but can disprove continuity.
-      if (pending?.stage === "pre-start" && event.trigger === "auto" && nextPath !== null && nextPath === this.#transcriptPath
+      if (pending?.stage === "pre-start" && event.trigger === "auto" && nextPath !== null && nextPath === this.#transcript.snapshot().path
         && (pending.prePromptId ?? null) === prePromptId) {
-        const bound = this.#compactionFile(pending.size);
+        const bound = this.#transcript.compactionFile(pending.size);
         if ("gap" in bound) this.#transcriptFailure(bound.gap, true);
         else {
           this.#noteCompactionSize(bound.stats, bound.stats.size);
-          void this.#readTail();
+          void this.#requestTranscriptRead();
         }
         return;
       }
       // Do not re-arm a replay while the matched boundary is still monitored.
       if ((pending === null || pending.stage === "pre-start" || pending.stage === "floor" || unreported !== undefined)
-        && event.trigger === "auto" && nextPath !== null && nextPath === this.#transcriptPath && this.#armed === null
+        && event.trigger === "auto" && nextPath !== null && nextPath === this.#transcript.snapshot().path && this.#transcript.snapshot().armed === null
         && Number.isFinite(this.#foregroundFloor)
         && this.#reducer.canMatchCompaction(eventSession, prePromptId, this.#compactionPromptSeen)) {
         if (pending?.stage === "gap") {
@@ -1289,7 +1212,7 @@ export class NativeClaudeAcquisitionController {
         }
         // The size floor belongs to the bound file, not to the optional prompt ID.
         // Keep both the root-work and pending compaction observations on re-arm.
-        const bound = this.#compactionFile(Math.max(this.#foregroundFloor, pending?.size ?? 0));
+        const bound = this.#transcript.compactionFile(Math.max(this.#foregroundFloor, pending?.size ?? 0));
         if ("stats" in bound) {
           this.#autoCompaction = {
             stage: "pre-start",
@@ -1300,21 +1223,21 @@ export class NativeClaudeAcquisitionController {
         } else if (pending?.stage === "pre-start" || (pending?.stage === "floor" && pending.retiredMatch)) {
           this.#transcriptFailure(bound.gap, true);
           return;
-        } else if (this.#identity !== null) {
+        } else if (this.#transcript.snapshot().identity !== null) {
           // Regrowth cannot make a failed check of the established file fresh.
           this.#autoCompaction = { stage: "gap" };
         }
       } else if (pending?.stage === "pre-start") {
         this.#retireCompactionMatch();
       }
-      this.#syncWatcher();
-      if (this.#shouldRead()) void this.#readTail();
+      this.#transcript.sync(this.#shouldRead());
+      if (this.#shouldRead()) void this.#requestTranscriptRead();
       return;
     }
 
     let compaction: AutoCompactionStart | undefined;
     const compactSession = agentId === undefined && hookEventName === "SessionStart" && event.source === "compact"
-      && eventSession === this.#sessionId && nextPath !== null && nextPath === this.#transcriptPath
+      && eventSession === this.#sessionId && nextPath !== null && nextPath === this.#transcript.snapshot().path
       ? eventSession : null;
     // An observed newer prompt defeats continuity independently of whether
     // the matching auto hook arrived. Only positive foreground carry needs it.
@@ -1326,7 +1249,7 @@ export class NativeClaudeAcquisitionController {
       && (pendingCompaction.prePromptId === undefined || startPromptId === null
         || pendingCompaction.prePromptId === startPromptId)
       && this.#reducer.canMatchCompaction(compactSession, startPromptId)) {
-      const bound = this.#compactionFile(pendingCompaction.size);
+      const bound = this.#transcript.compactionFile(pendingCompaction.size);
       if ("stats" in bound) {
         compaction = { preOffset: pendingCompaction.preOffset, startOffset: bound.stats.size };
       }
@@ -1338,9 +1261,9 @@ export class NativeClaudeAcquisitionController {
     const pathRebound = isRoot
       && hookEventName !== "SessionStart"
       && hookEventName !== "SessionEnd"
-      && this.#transcriptPath !== null
+      && this.#transcript.snapshot().path !== null
       && nextPath !== null
-      && nextPath !== this.#transcriptPath;
+      && nextPath !== this.#transcript.snapshot().path;
 
     // The landed reducer decides admission FIRST. An edge it refuses as stale for
     // the session, prompt, or scope it positively observed is not evidence for
@@ -1394,12 +1317,12 @@ export class NativeClaudeAcquisitionController {
     // exactly as they were, and it is not a scope boundary, so nothing is reset.
     if (hookEventName === "SubagentStart"
       && this.#sessionId !== null
-      && (nextPath === null || this.#transcriptPath === null || nextPath === this.#transcriptPath)
+      && (nextPath === null || this.#transcript.snapshot().path === null || nextPath === this.#transcript.snapshot().path)
       && (eventSession === null || !isValidNativeClaudeBackgroundMemberId(readToken(agentId)))) {
       this.#baselineRetired = true;
       this.#census.noteUnidentifiedAgentStart();
-      this.#syncWatcher();
-      if (this.#shouldRead()) void this.#readTail();
+      this.#transcript.sync(this.#shouldRead());
+      if (this.#shouldRead()) void this.#requestTranscriptRead();
       this.#emit();
       return;
     }
@@ -1521,8 +1444,8 @@ export class NativeClaudeAcquisitionController {
       if (reduction.childCensusHoleId !== undefined) {
         this.#census.reopenAgentWindow(reduction.childCensusHoleId, this.#markNow());
       }
-      this.#syncWatcher();
-      if (this.#shouldRead()) void this.#readTail();
+      this.#transcript.sync(this.#shouldRead());
+      if (this.#shouldRead()) void this.#requestTranscriptRead();
       this.#emit();
       return;
     }
@@ -1555,9 +1478,9 @@ export class NativeClaudeAcquisitionController {
       // only rows appended after it can contradict it. A file this controller
       // cannot size gets no floor at all: unreadable positions must not be used to
       // discard a positively observed hook-lane foreground.
-      const boundary = this.#statBound();
+      const boundary = this.#transcript.statBound();
       if ("stats" in boundary) this.#noteCompactionSize(boundary.stats, boundary.stats.size);
-      else if (this.#identity !== null) this.#autoCompaction = { stage: "gap", unreported: boundary.gap };
+      else if (this.#transcript.snapshot().identity !== null) this.#autoCompaction = { stage: "gap", unreported: boundary.gap };
       this.#foregroundFloor = "gap" in boundary ? Number.POSITIVE_INFINITY : boundary.stats.size;
     }
 
@@ -1574,7 +1497,7 @@ export class NativeClaudeAcquisitionController {
       this.#armInterruptProbe(readToken(event.prompt_id));
     } else if (admitted && sameScope && isRoot && (hookEventName === "StopFailure" || hookEventName === "SessionEnd")) {
       // Neither path can produce a terminal witness for this pass.
-      this.#armed = null;
+      this.#transcript.arm(null);
       this.#terminalVerdict = null;
     }
 
@@ -1652,14 +1575,14 @@ export class NativeClaudeAcquisitionController {
         // provider appends before activation are never mistaken for prior history:
         // activation compares against this floor instead of starting a new one at
         // whatever the end of the file has become by then.
-        if (this.#transcriptPath !== null) this.#ensureScanFloor();
+        if (this.#transcript.snapshot().path !== null) this.#transcript.ensureScanFloor();
       } else {
         this.#restoredBaseline = "spent";
       }
     }
 
-    this.#syncWatcher();
-    if (this.#shouldRead()) void this.#readTail();
+    this.#transcript.sync(this.#shouldRead());
+    if (this.#shouldRead()) void this.#requestTranscriptRead();
 
     this.#emit();
   }
@@ -1762,12 +1685,12 @@ export class NativeClaudeAcquisitionController {
       if (!this.#restoredProofCurrent()
         || !this.#restoredTranscriptUntouched()
         || !this.#mintRestoredBaseline()) return;
-      this.#syncWatcher();
+      this.#transcript.sync(this.#shouldRead());
       this.#emit();
       return;
     }
     if (!this.#mintOwnedBaseline()) return;
-    this.#syncWatcher();
+    this.#transcript.sync(this.#shouldRead());
     this.#emit();
   }
 
@@ -1808,13 +1731,14 @@ export class NativeClaudeAcquisitionController {
    * either. A run with no bound transcript has no file lane to skip.
    */
   #restoredTranscriptUntouched(): boolean {
-    if (this.#transcriptPath === null) return true;
-    if (this.#cursor === null || this.#identity === null) return false;
-    const bound = this.#statBound();
+    const current = this.#transcript.snapshot();
+    if (current.path === null) return true;
+    if (current.cursor === null || current.identity === null) return false;
+    const bound = this.#transcript.statBound();
     if ("gap" in bound) return false;
-    return bound.stats.size === this.#cursor
-      && bound.stats.dev === this.#identity.dev
-      && bound.stats.ino === this.#identity.ino;
+    return bound.stats.size === current.cursor
+      && bound.stats.dev === current.identity.dev
+      && bound.stats.ino === current.identity.ino;
   }
 
   /**
@@ -1868,7 +1792,7 @@ export class NativeClaudeAcquisitionController {
   }
 
   /**
-   * Final cleanup: closes this controller's own watcher and retires its
+   * Final cleanup: closes the transcript lane's watchers and retires its
    * generation. It kills no process, deletes no provider history or transcript,
    * and is idempotent.
    */
@@ -1889,7 +1813,7 @@ export class NativeClaudeAcquisitionController {
     this.#census.retire();
     this.#childLanes.clear();
     this.#sessionId = null;
-    this.#transcriptPath = null;
+    this.#transcript.dispose();
     this.#titles.forgetTitles();
     this.#titles.retireCoverage();
     this.#reportedTitle = undefined;
@@ -2134,11 +2058,11 @@ export class NativeClaudeAcquisitionController {
    */
   #syncTitleHydration(scopedIdentity?: NativeJsonlFileIdentity): void {
     if (this.#disposed || this.#onStatusLineTitle !== undefined) return;
-    const path = this.#transcriptPath;
+    const path = this.#transcript.snapshot().path;
     const sessionId = this.#sessionId;
     const conversationId = this.#boundIdentity;
     if (path === null || sessionId === null || conversationId === null || this.#identitySuspended) return;
-    const stat = this.#statBound();
+    const stat = this.#transcript.statBound();
     // Nothing readable behind the binding: unknown, never a guess, and no retry is
     // scheduled for it. The boundary that makes this file readable arms this again.
     if ("gap" in stat) return;
@@ -2267,7 +2191,7 @@ export class NativeClaudeAcquisitionController {
     // not a fact about a turn.
     let stale = this.#disposed
       || this.#titleScope !== read.scope
-      || this.#transcriptPath !== read.path
+      || this.#transcript.snapshot().path !== read.path
       || this.#sessionId !== read.sessionId
       || this.#boundIdentity !== read.conversationId
       || this.#identitySuspended;
@@ -2277,7 +2201,7 @@ export class NativeClaudeAcquisitionController {
       // replacement or a truncation that happened while this read was in flight is
       // invisible to it — and bytes that no longer exist behind the bound path can
       // never be this row's evidence.
-      const now = this.#statBound();
+      const now = this.#transcript.statBound();
       stale = "gap" in now
         || now.stats.dev !== read.identity.dev
         || now.stats.ino !== read.identity.ino
@@ -2329,6 +2253,7 @@ export class NativeClaudeAcquisitionController {
     if (!isRoot) return;
     const sessionId = readToken((event as { session_id?: unknown }).session_id);
     const transcriptPath = readToken((event as { transcript_path?: unknown }).transcript_path);
+    const boundPath = this.#transcript.snapshot().path;
 
     // A root `SessionStart` always rebinds, even for a brand-new session id: the
     // landed reducer adopts it too, and acquisition must not stay bound to the
@@ -2359,16 +2284,16 @@ export class NativeClaudeAcquisitionController {
       if (sessionId !== null && ADOPTABLE_EVENTS.has(hookEventName)) {
         this.#sessionId = sessionId;
         this.#lastBoundSessionId = sessionId;
-        this.#transcriptPath = transcriptPath;
+        this.#transcript.bind(transcriptPath);
       }
       return;
     }
     if (transcriptPath === null) return;
-    if (this.#transcriptPath === null) {
-      this.#transcriptPath = transcriptPath;
+    if (boundPath === null) {
+      this.#transcript.bind(transcriptPath);
       return;
     }
-    if (transcriptPath !== this.#transcriptPath) {
+    if (transcriptPath !== boundPath) {
       this.#reducer.invalidate();
       // A same-session file change is a clear/resume/fork/reset boundary, and this
       // observer cannot tell which: the new file may carry a resumed history.
@@ -2408,7 +2333,7 @@ export class NativeClaudeAcquisitionController {
     this.#childLanes.clear();
     this.#sessionId = sessionId;
     if (sessionId !== null) this.#lastBoundSessionId = sessionId;
-    this.#transcriptPath = transcriptPath;
+    this.#transcript.bind(transcriptPath);
     // A title belongs to the conversation this boundary replaces. Its rows may even
     // live in another file, and carrying the old string into the new scope would
     // name this row after a conversation it no longer runs. The read-once ledger,
@@ -2449,25 +2374,19 @@ export class NativeClaudeAcquisitionController {
   }
 
   #retireLane(boundary: "scope" | "turn" | "compact"): void {
-    this.#generation += 1;
+    this.#transcript.retire(boundary);
     if (boundary === "scope") this.#autoCompaction = null;
     else this.#retireCompactionMatch();
-    this.#armed = null;
     this.#freshProbe = null;
     this.#interruptProbe = null;
     this.#interruptedTurn = null;
-    this.#closeWatcher();
     // A preserved cursor is only safe together with the file identity it belongs
-    // to: reading a replaced or truncated file from an old offset is worse than
-    // skipping it, so the two are retired or kept as one fact.
+    // to: the lane retires or keeps those two facts as one operation.
     if (boundary === "scope") {
       this.#compactionPromptSeen = false;
       this.#compactStartOffset = null;
       this.#continuousMembership = false;
-      this.#cursor = null;
-      this.#identity = null;
       this.#foregroundFloor = 0;
-      this.#watchResumed = false;
     }
     if (boundary !== "turn") {
       // The TITLE lane loses standing here too, and only here: an ordinary newer-turn
@@ -2479,7 +2398,6 @@ export class NativeClaudeAcquisitionController {
       this.#titles.retireCoverage();
     }
     this.#terminalVerdict = null;
-    this.#readAgain = false;
   }
 
   // --- native background membership ----------------------------------------
@@ -2529,10 +2447,11 @@ export class NativeClaudeAcquisitionController {
   #noteChildMembership(event: NativeHookEvent, hookEventName: string): void {
     const agentId = readToken((event as { agent_id?: unknown }).agent_id);
     const eventPath = readToken((event as { transcript_path?: unknown }).transcript_path);
+    const boundPath = this.#transcript.snapshot().path;
     if (agentId === null
       || this.#sessionId === null
       || readToken((event as { session_id?: unknown }).session_id) !== this.#sessionId
-      || (eventPath !== null && this.#transcriptPath !== null && eventPath !== this.#transcriptPath)) {
+      || (eventPath !== null && boundPath !== null && eventPath !== boundPath)) {
       this.#census.observeChildHook({ owned: false });
       return;
     }
@@ -2567,7 +2486,7 @@ export class NativeClaudeAcquisitionController {
     offset: number,
   ): NativeClaudeAgentLifetimeMark | null {
     if (identity === null) return null;
-    return { sourceToken: sourceTokenOf(identity), offset };
+    return { sourceToken: nativeTranscriptSourceToken(identity), offset };
   }
 
   /**
@@ -2576,7 +2495,7 @@ export class NativeClaudeAcquisitionController {
    * root file had when the edge arrived.
    */
   #markNow(): NativeClaudeAgentLifetimeMark | null {
-    const stat = this.#statBound();
+    const stat = this.#transcript.statBound();
     if ("gap" in stat) return null;
     return this.#markAt({ dev: stat.stats.dev, ino: stat.stats.ino }, stat.stats.size);
   }
@@ -2627,7 +2546,7 @@ export class NativeClaudeAcquisitionController {
       return;
     }
     lane.reading = true;
-    const generation = this.#generation;
+    const generation = this.#transcript.epoch();
     let gap: NativeClaudeAcquisitionGapReason | null = null;
     let records: readonly string[] = [];
     let readIdentity: NativeJsonlFileIdentity | null = null;
@@ -2641,7 +2560,7 @@ export class NativeClaudeAcquisitionController {
         ...(lane.identity === null ? {} : { expectIdentity: lane.identity }),
       });
       if (!result.ok) {
-        gap = mapTailFailure(result.reason);
+        gap = mapNativeJsonlTailFailure(result.reason);
       } else if (result.skippedBefore) {
         gap = "skipped-window";
       } else if (result.oversizedLines > 0) {
@@ -2659,7 +2578,7 @@ export class NativeClaudeAcquisitionController {
     try {
       // A retired scope, a newer generation, or a lane this agent no longer owns
       // discards the read outright.
-      if (this.#disposed || generation !== this.#generation || this.#childLanes.get(agentId) !== lane) return;
+      if (this.#disposed || !this.#transcript.isEpochCurrent(generation) || this.#childLanes.get(agentId) !== lane) return;
       if (gap !== null) {
         this.#childLaneGap(agentId, gap);
         return;
@@ -2783,11 +2702,11 @@ export class NativeClaudeAcquisitionController {
     // An end is only ever read from the transcript, so read what is already there.
     // The second pass covers a read that was already running when this one asked.
     if (this.#shouldRead()) {
-      void this.#readTail();
+      void this.#requestTranscriptRead();
       for (let pass = 0; pass < 2; pass += 1) {
-        const read = this.#tailRead;
+        const read = this.#transcript.awaitRead();
         await read.catch(() => undefined);
-        if (this.#tailRead === read) break;
+        if (this.#transcript.awaitRead() === read) break;
       }
       if (!current()) return foreign;
     }
@@ -2828,18 +2747,22 @@ export class NativeClaudeAcquisitionController {
     if (session === null || previous === null || next === null || previous === next) return false;
     if (typeof prompt !== "string" || prompt.length === 0) return false;
     if (this.#disposed || this.#sessionId !== session) return false;
-    const path = this.#transcriptPath;
+    const snapshot = this.#transcript.snapshot();
+    const path = snapshot.path;
     if (path === null) return false;
-    const bound = this.#statBound();
+    const bound = this.#transcript.statBound();
     if ("gap" in bound) return false;
-    const held = this.#identity;
+    const held = snapshot.identity;
     if (held !== null && (held.dev !== bound.stats.dev || held.ino !== bound.stats.ino)) return false;
     const identity: NativeJsonlFileIdentity = held ?? { dev: bound.stats.dev, ino: bound.stats.ino };
-    const generation = this.#generation;
+    const generation = this.#transcript.epoch();
     const titleScope = this.#titleScope;
-    const current = (): boolean => !this.#disposed && this.#generation === generation
-      && this.#titleScope === titleScope && this.#sessionId === session && this.#transcriptPath === path
-      && (this.#identity === null || (this.#identity.dev === identity.dev && this.#identity.ino === identity.ino));
+    const current = (): boolean => {
+      const now = this.#transcript.snapshot();
+      return !this.#disposed && this.#transcript.isEpochCurrent(generation)
+        && this.#titleScope === titleScope && this.#sessionId === session && now.path === path
+        && (now.identity === null || (now.identity.dev === identity.dev && now.identity.ino === identity.ino));
+    };
     const result = await readNativeJsonlTail({
       path,
       from: 0,
@@ -2870,7 +2793,7 @@ export class NativeClaudeAcquisitionController {
   #compactionSizeFloor(): number {
     const continuity = this.#autoCompaction;
     return Math.max(
-      this.#cursor ?? 0,
+      this.#transcript.snapshot().cursor ?? 0,
       Number.isFinite(this.#foregroundFloor) ? this.#foregroundFloor : 0,
       continuity === null || continuity.stage === "gap" ? 0 : continuity.size,
     );
@@ -2879,7 +2802,7 @@ export class NativeClaudeAcquisitionController {
   /** Record what a file observation says about compaction, without changing ordinary status. */
   #noteCompactionSize(identity: NativeJsonlFileIdentity, size: number): void {
     const continuity = this.#autoCompaction;
-    const bound = this.#identity;
+    const bound = this.#transcript.snapshot().identity;
     if (continuity?.stage === "gap" || bound === null) return;
     const sameFile = identity.dev === bound.dev && identity.ino === bound.ino;
     const minimum = this.#compactionSizeFloor();
@@ -2910,12 +2833,13 @@ export class NativeClaudeAcquisitionController {
    * none of it until some unrelated event happened to start monitoring.
    */
   #shouldRead(): boolean {
-    return this.#armed !== null
+    const transcript = this.#transcript.snapshot();
+    return transcript.armed !== null
       || this.#activeCompaction() !== null
       || this.#hasPublishedCounts()
       // Keep an established read lane alive for ends that would otherwise
       // be stranded by a withdrawal. Never replay an unbound prior history.
-      || (this.#cursor !== null && this.#census.holdsWork())
+      || (transcript.cursor !== null && this.#census.holdsWork())
       || this.#idlePublished()
       || this.#reducer.openQuestionRequestIds().length > 0
       || this.#childHoleIsResolvableFromTranscript();
@@ -2970,10 +2894,11 @@ export class NativeClaudeAcquisitionController {
     this.#interruptProbe = null;
     this.#interruptedTurn = null;
     const compaction = this.#activeCompaction();
+    const snapshot = this.#transcript.snapshot();
     const stat = compaction === null
-      ? this.#statBound()
-      : this.#compactionFile(Math.max(compaction.size, this.#armed?.byteOffset ?? 0));
-    this.#armed = null;
+      ? this.#transcript.statBound()
+      : this.#transcript.compactionFile(Math.max(compaction.size, snapshot.armed?.byteOffset ?? 0));
+    this.#transcript.arm(null);
     if ("gap" in stat) {
       // The terminal claim this Stop would have made is withdrawn: no witness can
       // be read. The count snapshot this Stop just published is NOT withdrawn with
@@ -2982,20 +2907,20 @@ export class NativeClaudeAcquisitionController {
       return;
     }
     const identity: NativeJsonlFileIdentity = { dev: stat.stats.dev, ino: stat.stats.ino };
-    if (this.#continuousMembership && (this.#identity?.dev !== identity.dev || this.#identity.ino !== identity.ino)) {
+    if (this.#continuousMembership && (snapshot.identity === null
+      || snapshot.identity.dev !== identity.dev || snapshot.identity.ino !== identity.ino)) {
       // An ordinary Stop following a retired compact match may bind a new
       // file. The old cursor and any unseen lifetime ends cannot cross it.
       this.#continuousMembership = false;
       this.#census.noteSourceReplaced(hasCensus);
     }
-    this.#armed = {
+    this.#transcript.arm({
       hasCensus,
-      generation: this.#generation,
+      generation: this.#transcript.epoch(),
       byteOffset: stat.stats.size,
       identity,
       promptId,
-    };
-    if (this.#identity === null) this.#identity = identity;
+    });
     // A scan that carries membership across compaction already reads these rows.
     if (!this.#continuousMembership) {
       void this.#readEndsBelowBarrier(identity, stat.stats.size);
@@ -3016,14 +2941,15 @@ export class NativeClaudeAcquisitionController {
    * no cursor and no other axis, and if it cannot read it changes nothing.
    */
   async #readEndsBelowBarrier(identity: NativeJsonlFileIdentity, barrier: number): Promise<void> {
-    const from = this.#cursor ?? 0;
+    const snapshot = this.#transcript.snapshot();
+    const from = snapshot.cursor ?? 0;
     const sessionId = this.#sessionId;
     if (from >= barrier || !this.#census.holdsWork()) return;
-    if (this.#identity?.dev !== identity.dev || this.#identity.ino !== identity.ino) return;
+    if (snapshot.identity === null || snapshot.identity.dev !== identity.dev || snapshot.identity.ino !== identity.ino) return;
     let result: Awaited<ReturnType<typeof readNativeJsonlTail>>;
     try {
       result = await readNativeJsonlTail({
-        path: this.#transcriptPath ?? "",
+        path: snapshot.path ?? "",
         from,
         maxBytes: this.#maxTailBytes,
         maxLineBytes: this.#maxLineBytes,
@@ -3033,8 +2959,9 @@ export class NativeClaudeAcquisitionController {
       return;
     }
     // Later turns do not make an end untrue, so only the file and conversation are re-checked.
+    const current = this.#transcript.snapshot();
     if (!result.ok || result.oversizedLines > 0 || this.#disposed || sessionId !== this.#sessionId
-      || this.#identity?.dev !== identity.dev || this.#identity.ino !== identity.ino) return;
+      || current.identity === null || current.identity.dev !== identity.dev || current.identity.ino !== identity.ino) return;
     let offset = result.scannedTo
       - result.records.reduce((bytes, record) => bytes + Buffer.byteLength(record, "utf8") + 1, 0);
     let changed = false;
@@ -3087,14 +3014,15 @@ export class NativeClaudeAcquisitionController {
    */
   #offerBytesBelowBarrierToTitleLane(barrierSize: number, barrierIdentity: NativeJsonlFileIdentity): void {
     if (this.#onStatusLineTitle !== undefined) return;
-    const cursor = this.#cursor;
+    const snapshot = this.#transcript.snapshot();
+    const cursor = snapshot.cursor;
     // No established floor means nothing is known to have been skipped, and the
     // boundary that establishes one already arms this same read.
     if (cursor === null) return;
     // Nothing went unread below the barrier: the watched window already covers every
     // row appended since the last scan, so there is nothing here to hand over.
     if (cursor >= barrierSize) return;
-    const scanned = this.#identity;
+    const scanned = snapshot.identity;
     if (scanned !== null
       && (scanned.dev !== barrierIdentity.dev || scanned.ino !== barrierIdentity.ino)) return;
     // Rows this run has never read now sit below the barrier, and one of them may be
@@ -3117,16 +3045,16 @@ export class NativeClaudeAcquisitionController {
    */
   #armFreshStartProbe(): void {
     this.#freshProbe = null;
-    const path = this.#transcriptPath;
+    const path = this.#transcript.snapshot().path;
     if (path === null) return;
-    const stat = this.#statBound();
+    const stat = this.#transcript.statBound();
     if ("gap" in stat) {
       // A transcript that does not exist yet positively states that nothing has
       // been recorded in it. Every other gap — unreadable, a symlink, a
       // directory, an unbound path — leaves the answer unknown, so no idle claim.
       if (stat.gap !== "unavailable") return;
       this.#freshProbe = {
-        generation: this.#generation,
+        generation: this.#transcript.epoch(),
         path,
         sessionId: this.#sessionId,
         identity: null,
@@ -3134,7 +3062,7 @@ export class NativeClaudeAcquisitionController {
       };
     } else {
       this.#freshProbe = {
-        generation: this.#generation,
+        generation: this.#transcript.epoch(),
         path,
         sessionId: this.#sessionId,
         identity: { dev: stat.stats.dev, ino: stat.stats.ino },
@@ -3220,7 +3148,7 @@ export class NativeClaudeAcquisitionController {
       }
     }
 
-    if (this.#disposed || this.#freshProbe !== probe || this.#generation !== probe.generation) return;
+    if (this.#disposed || this.#freshProbe !== probe || !this.#transcript.isEpochCurrent(probe.generation)) return;
     this.#freshProbe = null;
     if (!corroborated) return;
 
@@ -3260,18 +3188,27 @@ export class NativeClaudeAcquisitionController {
     // learns of a local command that began before its position, or the command's
     // remaining rows would read as a new prompt.
     if (scannedTo !== null && readIdentity !== null) {
-      if (this.#cursor === null || this.#cursor >= scannedTo
-        || this.#identity?.dev !== readIdentity.dev || this.#identity.ino !== readIdentity.ino) {
-        this.#cursor = scannedTo;
-        this.#identity = readIdentity;
+      const current = this.#transcript.snapshot();
+      let cursor = current.cursor;
+      let identity = current.identity;
+      if (cursor === null || cursor >= scannedTo || identity === null
+        || identity.dev !== readIdentity.dev || identity.ino !== readIdentity.ino) {
+        cursor = scannedTo;
+        identity = readIdentity;
       }
-      const tail = localCommandAt(records, this.#cursor);
+      const committedCursor = cursor ?? scannedTo;
+      const committedIdentity = identity ?? readIdentity;
+      this.#transcript.commitProbe(probe.generation, {
+        cursor: committedCursor,
+        identity: committedIdentity,
+        seenPath: this.#transcript.snapshot().path,
+      });
+      const tail = localCommandAt(records, committedCursor);
       this.#localCommandTail = tail.run === null ? null : { run: tail.run, offset: tail.offset, identity: readIdentity };
       this.#noteCompactionSize(readIdentity, scannedTo);
-      this.#transcriptSeenPath = this.#transcriptPath;
     }
     this.#syncTitle();
-    this.#syncWatcher();
+    this.#transcript.sync(this.#shouldRead());
     this.#emit();
   }
 
@@ -3283,18 +3220,19 @@ export class NativeClaudeAcquisitionController {
     if (promptId === null) return;
     this.#startupVouched = false;
     this.#retireTerminalWitness();
-    const path = this.#transcriptPath;
-    const bound = this.#statBound();
+    const snapshot = this.#transcript.snapshot();
+    const path = snapshot.path;
+    const bound = this.#transcript.statBound();
     if (path === null || "gap" in bound) {
       this.#reducer.noteInterruptSuperseded(promptId, null);
       return;
     }
     const floor = this.#foregroundFloor;
     this.#interruptProbe = {
-      generation: this.#generation,
+      generation: this.#transcript.epoch(),
       path,
       sessionId: this.#sessionId,
-      identity: this.#identity ?? { dev: bound.stats.dev, ino: bound.stats.ino },
+      identity: snapshot.identity ?? { dev: bound.stats.dev, ino: bound.stats.ino },
       promptId,
       floor: Number.isFinite(floor) && floor > 0 ? floor : null,
       queued: this.#submittedPrompt?.id === promptId && this.#submittedPrompt.queued,
@@ -3306,7 +3244,7 @@ export class NativeClaudeAcquisitionController {
     const probe = this.#interruptProbe;
     if (probe === null) return;
     const current = (): boolean => !this.#disposed && this.#interruptProbe === probe
-      && this.#generation === probe.generation;
+      && this.#transcript.isEpochCurrent(probe.generation);
     let outcome: InterruptScan | null = null;
     let scannedTo = 0;
     // The ordinary reader may consume rows appended while this read runs, and its
@@ -3323,7 +3261,7 @@ export class NativeClaudeAcquisitionController {
       outcome = result.ok && result.oversizedLines === 0 ? scanInterruptedTurn(result, probe) : null;
       if (outcome === null || !result.ok) break;
       scannedTo = result.scannedTo;
-    } while (scannedTo < (this.#cursor ?? 0));
+    } while (scannedTo < (this.#transcript.snapshot().cursor ?? 0));
 
     this.#interruptProbe = null;
     const idle = outcome === "idle" || outcome === "idle-after-local-command";
@@ -3346,251 +3284,22 @@ export class NativeClaudeAcquisitionController {
     if (outcome !== null) {
       // The rows this check judged are settled; only later ones are newer work.
       this.#foregroundFloor = scannedTo;
-      if (this.#cursor === null) {
-        this.#cursor = scannedTo;
-        this.#identity = probe.identity;
-        this.#transcriptSeenPath = probe.path;
+      if (this.#transcript.snapshot().cursor === null) {
+        this.#transcript.commitProbe(probe.generation, {
+          cursor: scannedTo,
+          identity: probe.identity,
+          seenPath: probe.path,
+        });
       }
     }
-    this.#syncWatcher();
-    if (this.#shouldRead()) void this.#readTail();
+    this.#transcript.sync(this.#shouldRead());
+    if (this.#shouldRead()) void this.#requestTranscriptRead();
     this.#emit();
   }
 
   /** A queued prompt starts with no prompt hook, so a message queued on it needs its id here. */
   #noteQueuedPromptStarted(promptId: string | null): void {
     this.#submittedPrompt = promptId === null ? null : { id: promptId, queued: false };
-  }
-
-  /** One lstat of the positively bound path, with the closed failure codes. */
-  #statBound(): { readonly stats: BoundTranscriptStat } | { readonly gap: NativeClaudeAcquisitionGapReason } {
-    const path = this.#transcriptPath;
-    if (path === null) return { gap: "unbound-transcript" };
-    let stats: BigIntStats | undefined;
-    try {
-      stats = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-    } catch {
-      return { gap: "unreadable" };
-    }
-    if (stats === undefined) return { gap: "unavailable" };
-    if (stats.isSymbolicLink()) return { gap: "symlink" };
-    if (!stats.isFile()) return { gap: "not-a-regular-file" };
-    const { dev, ino, size } = stats;
-    return { stats: { dev, ino, size: Number(size) } };
-  }
-
-  /** Compaction cannot establish a new file identity or rebase an unread cursor. */
-  #compactionFile(atLeast: number): { readonly stats: BoundTranscriptStat } | { readonly gap: NativeClaudeAcquisitionGapReason } {
-    const bound = this.#statBound();
-    if ("gap" in bound) return bound;
-    const identity = this.#identity;
-    if (identity === null || this.#cursor === null) return { gap: "unbound-transcript" };
-    if (identity.dev !== bound.stats.dev || identity.ino !== bound.stats.ino) return { gap: "replaced" };
-    if (bound.stats.size < Math.max(atLeast, this.#cursor)) return { gap: "truncated" };
-    return bound;
-  }
-
-  /**
-   * Establish a scan floor when monitoring starts with no cursor: prior history is
-   * ignored rather than replayed, so an older turn's row can never close a newer
-   * one. Without a floor nothing can be monitored, and published state is then
-   * withdrawn instead of left unwatched.
-   */
-  #ensureScanFloor(): boolean {
-    if (this.#cursor !== null) return true;
-    const stat = this.#statBound();
-    if ("gap" in stat) {
-      // Only a Ready READ FROM THIS FILE is a claim this floor was supposed to
-      // defend. A corroborated fresh-start idle is a statement about a brand-new
-      // provider process, not about this file's contents, and a retained
-      // last-reported count is not a transcript claim either, so neither is
-      // escalated here; an armed read reports its own stat gap where that matters.
-      if (this.#reducer.transcriptIdlePublished()) this.#transcriptFailure(stat.gap);
-      return false;
-    }
-    // A file this controller was WAITING for was created by this very run, so
-    // nothing in it predates the conversation being observed: the scan starts at
-    // its first record, and a launch confirmation, a persisted question result, or
-    // a completion written before anyone could watch still lands. A file that was
-    // already there when monitoring started keeps the prior-history floor, so an
-    // older turn's row can never close a newer one.
-    const appeared = this.#awaitedTranscriptPath === this.#transcriptPath;
-    this.#awaitedTranscriptPath = null;
-    this.#cursor = appeared ? 0 : stat.stats.size;
-    this.#identity = { dev: stat.stats.dev, ino: stat.stats.ino };
-    this.#noteCompactionSize(this.#identity, stat.stats.size);
-    this.#transcriptSeenPath = this.#transcriptPath;
-    // The status floor went up over whatever this file already held, which is
-    // exactly why the title gets its own look: those older rows are never read for
-    // a status fact, and a conversation that already has a provider title must not
-    // wait for a new one. Deduplicated per file identity and root session, so this
-    // boundary costs at most one metadata read.
-    this.#syncTitleHydration();
-    return true;
-  }
-
-  /** Keep exactly one watcher on the one bound path, for exactly as long as needed. */
-  #syncWatcher(): void {
-    if (this.#disposed) {
-      this.#closeWatcher();
-      return;
-    }
-    if (this.#transcriptPath === null || !this.#shouldRead()) {
-      this.#closeWatcher();
-      return;
-    }
-    if (!this.#ensureScanFloor()) {
-      // Nothing can be scanned yet. If the reason is simply that the provider has
-      // not created this file, that creation has to be an EVENT: no later hook is
-      // guaranteed to arrive, and a poll or timer is not available. Every other
-      // gap reports itself where it happened and gets no watch.
-      this.#armMaterializationWatch();
-      return;
-    }
-    this.#closeMaterializationWatch();
-    if (this.#watcher === null) this.#attachWatcher();
-  }
-
-  /**
-   * Arm the one bounded creation watch for the bound transcript's parent
-   * directory. Its callback answers exactly one question — has the bound file
-   * appeared yet — and hands over to {@link #syncWatcher} either way, so no
-   * observation is derived from the directory itself and nothing is read from it.
-   */
-  #armMaterializationWatch(): void {
-    const path = this.#transcriptPath;
-    if (this.#disposed || path === null) return;
-    if (this.#pendingFileWatch !== null && this.#awaitedTranscriptPath === path) return;
-    const bound = this.#statBound();
-    if ("stats" in bound || bound.gap !== "unavailable") {
-      this.#closeMaterializationWatch();
-      this.#awaitedTranscriptPath = null;
-      return;
-    }
-    this.#closeMaterializationWatch();
-    // The fact that this path did not exist yet is what later justifies scanning
-    // the created file from its first record instead of skipping its history.
-    this.#awaitedTranscriptPath = path;
-    const generation = this.#generation;
-    try {
-      // A new workspace may not even have its project directory yet.
-      // Watch at most two missing levels (projects and workspace), then
-      // move inward. Never enumerate siblings or consume directory data.
-      const parent = dirname(path);
-      let directory = parent;
-      let childDirectory = path;
-      for (let depth = 0; depth < 2 && !lstatSync(directory, { throwIfNoEntry: false }); depth++) {
-        const outer = dirname(directory);
-        if (outer === dirname(outer)) break;
-        childDirectory = directory;
-        directory = outer;
-      }
-      const changed = (): void => {
-        if (this.#disposed || generation !== this.#generation || this.#pendingFileWatch?.handle !== handle) return;
-        this.#closeMaterializationWatch();
-        this.#syncWatcher();
-        void this.#readTail();
-      };
-      const handle = this.#watchFile(directory, {
-        onChange: changed,
-        onError: () => {
-          if (this.#disposed || generation !== this.#generation || this.#pendingFileWatch?.handle !== handle) return;
-          this.#closeMaterializationWatch();
-          // Losing this watch is the coverage gap, not the file's absence: with a
-          // tracked member and no guaranteed further hook, nothing else is left
-          // that can ever consume this file's rows. The transcript lane's own
-          // failure path withdraws ledger exactness and reports the gap, while the
-          // hook lane's foreground, question census, and scope stay as observed.
-          this.#transcriptFailure("watch-unavailable");
-        },
-      });
-      this.#pendingFileWatch = { generation, handle };
-      // Close the stat-to-watch race, including creation with a first row.
-      if (lstatSync(childDirectory, { throwIfNoEntry: false })) changed();
-    } catch {
-      this.#closeMaterializationWatch();
-      // Same fact, reached synchronously: the only mechanism that could learn this
-      // file was created cannot be built, so exact membership cannot be defended.
-      this.#transcriptFailure("watch-unavailable");
-    }
-  }
-
-  #closeMaterializationWatch(): void {
-    const pending = this.#pendingFileWatch;
-    this.#pendingFileWatch = null;
-    if (pending === null) return;
-    try {
-      pending.handle.close();
-    } catch {
-      // An already-closed watcher is the desired end state.
-    }
-  }
-
-  #attachWatcher(reportFailure = true): void {
-    if (this.#watcher !== null || this.#disposed) return;
-    const path = this.#transcriptPath;
-    if (path === null) return;
-    const generation = this.#generation;
-    try {
-      // Exactly one watched file, no polling and no idle timer: an append to this
-      // file is the only thing that wakes a read.
-      const handle = this.#watchFile(path, {
-        onChange: () => {
-          // A callback queued by a retired watcher must never act on the current
-          // generation's scope, and a closed handle is never current.
-          if (this.#disposed || generation !== this.#generation || this.#watcher?.handle !== handle) return;
-          void this.#readTail();
-        },
-        onError: () => {
-          if (this.#disposed || generation !== this.#generation || this.#watcher?.handle !== handle) return;
-          this.#closeWatcher();
-          if (this.#resumeTranscriptWatch()) return;
-          this.#transcriptFailure("watch-error");
-        },
-      });
-      this.#watcher = { generation, handle };
-    } catch {
-      // Without monitoring, a source-confirmed Ready can no longer be defended
-      // against the file changes it depends on: withdraw the transcript-derived
-      // claim rather than leave it unmonitored. A last-reported hook count is not
-      // a claim about this file, so it is not what this failure contradicts.
-      if (reportFailure) this.#transcriptFailure("watch-unavailable");
-    }
-  }
-
-  /**
-   * A notification failure is a missed update, not lost transcript bytes. While
-   * the bound file is still the one this run has been reading, and still holds
-   * everything already read, watch it again and read on from the same position:
-   * the ordinary read applies whatever arrived meanwhile, and still withdraws on
-   * a replaced, truncated, skipped, or unreadable file.
-   *
-   * One replacement is allowed until a read makes progress, so a watcher that
-   * keeps failing over an unchanged file reaches the ordinary loss path.
-   */
-  #resumeTranscriptWatch(): boolean {
-    if (this.#watchResumed || this.#cursor === null || this.#identity === null
-      || this.#activeCompaction() !== null || this.#autoCompaction?.stage === "gap") return false;
-    const bound = this.#statBound();
-    if (!("stats" in bound) || bound.stats.dev !== this.#identity.dev || bound.stats.ino !== this.#identity.ino
-      || bound.stats.size < this.#compactionSizeFloor()) return false;
-    this.#watchResumed = true;
-    this.#attachWatcher(false);
-    if (this.#watcher === null) return false;
-    void this.#readTail();
-    return true;
-  }
-
-  #closeWatcher(): void {
-    this.#closeMaterializationWatch();
-    const watcher = this.#watcher;
-    this.#watcher = null;
-    if (watcher === null) return;
-    try {
-      watcher.handle.close();
-    } catch {
-      // An already-closed watcher is the desired end state.
-    }
   }
 
   /**
@@ -3600,29 +3309,27 @@ export class NativeClaudeAcquisitionController {
    * The result is applied only while the arm and generation it started under are
    * still current, and a read queued behind this one is always drained.
    */
-  #readTail(): Promise<void> {
-    const joined = this.#reading;
-    const read = this.#readTailOnce();
-    if (!joined && this.#reading) this.#tailRead = read;
-    return read;
+  #requestTranscriptRead(): Promise<void> {
+    if (this.#disposed || !this.#shouldRead() || this.#transcript.snapshot().path === null) {
+      return Promise.resolve();
+    }
+    return this.#transcript.readTail((snapshot, ticket) => this.#prepareTranscriptRead(snapshot, ticket));
   }
 
-  async #readTailOnce(): Promise<void> {
-    if (this.#disposed || !this.#shouldRead()) return;
-    const path = this.#transcriptPath;
-    if (path === null) return;
-    if (this.#reading) {
-      this.#readAgain = true;
-      return;
-    }
-    const generation = this.#generation;
-    const armedFor = this.#armed;
+  #prepareTranscriptRead(
+    snapshot: NativeClaudeTranscriptSnapshot,
+    ticket: NativeClaudeTranscriptReadTicket,
+  ): NativeClaudeTranscriptReadRequest | null {
+    if (this.#disposed || !this.#shouldRead()) return null;
+    const path = snapshot.path;
+    if (path === null) return null;
+    const armedFor = snapshot.armed;
     let compactionFor = this.#activeCompaction();
-    const boundIdentity = this.#identity;
+    const boundIdentity = snapshot.identity;
     // Only an ordinary read waiting for first creation can have its miss superseded.
     const awaitingCreation = armedFor === null && compactionFor === null
-      && this.#awaitedTranscriptPath === path && boundIdentity === null
-      && this.#cursor === null && !this.#transcriptSeen();
+      && snapshot.awaitedPath === path && boundIdentity === null
+      && snapshot.cursor === null && snapshot.seenPath !== path;
     const sizeFloorFor = this.#compactionSizeFloor();
     // Even though a compact scan starts at the earlier cursor, Stop attests
     // that the unread suffix existed. Losing it is a gap, not an empty read.
@@ -3659,20 +3366,19 @@ export class NativeClaudeAcquisitionController {
     const compactStartOffset = readsBoundFile ? this.#compactStartOffset ?? 0 : 0;
     const carried = this.#continuousMembership && readsBoundFile;
     const from = compactionFor === null && !carried
-      ? Math.max(armedFor?.byteOffset ?? 0, this.#cursor ?? 0)
-      : this.#cursor ?? 0;
+      ? Math.max(armedFor?.byteOffset ?? 0, snapshot.cursor ?? 0)
+      : snapshot.cursor ?? 0;
     // Loss of the same binding is relevant even when this read's rows or
     // terminal verdict have been superseded.
     const noteBoundLoss = (loss: NativeClaudeAcquisitionGapReason): void => {
-      if (this.#disposed || !readsBoundFile || boundIdentity !== this.#identity) return;
+      if (this.#disposed || !readsBoundFile || boundIdentity !== this.#transcript.snapshot().identity) return;
       if (this.#activeCompaction() !== null) {
-        this.#monitoringFailure(loss, this.#armed !== null);
+        this.#monitoringFailure(loss, this.#transcript.snapshot().armed !== null);
       } else if (this.#autoCompaction?.stage !== "gap") {
         this.#autoCompaction = { stage: "gap", unreported: loss };
       }
     };
-    this.#reading = true;
-
+    let stale = false;
     let gap: NativeClaudeAcquisitionGapReason | null = null;
     let scan: WindowScan | null = null;
     let scannedTo: number | null = null;
@@ -3709,324 +3415,318 @@ export class NativeClaudeAcquisitionController {
       if (compactionFor !== null && !window.boundaryAtWindowStart) return "skipped-window";
       return null;
     };
-    try {
-      const result = await readNativeJsonlTail({
-        path,
-        from,
-        maxBytes: this.#maxTailBytes,
-        maxLineBytes: this.#maxLineBytes,
-        expectIdentity,
-        onReadFailure: (reason) => noteEarlyLoss(mapTailFailure(reason)),
-        onWindow: (window) => {
-          const loss = windowCoverageGap(window);
-          if (loss !== null) noteEarlyLoss(loss);
-        },
-        onFileSize: (identity, size) => {
-          if (this.#disposed || boundIdentity === null || this.#identity !== boundIdentity
-            || identity.dev !== boundIdentity.dev || identity.ino !== boundIdentity.ino) return;
-          if (size < sizeFloorFor) {
-            // Regrowth before close cannot undo a shrink measured on this handle.
-            noteEarlyLoss("truncated");
-            return;
-          }
-          if (size <= this.#compactionSizeFloor()) return;
-          const current = this.#activeCompaction();
-          this.#noteCompactionSize(identity, size);
-          // The read's own size observation does not retire its rows. A
-          // different delivery that already superseded it still does.
-          if (compactionFor === current) compactionFor = this.#activeCompaction();
-        },
-      });
-      if (!result.ok) {
-        gap = mapTailFailure(result.reason);
-      } else if ((gap = windowCoverageGap(result)) === null) {
-        // Every record in the window, in order, starts exactly here: the tail
-        // reader consumed whole newline-terminated lines up to `scannedTo`, and an
-        // oversized line would have discarded this scan entirely.
-        windowRecords = result.records;
-        windowFileSize = result.fileSize;
-        windowStart = result.scannedTo - result.records.reduce(
-          (bytes, record) => bytes + Buffer.byteLength(record, "utf8") + 1,
-          0,
-        );
-        wholeFileCoverage = result.windowStart === 0
-          && !result.skippedBefore
-          && !result.droppedLeadingPartial
-          && !result.trailingPartial;
-        const tail = this.#localCommandTail;
-        localCommandAtStart = tail !== null && tail.offset === windowStart
-          && tail.identity.dev === result.identity.dev && tail.identity.ino === result.identity.ino
-          ? tail.run
-          : null;
-        scan = this.#scanRecords(
-          result.records,
-          armedFor?.byteOffset ?? null,
-          compactionFor,
-          compactStartOffset,
-          promptConflicts,
-          sessionId,
-          openQuestions,
-          windowStart,
-          localCommandAtStart,
-        );
-        if (scan.malformed > 0) gap = "malformed";
-        else {
-          scannedTo = result.scannedTo;
-          readIdentity = result.identity;
-        }
-      }
-    } catch {
-      gap = "unreadable";
-    } finally {
-      this.#reading = false;
-    }
-
-    const stale = this.#disposed || generation !== this.#generation || this.#armed !== armedFor
-      || this.#activeCompaction() !== compactionFor;
-    if (stale) {
-      // Apply only newly classified loss, not rows or a failure already
-      // observed before descriptor cleanup.
-      if (gap !== null && gap !== earlyGap) noteBoundLoss(gap);
-    } else {
-      let observedSize = windowFileSize;
-      if (gap === null && compactionFor !== null) {
-        // Recheck the named file after the read; the opened handle alone could
-        // still refer to an inode the provider has since replaced at this path.
-        const bound = this.#compactionFile(windowFileSize);
-        if ("gap" in bound) gap = bound.gap;
-        else observedSize = bound.stats.size;
-      }
-      if (gap !== null) {
-        if (gap === "unavailable" && awaitingCreation && this.#transcriptPath === path
-          && this.#cursor === 0 && this.#identity !== null) {
-          // This ENOENT describes the absent state the read started in, not the
-          // file whose floor was established while it was in flight. Keep that
-          // floor and drain a read of the current file; a later disappearance is
-          // still judged by the follow-up read.
-          this.#readAgain = true;
-        } else {
-          this.#monitoringFailure(gap, armedFor !== null);
-        }
-      } else if (scan !== null && scannedTo !== null && readIdentity !== null) {
-        this.#noteCompactionSize(readIdentity, observedSize);
-        // A question can open or close while this window is being read, so the same
-        // records are judged once more against what is open now. Background rows need
-        // no such care: what each one says does not depend on what this run holds.
-        const questionsNow = new Set(this.#reducer.openQuestionRequestIds());
-        if (!sameIdentityNames(openQuestions, questionsNow)) {
+    const settle = (readResult: NativeClaudeTranscriptReadResult): void => {
+      try {
+        const result = readResult.result;
+        if (readResult.gap !== null) gap = readResult.gap;
+        else if (result === null) gap = "unreadable";
+        else if (!result.ok) gap = mapNativeJsonlTailFailure(result.reason);
+        else if ((gap = windowCoverageGap(result)) === null) {
+          // Every record in the window, in order, starts exactly here: the tail
+          // reader consumed whole newline-terminated lines up to `scannedTo`, and an
+          // oversized line would have discarded this scan entirely.
+          windowRecords = result.records;
+          windowFileSize = result.fileSize;
+          windowStart = result.scannedTo - result.records.reduce(
+            (bytes, record) => bytes + Buffer.byteLength(record, "utf8") + 1,
+            0,
+          );
+          wholeFileCoverage = result.windowStart === 0
+            && !result.skippedBefore
+            && !result.droppedLeadingPartial
+            && !result.trailingPartial;
+          const tail = this.#localCommandTail;
+          localCommandAtStart = tail !== null && tail.offset === windowStart
+            && tail.identity.dev === result.identity.dev && tail.identity.ino === result.identity.ino
+            ? tail.run
+            : null;
           scan = this.#scanRecords(
-            windowRecords,
+            result.records,
             armedFor?.byteOffset ?? null,
             compactionFor,
             compactStartOffset,
             promptConflicts,
             sessionId,
-            questionsNow,
+            openQuestions,
             windowStart,
             localCommandAtStart,
           );
-        }
-        // The provider's own title rows are an independent fact about THIS
-        // conversation: they move no status axis, retire no read, and contradict no
-        // count. Each kind is remembered separately so a custom title keeps
-        // outranking a generated one across windows, exactly as the provider's own
-        // fold ranks them within a file — and each is applied by the offset of the row
-        // it came from, so a whole-file hydration read that lands later than this
-        // window can never roll a rename this window already consumed back to an
-        // older row's title.
-        this.#applyTitleFacts({
-          identity: readIdentity,
-          wholeFile: wholeFileCoverage,
-          coveredFrom: windowRecords.length === 0 ? -1 : windowStart,
-          coveredThrough: scannedTo,
-          reachedEnd: windowFileSize === scannedTo,
-          custom: scan.customTitle === null
-            ? null
-            : { value: scan.customTitle, offset: scan.customTitleOffset },
-          ai: scan.aiTitle === null
-            ? null
-            : { value: scan.aiTitle, offset: scan.aiTitleOffset },
-        });
-        // A persisted `tool_result` for a request this reducer holds open is that
-        // request's own terminal evidence — the shape a declined, cancelled, or
-        // answered question leaves when no `Post*` hook ever arrived. It is
-        // applied first, because it is an independent fact about one request and
-        // neither a membership transition nor newer work makes it less true. Only
-        // the identity crossed here; no answer, error text, or result content.
-        for (const requestId of scan.questionClosures) {
-          this.#reducer.observeQuestionToolResult({ requestId, sessionId });
-        }
-        // Background work, one row at a time and in file order. A command that finishes
-        // while the row sits `Ready`, or with a question open, moves the count on its
-        // own row instead of waiting for the next list.
-        this.#noteAgentEnds(this.#census.applyRecorded(
-          scan.changes,
-          sourceTokenOf(readIdentity),
-          // The newer `Stop` list already names anything a row below its barrier started.
-          carried && armedFor?.hasCensus === true ? armedFor.byteOffset : null,
-        ));
-        // Position and closed row kind, not the batch, decide a witness. Only a
-        // root model row that STARTS AFTER the window's first root-summary
-        // candidate can contradict that witness. While a terminal pass is armed
-        // and its summary has not been read yet, a closing turn's own trailing
-        // rows (its final `assistant` row, its `user` tool-result row carrying
-        // both `message` and `toolUseResult`) publish nothing either: they flush
-        // seconds before the provider appends that summary, so an intervening
-        // read must not spend the armed pass on them. A persisted root PROMPT
-        // row, and any root model row once no witness pass is armed, still
-        // withdraws, exactly as before.
-        // What a root row can contradict depends on what is actually published.
-        // An armed completion pass is contradicted by a new root prompt row, or by
-        // a root prompt or model row that starts after this window's root-summary
-        // candidate. ANY published idle foreground — a witness-confirmed `Ready`, a
-        // corroborated fresh `SessionStart`, or the host's own launch baseline — is
-        // contradicted by a newer root prompt or model row, because the file is the
-        // only thing left that can say this idle claim stopped being true. With
-        // only a last-reported count published there is no foreground claim to
-        // contradict: the file is still read, so a membership transition can still
-        // withdraw the numbers, but a plain root row must not erase a healthy
-        // hook-derived foreground or question census. A signal row — a persisted
-        // result or a provider notification — contradicts no foreground claim at
-        // all, whichever of these is published.
-        let contradicts = scan.foregroundWork && (armedFor !== null
-          ? (scan.newRootPromptWork
-            || (scan.firstCandidateIndex >= 0 && scan.foregroundWorkAfterCandidate))
-          : this.#idlePublished());
-        const compactionContradicted = scan.contradictsCompaction
-          || (compactionFor !== null && scan.newRootPromptWork);
-        if (compactionContradicted) contradicts = true;
-        // Root model output contradicts only a summary that proves the turn
-        // ENDED. When the window's positional anchor — its FIRST root-eligible
-        // summary, already fenced on its own session and prompt — is instead a
-        // proven continuation (a blocking decision recorded in `hookErrors` with
-        // no failed-hook index) or inconclusive (a failed-hook index, a missing or
-        // malformed field, additional context alone), the root model rows that
-        // follow it are not shown to be another turn: a continuation is the same
-        // turn going on, and an inconclusive record proves nothing either way.
-        // That anchor is therefore decided through the reducer's own
-        // `confirmTurnEnd` — a continuation changes nothing, an inconclusive
-        // record withdraws the root foreground — and the newer-work withdrawal,
-        // which would also release the reducer's prompt correlation and let an
-        // older prompt's delayed `Stop` be admitted, is not taken. Only a decision
-        // on that exact anchor earns this; a summary the reducer refuses on scope
-        // or binding still lets the rows withdraw as before, and no later
-        // candidate is consulted here — a summary behind it belongs to a later
-        // Stop pass this arm never covered. A persisted root PROMPT row is never
-        // excused: it is a new turn, wherever it sits.
-        let witnessDecided = false;
-        const anchor = scan.candidates[0];
-        if (contradicts && armedFor !== null && !scan.newRootPromptWork && !compactionContradicted
-          && anchor !== undefined && anchor.verdict !== "ended") {
-          witnessDecided = true;
-          const decided = this.#applyWitness(armedFor, sessionId, [anchor]);
-          if (decided !== null && decided.index === 0 && decided.verdict !== "ended") contradicts = false;
-        }
-        if (scan.unreportedPromptWork) this.#compactionPromptSeen = true;
-        if (contradicts && this.#interruptedTurn !== null && scan.queuedPromptId !== null
-          && this.#reducer.noteInterruptSuperseded(this.#interruptedTurn.promptId, scan.queuedPromptId).outcome === "applied") {
-          // Positively the queued prompt, not unexplained work: the row keeps running.
-          contradicts = false;
-          this.#noteQueuedPromptStarted(scan.queuedPromptId);
-          this.#interruptedTurn = null;
-          this.#compactionPromptSeen = false;
-          this.#foregroundFloor = scannedTo;
-        }
-        if (contradicts) {
-          this.#withdrawForRootWork(compactionFor !== null && scan.newRootPromptWork);
-        } else {
-          if (this.#cursor === null || scannedTo > this.#cursor) this.#watchResumed = false;
-          this.#cursor = scannedTo;
-          this.#identity = readIdentity;
-          this.#localCommandTail = scan.localCommand === null
-            ? null
-            : { run: scan.localCommand, offset: scannedTo, identity: readIdentity };
-          if (this.#interruptedTurn !== null) {
-            this.#interruptedTurn = { ...this.#interruptedTurn, localCommandSeen: scan.localCommandSeen };
+          if (scan.malformed > 0) gap = "malformed";
+          else {
+            scannedTo = result.scannedTo;
+            readIdentity = result.identity;
           }
-          this.#transcriptSeenPath = path;
-          // Later scans cannot see a record start below the committed cursor.
-          if (this.#compactStartOffset !== null && (!readsBoundFile || scannedTo >= this.#compactStartOffset)) {
-            this.#compactStartOffset = null;
-            this.#continuousMembership = false;
+        }
+      } catch {
+        gap = "unreadable";
+      }
+
+      stale = this.#disposed || !ticket.isCurrent() || this.#transcript.snapshot().armed !== armedFor
+        || this.#activeCompaction() !== compactionFor;
+      if (stale) {
+        // Apply only newly classified loss, not rows or a failure already
+        // observed before descriptor cleanup.
+        if (gap !== null && gap !== earlyGap) noteBoundLoss(gap);
+      } else {
+        let observedSize = windowFileSize;
+        if (gap === null && compactionFor !== null) {
+          // Recheck the named file after the read; the opened handle alone could
+          // still refer to an inode the provider has since replaced at this path.
+          const bound = this.#transcript.compactionFile(windowFileSize);
+          if ("gap" in bound) gap = bound.gap;
+          else observedSize = bound.stats.size;
+        }
+        if (gap !== null) {
+          if (gap === "unavailable" && awaitingCreation && this.#transcript.snapshot().path === path
+            && this.#transcript.snapshot().cursor === 0 && this.#transcript.snapshot().identity !== null) {
+            // This ENOENT describes the absent state the read started in, not the
+            // file whose floor was established while it was in flight. Keep that
+            // floor and drain a read of the current file; a later disappearance is
+            // still judged by the follow-up read.
+            ticket.readAgain();
+          } else {
+            this.#monitoringFailure(gap, armedFor !== null);
           }
-          if (compactionFor !== null && scan.compaction !== null) {
-            this.#autoCompaction = { ...compactionFor, stage: scan.compaction, size: observedSize };
+        } else if (scan !== null && scannedTo !== null && readIdentity !== null) {
+          this.#noteCompactionSize(readIdentity, observedSize);
+          // A question can open or close while this window is being read, so the same
+          // records are judged once more against what is open now. Background rows need
+          // no such care: what each one says does not depend on what this run holds.
+          const questionsNow = new Set(this.#reducer.openQuestionRequestIds());
+          if (!sameIdentityNames(openQuestions, questionsNow)) {
+            scan = this.#scanRecords(
+              windowRecords,
+              armedFor?.byteOffset ?? null,
+              compactionFor,
+              compactStartOffset,
+              promptConflicts,
+              sessionId,
+              questionsNow,
+              windowStart,
+              localCommandAtStart,
+            );
           }
-          // A root-work hook accepted while the file did not exist could not state
-          // a position, so it suppressed the foreground floor rather than risk
-          // discarding a positive hook observation. That suppression is only ever
-          // meant to cover the window this read just consumed: from here the file
-          // has a real size, so the floor becomes finite and a newer root prompt this
-          // run's hook lane never saw can end a published waiting state again.
-          //
-          // Only a window that actually consumed a whole record ends it. The
-          // provider creates the file before it writes its first record, so the
-          // creation can wake a read that finds it empty, or holding only the
-          // first record's leading bytes: that read consumed nothing, the rows the
-          // suppressed hook described are all still ahead of it, and a finite
-          // floor here would present them as newer work than the hook observed.
-          if (this.#foregroundFloor === Number.POSITIVE_INFINITY && windowRecords.length > 0) {
-            this.#foregroundFloor = windowFileSize;
+          // The provider's own title rows are an independent fact about THIS
+          // conversation: they move no status axis, retire no read, and contradict no
+          // count. Each kind is remembered separately so a custom title keeps
+          // outranking a generated one across windows, exactly as the provider's own
+          // fold ranks them within a file — and each is applied by the offset of the row
+          // it came from, so a whole-file hydration read that lands later than this
+          // window can never roll a rename this window already consumed back to an
+          // older row's title.
+          this.#applyTitleFacts({
+            identity: readIdentity,
+            wholeFile: wholeFileCoverage,
+            coveredFrom: windowRecords.length === 0 ? -1 : windowStart,
+            coveredThrough: scannedTo,
+            reachedEnd: windowFileSize === scannedTo,
+            custom: scan.customTitle === null
+              ? null
+              : { value: scan.customTitle, offset: scan.customTitleOffset },
+            ai: scan.aiTitle === null
+              ? null
+              : { value: scan.aiTitle, offset: scan.aiTitleOffset },
+          });
+          // A persisted `tool_result` for a request this reducer holds open is that
+          // request's own terminal evidence — the shape a declined, cancelled, or
+          // answered question leaves when no `Post*` hook ever arrived. It is
+          // applied first, because it is an independent fact about one request and
+          // neither a membership transition nor newer work makes it less true. Only
+          // the identity crossed here; no answer, error text, or result content.
+          for (const requestId of scan.questionClosures) {
+            this.#reducer.observeQuestionToolResult({ requestId, sessionId });
           }
-          if (armedFor !== null && !witnessDecided) this.#applyWitness(armedFor, sessionId, scan.candidates);
-          // A root PROMPT row while the row is published as stopped-on-input shows a
-          // turn this run's hook lane never reported: the pause is over, so the
-          // foreground becomes unverifiable rather than staying a claim the file
-          // contradicts. It proves nothing about the request itself — the open request
-          // keeps its identity, still counts as pending input, and its own close edge
-          // still lands.
-          //
-          // A root MODEL row shows no such thing. The provider writes one row per
-          // content block and flushes them up to seconds after the question's own hook,
-          // so the `thinking`, `text`, and sibling `tool_use` rows of the very message
-          // that asked land past that hook's floor. The model is not called again until
-          // the question has its result, and the provider writes that result's row first,
-          // so a later message normally finds the request already closed above. Reading
-          // the asking message as newer work withdrew the turn behind the pause, unseen
-          // until the answer ended it (#1268). If both the `Post*` hook and the result row
-          // are lost, the request stays pending until the turn's confirmed end; a new
-          // prompt ends only the wait.
-          //
-          // The exception is root model output after a Stop pass the reducer confirmed
-          // as a blocking continuation: that turn is going on, so it ends the pause. It
-          // must not release the prompt binding — otherwise an older prompt's delayed
-          // `Stop` could be admitted, publish `Ready`, and retire this prompt's
-          // still-open request. During a read that started armed, the same positional
-          // fence as the terminal witness applies: a model row BEFORE the summary may
-          // be the closing pass's own trailing flush. A question hook retires that
-          // disposition, so it never covers a question asked after it.
-          if (scan.newRootPromptWork) this.#terminalVerdict = null;
-          if (this.#reducer.questionBlocksForeground()) {
-            if (scan.newRootPromptWork) {
-              this.#reducer.noteRootWorkBeyondClaims();
-            } else if (this.#terminalVerdict === "continues"
-              && (armedFor === null ? scan.foregroundWork : scan.foregroundWorkAfterCandidate)) {
-              this.#reducer.noteRootModelContinuation();
+          // Background work, one row at a time and in file order. A command that finishes
+          // while the row sits `Ready`, or with a question open, moves the count on its
+          // own row instead of waiting for the next list.
+          this.#noteAgentEnds(this.#census.applyRecorded(
+            scan.changes,
+            nativeTranscriptSourceToken(readIdentity),
+            // The newer `Stop` list already names anything a row below its barrier started.
+            carried && armedFor?.hasCensus === true ? armedFor.byteOffset : null,
+          ));
+          // Position and closed row kind, not the batch, decide a witness. Only a
+          // root model row that STARTS AFTER the window's first root-summary
+          // candidate can contradict that witness. While a terminal pass is armed
+          // and its summary has not been read yet, a closing turn's own trailing
+          // rows (its final `assistant` row, its `user` tool-result row carrying
+          // both `message` and `toolUseResult`) publish nothing either: they flush
+          // seconds before the provider appends that summary, so an intervening
+          // read must not spend the armed pass on them. A persisted root PROMPT
+          // row, and any root model row once no witness pass is armed, still
+          // withdraws, exactly as before.
+          // What a root row can contradict depends on what is actually published.
+          // An armed completion pass is contradicted by a new root prompt row, or by
+          // a root prompt or model row that starts after this window's root-summary
+          // candidate. ANY published idle foreground — a witness-confirmed `Ready`, a
+          // corroborated fresh `SessionStart`, or the host's own launch baseline — is
+          // contradicted by a newer root prompt or model row, because the file is the
+          // only thing left that can say this idle claim stopped being true. With
+          // only a last-reported count published there is no foreground claim to
+          // contradict: the file is still read, so a membership transition can still
+          // withdraw the numbers, but a plain root row must not erase a healthy
+          // hook-derived foreground or question census. A signal row — a persisted
+          // result or a provider notification — contradicts no foreground claim at
+          // all, whichever of these is published.
+          let contradicts = scan.foregroundWork && (armedFor !== null
+            ? (scan.newRootPromptWork
+              || (scan.firstCandidateIndex >= 0 && scan.foregroundWorkAfterCandidate))
+            : this.#idlePublished());
+          const compactionContradicted = scan.contradictsCompaction
+            || (compactionFor !== null && scan.newRootPromptWork);
+          if (compactionContradicted) contradicts = true;
+          // Root model output contradicts only a summary that proves the turn
+          // ENDED. When the window's positional anchor — its FIRST root-eligible
+          // summary, already fenced on its own session and prompt — is instead a
+          // proven continuation (a blocking decision recorded in `hookErrors` with
+          // no failed-hook index) or inconclusive (a failed-hook index, a missing or
+          // malformed field, additional context alone), the root model rows that
+          // follow it are not shown to be another turn: a continuation is the same
+          // turn going on, and an inconclusive record proves nothing either way.
+          // That anchor is therefore decided through the reducer's own
+          // `confirmTurnEnd` — a continuation changes nothing, an inconclusive
+          // record withdraws the root foreground — and the newer-work withdrawal,
+          // which would also release the reducer's prompt correlation and let an
+          // older prompt's delayed `Stop` be admitted, is not taken. Only a decision
+          // on that exact anchor earns this; a summary the reducer refuses on scope
+          // or binding still lets the rows withdraw as before, and no later
+          // candidate is consulted here — a summary behind it belongs to a later
+          // Stop pass this arm never covered. A persisted root PROMPT row is never
+          // excused: it is a new turn, wherever it sits.
+          let witnessDecided = false;
+          const anchor = scan.candidates[0];
+          if (contradicts && armedFor !== null && !scan.newRootPromptWork && !compactionContradicted
+            && anchor !== undefined && anchor.verdict !== "ended") {
+            witnessDecided = true;
+            const decided = this.#applyWitness(armedFor, sessionId, [anchor], ticket);
+            if (decided !== null && decided.index === 0 && decided.verdict !== "ended") contradicts = false;
+          }
+          if (scan.unreportedPromptWork) this.#compactionPromptSeen = true;
+          if (contradicts && this.#interruptedTurn !== null && scan.queuedPromptId !== null
+            && this.#reducer.noteInterruptSuperseded(this.#interruptedTurn.promptId, scan.queuedPromptId).outcome === "applied") {
+            // Positively the queued prompt, not unexplained work: the row keeps running.
+            contradicts = false;
+            this.#noteQueuedPromptStarted(scan.queuedPromptId);
+            this.#interruptedTurn = null;
+            this.#compactionPromptSeen = false;
+            this.#foregroundFloor = scannedTo;
+          }
+          if (contradicts) {
+            this.#withdrawForRootWork(compactionFor !== null && scan.newRootPromptWork);
+          } else {
+            ticket.commit({ cursor: scannedTo, identity: readIdentity, seenPath: path });
+            this.#localCommandTail = scan.localCommand === null
+              ? null
+              : { run: scan.localCommand, offset: scannedTo, identity: readIdentity };
+            if (this.#interruptedTurn !== null) {
+              this.#interruptedTurn = { ...this.#interruptedTurn, localCommandSeen: scan.localCommandSeen };
+            }
+            // Later scans cannot see a record start below the committed cursor.
+            if (this.#compactStartOffset !== null && (!readsBoundFile || scannedTo >= this.#compactStartOffset)) {
+              this.#compactStartOffset = null;
+              this.#continuousMembership = false;
+            }
+            if (compactionFor !== null && scan.compaction !== null) {
+              this.#autoCompaction = { ...compactionFor, stage: scan.compaction, size: observedSize };
+            }
+            // A root-work hook accepted while the file did not exist could not state
+            // a position, so it suppressed the foreground floor rather than risk
+            // discarding a positive hook observation. That suppression is only ever
+            // meant to cover the window this read just consumed: from here the file
+            // has a real size, so the floor becomes finite and a newer root prompt this
+            // run's hook lane never saw can end a published waiting state again.
+            //
+            // Only a window that actually consumed a whole record ends it. The
+            // provider creates the file before it writes its first record, so the
+            // creation can wake a read that finds it empty, or holding only the
+            // first record's leading bytes: that read consumed nothing, the rows the
+            // suppressed hook described are all still ahead of it, and a finite
+            // floor here would present them as newer work than the hook observed.
+            if (this.#foregroundFloor === Number.POSITIVE_INFINITY && windowRecords.length > 0) {
+              this.#foregroundFloor = windowFileSize;
+            }
+            if (armedFor !== null && !witnessDecided) this.#applyWitness(armedFor, sessionId, scan.candidates, ticket);
+            // A root PROMPT row while the row is published as stopped-on-input shows a
+            // turn this run's hook lane never reported: the pause is over, so the
+            // foreground becomes unverifiable rather than staying a claim the file
+            // contradicts. It proves nothing about the request itself — the open request
+            // keeps its identity, still counts as pending input, and its own close edge
+            // still lands.
+            //
+            // A root MODEL row shows no such thing. The provider writes one row per
+            // content block and flushes them up to seconds after the question's own hook,
+            // so the `thinking`, `text`, and sibling `tool_use` rows of the very message
+            // that asked land past that hook's floor. The model is not called again until
+            // the question has its result, and the provider writes that result's row first,
+            // so a later message normally finds the request already closed above. Reading
+            // the asking message as newer work withdrew the turn behind the pause, unseen
+            // until the answer ended it (#1268). If both the `Post*` hook and the result row
+            // are lost, the request stays pending until the turn's confirmed end; a new
+            // prompt ends only the wait.
+            //
+            // The exception is root model output after a Stop pass the reducer confirmed
+            // as a blocking continuation: that turn is going on, so it ends the pause. It
+            // must not release the prompt binding — otherwise an older prompt's delayed
+            // `Stop` could be admitted, publish `Ready`, and retire this prompt's
+            // still-open request. During a read that started armed, the same positional
+            // fence as the terminal witness applies: a model row BEFORE the summary may
+            // be the closing pass's own trailing flush. A question hook retires that
+            // disposition, so it never covers a question asked after it.
+            if (scan.newRootPromptWork) this.#terminalVerdict = null;
+            if (this.#reducer.questionBlocksForeground()) {
+              if (scan.newRootPromptWork) {
+                this.#reducer.noteRootWorkBeyondClaims();
+              } else if (this.#terminalVerdict === "continues"
+                && (armedFor === null ? scan.foregroundWork : scan.foregroundWorkAfterCandidate)) {
+                this.#reducer.noteRootModelContinuation();
+              }
             }
           }
         }
       }
-    }
-
-    // A read queued while this one ran belongs to whatever is current now, so it
-    // is drained whether or not this result turned out to be stale.
-    if (this.#readAgain) {
-      this.#readAgain = false;
-      void this.#readTail();
-    }
-    if (stale || this.#disposed) return;
-    // The provider writes a routed delivery into an agent's own named transcript at
-    // the same moment it records the corresponding row in the root journal, so this
-    // append is the event that reaches it. No watcher, timer, or poll is added: one
-    // bounded read per existing lane, on a read that already happened.
-    this.#readOwnedChildLanes();
-    this.#syncTitle();
-    const awaited = this.#cursor === null && this.#awaitedTranscriptPath === this.#transcriptPath;
-    this.#syncWatcher();
-    // The file this run waited for appeared after this read missed it. Its rows may
-    // all be written already, and then no later change would report them.
-    if (awaited && this.#cursor !== null) void this.#readTail();
-    this.#emit();
+    };
+    return {
+      from,
+      ...(expectIdentity === undefined ? {} : { expectIdentity }),
+      onReadFailure: (reason) => noteEarlyLoss(mapNativeJsonlTailFailure(reason)),
+      onWindow: (window) => {
+        const loss = windowCoverageGap(window);
+        if (loss !== null) noteEarlyLoss(loss);
+      },
+      onFileSize: (identity, size) => {
+        const current = this.#transcript.snapshot();
+        if (this.#disposed || boundIdentity === null || current.identity !== boundIdentity
+          || identity.dev !== boundIdentity.dev || identity.ino !== boundIdentity.ino) return;
+        if (size < sizeFloorFor) {
+          // Regrowth before close cannot undo a shrink measured on this handle.
+          noteEarlyLoss("truncated");
+          return;
+        }
+        if (size <= this.#compactionSizeFloor()) return;
+        const active = this.#activeCompaction();
+        this.#noteCompactionSize(identity, size);
+        // The read's own size observation does not retire its rows. A
+        // different delivery that already superseded it still does.
+        if (compactionFor === active) compactionFor = this.#activeCompaction();
+      },
+      settle,
+      afterSettle: () => {
+        if (stale || this.#disposed) return;
+        // The provider writes a routed delivery into an agent's own named transcript at
+        // the same moment it records the corresponding row in the root journal, so this
+        // append is the event that reaches it. No watcher, timer, or poll is added: one
+        // bounded read per existing lane, on a read that already happened.
+        this.#readOwnedChildLanes();
+        this.#syncTitle();
+        const beforeSync = this.#transcript.snapshot();
+        const awaited = beforeSync.cursor === null && beforeSync.awaitedPath === beforeSync.path;
+        this.#transcript.sync(this.#shouldRead());
+        // The file this run waited for appeared after this read missed it. Its rows may
+        // all be written already, and then no later change would report them.
+        if (awaited && this.#transcript.snapshot().cursor !== null) void this.#requestTranscriptRead();
+        this.#emit();
+      },
+    };
   }
 
   /**
@@ -4264,13 +3964,13 @@ export class NativeClaudeAcquisitionController {
    *   that pass's own root `Stop` arms the next authoritative read.
    */
   #applyWitness(
-    armedFor: ArmedRead,
+    armedFor: NativeClaudeTranscriptArmedRead,
     sessionId: string | null,
     candidates: readonly TerminalCandidate[],
+    ticket: NativeClaudeTranscriptReadTicket,
   ): WitnessVerdict {
     if (this.#terminalVerdict !== null || candidates.length === 0) return null;
-    this.#readSeq += 1;
-    const sourceToken = `nca:${this.#generation}:${this.#readSeq}`;
+    const sourceToken = ticket.nextSourceToken();
     for (const [index, candidate] of candidates.entries()) {
       const result = this.#reducer.confirmTurnEnd({
         sessionId,
@@ -4286,19 +3986,19 @@ export class NativeClaudeAcquisitionController {
         this.#compactionPromptSeen = false;
         if (this.#autoCompaction?.stage === "gap") this.#autoCompaction = null;
         else this.#retireCompactionMatch();
-        this.#armed = null;
+        ticket.completeArm(armedFor);
         return { verdict: "ended", index };
       }
       if (result.outcome === "invalid") {
         // Undecidable: this pass is decided and stays unverifiable.
         this.#retireCompactionMatch();
-        this.#armed = null;
+        ticket.completeArm(armedFor);
         return { verdict: "inconclusive", index };
       }
       if (result.reason === "turn-continues-confirmed") {
         // Proven continuation: decided, nothing published, nothing withdrawn.
         this.#terminalVerdict = "continues";
-        this.#armed = null;
+        ticket.completeArm(armedFor);
         return { verdict: "continues", index };
       }
     }
@@ -4339,7 +4039,7 @@ export class NativeClaudeAcquisitionController {
     this.#reducer.noteRootWorkBeyondClaims(supersededByPromptDuringCompaction);
     // A retained count is still a published value: keep watching the same file
     // from where this read left off, so membership change can still contradict it.
-    this.#syncWatcher();
+    this.#transcript.sync(this.#shouldRead());
     this.#emit();
   }
 
@@ -4363,6 +4063,19 @@ export class NativeClaudeAcquisitionController {
     this.#emit();
   }
 
+  /** Handle a watcher loss after the lane has fenced and closed the old handle. */
+  #handleTranscriptWatchFailure(failure: NativeClaudeTranscriptWatchFailure): void {
+    if (this.#disposed) return;
+    if (failure.kind === "file" && failure.reason === "watch-error") {
+      const resumed = this.#transcript.resumeWatcher({
+        allowed: this.#activeCompaction() === null && this.#autoCompaction?.stage !== "gap",
+        floor: this.#compactionSizeFloor(),
+      });
+      if (resumed) return;
+    }
+    this.#transcriptFailure(failure.reason);
+  }
+
   /**
    * A loss of the transcript read lane: the armed read, the scan cursor, and any
    * source-confirmed `Ready` are withdrawn, because they are claims read from
@@ -4379,7 +4092,7 @@ export class NativeClaudeAcquisitionController {
     justListed = false,
   ): void {
     const countsBefore = this.#census.counts();
-    const hadCompactionCoverage = this.#autoCompaction !== null || this.#identity !== null;
+    const hadCompactionCoverage = this.#autoCompaction !== null || this.#transcript.snapshot().identity !== null;
     // Losing the read lane does not undo a newer prompt already seen on this binding.
     const compactionPromptSeen = this.#compactionPromptSeen;
     const interruptedPromptId = this.#interruptProbe?.promptId ?? null;
@@ -4407,8 +4120,8 @@ export class NativeClaudeAcquisitionController {
 
   /** True once the currently bound path has been read from at all. */
   #transcriptSeen(): boolean {
-    const path = this.#transcriptPath;
-    return path !== null && this.#transcriptSeenPath === path;
+    const snapshot = this.#transcript.snapshot();
+    return snapshot.path !== null && snapshot.seenPath === snapshot.path;
   }
 
   /**
@@ -4502,20 +4215,6 @@ function sameExistingDirectory(left: string, right: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** One transcript file's identity, as the token that makes two positions comparable. */
-function sourceTokenOf(identity: NativeJsonlFileIdentity): string {
-  return `${identity.dev}:${identity.ino}`;
-}
-
-function mapTailFailure(reason: NativeJsonlTailFailureReason): NativeClaudeAcquisitionGapReason {
-  if (reason === "identity-changed") return "replaced";
-  if (reason === "truncated") return "truncated";
-  if (reason === "unavailable") return "unavailable";
-  if (reason === "not-a-regular-file") return "not-a-regular-file";
-  if (reason === "symlink") return "symlink";
-  return "unreadable";
 }
 
 /** True when two captured identity sets hold exactly the same opaque names. */

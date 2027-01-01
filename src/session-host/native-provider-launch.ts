@@ -50,12 +50,13 @@ export interface NativeProviderLaunchRun {
 	readonly mcpLane?: {
 		readonly revoked: boolean;
 		readonly codexContinuity?: true;
-		readonly claudeContinuity?: {
-			readonly monitoringDaemon?: true;
-			readonly forks: ReadonlyMap<string, unknown>;
-		};
 		withdrawStartupCatalog?: () => void;
 	};
+	/**
+	 * Whether a Claude background job of this run may outlive its exited client and still
+	 * read the launch files. Asked at each release attempt, never remembered.
+	 */
+	readonly backgroundJobMayOutliveClient: () => boolean;
 	readonly reviewRequested: boolean;
 	readonly readerSettlement?: OwnedConptyReaderSettlement;
 	/** True once the manager retired the run's observation path. */
@@ -716,7 +717,7 @@ export class NativeProviderLaunchOwner<Row extends NativeProviderLaunchRow, Run 
 			return;
 		}
 		if (record.claudeAttachRouting !== undefined && record.process.phase() === "exited"
-			&& (run.mcpLane?.claudeContinuity?.monitoringDaemon === true || (run.mcpLane?.claudeContinuity?.forks.size ?? 0) > 0)) {
+			&& run.backgroundJobMayOutliveClient()) {
 			// The background job can outlive this client and still read the launch files.
 			return;
 		}

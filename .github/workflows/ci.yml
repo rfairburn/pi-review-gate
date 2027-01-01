@@ -1958,6 +1958,8 @@ jobs:
           node --test
           --test-name-pattern="^observed child close during held startup persistence settles without a missed close or prompt$"
           dist-test/tests/codex-terminal-cancellation.test.js
+      - name: Claude conversation continuity and successor selection (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/ownership-continuity.test.js
       # #833: the daemon-attach resolver admits only POSIX normalized-absolute
       # configuration paths, so the fixture now also spells its real scratch
       # configuration directory drive-less and slash-separated on Windows —

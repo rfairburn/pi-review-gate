@@ -9,11 +9,6 @@ import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { IPty } from "@lydell/node-pty";
-import {
-	proveClaudeTranscriptWindowsIdentity,
-	readClaudeConversationContinuation,
-	type WindowsClaudeTranscriptIdentity,
-} from "./native-claude-continuation";
 import { logApplicationEvent, type ApplicationEvent } from "./application-events";
 import { observeClaudeAttachmentStatus, type ClaudeAttachmentForegroundStatus } from "./native-claude-attachment-status";
 import type { NativeClaudeAttachWindowsDaemonInbox } from "./native-claude-attach-routing-store";
@@ -267,11 +262,16 @@ import {
 } from "./native-mcp-stdio";
 import {
 	NativeClaudeToolCallOwner,
-	NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS,
-	CLAUDE_MCP_MAX_HOOK_AGE_MS,
 	type NativeClaudeToolCallDispatch,
 	type NativeClaudeToolCallLaneView,
 } from "./native-claude-tool-calls";
+import {
+	CLAUDE_MCP_HANDOFF_MS,
+	NativeClaudeContinuity,
+	type ClaudeContinuityLane,
+	type ClaudeWindowsWitnessIo,
+	type ClaudeWitnessEvent,
+} from "./native-claude-continuity";
 import { isNativeConversationId } from "./native-conversation";
 import { projectNativeProviderTitleLabel } from "./native-provider-title";
 import type {
@@ -2726,6 +2726,10 @@ interface ManagedInstance {
  */
 interface OwnedNativeStatusRun {
 	claudeStatusLinePrepared?: true;
+	/** The one daemon status monitor of this run has started. */
+	monitoringClaudeDaemon?: true;
+	/** A monitored daemon job, or a successor still undecided: the launch owner keeps its files for either. */
+	readonly backgroundJobMayOutliveClient: () => boolean;
 	/** Raw observer census; never overwritten by the daemon's row projection. */
 	claudeHookPendingInput?: boolean | null;
 	/**
@@ -2853,7 +2857,8 @@ interface OwnedNativeStatusRun {
  * before.
  */
 interface OwnedNativeMcpLane {
-	readonly claudeContinuity?: ClaudeMcpContinuity;
+	/** Set once, when a Claude continuity lane is armed. It owns which provider id speaks for the scope's owner. */
+	claudeContinuity?: NativeClaudeContinuity;
 	/** The row's canonical workspace when the lane was armed; re-proved on every call. */
 	readonly workspace: string;
 	/** Aborted once at revocation. */
@@ -2956,70 +2961,6 @@ interface OwnedNativeMcpLaneScope {
 	 * Object identity fences pending operations even on a later return to the original. */
 	claudePeerTranscript?: { readonly key: string } | null;
 	ended: boolean;
-}
-
-interface ClaudeMcpContinuity {
-	/** The actual Claude UUID can change on Agents view continuation; the owner scope does not. */
-	providerId?: string;
-	transcript?: {
-		readonly path: string;
-		readonly since: number;
-		readonly identity?: { readonly dev: bigint; readonly ino: bigint };
-		/** #911 Windows only: the pinned pre-fork witness, the transcript's proved handle identity. */
-		readonly windowsIdentity?: WindowsClaudeTranscriptIdentity;
-	};
-	readonly armedAt: number;
-	readonly forks: Map<string, ClaudeMcpFork>;
-	readonly logicalIds: Map<string, string>;
-	promoting?: ClaudeMcpFork;
-	/** A real conversation end stops admission; transport stays available for a new start. */
-	end?: { readonly reason?: string; readonly relayAt?: number; readonly promptId?: string };
-	startRelayAt?: number;
-	lastAttachInbox?: { readonly sessionId: string; readonly socketPath: string; readonly hookToken: string };
-	monitoringDaemon?: true;
-	/**
-	 * #911 Windows only, fixed when the lane is armed: the bookkeeping of the optional
-	 * pinned pre-fork transcript witness — its captures, the identity and fork epochs a
-	 * continuation read must span, and the successors refused while nothing was bound.
-	 * The witness, its captures, and pending forks are invalidated by every identity or
-	 * transcript change the lane sees. POSIX continuity never sets it and keeps its
-	 * behavior unchanged.
-	 */
-	readonly windows?: ClaudeMcpWindowsWitness;
-}
-
-/** #911: the Windows-only pre-fork witness bookkeeping of one continuity lane. */
-interface ClaudeMcpWindowsWitness {
-	/**
-	 * The current witness capture: its bounded attempt budget, whether one proof is
-	 * running, and the fork epoch of a positively admitted dispatch that asked for
-	 * another attempt meanwhile. Replaced or cleared to invalidate it.
-	 */
-	capture?: { attempts: number; running: boolean; againEpoch?: number };
-	/** Bumped on every observed live identity loss; a fork proof must span none. */
-	identityEpoch: number;
-	/**
-	 * Bumped by every fork candidate the lane sees: a capture (or a queued retry)
-	 * begun before a fork arrived is never a pre-fork proof.
-	 */
-	forkEpoch: number;
-	/** The dispatch-local root observer verdict of the hook being dispatched now. */
-	dispatch?: { readonly sessionId: unknown; acceptedConversationId?: string };
-	/**
-	 * Successor UUIDs refused as forks before this lane had a bound predecessor and
-	 * its transcript (or after that witness was genuinely invalidated). Never evicted:
-	 * a replay of one after a fresh pin is still refused, and once it holds its bound
-	 * every later fork is refused.
-	 */
-	readonly unpinnedSeen: Set<string>;
-}
-
-interface ClaudeMcpFork {
-	readonly event: NativeHookEvent;
-	readonly held: NativeHookEvent[];
-	checked?: Promise<void>;
-	announcement?: ClaudeInboxAnnouncementCandidate;
-	windowsAnnouncement?: WindowsClaudeDaemonInboxAnnouncementCandidate;
 }
 
 /** Transition metadata for a post-clear successor scope (#682, #839). */
@@ -3219,20 +3160,6 @@ interface OwnedCodexNameScopeWitness {
 }
 
 /**
- * #682 Windows callback rule: an authenticated hook `cwd` names the row's canonical
- * workspace only when it is an absolute path that RESOLVES to it — the same rule
- * launch admission applies to the child's cwd. No case fold, no relative path; an
- * unresolvable path is refused.
- */
-function nativeCwdResolvesToWorkspace(cwd: unknown, workspace: string): boolean {
-	try {
-		return typeof cwd === "string" && isAbsolute(cwd) && realpathSync(cwd) === workspace;
-	} catch {
-		return false;
-	}
-}
-
-/**
  * #682: the minimum Claude CLI version admitted for `/clear` MCP recovery. The
  * sequence was proved end to end on Claude Code 2.1.330 (same MCP stdio
  * connection across `/clear`; authenticated root `SessionEnd(reason=clear, old
@@ -3270,13 +3197,6 @@ export const NATIVE_MCP_CLEAR_MAX_CONVERSATIONS = 64;
  * window and the revisit's own acceptance. Every key spent before stays spent.
  */
 export const NATIVE_MCP_REVISIT_QUARANTINE_MS = NATIVE_HOOK_TIMEOUT_SECONDS * 1000 + 10_000;
-
-const CLAUDE_MCP_HANDOFF_MS = 5_000;
-const CLAUDE_MCP_MAX_PENDING_FORKS = 4;
-/** #911: the bound of the Windows set of successor UUIDs refused while nothing was bound. */
-const CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS = 64;
-/** #911: the bounded number of Windows witness proof attempts per capture. */
-const CLAUDE_MCP_WINDOWS_CAPTURE_ATTEMPTS = 4;
 
 /** The lane's clock: the machine-wide monotonic clock its relays stamp with. */
 function nativeMcpClearNow(): number {
@@ -3563,15 +3483,10 @@ let claudeContinuityPlatformForTests: NodeJS.Platform | undefined;
  * #911 test seam: the Windows pre-fork witness prover and continuation reader
  * (default: the native Windows transcript identity proof and continuation read).
  */
-interface ClaudeWindowsWitnessIoForTests {
-	readonly prove: typeof proveClaudeTranscriptWindowsIdentity;
-	readonly read: typeof readClaudeConversationContinuation;
-}
-let claudeWindowsWitnessIoForTests: ClaudeWindowsWitnessIoForTests | undefined;
+let claudeWindowsWitnessIoForTests: ClaudeWindowsWitnessIo | undefined;
 /** #911 test seam: observes Windows pre-fork witness captures; carries no path or row data. */
-type ClaudeWitnessEventForTests = "capture-started" | "pinned";
-let claudeWitnessListenerForTests: ((event: ClaudeWitnessEventForTests) => void) | undefined;
-function noteClaudeWitnessForTests(event: ClaudeWitnessEventForTests): void {
+let claudeWitnessListenerForTests: ((event: ClaudeWitnessEvent) => void) | undefined;
+function noteClaudeWitnessForTests(event: ClaudeWitnessEvent): void {
 	try {
 		claudeWitnessListenerForTests?.(event);
 	} catch {
@@ -3596,10 +3511,10 @@ export const __test = Object.freeze({
 	setClaudeContinuityPlatformForTests(platform: NodeJS.Platform | undefined): void {
 		claudeContinuityPlatformForTests = platform;
 	},
-	setClaudeWindowsWitnessIoForTests(io: ClaudeWindowsWitnessIoForTests | undefined): void {
+	setClaudeWindowsWitnessIoForTests(io: ClaudeWindowsWitnessIo | undefined): void {
 		claudeWindowsWitnessIoForTests = io === undefined ? undefined : Object.freeze({ ...io });
 	},
-	setClaudeWitnessListenerForTests(listener: ((event: ClaudeWitnessEventForTests) => void) | undefined): void {
+	setClaudeWitnessListenerForTests(listener: ((event: ClaudeWitnessEvent) => void) | undefined): void {
 		claudeWitnessListenerForTests = listener;
 	},
 	setShutdownPlatform(platform: NodeJS.Platform | undefined): void {
@@ -5893,6 +5808,8 @@ export class InstanceManager {
 			artifactsReleased: false,
 			abandoned: false,
 			reviewRequested: false,
+			backgroundJobMayOutliveClient: () => run.monitoringClaudeDaemon === true
+				|| run.mcpLane?.claudeContinuity?.undecided === true,
 		};
 		// Published before the source exists so every routing guard below has one
 		// authority for "this run is still this row's current one".
@@ -6106,10 +6023,9 @@ export class InstanceManager {
 		// scope on the same transport (see #beforeNativeMcpClaudeHook).
 		const lane = run.mcpLane;
 		const continuity = lane?.claudeContinuity;
-		if (continuity !== undefined && continuity.providerId === undefined && record.claudeAttachRouting !== undefined
-			&& event.session_id !== record.claudeAttachRouting.conversationId) return;
-		if (lane !== undefined && continuity !== undefined
-			&& !this.#screenClaudeMcpHook(record, run, lane, continuity, event)) {
+		const screened = continuity?.screen(event);
+		if (screened === "drop") return;
+		if (screened === "refuse") {
 			try {
 				observer.noteRefusedHook?.(event);
 			} catch {
@@ -6175,19 +6091,9 @@ export class InstanceManager {
 		const transcriptUnprovedOrChanged = rootStart !== undefined && previousTranscript !== undefined
 			&& (typeof peerPath !== "string" || peerPath.length === 0
 				|| previousTranscript?.key !== this.#claudePeerTranscriptKey(rootStart.sessionId, peerPath));
-		const reconfirmRootStartIdentity = rootStart !== undefined && continuity !== undefined
-			&& rootStart.sessionId === continuity.providerId
-			&& (continuity.end !== undefined || event.source === "resume" || event.source === "clear" || transcriptUnprovedOrChanged);
-		// #911 Windows: this dispatch's own root observer verdict. Only an identity the
-		// observer positively emitted, and this manager accepted, for this root hook's
-		// session during this exact dispatch (or its positive root tool verdict) may
-		// establish or re-capture the pre-fork witness; a silent or stale hook never can.
-		const windows = continuity?.windows;
-		const outerWindowsDispatch = windows?.dispatch;
-		const windowsDispatch: ClaudeMcpWindowsWitness["dispatch"] = windows !== undefined && event.agent_id === undefined
-			? { sessionId: event.session_id }
-			: undefined;
-		if (windows !== undefined) windows.dispatch = windowsDispatch;
+		const reconfirmRootStartIdentity = rootStart !== undefined
+			&& continuity?.needsReconfirm(rootStart.sessionId, event.source, transcriptUnprovedOrChanged) === true;
+		const continuityDispatch = continuity?.beginDispatch(event);
 		try {
 			observer.acceptHook(event, reconfirmRootStartIdentity);
 		} catch {
@@ -6196,9 +6102,7 @@ export class InstanceManager {
 			this.#retireNativeStatusObserver(record, run);
 			return;
 		} finally {
-			if (windows !== undefined && windows.dispatch === windowsDispatch) {
-				windows.dispatch = outerWindowsDispatch;
-			}
+			continuity?.endDispatch(continuityDispatch);
 			if (inbox !== undefined && dispatch !== undefined && inbox.dispatch === dispatch) {
 				inbox.dispatch = undefined;
 			}
@@ -6215,67 +6119,8 @@ export class InstanceManager {
 		if (lane !== undefined && event.backend === "claude") {
 			this.#noteNativeMcpClearCorrelationEvent(record, run, lane, event, toolDispatch);
 		}
-		const rootAdmitted = windowsDispatch !== undefined && typeof event.session_id === "string"
-			&& (windowsDispatch.acceptedConversationId === event.session_id
-				|| (toolDispatch?.accepted === true && toolDispatch.sessionId === event.session_id));
-		if (lane !== undefined && continuity !== undefined && event.hook_event_name === "SessionStart" && event.agent_id === undefined
-			&& event.session_id === continuity.providerId && record.nativeConversationLive === true
-			&& nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)) {
-			const stamp = event.relayStartedAtMs;
-			if (stamp !== undefined && Number.isSafeInteger(stamp) && stamp >= 0 && stamp <= nativeMcpClearNow()) {
-					if (event.source !== "compact") continuity.startRelayAt = Math.max(continuity.startRelayAt ?? 0, stamp);
-			}
-			if (windows !== undefined) {
-				if (typeof event.transcript_path === "string" && rootAdmitted) {
-					const path = event.transcript_path;
-					if (continuity.transcript === undefined || event.source === "resume") {
-						const previous = continuity.transcript;
-						const since = event.source === "startup" ? continuity.armedAt : Date.now();
-						windows.capture = undefined;
-						// #911 Windows: a resume of the same live conversation on the same transcript
-						// path is the same file in the same logical scope, so its pinned pre-fork witness
-						// carries over: a fork arriving before any recapture is still refused a
-						// replacement file the original proof would reject. The fresh object still
-						// fences every read that began against the old binding, and the fresh floor
-						// refuses the earlier activation's record. A changed or omitted path was
-						// already invalidated by the screen, so nothing stale is ever carried across a
-						// rebind, and an unpinned lane stays unpinned for the capture to fill in.
-						continuity.transcript = previous?.path === path && previous.windowsIdentity !== undefined
-							? { path, since, windowsIdentity: previous.windowsIdentity }
-							: { path, since };
-					}
-					const bound = continuity.transcript;
-					if (bound.path === path && bound.windowsIdentity === undefined) {
-						void this.#captureClaudeMcpWindowsWitness(record, run, lane, continuity, windows, bound);
-					}
-				}
-			} else if (typeof event.transcript_path === "string") {
-				const path = event.transcript_path;
-				const previous = continuity.transcript;
-				if (previous === undefined || event.source === "resume") {
-					continuity.transcript = { path, since: event.source === "startup" ? continuity.armedAt : Date.now() };
-				}
-				const bound = continuity.transcript;
-				if (bound?.path === path && bound.identity === undefined) {
-					void this.#pinClaudeMcpTranscript(continuity, bound);
-				}
-			}
-			this.#publishNativeClaudeRoute(record, run);
-		}
-		if (lane !== undefined && continuity !== undefined && windows !== undefined && rootAdmitted
-			&& event.hook_event_name !== "SessionStart" && event.hook_event_name !== "SessionEnd"
-			&& event.session_id === continuity.providerId
-			&& (event.cwd === undefined || nativeCwdResolvesToWorkspace(event.cwd, lane.workspace))) {
-			// #911 Windows: an ordinary root hook re-captures an unpinned witness only on
-			// this dispatch's own positive root observer verdict, for the bound transcript
-			// (never adopting another path); a stale `Stop` or any other hook the observer
-			// did not positively admit re-arms nothing. The capture re-proves the exact
-			// run, scope, live predecessor, and transcript itself.
-			const bound = continuity.transcript;
-			if (bound !== undefined && (event.transcript_path === undefined || event.transcript_path === bound.path)) {
-				void this.#captureClaudeMcpWindowsWitness(record, run, lane, continuity, windows, bound);
-			}
-		}
+		continuity?.observed(event, continuityDispatch,
+			toolDispatch?.accepted === true && toolDispatch.sessionId === event.session_id);
 		// Only a root SessionStart whose identity the CURRENT observer positively
 		// emitted, and this manager accepted, DURING this exact dispatch may replace
 		// the binding and back the announcement the broker hands over next. A silent
@@ -6423,7 +6268,7 @@ export class InstanceManager {
 			const continuity = run.mcpLane?.claudeContinuity;
 			if (continuity === undefined) {
 				this.#dropClaudeInboxBinding(run.claudeInbox, "conversation-lost");
-			} else if (continuity.end === undefined) {
+			} else if (!continuity.ended) {
 				// The restart identity survives an observation gap, even though new
 				// tool admission waits for fresh authenticated evidence.
 				return true;
@@ -6475,10 +6320,7 @@ export class InstanceManager {
 		}
 		// #911 Windows: the same accepted identity is the current root dispatch's
 		// positive verdict for its pre-fork witness, and only inside that dispatch.
-		const windowsDispatch = run.mcpLane?.claudeContinuity?.windows?.dispatch;
-		if (windowsDispatch !== undefined && windowsDispatch.sessionId === conversationId) {
-			windowsDispatch.acceptedConversationId = conversationId;
-		}
+		run.mcpLane?.claudeContinuity?.dispatchAccepted(conversationId);
 		if (record.nativeConversationId === conversationId) {
 			this.#logIdentity(record, conversationId, held, firstProof && conversationId === expected);
 			if (firstProof && record.claudeAttachRouting?.attached !== true) this.#safeChanged(record.id);
@@ -6923,7 +6765,7 @@ export class InstanceManager {
 		}
 		const scope = lane?.scope;
 		if (record === undefined || run === undefined || lane === undefined || scope?.conversationId !== conversationId) return undefined;
-		const live = (): boolean => state.forks.size === 0 && state.end === undefined
+		const live = (): boolean => !state.undecided && !state.ended
 			&& this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope);
 		if (!live()) return undefined;
 		const sender = this.nativeClaudeInboxSender(instanceId);
@@ -6950,7 +6792,7 @@ export class InstanceManager {
 		const deadline = performance.now() + CLAUDE_MCP_HANDOFF_MS;
 		const inbox = run.claudeInbox;
 		while (!signal.aborted && performance.now() < deadline && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope)
-			&& (state.forks.size > 0 || state.end !== undefined
+			&& (state.undecided || state.ended
 				|| (inbox.binding !== undefined && inbox.binding.sender === undefined))) {
 			if (this.nativeManagedClaudeInboxSender(instanceId, conversationId) !== undefined) return;
 			await delay(25, undefined, { signal, ref: false }).catch(() => undefined);
@@ -7777,11 +7619,6 @@ export class InstanceManager {
 		}
 		const continuity = backend === "claude" && owner.claudeContinuity === true;
 		const lane: OwnedNativeMcpLane = {
-			...(continuity ? {
-				claudeContinuity: { armedAt: Date.now(), forks: new Map(), logicalIds: new Map(),
-					...((claudeContinuityPlatformForTests ?? process.platform) === "win32"
-						? { windows: { identityEpoch: 0, forkEpoch: 0, unpinnedSeen: new Set<string>() } } : {}) },
-			} : {}),
 			workspace,
 			controller: new AbortController(),
 			revoked: false,
@@ -7794,6 +7631,13 @@ export class InstanceManager {
 			requiresOwnedBackend: backend === "codex",
 			...(backend === "codex" && owner.codexContinuity === true ? { codexContinuity: true as const } : {}),
 		};
+		if (continuity) {
+			lane.claudeContinuity = new NativeClaudeContinuity({
+				workspace, lane: this.#claudeContinuityLane(record, run, lane),
+				platform: claudeContinuityPlatformForTests ?? process.platform, now: nativeMcpClearNow,
+				witnessIo: () => claudeWindowsWitnessIoForTests, onWitness: noteClaudeWitnessForTests,
+			});
+		}
 		const delegate = owner.delegate;
 		const endpoint: NativeMcpToolEndpoint = {
 			listTools: (request) => {
@@ -7876,398 +7720,48 @@ export class InstanceManager {
 		}
 	}
 
-	/** Claude's Agents view can start an unrelated helper and a real continuation
-	 * side by side. Only the current UUID, an ordinary replacement, or the exact
-	 * provider-recorded continuation may affect this owned run. */
-	#screenClaudeMcpHook(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		lane: OwnedNativeMcpLane,
-		state: ClaudeMcpContinuity,
-		event: NativeHookEvent,
-	): boolean {
-		if (lane.revoked || event.backend !== "claude" || event.agent_id !== undefined) return true;
-		const sessionId = event.session_id;
-		if (event.hook_event_name === "SessionStart") {
-			if (!isNativeConversationId(sessionId) || !nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)) return false;
-			const windows = state.windows;
-			if (state.promoting?.event === event) return true;
-			const branched = event.source === "fork" && this.#isClaudeBranchStart(state, event);
-			if (windows !== undefined && event.source === "fork") {
-				// #911 Windows: every fork candidate is screened before the unbound and
-				// same-UUID shortcuts, and fences any capture begun before it. A fork never
-				// opens a first scope without a proved predecessor, never names the current
-				// UUID, and needs the exact live predecessor with that predecessor's own bound
-				// root transcript. A pinned pre-fork witness is used whenever the lane has one;
-				// a startup whose proof never answered (the fresh transcript file was not ready
-				// yet, and no later admitted hook re-captured it) is not refused on that account
-				// alone: the same exact bounded native read of that one bound path then answers
-				// with no expected file identity, and only its verdict moves any authority.
-				// A successor refused while nothing was bound (or after the witness was
-				// genuinely invalidated) is remembered for the lane's lifetime, so a replay
-				// after a fresh pin is still refused; once the non-evicting set holds its
-				// bound, every later fork is refused.
-				// The vetoes compare lowercase UUID keys (the validator and the native reader
-				// accept either hex case); the live-predecessor check and the proof keep the
-				// exact provider strings.
-				windows.forkEpoch += 1;
-				const successorKey = sessionId.toLowerCase();
-				// A `/branch` (#790) reads no continuation and takes over no owner, so of
-				// these fences only the replay vetoes concern it.
-				if (branched) {
-					return successorKey !== state.providerId?.toLowerCase() && !windows.unpinnedSeen.has(successorKey)
-						&& windows.unpinnedSeen.size < CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS;
+	/**
+	 * What this lane's continuity owner may ask and do. Each answer is read from the
+	 * row, run, and lane at call time; the owner alone decides who speaks for the scope.
+	 */
+	#claudeContinuityLane(record: ManagedInstance, run: OwnedNativeStatusRun, lane: OwnedNativeMcpLane): ClaudeContinuityLane {
+		return {
+			revoked: () => lane.revoked,
+			current: () => this.#nativeMcpLaneRunFencesHold(record, run, lane),
+			runOwned: () => !run.retired && record.nativeStatusRun === run,
+			identity: () => ({ conversationId: record.nativeConversationId, live: record.nativeConversationLive === true }),
+			route: () => record.claudeAttachRouting,
+			scope: () => lane.scope,
+			retireCalls: () => {
+				if (lane.scope !== undefined) {
+					lane.toolCalls.retireSuccessor(lane.scope, this.#nativeClaudeToolCallLaneView(lane, "claude"));
 				}
-				// #911/#912 Windows: Agents-view successor continuity is a privilege of the
-				// protected managed route alone. A row without it keeps its ordinary launch
-				// and its current conversation's tools (and /clear or /resume still give a
-				// fresh owner below), but a fork never starts a continuation proof, so the
-				// predecessor's logical owner can never transfer.
-				if (record.claudeAttachRouting?.windowsManaged !== true) return false;
-				if (successorKey === state.providerId?.toLowerCase()) return false;
-				if (windows.unpinnedSeen.has(successorKey)
-					|| windows.unpinnedSeen.size >= CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS) return false;
-				if (state.providerId === undefined || state.transcript === undefined) {
-					windows.unpinnedSeen.add(successorKey);
-					return false;
+			},
+			endScope: (clearedProviderId) => {
+				if (clearedProviderId !== undefined && !lane.scope?.ended) {
+					this.#claudePeerClears.set(clearedProviderId, randomUUID());
 				}
-				// #911 Windows: an accepted ordinary `SessionEnd` keeps this UUID and its
-				// logical owner for a later recovery, but `state.end` already makes that owner
-				// unavailable for MCP calls, so it can never start a new follow. Only an
-				// admitted root that clears the end makes a follow eligible again.
-				if (state.end !== undefined || record.nativeConversationLive !== true
-					|| record.nativeConversationId !== state.providerId) return false;
-			}
-			if (state.providerId === undefined) return true;
-			if (windows !== undefined && sessionId.toLowerCase() === state.providerId.toLowerCase()) {
-				if (event.source !== "startup"
-					&& state.transcript !== undefined && state.transcript.path !== event.transcript_path) {
-					// #911 Windows: a validated same-UUID non-startup root, in either hex case,
-					// naming another transcript, or none, ends the old pre-fork witness here,
-					// before the exact-UUID and end-state returns, so even a root this screen or
-					// the observer then drops leaves no obsolete witness usable. Only a
-					// positively admitted dispatch may establish a new witness.
-					this.#invalidateClaudeMcpWindowsWitness(state, windows);
-				}
-				// #911 Windows: the case fold is deny-only. A case-only spelling of the
-				// current UUID is never the current conversation and never a different one:
-				// it reaches neither the observer nor the replacement branch below.
-				if (sessionId !== state.providerId) return false;
-			}
-			if (sessionId === state.providerId) {
-				return state.end === undefined || event.source === "resume" || event.source === "startup"
-					|| (state.end.reason === "clear" && event.source === "clear"
-						&& (state.end.relayAt === undefined || event.relayStartedAtMs === undefined || event.relayStartedAtMs >= state.end.relayAt));
-			}
-			if (event.source === "fork" && !branched) {
-				const transcript = state.transcript;
-				const scope = lane.scope;
-				const stamp = event.relayStartedAtMs;
-				if (stamp !== undefined && (stamp < Math.max(state.startRelayAt ?? 0,
-					nativeMcpClearNow() - CLAUDE_MCP_MAX_HOOK_AGE_MS) || stamp > nativeMcpClearNow())) return false;
-				if (transcript !== undefined && scope !== undefined && !scope.ended
-					&& state.forks.size < CLAUDE_MCP_MAX_PENDING_FORKS && !state.forks.has(sessionId)) {
-				const fork: ClaudeMcpFork = { event: Object.freeze({ ...event }), held: [] };
-					state.forks.set(sessionId, fork);
-				fork.checked = this.#followClaudeMcpContinuation(record, run, lane, scope, state, state.providerId, sessionId, transcript, fork);
-				}
-				return false;
-			}
-			// /clear, /resume and /branch create a new logical owner; they never inherit the
-			// predecessor's work. A resume/clear whose end hook was lost still recovers.
-			return branched || event.source === "resume" || event.source === "clear";
-		}
-		if (state.providerId === undefined) return true;
-		if (sessionId !== state.providerId) {
-			const fork = typeof sessionId === "string" ? state.forks.get(sessionId) : undefined;
-			if (fork !== undefined && fork.held.length < 2 * NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS) {
-				// Claude waits for the hook ACK, not for its transcript append. Keep
-				// this small set until the exact candidate is accepted or discarded.
-				fork.held.push(Object.freeze({ ...event }));
-			}
-			return false;
-		}
-		if (event.hook_event_name === "SessionEnd") {
-			const stamp = event.relayStartedAtMs;
-			if (stamp !== undefined && state.startRelayAt !== undefined && stamp < state.startRelayAt) return false;
-			if (event.reason === "clear" && !lane.scope?.ended) this.#claudePeerClears.set(sessionId, randomUUID());
-			state.end = { reason: event.reason, relayAt: stamp, promptId: event.prompt_id };
-			if (state.windows !== undefined) {
-				// #911 Windows: an end that keeps this owner for a later recovery still ends
-				// every pending continuation follow and its witness capture now, so a verdict
-				// answering after the end (or after the recovery) can transfer nothing. The
-				// bound transcript path and any pinned witness stay for that recovery.
-				state.windows.capture = undefined;
-				state.forks.clear();
-			}
-			this.#retireClaudeMcpKeys(lane);
-			if (event.reason === "clear" || event.reason === "resume" || event.reason === "logout"
-				|| event.reason === "prompt_input_exit") {
 				this.#endNativeMcpLaneScope(lane, lane.scope);
-			}
-			return true;
-		}
-		// An ambiguous end can race a provider restart. Keep the owner, but do not
-		// let a delayed turn or tool hook reopen it in place of a fresh root start.
-		return state.end === undefined;
-	}
-
-	/**
-	 * Claude reports several things as a root `SessionStart(source=fork)`. An Agents-view
-	 * continuation moves the live conversation under a new id, with no `SessionEnd`, and
-	 * must prove that link before it takes over the owner. A background copy is not this
-	 * row's conversation at all. A `/branch` (#790) first ends the bound conversation with
-	 * `reason=resume`, exactly as `/resume` does, and then starts a separate one, which
-	 * gets the same fresh owner a `/resume` gets.
-	 *
-	 * Both `/branch` hooks carry the prompt id of that one command, which ties the start
-	 * to this end: an end whose own start never came cannot admit another fork later.
-	 * Both relay stamps must also show a recent start soon after the end. Anything
-	 * missing leaves the fork an unproved continuation, so a `/branch` whose end is lost
-	 * or arrives late stays refused until the next `/resume` or `/clear`.
-	 */
-	#isClaudeBranchStart(state: ClaudeMcpContinuity, event: NativeHookEvent): boolean {
-		const end = state.end;
-		const startedAt = event.relayStartedAtMs;
-		if (end?.reason !== "resume" || end.relayAt === undefined || startedAt === undefined
-			|| end.promptId === undefined || event.prompt_id !== end.promptId
-			// A branch is always a new conversation, never one whose owner is remembered.
-			|| event.session_id === undefined || state.logicalIds.has(event.session_id)
-			|| event.session_id.toLowerCase() === state.providerId?.toLowerCase()) return false;
-		const now = nativeMcpClearNow();
-		return startedAt >= end.relayAt && startedAt - end.relayAt <= CLAUDE_MCP_MAX_HOOK_AGE_MS
-			&& startedAt >= now - CLAUDE_MCP_MAX_HOOK_AGE_MS && startedAt <= now;
-	}
-
-	async #followClaudeMcpContinuation(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		lane: OwnedNativeMcpLane,
-		scope: OwnedNativeMcpLaneScope,
-		state: ClaudeMcpContinuity,
-		fromSessionId: string,
-		toSessionId: string,
-		transcript: NonNullable<ClaudeMcpContinuity["transcript"]>,
-		fork: ClaudeMcpFork,
-	): Promise<void> {
-		// #911 Windows: the exact live predecessor, with no identity loss in between,
-		// before the proof is read and again after it answers. A pinned witness stays
-		// current only while this exact transcript object is still the bound one, so a
-		// re-pin, a rebind, or an invalidation ends the follow.
-		const windows = state.windows;
-		const identityEpoch = windows?.identityEpoch;
-		const current = (): boolean => this.#nativeMcpLaneRunFencesHold(record, run, lane)
-			&& lane.scope === scope && !scope.ended && state.providerId === fromSessionId
-			&& state.transcript === transcript && state.forks.get(toSessionId) === fork
-			&& (windows === undefined || (windows.identityEpoch === identityEpoch
-				&& record.nativeConversationLive === true && record.nativeConversationId === fromSessionId));
-		try {
-			const deadline = performance.now() + CLAUDE_MCP_HANDOFF_MS;
-			// #911 Windows: the same handoff window on the lane's own clock, checked before
-			// each read and again after it answers; a success arriving late proves nothing.
-			const windowsDeadline = nativeMcpClearNow() + CLAUDE_MCP_HANDOFF_MS;
-			const inWindow = (): boolean => windows === undefined || nativeMcpClearNow() <= windowsDeadline;
-			let retryMs = 25;
-			while (current() && performance.now() < deadline && inWindow()) {
-				const proved = windows !== undefined
-					// #911 Windows: the same exact bounded native read of the one bound transcript,
-					// through the pinned witness when the lane has one, else with no expected file
-					// identity. Never a numeric identity, and never the successor's own transcript.
-					? await this.#readClaudeMcpWindowsWitness(transcript, fromSessionId, toSessionId,
-						deadline, scope.controller.signal)
-					: await readClaudeConversationContinuation({ transcriptPath: transcript.path, fromSessionId, toSessionId,
-						notBeforeMs: transcript.since, ...(transcript.identity === undefined ? {} : { expectIdentity: transcript.identity }) });
-				if (proved) {
-					if (!current()) return;
-					if (windows !== undefined && (performance.now() >= deadline || !inWindow())) return;
-					state.promoting = fork;
-					try {
-						this.#routeNativeHookEvent(record, run, fork.event);
-						if (state.providerId === toSessionId && fork.announcement !== undefined && run.claudeInbox !== undefined) {
-							this.#acceptClaudeInboxAnnouncement(record, run, run.claudeInbox, fork.announcement);
-						}
-						if (state.providerId === toSessionId && fork.windowsAnnouncement !== undefined && run.claudeInbox !== undefined) {
-							this.#acceptWindowsClaudeDaemonInbox(record, run, run.claudeInbox, fork.windowsAnnouncement, true);
-						}
-						if (state.providerId === toSessionId) {
-							for (const event of fork.held) this.#routeNativeHookEvent(record, run, event);
-							if (record.claudeAttachRouting !== undefined) this.#observeNativeClaudeDaemon(record, run, record.claudeAttachRouting);
-						}
-					} finally {
-						state.promoting = undefined;
-					}
-					return;
+			},
+			openScope: (conversationId) => {
+				lane.scope = { conversationId, controller: new AbortController(), ended: false, successor: {} };
+				lane.everBound = true;
+			},
+			promote: (step) => {
+				if (step.kind === "hook") this.#routeNativeHookEvent(record, run, step.event);
+				else if (step.kind === "settled") {
+					if (record.claudeAttachRouting !== undefined) this.#observeNativeClaudeDaemon(record, run, record.claudeAttachRouting);
+				} else if (run.claudeInbox !== undefined) {
+					if (step.kind === "inbox") this.#acceptClaudeInboxAnnouncement(record, run, run.claudeInbox, step.candidate);
+					else this.#acceptWindowsClaudeDaemonInbox(record, run, run.claudeInbox, step.candidate, true);
 				}
-				await delay(Math.min(retryMs, Math.max(0, deadline - performance.now())), undefined,
-					{ signal: scope.controller.signal, ref: false });
-				retryMs = Math.min(retryMs * 2, 250);
-			}
-		} catch {
-			// A cancelled or unreadable witness cannot move authority. It also cannot
-			// invalidate the original session or spend its transport registration.
-		} finally {
-			if (state.forks.get(toSessionId) === fork) state.forks.delete(toSessionId);
-		}
-	}
-
-	#bindClaudeMcpContinuity(lane: OwnedNativeMcpLane, state: ClaudeMcpContinuity, conversationId: string): void {
-		const scope = lane.scope;
-		if (scope !== undefined && !scope.ended && state.providerId === conversationId) {
-			state.end = undefined;
-			return;
-		}
-		this.#retireClaudeMcpKeys(lane);
-		const continued = scope !== undefined && !scope.ended && state.promoting?.event.session_id === conversationId;
-		if (continued) {
-			state.logicalIds.set(conversationId, scope.conversationId);
-		} else {
-			this.#endNativeMcpLaneScope(lane, scope);
-			lane.scope = { conversationId: state.logicalIds.get(conversationId) ?? conversationId,
-				controller: new AbortController(), ended: false, successor: {} };
-		}
-		state.providerId = conversationId;
-		state.transcript = undefined;
-		if (state.windows !== undefined) state.windows.capture = undefined;
-		state.forks.clear();
-		state.startRelayAt = undefined;
-		state.end = undefined;
-		lane.everBound = true;
-	}
-
-	#publishNativeClaudeRoute(record: ManagedInstance, run: OwnedNativeStatusRun,
-		announced?: ReturnType<typeof readClaudeInboxAnnouncement>, windowsInbox?: NativeClaudeAttachWindowsDaemonInbox): void {
-		const routing = record.claudeAttachRouting;
-		const state = run.mcpLane?.claudeContinuity;
-		const current = state?.providerId;
-		if (routing === undefined || state === undefined || current === undefined || run.retired
-			|| record.nativeStatusRun !== run || !record.nativeConversationLive) return;
-		if (announced?.sessionId === current) state.lastAttachInbox = announced;
-		if (state.lastAttachInbox?.sessionId !== current) state.lastAttachInbox = undefined;
-		const known = state.lastAttachInbox;
-		const inbox = known === undefined ? undefined : { socketPath: known.socketPath, hookToken: known.hookToken };
-		const owner = run.mcpLane?.scope?.conversationId;
-		const publication = windowsInbox?.sessionId === current && routing.windowsManaged === true
-			? routing.publish(current, state.transcript?.path, inbox, owner, windowsInbox)
-			: routing.publish(current, state.transcript?.path, inbox, owner);
-		void publication.then((saved) => {
-			if (saved && record.claudeAttachRouting === routing && state.providerId === current && !run.retired
-				&& this.#records.get(record.id) === record) {
-				record.claudeAttachLaunchId = routing.launchId;
+			},
+			routeSaved: (route) => {
+				if (record.claudeAttachRouting !== route || run.retired || this.#records.get(record.id) !== record) return;
+				record.claudeAttachLaunchId = record.claudeAttachRouting.launchId;
 				this.#safeChanged(record.id);
-			}
-		}, () => undefined);
-	}
-
-	async #pinClaudeMcpTranscript(state: ClaudeMcpContinuity, transcript: NonNullable<ClaudeMcpContinuity["transcript"]>): Promise<void> {
-		try {
-			const stat = await lstatAsync(transcript.path, { bigint: true });
-			if (stat.isFile() && state.transcript === transcript && state.forks.size === 0) {
-				state.transcript = { ...transcript, identity: { dev: stat.dev, ino: stat.ino } };
-			}
-		} catch {
-			// A fresh Claude conversation can start before its transcript exists.
-		}
-	}
-
-	/**
-	 * #911 Windows: capture the pre-fork witness (the bound transcript's proved
-	 * handle identity) under the exact run, scope, live predecessor, and transcript,
-	 * re-proved before the proof starts and when it answers. At most
-	 * {@linkcode CLAUDE_MCP_WINDOWS_CAPTURE_ATTEMPTS} proofs run per capture, one at a
-	 * time: a positively admitted dispatch arriving while one runs coalesces into one
-	 * further attempt, which never runs if a fork arrived after it was asked for. A
-	 * completion pins only while it is still the current capture and no fork arrived
-	 * since it began; an identity loss, a witness change, or a rebind meanwhile leaves
-	 * it without effect, even after the identity recovers.
-	 */
-	async #captureClaudeMcpWindowsWitness(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		lane: OwnedNativeMcpLane,
-		state: ClaudeMcpContinuity,
-		windows: ClaudeMcpWindowsWitness,
-		transcript: NonNullable<ClaudeMcpContinuity["transcript"]>,
-	): Promise<void> {
-		const providerId = state.providerId;
-		const scope = lane.scope;
-		if (providerId === undefined || scope === undefined || transcript.windowsIdentity !== undefined) return;
-		const current = (): boolean => this.#nativeMcpLaneRunFencesHold(record, run, lane)
-			&& lane.scope === scope && !scope.ended && state.end === undefined && state.forks.size === 0
-			&& state.transcript === transcript && state.providerId === providerId
-			&& record.nativeConversationLive === true && record.nativeConversationId === providerId;
-		if (!current()) return;
-		const capture = windows.capture ??= { attempts: 0, running: false };
-		if (capture.running) {
-			capture.againEpoch = windows.forkEpoch;
-			return;
-		}
-		if (capture.attempts >= CLAUDE_MCP_WINDOWS_CAPTURE_ATTEMPTS) return;
-		capture.attempts += 1;
-		capture.running = true;
-		capture.againEpoch = undefined;
-		const epoch = windows.forkEpoch;
-		noteClaudeWitnessForTests("capture-started");
-		try {
-			const identity = await (claudeWindowsWitnessIoForTests?.prove ?? proveClaudeTranscriptWindowsIdentity)({
-				transcriptPath: transcript.path, fromSessionId: providerId });
-			if (identity !== undefined && windows.capture === capture && windows.forkEpoch === epoch && current()) {
-				state.transcript = { ...transcript, windowsIdentity: identity };
-				windows.capture = undefined;
-				noteClaudeWitnessForTests("pinned");
-			}
-		} catch {
-			// Unpinned until a later positively admitted root dispatch captures it again.
-		} finally {
-			capture.running = false;
-			if (windows.capture === capture && capture.againEpoch === windows.forkEpoch) {
-				void this.#captureClaudeMcpWindowsWitness(record, run, lane, state, windows, transcript);
-			}
-		}
-	}
-
-	/**
-	 * #911 Windows: one continuation read of the ONE transcript this lane bound from
-	 * its own authenticated root, raced against the remaining handoff deadline (the
-	 * native helper's own timeout is longer) and the scope's cancellation. A late or
-	 * cancelled read proves nothing. The query is always built here, from the exact
-	 * transcript object the fork was screened against: while that object holds a pinned
-	 * pre-fork witness every read (and every retry) presents exactly that witness, and
-	 * a lane that never pinned reads the same exact bounded window with no expected
-	 * file identity — the read itself opens and verifies the exact file on one handle.
-	 * A pinned read is therefore never retried unpinned, and no read ever carries the
-	 * POSIX `dev`/`ino` identity a Windows handle cannot map onto.
-	 */
-	async #readClaudeMcpWindowsWitness(
-		transcript: NonNullable<ClaudeMcpContinuity["transcript"]>,
-		fromSessionId: string,
-		toSessionId: string,
-		deadline: number,
-		signal: AbortSignal,
-	): Promise<boolean> {
-		if (signal.aborted) return false;
-		const query: Parameters<typeof readClaudeConversationContinuation>[0] = Object.freeze({
-			transcriptPath: transcript.path, fromSessionId, toSessionId, notBeforeMs: transcript.since,
-			...(transcript.windowsIdentity === undefined
-				? {} : { expectWindowsIdentity: transcript.windowsIdentity }),
-		});
-		const stop = new AbortController();
-		const onAbort = (): void => stop.abort();
-		signal.addEventListener("abort", onAbort, { once: true });
-		try {
-			const read = (claudeWindowsWitnessIoForTests?.read ?? readClaudeConversationContinuation)(query);
-			return await Promise.race([read, delay(Math.max(0, deadline - performance.now()), false,
-				{ signal: stop.signal, ref: false })]);
-		} finally {
-			signal.removeEventListener("abort", onAbort);
-			stop.abort();
-		}
-	}
-
-	/** #911 Windows: end the pre-fork witness, its capture, and every fork relying on it. */
-	#invalidateClaudeMcpWindowsWitness(state: ClaudeMcpContinuity, windows: ClaudeMcpWindowsWitness): void {
-		state.transcript = undefined;
-		windows.capture = undefined;
-		state.forks.clear();
+			},
+		};
 	}
 
 	#nativeClaudeToolCallLaneView(
@@ -8285,15 +7779,6 @@ export class InstanceManager {
 				if (lane.toolCalls.spend(id, revokeOnFull)) this.#revokeNativeMcpLane(lane);
 			},
 		};
-	}
-
-	#retireClaudeMcpKeys(lane: OwnedNativeMcpLane): void {
-		const scope = lane.scope;
-		if (scope === undefined) return;
-		lane.toolCalls.retireSuccessor(
-			scope,
-			this.#nativeClaudeToolCallLaneView(lane, "claude"),
-		);
 	}
 
 	/**
@@ -8315,7 +7800,7 @@ export class InstanceManager {
 		}
 		if (lane.claudeContinuity !== undefined) {
 			if (lane.claudeContinuity.providerId !== conversationId) record.claudeDaemonForeground = undefined;
-			this.#bindClaudeMcpContinuity(lane, lane.claudeContinuity, conversationId);
+			lane.claudeContinuity.accept(conversationId);
 			return;
 		}
 		const clear = lane.clear;
@@ -8431,17 +7916,7 @@ export class InstanceManager {
 	#noteNativeMcpConversationLoss(record: ManagedInstance, run: OwnedNativeStatusRun): void {
 		const lane = run.mcpLane;
 		if (lane?.claudeContinuity !== undefined) {
-			// No current observation is not a session death. Refuse new calls until the
-			// observer recovers; the authenticated launch and its managed owner stay alive.
-			this.#retireClaudeMcpKeys(lane);
-			const windows = lane.claudeContinuity.windows;
-			if (windows !== undefined) {
-				// #911 Windows: no pending fork or in-flight witness capture survives the
-				// loss; their late completions cannot become current after recovery.
-				windows.identityEpoch += 1;
-				windows.capture = undefined;
-				lane.claudeContinuity.forks.clear();
-			}
+			lane.claudeContinuity.identityLost();
 			return;
 		}
 		const clear = lane?.clear;
@@ -8585,7 +8060,7 @@ export class InstanceManager {
 		const scope = lane.scope;
 		const continuity = lane.claudeContinuity;
 		if (lane.clear !== undefined || scope === undefined || scope.ended
-			|| continuity?.end !== undefined || record.nativeConversationLive !== true
+			|| continuity?.ended === true || record.nativeConversationLive !== true
 			|| record.nativeConversationId !== (continuity?.providerId ?? scope.conversationId)) {
 			return undefined;
 		}
@@ -8978,15 +8453,14 @@ export class InstanceManager {
 	): Promise<T> {
 		const state = lane.claudeContinuity;
 		if (state !== undefined && isValidNativeMcpToolUseId(call?.toolUseId)) {
-			const fork = [...state.forks.values()].find((candidate) => candidate.held.some((edge) =>
-				edge.hook_event_name === "PreToolUse" && edge.tool_use_id === call.toolUseId));
-			if (fork?.checked !== undefined && signal?.aborted !== true) {
+			const decided = state.decisionFor(call.toolUseId);
+			if (decided !== undefined && signal?.aborted !== true) {
 				let cancel: (() => void) | undefined;
 				const cancelled = new Promise<void>((resolve) => {
 					cancel = resolve;
 					signal?.addEventListener("abort", cancel, { once: true });
 				});
-				try { await Promise.race([fork.checked, cancelled]); }
+				try { await Promise.race([decided, cancelled]); }
 				finally { if (cancel !== undefined) signal?.removeEventListener("abort", cancel); }
 			}
 		}
@@ -9058,7 +8532,7 @@ export class InstanceManager {
 			&& (claudePeerProviderId === undefined || (
 				scope.claudePeerTranscript === claudePeerTranscript
 				&& (lane.claudeContinuity?.providerId ?? conversationId) === claudePeerProviderId
-				&& (lane.claudeContinuity?.forks.size ?? 0) === 0
+				&& lane.claudeContinuity?.undecided !== true
 				&& this.#nativeMcpLaneCurrentScope(record, run, lane) === scope))
 			&& (codexResource === undefined || (codexConnection !== undefined
 				&& nativeCodexRootSelection(codexResource)?.connectionId === codexConnection));
@@ -9479,13 +8953,7 @@ export class InstanceManager {
 		if (lane === undefined || run.backend !== "claude") {
 			return;
 		}
-		// #911 Windows: the old transcript's pre-fork witness, its capture, and every
-		// pending continuation read on it end here. Nothing is adopted from the hook
-		// that triggered the rebind; only a positively admitted root start sets a new one.
-		const continuity = lane.claudeContinuity;
-		if (continuity?.windows !== undefined && continuity.providerId === conversationId) {
-			this.#invalidateClaudeMcpWindowsWitness(continuity, continuity.windows);
-		}
+		lane.claudeContinuity?.transcriptRebound(conversationId);
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
 		if (scope === undefined || (lane.claudeContinuity?.providerId ?? scope.conversationId) !== conversationId) {
 			return;
@@ -9592,7 +9060,7 @@ export class InstanceManager {
 		inbox: OwnedNativeClaudeInbox,
 		binding: OwnedNativeClaudeInboxBinding,
 	): boolean {
-		return (run.mcpLane?.claudeContinuity?.forks.size ?? 0) === 0
+		return run.mcpLane?.claudeContinuity?.undecided !== true
 			&& this.#claudeInboxBindingOwned(record, run, inbox, binding);
 	}
 
@@ -9607,12 +9075,10 @@ export class InstanceManager {
 		inbox: OwnedNativeClaudeInbox,
 		binding: OwnedNativeClaudeInboxBinding,
 	): boolean {
-		const lane = run.mcpLane;
-		const state = lane?.claudeContinuity;
+		const state = run.mcpLane?.claudeContinuity;
 		const live = state === undefined
 			? record.nativeConversationLive === true && record.nativeConversationId === binding.sessionId
-			: lane?.scope !== undefined && !lane.scope.ended && state.providerId === binding.sessionId
-				&& state.end === undefined;
+			: state.addresses(binding.sessionId);
 		return !binding.dropped && inbox.binding === binding
 			&& this.#claudeInboxRunCurrent(record, run, inbox)
 			&& live;
@@ -9637,11 +9103,10 @@ export class InstanceManager {
 		const pending = inbox.pendingRootStart;
 		inbox.pendingRootStart = undefined;
 		const announced = readClaudeInboxAnnouncement(candidate);
-		const fork = announced === undefined ? undefined : run.mcpLane?.claudeContinuity?.forks.get(announced.sessionId);
-		if (pending === undefined && fork !== undefined && this.#claudeInboxRunCurrent(record, run, inbox)) {
+		if (pending === undefined && announced !== undefined && this.#claudeInboxRunCurrent(record, run, inbox)
+			&& run.mcpLane?.claudeContinuity?.holdInbox(announced.sessionId, { kind: "inbox", candidate }) === true) {
 			// This is the candidate from the held root start, not a binding. Only the
 			// original transcript's exact continuation can bring it back here.
-			fork.announcement ??= candidate;
 			return;
 		}
 		if (pending === undefined || !this.#claudeInboxRunCurrent(record, run, inbox)
@@ -9654,7 +9119,7 @@ export class InstanceManager {
 		if (record.nativeConversationLive !== true || record.nativeConversationId !== announced.sessionId) {
 			return;
 		}
-		this.#publishNativeClaudeRoute(record, run, announced);
+		run.mcpLane?.claudeContinuity?.publishRoute(announced);
 		this.#dropClaudeInboxBinding(inbox, "replaced");
 		const binding: OwnedNativeClaudeInboxBinding = {
 			sessionId: announced.sessionId,
@@ -9680,8 +9145,7 @@ export class InstanceManager {
 		if (announced === undefined || version === undefined || !this.#claudeInboxRunCurrent(record, run, inbox)) return;
 		const pending = inbox.pendingRootStart;
 		if (pending?.sessionId !== announced.sessionId) {
-			const fork = run.mcpLane?.claudeContinuity?.forks.get(announced.sessionId);
-			if (fork !== undefined) fork.windowsAnnouncement ??= candidate;
+			run.mcpLane?.claudeContinuity?.holdInbox(announced.sessionId, { kind: "windows-inbox", candidate });
 			return;
 		}
 		if (pending.cwd !== inbox.workspace || pending.generation !== record.nativeStatusObserverGeneration
@@ -9706,7 +9170,7 @@ export class InstanceManager {
 			return;
 		}
 		binding.sender = Object.freeze({ conversationId: binding.sessionId, capability: created.capability, isCurrent });
-		if (persist) this.#publishNativeClaudeRoute(record, run, undefined, announced);
+		if (persist) run.mcpLane?.claudeContinuity?.publishRoute(undefined, announced);
 		this.#safeChanged(record.id);
 	}
 
@@ -11182,7 +10646,7 @@ export class InstanceManager {
 				}
 				record.claudeAttachRouting = claudeRoute;
 				if (claudeRoute.ownerConversationId !== undefined) {
-					statusRun?.mcpLane?.claudeContinuity?.logicalIds.set(claudeRoute.conversationId, claudeRoute.ownerConversationId);
+					statusRun?.mcpLane?.claudeContinuity?.rememberOwner(claudeRoute.conversationId, claudeRoute.ownerConversationId);
 				}
 			}
 			// What the provider made of the bootstrap it was handed, for the OBSERVATION
@@ -11419,21 +10883,21 @@ export class InstanceManager {
 	#observeNativeClaudeDaemon(record: ManagedInstance, run: OwnedNativeStatusRun, route: NativeClaudeHostedRoute): void {
 		const lane = run.mcpLane;
 		const state = lane?.claudeContinuity;
-		if (lane === undefined || state === undefined || state.monitoringDaemon || !run.activated || run.retired) return;
-		state.monitoringDaemon = true;
+		if (lane === undefined || state === undefined || run.monitoringClaudeDaemon || !run.activated || run.retired) return;
+		run.monitoringClaudeDaemon = true;
 		void observeClaudeAttachmentStatus({
 			signal: lane.controller.signal,
 			read: async (signal) => {
 				const id = state.providerId;
 				const scope = lane.scope;
-				if (id === undefined || state.end !== undefined || !this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
+				if (id === undefined || state.ended || !this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
 					return { state: "unavailable" };
 				}
 				let next: Awaited<ReturnType<NativeClaudeHostedRoute["refresh"]>> = undefined;
 				if (!route.attached || this.#nativeMcpLiveConnection(lane) !== undefined) {
 					try { next = await route.refresh(id, signal); } catch { /* unavailable */ }
 				}
-				if (signal.aborted || state.providerId !== id || state.end !== undefined
+				if (signal.aborted || state.providerId !== id || state.ended
 					|| lane.scope !== scope || !this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
 					return { state: "unavailable" };
 				}

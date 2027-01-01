@@ -1,0 +1,1 @@
+- Share Git-loss setup and teardown in checkpoint transition tests while keeping each scenario’s evidence and assertions explicit.

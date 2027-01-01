@@ -4912,6 +4912,7 @@ describe("session-host bootstrap preload", () => {
         { relative: "src/session-host/network/protocol.js", source: join(__dirname, "..", "src/session-host/network/protocol.js") },
         { relative: "src/session-host/application-events.js", source: join(__dirname, "..", "src/session-host/application-events.js") },
         { relative: "src/session-host/reporter.js", source: join(__dirname, "..", "src/session-host/reporter.js") },
+        { relative: "src/session-host/reporter-activity.js", source: join(__dirname, "..", "src/session-host/reporter-activity.js") },
         { relative: "src/session-host/reporter-calls.js", source: join(__dirname, "..", "src/session-host/reporter-calls.js") },
         { relative: "src/session-host/reporter-spawn-calls.js", source: join(__dirname, "..", "src/session-host/reporter-spawn-calls.js") },
         { relative: "src/session-host/reporter-hosts-calls.js", source: join(__dirname, "..", "src/session-host/reporter-hosts-calls.js") },

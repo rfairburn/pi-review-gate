@@ -1222,16 +1222,27 @@ function readCoordinationRecord(entryPath: string): CoordinationRecord | undefin
  * candidate. Publication is a separate atomic step, so a paused publisher can
  * never expose a half-written canonical entry.
  */
-function prepareCoordinationCandidate(stateDir: string): { candidate: string; publish(entryPath: string): "published" | "lost" | "failed" } | undefined {
+function prepareCoordinationCandidate(stateDir: string): {
+  candidate: string;
+  createdIdentity: string;
+  publish(entryPath: string): "published" | "lost" | "failed";
+} | undefined {
   const candidate = join(stateDir, `${HOST_COORDINATION_FILENAME}.${process.pid}.${randomUUID().slice(0, 8)}`);
   let fd: number | undefined;
+  let ownsCandidate = false;
+  let createdIdentity = "";
   try {
     fd = openSync(candidate, "wx", 0o600);
+    ownsCandidate = true;
     try {
       writeFileSync(fd, `${process.pid}\n${ownOwnerIdentity()}\n`, "utf8");
       fsyncSync(fd);
+      // Capture the exact hard-link identity before closing the candidate.
+      const stat = fstatSync(fd, { bigint: true });
+      createdIdentity = `${stat.dev}:${stat.ino}`;
     } finally {
       closeSync(fd);
+      fd = undefined;
     }
   } catch {
     try {
@@ -1239,10 +1250,18 @@ function prepareCoordinationCandidate(stateDir: string): { candidate: string; pu
     } catch {
       // Preserve the failure.
     }
+    if (ownsCandidate) {
+      try {
+        unlinkSync(candidate);
+      } catch {
+        // Best effort only; preserve the preparation failure.
+      }
+    }
     return undefined;
   }
   return {
     candidate,
+    createdIdentity,
     /**
      * Atomic no-overwrite publish: `link` fails with EEXIST when another holder
      * already published, so an existing entry is never overwritten and this
@@ -1336,15 +1355,9 @@ function acquireHostCoordination(stateDir: string): CoordinationAcquisition {
     }
     const candidate = prepareCoordinationCandidate(stateDir);
     if (!candidate) return { status: "unavailable" };
+    const createdIdentity = candidate.createdIdentity;
     const outcome = candidate.publish(entryPath);
     if (outcome === "published") {
-      let created: BigIntStats;
-      try {
-        created = lstatSync(entryPath, { bigint: true });
-      } catch {
-        return { status: "unavailable" };
-      }
-      const createdIdentity = `${created.dev}:${created.ino}`;
       return {
         status: "held",
         release(): void {

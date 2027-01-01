@@ -1,0 +1,1 @@
+- Separate native CLI argument planning and restore validation from process launch. Provider options and refusal rules are unchanged.

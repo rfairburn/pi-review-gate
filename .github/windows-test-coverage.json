@@ -4383,6 +4383,13 @@
       "via": "tests/helpers/shared-windows-acl-helper.ts",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
+    "tests/domain-host.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Outer terminal lifetime.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/ownership-main.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Session host roster reconciliation and persistence.",

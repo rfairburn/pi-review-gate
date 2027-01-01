@@ -62,44 +62,14 @@
  * channel's own bounded API, so a viewer can never be left presenting a retired
  * snapshot as current because its terminal frame was unwritable.
  *
- * The optional Saved catalog exchange is a THIRD injected owner capability: a
- * view factory plus a live delete-exposure policy callback, supplied together or
- * not at all. This binding creates at most ONE ephemeral view, lazily, after the
- * first authorized Saved request, and disposes it when the binding finishes; it
- * keeps no catalog registry, history, or queue of its own. Every Saved request is
- * admitted only on the exact proved peer key with the current receiving grant,
- * for the EXACT owner run of this binding's live subscription (an empty roster is
- * fine; no row, selection, focus, or native tuple is needed), and with a fresh
- * value of the channel's shared monotonic Saved sequence. One Saved operation is
- * pending per channel: a newer read may supersede an older read, while a resume
- * or delete is never superseded, cancelled, or replayed. EVERY Saved write —
- * window frames, the accepted operation's fixed result, refusals, and policy
- * publications — takes the roster's single send slot, and the Saved family
- * alternates fairly with roster frames. While the slot is held, Saved control
- * work is bounded: one accepted result, one waiting refusal (further refusals are
- * dropped), and one coalesced policy publication read live at dispatch. Delete is
- * admitted only while the live policy says it is exposed. The provider's guard
- * repeats independent authorization, not that preference decision; completed
- * deletion is reported truthfully under the still-current transport and run
- * authorization.
- *
- * The optional Review-settings exchange is a fourth injected owner capability: a
- * single load/save provider plus the owner's live remote-configuration opt-in
- * callback, supplied together or not at all. This binding stores no settings
- * value, reads no configuration, and interprets no envelope field: it carries
- * one bounded UTF-8 JSON payload in each direction and nothing more. The
- * capability is acknowledged only when both callbacks exist, and every load and
- * every save independently re-reads the live opt-in, the exact current owner
- * run, and the exact proved peer's current receiving grant before the provider
- * is reached and again before any reply is written. One request is outstanding
- * per channel; a fresh per-binding sequence number is required, and duplicate or
- * stale requests never reach the provider. Save payloads are assembled only
- * from an exact ordered begin/chunk/end transfer of matching bytes and SHA-256,
- * and incomplete or mismatched assembly is discarded rather than dispatched.
- * The provider's reusable guard lets later owner work re-prove the same live
- * facts; it is never a lease and never persistence. The described
- * `review_settings_policy` frame is owner-run-scoped and read live at dispatch;
- * it is never authority.
+ * The optional Saved catalog exchange and the optional Review-settings exchange are
+ * a third and a fourth injected owner capability, each supplied as a provider pair
+ * or not at all. Each belongs to its own per-channel owner, in
+ * `roster-bridge-host-saved` and `roster-bridge-host-review-settings`. This binding
+ * acknowledges either capability only when both of its callbacks exist, supplies
+ * that owner with live facts about this channel, and schedules its frames on the one
+ * send slot, where the two exchanges and the roster alternate one frame at a time;
+ * it holds none of their request, answer, view, or policy state.
  */
 
 import { createHash, randomUUID, type Hash } from "node:crypto";
@@ -145,40 +115,25 @@ import {
   type OwnerRenameHandler,
   type OwnerRenameRequest,
 } from "./peer-rename";
-import {
-  isOwnerSavedCatalogView,
-  isOwnerSavedDeleteFacts,
-  isOwnerSavedResumeFacts,
-  isOwnerSavedWindowFacts,
-  type OwnerRemoteHistoryDeletePolicy,
-  type OwnerSavedAuthorizationGuard,
-  type OwnerSavedCatalogView,
-  type OwnerSavedCatalogViewFactory,
-  type OwnerSavedDeleteFacts,
-  type OwnerSavedEntry,
-  type OwnerSavedResumeFacts,
-  type OwnerSavedWindowFacts,
-  type OwnerSavedWindowOutcome,
-} from "./peer-saved";
+import type { OwnerRemoteHistoryDeletePolicy, OwnerSavedCatalogViewFactory } from "./peer-saved";
 import { isRemoteSessionMetadataError, toRemoteSessionMetadata, type RemoteSessionMetadata } from "./roster-metadata";
 import { parseHostObservation, type HostObservation } from "../host-observation";
 import type { NativeCliBackend } from "../session-backend";
 import type { WorkspaceClone } from "../workspace-creation";
+import type { OwnerReviewSettingsHandler, OwnerReviewSettingsPolicy } from "./peer-review-settings";
+import type { RosterExchangeAuthority, RosterExchangeSlot } from "./roster-bridge-host-exchange";
 import {
-  ReviewSettingsPayloadAssembler,
-  encodeReviewSettingsEnvelope,
-  isOwnerReviewSettingsFacts,
-  isReviewSettingsJsonPayload,
-  type OwnerReviewSettingsFacts,
-  type OwnerReviewSettingsGuard,
-  type OwnerReviewSettingsHandler,
-  type OwnerReviewSettingsPolicy,
-  type OwnerReviewSettingsRequest,
-  type ReviewSettingsOperation,
-  type ReviewSettingsOutcome,
-  type ReviewSettingsRefusalReason,
-  type ReviewSettingsSaveReceipt,
-} from "./peer-review-settings";
+  OwnerReviewSettingsExchange,
+  captureReviewSettingsProviders,
+  type OwnerReviewSettingsDiagnosticCode,
+  type ReviewSettingsProviders,
+} from "./roster-bridge-host-review-settings";
+import {
+  OwnerSavedExchange,
+  captureSavedProviders,
+  type OwnerSavedDiagnosticCode,
+  type SavedProviders,
+} from "./roster-bridge-host-saved";
 import {
   ROSTER_BRIDGE_CLOSE_CAPABILITY,
   ROSTER_BRIDGE_RECOVER_CAPABILITY,
@@ -208,7 +163,6 @@ import {
   ROSTER_BRIDGE_ROSTER_SLOT_CAPABILITY,
   ROSTER_BRIDGE_SAVED_CAPABILITY,
   ROSTER_BRIDGE_SERVICE,
-  buildRosterBridgeSavedWindowTransfer,
   buildRosterBridgeTransfer,
   decodeRosterBridgeFrame,
   encodeRosterBridgeFrame,
@@ -229,7 +183,8 @@ import {
   type RosterBridgeHelloFrame,
   type RosterBridgeSavedRequestFrame,
   type RosterBridgeReviewSettingsBeginFrame,
-  type RosterBridgeReviewSettingsFrame,
+  type RosterBridgeReviewSettingsChunkFrame,
+  type RosterBridgeReviewSettingsEndFrame,
 } from "./roster-bridge-protocol";
 
 /**
@@ -273,16 +228,8 @@ export type RosterBridgeOwnerDiagnosticCode =
   | "create_refused"
   | "create_reply_dropped"
   | "rename_reply_dropped"
-  | "saved_accepted"
-  | "saved_refused"
-  | "saved_reply_dropped"
-  | "saved_window_sent"
-  | "saved_policy_sent"
-  | "review_settings_accepted"
-  | "review_settings_refused"
-  | "review_settings_reply_dropped"
-  | "review_settings_payload_sent"
-  | "review_settings_policy_sent";
+  | OwnerSavedDiagnosticCode
+  | OwnerReviewSettingsDiagnosticCode;
 
 export interface RosterBridgeOwnerDiagnostic {
   readonly code: RosterBridgeOwnerDiagnosticCode;
@@ -452,12 +399,6 @@ export interface RosterBridgeHostOptions {
   readonly onDiagnostic?: RosterBridgeOwnerDiagnosticSink;
 }
 
-/** The validated Saved provider pair, captured once at host construction. */
-interface SavedProviders {
-  readonly createView: OwnerSavedCatalogViewFactory;
-  readonly deleteExposed: OwnerRemoteHistoryDeletePolicy;
-}
-
 /**
  * The validated native provider pair, captured once at host construction.
  * Both halves or neither: a create provider with no catalog (or a catalog with no
@@ -468,12 +409,6 @@ interface NativeProviders {
   readonly targets: OwnerNativeCliTargetSource;
   /** The owner's explicit fresh-probe declaration; description only. */
   readonly probesAvailability: boolean;
-}
-
-/** The validated Review-settings provider pair, captured at host construction. */
-interface ReviewSettingsProviders {
-  readonly handle: OwnerReviewSettingsHandler;
-  readonly exposed: OwnerReviewSettingsPolicy;
 }
 
 /** One attached channel. Stopping it ends metadata delivery and nothing else. */
@@ -515,63 +450,6 @@ export interface RosterBridgeHost {
    * opt-in at admission and again before any reply.
    */
   notifyReviewSettingsPolicy?(): void;
-}
-
-/** What the one pending Saved operation on a channel is. */
-type SavedOpKind = "read" | "resume" | "delete";
-
-interface SavedOp {
-  readonly kind: SavedOpKind;
-  readonly frame: RosterBridgeSavedRequestFrame;
-  /** Fires only when a newer read supersedes this read or the binding goes away. */
-  readonly controller: AbortController | null;
-}
-
-/** One in-flight Saved window transfer sharing the roster's single send slot. */
-interface SavedTransfer {
-  readonly op: SavedOp;
-  readonly hostRunId: string;
-  readonly frames: readonly Buffer[];
-  readonly rows: number;
-  readonly pageCount: number;
-  index: number;
-}
-
-/** The ONE owner Review-settings request on a channel. Never a queue or cache. */
-interface ReviewSettingsOp {
-  readonly kind: ReviewSettingsOperation;
-  readonly requestId: string;
-  readonly hostRunId: string;
-  /** The exact subscription lifetime that admitted this operation. */
-  readonly subscriptionGeneration: number;
-}
-
-/**
- * Bounded correlation for save requests whose begin was refused or whose
- * assembly was retired. Their already queued fragments must be discarded, not
- * treated as a protocol violation that fences the shared roster channel.
- */
-const MAX_DISCARDED_REVIEW_SETTINGS_SAVES = 8;
-
-/** One announced save payload being assembled; only its exact end dispatches. */
-interface ReviewSettingsAssembly {
-  readonly op: ReviewSettingsOp;
-  readonly assembler: ReviewSettingsPayloadAssembler;
-  timer: NodeJS.Timeout;
-}
-
-/** One in-flight owner load payload sharing the roster's single send slot. */
-interface ReviewSettingsTransfer {
-  readonly op: ReviewSettingsOp;
-  readonly hostRunId: string;
-  readonly frames: readonly Buffer[];
-  index: number;
-}
-
-function isSavedRead(frame: RosterBridgeSavedRequestFrame): boolean {
-  return frame.type === "saved_list_request"
-    || frame.type === "saved_search_request"
-    || frame.type === "saved_window_request";
 }
 
 type OwnerState = "awaiting_hello" | "ready" | "subscribed" | "finished";
@@ -689,78 +567,21 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   #inflightNativeRename: { readonly requestId: string } | null = null;
   #nativeRenameSequence = 0;
   #nativeNameInventory: OwningHostInventorySnapshot | null = null;
-  /** The validated Saved provider pair, or null when this host has none. */
-  readonly #saved: SavedProviders | null;
   /**
    * The validated native provider pair, or null when this host has none. Like
    * Saved, both halves arrive together; neither grants anything by itself.
    */
   readonly #native: NativeProviders | null;
-  /**
-   * The channel's shared Saved anti-replay high-water. An ADMISSION fence only:
-   * advancing it never cancels or drops an operation already accepted.
-   */
-  #savedSequence = 0;
-  /** The ONE pending Saved operation on this channel, if any. Never a queue. */
-  #savedOp: SavedOp | null = null;
-  /** The one in-flight Saved window transfer, if any. */
-  #savedTransfer: SavedTransfer | null = null;
-  /** Fair interleaving: true when the Saved transfer has the next send-slot turn. */
+  /** The validated Saved provider pair, or null when this host has none. */
+  readonly #savedProviders: SavedProviders | null;
+  /** This channel's Saved exchange, or null while it is not negotiated. */
+  #saved: OwnerSavedExchange | null = null;
+  /** Fair turn flag for the Saved family on the shared send slot. */
   #savedTurn = false;
-  /** This binding's ONE lazily created catalog view, disposed when it finishes. */
-  #savedView: OwnerSavedCatalogView | null = null;
-  #savedViewDisposed = false;
-  /**
-   * The bounded Saved control outbox. Every Saved write takes the roster's ONE
-   * send slot, so nothing here is written while another frame is outstanding:
-   * - `#savedResult`: the accepted operation's own fixed result (at most one,
-   *   because the operation keeps the channel's one Saved slot until its result
-   *   is handed to the transport);
-   * - `#savedRefusal`: at most one pre-invocation refusal; further refusals while
-   *   it waits are dropped (the requester learns `unknown` from its own deadline);
-   * - `#savedPolicyDirty`: a coalesced policy publication, read fresh at dispatch.
-   */
-  #savedResult: {
-    readonly op: SavedOp;
-    readonly hostRunId: string;
-    readonly requireRun: boolean;
-    readonly bytes: Buffer;
-  } | null = null;
-  #savedRefusal: Buffer | null = null;
-  #savedPolicyDirty = false;
-  /** Bumped by each policy dispatch so a stale reentrant read never wins. */
-  #policyGeneration = 0;
-  /** The last policy description handed to the transport for the current run. */
-  #policySent: { readonly hostRunId: string; readonly deleteExposed: boolean } | null = null;
   /** The validated Review-settings provider pair, or null when this host has none. */
-  readonly #reviewSettings: ReviewSettingsProviders | null;
-  /** This channel's monotonic Review-settings admission high-water. */
-  #reviewSettingsSequence = 0;
-  /** The ONE accepted Review-settings request, if any. Never a queue. */
-  #reviewSettingsOp: ReviewSettingsOp | null = null;
-  /**
-   * Owner provider work may outlive reply state and subscription retirement.
-   * It keeps this binding's single provider admission slot occupied until the
-   * invocation actually settles, so repeated resyncs cannot accumulate work.
-   */
-  #reviewSettingsProviderActive = false;
-  /** The one save payload being assembled, if any. */
-  #reviewSettingsAssembly: ReviewSettingsAssembly | null = null;
-  /** The one owner load payload transfer, if any. */
-  #reviewSettingsTransfer: ReviewSettingsTransfer | null = null;
-  /** The accepted operation's one fixed result waiting for the send slot. */
-  #reviewSettingsResult: { readonly op: ReviewSettingsOp; readonly bytes: Buffer } | null = null;
-  /** At most one pre-invocation refusal waiting for the send slot. */
-  #reviewSettingsRefusal: Buffer | null = null;
-  /** A coalesced Review-settings policy publication, read live at dispatch. */
-  #reviewSettingsPolicyDirty = false;
-  /** Bumped by each Review-settings policy dispatch so a stale read never wins. */
-  #reviewSettingsPolicyGeneration = 0;
-  /** The last opt-in description handed to the transport for the current run. */
-  #reviewSettingsPolicySent: { readonly hostRunId: string; readonly enabled: boolean } | null = null;
-  /** Bounded FIFO of save request ids whose continuations are now discarded. */
-  readonly #discardedReviewSettingsSaves = new Set<string>();
-  readonly #discardedReviewSettingsSaveOrder: string[] = [];
+  readonly #reviewSettingsProviders: ReviewSettingsProviders | null;
+  /** This channel's Review-settings exchange, or null while it is not negotiated. */
+  #reviewSettings: OwnerReviewSettingsExchange | null = null;
   /** Fair turn flag for the Review-settings family on the shared send slot. */
   #reviewSettingsTurn = false;
   /** Which auxiliary family wrote last, so neither can starve the other. */
@@ -809,15 +630,15 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     bounds: RosterBridgeBounds,
     diagnostic: (code: RosterBridgeOwnerDiagnosticCode, extra?: { rows?: number; pages?: number }) => void,
     onFinished: () => void,
-    saved: SavedProviders | null,
+    savedProviders: SavedProviders | null,
     native: NativeProviders | null,
-    reviewSettings: ReviewSettingsProviders | null,
+    reviewSettingsProviders: ReviewSettingsProviders | null,
   ) {
     this.#channel = channel;
     this.#options = options;
-    this.#saved = saved;
+    this.#savedProviders = savedProviders;
     this.#native = native;
-    this.#reviewSettings = reviewSettings;
+    this.#reviewSettingsProviders = reviewSettingsProviders;
     this.#bounds = bounds;
     this.#diagnostic = diagnostic;
     this.peerKey = channel.peerKey;
@@ -923,11 +744,9 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         this.#onSavedRequest(frame);
         return;
       case "review_settings_begin":
-        this.#onReviewSettingsBegin(frame);
-        return;
       case "review_settings_chunk":
       case "review_settings_end":
-        this.#onReviewSettingsContinuation(frame);
+        this.#onReviewSettingsFrame(frame);
         return;
       default:
         // A frame this side did not ask for (its own ack, an unknown type, or a
@@ -970,6 +789,8 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       ...(pauseByMinor ? [ROSTER_BRIDGE_CALLBACK_PAUSE_CAPABILITY] : []),
       ...(observationByMinor ? [ROSTER_BRIDGE_HOST_OBSERVATION_CAPABILITY] : []),
     ]);
+    this.#saved = this.#openSaved();
+    this.#reviewSettings = this.#openReviewSettings();
     this.#sendControl({
       type: "hello_ack",
       service: ROSTER_BRIDGE_SERVICE,
@@ -1040,12 +861,12 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       if (capability === ROSTER_BRIDGE_SAVED_CAPABILITY) {
         // Implementation support only: a real view factory AND a live policy
         // callback. Delete exposure itself is decided per request, live.
-        return this.#saved !== null;
+        return this.#savedProviders !== null;
       }
       if (capability === ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY) {
         // Implementation support only: a real load/save provider AND a live
         // opt-in callback. The live opt-in itself is re-read for every request.
-        return this.#reviewSettings !== null;
+        return this.#reviewSettingsProviders !== null;
       }
       if (capability === ROSTER_BRIDGE_ROSTER_SLOT_CAPABILITY) {
         // Presentation metadata only. This owner honours it by projecting the
@@ -2314,72 +2135,92 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     });
   }
 
+  // -------------------------------------------------------- shared exchanges
+
+  /** The live facts about this channel that an optional exchange may ask for. */
+  #exchangeAuthority(): RosterExchangeAuthority {
+    return {
+      bindingLive: () => this.#bindingIsLive(),
+      bindingAuthorized: () => this.#bindingAuthorized(),
+      runCurrent: (hostRunId) => this.#runIsCurrent(hostRunId),
+      runAuthorized: (hostRunId) => this.#runAuthorized(hostRunId),
+      publishedRun: () => {
+        const hostRunId = this.#subscriptionRun;
+        return hostRunId !== null && this.#runIsCurrent(hostRunId) && this.#publishedRun === hostRunId
+          ? hostRunId
+          : null;
+      },
+    };
+  }
+
+  /** The one send slot, as one exchange family may use it. */
+  #exchangeSlot(family: "saved" | "review-settings"): RosterExchangeSlot {
+    return {
+      busy: () => this.#sending,
+      send: (bytes, settled) => this.#sendExchange(family, bytes, settled),
+      wake: () => this.#drain(),
+    };
+  }
+
+  /** One exchange write holding the shared send slot; it uses up that family's turn. */
+  #sendExchange(
+    family: "saved" | "review-settings",
+    bytes: Buffer,
+    settled: (written: boolean) => "resume" | "abort-channel",
+  ): void {
+    this.#sending = true;
+    if (family === "saved") this.#savedTurn = false;
+    else this.#reviewSettingsTurn = false;
+    this.#auxiliaryLast = family;
+    let written: Promise<void>;
+    try {
+      written = this.#channel.send(bytes);
+    } catch {
+      written = Promise.reject(new Error("send rejected"));
+    }
+    const settle = (delivered: boolean): void => {
+      this.#sending = false;
+      if (settled(delivered) === "resume") {
+        this.#drain();
+        return;
+      }
+      // The frames behind a lost one have no meaning: close through the bounded
+      // API, exactly as for a roster frame, and send nothing queued first.
+      this.#terminateSubscription("send_failed", "send_failed", { closeChannel: true });
+    };
+    void written.then(() => settle(true), () => settle(false));
+  }
+
   // -------------------------------------------------------------------- saved
+
+  /** This channel's exchange, only where the capability was acknowledged. */
+  #openSaved(): OwnerSavedExchange | null {
+    const providers = this.#savedProviders;
+    if (providers === null || !this.#capabilities.includes(ROSTER_BRIDGE_SAVED_CAPABILITY)) return null;
+    return new OwnerSavedExchange(
+      providers,
+      this.#exchangeAuthority(),
+      this.#exchangeSlot("saved"),
+      this.#bounds,
+      (code, extra) => this.#diagnostic(code, extra),
+    );
+  }
 
   /**
    * Re-read the live delete policy and publish it for this binding's current run.
    * Called by the owning host's `notifySavedPolicy()`; it is description only.
-   * The publication is coalesced and dispatched through the shared send slot,
-   * reading the live policy at the moment it is actually written.
    */
   notifySavedPolicy(): void {
-    if (!this.#savedNegotiated()) return;
-    this.#savedPolicyDirty = true;
+    if (this.#saved === null) return;
+    this.#saved.markPolicyStale();
     this.#drain();
   }
 
-  #savedNegotiated(): boolean {
-    return this.#saved !== null && this.#capabilities.includes(ROSTER_BRIDGE_SAVED_CAPABILITY);
-  }
-
-  /**
-   * The exact owner run of this binding's LIVE subscription, read fresh. That run
-   * comes from the owner's own inventory watch, so an empty roster qualifies and
-   * no row, selection, focus, or native tuple is ever consulted.
-   */
-  #savedRunCurrent(hostRunId: string): boolean {
-    return this.#runIsCurrent(hostRunId);
-  }
-
-  /** Binding live and authorized, re-proved after the injected authorizer callout. */
-  #savedBindingAuthorized(): boolean {
-    return this.#bindingAuthorized();
-  }
-
-  /** Transport, binding, and exact current-run re-proof, repeated after the callout. */
-  #savedStillAuthorized(hostRunId: string): boolean {
-    return this.#runAuthorized(hostRunId);
-  }
-
-  /** The LIVE server delete exposure. Absent, non-`true`, or throwing means OFF. */
-  #readDeleteExposed(): boolean {
-    const saved = this.#saved;
-    if (saved === null) return false;
-    try {
-      return saved.deleteExposed() === true;
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Admit one Saved request, answer it with a fixed refusal, or say nothing.
-   *
-   * Admission mirrors create: negotiated capability, unfenced post-hello channel,
-   * and the EXACT proved key with the current receiving grant (an unauthorized
-   * request gets no write at all). The shared sequence is then compared and
-   * consumed, so a replay is refused before any provider work. One Saved
-   * operation is pending per channel: a newer read supersedes an older read, and
-   * anything else that collides is refused `busy` without touching the accepted
-   * operation or its eventual result. The request must name the exact run of this
-   * binding's live subscription. Each delete/prepare reads the owner's current
-   * policy once at admission. Later preference changes do not revoke that
-   * request; independent binding, run, and grant proofs remain live after callouts.
-   */
   #onSavedRequest(frame: RosterBridgeSavedRequestFrame): void {
     if (this.#state === "finished") return;
-    if (!this.#savedNegotiated()) {
-      // Never acknowledged for this channel: outside the negotiated protocol.
+    if (this.#saved === null) {
+      // Before hello, or never acknowledged for this channel: outside the
+      // negotiated protocol.
       this.#violation();
       return;
     }
@@ -2387,672 +2228,48 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#refuse();
       return;
     }
-    if (this.#state === "awaiting_hello") {
-      this.#violation();
-      return;
-    }
-    if (!this.#savedBindingAuthorized()) {
-      this.#diagnostic("saved_refused");
-      return;
-    }
-    if (frame.sequence <= this.#savedSequence) {
-      // A previous or duplicated attempt number: refused before any provider call,
-      // and the high-water is unchanged.
-      this.#writeSavedRefusal(frame, "duplicate");
-      return;
-    }
-    // Consumed now, whichever answer follows. Admission only: it never cancels or
-    // drops an operation this binding already accepted.
-    this.#savedSequence = frame.sequence;
-    const read = isSavedRead(frame);
-    const hostRunId = frame.hostRunId;
-    if (this.#savedOp !== null && !(read && this.#savedOp.kind === "read")) {
-      this.#writeSavedRefusal(frame, "busy");
-      return;
-    }
-    if (!this.#savedRunCurrent(hostRunId)) {
-      this.#writeSavedRefusal(frame, "stale");
-      return;
-    }
-    if (frame.type === "saved_delete_request") {
-      const exposed = this.#readDeleteExposed();
-      // The policy and authorizer callbacks are arbitrary owner code: re-prove the
-      // binding after them before any write, and report the run honestly.
-      if (!this.#savedBindingAuthorized()) {
-        this.#diagnostic("saved_refused");
-        return;
-      }
-      if (!this.#savedRunCurrent(hostRunId)) {
-        this.#writeSavedRefusal(frame, "stale");
-        return;
-      }
-      if (!exposed) {
-        // A capability, a stale viewer description, or a confirmation never
-        // overrides the live server policy.
-        this.#writeSavedRefusal(frame, "policy");
-        return;
-      }
-    }
-    const view = this.#ensureSavedView();
-    // The factory is arbitrary owner code too.
-    if (!this.#savedBindingAuthorized()) {
-      this.#diagnostic("saved_refused");
-      return;
-    }
-    if (view === null) {
-      this.#writeSavedRefusal(frame, "admission");
-      return;
-    }
-    if (this.#savedOp !== null) {
-      if (!read || this.#savedOp.kind !== "read") {
-        this.#writeSavedRefusal(frame, "busy");
-        return;
-      }
-      // A newer read supersedes the older READ only: its signal fires and its
-      // transfer is discarded. Abort listeners are owner code, so re-prove after.
-      this.#abortSavedRead();
-      if (!this.#savedBindingAuthorized()) {
-        this.#diagnostic("saved_refused");
-        return;
-      }
-      if (this.#savedOp !== null) {
-        this.#writeSavedRefusal(frame, "busy");
-        return;
-      }
-    }
-    if (!this.#savedRunCurrent(hostRunId)) {
-      this.#writeSavedRefusal(frame, "stale");
-      return;
-    }
-    const kind: SavedOpKind = read ? "read" : frame.type === "saved_resume_request" ? "resume" : "delete";
-    const op: SavedOp = Object.freeze({ kind, frame, controller: read ? new AbortController() : null });
-    this.#savedOp = op;
-    this.#diagnostic("saved_accepted");
-    // Live independent authorization remains required before provider work and
-    // protected effects, including trash/unlink. Delete preference was decided
-    // once above, not leased or re-read here. A read must also not be superseded.
-    const guard: OwnerSavedAuthorizationGuard = kind === "read"
-      ? () => this.#savedOp === op && this.#savedStillAuthorized(hostRunId) && this.#savedOp === op
-      : () => this.#savedStillAuthorized(hostRunId);
-    void Promise.resolve()
-      .then(() => {
-        // Re-proved inside the detached continuation, immediately before the call.
-        if (this.#savedOp !== op || !guard()) {
-          this.#completeSaved(op, { kind: "unknown" }, false);
-          return undefined;
-        }
-        return this.#invokeSaved(view, op, guard).then(
-          (facts) => this.#completeSaved(op, facts, true),
-          () => this.#completeSaved(op, { kind: "unknown" }, true),
-        );
-      })
-      .catch(() => {
-        // A synchronous provider throw or an unexpected fault still settles the
-        // operation honestly and frees the channel's one Saved slot.
-        this.#completeSaved(op, { kind: "unknown" }, false);
-      });
-  }
-
-  /** Call exactly the provider operation the frame names, with exactly its fields. */
-  #invokeSaved(view: OwnerSavedCatalogView, op: SavedOp, guard: OwnerSavedAuthorizationGuard): Promise<unknown> {
-    const frame = op.frame;
-    const signal = (op.controller ?? new AbortController()).signal;
-    switch (frame.type) {
-      case "saved_list_request":
-        return Promise.resolve(view.list(Object.freeze({
-          hostRunId: frame.hostRunId,
-          query: frame.query,
-          offset: frame.offset,
-          count: frame.count,
-        }), signal, guard));
-      case "saved_search_request":
-        return Promise.resolve(view.search(Object.freeze({
-          hostRunId: frame.hostRunId,
-          catalogId: frame.catalogId,
-          query: frame.query,
-          offset: frame.offset,
-          count: frame.count,
-        }), signal, guard));
-      case "saved_window_request":
-        return Promise.resolve(view.window(Object.freeze({
-          hostRunId: frame.hostRunId,
-          catalogId: frame.catalogId,
-          resultId: frame.resultId,
-          offset: frame.offset,
-          count: frame.count,
-        }), signal, guard));
-      case "saved_resume_request":
-        return Promise.resolve(view.resume(Object.freeze({
-          hostRunId: frame.hostRunId,
-          catalogId: frame.catalogId,
-          resultId: frame.resultId,
-          entryId: frame.entryId,
-        }), guard));
-      case "saved_delete_request":
-        return Promise.resolve(view.remove(Object.freeze({
-          hostRunId: frame.hostRunId,
-          catalogId: frame.catalogId,
-          resultId: frame.resultId,
-          entryId: frame.entryId,
-          confirmed: frame.confirmed,
-        }), guard));
-      default:
-        return Promise.resolve({ kind: "unknown" });
-    }
-  }
-
-  /** Lazily create this binding's ONE view. Null when unavailable or retired. */
-  #ensureSavedView(): OwnerSavedCatalogView | null {
-    if (this.#savedView !== null) return this.#savedView;
-    const saved = this.#saved;
-    // A provider callback can retire this binding reentrantly. Read afresh on
-    // each call rather than carrying TypeScript's pre-callback state narrowing.
-    const isFinished = (): boolean => this.#state === "finished";
-    if (saved === null || this.#savedViewDisposed || isFinished()) return null;
-    let created: unknown;
-    try {
-      created = saved.createView();
-    } catch {
-      return null;
-    }
-    if (!isOwnerSavedCatalogView(created)) return null;
-    if (isFinished() || this.#savedViewDisposed || this.#savedView !== null) {
-      // The binding retired (or a view was installed reentrantly) during the
-      // factory call: this extra view is released and never used.
-      try {
-        created.dispose();
-      } catch {
-        // Disposal is best effort.
-      }
-      return this.#savedViewDisposed || isFinished() ? null : this.#savedView;
-    }
-    this.#savedView = created;
-    return created;
-  }
-
-  /**
-   * Supersede or abandon the pending READ, if any, and discard its transfer.
-   * Never touches a pending resume or delete.
-   */
-  #abortSavedRead(): void {
-    this.#savedTransfer = null;
-    const op = this.#savedOp;
-    if (op === null || op.kind !== "read") return;
-    this.#savedOp = null;
-    // A read's own queued answer is superseded with it; a write's never is.
-    if (this.#savedResult !== null && this.#savedResult.op === op) this.#savedResult = null;
-    try {
-      op.controller?.abort();
-    } catch {
-      // An abort listener's failure changes nothing here.
-    }
-  }
-
-  #completeSaved(op: SavedOp, facts: unknown, providerReturned: boolean): void {
-    // Superseded, abandoned by teardown, or already answered: not this binding's.
-    if (this.#savedOp !== op) return;
-    if (op.kind === "read") this.#completeSavedRead(op, facts, providerReturned);
-    else this.#completeSavedWrite(op, facts, providerReturned);
-  }
-
-  /**
-   * Answer one completed read: a validated, coherent window becomes one bounded
-   * transfer on the shared send slot; anything else becomes one fixed result.
-   */
-  #completeSavedRead(op: SavedOp, facts: unknown, providerReturned: boolean): void {
-    const frame = op.frame;
-    if (this.#state === "finished" || this.#fenced) {
-      this.#savedOp = null;
-      this.#diagnostic("saved_reply_dropped");
-      return;
-    }
-    if (!this.#savedBindingAuthorized()) {
-      if (this.#savedOp === op) this.#savedOp = null;
-      this.#diagnostic(this.#createBindingIsLive() ? "saved_refused" : "saved_reply_dropped");
-      return;
-    }
-    // The authorizer is owner code and may have superseded or retired this read.
-    if (this.#savedOp !== op) return;
-    if (!this.#savedRunCurrent(frame.hostRunId)) {
-      this.#queueSavedWindowResult(op, { kind: "refused", reason: "stale" });
-      return;
-    }
-    if (!providerReturned || !isOwnerSavedWindowFacts(facts)) {
-      this.#queueSavedWindowResult(op, { kind: "unknown" });
-      return;
-    }
-    if (facts.kind !== "window") {
-      this.#queueSavedWindowResult(op, facts);
-      return;
-    }
-    if (!this.#savedWindowCoherent(frame, facts)) {
-      // A window for another run, catalog, result, or offset, or one that silently
-      // returned fewer rows than it had, is never forwarded.
-      this.#queueSavedWindowResult(op, { kind: "unknown" });
-      return;
-    }
-    let built: ReturnType<typeof buildRosterBridgeSavedWindowTransfer>;
-    try {
-      built = buildRosterBridgeSavedWindowTransfer({
-        requestId: frame.requestId,
-        hostRunId: frame.hostRunId,
-        catalogId: facts.catalogId,
-        resultId: facts.resultId,
-        total: facts.total,
-        issueCount: facts.issueCount,
-        offset: facts.offset,
-        // Copied field by field: exactly the closed entry shape, nothing more.
-        entries: facts.entries.map((entry): OwnerSavedEntry => ({
-          entryId: entry.entryId,
-          sessionId: entry.sessionId,
-          file: entry.file,
-          caption: entry.caption,
-          cwd: entry.cwd,
-        })),
-        bounds: this.#bounds,
-      });
-    } catch (error) {
-      this.#queueSavedWindowResult(op,
-        isRosterBridgeProtocolError(error) && error.code === "row_unrepresentable"
-          ? { kind: "refused", reason: "unrepresentable" }
-          : { kind: "unknown" });
-      return;
-    }
-    this.#savedTransfer = {
-      op,
-      hostRunId: frame.hostRunId,
-      frames: built.frames,
-      rows: built.rows,
-      pageCount: built.pageCount,
-      index: 0,
-    };
-    this.#drain();
-  }
-
-  /** The window must describe exactly what this request asked for. */
-  #savedWindowCoherent(
-    frame: RosterBridgeSavedRequestFrame,
-    facts: Extract<OwnerSavedWindowFacts, { readonly kind: "window" }>,
-  ): boolean {
-    if (frame.type === "saved_resume_request" || frame.type === "saved_delete_request") return false;
-    if (facts.hostRunId !== frame.hostRunId) return false;
-    // A search keeps its catalog; a window keeps its catalog AND result.
-    if (frame.type !== "saved_list_request" && facts.catalogId !== frame.catalogId) return false;
-    if (frame.type === "saved_window_request" && facts.resultId !== frame.resultId) return false;
-    if (facts.offset !== frame.offset) return false;
-    return facts.entries.length === Math.min(frame.count, facts.total - facts.offset);
-  }
-
-  /**
-   * Answer one completed resume or delete. Delivery (checked when the result is
-   * actually written) needs the still-current transport, binding, and run
-   * authorization — and NOT the current delete policy: an operation that already
-   * completed is reported truthfully, and is never cancelled, rolled back,
-   * retried, or re-run here.
-   */
-  #completeSavedWrite(op: SavedOp, facts: unknown, providerReturned: boolean): void {
-    const frame = op.frame;
-    if (this.#state === "finished" || this.#fenced) {
-      this.#savedOp = null;
-      this.#diagnostic("saved_reply_dropped");
-      return;
-    }
-    if (frame.type === "saved_resume_request") {
-      let outcome: OwnerSavedResumeFacts = isOwnerSavedResumeFacts(facts) ? facts : { kind: "unknown" };
-      // A start in another run is never reported as this request's.
-      if (outcome.kind === "started" && outcome.hostRunId !== frame.hostRunId) outcome = { kind: "unknown" };
-      if (!providerReturned && outcome.kind !== "unknown") outcome = { kind: "unknown" };
-      this.#queueSavedResult(op, { type: "saved_resume_result", requestId: frame.requestId, outcome });
-      return;
-    }
-    if (frame.type === "saved_delete_request") {
-      let outcome: OwnerSavedDeleteFacts = isOwnerSavedDeleteFacts(facts) ? facts : { kind: "unknown" };
-      if (!providerReturned && outcome.kind !== "unknown") outcome = { kind: "unknown" };
-      this.#queueSavedResult(op, { type: "saved_delete_result", requestId: frame.requestId, outcome });
-      return;
-    }
-    this.#savedOp = null;
-  }
-
-  #queueSavedWindowResult(op: SavedOp, outcome: OwnerSavedWindowOutcome): void {
-    this.#queueSavedResult(op, { type: "saved_window_result", requestId: op.frame.requestId, outcome });
-  }
-
-  /** Encode one Saved control frame, or null (with a diagnostic) when it cannot be. */
-  #encodeSaved(frame: RosterBridgeFrame): Buffer | null {
-    try {
-      return encodeRosterBridgeFrame(frame, this.#bounds);
-    } catch {
-      this.#diagnostic("saved_reply_dropped");
-      return null;
-    }
-  }
-
-  /**
-   * Queue the accepted operation's own fixed result for the shared send slot. The
-   * operation keeps the channel's one Saved slot until this result is handed to
-   * the transport, so at most one such result ever waits and a newer request in
-   * the meantime is refused `busy` rather than accumulating writes.
-   */
-  #queueSavedResult(op: SavedOp, frame: RosterBridgeFrame): void {
-    const bytes = this.#encodeSaved(frame);
-    if (bytes === null) {
-      if (this.#savedOp === op) this.#savedOp = null;
-      this.#drain();
-      return;
-    }
-    // Reads are answered under transport/binding authorization; a resume or
-    // delete result additionally needs its exact run to still be current.
-    this.#savedResult = { op, hostRunId: op.frame.hostRunId, requireRun: op.kind !== "read", bytes };
-    this.#drain();
-  }
-
-  /**
-   * Queue one fixed pre-invocation refusal for exactly this request id. At most
-   * one refusal waits for the shared send slot; while it waits, any further
-   * refusal is dropped (the requester then learns `unknown` from its own finite
-   * deadline), so a flood of rejected requests can never accumulate writes.
-   */
-  #writeSavedRefusal(
-    frame: RosterBridgeSavedRequestFrame,
-    reason: "admission" | "duplicate" | "stale" | "busy" | "policy",
-  ): void {
-    this.#diagnostic("saved_refused");
-    if (this.#savedRefusal !== null) {
-      this.#diagnostic("saved_reply_dropped");
-      return;
-    }
-    let refusal: RosterBridgeFrame;
-    switch (frame.type) {
-      case "saved_resume_request":
-        refusal = { type: "saved_resume_result", requestId: frame.requestId, outcome: { kind: "refused", reason } };
-        break;
-      case "saved_delete_request":
-        refusal = { type: "saved_delete_result", requestId: frame.requestId, outcome: { kind: "refused", reason } };
-        break;
-      default:
-        // Delete policy never applies to a read.
-        refusal = {
-          type: "saved_window_result",
-          requestId: frame.requestId,
-          outcome: { kind: "refused", reason: reason === "policy" ? "admission" : reason },
-        };
-    }
-    const bytes = this.#encodeSaved(refusal);
-    if (bytes === null) return;
-    this.#savedRefusal = bytes;
-    this.#drain();
-  }
-
-  #savedControlPending(): boolean {
-    return this.#savedResult !== null || this.#savedRefusal !== null || this.#savedPolicyDirty;
-  }
-
-  /**
-   * Write the next Saved control frame through the shared send slot: the
-   * accepted operation's result first, then the one waiting refusal, then a
-   * coalesced policy publication. Authorization (and, for a resume/delete
-   * result, the exact run) is re-proved at the actual write; because the
-   * authorizer is owner code, an item that another reentrant pump claimed in the
-   * meantime is left to it.
-   */
-  #pumpSavedControl(): void {
-    const result = this.#savedResult;
-    if (result !== null) {
-      const deliverable = result.requireRun
-        ? this.#savedStillAuthorized(result.hostRunId)
-        : this.#savedBindingAuthorized();
-      if (this.#sending || this.#savedResult !== result) return;
-      this.#savedResult = null;
-      // The operation's slot is released as its result is handed to the transport.
-      if (this.#savedOp === result.op) this.#savedOp = null;
-      if (!deliverable) {
-        this.#diagnostic(this.#createBindingIsLive() ? "saved_refused" : "saved_reply_dropped");
-        void this.#pump();
-        return;
-      }
-      this.#sendSavedControl(result.bytes, () => this.#diagnostic("saved_reply_dropped"));
-      return;
-    }
-    const refusal = this.#savedRefusal;
-    if (refusal !== null) {
-      const deliverable = this.#savedBindingAuthorized();
-      if (this.#sending || this.#savedRefusal !== refusal) return;
-      this.#savedRefusal = null;
-      if (!deliverable) {
-        this.#diagnostic(this.#createBindingIsLive() ? "saved_refused" : "saved_reply_dropped");
-        void this.#pump();
-        return;
-      }
-      this.#sendSavedControl(refusal, () => this.#diagnostic("saved_reply_dropped"));
-      return;
-    }
-    if (this.#savedPolicyDirty) this.#dispatchSavedPolicy();
-  }
-
-  /**
-   * One Saved control write holding the shared send slot. A failed write drops
-   * that one answer — exactly as a Close or Create result write does — and never
-   * claims the operation did not happen; the slot is released either way.
-   */
-  #sendSavedControl(bytes: Buffer, onFailed: () => void): void {
-    this.#sending = true;
-    this.#savedTurn = false;
-    this.#auxiliaryLast = "saved";
-    let written: Promise<void>;
-    try {
-      written = this.#channel.send(bytes);
-    } catch {
-      written = Promise.reject(new Error("send rejected"));
-    }
-    void written.then(() => {
-      this.#sending = false;
-      this.#drain();
-    }, () => {
-      this.#sending = false;
-      onFailed();
-      this.#drain();
-    });
-  }
-
-  /**
-   * Send the next frame of the one in-flight Saved window through the roster's
-   * single send slot. The transport, binding, and exact run are re-proved
-   * immediately before EVERY frame; a lost proof discards the rest of this window
-   * silently (no frame is written), and the requester learns `unknown` from its
-   * own finite deadline. The channel's one Saved slot is released once the final
-   * frame is handed to the transport.
-   */
-  #pumpSaved(transfer: SavedTransfer): void {
-    if (transfer.index >= transfer.frames.length) {
-      if (this.#savedTransfer === transfer) this.#savedTransfer = null;
-      void this.#pump();
-      return;
-    }
-    if (!this.#savedStillAuthorized(transfer.hostRunId)) {
-      if (this.#savedTransfer === transfer) {
-        this.#savedTransfer = null;
-        if (this.#savedOp === transfer.op) this.#savedOp = null;
-      }
-      this.#diagnostic("saved_reply_dropped");
-      void this.#pump();
-      return;
-    }
-    // The authorizer is owner code: it may have replaced this transfer or claimed
-    // the send slot. Whoever holds the slot now resumes the work when it settles.
-    if (this.#sending || this.#savedTransfer !== transfer) return;
-    const bytes = transfer.frames[transfer.index];
-    if (transfer.index === transfer.frames.length - 1 && this.#savedOp === transfer.op) this.#savedOp = null;
-    this.#sending = true;
-    this.#savedTurn = false;
-    this.#auxiliaryLast = "saved";
-    let written: Promise<void>;
-    try {
-      written = this.#channel.send(bytes);
-    } catch {
-      written = Promise.reject(new Error("send rejected"));
-    }
-    void written.then(() => {
-      this.#sending = false;
-      if (this.#savedTransfer !== transfer) {
-        // Superseded or retired while writing; this write still frees the slot.
-        this.#drain();
-        return;
-      }
-      transfer.index += 1;
-      if (transfer.index >= transfer.frames.length) {
-        this.#savedTransfer = null;
-        this.#diagnostic("saved_window_sent", { rows: transfer.rows, pages: transfer.pageCount });
-      }
-      this.#drain();
-    }, () => {
-      this.#sending = false;
-      if (this.#savedTransfer !== transfer) {
-        this.#drain();
-        return;
-      }
-      this.#savedTransfer = null;
-      if (this.#savedOp === transfer.op) this.#savedOp = null;
-      this.#diagnostic("send_failed");
-      // A failed write breaks ordering for every frame behind it, exactly as for a
-      // roster frame: the channel is closed through its bounded API.
-      this.#terminateSubscription("send_failed", "send_failed", { closeChannel: true });
-    });
-  }
-
-  /**
-   * Dispatch one coalesced policy publication for this binding's current run: only
-   * when Saved was negotiated, the subscription is live, and its run has a
-   * complete published snapshot. The live policy is read HERE, at the actual
-   * write, under a fresh generation: a reentrant notification during that read or
-   * the authorizer callout supersedes this dispatch (it never writes the older
-   * value), and an unchanged value is not re-sent. Description only — the server
-   * re-checks the live policy itself on every delete.
-   */
-  #dispatchSavedPolicy(): void {
-    this.#savedPolicyDirty = false;
-    const hostRunId = this.#subscriptionRun;
-    if (!this.#savedNegotiated()
-      || hostRunId === null
-      || !this.#savedRunCurrent(hostRunId)
-      || this.#publishedRun !== hostRunId) {
-      void this.#pump();
-      return;
-    }
-    this.#policyGeneration += 1;
-    const generation = this.#policyGeneration;
-    const deleteExposed = this.#readDeleteExposed();
-    // A nested dispatch already handled a newer read: this one is obsolete.
-    if (generation !== this.#policyGeneration) return;
-    if (this.#sending) {
-      // Still the current publication, but other work (for example a roster
-      // transfer the policy callback triggered) took the slot meanwhile: keep the
-      // publication queued so it is dispatched, read fresh, once the slot frees.
-      this.#savedPolicyDirty = true;
-      return;
-    }
-    const authorized = this.#savedStillAuthorized(hostRunId) && this.#publishedRun === hostRunId;
-    if (generation !== this.#policyGeneration) return;
-    if (this.#sending) {
-      this.#savedPolicyDirty = true;
-      return;
-    }
-    if (!authorized || this.#savedPolicyDirty) {
-      // Unauthorized: nothing is described. Re-notified meanwhile: the pump
-      // dispatches a fresh read instead of this possibly older one.
-      void this.#pump();
-      return;
-    }
-    const sent = this.#policySent;
-    if (sent !== null && sent.hostRunId === hostRunId && sent.deleteExposed === deleteExposed) {
-      void this.#pump();
-      return;
-    }
-    const bytes = this.#encodeSaved({ type: "saved_policy", hostRunId, deleteExposed });
-    if (bytes === null) {
-      void this.#pump();
-      return;
-    }
-    const record = Object.freeze({ hostRunId, deleteExposed });
-    this.#policySent = record;
-    this.#sendSavedControl(bytes, () => {
-      if (this.#policySent === record) this.#policySent = null;
-      this.#diagnostic("saved_reply_dropped");
-    });
-    this.#diagnostic("saved_policy_sent");
+    this.#saved.accept(frame);
   }
 
   // -------------------------------------------------------- review settings
+
+  /** This channel's exchange, only where the capability was acknowledged. */
+  #openReviewSettings(): OwnerReviewSettingsExchange | null {
+    const providers = this.#reviewSettingsProviders;
+    if (providers === null || !this.#capabilities.includes(ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY)) return null;
+    return new OwnerReviewSettingsExchange(
+      providers,
+      {
+        ...this.#exchangeAuthority(),
+        peerKey: this.peerKey,
+        generation: () => this.#subscriptionGeneration,
+      },
+      this.#exchangeSlot("review-settings"),
+      this.#bounds,
+      (code) => this.#diagnostic(code),
+    );
+  }
 
   /**
    * Re-read the live Review-settings opt-in and publish it for this binding's
    * current run. Description only; every request remains independently gated.
    */
   notifyReviewSettingsPolicy(): void {
-    if (!this.#reviewSettingsNegotiated()) return;
-    this.#reviewSettingsPolicyDirty = true;
-    void this.#drain();
+    if (this.#reviewSettings === null) return;
+    this.#reviewSettings.markPolicyStale();
+    this.#drain();
   }
 
-  #reviewSettingsNegotiated(): boolean {
-    return this.#reviewSettings !== null
-      && this.#capabilities.includes(ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY);
-  }
-
-  #reviewSettingsRunCurrent(hostRunId: string): boolean {
-    return this.#runIsCurrent(hostRunId);
-  }
-
-  /** Binding live and authorized, re-proved after the injected authorizer callout. */
-  #reviewSettingsBindingAuthorized(): boolean {
-    return this.#bindingAuthorized();
-  }
-
-  /** Live run and binding grant, with both re-proved around owner callbacks. */
-  #reviewSettingsRunAuthorized(hostRunId: string): boolean {
-    return this.#runAuthorized(hostRunId);
-  }
-
-  /**
-   * The complete reusable live proof: the exact run, the exact proved peer's
-   * current receiving grant, and the owner's live opt-in — with the lifecycle,
-   * run, and grant re-proved after each arbitrary owner callback. It can be
-   * retained by the provider for a later publication point; it is never a lease.
-   */
-  #reviewSettingsStillAuthorized(hostRunId: string, generation: number): boolean {
-    // Keep the opt-in read and second binding proof between these lifetime
-    // checks. A same-run resubscribe during either callback must not skip them.
-    if (this.#subscriptionGeneration !== generation) return false;
-    if (!this.#reviewSettingsRunAuthorized(hostRunId)) return false;
-    if (!this.#readReviewSettingsEnabled()) return false;
-    if (!this.#reviewSettingsBindingAuthorized()) return false;
-    return this.#runGenerationIsCurrent(hostRunId, generation);
-  }
-
-  /** The LIVE opt-in. Absent, non-`true`, or throwing means disabled. */
-  #readReviewSettingsEnabled(): boolean {
-    const reviewSettings = this.#reviewSettings;
-    if (reviewSettings === null) return false;
-    try {
-      return reviewSettings.exposed() === true;
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Admit one Review-settings request. The same closed admission rules apply to
-   * load and save independently: negotiated capability, unfenced post-hello
-   * channel, exact proved peer with the current grant, a fresh per-binding
-   * sequence, the exact run of this binding's live subscription, and the live
-   * opt-in. Only then is the provider reached (load) or its save assembly opened.
-   * A duplicate, stale, busy, or opted-out request is answered with one fixed
-   * refusal and never reaches the provider.
-   */
-  #onReviewSettingsBegin(frame: RosterBridgeReviewSettingsBeginFrame): void {
+  #onReviewSettingsFrame(
+    frame:
+      | RosterBridgeReviewSettingsBeginFrame
+      | RosterBridgeReviewSettingsChunkFrame
+      | RosterBridgeReviewSettingsEndFrame,
+  ): void {
     if (this.#state === "finished") return;
-    if (!this.#reviewSettingsNegotiated()) {
-      // Never acknowledged for this channel: outside the negotiated protocol.
+    if (this.#reviewSettings === null) {
+      // Before hello, or never acknowledged for this channel: outside the
+      // negotiated protocol.
       this.#violation();
       return;
     }
@@ -3060,650 +2277,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#refuse();
       return;
     }
-    if (this.#state === "awaiting_hello") {
-      this.#violation();
-      return;
-    }
-    if (frame.requestId !== String(frame.sequence)) {
-      // This lane's request ID is exactly the canonical decimal sequence; a
-      // mismatched pair could otherwise reopen an ID that already has an answer.
-      this.#violation();
-      return;
-    }
-    // Consume fresh IDs even when the live grant is unavailable. A denied
-    // request must never become a fresh attempt when that grant returns.
-    const fresh = frame.sequence > this.#reviewSettingsSequence;
-    if (fresh) this.#reviewSettingsSequence = frame.sequence;
-    const generation = this.#subscriptionGeneration;
-    if (!this.#reviewSettingsBindingAuthorized()) {
-      if (frame.operation === "save") this.#discardReviewSettingsSave(frame.requestId);
-      this.#diagnostic("review_settings_refused");
-      return;
-    }
-    const active = this.#reviewSettingsOp;
-    if (active !== null && active.requestId === frame.requestId) {
-      // A conflicting begin for the one active request. While its save payload is
-      // still being assembled the owner has not run anything, so abort that
-      // assembly and answer this request with one honest refusal. Once the
-      // provider has been invoked, a duplicate begin must stay silent: a
-      // contradictory refusal for the same request id would be a false claim
-      // about work that may already be in progress.
-      if (active.kind === "save" && this.#reviewSettingsAssembly?.op === active) {
-        this.#discardReviewSettingsAssembly();
-        this.#reviewSettingsOp = null;
-        this.#writeReviewSettingsRefusal(frame.requestId, "duplicate");
-      }
-      return;
-    }
-    if (!fresh) {
-      if (frame.operation === "save") this.#discardReviewSettingsSave(frame.requestId);
-      return;
-    }
-    if (this.#reviewSettingsOp !== null || this.#reviewSettingsProviderActive) {
-      if (frame.operation === "save") this.#discardReviewSettingsSave(frame.requestId);
-      this.#writeReviewSettingsRefusal(frame.requestId, "busy");
-      return;
-    }
-    if (!this.#reviewSettingsRunCurrent(frame.hostRunId)) {
-      if (frame.operation === "save") this.#discardReviewSettingsSave(frame.requestId);
-      this.#writeReviewSettingsRefusal(frame.requestId, "stale");
-      return;
-    }
-    if (!this.#readReviewSettingsEnabled()) {
-      // The live opt-in is checked for every operation, independently of any
-      // previously advertised policy description.
-      if (frame.operation === "save") this.#discardReviewSettingsSave(frame.requestId);
-      this.#writeReviewSettingsRefusal(frame.requestId, "policy");
-      return;
-    }
-    if (!this.#reviewSettingsStillAuthorized(frame.hostRunId, generation)
-      || this.#reviewSettingsSequence !== frame.sequence
-      || this.#reviewSettingsOp !== null
-      || this.#reviewSettingsProviderActive) {
-      if (frame.operation === "save") this.#discardReviewSettingsSave(frame.requestId);
-      this.#diagnostic("review_settings_refused");
-      return;
-    }
-    this.#forgetDiscardedReviewSettingsSave(frame.requestId);
-    const op: ReviewSettingsOp = Object.freeze({
-      kind: frame.operation,
-      requestId: frame.requestId,
-      hostRunId: frame.hostRunId,
-      subscriptionGeneration: generation,
-    });
-    this.#reviewSettingsOp = op;
-    if (frame.operation === "load") {
-      this.#diagnostic("review_settings_accepted");
-      this.#invokeReviewSettings(op, Object.freeze({
-        kind: "load",
-        hostRunId: frame.hostRunId,
-        peerKey: this.#reviewSettingsPeerKey(),
-      }));
-      return;
-    }
-    const assembler = ReviewSettingsPayloadAssembler.begin(frame.bytes, frame.sha256);
-    if (assembler === null) {
-      this.#reviewSettingsOp = null;
-      if (frame.operation === "save") this.#discardReviewSettingsSave(frame.requestId);
-      this.#violation();
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (this.#reviewSettingsAssembly?.op !== op) return;
-      this.#discardReviewSettingsAssembly();
-      if (this.#reviewSettingsOp === op) this.#reviewSettingsOp = null;
-      // Incomplete submission is unobservable; no provider is reached and no
-      // fabricated answer is written. The requester learns `unknown` on its own
-      // finite deadline.
-    }, this.#bounds.createResultTimeoutMs);
-    timer.unref?.();
-    this.#reviewSettingsAssembly = { op, assembler, timer };
-    this.#diagnostic("review_settings_accepted");
-  }
-
-  /**
-   * Continue the one announced save payload. Only the exact ordered fragments
-   * and then the exact announced count/size/digest can dispatch; a duplicate,
-   * out-of-order, oversized, stale, or no-longer-opt-in transfer is discarded
-   * before the provider is reached.
-   */
-  #onReviewSettingsContinuation(
-    frame: Extract<RosterBridgeReviewSettingsFrame, { type: "review_settings_chunk" | "review_settings_end" }>,
-  ): void {
-    if (this.#state === "finished") return;
-    if (!this.#reviewSettingsNegotiated()) {
-      this.#violation();
-      return;
-    }
-    if (this.#fenced) {
-      this.#refuse();
-      return;
-    }
-    if (this.#state === "awaiting_hello") {
-      this.#violation();
-      return;
-    }
-    const assembly = this.#reviewSettingsAssembly;
-    if (assembly === null || assembly.op.requestId !== frame.requestId) {
-      // A refused begin, an aborted duplicate, an opted-out assembly, an expired
-      // assembly, or a retired save may still have ordered fragments in flight.
-      // Those are discarded by bounded request-id correlation; they are not a
-      // protocol violation and never fence the shared roster channel.
-      if (this.#isDiscardedReviewSettingsSave(frame.requestId)) return;
-      this.#violation();
-      return;
-    }
-    const op = assembly.op;
-    const authorized = this.#reviewSettingsStillAuthorized(op.hostRunId, op.subscriptionGeneration);
-    if (this.#reviewSettingsAssembly !== assembly || this.#reviewSettingsOp !== op) return;
-    if (!authorized) {
-      this.#discardReviewSettingsAssembly();
-      if (this.#reviewSettingsOp === op) this.#reviewSettingsOp = null;
-      this.#diagnostic("review_settings_refused");
-      return;
-    }
-    if (frame.type === "review_settings_chunk") {
-      if (assembly.assembler.add(frame.index, frame.data)) return;
-      this.#discardReviewSettingsAssembly();
-      if (this.#reviewSettingsOp === op) this.#reviewSettingsOp = null;
-      this.#violation();
-      return;
-    }
-    this.#discardReviewSettingsAssembly();
-    const payload = assembly.assembler.complete(frame.chunks);
-    if (payload === null || !isReviewSettingsJsonPayload(payload)) {
-      if (this.#reviewSettingsOp === op) this.#reviewSettingsOp = null;
-      this.#violation();
-      return;
-    }
-    this.#invokeReviewSettings(op, Object.freeze({
-      kind: "save",
-      hostRunId: op.hostRunId,
-      peerKey: this.#reviewSettingsPeerKey(),
-      payload,
-    }));
-  }
-
-  /** The authenticated peer identity as data for one provider request. */
-  #reviewSettingsPeerKey(): { readonly keyId: string; readonly fingerprint: string } {
-    return Object.freeze({
-      keyId: this.peerKey.keyId,
-      fingerprint: this.peerKey.fingerprint,
-    });
-  }
-
-  /**
-   * Reach the owner's one provider from a detached continuation, after one last
-   * live proof, and hand it a reusable guard for its own later checks. A rejected
-   * or throwing provider is honestly `unknown`; nothing is retried or replayed.
-   */
-  #invokeReviewSettings(op: ReviewSettingsOp, request: OwnerReviewSettingsRequest): void {
-    const handler = this.#reviewSettings?.handle;
-    if (handler === undefined) {
-      this.#completeReviewSettings(op, { kind: "unknown" }, false);
-      return;
-    }
-    const stillAuthorized: OwnerReviewSettingsGuard = () =>
-      this.#reviewSettingsStillAuthorized(op.hostRunId, op.subscriptionGeneration);
-    void Promise.resolve()
-      .then(async () => {
-        if (this.#reviewSettingsOp !== op) return;
-        const authorized = stillAuthorized();
-        if (this.#reviewSettingsOp !== op) return;
-        if (!authorized) {
-          this.#completeReviewSettings(op, { kind: "unknown" }, false);
-          return;
-        }
-        this.#reviewSettingsProviderActive = true;
-        let facts: OwnerReviewSettingsFacts = { kind: "unknown" };
-        try {
-          const answer = await handler(request, stillAuthorized);
-          if (isOwnerReviewSettingsFacts(answer)) facts = answer;
-        } catch {
-          // An invoked failure does not establish a positive result.
-        } finally {
-          this.#reviewSettingsProviderActive = false;
-        }
-        this.#completeReviewSettings(op, facts, true);
-      })
-      .catch(() => this.#completeReviewSettings(op, { kind: "unknown" }, false));
-  }
-
-  /**
-   * Answer one completed operation. The live grant, exact run, and live opt-in
-   * are re-proved immediately before any result or payload frame is queued. A
-   * load is answered only by its complete bounded payload transfer; a fixed
-   * `accepted` result exists only for a save.
-   */
-  #completeReviewSettings(
-    op: ReviewSettingsOp,
-    facts: OwnerReviewSettingsFacts,
-    providerReturned: boolean,
-  ): void {
-    if (this.#reviewSettingsOp !== op) return;
-    if (this.#state === "finished" || this.#fenced) {
-      this.#reviewSettingsOp = null;
-      this.#diagnostic("review_settings_reply_dropped");
-      return;
-    }
-    const authorized = this.#reviewSettingsStillAuthorized(op.hostRunId, op.subscriptionGeneration);
-    if (this.#reviewSettingsOp !== op) return;
-    if (!authorized) {
-      this.#releaseReviewSettingsOp(op);
-      this.#diagnostic(this.#createBindingIsLive() ? "review_settings_refused" : "review_settings_reply_dropped");
-      return;
-    }
-    if (!providerReturned || !isOwnerReviewSettingsFacts(facts)) {
-      this.#queueReviewSettingsResult(op, { kind: "unknown" });
-      return;
-    }
-    if (op.kind === "load") {
-      if (facts.kind === "refused") {
-        this.#queueReviewSettingsResult(op, { kind: "refused", reason: facts.reason });
-        return;
-      }
-      if (facts.kind !== "accepted" || facts.payload === undefined) {
-        // A load is answered only by a payload transfer, so an acceptance that
-        // carries a save receipt instead (or nothing) is not this lane's answer.
-        this.#queueReviewSettingsResult(op, { kind: "unknown" });
-        return;
-      }
-      const envelope = encodeReviewSettingsEnvelope(facts.payload, this.#bounds.maxFrameBytes);
-      if (envelope === null) {
-        this.#queueReviewSettingsResult(op, { kind: "refused", reason: "limit" });
-        return;
-      }
-      const frames: Buffer[] = [];
-      try {
-        frames.push(this.#encodeReviewSettings({
-          type: "review_settings_payload_begin",
-          requestId: op.requestId,
-          hostRunId: op.hostRunId,
-          bytes: envelope.bytes,
-          sha256: envelope.sha256,
-        }, true));
-        let index = 0;
-        for (const part of envelope.chunks) {
-          frames.push(this.#encodeReviewSettings({
-            type: "review_settings_payload_chunk",
-            requestId: op.requestId,
-            index: index++,
-            data: part.toString("base64"),
-          }, true));
-        }
-        frames.push(this.#encodeReviewSettings({
-          type: "review_settings_payload_end",
-          requestId: op.requestId,
-          chunks: index,
-        }, true));
-      } catch {
-        this.#queueReviewSettingsResult(op, { kind: "unknown" });
-        return;
-      }
-      this.#reviewSettingsTransfer = {
-        op,
-        hostRunId: op.hostRunId,
-        frames: Object.freeze(frames),
-        index: 0,
-      };
-      void this.#drain();
-      return;
-    }
-    if (facts.kind === "accepted" && facts.payload !== undefined) {
-      // A save answer never carries a payload; a provider that supplies one has
-      // produced something this lane cannot represent.
-      this.#queueReviewSettingsResult(op, { kind: "unknown" });
-      return;
-    }
-    if (facts.kind === "accepted") {
-      // A save acceptance is fitted to this channel's actual result budget, so
-      // a receipt that does not fit degrades into its exact remainder count
-      // instead of dropping the whole confirmed result.
-      this.#queueReviewSettingsSaveAcceptance(op, facts.receipt);
-      return;
-    }
-    this.#queueReviewSettingsResult(op, facts.kind === "refused"
-      ? { kind: "refused", reason: facts.reason }
-      : { kind: "unknown" });
-  }
-
-  #encodeReviewSettings(
-    frame: RosterBridgeReviewSettingsFrame | RosterBridgeFrame,
-    report = false,
-  ): Buffer {
-    try {
-      return encodeRosterBridgeFrame(frame, this.#bounds);
-    } catch (error) {
-      if (report) this.#diagnostic("review_settings_reply_dropped");
-      throw error;
-    }
-  }
-
-  /** Queue one fixed result for the accepted operation's shared send slot. */
-  #queueReviewSettingsResult(op: ReviewSettingsOp, outcome: ReviewSettingsOutcome): void {
-    const bytes = this.#encodeReviewSettingsOutcome(op, outcome);
-    if (bytes === null) {
-      this.#releaseReviewSettingsOp(op);
-      void this.#drain();
-      return;
-    }
-    this.#reviewSettingsResult = { op, bytes };
-    void this.#drain();
-  }
-
-  /**
-   * Encode one result frame exactly as this channel would send it, or null when
-   * it cannot fit the negotiated frame bound. A fitted save acceptance is
-   * measured through this same path, so the receipt that is queued is the one
-   * that actually fits.
-   */
-  #encodeReviewSettingsOutcome(op: ReviewSettingsOp, outcome: ReviewSettingsOutcome): Buffer | null {
-    try {
-      return this.#encodeReviewSettings({
-        type: "review_settings_result",
-        requestId: op.requestId,
-        outcome,
-      });
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Queue one positively confirmed save acceptance whose receipt is fitted to
-   * the real encoded result budget. The exact total is preserved: every identity
-   * that does not fit becomes part of `additionalDisabledCount`, down to a
-   * count-only receipt. If not even that fits, the result is dropped rather than
-   * reported as a clean success, so a confirmed auto-disable is never hidden and
-   * the requester honestly learns `unknown` from its own deadline.
-   */
-  #queueReviewSettingsSaveAcceptance(
-    op: ReviewSettingsOp,
-    receipt: ReviewSettingsSaveReceipt | undefined,
-  ): void {
-    if (receipt === undefined) {
-      this.#queueReviewSettingsResult(op, { kind: "accepted" });
-      return;
-    }
-    const total = receipt.disabledTaskIds.length + receipt.additionalDisabledCount;
-    for (let listed = receipt.disabledTaskIds.length; listed >= 0; listed--) {
-      const outcome: ReviewSettingsOutcome = {
-        kind: "accepted",
-        receipt: {
-          disabledTaskIds: receipt.disabledTaskIds.slice(0, listed),
-          additionalDisabledCount: total - listed,
-        },
-      };
-      const bytes = this.#encodeReviewSettingsOutcome(op, outcome);
-      if (bytes === null) continue;
-      this.#reviewSettingsResult = { op, bytes };
-      void this.#drain();
-      return;
-    }
-    this.#releaseReviewSettingsOp(op);
-    void this.#drain();
-  }
-
-  /**
-   * Queue one fixed pre-invocation refusal for exactly this request id. At most
-   * one waits for the shared send slot; further refusals are dropped rather than
-   * accumulated, and the requester then learns `unknown` from its own deadline.
-   */
-  #writeReviewSettingsRefusal(
-    requestId: string,
-    reason: ReviewSettingsRefusalReason,
-  ): void {
-    this.#diagnostic("review_settings_refused");
-    if (this.#reviewSettingsRefusal !== null) {
-      this.#diagnostic("review_settings_reply_dropped");
-      return;
-    }
-    let bytes: Buffer;
-    try {
-      bytes = this.#encodeReviewSettings({
-        type: "review_settings_result",
-        requestId,
-        outcome: { kind: "refused", reason },
-      });
-    } catch {
-      return;
-    }
-    this.#reviewSettingsRefusal = bytes;
-    void this.#drain();
-  }
-
-  #discardReviewSettingsAssembly(): void {
-    const assembly = this.#reviewSettingsAssembly;
-    if (assembly === null) return;
-    clearTimeout(assembly.timer);
-    this.#reviewSettingsAssembly = null;
-    // A save whose assembly was retired may still have ordered fragments in
-    // flight. Remember its id (bounded) so those fragments are discarded rather
-    // than fencing the shared roster channel.
-    if (assembly.op.kind === "save") this.#discardReviewSettingsSave(assembly.op.requestId);
-  }
-
-  #discardReviewSettingsSave(requestId: string): void {
-    if (this.#discardedReviewSettingsSaves.has(requestId)) return;
-    this.#discardedReviewSettingsSaves.add(requestId);
-    this.#discardedReviewSettingsSaveOrder.push(requestId);
-    while (this.#discardedReviewSettingsSaveOrder.length > MAX_DISCARDED_REVIEW_SETTINGS_SAVES) {
-      const oldest = this.#discardedReviewSettingsSaveOrder.shift();
-      if (oldest !== undefined) this.#discardedReviewSettingsSaves.delete(oldest);
-    }
-  }
-
-  #isDiscardedReviewSettingsSave(requestId: string): boolean {
-    return this.#discardedReviewSettingsSaves.has(requestId);
-  }
-
-  #forgetDiscardedReviewSettingsSave(requestId: string): void {
-    if (!this.#discardedReviewSettingsSaves.delete(requestId)) return;
-    const index = this.#discardedReviewSettingsSaveOrder.indexOf(requestId);
-    if (index >= 0) this.#discardedReviewSettingsSaveOrder.splice(index, 1);
-  }
-
-  /** Release every delivery-side reference to one finished/abandoned operation. */
-  #releaseReviewSettingsOp(op: ReviewSettingsOp): void {
-    if (op.kind === "save") this.#discardReviewSettingsSave(op.requestId);
-    if (this.#reviewSettingsOp === op) this.#reviewSettingsOp = null;
-    if (this.#reviewSettingsAssembly?.op === op) this.#discardReviewSettingsAssembly();
-    if (this.#reviewSettingsTransfer?.op === op) this.#reviewSettingsTransfer = null;
-    if (this.#reviewSettingsResult?.op === op) this.#reviewSettingsResult = null;
-  }
-
-  #reviewSettingsControlPending(): boolean {
-    return this.#reviewSettingsResult !== null
-      || this.#reviewSettingsRefusal !== null
-      || this.#reviewSettingsPolicyDirty;
-  }
-
-  /**
-   * Write the next Review-settings control frame through the shared send slot:
-   * the accepted operation's result first, then one waiting refusal, then one
-   * coalesced live policy publication. The live grant/run/opt-in are re-proved at
-   * the actual write, and a result released by teardown meanwhile is left alone.
-   */
-  #pumpReviewSettingsControl(): void {
-    const result = this.#reviewSettingsResult;
-    if (result !== null) {
-      const deliverable = this.#reviewSettingsStillAuthorized(
-        result.op.hostRunId,
-        result.op.subscriptionGeneration,
-      );
-      if (this.#sending || this.#reviewSettingsResult !== result) return;
-      this.#reviewSettingsResult = null;
-      if (this.#reviewSettingsOp === result.op) this.#releaseReviewSettingsOp(result.op);
-      if (!deliverable) {
-        this.#diagnostic(this.#createBindingIsLive() ? "review_settings_refused" : "review_settings_reply_dropped");
-        void this.#pump();
-        return;
-      }
-      this.#sendReviewSettingsControl(result.bytes, () => this.#diagnostic("review_settings_reply_dropped"));
-      return;
-    }
-    const refusal = this.#reviewSettingsRefusal;
-    if (refusal !== null) {
-      const deliverable = this.#reviewSettingsBindingAuthorized();
-      if (this.#sending || this.#reviewSettingsRefusal !== refusal) return;
-      this.#reviewSettingsRefusal = null;
-      if (!deliverable) {
-        this.#diagnostic(this.#createBindingIsLive() ? "review_settings_refused" : "review_settings_reply_dropped");
-        void this.#pump();
-        return;
-      }
-      this.#sendReviewSettingsControl(refusal, () => this.#diagnostic("review_settings_reply_dropped"));
-      return;
-    }
-    if (this.#reviewSettingsPolicyDirty) this.#dispatchReviewSettingsPolicy();
-  }
-
-  /** One Review-settings control write holding the shared send slot. */
-  #sendReviewSettingsControl(bytes: Buffer, onFailed: () => void): void {
-    this.#sending = true;
-    this.#reviewSettingsTurn = false;
-    this.#auxiliaryLast = "review-settings";
-    let written: Promise<void>;
-    try {
-      written = this.#channel.send(bytes);
-    } catch {
-      written = Promise.reject(new Error("send rejected"));
-    }
-    void written.then(() => {
-      this.#sending = false;
-      void this.#drain();
-    }, () => {
-      this.#sending = false;
-      onFailed();
-      void this.#drain();
-    });
-  }
-
-  /**
-   * Send the next frame of the one in-flight owner load payload through the
-   * shared send slot. The live grant, exact run, and live opt-in are re-proved
-   * before EVERY frame; losing any of them discards the rest of the payload
-   * without writing a frame, and the requester learns `unknown` from its own
-   * deadline. The channel's one request slot is released once the final frame is
-   * handed to the transport.
-   */
-  #pumpReviewSettingsTransfer(transfer: ReviewSettingsTransfer): void {
-    if (transfer.index >= transfer.frames.length) {
-      if (this.#reviewSettingsTransfer === transfer) this.#reviewSettingsTransfer = null;
-      this.#diagnostic("review_settings_payload_sent");
-      void this.#pump();
-      return;
-    }
-    if (!this.#reviewSettingsStillAuthorized(transfer.hostRunId, transfer.op.subscriptionGeneration)) {
-      if (this.#reviewSettingsTransfer === transfer) {
-        this.#reviewSettingsTransfer = null;
-        if (this.#reviewSettingsOp === transfer.op) this.#reviewSettingsOp = null;
-      }
-      this.#diagnostic("review_settings_reply_dropped");
-      void this.#pump();
-      return;
-    }
-    if (this.#sending || this.#reviewSettingsTransfer !== transfer) return;
-    if (transfer.index === transfer.frames.length - 1 && this.#reviewSettingsOp === transfer.op) {
-      this.#reviewSettingsOp = null;
-    }
-    this.#sending = true;
-    this.#reviewSettingsTurn = false;
-    this.#auxiliaryLast = "review-settings";
-    let written: Promise<void>;
-    try {
-      written = this.#channel.send(transfer.frames[transfer.index]);
-    } catch {
-      written = Promise.reject(new Error("send rejected"));
-    }
-    void written.then(() => {
-      this.#sending = false;
-      if (this.#reviewSettingsTransfer !== transfer) {
-        void this.#drain();
-        return;
-      }
-      transfer.index += 1;
-      if (transfer.index >= transfer.frames.length) {
-        this.#reviewSettingsTransfer = null;
-        this.#diagnostic("review_settings_payload_sent");
-      }
-      void this.#drain();
-    }, () => {
-      this.#sending = false;
-      if (this.#reviewSettingsTransfer !== transfer) {
-        void this.#drain();
-        return;
-      }
-      this.#reviewSettingsTransfer = null;
-      if (this.#reviewSettingsOp === transfer.op) this.#reviewSettingsOp = null;
-      this.#diagnostic("send_failed");
-      // A failed settings frame breaks ordering for every frame behind it, exactly
-      // as for a roster or Saved frame: close through the bounded API.
-      this.#terminateSubscription("send_failed", "send_failed", { closeChannel: true });
-    });
-  }
-
-  /**
-   * Dispatch one coalesced opt-in publication for this binding's current run:
-   * only when the exchange was negotiated, the subscription is live, and its run
-   * has a complete published snapshot. The live opt-in is read HERE, at the
-   * actual write, under a fresh generation, so a reentrant notification during
-   * that read or the authorizer callout supersedes this dispatch and never
-   * publishes the older value. It is a description, never authority.
-   */
-  #dispatchReviewSettingsPolicy(): void {
-    this.#reviewSettingsPolicyDirty = false;
-    const hostRunId = this.#subscriptionRun;
-    if (!this.#reviewSettingsNegotiated()
-      || hostRunId === null
-      || !this.#reviewSettingsRunCurrent(hostRunId)
-      || this.#publishedRun !== hostRunId) {
-      void this.#pump();
-      return;
-    }
-    this.#reviewSettingsPolicyGeneration += 1;
-    const generation = this.#reviewSettingsPolicyGeneration;
-    const enabled = this.#readReviewSettingsEnabled();
-    if (generation !== this.#reviewSettingsPolicyGeneration) return;
-    if (this.#sending) {
-      this.#reviewSettingsPolicyDirty = true;
-      return;
-    }
-    // Policy publication describes even a disabled opt-in, so it needs the live
-    // binding and exact run, but not the opt-in value itself.
-    const authorized = this.#reviewSettingsRunAuthorized(hostRunId) && this.#publishedRun === hostRunId;
-    if (generation !== this.#reviewSettingsPolicyGeneration) return;
-    if (this.#sending) {
-      this.#reviewSettingsPolicyDirty = true;
-      return;
-    }
-    if (!authorized || this.#reviewSettingsPolicyDirty) {
-      void this.#pump();
-      return;
-    }
-    const sent = this.#reviewSettingsPolicySent;
-    if (sent !== null && sent.hostRunId === hostRunId && sent.enabled === enabled) {
-      void this.#pump();
-      return;
-    }
-    let bytes: Buffer;
-    try {
-      bytes = this.#encodeReviewSettings({
-        type: "review_settings_policy",
-        hostRunId,
-        enabled,
-      });
-    } catch {
-      void this.#pump();
-      return;
-    }
-    const record = Object.freeze({ hostRunId, enabled });
-    this.#reviewSettingsPolicySent = record;
-    this.#sendReviewSettingsControl(bytes, () => {
-      if (this.#reviewSettingsPolicySent === record) this.#reviewSettingsPolicySent = null;
-      this.#diagnostic("review_settings_reply_dropped");
-    });
-    this.#diagnostic("review_settings_policy_sent");
+    if (this.#reviewSettings.accept(frame) === "violation") this.#violation();
   }
 
   #onInventory(snapshot: OwningHostInventorySnapshot | undefined): void {
@@ -4004,23 +2578,22 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       // the current run, so the Saved policy description for that run follows it
       // through this same slot. Later roster publications are never Saved
       // authority and publish nothing.
-      if (firstPublication && this.#savedNegotiated()) this.#savedPolicyDirty = true;
+      if (firstPublication) this.#saved?.markPolicyStale();
       // The same first complete snapshot teaches the viewer the current run, so a
       // negotiated Review-settings opt-in description for that run follows it.
-      if (firstPublication && this.#reviewSettingsNegotiated()) this.#reviewSettingsPolicyDirty = true;
+      if (firstPublication) this.#reviewSettings?.markPolicyStale();
       void this.#pump();
       return;
     }
-    // The Saved family (its bounded control outbox, then its window transfer)
-    // alternates with the roster transfer one frame at a time. Saved control
-    // frames do not need a subscription (a refusal can answer a request made
-    // before one); a Saved window does.
-    const savedTransfer = subscribed ? this.#savedTransfer : null;
-    const savedControl = this.#savedControlPending();
-    const reviewSettingsTransfer = subscribed ? this.#reviewSettingsTransfer : null;
-    const reviewSettingsControl = this.#reviewSettingsControlPending();
-    const savedReady = (savedControl || savedTransfer !== null) && (transfer === null || this.#savedTurn);
-    const reviewSettingsReady = (reviewSettingsControl || reviewSettingsTransfer !== null)
+    // Each exchange alternates with the roster transfer one frame at a time, and
+    // decides for itself which of its frames need a live subscription.
+    const saved = this.#saved;
+    const reviewSettings = this.#reviewSettings;
+    const savedReady = saved !== null
+      && saved.hasWork(subscribed)
+      && (transfer === null || this.#savedTurn);
+    const reviewSettingsReady = reviewSettings !== null
+      && reviewSettings.hasWork(subscribed)
       && (transfer === null || this.#reviewSettingsTurn);
     // The two auxiliary families alternate one frame at a time, both with the
     // roster transfer and with each other, so neither can starve the other or the
@@ -4028,13 +2601,11 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     const serveReviewSettings = reviewSettingsReady
       && (!savedReady || this.#auxiliaryLast !== "review-settings");
     if (serveReviewSettings) {
-      if (reviewSettingsControl) this.#pumpReviewSettingsControl();
-      else if (reviewSettingsTransfer !== null) this.#pumpReviewSettingsTransfer(reviewSettingsTransfer);
+      if (reviewSettings.serve() === "continue") this.#pump();
       return;
     }
     if (savedReady) {
-      if (savedControl) this.#pumpSavedControl();
-      else if (savedTransfer !== null) this.#pumpSaved(savedTransfer);
+      if (saved.serve() === "continue") this.#pump();
       return;
     }
     if (transfer === null) return;
@@ -4119,24 +2690,10 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         // Retirement is best effort and never load-bearing for a session.
       }
     }
-    // Saved reads are tied to the live subscription's run, so they end with it.
-    // An accepted resume or delete is NOT touched: it keeps running under the
-    // owner's own lifecycle. The next subscription republishes its own policy.
-    this.#policySent = null;
-    this.#abortSavedRead();
-    // A Review-settings request names the exact live run, so its delivery state
-    // ends with that subscription. The owner's provider is never cancelled; a
-    // completion that arrives later has no matching operation and is ignored.
-    this.#reviewSettingsPolicySent = null;
-    this.#reviewSettingsPolicyDirty = false;
-    this.#discardReviewSettingsAssembly();
-    const reviewSettingsOp = this.#reviewSettingsOp;
-    if (reviewSettingsOp?.kind === "save") {
-      this.#discardReviewSettingsSave(reviewSettingsOp.requestId);
-    }
-    this.#reviewSettingsOp = null;
-    this.#reviewSettingsTransfer = null;
-    this.#reviewSettingsResult = null;
+    // Each exchange decides what of its own work ends with the subscription. The
+    // next subscription republishes its own policies.
+    this.#saved?.retireSubscription();
+    this.#reviewSettings?.retireSubscription();
     this.#reviewSettingsTurn = false;
   }
 
@@ -4210,24 +2767,10 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#discardSpawnAssembly();
       this.#inflightCreate = null;
       this.#inflightRename = null;
-      // Saved bookkeeping is network-delivery bookkeeping too: a pending resume or
-      // delete keeps running under the owner's lifecycle and its result is dropped.
-      this.#savedOp = null;
-      this.#savedTransfer = null;
-      this.#savedResult = null;
-      this.#savedRefusal = null;
-      this.#savedPolicyDirty = false;
-      // Review-settings bookkeeping is delivery-only too: a provider already
-      // running keeps its own lifecycle, and its answer is dropped here.
-      this.#discardReviewSettingsAssembly();
-      this.#reviewSettingsOp = null;
-      this.#reviewSettingsTransfer = null;
-      this.#reviewSettingsResult = null;
-      this.#reviewSettingsRefusal = null;
-      this.#reviewSettingsPolicyDirty = false;
-      this.#reviewSettingsPolicySent = null;
-      this.#discardedReviewSettingsSaves.clear();
-      this.#discardedReviewSettingsSaveOrder.length = 0;
+      // Exchange bookkeeping is network-delivery bookkeeping too: accepted owner
+      // work keeps running under the owner's lifecycle and its result is dropped.
+      this.#saved?.endDelivery();
+      this.#reviewSettings?.dispose();
       if (this.#state !== "finished") {
         // An owner-initiated stop tells the viewer its observations are no
         // longer current; it never fabricates an empty roster.
@@ -4237,18 +2780,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         this.#state = "finished";
         if (reason === "stopped") this.#diagnostic("binding_stopped");
       }
-      // The binding owns its one view and releases it here. Disposal releases
-      // read/resource state only and never cancels accepted resume/delete work.
-      const view = this.#savedView;
-      this.#savedView = null;
-      this.#savedViewDisposed = true;
-      if (view !== null) {
-        try {
-          view.dispose();
-        } catch {
-          // Disposal is best effort.
-        }
-      }
+      this.#saved?.disposeView();
       const detach = this.#detach;
       this.#detach = null;
       if (detach !== null) {
@@ -4359,28 +2891,12 @@ export function createRosterBridgeHost(options: RosterBridgeHostOptions): Roster
   }
   // The Saved pair is all-or-nothing: a view without a live delete policy (or the
   // reverse) is a partial configuration and is refused rather than defaulted.
-  const savedView = options.savedCatalogView;
-  const savedPolicy = options.remoteHistoryDeleteExposed;
-  let saved: SavedProviders | null = null;
-  if (savedView !== undefined || savedPolicy !== undefined) {
-    if (typeof savedView !== "function" || typeof savedPolicy !== "function") {
-      throw new TypeError("roster metadata host requires a Saved view factory and a live delete policy together");
-    }
-    saved = Object.freeze({ createView: savedView, deleteExposed: savedPolicy });
-  }
-  // The Review-settings pair is all-or-nothing for the same reason: a provider
-  // without a live opt-in (or the reverse) could not honour the lane honestly.
-  const reviewSettingsProvider = options.reviewSettingsProvider;
-  const reviewSettingsPolicy = options.remoteReviewSettingsExposed;
-  let reviewSettings: ReviewSettingsProviders | null = null;
-  if (reviewSettingsProvider !== undefined || reviewSettingsPolicy !== undefined) {
-    if (typeof reviewSettingsProvider !== "function" || typeof reviewSettingsPolicy !== "function") {
-      throw new TypeError(
-        "roster metadata host requires a Review-settings provider and a live remote opt-in together",
-      );
-    }
-    reviewSettings = Object.freeze({ handle: reviewSettingsProvider, exposed: reviewSettingsPolicy });
-  }
+  const saved = captureSavedProviders(options.savedCatalogView, options.remoteHistoryDeleteExposed);
+  // The Review-settings pair is all-or-nothing for the same reason.
+  const reviewSettings = captureReviewSettingsProviders(
+    options.reviewSettingsProvider,
+    options.remoteReviewSettingsExposed,
+  );
   // The native pair is all-or-nothing, exactly like Saved: a create provider with
   // no explicit catalog (or the reverse) is a partial configuration and is refused
   // rather than defaulted, so a host can never acknowledge a lane it cannot honour.

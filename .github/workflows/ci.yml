@@ -2181,6 +2181,8 @@ jobs:
           dist-test/tests/settings-persistence.test.js
       - name: Settings command availability
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/settings-cli-availability.test.js
+      - name: Roster bridge Saved and review settings exchanges (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/ownership-exchanges.test.js
       - name: Pi peer replies in reviewer evidence and correction progress
         run: node --test --test-name-pattern="^#1260 Pi receives a SessionSend reply" --test-name-pattern="^#1414 Pi correction progress" dist-test/tests/entrypoint-tool-only-evidence.test.js
       - name: Streaming subtask watches and worker messages

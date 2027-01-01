@@ -20,15 +20,11 @@ import {
   type InstanceProcessPhase,
   type InstanceProcessStopRequest,
 } from "../src/session-host/instance-process";
-import {
-  NativeProviderLaunchOwner,
-  type NativeProviderLaunchRow,
-  type NativeProviderLaunchRun,
-} from "../src/session-host/native-provider-launch";
+import { NativeLaunchArtifacts, NativeLeaseCleanups } from "../src/session-host/native-launch-artifacts";
 import type { NativeReviewSourceHandlers } from "../src/session-host/broker";
 import type { OwnedCodexBackendLease, OwnedCodexBackendReady } from "../src/session-host/native-codex-backend";
 import type { NativeHookEvent } from "../src/session-host/native-hook-protocol";
-import type { OwnedNativeCodexBackendResource } from "../src/session-host/native-provider-launch";
+import type { OwnedNativeCodexBackendResource } from "../src/session-host/native-launch-codex-backend";
 import type { PreparedNativeReviewCheckpoint } from "../src/session-host/native-review-checkpoint";
 import { ManagedReviewContinuations } from "../src/session-host/native-review-continuations";
 import {
@@ -871,34 +867,36 @@ test("process owner answers an expired wait once and leaves later waits to the e
   assert.equal(await patient, true);
 });
 
-test("launch cleanup reads only the settlement phase before it releases a child's files", () => {
-  const unexpected = (): never => assert.fail("launch cleanup asks the manager nothing else");
-  const launches = new NativeProviderLaunchOwner<NativeProviderLaunchRow, NativeProviderLaunchRun>({
-    isStopping: unexpected, isDisposed: unexpected, isCurrentRow: unexpected, shutdownNotice: unexpected,
-    refusesOpaqueDescriptor: unexpected, retireRun: unexpected, rootToolEvidence: unexpected,
-    onBackendReady: unexpected, onBackendSettled: unexpected,
-  }, undefined);
-  const releasedIn = (phase: InstanceProcessPhase, attachedRoute: boolean): string[] => {
+test("launch cleanup reads only the settlement phase before it releases a child's files", async () => {
+  const releasedIn = async (phase: InstanceProcessPhase, attachedRoute: boolean): Promise<string[]> => {
     const released: string[] = [];
-    const hook = (): Promise<never> => { released.push("hook"); return new Promise(() => undefined); };
-    const prompt = (): Promise<boolean> => { released.push("prompt"); return Promise.resolve(true); };
-    const run: NativeProviderLaunchRun = {
-      reviewRequested: false, retired: true, abandoned: false, artifactsReleased: false,
-      mcpLane: { revoked: true }, backgroundJobMayOutliveClient: () => true,
-      lease: { root: null, cleanup: hook },
-    };
-    launches.releaseSettled({
-      id: "row", workspace: "", process: { phase: () => phase },
-      ...(attachedRoute ? { claudeAttachRouting: {} } : {}),
-      nativeInitialPrompt: { lease: { instruction: "", filePath: "", cleanup: prompt }, abandoned: false, released: false },
-    }, run);
-    return released;
+    const artifacts = new NativeLaunchArtifacts({
+      process: { phase: () => phase }, backendUnsettled: () => false, daemonRouted: () => attachedRoute,
+    }, new NativeLeaseCleanups());
+    const prompt = artifacts.stagePrompt({ title: "title", prompt: "prompt" });
+    const promptFile = JSON.parse(/"(?:[^"\\]|\\.)*"/u.exec(prompt.instruction)![0]) as string;
+    artifacts.expect({
+      retired: () => true, backgroundJobMayOutliveClient: () => true,
+      holdStartupCatalog: () => assert.fail("no catalog was staged"),
+    }, { mcp: false, review: false });
+    artifacts.adopt({ nativeHook: { observation: "prepared", lease: {
+      root: null, cleanup: () => { released.push("hook"); return new Promise(() => undefined); },
+    } } });
+    assert.equal(existsSync(promptFile), true);
+    artifacts.release();
+    await settle();
+    if (!existsSync(promptFile)) released.push("prompt");
+    const decided = [...released];
+    artifacts.abandon();
+    await settle();
+    assert.equal(existsSync(promptFile), false, "the case leaves no staged prompt behind");
+    return decided;
   };
-  assert.deepEqual(releasedIn("unattached", false), ["hook"], "a prompt waits for a child or an abandoned launch");
-  assert.deepEqual(releasedIn("live", false), []);
-  assert.deepEqual(releasedIn("exited", false), ["hook", "prompt"]);
-  assert.deepEqual(releasedIn("exited", true), ["prompt"], "a background job may still read the hook files");
-  assert.deepEqual(releasedIn("released", true), ["hook"], "removing the row ends that wait");
+  assert.deepEqual(await releasedIn("unattached", false), ["hook"], "a prompt waits for a child or an abandoned launch");
+  assert.deepEqual(await releasedIn("live", false), []);
+  assert.deepEqual(await releasedIn("exited", false), ["hook", "prompt"]);
+  assert.deepEqual(await releasedIn("exited", true), ["prompt"], "a background job may still read the hook files");
+  assert.deepEqual(await releasedIn("released", true), ["hook"], "removing the row ends that wait");
 });
 
 /* ------------------------------------------------ native review evidence owner */
@@ -915,6 +913,7 @@ const RETIRED_LANE = /this run's native review lane is retired/;
 
 type ReviewBackend = "claude" | "codex";
 type ReviewCall = Parameters<NativeReviewCoordinatorHandle["onReviewRequest"]>;
+type WritableBackend = { -readonly [Key in keyof OwnedNativeCodexBackendResource]: OwnedNativeCodexBackendResource[Key] };
 type ReviewFacts = { -readonly [Key in keyof NativeReviewRunFacts]: NativeReviewRunFacts[Key] };
 
 /** Nothing exists at these paths, so removing this checkpoint is a no-op. */
@@ -955,7 +954,8 @@ class FakeCodexBackend {
   activity: unknown;
   ended = false;
   readonly turns = new Map<string, AbortController>();
-  readonly resource: OwnedNativeCodexBackendResource;
+  readonly lifetime = new AbortController();
+  readonly resource: WritableBackend;
   readonly ready: OwnedCodexBackendReady;
 
   constructor(generation = 0) {
@@ -968,10 +968,10 @@ class FakeCodexBackend {
         : { phase: "candidate", candidateThreadId: root.threadId };
     };
     this.resource = {
-      rowId: REVIEW_ROW, identity, controller: new AbortController(), cancel: Promise.resolve(), resolveCancel: () => undefined,
+      identity, signal: this.lifetime.signal,
       lease: { identity, status: () => ({ phase: this.ended ? "exited" : "ready" }) } as unknown as OwnedCodexBackendLease,
       observationSource: { tuiRootFacts: { current } } as unknown as NonNullable<OwnedNativeCodexBackendResource["observationSource"]>,
-      ready: true, settled: false, observationDelivered: false, retired: false,
+      ready: true, settled: false, retired: false,
     };
     this.ready = {
       tuiRootCallbackFacts: {
@@ -1300,7 +1300,7 @@ test("review owner grants a Codex turn exact scope only while its turn, capture,
   const aborts: readonly ((fixture: Awaited<ReturnType<typeof exact>>) => void)[] = [
     ({ turn }) => turn.abort(),
     ({ harness }) => harness.run.captureLost(),
-    ({ codex }) => codex.resource.controller.abort(),
+    ({ codex }) => codex.lifetime.abort(),
     ({ harness }) => harness.run.retire(),
   ];
   for (const abort of aborts) {

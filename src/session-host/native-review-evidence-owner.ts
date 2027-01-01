@@ -16,12 +16,12 @@ import type { NativeCodexTuiRootCallbackFactsReader } from "./native-codex-tui-r
 import { isNativeConversationId } from "./native-conversation";
 import type { NativeHookEvent } from "./native-hook-protocol";
 import { attachParentReview } from "./native-parent-review";
+import { readNativeReviewLaunchOutcome } from "./native-launch-artifacts";
 import {
 	ownedCodexBackendKnownEnded,
-	readNativeReviewLaunchOutcome,
 	type OwnedCodexBackendBinding,
 	type OwnedNativeCodexBackendResource,
-} from "./native-provider-launch";
+} from "./native-launch-codex-backend";
 import {
 	removeNativeReviewDirectory,
 	type OwnedNativeReviewDirectory,
@@ -761,7 +761,7 @@ export class NativeReviewRun {
 			: lane.codexReaders.get(resource)?.turnSignal?.(request.sessionId, request.turnId);
 		const captureLifetime = lane.captureLifetime?.signal;
 		if (turn && !turn.aborted && captureLifetime && !captureLifetime.aborted) {
-			const fence = AbortSignal.any([turn, captureLifetime, resource.controller.signal]);
+			const fence = AbortSignal.any([turn, captureLifetime, resource.signal]);
 			return { signal: fence, isLive: () => !fence.aborted && this.#ownsLiveCodexBackend(lane, resource) };
 		}
 		if (request.event === "UserPromptSubmit") {

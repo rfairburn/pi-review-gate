@@ -1,11 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import type {
+	NativeClaudeHostedRoute,
 	NativeCliInitialPrompt,
+	NativeCliLaunch,
 	NativeCliLaunchDescriptor,
+	NativeCliLaunchRequest,
 	NativeOwnedCodexBackendObservationSource,
 	OwnedCodexBackendFactory,
 } from "./instances";
 import type { InstanceProcessSettlement } from "./instance-process";
+import type { NativeLaunchDescriptor } from "./launch";
 import {
 	NATIVE_CODEX_OWNED_PROFILE_UNSUPPORTED_CODE,
 	NativeClaudeDaemonRestoreError,
@@ -13,312 +18,188 @@ import {
 	type NativeCodexOwnedLaunchPlan,
 	type NativeCodexOwnedTuiConnection,
 } from "./native-cli-launch";
-import type {
-	OwnedCodexBackendLaunchIdentity,
-	OwnedCodexBackendLease,
-	OwnedCodexBackendReady,
-	OwnedCodexBackendStatus,
-} from "./native-codex-backend";
-import type { RelayedOwnedCodexBackendLaunchRequest } from "./native-codex-owned-composite";
+import type { OwnedCodexBackendReady } from "./native-codex-backend";
 import type { NativeCodexRootToolEvidenceSink } from "./native-codex-root-item-evidence";
 import { isNativeConversationId } from "./native-conversation";
-import type { NativeHookArtifactLease, NativeHookLaunchOutcome } from "./native-hook-launch-prep";
-import { prepareNativeInitialPrompt, type NativeInitialPromptLease } from "./native-initial-prompt";
-import type { NativeMcpArtifactLease, NativeMcpLaunchOutcome } from "./native-mcp-launch-prep";
-import type {
-	NativeReviewHookArtifactLease,
-	NativeReviewHookLaunchOutcome,
-} from "./native-review-hook-launch-prep";
+import {
+	NativeLaunchArtifacts,
+	type NativeLaunchFileObservation,
+	type NativeLeaseCleanups,
+} from "./native-launch-artifacts";
+import {
+	OwnedCodexBackend,
+	readNativeCodexOwnedPlan,
+	type OwnedCodexBackendBinding,
+	type OwnedNativeCodexBackendResource,
+} from "./native-launch-codex-backend";
+import {
+	prepareNativeReviewCheckpoint,
+	removeNativeReviewDirectory,
+	type PreparedNativeReviewCheckpoint,
+} from "./native-review-checkpoint";
+import { resolveWorkspaceDirectory } from "./profiles";
+import { sessionHostStateDir } from "./roster-store";
+import { MAX_NATIVE_CLI_ARGS, type NativeCliBackend } from "./session-backend";
 import type { OwnedConptyReaderSettlement } from "./windows-conpty-reader";
 
 /**
- * Native provider launch preparation, ownership transfer, and cleanup.
+ * The launch transaction of ONE native CLI row incarnation, from the posted row until
+ * everything it acquired beside its PTY has settled.
  *
- * This owner covers what one native CLI launch acquires before (and beside) its PTY:
- * the staged startup prompt, the provider's answer and the hook/MCP/review leases it
- * hands over, and the owned Codex backend's startup handoff. It decides when each of
- * them is adopted, and when it is safe to release.
+ * A row gets one launch before its preparation begins, and the launch runs at most once: a
+ * restart is a new row with a new launch. It owns the order of the steps, the startup
+ * prompt and the provider's staged files, the race against a Stop and a shutdown, the
+ * Claude restore wait, the accepted daemon route, and the owned Codex backend. Every late
+ * answer therefore reaches the launch it was asked by, and no other.
  *
  * `InstanceProcess` owns the PTY, its exit, and its stop ladder. `InstanceManager` keeps
- * everything else: row admission and the observation lifetime of a run. This module never
- * signals a process; it can only ask a backend's own lease to stop. It stores its facts on
- * the manager's row and run records, so there is one source of truth for both.
+ * the row: its admission, lifecycle, and published state, the status observer and its
+ * lanes, and the spawn itself. The launch asks it through the small interfaces below and
+ * never signals a process.
  */
 
-/** The launch-artifact facts of one observed run; the manager owns the run itself. */
-export interface NativeProviderLaunchRun {
-	readonly mcpLane?: {
-		readonly revoked: boolean;
-		readonly codexContinuity?: true;
-		withdrawStartupCatalog?: () => void;
-	};
-	/**
-	 * Whether a Claude background job of this run may outlive its exited client and still
-	 * read the launch files. Asked at each release attempt, never remembered.
-	 */
-	readonly backgroundJobMayOutliveClient: () => boolean;
-	readonly reviewRequested: boolean;
-	readonly readerSettlement?: OwnedConptyReaderSettlement;
-	/** True once the manager retired the run's observation path. */
-	readonly retired: boolean;
-	lease?: NativeHookArtifactLease;
-	mcpLease?: NativeMcpArtifactLease;
-	reviewLease?: NativeReviewHookArtifactLease;
-	abandoned: boolean;
-	artifactsReleased: boolean;
+/** What this row was admitted with. Immutable for the launch. */
+export interface NativeLaunchAdmission {
+	readonly rowId: string;
+	readonly backend: NativeCliBackend;
+	/** The exact conversation this row restores, when it restores one. */
+	readonly resumeConversationId?: string;
+	/** The saved Claude daemon route this row may reattach to. */
+	readonly attachLaunchId?: string;
+	/** #953: present only for the one automatic restoration whose owner opted in to waiting. */
+	readonly restoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void };
 }
 
-/** The launch facts of one row; the manager owns the row and its admission. */
-export interface NativeProviderLaunchRow {
-	readonly id: string;
+/** What one host gives every native launch. */
+export interface NativeLaunchServices {
+	readonly provider: NativeCliLaunch | undefined;
+	readonly backendFactory: OwnedCodexBackendFactory | undefined;
+	readonly claudeAttachSlot: ((rowId: string) => string | undefined) | undefined;
+	readonly env: NodeJS.ProcessEnv;
+	readonly platform: NodeJS.Platform;
+	readonly leaseCleanups: NativeLeaseCleanups;
+}
+
+/** What the caller asked this launch to start. */
+export interface NativeLaunchOrder {
 	readonly workspace: string;
-	/** Settlement only: this owner never reaches, signals, or waits for the PTY. */
+	readonly createWorkspace?: boolean;
+	readonly targetId?: string;
+	readonly initialRequest?: { readonly title: string; readonly prompt: string };
+	/**
+	 * Present only for a freshly cloned workspace: throws once the clone's caller lost its
+	 * authority. Such a child also gets its exact workspace as `PWD` and cwd.
+	 */
+	readonly cloneFence?: () => void;
+}
+
+/** The exact child to spawn. */
+export type NativeLaunchTarget = Pick<NativeLaunchDescriptor, "file" | "args" | "commandLine" | "env" | "cwd">;
+
+/**
+ * What became of one spawn:
+ *
+ * - `wired`: the child is live and observed;
+ * - `detached`: it exited, and its row was closed, while it was being wired;
+ * - `unwired`: the child exists but could not be wired, so it is still owned;
+ * - `none`: no child exists.
+ */
+export type NativeChildSpawn = "wired" | "detached" | "unwired" | "none";
+
+/** Why a launch ended in an error row. */
+export type NativeLaunchFailure =
+	| {
+		readonly stage: "preparation";
+		readonly namedStartup: boolean;
+		readonly refusedOwnedProfile: boolean;
+		readonly restoreProblem?: NativeClaudeDaemonRestoreError["reason"];
+	}
+	/** The synchronous spawn stretch failed before any child existed. */
+	| { readonly stage: "spawn"; readonly namedStartup: boolean }
+	/** The child exists but is not wired: the row must stop it. */
+	| { readonly stage: "wiring" };
+
+/** What the armed observation asks of the provider, and what it can do with the answer. */
+export interface NativeLaunchOffer extends Pick<NativeCliLaunchRequest, "nativeHook" | "nativeMcp" | "nativeReview"> {
+	/** Present when an inbox slot was armed beside a usable hook bootstrap. */
+	readonly claudeInbox?: { readonly requiresMcpLane: boolean };
+	readonly codexCallback: boolean;
+	readonly codexReconnectRecovery: boolean;
+	/** Present only for a lane that can carry a reattached daemon conversation. */
+	readonly rememberRouteOwner?: (conversationId: string, ownerConversationId: string) => void;
+}
+
+/** The status observation armed for this launch. The manager owns it and all of its lanes. */
+export interface NativeLaunchObservation extends NativeLaunchFileObservation {
+	/** Arm this run's lanes and state what the provider is asked to prepare. */
+	offer(workspace: string): NativeLaunchOffer;
+	/** What the provider made of that offer. `route` is the daemon route this launch accepted. */
+	providerAnswered(
+		descriptor: NativeCliLaunchDescriptor,
+		route: NativeClaudeHostedRoute | undefined,
+		reviewRequested: boolean,
+	): void;
+	rootToolEvidence(binding: OwnedCodexBackendBinding): NativeCodexRootToolEvidenceSink | undefined;
+	/** This child gets no callback path, so its inbox slot ends before it exists. */
+	withdrawInbox(): void;
+	/** Bind the observation to the live child, in the same stretch as the spawn. */
+	activate(route: NativeClaudeHostedRoute | undefined): void;
+	/** End the observation's callbacks. The staged files are not its to release. */
+	retire(): void;
+}
+
+/** What the row does about its backend's settlement, in the order the launch runs it. */
+export interface NativeBackendSettlementSteps {
+	/** The backend is settled: withdraw every proof it carried. */
+	withdraw(backend: OwnedNativeCodexBackendResource): void;
+	/** It is retired: end the lane it carried. */
+	endLane(backend: OwnedNativeCodexBackendResource): void;
+	/** The launch's files were released if nothing else reads them: finish the row and report it. */
+	report(backend: OwnedNativeCodexBackendResource): void;
+}
+
+/** The row as its launch sees it. Every answer is read at call time. */
+export interface NativeLaunchRow {
 	readonly process: InstanceProcessSettlement;
-	readonly nativeResumeConversationId?: string;
-	readonly claudeAttachRouting?: unknown;
-	readonly nativeRestoreWait?: { readonly controller: AbortController };
-	nativeInitialPrompt?: OwnedNativeInitialPrompt;
-	nativeNamedStartupMayHaveCreatedThread?: true;
-	nativeCodexBackend?: OwnedNativeCodexBackendResource;
-	nativeCodexBackendGeneration?: number;
-	launchCancel?: Promise<void>;
-	resolveLaunchCancel?: () => void;
-}
-
-/** One backend launch's identity, and its resource once the manager's row retains it. */
-export interface OwnedCodexBackendBinding {
-	readonly identity: OwnedCodexBackendLaunchIdentity;
-	readonly generation: number;
-	resource?: OwnedNativeCodexBackendResource;
-}
-
-/** Manager facts and decisions this owner needs but never makes itself. */
-export interface NativeProviderLaunchHooks<Row, Run> {
-	readonly isStopping: () => boolean;
-	readonly isDisposed: () => boolean;
-	readonly isCurrentRow: (record: Row) => boolean;
-	/** Resolved as soon as the manager begins shutting down or being disposed. */
-	readonly shutdownNotice: () => Promise<void>;
-	/** Whether an answer whose Windows marker cannot be read safely is refused here. */
-	readonly refusesOpaqueDescriptor: () => boolean;
-	/** End the run's observation path. It never releases the run's staged files. */
-	readonly retireRun: (run: Run) => void;
-	/** This launch's review-only evidence sink, or `undefined` when no lane may use it. */
-	readonly rootToolEvidence: (
-		record: Row,
-		run: Run | undefined,
-		binding: OwnedCodexBackendBinding,
-	) => NativeCodexRootToolEvidenceSink | undefined;
-	/** Capture the manager's own private readers, in the stretch that accepted readiness. */
-	readonly onBackendReady: (
-		record: Row,
-		resource: OwnedNativeCodexBackendResource,
-		ready: OwnedCodexBackendReady,
-	) => void;
-	/** Called once, right after `settled` became true on that lease's own settlement. */
-	readonly onBackendSettled: (record: Row, resource: OwnedNativeCodexBackendResource) => void;
+	/** The host began shutting down or was disposed. It never reopens. */
+	closing(): boolean;
+	/** Resolved as soon as `closing` becomes true. */
+	shutdownNotice(): Promise<void>;
+	/** This exact row is still the host's. */
+	current(): boolean;
+	/** A Stop closed this row's admission. */
+	stopRequested(): boolean;
+	/** Publish the canonical workspace; answers the host's own agent directory. */
+	workspaceSelected(workspace: string): string;
+	/** Whether this launch would arm a review lane, which needs a checkpoint beforehand. */
+	armsReview(): boolean;
+	observe(review: PreparedNativeReviewCheckpoint | undefined): NativeLaunchObservation | undefined;
+	/** Spawn and wire the child in one synchronous stretch. Never throws. */
+	spawn(target: NativeLaunchTarget): NativeChildSpawn;
+	launched(): void;
+	failed(failure: NativeLaunchFailure): void;
+	/** Runs in the same stretch that accepted the backend's readiness. */
+	backendReady(backend: OwnedNativeCodexBackendResource, ready: OwnedCodexBackendReady): void;
+	readonly backendSettlement: NativeBackendSettlementSteps;
 }
 
 /** What one provider race produced; only `provided` carries anything of the provider's. */
-export type NativeProviderLaunchOutcome =
+type ProviderOutcome =
 	| { readonly kind: "provided"; readonly descriptor: NativeCliLaunchDescriptor }
 	| { readonly kind: "unsupportedMarked" }
 	| {
 		readonly kind: "failed";
 		readonly refusedOwnedProfile: boolean;
-		readonly daemonRestoreError?: NativeClaudeDaemonRestoreError["reason"];
+		readonly restoreProblem?: NativeClaudeDaemonRestoreError["reason"];
 	}
 	| { readonly kind: "aborted" }
 	| { readonly kind: "cancelled" };
 
-/**
- * The manager's ownership record of one owned Codex backend process (issue #277
- * owning-manager slice).
- *
- * The owner lifecycle token is this record's own object identity: the row's
- * `nativeCodexBackend` slot says whether it is current, and `retired` says whether
- * this manager still expects the run to reach a TUI. Every asynchronous
- * continuation — a readiness answer, a settlement answer, an observer that arrived
- * late — re-checks both, so a retired, replaced, stopped, or disposed run can never
- * spawn or adopt a child.
- *
- * Retirement is a stop INTENT and never a settlement: `settled` is set only by the
- * lease's own positive settlement, which requires that exact child's genuine exit
- * and both captured readers' natural end. An unsettled resource keeps the row live
- * for every authority that asks, however long it takes.
- */
-export interface OwnedNativeCodexBackendResource {
-	readonly rowId: string;
-	readonly identity: OwnedCodexBackendLaunchIdentity;
-	readonly lease: OwnedCodexBackendLease;
-	/** Aborted once at retirement, so a factory that honors it cancels startup too. */
-	readonly controller: AbortController;
-	/**
-	 * Fulfilled once at retirement, for the SAME reason {@linkcode
-	 * OwnedNativeCodexBackendResource.controller} exists but for a different consumer:
-	 * a stop, removal, or disposal that lands while this backend's readiness is pending
-	 * must unblock the launch that is waiting on it. A lease whose banner never arrives
-	 * cannot make a stopped row unanswerable, and racing this promise is what turns
-	 * "the row was stopped" into a finished launch instead of a hung one.
-	 */
-	readonly cancel: Promise<void>;
-	readonly resolveCancel: () => void;
-	/**
-	 * The one observation source of this backend, minted from the fulfilled readiness
-	 * value and handed to this run's observer as-is. Never published anywhere else.
-	 */
-	observationSource?: NativeOwnedCodexBackendObservationSource;
-	/** True only after THIS lease's readiness fulfilled. */
-	ready: boolean;
-	/** True only after THIS lease's own positive settlement. */
-	settled: boolean;
-	/** True once the single observer delivery happened (or was refused as stale). */
-	observationDelivered: boolean;
-	/** True once retirement was requested: no TUI of this launch may exist. */
-	retired: boolean;
-}
-
-/** One launch's owned startup prompt lease and the facts its release depends on. */
-export interface OwnedNativeInitialPrompt {
-	readonly lease: NativeInitialPromptLease;
-	/** True once no child of this launch can ever exist. */
-	abandoned: boolean;
-	/** True once release was decided; the lease's own cleanup runs at most once. */
-	released: boolean;
-	/** The spawned handle's required owned reader, recorded in the spawn stretch. */
-	readerSettlement?: OwnedConptyReaderSettlement;
-}
+const SHUTTING_DOWN = "shutting down; native CLI launch aborted before any child existed";
+const ROW_STOPPED = "session-host: the row was stopped before its native CLI child existed";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * Reads the native hook preparation outcome a launch provider attached to its own
- * descriptor. Anything unrecognized is `undefined`, which the manager treats as
- * "this launch said nothing": the row keeps its unchanged interactive launch and
- * its truthfully-unknown provider status. A `prepared` outcome is only honored
- * when it carries a usable artifact lease, since that lease is the manager's only
- * route to the private files the child was told to read.
- */
-export function readNativeHookLaunchOutcome(value: unknown): NativeHookLaunchOutcome | undefined {
-	if (!isPlainRecord(value)) {
-		return undefined;
-	}
-	const outcome = value as { readonly nativeHook?: unknown };
-	const hook = outcome.nativeHook;
-	if (!isPlainRecord(hook) || typeof hook.observation !== "string") {
-		return undefined;
-	}
-	if (hook.observation === "prepared") {
-		const lease = hook.lease;
-		if (!isPlainRecord(lease) || typeof lease.cleanup !== "function") {
-			return undefined;
-		}
-		return hook as unknown as NativeHookLaunchOutcome;
-	}
-	if (hook.observation === "unavailable") {
-		return hook as unknown as NativeHookLaunchOutcome;
-	}
-	return undefined;
-}
-
-/**
- * Reads the native MCP preparation outcome a launch provider attached to its own
- * descriptor. Anything unrecognized is `undefined`. A `prepared` outcome is only
- * honored when it carries a usable artifact lease.
- */
-export function readNativeMcpLaunchOutcome(value: unknown): NativeMcpLaunchOutcome | undefined {
-	if (!isPlainRecord(value)) {
-		return undefined;
-	}
-	const mcp = (value as { readonly nativeMcp?: unknown }).nativeMcp;
-	if (!isPlainRecord(mcp)) {
-		return undefined;
-	}
-	if (mcp.mcp === "prepared") {
-		const lease = mcp.lease;
-		return isPlainRecord(lease) && typeof lease.cleanup === "function"
-			? mcp as unknown as NativeMcpLaunchOutcome
-			: undefined;
-	}
-	return mcp.mcp === "unavailable" ? mcp as unknown as NativeMcpLaunchOutcome : undefined;
-}
-
-/**
- * Reads the native review-hook preparation outcome a launch provider attached to its
- * own descriptor (#736). Anything unrecognized is `undefined`, which this manager
- * reads the same way as an explicit refusal: this launch armed no review hook, so the
- * lane is dropped and nothing else about the row changes. A `prepared` outcome is only
- * honored when it carries a usable artifact lease, since that lease is this manager's
- * only route to the private plugin directory the child was told to load.
- */
-export function readNativeReviewLaunchOutcome(value: unknown): NativeReviewHookLaunchOutcome | undefined {
-	if (!isPlainRecord(value)) {
-		return undefined;
-	}
-	const review = (value as { readonly nativeReview?: unknown }).nativeReview;
-	if (!isPlainRecord(review)) {
-		return undefined;
-	}
-	if (review.review === "prepared") {
-		const lease = review.lease;
-		return isPlainRecord(lease) && typeof lease.cleanup === "function"
-			? review as unknown as NativeReviewHookLaunchOutcome
-			: undefined;
-	}
-	return review.review === "unavailable" ? review as unknown as NativeReviewHookLaunchOutcome : undefined;
-}
-
-/**
- * Whether this row still owns an owned Codex backend whose settlement is not yet
- * proven. It is the one authority on that question, and it is deliberately not
- * inferred from the row's PTY: the TUI client exiting says nothing about the
- * backend process this manager started, and vice versa.
- */
-export function ownsUnsettledCodexBackend(record: Pick<NativeProviderLaunchRow, "nativeCodexBackend">): boolean {
-	const backend = record.nativeCodexBackend;
-	return backend !== undefined && !backend.settled;
-}
-
-/**
- * The three answers this manager can have about a descriptor's owned Codex plan, and the
- * distinction is the whole point: **absence** is every ordinary launch (spawn exactly what
- * the provider composed, with no backend, endpoint, or bearer anywhere), while a **present
- * value this manager cannot consume** is a provider that claimed an owned launch and
- * attached something broken to it. Treating the second like the first would spawn the
- * standalone descriptor behind an owned request — the substitution this path exists to
- * refuse — so a malformed plan is refused instead, before either factory is called.
- */
-export type OwnedCodexPlanReading
-	= { readonly state: "absent" }
-	| { readonly state: "malformed" }
-	| { readonly state: "plan"; readonly plan: NativeCodexOwnedLaunchPlan };
-
-/**
- * Read the owned Codex backend plan a launch provider attached to its own descriptor.
- *
- * Only a plan this module can actually consume counts as one: the two renderers and the
- * backend base environment are what the owned path needs. A field that is not there at all
- * is `absent`; anything else that is present — `null`, a non-object, a partial object, a
- * non-function renderer, or a non-object base environment — is `malformed`. The value is
- * never read further, echoed, or carried anywhere.
- */
-export function readNativeCodexOwnedPlan(value: unknown): OwnedCodexPlanReading {
-	if (!isPlainRecord(value)) {
-		return { state: "absent" };
-	}
-	const plan = (value as { readonly ownedCodex?: unknown }).ownedCodex;
-	if (plan === undefined) {
-		return { state: "absent" };
-	}
-	if (!isPlainRecord(plan)
-		|| typeof plan.renderBackend !== "function"
-		|| typeof plan.renderTui !== "function"
-		|| !isPlainRecord(plan.backendEnv)) {
-		return { state: "malformed" };
-	}
-	return { state: "plan", plan: plan as unknown as NativeCodexOwnedLaunchPlan };
 }
 
 /**
@@ -332,126 +213,20 @@ function isOwnedCodexProfileRefusal(error: unknown): boolean {
 }
 
 /**
- * Whether one factory answer is the lease this manager can actually own: the four
- * members this module depends on, and the identity it minted for THIS launch. A
- * lease for another id or generation is a foreign object and is refused before any
- * continuation is attached, so a stale or mis-built answer can never be adopted.
+ * The descriptor of one provider race, or this launch's fixed redacted refusal. No lane can
+ * tell a caller what the operator configured.
  */
-function isUsableOwnedCodexBackendLease(value: unknown, identity: OwnedCodexBackendLaunchIdentity): value is OwnedCodexBackendLease {
-	if (!isPlainRecord(value)) {
-		return false;
-	}
-	const lease = value as {
-		readonly identity?: unknown;
-		readonly readiness?: unknown;
-		readonly settlement?: unknown;
-		readonly status?: unknown;
-		readonly requestStop?: unknown;
-	};
-	const leaseIdentity = lease.identity;
-	return isPlainRecord(leaseIdentity)
-		&& leaseIdentity.leaseId === identity.leaseId
-		&& leaseIdentity.generation === identity.generation
-		&& isThenable(lease.readiness)
-		&& isThenable(lease.settlement)
-		&& typeof lease.status === "function"
-		&& typeof lease.requestStop === "function";
-}
-
-/** Whether a value is a promise-like this manager can attach handlers to. */
-function isThenable(value: unknown): boolean {
-	return (typeof value === "object" && value !== null || typeof value === "function")
-		&& typeof (value as { readonly then?: unknown }).then === "function";
-}
-
-/**
- * Whether one owned backend's OWN lease reports that its process is already stopped,
- * exited, or settled.
- *
- * This is a read of the lease's own observation of its child — never an inference from
- * the row's PTY, which knows nothing about this second process, and never an inference
- * from a stop acknowledgement, a stream close, or a timeout. A lease that cannot answer
- * the question is treated as ended: this manager builds a TUI on, and hands out the
- * private capability of, a backend it can positively see is still there.
- */
-export function ownedCodexBackendKnownEnded(resource: OwnedNativeCodexBackendResource): boolean {
-	let status: OwnedCodexBackendStatus;
-	try {
-		status = resource.lease.status();
-	} catch {
-		return true;
-	}
-	if (!isPlainRecord(status)) {
-		return true;
-	}
-	const facts = status as {
-		readonly phase?: unknown;
-		readonly settled?: unknown;
-		readonly stopRequested?: unknown;
-		readonly exitObserved?: unknown;
-	};
-	return facts.settled === true
-		|| facts.exitObserved === true
-		|| facts.stopRequested === true
-		|| facts.phase === "stopping"
-		|| facts.phase === "exited"
-		|| facts.phase === "settled";
-}
-
-/**
- * Whether this exact resource is still the row's backend and may still gain a TUI. The
- * lease is asked last, so a resource this row no longer owns is never consulted.
- */
-export function ownsUsableCodexBackend(
-	record: Pick<NativeProviderLaunchRow, "nativeCodexBackend">,
-	resource: OwnedNativeCodexBackendResource,
-): boolean {
-	return !resource.retired && !resource.settled && record.nativeCodexBackend === resource
-		&& !ownedCodexBackendKnownEnded(resource);
-}
-
-/**
- * Read a ready backend's private TUI connection material: a fresh child-only environment
- * carrying the bearer. Call it once, synchronously, in the stretch that spawns from it;
- * nothing of it ever enters a view, a log, or the row's stored state.
- */
-export function takeOwnedTuiConnection(
-	resource: OwnedNativeCodexBackendResource,
-	ready: OwnedCodexBackendReady,
-	namedStartup: boolean,
-): NativeCodexOwnedTuiConnection {
-	const connection = ready.createTuiConnection();
-	if (!namedStartup) return connection;
-	const namedStartupConversationId = resource.observationSource?.namedStartupConversationId;
-	if (namedStartupConversationId === undefined) {
-		throw new Error("session-host: missing Codex named startup receipt");
-	}
-	return { ...connection, namedStartupConversationId };
-}
-
-/**
- * The descriptor of one provider race, or this launch's fixed redacted refusal.
- *
- * The typed owned-profile refusal maps to one fixed row error and nothing else: the
- * provider's exception object, its message, the configured profile spelling, its path,
- * and its arguments never reach the row, a view, or a log. Every other provider failure
- * keeps the same fixed text, so no lane can tell a caller what the operator configured.
- */
-export function requireProvidedDescriptor(outcome: NativeProviderLaunchOutcome): NativeCliLaunchDescriptor {
+function requireProvidedDescriptor(outcome: ProviderOutcome): NativeCliLaunchDescriptor {
 	switch (outcome.kind) {
 		case "provided":
 			return outcome.descriptor;
 		case "cancelled":
-			// The operator stopped this row while its provider was still preparing. The Stop
-			// already closed admission and retired this run's observation path; here the
-			// launch simply ends, so a provider fulfillment that arrives afterwards creates
-			// no backend and no TUI.
-			throw new Error("session-host: the row was stopped before its native CLI child existed");
+			throw new Error(ROW_STOPPED);
 		case "unsupportedMarked":
 			// A fixed, redacted pre-spawn refusal: never an unmarked fallback.
 			throw new Error("session-host: the native CLI launch provider returned an unsupported marked Windows descriptor");
 		case "aborted":
-			throw new Error("shutting down; native CLI launch aborted before any child existed");
+			throw new Error(SHUTTING_DOWN);
 		case "failed":
 			throw new Error(outcome.refusedOwnedProfile
 				? "session-host: the native CLI launch provider refused an owned Codex backend launch"
@@ -459,611 +234,507 @@ export function requireProvidedDescriptor(outcome: NativeProviderLaunchOutcome):
 	}
 }
 
-/** Prepares, adopts, and releases what native provider launches own beside their PTY. */
-export class NativeProviderLaunchOwner<Row extends NativeProviderLaunchRow, Run extends NativeProviderLaunchRun> {
-	readonly #hooks: NativeProviderLaunchHooks<Row, Run>;
-	readonly #backendFactory: OwnedCodexBackendFactory | undefined;
-	/**
-	 * #1055: every lease cleanup (hook, MCP, review) this owner started and has not seen
-	 * settle. On Windows an MCP lease's cleanup continues across awaited helper runs, so
-	 * manager disposal waits for these too before it reports done.
-	 */
-	readonly #leaseCleanups = new Set<Promise<void>>();
+/**
+ * Validate one native CLI launch descriptor the provider composed, against this
+ * row's own selected canonical workspace, and return a private copy. The
+ * descriptor is the full interactive launch: one executable plus its argv and
+ * environment, applied verbatim at spawn. Requiring the cwd to be exactly the
+ * selected workspace is what keeps one row = one workspace true for a child this
+ * host did not compose; anything else about the provider's argv or environment
+ * is the provider's own decision.
+ */
+function validatedNativeCliDescriptor(value: unknown, workspace: string): NativeLaunchDescriptor {
+	if (!isPlainRecord(value)) {
+		throw new Error("session-host: the native CLI launch provider returned no launch descriptor");
+	}
+	const file = value.file;
+	if (typeof file !== "string" || file.length === 0 || /[\u0000-\u001f\u007f-\u009f]/.test(file)) {
+		throw new Error("session-host: the native CLI launch descriptor must name exactly one executable file");
+	}
+	const args = value.args;
+	if (!Array.isArray(args) || args.length > MAX_NATIVE_CLI_ARGS
+		|| args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
+		throw new Error(`session-host: the native CLI launch descriptor requires at most ${MAX_NATIVE_CLI_ARGS} string arguments`);
+	}
+	// A batch child's Windows command line reaches the pinned public spawn
+	// verbatim, so it is validated as one printable non-empty string and never
+	// silently dropped: a descriptor that carries an unusable one is refused
+	// rather than spawned as a bare interpreter with no command.
+	const commandLine = value.commandLine;
+	if (commandLine !== undefined
+		&& (typeof commandLine !== "string" || commandLine.length === 0 || /[\u0000-\u001f\u007f]/.test(commandLine))) {
+		throw new Error("session-host: the native CLI launch descriptor's Windows command line must be one printable non-empty string");
+	}
+	const env = value.env;
+	if (!isPlainRecord(env)
+		|| Object.values(env).some((entry) => entry !== undefined && typeof entry !== "string")) {
+		throw new Error("session-host: the native CLI launch descriptor requires an environment of string values");
+	}
+	const cwd = value.cwd;
+	if (typeof cwd !== "string" || !isAbsolute(cwd) || realpathSync(cwd) !== workspace) {
+		throw new Error("session-host: the native CLI launch descriptor does not target this row's selected workspace");
+	}
+	return { file, args: [...args], ...(commandLine === undefined ? {} : { commandLine }), env: { ...env } as NodeJS.ProcessEnv, cwd };
+}
 
-	constructor(hooks: NativeProviderLaunchHooks<Row, Run>, backendFactory: OwnedCodexBackendFactory | undefined) {
-		this.#hooks = hooks;
-		this.#backendFactory = backendFactory;
+export class NativeProviderLaunch {
+	readonly #admission: NativeLaunchAdmission;
+	readonly #services: NativeLaunchServices;
+	readonly #row: NativeLaunchRow;
+	readonly #artifacts: NativeLaunchArtifacts;
+	readonly #restoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly controller: AbortController };
+	readonly #cancelled: Promise<void>;
+	#resolveCancelled: () => void = () => undefined;
+	/** True until this launch ended: until then a Stop may have nothing else to act on. */
+	#pending = true;
+	#started = false;
+	#observation?: NativeLaunchObservation;
+	#attachLaunchId?: string;
+	#route?: NativeClaudeHostedRoute;
+	#backend?: OwnedCodexBackend;
+	#backendGenerations = 0;
+
+	constructor(admission: NativeLaunchAdmission, services: NativeLaunchServices, row: NativeLaunchRow) {
+		this.#admission = admission;
+		this.#services = services;
+		this.#row = row;
+		this.#attachLaunchId = admission.attachLaunchId;
+		if (admission.restoreWait !== undefined) {
+			const { onWaiting, onConfigBackoff } = admission.restoreWait;
+			this.#restoreWait = { onWaiting, onConfigBackoff, controller: new AbortController() };
+		}
+		this.#cancelled = new Promise<void>((fulfill) => { this.#resolveCancelled = fulfill; });
+		this.#artifacts = new NativeLaunchArtifacts({
+			process: row.process,
+			backendUnsettled: () => this.ownsUnsettledBackend(),
+			daemonRouted: () => this.#route !== undefined,
+		}, services.leaseCleanups);
+	}
+
+	/** The one owned Codex backend of this launch, kept after it settled. */
+	get backend(): OwnedNativeCodexBackendResource | undefined { return this.#backend; }
+	/** How many backend identities this launch minted, so evidence can name its exact one. */
+	get backendGenerations(): number { return this.#backendGenerations; }
+	/** The daemon route this launch's provider established and this launch accepted. */
+	get route(): NativeClaudeHostedRoute | undefined { return this.#route; }
+	/** The saved daemon route a restart of this row may reattach to. */
+	get attachLaunchId(): string | undefined { return this.#attachLaunchId; }
+	/** A fresh named startup may have created a provider thread, even after settlement. */
+	get mayHaveCreatedNamedThread(): boolean { return this.#backend?.mayHaveCreatedNamedThread === true; }
+
+	/**
+	 * Whether this launch still owns a backend whose settlement is not proven. It is never
+	 * inferred from the row's PTY: neither process's end says anything about the other.
+	 */
+	ownsUnsettledBackend(): boolean {
+		return this.#backend !== undefined && !this.#backend.settled;
 	}
 
 	/**
-	 * Stage a fresh SessionSpawn prompt (issue #493) in a private file the row owns from
-	 * this instant. The provider only ever sees the short generated instruction and the
-	 * exact title. A staging refusal is an ordinary preparation failure.
+	 * Whether a Stop may cancel this launch while it owns no process at all. Only an
+	 * owned-capable Codex launch answers yes, from this host's own facts; no provider is
+	 * asked what it intends to return.
 	 */
-	stageInitialPrompt(record: Row, request: { readonly title: string; readonly prompt: string }): NativeCliInitialPrompt {
-		const lease = prepareNativeInitialPrompt(request.prompt);
-		record.nativeInitialPrompt = { lease, abandoned: false, released: false };
-		return { instruction: lease.instruction, title: request.title };
+	cancellableBeforeChild(): boolean {
+		return this.#pending && this.#services.backendFactory !== undefined && this.#admission.backend === "codex";
 	}
 
 	/**
-	 * Run the provider and race its answer against manager shutdown and this row's own
-	 * cancellation, never against a timeout of its own.
+	 * End the wait for the provider. A launch that reaches its race later still sees it, and
+	 * the restore wait ends with it, so no further inventory probe runs for a stopped row.
+	 */
+	cancel(): void {
+		this.endRestoreWait();
+		this.#resolveCancelled();
+	}
+
+	/** #953: end the startup-restore wait only, as a host shutdown does for every row. */
+	endRestoreWait(): void {
+		try {
+			this.#restoreWait?.controller.abort();
+		} catch {
+			// The launch rechecks its admission before it would create anything.
+		}
+	}
+
+	/** The row failed before its launch could begin: it will never run. */
+	forgo(): void {
+		this.#pending = false;
+	}
+
+	/**
+	 * Prepare and start this row's interactive provider child. Every failure is reported to
+	 * the row; this never rejects for one.
+	 *
+	 * What this path deliberately never does is the point of it: no setup admission
+	 * and no Pi agent-directory initialization, no Pi launch composition, no status
+	 * registration (so no bootstrap token exists for this child anywhere), no
+	 * startup payload, no preload/NODE_OPTIONS or title-columns environment, and no
+	 * Pi status source. The injected provider owns the executable, argv, and
+	 * provider-side environment sanitization.
+	 */
+	async run(order: NativeLaunchOrder): Promise<void> {
+		if (this.#started || !this.#pending) {
+			throw new Error("session-host: a native CLI launch runs at most once");
+		}
+		this.#started = true;
+		const namedStartupTitle = this.#admission.backend === "codex" ? order.initialRequest?.title : undefined;
+		const namedStartup = namedStartupTitle !== undefined;
+		let refusedOwnedProfile = false;
+		let restoreProblem: NativeClaudeDaemonRestoreError["reason"] | undefined;
+		try {
+			// 1. The selected workspace is the only setup fact this row needs: an existing
+			// absolute directory, resolved by the host's one shared resolver, so a native row
+			// accepts exactly the spellings a Pi row accepts. An opted-in row first ensures the
+			// directory exists through that same resolver.
+			order.cloneFence?.();
+			const workspace = resolveWorkspaceDirectory(order.workspace, "the native CLI workspace", {
+				createWorkspace: order.createWorkspace === true,
+			});
+			const agentDir = this.#row.workspaceSelected(workspace);
+			// 1b. The startup prompt is staged BEFORE the provider runs, so the files are never
+			// hidden inside a pending provider promise.
+			const initialPrompt = order.initialRequest === undefined
+				? undefined : this.#artifacts.stagePrompt(order.initialRequest);
+
+			// One macrotask yield so concurrent create/shutdown interleavings are real.
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			if (this.#row.closing()) throw new Error(SHUTTING_DOWN);
+
+			// 2. Resolve the provider's full interactive descriptor before the spawn stretch.
+			const provider = this.#services.provider;
+			if (provider === undefined) {
+				// create() refused this combination already; it still never becomes a Pi launch.
+				throw new Error("session-host: this host has no native CLI launch provider");
+			}
+			// #1055: a launch that would arm a review lane prepares that lane's checkpoint
+			// directory first, asynchronously, which keeps the fixed Windows creator off the
+			// event loop. Every other launch arms in this same stretch.
+			const armsReview = this.#row.armsReview();
+			const review = armsReview
+				? await prepareNativeReviewCheckpoint({ id: this.#admission.rowId, agentDir }, this.#admission.backend)
+				: undefined;
+			const offer = this.#armObservation(workspace, armsReview, review, order.cloneFence);
+			const attachSlot = this.#admission.backend === "claude"
+				&& offer?.nativeMcp !== undefined && offer.nativeHook !== undefined
+				? this.#services.claudeAttachSlot?.(this.#admission.rowId) : undefined;
+			const request = this.#composeRequest(order, workspace, agentDir, offer, attachSlot, initialPrompt);
+			const outcome = await this.#raceProvider(() => {
+				order.cloneFence?.();
+				return provider(this.#admission.backend, request);
+			});
+			// The provider ran across an await: a shutdown that began meanwhile takes this launch.
+			if (this.#row.closing()) throw new Error(SHUTTING_DOWN);
+			if (outcome.kind === "failed") {
+				({ refusedOwnedProfile, restoreProblem } = outcome);
+			}
+			const provided = requireProvidedDescriptor(outcome);
+			const descriptor = validatedNativeCliDescriptor(provided, workspace);
+			if (attachSlot !== undefined) this.#acceptRoute(provided.claudeAttachRouting, offer);
+			this.#observation?.providerAnswered(provided, this.#route, offer?.nativeReview !== undefined);
+
+			// 2b. Only a provider constructed in owned mode attaches a plan, and only such a
+			// launch starts a backend. Its TUI is rendered from that backend's own connection,
+			// so a launch that never became ready never spawns a TUI at all.
+			const reading = readNativeCodexOwnedPlan(provided);
+			if (reading.state === "malformed") {
+				throw new Error("session-host: the owned Codex backend plan is unusable");
+			}
+			const plan = reading.state === "plan" ? reading.plan : undefined;
+			if (namedStartup && plan === undefined) {
+				throw new Error("session-host: a named Codex startup requires an owned backend");
+			}
+			let tui: { readonly plan: NativeCodexOwnedLaunchPlan; readonly connection: NativeCodexOwnedTuiConnection } | undefined;
+			if (plan !== undefined) {
+				// The race already answers a Stop during preparation; one that wins by a microtask
+				// must still not end up with a backend and a TUI behind it.
+				if (this.#row.stopRequested()) throw new Error(ROW_STOPPED);
+				order.cloneFence?.();
+				const backend = this.#startBackend(plan, workspace, namedStartupTitle, offer?.codexReconnectRecovery === true);
+				const ready = await backend.awaitReady({
+					namedStartup,
+					shutdownNotice: () => this.#row.shutdownNotice(),
+					closing: () => this.#row.closing(),
+					rowCurrent: () => this.#row.current(),
+				}, (accepted) => this.#row.backendReady(backend, accepted));
+				// THE final fence, re-proved on THIS continuation: returning from an await is itself
+				// a gap in which a Stop, a shutdown, or the backend's own exit can land. Everything
+				// below is synchronous, so no TUI, and no read of its private connection material,
+				// follows a backend this launch may no longer use.
+				if (this.#row.closing() || this.#row.stopRequested() || !this.#row.current() || !backend.usable()) {
+					throw new Error("session-host: the owned Codex backend is no longer available for TUI startup");
+				}
+				tui = { plan, connection: backend.takeTuiConnection(ready, namedStartup) };
+			}
+
+			// 3. Synchronous spawn stretch: nothing yields until the child is wired, so ownership
+			// is recorded before any child callback can fire.
+			const spawned = this.#spawnChild(() => {
+				const target = tui === undefined
+					? descriptor : validatedNativeCliDescriptor(tui.plan.renderTui(tui.connection), workspace);
+				this.#proveSpawnAdmission(namedStartup);
+				order.cloneFence?.();
+				return order.cloneFence === undefined
+					? target : { ...target, env: { ...target.env, PWD: workspace }, cwd: workspace };
+			});
+			if (spawned === "detached") return;
+			if (spawned === "unwired") {
+				// A child exists, so its staged files stay until its real exit.
+				this.#backend?.retire();
+				this.#observation?.retire();
+				this.#row.failed({ stage: "wiring" });
+				return;
+			}
+			if (spawned === "none") {
+				this.#abandon();
+				this.#row.failed({ stage: "spawn", namedStartup });
+				return;
+			}
+			this.#observation?.activate(this.#route);
+			this.#row.launched();
+		} catch {
+			this.#abandon();
+			this.#row.failed({
+				stage: "preparation", namedStartup, refusedOwnedProfile,
+				...(restoreProblem === undefined ? {} : { restoreProblem }),
+			});
+		} finally {
+			this.#pending = false;
+		}
+	}
+
+	/**
+	 * Arm the OPTIONAL status observation before the provider runs, so the bootstraps it
+	 * hands over are this launch's own and no child can exist whose source is not bound yet.
+	 *
+	 * Whatever ends the stretch before the arming consumed a prepared checkpoint, the
+	 * directory goes back through its identity-checked removal; once consumed, the lane owns
+	 * that removal.
+	 */
+	#armObservation(
+		workspace: string,
+		reviewAwaited: boolean,
+		review: PreparedNativeReviewCheckpoint | undefined,
+		cloneFence: (() => void) | undefined,
+	): NativeLaunchOffer | undefined {
+		try {
+			if (reviewAwaited) {
+				// The preparation was an await, whatever it answered: a stopped row's status
+				// source is never armed, and its provider is never consulted.
+				if (this.#row.closing()) throw new Error(SHUTTING_DOWN);
+				if (this.#row.stopRequested() || !this.#row.current()) throw new Error(ROW_STOPPED);
+			}
+			cloneFence?.();
+			this.#observation = this.#row.observe(review);
+		} finally {
+			if (review !== undefined && !review.consumed) removeNativeReviewDirectory(review.checkpoint);
+		}
+		const observation = this.#observation;
+		if (observation === undefined) return undefined;
+		const offer = observation.offer(workspace);
+		this.#artifacts.expect(observation, {
+			mcp: offer.nativeMcp !== undefined, review: offer.nativeReview !== undefined,
+		});
+		return offer;
+	}
+
+	/** One optional field per armed capability; a launch without it sends no field at all. */
+	#composeRequest(
+		order: NativeLaunchOrder,
+		workspace: string,
+		agentDir: string,
+		offer: NativeLaunchOffer | undefined,
+		attachSlot: string | undefined,
+		initialPrompt: NativeCliInitialPrompt | undefined,
+	): NativeCliLaunchRequest {
+		const { backend, resumeConversationId } = this.#admission;
+		const wait = this.#restoreWait;
+		const inbox = offer?.claudeInbox !== undefined
+			&& (!offer.claudeInbox.requiresMcpLane || offer.nativeMcp !== undefined)
+			? offer.claudeInbox : undefined;
+		return {
+			workspace,
+			env: { ...this.#services.env, ...(order.cloneFence === undefined ? {} : { PWD: workspace }) },
+			...(order.targetId === undefined ? {} : { targetId: order.targetId }),
+			...(offer?.nativeHook === undefined ? {} : { nativeHook: offer.nativeHook }),
+			...(offer?.nativeMcp === undefined ? {} : { nativeMcp: offer.nativeMcp }),
+			...(offer?.nativeReview === undefined ? {} : { nativeReview: offer.nativeReview }),
+			...(resumeConversationId === undefined ? {} : { resumeConversationId }),
+			...(attachSlot === undefined ? {} : { claudeAttachRouting: {
+				stateRoot: sessionHostStateDir(agentDir), slotId: attachSlot,
+				...(this.#attachLaunchId === undefined ? {} : { launchId: this.#attachLaunchId }),
+			} }),
+			...(wait === undefined ? {} : { claudeRestoreWait: {
+				onWaiting: wait.onWaiting, onConfigBackoff: wait.onConfigBackoff, signal: wait.controller.signal,
+			} }),
+			...(initialPrompt === undefined ? {} : { initialPrompt }),
+			...(inbox === undefined ? {} : { claudeInboxCompatibility: true }),
+			...(inbox?.requiresMcpLane === true ? { claudeInboxRequiresNativeMcp: true } : {}),
+			// #682 (Codex callback): only beside this run's own registered MCP lane.
+			...(offer?.codexCallback === true && backend === "codex" && offer.nativeMcp !== undefined
+				? { codexCallbackCompatibility: true } : {}),
+		};
+	}
+
+	/**
+	 * Run the provider and race its answer against the host's shutdown and this row's own
+	 * cancellation, never against a timeout.
 	 *
 	 * Both outcome handlers are attached to the provider promise itself, so EVERY
-	 * fulfillment is accounted for, including one that arrives after this launch was
-	 * already abandoned: whatever that preparation staged becomes owned at once, so a
-	 * late or discarded descriptor can never strand it, and a late rejection never
-	 * surfaces as unhandled. Nothing here waits for an unresolved provider.
-	 *
-	 * This returns the race itself, not an async wrapper: the caller re-proves its own
-	 * admission in the same turn the race settles.
+	 * fulfillment is accounted for, including one that arrives after this launch was already
+	 * abandoned: a late or discarded descriptor can never strand what it staged, and a late
+	 * rejection never surfaces as unhandled. This returns the race itself, so the caller
+	 * re-proves its own admission in the same turn the race settles.
 	 */
-	raceProvider(
-		record: Row,
-		run: Run | undefined,
+	#raceProvider(
 		launch: () => NativeCliLaunchDescriptor | Promise<NativeCliLaunchDescriptor>,
-	): Promise<NativeProviderLaunchOutcome> {
+	): Promise<ProviderOutcome> {
 		const pendingProvider = Promise.resolve().then(launch);
 		return Promise.race([
 			pendingProvider.then(
-				(descriptor): NativeProviderLaunchOutcome => {
-					// #911/#912 Windows: this manager has no supported consumer for a marked
-					// Windows descriptor, so every fulfillment (a late one after a shutdown,
-					// disposal, or cancellation included) is classified FIRST, without running
-					// any of the answer's code and before any of its properties is read: no
-					// lease adoption, validation, spawn, owned backend, or saved-route
-					// association precedes it.
+				(descriptor): ProviderOutcome => {
+					// #911/#912 Windows: this host has no supported consumer for a marked Windows
+					// descriptor, so every fulfillment is classified FIRST, without running any of
+					// the answer's code and before any of its properties is read.
 					const fence = fenceUnsupportedWindowsMarkedDescriptor(descriptor);
-					if (fence.fence === "unauthenticated" || (fence.fence === "opaque" && this.#hooks.refusesOpaqueDescriptor())) {
-						// A copied, forged, or (on Windows) marker-hiding answer: none of
-						// its lane properties is read or adopted.
+					if (fence.fence === "unauthenticated" || (fence.fence === "opaque" && this.#services.platform === "win32")) {
 						return { kind: "unsupportedMarked" };
 					}
-					this.#adoptLeases(record, run, descriptor);
+					this.#artifacts.adopt(descriptor);
 					return { kind: "provided", descriptor };
 				},
-				(error: unknown): NativeProviderLaunchOutcome => ({
+				(error: unknown): ProviderOutcome => ({
 					kind: "failed",
 					refusedOwnedProfile: isOwnedCodexProfileRefusal(error),
-					daemonRestoreError: error instanceof NativeClaudeDaemonRestoreError ? error.reason : undefined,
+					restoreProblem: error instanceof NativeClaudeDaemonRestoreError ? error.reason : undefined,
 				}),
 			),
-			this.#hooks.shutdownNotice().then((): NativeProviderLaunchOutcome => ({ kind: "aborted" })),
-			this.#cancellation(record).then((): NativeProviderLaunchOutcome => ({ kind: "cancelled" })),
+			this.#row.shutdownNotice().then((): ProviderOutcome => ({ kind: "aborted" })),
+			this.#cancelled.then((): ProviderOutcome => ({ kind: "cancelled" })),
 		]);
 	}
 
-	/**
-	 * This row's cancellation notification, created on first need. It is the row-level
-	 * counterpart of {@linkcode NativeProviderLaunchHooks.shutdownNotice}: a native CLI launch
-	 * races it against its provider, so a confirmed Stop of a row whose provider has not
-	 * answered is answered immediately instead of whenever that provider happens to return,
-	 * and a provider that answers later can create neither a backend nor a TUI.
-	 */
-	#cancellation(record: Row): Promise<void> {
-		if (record.launchCancel === undefined) {
-			let resolve: () => void = () => undefined;
-			record.launchCancel = new Promise<void>((fulfill) => { resolve = fulfill; });
-			record.resolveLaunchCancel = resolve;
+	/** Accept the daemon route only for the exact conversation and saved route admitted here. */
+	#acceptRoute(route: NativeClaudeHostedRoute | undefined, offer: NativeLaunchOffer | undefined): void {
+		if (route === undefined) return;
+		const expected = this.#admission.resumeConversationId;
+		if (!isNativeConversationId(route.conversationId) || !/^[0-9a-f]{32}$/u.test(route.launchId)
+			|| (expected !== undefined && expected !== route.conversationId)
+			|| (route.attached && (this.#attachLaunchId !== route.launchId || offer?.rememberRouteOwner === undefined))) {
+			throw new Error("session-host: Claude daemon route does not match the admitted exact conversation");
 		}
-		return record.launchCancel;
+		this.#route = route;
+		if (route.ownerConversationId !== undefined) {
+			offer?.rememberRouteOwner?.(route.conversationId, route.ownerConversationId);
+		}
 	}
 
-	/** Publish that notification once. Idempotent, and it never signals a process. */
-	cancel(record: Row): void {
-		// Created before it is resolved, so a launch that reaches the race afterwards still
-		// sees an already-cancelled row rather than a fresh, unresolved notification.
-		this.#cancellation(record);
-		// #953: the same row-level cancellation ends this row's bounded restore
-		// wait at once, so no further inventory probe runs for a row its operator
-		// already stopped and no late answer can reach a spawn.
-		try {
-			record.nativeRestoreWait?.controller.abort();
-		} catch {
-			// An already-aborted or unabortable signal changes nothing above.
-		}
-		try {
-			record.resolveLaunchCancel?.();
-		} catch {
-			// A resolver failure cannot un-stop the row: the launch also rechecks this row's
-			// closed admission immediately before it would create anything.
-		}
+	/** The accepted route was saved, so a restart may use it. A replaced route answers false. */
+	routeSaved(route: Pick<NativeClaudeHostedRoute, "conversationId">): boolean {
+		if (this.#route === undefined || this.#route !== route) return false;
+		this.#attachLaunchId = this.#route.launchId;
+		return true;
 	}
 
 	/**
-	 * Account for the private files THIS launch's hook preparation staged, on EVERY
-	 * provider fulfillment — including a fulfillment this launch never waited for.
-	 *
-	 * A provider may stage files long before it answers, and this launch may be
-	 * abandoned, or its descriptor refused, in between. Those files are this manager's
-	 * ownership from the moment the provider hands them over, so this handler is
-	 * attached to the provider promise itself and adopts them exactly once. It releases
-	 * them only when this launch is already known to be abandoned (no child of it can
-	 * ever exist); otherwise ownership passes to the run, which follows that child's
-	 * actual settlement. A run whose OBSERVATION SOURCE was retired still owns them:
-	 * the child it is about to spawn may have been told to read them.
+	 * Start this launch's one owned Codex backend and retain it SYNCHRONOUSLY, before
+	 * anything is awaited: from then until its settlement, every stop, removal, disposal,
+	 * and failure reaches it.
 	 */
-	#adoptLeases(
-		record: Row,
-		run: Run | undefined,
-		descriptor: unknown,
-	): void {
-		if (run === undefined || run.artifactsReleased) {
-			// No source was armed for this launch, so nothing here was staged by us and
-			// nothing here is ours to delete.
-			return;
-		}
-		let adopted = false;
-		const outcome = readNativeHookLaunchOutcome(descriptor);
-		if (outcome !== undefined && outcome.observation === "prepared" && run.lease === undefined) {
-			run.lease = outcome.lease;
-			adopted = true;
-		}
-		// The MCP preparation's staged files (#682) are adopted by the same decision,
-		// but only for a run this manager actually armed a lane for: a lease nobody
-		// asked for is not ours to delete.
-		const mcp = run.mcpLane === undefined ? undefined : readNativeMcpLaunchOutcome(descriptor);
-		if (mcp !== undefined && mcp.mcp === "prepared" && run.mcpLease === undefined) {
-			run.mcpLease = mcp.lease;
-			adopted = true;
-			// #911: a revoked lane must not leave a startup catalog a relay could still
-			// answer from; one revoked before this adoption withdraws it at once.
-			const lease = mcp.lease;
-			const withdraw: unknown = (lease as { withdrawStartupCatalog?: unknown }).withdrawStartupCatalog;
-			const lane = run.mcpLane;
-			if (typeof withdraw === "function" && lane !== undefined) {
-				const once = (): void => {
-					try {
-						(withdraw as () => unknown).call(lease);
-					} catch {
-						// The lease keeps the file for its own cleanup to report.
-					}
-				};
-				if (lane.revoked) once();
-				else lane.withdrawStartupCatalog = once;
-			}
-		}
-		// The review lane's staged files (#736) are adopted by the same decision, and for
-		// the same reason: only what THIS launch asked the provider to stage is ours to
-		// delete. The live lane is NOT the question — a Stop or a shutdown clears it while
-		// the provider is still preparing, and the plugin directory that preparation
-		// already staged would otherwise be adopted by nobody and left behind forever.
-		const review = run.reviewRequested ? readNativeReviewLaunchOutcome(descriptor) : undefined;
-		if (review !== undefined && review.review === "prepared" && run.reviewLease === undefined) {
-			run.reviewLease = review.lease;
-			adopted = true;
-		}
-		if (adopted && run.abandoned) {
-			this.#releaseLaunchArtifacts(record, run);
-		}
-	}
-
-	/** Declare that no child of this launch can ever exist, and release what it staged. */
-	abandon(record: Row, run: Run | undefined): void {
-		this.#abandonArtifacts(record, run);
-		this.#abandonInitialPrompt(record);
-	}
-
-	/**
-	 * Release this launch's staged files if every process that may read them has settled.
-	 * The manager calls it on each settlement it witnesses; calls that come too early, or
-	 * again, do nothing.
-	 */
-	releaseSettled(record: Row, run: Run | undefined): void {
-		this.#releaseLaunchArtifacts(record, run);
-		this.#releaseInitialPrompt(record);
-	}
-
-	/**
-	 * Declare that NO child of this launch can ever exist, and release what its hook
-	 * preparation staged. The manager reaches this for exactly two outcomes: a spawn that
-	 * failed before any child, and a pre-spawn or stop-aborted launch.
-	 *
-	 * Marking the run abandoned is what makes the accounting complete for a provider
-	 * that answers after the launch was given up on: its late fulfillment adopts its
-	 * own staged files and releases them on the spot, while shutdown never waits for
-	 * it. Retirement of an OBSERVATION SOURCE never implies abandonment — a retired
-	 * run can still own a live child that is reading those files.
-	 */
-	#abandonArtifacts(
-		record: Row,
-		run: Run | undefined,
-	): void {
-		if (run === undefined) {
-			return;
-		}
-		run.abandoned = true;
-		this.#hooks.retireRun(run);
-		this.#releaseLaunchArtifacts(record, run);
-	}
-
-	/**
-	 * Release this run's staged private artifacts — at most once, and only when this
-	 * run's own settlement makes the cleanup safe.
-	 *
-	 * A run whose child never existed, or whose child has genuinely exited, may clean
-	 * them. A run whose child is still live, or whose required owned reader has not
-	 * positively settled, preserves them: an uncertain ownership chain is never treated
-	 * as if it had finished, and the existing shortening-only confirmation deadline is
-	 * awaited rather than replaced with a fresher window. The lease itself refuses to
-	 * remove anything it did not stage; this manager never guesses at a path.
-	 */
-	#releaseLaunchArtifacts(
-		record: Row,
-		run: Run | undefined,
-	): void {
-		if (run === undefined || run.artifactsReleased) {
-			return;
-		}
-		const lease = run.lease;
-		const mcpLease = run.mcpLease;
-		const reviewLease = run.reviewLease;
-		if (lease === undefined && mcpLease === undefined && reviewLease === undefined) {
-			return;
-		}
-		if (!run.retired) {
-			// The source is still armed and its child may still be reading.
-			return;
-		}
-		if (record.process.phase() === "live") {
-			// A live or unsettled child may still need the files it was told to read.
-			return;
-		}
-		if (ownsUnsettledCodexBackend(record)) {
-			// The owned backend is a SECOND child of this same launch, and it was given the
-			// same hook channel: the TUI's exit never says that child stopped reading, so an
-			// unsettled record preserves the files until that backend's own settlement.
-			return;
-		}
-		if (record.claudeAttachRouting !== undefined && record.process.phase() === "exited"
-			&& run.backgroundJobMayOutliveClient()) {
-			// The background job can outlive this client and still read the launch files.
-			return;
-		}
-		run.artifactsReleased = true;
-		run.lease = undefined;
-		run.mcpLease = undefined;
-		const cleanup = (): void => {
-			if (lease !== undefined) this.#cleanupLease(lease);
-			if (mcpLease !== undefined) this.#cleanupLease(mcpLease);
-			// #736: this launch's review-only plugin directory is the third owned
-			// artifact of the same child, so it follows the same settlement gate and is
-			// never released earlier than the files that child was told to read.
-			if (reviewLease !== undefined) this.#cleanupLease(reviewLease);
-		};
-		const settlement = run.readerSettlement;
-		if (settlement !== undefined && !settlement.settled) {
-			void settlement.confirmSettlement().then(
-				(confirmed) => {
-					if (confirmed) {
-						cleanup();
-					}
-					// An unconfirmed settlement preserves the artifacts instead of pretending.
-				},
-				() => undefined,
-			);
-			return;
-		}
-		cleanup();
-	}
-
-	/**
-	 * Declare that no child of this launch can ever exist, and release its owned
-	 * startup prompt file under the same settlement rule as every other release.
-	 */
-	#abandonInitialPrompt(record: Row): void {
-		const owned = record.nativeInitialPrompt;
-		if (owned === undefined) return;
-		owned.abandoned = true;
-		this.#releaseInitialPrompt(record);
-	}
-
-	/**
-	 * Release this row's owned startup prompt file — at most once, and only when no
-	 * child of its launch can still read it. It follows the same settlement facts as
-	 * the hook artifacts: an abandoned launch (no child ever existed) or an actually
-	 * exited child, never an unsettled owned Codex backend (the TUI's exit says
-	 * nothing about the backend that carries the conversation), and never before a
-	 * required owned reader positively settled. A child still starting or waiting on
-	 * its provider's own trust prompt keeps the file. The lease itself removes only
-	 * the exact file and root it staged, so nothing foreign is ever deleted.
-	 */
-	#releaseInitialPrompt(record: Row): void {
-		const owned = record.nativeInitialPrompt;
-		if (owned === undefined || owned.released) return;
-		if (!owned.abandoned && record.process.phase() !== "exited") return;
-		if (ownsUnsettledCodexBackend(record)) return;
-		owned.released = true;
-		const settlement = owned.readerSettlement;
-		const cleanup = (): void => {
-			try {
-				void Promise.resolve(owned.lease.cleanup()).catch(() => undefined);
-			} catch {
-				// The lease reports its own refusals; a cleanup failure is never a row failure.
-			}
-		};
-		if (settlement !== undefined && !settlement.settled) {
-			void settlement.confirmSettlement().then(
-				(confirmed) => {
-					if (confirmed) cleanup();
-					// An unconfirmed settlement preserves the file instead of pretending.
-				},
-				() => undefined,
-			);
-			return;
-		}
-		cleanup();
-	}
-
-	/** The one call that actually removes this run's own staged files. */
-	#cleanupLease(lease: NativeHookArtifactLease | NativeMcpArtifactLease): void {
-		let cleanup: Promise<unknown>;
-		try {
-			cleanup = Promise.resolve(lease.cleanup());
-		} catch {
-			// The lease reports its own refusals; a cleanup failure is never a row failure.
-			return;
-		}
-		const tracked: Promise<void> = cleanup.then(() => undefined, () => undefined).then(() => {
-			this.#leaseCleanups.delete(tracked);
-		});
-		this.#leaseCleanups.add(tracked);
-	}
-
-	/**
-	 * #1055: wait for every lease cleanup this owner started. Idempotent
-	 * like the review-lane disposal wait: a round drops what it already awaited, so a
-	 * cleanup that never settles its own handler cannot make this spin.
-	 */
-	async awaitLeaseCleanups(): Promise<void> {
-		while (this.#leaseCleanups.size > 0) {
-			const outstanding = [...this.#leaseCleanups];
-			await Promise.allSettled(outstanding);
-			for (const settled of outstanding) this.#leaseCleanups.delete(settled);
-		}
-	}
-
-	/**
-	 * Create this row's owned Codex backend and RETAIN its lease on the record
-	 * SYNCHRONOUSLY, before anything is awaited.
-	 *
-	 * That ordering is the contract: the backend child exists the moment the factory
-	 * returns, so a lease kept only inside a pending promise would be a process this
-	 * manager cannot stop. The factory's answer is validated against the identity this
-	 * manager minted — same lease id, same generation, and the four lease members this
-	 * module actually depends on — before any continuation is attached.
-	 *
-	 * A throw here happens before any backend of this run exists, so it is an ordinary
-	 * preparation failure. It never falls back to the standalone descriptor: a TUI
-	 * attached to nothing owned is the substitution this path refuses.
-	 */
-	createBackend(
-		record: Row,
+	#startBackend(
 		plan: NativeCodexOwnedLaunchPlan,
-		run: Run | undefined,
+		workspace: string,
 		namedStartupTitle: string | undefined,
-	): OwnedNativeCodexBackendResource {
-		const factory = this.#backendFactory;
+		reconnectRecovery: boolean,
+	): OwnedCodexBackend {
+		const factory = this.#services.backendFactory;
 		if (factory === undefined) {
-			// The provider prepared an owned launch this host cannot honor. Refusing is
-			// the only honest answer: no backend, no TUI, and no Pi or standalone fallback.
+			// The provider prepared an owned launch this host cannot honor. Refusing is the only
+			// honest answer: no backend, no TUI, and no Pi or standalone fallback.
 			throw new Error("session-host: this host has no owned Codex backend factory");
 		}
-		if (record.nativeCodexBackend !== undefined) {
-			// One backend per row incarnation, always. A second one would be a process whose
-			// endpoint this row's TUI is not attached to.
-			throw new Error("session-host: this row already owns a Codex backend");
-		}
-		const generation = record.nativeCodexBackendGeneration ?? 0;
-		record.nativeCodexBackendGeneration = generation + 1;
-		const identity: OwnedCodexBackendLaunchIdentity = Object.freeze({ leaseId: randomUUID(), generation });
-		const controller = new AbortController();
-		let resolveCancel: () => void = () => undefined;
-		const cancel = new Promise<void>((fulfill) => {
-			resolveCancel = fulfill;
+		const generation = this.#backendGenerations;
+		this.#backendGenerations = generation + 1;
+		const backend = OwnedCodexBackend.start({
+			factory, generation, plan, workspace, reconnectRecovery, namedStartupTitle,
+			resumeConversationId: this.#admission.resumeConversationId,
+			rootToolEvidence: (binding) => this.#observation?.rootToolEvidence(binding),
 		});
-		const binding: OwnedCodexBackendBinding = { identity, generation };
-		// The manager decides whether this launch may note root evidence, and re-proves it on
-		// every note; it sees the retained resource only once the handoff below happened.
-		const rootToolEvidence = this.#hooks.rootToolEvidence(record, run, binding);
-		let created: unknown;
+		this.#backend = backend;
+		backend.onSettled(() => this.#backendSettled(backend));
+		return backend;
+	}
+
+	/** The last admission check, in the stretch that spawns: a refusal here creates nothing. */
+	#proveSpawnAdmission(namedStartup: boolean): void {
+		// #911/#912: native Windows Claude has ONE callback path, the managed route this
+		// launch's provider published. Every other Windows child gets no inbox transport.
+		if (this.#services.platform === "win32" && this.#route?.windowsManaged !== true) {
+			this.#observation?.withdrawInbox();
+		}
+		if (namedStartup && this.#backend?.usable() !== true) {
+			throw new Error("session-host: the owned Codex backend closed before named TUI spawn");
+		}
+		if (this.#row.closing() || this.#row.stopRequested() || !this.#row.current()) {
+			throw new Error("session-host: native CLI launch admission closed before spawn");
+		}
+	}
+
+	#spawnChild(prepare: () => NativeLaunchTarget): NativeChildSpawn {
+		let target: NativeLaunchTarget;
 		try {
-			const request: RelayedOwnedCodexBackendLaunchRequest = {
-				identity,
-				plan,
-				...(run?.mcpLane?.codexContinuity === true ? { reconnectRecovery: true as const } : {}),
-				...(rootToolEvidence === undefined ? {} : { rootToolEvidence }),
-				signal: controller.signal,
-				workspace: record.workspace,
-				...(namedStartupTitle === undefined ? {} : {
-					namedStartupTitle,
-					noteNamedStartupMayHaveCreatedThread: (possible: boolean) => {
-						if (binding.resource !== undefined && record.nativeCodexBackend === binding.resource) {
-							if (possible) record.nativeNamedStartupMayHaveCreatedThread = true;
-							else delete record.nativeNamedStartupMayHaveCreatedThread;
-						}
-					},
-				}),
-				...(record.nativeResumeConversationId === undefined
-					? {}
-					: { resumeConversationId: record.nativeResumeConversationId }),
-			};
-			created = factory(request);
+			target = prepare();
 		} catch {
-			// The factory reports its own failure; no message, argument, or path of theirs
-			// is ever carried into this row's state.
-			throw new Error("session-host: the owned Codex backend factory produced no lease");
+			return "none";
 		}
-		if (!isUsableOwnedCodexBackendLease(created, identity)) {
-			throw new Error("session-host: the owned Codex backend factory produced an unusable lease");
-		}
-		const lease = created;
-		const retained: OwnedNativeCodexBackendResource = {
-			rowId: record.id,
-			identity,
-			lease,
-			controller,
-			cancel,
-			resolveCancel,
-			ready: false,
-			settled: false,
-			observationDelivered: false,
-			retired: false,
-		};
-		binding.resource = retained;
-		// THE synchronous retention. From this statement until its settlement, this
-		// backend is this row's resource, and every stop, removal, disposal, and failure
-		// path below reaches it — including one whose readiness never arrives.
-		record.nativeCodexBackend = retained;
-		// Settlement is observed, never awaited: it is the only thing that may retire the
-		// row's ownership claim, release this run's staged private files, and let the row
-		// stop reporting a live process. A stop acknowledgement, a stream destroy, a
-		// close, or a timeout can never take its place.
-		void Promise.resolve(lease.settlement).then(
-			() => this.#onBackendSettled(record, retained),
-			() => undefined,
-		);
-		return retained;
+		return this.#row.spawn(target);
+	}
+
+	/** Record the spawned child's required reader, before anything can report its exit. */
+	attachReader(reader: OwnedConptyReaderSettlement | undefined): void {
+		this.#artifacts.attachReader(reader);
 	}
 
 	/**
-	 * Await this row's owned backend's readiness, bounded by this manager's own
-	 * shutdown notification exactly the way the launch provider is, and by this
-	 * resource's own retirement.
-	 *
-	 * A backend that never prints its banner can therefore never hold the host away
-	 * from stopping its existing children, and a row whose operator stopped it is answered
-	 * now rather than whenever its backend happens to speak. When either wins, this
-	 * resource is retired (which requests its exact owned termination) and the launch
-	 * aborts; the readiness answer, whenever it comes, can then spawn nothing.
-	 *
-	 * A rejected readiness value is NOT settlement and never treated as abandonment: the
-	 * backend child may outlive it, and the retained resource keeps the row's resources
-	 * and liveness until the lease itself settles.
+	 * No child of this launch will ever exist. Its files go now, or when a provider that
+	 * answers later hands them over. A backend it started is asked to stop and keeps the
+	 * files until it settles.
 	 */
-	async awaitBackendReady(
-		record: Row,
-		resource: OwnedNativeCodexBackendResource,
-		namedStartup: boolean,
-	): Promise<OwnedCodexBackendReady> {
-		const outcome = await Promise.race([
-			Promise.resolve(resource.lease.readiness).then(
-				(ready) => ({ kind: "ready" as const, ready }),
-				() => ({ kind: "failed" as const }),
-			),
-			this.#hooks.shutdownNotice().then(() => ({ kind: "aborted" as const })),
-			resource.cancel.then(() => ({ kind: "stopped" as const })),
-		]);
-		if (outcome.kind === "aborted" || this.#hooks.isStopping() || this.#hooks.isDisposed()) {
-			this.retireBackend(resource);
-			throw new Error("shutting down; native CLI launch aborted before any child existed");
-		}
-		if (outcome.kind === "stopped") {
-			// A confirmed Stop of this row retired the resource while its readiness was still
-			// pending. The retirement already asked for the exact owned termination; this
-			// launch is over, and its row keeps the backend as unsettled owned work.
-			this.retireBackend(resource);
-			throw new Error("session-host: the row was stopped before its native CLI child existed");
-		}
-		if (outcome.kind !== "ready") {
-			this.retireBackend(resource);
-			throw new Error("session-host: the owned Codex backend did not become ready");
-		}
-		if (resource.retired || record.nativeCodexBackend !== resource || !this.#hooks.isCurrentRow(record)) {
-			// A stop, removal, or replacement landed while readiness was pending. The
-			// retirement that caused it already asked for the exact owned termination; this
-			// late answer adopts nothing and reveals nothing.
-			this.retireBackend(resource);
-			throw new Error("session-host: the owned Codex backend is no longer this row's run");
-		}
-		if (resource.settled || ownedCodexBackendKnownEnded(resource)) {
-			// The backend ended between its banner and this continuation: its own status now
-			// reports a stop request, a witnessed exit, or a positive settlement. A TUI that
-			// attaches to an endpoint that is already gone is the substitution this path
-			// refuses, and an unsettled one stays retained and owned either way.
-			this.retireBackend(resource);
-			throw new Error("session-host: the owned Codex backend ended before its TUI could start");
-		}
-		const { ready } = outcome;
-		const tuiRootFacts = ready.tuiRootFacts;
-		let namedStartupConversationId: string | undefined;
-		if (namedStartup) {
-			// Only the exact lease's composite readiness carries this private receipt,
-			// after native title readback and preparation socket closure. A bare backend
-			// or generic ready shape cannot authorize the named TUI.
-			const receipt = Object.getOwnPropertyDescriptor(ready, "namedStartupConversationId");
-			if (receipt?.enumerable !== false || !isNativeConversationId(receipt.value)
-				|| typeof tuiRootFacts?.current !== "function" || typeof tuiRootFacts?.watch !== "function") {
-				throw new Error("session-host: the owned Codex backend did not prove named startup");
-			}
-			namedStartupConversationId = receipt.value;
-		} else if (ready.namedStartupConversationId !== undefined) {
-			throw new Error("session-host: unexpected Codex named startup receipt");
-		}
-		resource.ready = true;
-		const identity = resource.identity;
-		// The one observation source of this backend, minted once from this fulfilled
-		// lease: its endpoint comes from this lease's own banner, and the bearer stays
-		// reachable only through the accessor. Nothing here is stored on a view or a log.
-		const source: NativeOwnedCodexBackendObservationSource = {
-			leaseId: identity.leaseId,
-			generation: identity.generation,
-			endpoint: ready.endpoint,
-			readObserverBearer: (): string => ready.readObserverBearer(),
-			// Forwarded once, as the exact value this lease's readiness carried: a
-			// bare backend lease simply has none, and the manager never invents one.
-			...(tuiRootFacts === undefined ? {} : { tuiRootFacts }),
-		};
-		if (namedStartupConversationId !== undefined) {
-			Object.defineProperty(source, "namedStartupConversationId", { value: namedStartupConversationId });
-		}
-		resource.observationSource = Object.freeze(source);
-		this.#hooks.onBackendReady(record, resource, outcome.ready);
-		return outcome.ready;
+	#abandon(): void {
+		this.#backend?.retire();
+		this.#observation?.retire();
+		this.#artifacts.abandon();
 	}
 
-	/**
-	 * Request this row's owned backend's exact owned termination, once.
-	 *
-	 * Retirement is a stop INTENT, never a settlement: the record stays on the row with
-	 * `settled` false until the lease's own positive settlement arrives, so the row keeps
-	 * reporting a live process, keeps refusing removal, and keeps its staged private
-	 * files. Both routes below are idempotent by contract, and neither ever signals a
-	 * pid, scans a process name, or touches another row's child.
-	 */
-	retireBackend(resource: OwnedNativeCodexBackendResource | undefined): void {
-		if (resource === undefined || resource.retired) {
-			return;
-		}
-		resource.retired = true;
-		// A launch waiting on this backend's banner stops waiting here, so a stopped row is
-		// answered even if its backend never prints anything and never settles.
-		try {
-			resource.resolveCancel();
-		} catch {
-			// A resolver failure cannot leave the lease unrequested; the calls below are the
-			// authoritative stop either way.
-		}
-		try {
-			resource.controller.abort();
-		} catch {
-			// An accessor failure cannot leave the lease unrequested; the call below is the
-			// authoritative stop and the record stays unsettled either way.
-		}
-		try {
-			resource.lease.requestStop();
-		} catch {
-			// A failed stop request is not a gone process: ownership and barriers stay held.
-		}
+	/** Offer this backend's private facts to an observer, once, while it is still usable. */
+	takeBackendObservation(): NativeOwnedCodexBackendObservationSource | undefined {
+		return this.#backend?.takeObservationSource();
 	}
 
-	/** The only place `settled` is ever set: this lease's own positive settlement. */
-	#onBackendSettled(record: Row, resource: OwnedNativeCodexBackendResource): void {
-		if (resource.settled) {
-			return;
-		}
-		resource.settled = true;
-		this.#hooks.onBackendSettled(record, resource);
+	/** Request the owned backend's termination. It stays owned until its own settlement. */
+	retireBackend(): void {
+		this.#backend?.retire();
+	}
+
+	/** Retire the backend and wait a bounded time. True only for positive settlement, or none owned. */
+	stopBackend(budgetMs: number): Promise<boolean> {
+		if (this.#backend === undefined) return Promise.resolve(true);
+		this.#backend.retire();
+		return this.#backend.settledWithin(budgetMs);
+	}
+
+	/** The row witnessed a settlement: release the files no process can still read. */
+	releaseFiles(): void {
+		this.#artifacts.release();
+	}
+
+	#backendSettled(backend: OwnedCodexBackend): void {
+		const steps = this.#row.backendSettlement;
+		steps.withdraw(backend);
+		// A settled backend is no longer one a TUI may start on.
+		backend.retire();
+		steps.endLane(backend);
+		this.#artifacts.release();
+		steps.report(backend);
 	}
 }

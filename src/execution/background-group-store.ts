@@ -18,8 +18,8 @@
  * by their independently addressed archive files plus aggregate counts, and
  * exact (executionId, taskId) history is recovered lazily from those archives
  * with full integrity and membership checking.
- * Save-tail ordering and the archived-task cache remain caller-owned (the
- * controller), so L9 quiescence semantics do not move with this module.
+ * Save-tail ordering, quiescence (L9), and the archive handles kept between
+ * saves belong to ./background-group-journal.
  */
 import { createHash } from "node:crypto";
 import { readFile, realpath, rm } from "node:fs/promises";
@@ -199,8 +199,6 @@ export interface ReadGroupResult {
 export interface PriorArchiveRecord {
   updatedAt: string;
   integritySha256: string;
-  /** Optional caller-owned group ownership marker (controller bookkeeping only). */
-  executionId?: string;
   /**
    * True when the archive on disk predates execution binding (version 1) and
    * must be rewritten (migrated) instead of reused.

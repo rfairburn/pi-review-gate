@@ -18,7 +18,9 @@ import {
   type BackgroundTaskRecord,
 } from "../../src/execution/background-controller";
 import { normalizeConfig } from "../../src/config";
+import type { ExecutorPoolScheduler } from "../../src/execution/executor-pool";
 import { transitionTaskState } from "../../src/execution/task-state";
+import type { WorkerRun } from "../../src/execution/worker-dispatch";
 import { createState } from "../../src/state";
 import { buildOrCopyRepository } from "./repository-copies";
 
@@ -234,20 +236,54 @@ workerResources: { "default": { selection: { source: "external", id: "unstarted"
   return config;
 }
 
+/** The archive handles the controller's group journal holds, per execution. */
+export interface JournalInternals {
+  residency: Map<string, {
+    bound: Map<string, { updatedAt: string; integritySha256: string }>;
+    legacy?: { entries: Map<string, { updatedAt: string; integritySha256: string }>; indexed: boolean };
+  }>;
+}
+
 export function controllerInternals(controller: BackgroundExecutionController): {
   groups: Map<string, BackgroundExecutionGroup>;
   activeTasks: Map<string, unknown>;
-  archivedTasks: Map<string, unknown>;
+  journal: JournalInternals;
   save: (group: BackgroundExecutionGroup) => Promise<unknown>;
   wake: (task: BackgroundTaskRecord, kind: "completion" | "failure" | "state", content: string) => Promise<void>;
 } {
   return controller as unknown as {
     groups: Map<string, BackgroundExecutionGroup>;
     activeTasks: Map<string, unknown>;
-    archivedTasks: Map<string, unknown>;
+    journal: JournalInternals;
     save: (group: BackgroundExecutionGroup) => Promise<unknown>;
     wake: (task: BackgroundTaskRecord, kind: "completion" | "failure" | "state", content: string) => Promise<void>;
   };
+}
+
+interface WorkerDispatchInternals {
+  /** Registered runs by task id; empty once every worker gave back its slot. */
+  runs: Map<string, WorkerRun>;
+  pool: ExecutorPoolScheduler;
+  /** Slots held for work that has not launched. */
+  claims: ReadonlySet<unknown>;
+  active: number;
+  pumping: boolean;
+  pump: () => Promise<void>;
+}
+
+/** The controller's private worker dispatch. Tests reach it only through here. */
+export function dispatchInternals(controller: object): WorkerDispatchInternals {
+  return (controller as unknown as { dispatch: WorkerDispatchInternals }).dispatch;
+}
+
+/**
+ * Registers a run that never settles and has no worker behind it. It occupies no
+ * slot. Callers delete it from `runs`, or detach, before shutting down.
+ */
+export function simulateRun(controller: object, taskId: string, control?: object): void {
+  dispatchInternals(controller).runs.set(taskId, {
+    control, settled: new Promise<void>(() => undefined),
+  } as unknown as WorkerRun);
 }
 
 /** Settles the oldest unsettled task directly and saves the group. */

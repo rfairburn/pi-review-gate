@@ -538,28 +538,23 @@ test("a repaired current census accepts authenticated archive-index overlap with
     roots.push(archivedSeed.root);
     const archivedSeedTaskId = archivedSeed.tasks[0]!.taskId;
     await settleOldestUnsettled(seed, archivedSeed.executionId, "archive-index seed settled");
-    const internals = controllerInternals(seed) as ReturnType<typeof controllerInternals> & {
-      legacyArchiveHandles: Map<string, {
-        entries: Map<string, { integritySha256: string; updatedAt: string }>;
-        persisted: boolean;
-      }>;
-    };
-    const archiveHandle = internals.archivedTasks.get(`${archivedSeed.executionId}:${archivedSeedTaskId}`) as
-      { integritySha256: string; updatedAt: string } | undefined;
+    const internals = controllerInternals(seed);
+    const residency = internals.journal.residency.get(archivedSeed.executionId);
+    const archiveHandle = residency?.bound.get(archivedSeedTaskId);
     assert.ok(archiveHandle, "the settled inline seed has a genuine production-written archive handle");
-    internals.legacyArchiveHandles.set(archivedSeed.executionId, {
+    residency!.legacy = {
       entries: new Map([[archivedSeedTaskId, {
         integritySha256: archiveHandle!.integritySha256,
         updatedAt: archiveHandle!.updatedAt,
       }]]),
-      persisted: false,
-    });
+      indexed: false,
+    };
 
     // The production save writes this authenticated index before its manifest,
     // then retires the now-inline legacy handle in memory. The durable index is
     // therefore legitimately stale until the next index rewrite.
     await internals.save(internals.groups.get(archivedSeed.executionId)!);
-    assert.equal(internals.legacyArchiveHandles.get(archivedSeed.executionId)?.entries.has(archivedSeedTaskId), false,
+    assert.equal(internals.journal.residency.get(archivedSeed.executionId)?.legacy?.entries.has(archivedSeedTaskId), false,
       "the save retired the redundant in-memory legacy membership");
     const overlap = await readGroup(archivedSeed.root);
     assert.ok(overlap.archiveIndex?.entries[archivedSeedTaskId], "the production writer created an authenticated stale index entry");

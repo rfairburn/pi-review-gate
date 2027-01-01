@@ -1,14 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
+import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import type { ExecutorPoolEntry, ReviewGateConfig, ScheduledTaskReviewOverride } from "../config";
 import { admittedPiCommandOrUndefined } from "../pi-invocation";
 import {
   effectiveReviewEvidenceSettings,
   resolvedWorkerResource,
-  resolvedWorkerResources,
   resolvedWorkerRoute,
   subtaskModelSelectionEnabled,
   workerMessagesEnabled,
@@ -23,43 +21,38 @@ import { configDigest, type ExecutionAssociationsSnapshot } from "../session-sta
 import { materializeLandingConflicts } from "./conflict-materialization";
 import { ConflictGateStore, cloneConflictGate, type ConflictGate as BackgroundConflictGate, type ConflictGateEntry } from "./conflict-gate-store";
 import {
-  collapsedConflictGateRoots,
-  executionBundleIdentity,
-  executionGateIdentity,
   isExecutionPathPositivelyAbsent,
   isRestoredTaskReferenceReleased,
   inspectCollectedBundleReference,
-  persistedConflictGates,
   reconcileExecutionRestore,
-  supersededExecutionRestore,
-  type ExecutionRestoreGroupOutcome,
   type ExecutionRestoreLiveState,
   type ExecutionRestoreResult,
 } from "./restore-reconciliation";
+import { checkRestoredTask, hasQueuedInPlaceContinuation, pauseForRefusedCheck, restartRestoredTask } from "./restore-task-decisions";
+import { RestoreWalkStateMachine, type RestoreWalkClaims } from "./restore-walk";
 import {
   GROUP_VERSION,
   INLINE_SETTLED_TASK_LIMIT,
   MAX_UNSETTLED_TASKS_PER_EXECUTION,
-  readGroup,
-  ownedTaskArchiveIsPositivelyAbsent,
-  readOwnedTaskArchive,
   removeOwnedExecutionRoot,
   ownedWaveRoot,
   removeOwnedWaveRoot,
-  serializeGroupSnapshot,
-  writeGroupSnapshot,
   type BackgroundExecutionGroup,
-  type PriorArchiveRecord,
 } from "./background-group-store";
-import { ExecutorPoolScheduler, type ExecutorPoolLease } from "./executor-pool";
+import { BackgroundGroupJournal } from "./background-group-journal";
+import type { ExecutorPoolLease } from "./executor-pool";
+import { workerModelName, type SubtaskModelInventory } from "./model-selection";
 import {
-  SUBTASK_MODEL_SELECTION_OFF,
-  SubtaskModelRefusal,
-  subtaskModelChoices,
-  subtaskModelRefusal,
-  workerModelName,
-  type SubtaskModelInventory,
-} from "./model-selection";
+  WorkerDispatch,
+  type DispatchOwner,
+  type DispatchRequest,
+  type LaunchNotice,
+  type WorkerCapacitySnapshot,
+  type WorkerLaunch,
+  type WorkerReservation,
+  type WorkerRun,
+  type WorkerRunReports,
+} from "./worker-dispatch";
 import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import { inPlaceWorkerCanResume } from "./inplace/coordinator";
@@ -139,7 +132,6 @@ import type {
   LifecycleSteering,
   LifecycleWake,
   PersistedGroupRevision,
-  RuntimeTaskHandle,
 } from "./task-lifecycle-services";
 import type { InPlaceLifecycleDeps } from "./inplace-task-lifecycle";
 import type { ResearchLifecycleDeps } from "./research-task-lifecycle";
@@ -155,7 +147,7 @@ import {
   type SubtaskWakeKind,
 } from "./subtask-notifications";
 import { notifyDispatchCards } from "./dispatch-cards";
-import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
+import type { ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
 import { GitCheckpointError, isCleanupUnconfirmed, killedChildrenClosed } from "../checkpoint/errors";
 import { isWaveChildCloseUnconfirmedError, readWaveCaptureRecord, waveCaptureEntryRejectionOf } from "./wave-repository";
 import { MAX_CLEANUP_REFUSALS } from "./native-session-refs";
@@ -291,14 +283,7 @@ export interface BackgroundMarkCleanResult {
   completionAggregates?: BackgroundMarkCleanAggregate[];
 }
 
-export interface BackgroundSchedulingSnapshot {
-  configuredWorkerLimit: number;
-  configuredPoolCapacity: number;
-  activeWorkers: number;
-  activePoolLeases: number;
-  availableWorkerSlots: number;
-  availablePoolSlots: number;
-  estimatedImmediatelyAvailableSlots: number;
+export interface BackgroundSchedulingSnapshot extends WorkerCapacitySnapshot {
   dispatchPending: number;
   dispatchAssigned: number;
   globallyDispatchPending: number;
@@ -318,72 +303,13 @@ export interface BackgroundControllerRestoreOptions {
 }
 
 /**
- * #781: what one restore walk positively established about the references its
- * incoming snapshot claimed. It is transient walk state — never persisted, and
- * never a second cleanup ledger: the durable record is only ever rewritten by
- * the controller's normal `associations()` publication, and the shared rule in
- * ./restore-reconciliation is recomputed from this evidence each restore.
+ * One restore() call as an owner handoff. It is current only while it is the
+ * newest restore and nothing detached since its own initial detach.
  */
-interface RestoreWalkEvidence {
-  /** Resolved claimed group root -> what reading it established. */
-  readonly groupOutcomes: Map<string, ExecutionRestoreGroupOutcome>;
-  /** Resolved root of an attached group whose durable rewrite failed. */
-  readonly groupSaveFailures: Map<string, string>;
-  /** Bundle identity -> why canonical adoption failed for that bundle. */
-  readonly bundleAdoptionFailures: Map<string, string>;
-  /** Exact incoming gate identities a drained in-flight clearance cleared. */
-  readonly clearedGateIdentities: Set<string>;
-  /** Task ids whose wave/operation association could not be re-authenticated. */
-  readonly taskRecoveryFailures: Map<string, string>;
-  /**
-   * #781: references this walk cleared from authenticated settled tasks after
-   * proving them collected. Transient walk evidence, never persisted and never
-   * a second ledger: reconciliation takes its claimant snapshot after that
-   * normalization erased the references, so without this a wave this restore
-   * itself proved collected reads as an unclaimed orphan and survives the save.
-   */
-  readonly normalizedClaimants: { readonly taskId: string; readonly waveKey: string }[];
-  /**
-   * The shared classification, set only while this restore still owns the
-   * handoff, tagged with the detach epoch it was proven under so the outer
-   * return can reject one superseded while it crossed the remaining awaits.
-   */
-  result?: { epoch: number; value: ExecutionRestoreResult };
-}
-
-/**
- * #781: the task ids every conflict gate this restore still owes blocks: the
- * gates the live store holds plus the gates the persisted record still requires
- * — a gate whose execution group is gone, or the sibling of a same-root pair the
- * one-gate-per-root store could only install one of, blocks its task just the
- * same — minus the exact gates this session durably cleared during the owner
- * handoff. Derived from the gate records themselves, so there is no second
- * gate ledger and no second rule.
- */
-function requiredRestoreGateTaskIds(
-  associations: ExecutionAssociationsSnapshot,
-  liveGates: readonly BackgroundConflictGate[],
-  clearedGateIdentities: ReadonlySet<string>,
-): Set<string> {
-  const taskIds = new Set<string>(liveGates.map((gate) => gate.taskId));
-  for (const gate of persistedConflictGates(associations)) {
-    if (clearedGateIdentities.has(executionGateIdentity(gate))) continue;
-    taskIds.add(gate.taskId);
-  }
-  return taskIds;
-}
-
-/**
- * #781: the pending instruction an explicit in-place admission carried across a
- * restart, still queued. Such a continuation deliberately has no verified
- * checkpoint — the original admission chose the retained worktree instead — so
- * restore must select the in-place verifier for it, never the strict one.
- */
-function hasQueuedInPlaceContinuation(task: BackgroundTaskRecord): boolean {
-  const pending = task.pendingContinuation;
-  return pending !== undefined && task.commands.find((command) =>
-    command.instructionId === pending.instructionId
-    && command.action === "continue" && command.status === "queued")?.inPlace === true;
+interface RestoreOwner {
+  readonly restore: symbol;
+  /** The detach epoch this restore attaches under; unset until its initial detach began. */
+  epoch?: number;
 }
 
 /**
@@ -545,11 +471,6 @@ function createHostActivitySource(): {
       };
     },
   };
-}
-
-interface QueuedTask {
-  group: BackgroundExecutionGroup;
-  task: BackgroundTaskRecord;
 }
 
 interface BackgroundControllerInput {
@@ -810,9 +731,6 @@ export interface ScheduledStartOptions {
   models?: readonly (string | undefined)[];
 }
 
-/** #673: one call's held worker leases by task index; a hole is a task without a chosen model. */
-type WorkerReservations = ExecutorPoolLease[];
-
 /**
  * #682: an optional trusted, per-call lifecycle guard that a host admission
  * (never request data) hands to a specific controller operation. The
@@ -974,27 +892,38 @@ export class BackgroundExecutionController {
   private activityRestores = 0;
   private startAdmissions = 0;
   private recoveryAdmissions = 0;
-  private readonly runtimes = new Map<string, RuntimeTaskHandle>();
+  /**
+   * Worker slots from claim to settlement (./worker-dispatch): capacity,
+   * reservations, the pump, and live runs. The controller answers its questions
+   * about owners, routes, and durable task state.
+   */
+  private readonly dispatch: WorkerDispatch;
   private readonly pendingForceMerges = new Map<string, PendingForceMerge>();
   /** Reserve command admission before recovery's first await, including bundle adoption. */
   private readonly continuationAdmissions = new Set<string>();
-  private readonly saveTails = new Map<string, Promise<void>>();
+  /**
+   * Group persistence, archive residency, and restoration I/O
+   * (./background-group-journal). The controller keeps the group registry and
+   * decides which groups may be saved.
+   */
+  private readonly journal = new BackgroundGroupJournal({
+    // State mutations always precede save(), so the active-task index is
+    // synchronized in the save's synchronous section: widget and scheduler
+    // reads never traverse settled history.
+    beforeSerialize: (group) => {
+      this.syncActiveTasks(group);
+      this.wakes.retireSettledTaskWatches(group);
+      // Owned-work observation: reflect this group's authoritative active set in
+      // the process-local registry (inert unless the reporter opted in).
+      this.reconcileOwnedActivity(group);
+    },
+    beforeWrite: (context) => this.input.faults?.save?.(context),
+    tailSettled: () => this.signalActivityReadiness(),
+  });
   // A single flush can deliver several callers' commands, including a command
   // enqueued while another caller awaited its adapter. Correlate by identity.
   private readonly steerWarnings = new WeakMap<BackgroundCommandRecord, string>();
   private readonly steeringTails = new Map<string, Promise<void>>();
-  private readonly archivedTasks = new Map<string, { updatedAt: string; integritySha256: string; executionId?: string; legacy?: boolean }>();
-  /**
-   * Finding 15: authenticated membership handles for legacy settled stubs that
-   * are archive-only (evicted from a legacy manifest or covered by the durable
-   * membership index). Entries are scoped per execution so a copied or
-   * colliding archive can never authenticate an old handle in another group.
-   */
-  private readonly legacyArchiveHandles = new Map<string, {
-    entries: Map<string, { integritySha256: string; updatedAt: string }>;
-    /** True once the membership index covering these handles is durably written. */
-    persisted: boolean;
-  }>();
   /** #175/#25: the one authoritative parent-checkpoint ledger (guards,
    * selective checkpointing, review disposition, two-owner composition and
    * receipt-gated retirement). Wave runners consume this same instance. */
@@ -1006,9 +935,10 @@ export class BackgroundExecutionController {
   /**
    * Narrow lifecycle capabilities (./task-lifecycle-services) handed to the
    * extracted per-kind runners. Every durable authority — admission, the
-   * group/task records, runtimes and leases, save/steering tails, command
-   * transitions, gate installation, checkpoints, force-merge/markClean —
-   * stays in this controller; each capability is a live projection.
+   * group/task records, save/steering tails, command transitions, gate
+   * installation, checkpoints, force-merge/markClean — stays in this
+   * controller; runs and leases stay in ./worker-dispatch. Each capability is a
+   * live projection.
    */
   private readonly caps: {
     persistence: LifecyclePersistence;
@@ -1028,16 +958,6 @@ export class BackgroundExecutionController {
   private readonly inplaceDeps: InPlaceLifecycleDeps;
   private readonly waveDeps: WaveLifecycleDeps;
   private recentActivity: RecentBackgroundActivity[] = [];
-  private pool: ExecutorPoolScheduler;
-  private active = 0;
-  /**
-   * #673: worker leases held for a task that has not launched yet, by a call
-   * that chose a model or by dispatch. Each also counts against the session
-   * worker limit, so neither can take the other's slot across an await.
-   */
-  private readonly workerReservations = new Set<ExecutorPoolLease>();
-  /** The attached tasks that chose a model, with their leases; dispatch leaves them alone. */
-  private readonly reservedLaunches = new Map<string, ExecutorPoolLease>();
   private shuttingDown = false;
   /** #1415: save failures are recorded even when a best-effort caller catches
    * them, so shutdown can finish cleanup and still report the failure. */
@@ -1091,10 +1011,6 @@ export class BackgroundExecutionController {
    * detaches. Nothing here withholds a tool or the catalog.
    */
   private readonly restoreOmittedSiblingGates = new Map<string, BackgroundConflictGate>();
-  private pumping = false;
-  private pumpRequested = false;
-  /** Exact restore whose final pump may be requested behind an active pass. */
-  private pumpRequestedRestore?: symbol;
   private scopedModels: string[] = [];
   /** #682: the validated, nonpersisted host-admitted Pi executable, or undefined. */
   private readonly admittedPiCommand: string | undefined;
@@ -1156,7 +1072,46 @@ export class BackgroundExecutionController {
         refreshActivity: () => this.refreshCurrentActivityIntent(),
       });
     }
-    this.pool = new ExecutorPoolScheduler(resolvedWorkerResources(input.config));
+    this.dispatch = new WorkerDispatch({
+      config: () => this.input.config,
+      ownership: {
+        lifetime: () => this.shuttingDown ? "shutdown" : this.detaching > 0 ? "detaching" : "open",
+        current: (restore) => ({ epoch: this.detachEpoch, restore }),
+        owns: (owner) => this.ownsDispatch(owner),
+      },
+      work: {
+        queued: () => [...this.activeTasks.values()].filter(({ task }) => task.state === "queued"),
+        awaitsWorker: ({ group, task }) => this.groups.get(group.executionId) === group && task.state === "queued",
+        route: (group) => this.routeForGroup(group),
+        // Issue #26: an ordinary group with no global route keeps the existing
+        // silent-skip behavior; a scheduled group with a PINNED resource that no
+        // longer resolves fails closed instead of queueing forever.
+        refuseRoute: (request, owner) => request.group.scheduledWorkerResourceId === undefined
+          ? undefined : this.failScheduledRoute(request, owner),
+        preferredEntry: (task) => task.pendingContinuation
+          ? continuationEntryId(task).catch(() => undefined)
+          // #673: a chosen model whose launch an application exit cut short.
+          : task.requestedModel !== undefined ? task.executorEntryId : undefined,
+        settingsDigest: () => configDigest(this.input.config),
+        launchNotice: (request, entry, preferredEntryId, settingsDigest) =>
+          this.launchNotice(request, entry, preferredEntryId, settingsDigest),
+        execute: (launch) => this.executeWorker(launch),
+        runRegistered: () => {
+          this.censusRevision += 1;
+          this.updateIndicator();
+        },
+        runRemoved: (task) => {
+          this.censusRevision += 1;
+          // The owned executor runtime actually settled: reconcile its token
+          // against the remaining ownership (state, force-merge, operation).
+          this.syncOwnedTask(task);
+        },
+        slotFreed: () => {
+          this.updateIndicator();
+          this.signalActivityReadiness();
+        },
+      },
+    });
     this.ledger = new ParentCheckpointLedger({
       config: () => this.input.parentReview?.config() ?? this.input.config,
       state: () => this.parentReviewState(),
@@ -1204,8 +1159,8 @@ export class BackgroundExecutionController {
       },
       executor: {
         routeOf: (group) => this.routeForGroup(group),
-        pool: () => this.pool,
-        acquireAfterRoute: (current, routeOf, signal) => this.pool.acquireAfterRoute(current, routeOf, signal),
+        pool: () => this.dispatch.failoverPool(),
+        acquireAfterRoute: (current, routeOf, signal) => this.dispatch.acquireFailover(current, routeOf, signal),
       },
       steering: {
         prestart: (group, task) => this.incorporatePrestartSteering(group, task),
@@ -1216,7 +1171,7 @@ export class BackgroundExecutionController {
         acknowledgeInterrupt: (task) => this.acknowledgeInterrupt(task),
         flushQueued: (group, task, runtime, control) => this.flushQueuedSteering(group, task, runtime, control),
       },
-      live: { runtime: (taskId) => this.runtimes.get(taskId) },
+      live: { runtime: (taskId) => this.dispatch.run(taskId) },
       gates: {
         install: (gate) => this.setConflictGate(gate),
         gateForTask: (executionId, taskId) => this.gateForTask(executionId, taskId),
@@ -1303,7 +1258,7 @@ export class BackgroundExecutionController {
     this.indicator = new SubtaskIndicator({
       config: () => this.input.config,
       activeTaskEntries: () => [...this.activeTasks.values()],
-      isRuntimeActive: (taskId) => this.runtimes.has(taskId),
+      isRuntimeActive: (taskId) => this.dispatch.isRunning(taskId),
       conflictGatePaths: () => this.conflictGates.size > 0
         ? this.conflictGates.list().flatMap((gate) => [...gate.paths])
         : undefined,
@@ -1342,8 +1297,7 @@ export class BackgroundExecutionController {
   }
 
   refreshPool(): void {
-    this.pool.reconfigure(resolvedWorkerResources(this.input.config));
-    void this.pump();
+    this.dispatch.reconfigure();
   }
 
   syncUiPreferences(): void {
@@ -1500,14 +1454,14 @@ export class BackgroundExecutionController {
       for (const bundle of currentAssociations.bundles) inventory.bundles.set(JSON.stringify(bundle), { ...bundle });
       for (const root of currentAssociations.waveRoots) inventory.waveRoots.add(resolve(root));
 
-      for (const taskId of this.runtimes.keys()) inventory.unresolvedTaskIds.add(taskId);
+      for (const taskId of this.dispatch.runningTaskIds()) inventory.unresolvedTaskIds.add(taskId);
       for (const taskId of this.pendingForceMerges.keys()) inventory.unresolvedTaskIds.add(taskId);
       for (const taskId of this.continuationAdmissions) inventory.unresolvedTaskIds.add(taskId);
       for (const group of this.groups.values()) {
         for (const task of group.tasks) {
           // A persisted non-queued active state without its runtime map is a
           // lost liveness owner, not evidence that execution stopped.
-          if (task.state !== "queued" && isActiveTaskState(task.state) && !this.runtimes.has(task.taskId)) {
+          if (task.state !== "queued" && isActiveTaskState(task.state) && !this.dispatch.isRunning(task.taskId)) {
             inventory.unresolvedTaskIds.add(task.taskId);
           }
         }
@@ -1603,7 +1557,7 @@ export class BackgroundExecutionController {
       || this.activityRestores > 0
       || this.detaching > 0 || this.shuttingDown || this.startAdmissions > 0
       || this.recoveryAdmissions > 0 || this.continuationAdmissions.size > 0
-      || this.saveTails.size > 0) return;
+      || this.journal.pending) return;
     let sessionCwd: string;
     try {
       sessionCwd = resolve(this.input.cwd());
@@ -1618,7 +1572,7 @@ export class BackgroundExecutionController {
       live: group,
       snapshot: { ...group, tasks: group.tasks.map(cloneTask) } as BackgroundExecutionGroup,
     }] as const));
-    const runtimeIds = new Set(this.runtimes.keys());
+    const runtimeIds = new Set(this.dispatch.runningTaskIds());
     const isCurrent = () => {
       if (this.censusRevision !== generation
         || this.detachEpoch !== detachEpoch
@@ -1629,7 +1583,7 @@ export class BackgroundExecutionController {
         || this.startAdmissions !== 0
         || this.recoveryAdmissions !== 0
         || this.continuationAdmissions.size !== 0
-        || this.saveTails.size !== 0) return false;
+        || this.journal.pending) return false;
       try {
         return resolve(this.input.cwd()) === sessionCwd;
       } catch {
@@ -1706,7 +1660,7 @@ export class BackgroundExecutionController {
       }
       try {
         if (expected.invalid || expected.sessionCwd === undefined) return;
-        const { group } = await readGroup(expected.root);
+        const { group } = await this.journal.read(expected.root);
         if (resolve(group.root) !== resolve(expected.root)
           || group.executionId !== expected.executionId
           || resolve(this.sessionCwdOf(group)) !== resolve(expected.sessionCwd)
@@ -1736,7 +1690,7 @@ export class BackgroundExecutionController {
     for (const [executionId, entry] of currentGroups) {
       try {
         const group = entry.snapshot;
-        const restored = await readGroup(group.root);
+        const restored = await this.journal.read(group.root);
         const diskGroup = restored.group;
         const actualRoot = resolve(diskGroup.root);
         const diskSessionCwd = resolve(this.sessionCwdOf(diskGroup));
@@ -1759,7 +1713,7 @@ export class BackgroundExecutionController {
           }
           diskIds.add(task.taskId);
         }
-        for (const taskId of restored.legacyArchives.keys()) {
+        for (const taskId of restored.archives.legacy.keys()) {
           if (!/^task-[0-9a-zA-Z-]+$/.test(taskId)) {
             throw new Error("Authenticated archive membership is malformed.");
           }
@@ -1773,13 +1727,7 @@ export class BackgroundExecutionController {
           if (!diskIds.has(task.taskId)) throw new Error("Current task is absent from its authenticated group record.");
           liveIds.add(task.taskId);
         }
-        for (const [key, archive] of this.archivedTasks) {
-          if (archive.executionId !== executionId && !key.startsWith(`${executionId}:`)) continue;
-          const taskId = key.slice(executionId.length + 1);
-          if (taskId.length === 0) throw new Error("Current archive handle is malformed.");
-          liveIds.add(taskId);
-        }
-        for (const taskId of this.legacyArchiveHandles.get(executionId)?.entries.keys() ?? []) liveIds.add(taskId);
+        for (const taskId of this.journal.handleIds(executionId)) liveIds.add(taskId);
         if (liveIds.size !== diskIds.size || [...diskIds].some((taskId) => !liveIds.has(taskId))) {
           throw new Error("Current task/archive membership differs from the authenticated group.");
         }
@@ -1913,7 +1861,7 @@ export class BackgroundExecutionController {
       && this.detaching === 0
       && !this.shuttingDown
       && (this.startAdmissions > 0 || this.recoveryAdmissions > 0
-        || this.continuationAdmissions.size > 0 || this.saveTails.size > 0);
+        || this.continuationAdmissions.size > 0 || this.journal.pending);
   }
 
   /**
@@ -1961,42 +1909,25 @@ export class BackgroundExecutionController {
     // unknown afterwards.
     this.activityRestores += 1;
     this.censusRevision += 1;
-    const ownerRestore = Symbol("owner-restore");
-    this.activeOwnerRestore = ownerRestore;
-    // #781: what this walk positively established about each claimed reference.
-    // The classification itself is one shared rule (./restore-reconciliation)
-    // computed once the walk settled, so Pi and a hosted native owner restore
-    // cannot diverge about what counts as collected work.
-    const evidence: RestoreWalkEvidence = {
-      groupOutcomes: new Map(),
-      groupSaveFailures: new Map(),
-      bundleAdoptionFailures: new Map(),
-      normalizedClaimants: [],
-      clearedGateIdentities: new Set(),
-      taskRecoveryFailures: new Map(),
-    };
+    const owner: RestoreOwner = { restore: Symbol("owner-restore") };
+    this.activeOwnerRestore = owner.restore;
+    // #781: everything this walk establishes and decides (./restore-walk). The
+    // classification itself is one shared rule (./restore-reconciliation), so Pi
+    // and a hosted native owner restore cannot diverge about collected work.
+    const walk = new RestoreWalkStateMachine(associations);
     // #682: temporary coordinator holds (one per resolved root) keep each
     // incoming gate's root blocked across the owner handoff. They are shared
     // by overlapping restores and released when the current handoff settles:
     // the newest restore exits (after installing its gates, or on failure),
     // or a standalone detach supersedes it.
     try {
-      await this.restoreAdmitted(associations, options, notify, this.restoreGateReservations, evidence, ownerRestore);
-      // #781: validate the published classification at the outer boundary too:
-      // it can be settled, then superseded while it crosses the remaining
-      // awaits before this call returns. A result from another generation is
-      // never handed to the consumer.
-      const settled = evidence.result;
-      return settled !== undefined
-        && this.activeOwnerRestore === ownerRestore
-        && this.detachEpoch === settled.epoch
-        && this.detaching === 0
-        && !this.shuttingDown
-        ? settled.value
-        : supersededExecutionRestore(associations);
+      await this.restoreAdmitted(associations, options, notify, walk, owner);
+      // #781: asked again at the outer boundary: a settled result can still be
+      // superseded while it crosses the remaining awaits before this returns.
+      return walk.outcome(this.ownsRestore(owner));
     } finally {
       this.activityRestores -= 1;
-      this.finishOwnerRestore(ownerRestore);
+      this.finishOwnerRestore(owner.restore);
       // The restore itself invalidated completeness before its first await and
       // can only be re-established now that no restore is in flight: signal the
       // registry's scheduler so a still-unproven activity set is freshly
@@ -2008,33 +1939,37 @@ export class BackgroundExecutionController {
   }
 
   /**
-   * #781: run the shared restore classification for `evidence` while this
-   * restore is still the current owner handoff, and only publish its result if
-   * nothing superseded the restore across the classification's own awaits.
-   * Otherwise the walk's generation is reported superseded with the incoming
-   * record unchanged, so a host can never persist a decision proven against a
-   * snapshot another owner already replaced.
+   * Whether `owner` still holds the handoff. A detach superseding a restore must
+   * win: nothing may be attached, published, or given a save tail after a later
+   * detach completed its quiescence.
+   */
+  private ownsRestore(owner: RestoreOwner): boolean {
+    return !this.shuttingDown && this.detaching === 0 && this.detachEpoch === owner.epoch
+      && this.activeOwnerRestore === owner.restore;
+  }
+
+  /** Work admitted outside the restore that its walk did not observe. */
+  private restoreAdmissionsOpen(): boolean {
+    return this.startAdmissions > 0 || this.recoveryAdmissions > 0
+      || this.continuationAdmissions.size > 0 || this.pendingForceMerges.size > 0;
+  }
+
+  /**
+   * #781: run the shared classification over what the walk established, and report
+   * it only if nothing superseded the restore across the classification's own
+   * awaits. A host can then never persist a decision proven against a snapshot
+   * another owner already replaced.
    */
   private async reconcileRestore(
     associations: ExecutionAssociationsSnapshot,
-    evidence: RestoreWalkEvidence,
-    ownerRestore: symbol,
-    restoreEpoch: number,
-    gatedTaskIds: ReadonlySet<string>,
+    walk: RestoreWalkStateMachine,
+    claims: RestoreWalkClaims,
+    owner: RestoreOwner,
   ): Promise<void> {
     await this.input.faults?.restoreReconciling?.({ kind: "restore" });
-    const result = await reconcileExecutionRestore(associations, this.associations(), {
-      groupOutcomes: evidence.groupOutcomes,
-      groupSaveFailures: evidence.groupSaveFailures,
-      bundleAdoptionFailures: evidence.bundleAdoptionFailures,
-      clearedGateIdentities: evidence.clearedGateIdentities,
-      collapsedGateRoots: collapsedConflictGateRoots(associations),
-      taskRecoveryFailures: evidence.taskRecoveryFailures,
-    }, this.restoreLiveState(gatedTaskIds, evidence.normalizedClaimants));
-    // The classification awaited. A detach, shutdown, or newer restore that
-    // took over in the meantime invalidates it entirely.
-    if (this.shuttingDown || this.detaching > 0 || this.detachEpoch !== restoreEpoch || this.activeOwnerRestore !== ownerRestore) return;
-    evidence.result = { epoch: restoreEpoch, value: result };
+    // A detach during that hook does not stop the classification, only its result.
+    const result = await reconcileExecutionRestore(associations, this.associations(), walk.evidence(), this.restoreLiveState(claims));
+    if (walk.proceed(this.ownsRestore(owner))) walk.reconciled(result);
   }
 
   /**
@@ -2056,9 +1991,8 @@ export class BackgroundExecutionController {
     associations: ExecutionAssociationsSnapshot,
     options: BackgroundControllerRestoreOptions,
     notify: ((message: string) => void | Promise<void>) | undefined,
-    reservations: Map<string, () => void>,
-    evidence: RestoreWalkEvidence,
-    ownerRestore: symbol,
+    walk: RestoreWalkStateMachine,
+    owner: RestoreOwner,
   ): Promise<void> {
     this.censusRevision += 1;
     // The restoration boundary is the ONLY activity authority: the association
@@ -2076,19 +2010,15 @@ export class BackgroundExecutionController {
     // channel is invalidated independently of the ownership channel.
     this.ownedActivity.markUncertain();
     this.markCurrentIntentUncertain();
-    // #25 multi-target: the persisted outstanding gates this restore installs
-    // (one per source root; legacy single-gate snapshots fall back to
-    // conflictGate), keyed by resolved root.
-    const incoming = new Map((associations.conflictGates
-      ?? (associations.conflictGate ? [associations.conflictGate] : []))
-      .map((persisted) => [resolve(persisted.sourceRoot), persisted as BackgroundConflictGate] as const));
     // #682: reserve every incoming root BEFORE the initial detach releases the
     // prior owner's gates, so a coordinator waiter queued on that root cannot
     // enter during the awaits before the incoming gate is installed.
-    const reserve = (key: string): void => {
-      if (!reservations.has(key)) reservations.set(key, this.conflictGates.reserve(key, "Conflict gate restore in progress."));
+    const reserve = (root: string): void => {
+      if (!this.restoreGateReservations.has(root)) {
+        this.restoreGateReservations.set(root, this.conflictGates.reserve(root, "Conflict gate restore in progress."));
+      }
     };
-    for (const key of incoming.keys()) reserve(key);
+    for (const root of walk.begin()) reserve(root);
     // #682: crossed operations still in flight now (and drained by the
     // initial detach) can create or clear a gate for an execution group this
     // restore reattaches after the incoming snapshot was taken — before or
@@ -2106,125 +2036,35 @@ export class BackgroundExecutionController {
     for (const group of this.groups.values()) {
       this.restoringGateGroupRoots.set(group.executionId, resolve(group.root));
     }
-    const restoredRoots = new Set((associations.groupRoots ?? []).map((root) => resolve(root)));
-    const persistedGates = persistedConflictGates(associations);
-    const persistedGateIdentities = new Set(persistedGates.map(executionGateIdentity));
-    // Operations whose dead bundle reference was normalized off a settled task
-    // by this walk; accounted for in the adoption pass below.
-    const normalizedOperations = new Set<string>();
     const initialDetach = this.detachOwner(() => {
-      // Group identity comes from the roots recorded when each overlapping
-      // restore began: an earlier restore may already have cleared the live
-      // groups and store this finalizer would otherwise consult.
-      const reattached = (gate: BackgroundConflictGate): boolean => {
-        const root = this.restoringGateGroupRoots.get(gate.executionId);
-        return root !== undefined && restoredRoots.has(root);
-      };
-      const cleared = new Set<BackgroundConflictGate>();
-      for (const changes of this.restoringGateChanges) {
-        for (const gate of changes.cleared) {
-          cleared.add(gate);
-          // #781: this session durably cleared this exact gate, which is
-          // positive evidence for reconciliation (unlike an unexplained
-          // absence). Identity, never source root: a same-root sibling the
-          // snapshot also carries was not cleared and stays required. The
-          // cleared record is still never adopted or removed.
-          const identity = executionGateIdentity(gate);
-          if (persistedGateIdentities.has(identity)) evidence.clearedGateIdentities.add(identity);
-        }
-      }
-      // Rebuild the per-root selection from the gates that are still required.
-      // A cleared gate must not delete its root's whole entry: the store holds
-      // one gate per root, so the last still-required sibling is installed in
-      // its place rather than leaving the root unblocked.
-      incoming.clear();
-      for (const gate of persistedGates) {
-        const identity = executionGateIdentity(gate);
-        if (evidence.clearedGateIdentities.has(identity)) continue;
-        const key = resolve(gate.sourceRoot);
-        incoming.set(key, gate as BackgroundConflictGate);
-        reserve(key);
-      }
-      const current = new Map(this.conflictGates.entries().map(({ key, gate }) => [key, gate] as const));
-      for (const changes of this.restoringGateChanges) {
-        for (const gate of changes.created) {
-          const key = resolve(gate.sourceRoot);
-          // The incoming snapshot wins when it supplies its own gate for the
-          // root; a created gate that was later cleared, or superseded by a
-          // different live gate, is never carried.
-          if (!reattached(gate) || cleared.has(gate) || incoming.has(key)) continue;
-          const live = current.get(key);
-          if (live !== undefined && !isDeepStrictEqual(live, gate)) continue;
-          incoming.set(key, gate);
-          reserve(key);
-        }
-      }
-      // #781: the store keeps one gate per source root, so a record carrying
-      // two distinct gates for one root can install only one. Every still
-      // required gate the selection does not carry stays an owner-specific hold
-      // — reported by the shared result, blocking its task and group, and
-      // refusing a clearance that would silently unblock its root.
-      // This restore replaced the attached owner, so the outgoing owner's holds
-      // are dropped wholesale rather than merged: a sibling an earlier owner
-      // held must never make this owner's clearance refuse on that owner's task.
+      const { blockedRoots, heldGates } = walk.drained({
+        changes: this.restoringGateChanges,
+        groupRoots: this.restoringGateGroupRoots,
+        installedGates: this.conflictGates.entries(),
+      });
+      for (const root of blockedRoots) reserve(root);
+      // #781: the outgoing owner's holds are dropped wholesale rather than
+      // merged: a sibling an earlier owner held must never make this owner's
+      // clearance refuse on that owner's task.
       this.restoreOmittedSiblingGates.clear();
-      for (const gate of persistedGates) {
-        const identity = executionGateIdentity(gate);
-        if (evidence.clearedGateIdentities.has(identity)) continue;
-        const installed = incoming.get(resolve(gate.sourceRoot));
-        if (installed !== undefined && executionGateIdentity(installed) === identity) continue;
-        this.restoreOmittedSiblingGates.set(identity, gate as BackgroundConflictGate);
-      }
+      for (const [identity, gate] of heldGates) this.restoreOmittedSiblingGates.set(identity, gate);
     });
-    const restoreEpoch = this.detachEpoch;
+    owner.epoch = this.detachEpoch;
     await initialDetach;
-    // A detach superseding this restore must win: never reattach a group (or
-    // register a save tail) after a later detach completed its quiescence.
-    const restoreIsCurrent = () =>
-      !this.shuttingDown && this.detaching === 0 && this.detachEpoch === restoreEpoch
-      && this.activeOwnerRestore === ownerRestore;
-    if (!restoreIsCurrent()) return;
-    // #781: a settled task still blocked by a conflict gate — one this snapshot
-    // carries (they are installed later in this walk) or one already live —
-    // keeps its wave and bundle references, exactly as artifact cleanup defers
-    // it. Task identity is the gate's own durable record, so no second ledger.
-    // Derived from the post-drain selection, so a gate created during the drain
-    // protects its task and a drained clearance does not unblock a sibling.
-    const gatedTaskIds = requiredRestoreGateTaskIds(associations, [...incoming.values()], evidence.clearedGateIdentities);
+    const proceed = (): boolean => walk.proceed(this.ownsRestore(owner));
+    if (!proceed()) return;
+    const gatedTaskIds = walk.detached();
     if (this.retiredCensus) {
       this.retiredCensus.detachComplete = false;
       this.retiredCensus.detachedRevision = undefined;
     }
     this.censusRevision += 1;
-    const roots = associations.groupRoots ?? [];
-    // A roster that is entirely ABSENT is not an authoritative empty owned set:
-    // such a snapshot cannot prove this session owned no execution groups, so
-    // cleanup ownership stays fail-closed. This is the ownership channel only —
-    // current-runtime activity is derived from work this runtime actually
-    // admitted or resumed, so the same snapshot remains a truthful idle zero
-    // there (see runCurrentActivityCensus).
-    const associationRosterAbsent = !Array.isArray(associations.groupRoots)
-      || !Array.isArray(associations.bundles)
-      || !Array.isArray(associations.waveRoots);
-    let restoreAccounted = !associationRosterAbsent;
-    // Activity completeness is tracked SEPARATELY from ownership recovery: a
-    // task record that was read has an observed state (so its activity is
-    // known), even when its retained cleanup association could not be
-    // recovered and ownership must stay unknown. Current-runtime work starts
-    // complete: nothing was admitted or resumed yet, so a restore that attaches
-    // no live group is a known zero. Only a still-live in-memory group whose
-    // durable record this restore could not reauthenticate keeps it unknown.
-    let restoreActivityAccounted = true;
-    let durabilityNoticeFailed = false;
-    let durabilityNoticeError: unknown;
-    for (const root of roots) {
-      if (!restoreIsCurrent()) return;
-      let durabilityFailure: unknown;
-      let durabilityFailed = false;
-      let groupForDurabilityNotice: BackgroundExecutionGroup | undefined;
+    for (const root of associations.groupRoots ?? []) {
+      if (!proceed()) return;
+      let unsaved: { readonly group: BackgroundExecutionGroup; readonly error: unknown } | undefined;
       try {
-        const restored = await readGroup(root);
-        if (!restoreIsCurrent()) return;
+        const restored = await this.journal.read(root);
+        if (!proceed()) return;
         const group = restored.group;
         bindApplicationSession(group, this.input.applicationSession);
         // #25: session identity is anchored to the parent session's directory
@@ -2232,244 +2072,83 @@ export class BackgroundExecutionController {
         if (resolve(this.sessionCwdOf(group)) !== resolve(this.input.cwd())) {
           throw new Error(`execution session cwd ${this.sessionCwdOf(group)} does not match ${resolve(this.input.cwd())}`);
         }
-        // Finding 15: seed archive-reuse metadata only for tasks that restored
-        // inline (the bounded recent settled window); evicted settled tasks
-        // stay archive-only and are recovered lazily per exact task handle, so
-        // restore never eagerly hydrates every historical archive. Legacy
-        // (version-1) archives are flagged for one-time migration on their
-        // next archive write and authenticated via their manifest-covered
-        // hashes until then.
-        const inlineTaskIds = new Set(group.tasks.map((task) => task.taskId));
-        for (const [taskId, archive] of restored.archives) {
-          if (inlineTaskIds.has(taskId)) {
-            this.archivedTasks.set(this.archiveHandleKey(group.executionId, taskId), {
-              updatedAt: archive.updatedAt,
-              integritySha256: archive.integritySha256,
-              executionId: group.executionId,
-              legacy: archive.legacy === true,
-            });
-          }
-        }
-        // Legacy evicted stubs (and any durable membership index from a prior
-        // compaction) authenticate exact historical handles for this group.
-        const legacyHandles = new Map<string, { integritySha256: string; updatedAt: string }>();
-        for (const [taskId, entry] of restored.legacyArchives) {
-          legacyHandles.set(taskId, { integritySha256: entry.archiveIntegritySha256, updatedAt: entry.updatedAt });
-        }
-        if (restored.archiveIndex) {
-          for (const [taskId, entry] of Object.entries(restored.archiveIndex.entries)) {
-            if (!legacyHandles.has(taskId)) legacyHandles.set(taskId, { integritySha256: entry.archiveIntegritySha256, updatedAt: entry.updatedAt });
-          }
-        }
-        if (legacyHandles.size > 0) {
-          // Review pass 3: the handles are durably persisted (no rewrite on
-          // the next save) exactly when they match the durable membership
-          // index restored above — comparing ids, hashes, and timestamps, not
-          // just counts, so any divergence still forces a rewrite.
-          const durableEntries = restored.archiveIndex?.entries;
-          const alreadyPersisted = durableEntries !== undefined
-            && legacyHandles.size === Object.keys(durableEntries).length
-            && [...legacyHandles].every(([taskId, entry]) => {
-              const durable = durableEntries[taskId];
-              return durable?.archiveIntegritySha256 === entry.integritySha256
-                && durable.updatedAt === entry.updatedAt;
-            });
-          this.legacyArchiveHandles.set(group.executionId, {
-            entries: legacyHandles,
-            // Handles sourced from the durable index are already persisted;
-            // manifest-evicted legacy stubs still need their index write.
-            persisted: alreadyPersisted,
-          });
-        }
+        // The handles are installed once the group proved to be this session's,
+        // before its tasks are recovered and before the group is attached.
+        this.journal.attach(restored);
         for (const task of group.tasks) {
-          const savedState = task.state;
+          walk.taskRead(task);
           excludeDowntime(task, group.updatedAt);
-          // #781: a non-settled task that names a durable recovery path must
-          // still have that path. Execute work keeps its existing full
-          // re-authentication; research work has no execute-wave checkpoint
-          // policy, so its recorded anchors are re-authenticated with the
-          // research verifier rather than imposing execute rules on it.
-          // A pending continuation is not a fresh task, even if both of its
-          // top-level recovery anchors are missing from the restored record:
-          // the dispatcher selects the continuation runner from the pending
-          // instruction alone, so a lost anchor must fail closed here instead
-          // of letting that runner clear the command.
-          const recheckRecovery = task.restoreRecoveryUnverified === true;
-          const needsWaveRecovery = (group.kind === "execute" || group.kind === "research")
-            && !isArchivableTaskState(task.state)
-            && (task.waveRoot !== undefined || task.bundle !== undefined
-              || task.pendingContinuation !== undefined
-              || recheckRecovery
-              || (group.kind === "research" && task.researchResult?.bundle !== undefined));
-          let liveGit = false;
-          if (needsWaveRecovery) {
+          const check = checkRestoredTask(group.kind, task);
+          if (check !== undefined) {
             try {
-              if (group.kind === "execute") {
-                // An undispatched task legitimately has neither field and stays
-                // untouched above. A task that names a recovery bundle but no
-                // wave root is different: canonical recovery refuses a bundle
-                // without that ownership anchor, so this is a failed recovery
-                // path and must reach the structured failure below.
-                if (task.waveRoot === undefined) throw new Error("Recovery task has no durable wave ownership anchor.");
-                // #781: the verifier is selected from the original queued
-                // command. An admitted in-place continuation deliberately has
-                // no verified checkpoint, so the strict restart requirement
-                // would reject work its own admission approved; a queued one is
-                // re-verified in place here, before dispatch, and a stopped one
-                // keeps its existing dedicated handler below.
-                const inPlace = hasQueuedInPlaceContinuation(task);
-                const verifyInPlace = inPlace && (task.state === "queued" || recheckRecovery);
-                if (verifyInPlace) this.assertInPlaceTaskGates(group, task, gatedTaskIds);
-                await this.recoverTaskAssociation(group, task, undefined, {
-                  inPlace: verifyInPlace,
-                  requireVerifiedRestartCheckpoint: !inPlace,
-                  verifyContinuationAdmission: recheckRecovery,
-                });
-                if (verifyInPlace) this.assertInPlaceTaskGates(group, task, gatedTaskIds);
-              } else {
-                // #781: a surviving wave directory proves nothing — research
-                // continuation reads its capture record and owned operation
-                // file, and the continuation runner clears the pending
-                // instruction and marks the command delivered before it does.
-                // Re-authenticate the association with the same verifier an
-                // explicit research continuation runs; a refusal falls through
-                // to the shared pause-and-report path below.
-                await this.recoverTaskAssociation(group, task, undefined, { verifyContinuationAdmission: recheckRecovery });
-              }
+              if (check.action === "refuse") throw new Error(check.reason);
+              const { inPlace, requireVerifiedRestartCheckpoint, verifyContinuationAdmission } = check;
+              if (inPlace) this.assertInPlaceTaskGates(group, task, gatedTaskIds);
+              await this.recoverTaskAssociation(group, task, undefined, { inPlace, requireVerifiedRestartCheckpoint, verifyContinuationAdmission });
+              if (inPlace) this.assertInPlaceTaskGates(group, task, gatedTaskIds);
               delete task.restoreRecoveryUnverified;
             } catch (error) {
-              // An unresolved association is not settled ownership: the whole
-              // restore cannot establish completeness.
-              restoreAccounted = false;
-              // #781: the task record still names its wave/operation paths, so
-              // the live snapshot alone would read them as safely re-attached.
-              // They are recorded as unproven here — the shared classification
-              // keeps them required — and the session gets a bounded signal
-              // instead of only an activity row.
+              // #781: the session gets a bounded signal instead of only an
+              // activity row.
               const reason = messageOf(error);
-              liveGit = isCleanupUnconfirmed(error);
               task.restoreRecoveryUnverified = true;
-              evidence.taskRecoveryFailures.set(task.taskId, reason);
+              walk.taskRefused(task, reason, isCleanupUnconfirmed(error));
               try {
                 await notify?.(`review gate: a restored task's wave/operation association could not be re-verified (${group.executionId}/${task.taskId}): ${reason}`);
               } catch {
                 // A broken diagnostic sink never changes restore accounting.
               }
               this.addActivity(task, "recovery", `Checkpoint backfill refused: ${reason}`);
-              // Neither a stopped task nor an already queued one may stay
-              // dispatchable on an unverified recovery path: the pending
-              // instruction and every reference are preserved for inspection.
-              if (task.state === "stopped_for_application_exit" || task.state === "queued") {
+              const summary = pauseForRefusedCheck(task);
+              if (summary !== undefined) {
                 transitionTask(group, task, "paused_recoverable", "invalid");
-                task.summary = "Restart checkpoint verification failed; inspect before any executor is resumed."
-                  + (task.pendingContinuation !== undefined ? " The pending continuation instruction is preserved." : "");
+                task.summary = summary;
               }
             }
           }
-          if (task.state === "stopped_for_application_exit" && task.result?.taskResults[0]?.acceptedCommitSha) {
+          const restart = restartRestoredTask(group.kind, task);
+          if (restart?.action === "retain-accepted") {
             transitionTask(group, task, "paused_recoverable", "restore");
-            task.summary = "Accepted checkpoint retained after restart; inspect and force-merge without rerunning the executor.";
-          } else if (task.state === "stopped_for_application_exit" && task.bundle
-            && await this.restoreAdmittedInPlaceContinuation(group, task, gatedTaskIds, (error) => {
-              const reason = messageOf(error);
-              liveGit = isCleanupUnconfirmed(error);
-              // #781: a refusal here is a restore that could not re-establish
-              // this task's association, so the shared result must say so.
-              restoreAccounted = false;
-              task.restoreRecoveryUnverified = true;
-              evidence.taskRecoveryFailures.set(task.taskId, reason);
-            })) {
-            // #179 audit finding: an admitted-but-undispatched explicit
-            // in-place continuation is authoritative. The helper either
-            // re-verified it and re-queued the original instruction/flag, or
-            // failed closed to paused_recoverable with the original command
-            // preserved; in neither case is a strict system auto-resume
-            // substituted for it.
-          } else if (task.state === "stopped_for_application_exit" && task.bundle) {
-            const instructionId = `application-resume-${randomUUID()}`;
-            task.pendingContinuation = {
-              instructions: group.kind === "inplace"
-                ? "Resume after the owning application restarted. Reinspect the selected workspace in place and finish the original task without repeating completed work; writes already performed there were not rolled back."
-                : "Resume after the owning application restarted. Reinspect the preserved worktree and finish the original task without repeating completed work.",
-              instructionId,
-            };
-            task.commands.push({
-              instructionId,
-              action: "continue",
-              actor: "system",
-              text: task.pendingContinuation.instructions,
-              status: "queued",
-              createdAt: new Date().toISOString(),
-            });
-            transitionTask(group, task, "queued", "restore");
-            task.summary = "Exact parent conversation restored; durable continuation queued automatically.";
-            task.updatedAt = new Date().toISOString();
-          } else if (task.state === "stopped_for_application_exit" && isInPlaceKind(group.kind) && task.inplaceResult?.session) {
-            // #220: a stopped in-place task preserves its executor session and
-            // workspace; resume it in place with a system continuation that
-            // discloses that prior writes were performed and not rolled back.
-            const instructionId = `application-resume-${randomUUID()}`;
-            task.pendingContinuation = {
-              instructions: "Resume after the owning application restarted. Reinspect the selected workspace in place and finish the original task without repeating completed work; writes already performed there were not rolled back.",
-              instructionId,
-            };
-            task.commands.push({
-              instructionId,
-              action: "continue",
-              actor: "system",
-              text: task.pendingContinuation.instructions,
-              status: "queued",
-              createdAt: new Date().toISOString(),
-            });
-            transitionTask(group, task, "queued", "restore");
-            task.summary = "Exact parent conversation restored; in-place continuation queued automatically.";
-            task.updatedAt = new Date().toISOString();
-          } else if (task.state === "stopped_for_application_exit" && !task.waveRoot) {
-            transitionTask(group, task, "queued", "restore");
-            task.summary = "Exact parent conversation restored; undispatched task queued automatically.";
-            task.updatedAt = new Date().toISOString();
-          } else if (isActiveTaskState(task.state) && task.state !== "queued") {
-            transitionTask(group, task, "paused_recoverable", "lost");
-            task.summary = "The prior application ended without a verified clean shutdown; inspect writer ownership before continuing.";
+            task.summary = restart.summary;
+          } else if (restart?.action === "continue") {
+            const admitted = restart.admittedFirst
+              && await this.restoreAdmittedInPlaceContinuation(group, task, gatedTaskIds, (error) => {
+                task.restoreRecoveryUnverified = true;
+                walk.taskRefused(task, messageOf(error), isCleanupUnconfirmed(error));
+              });
+            if (!admitted) this.queueRestartContinuation(group, task, restart.instructions, restart.summary);
+          } else if (restart !== undefined) {
+            if (restart.action === "queue") transitionTask(group, task, "queued", "restore");
+            else transitionTask(group, task, "paused_recoverable", "lost");
+            task.summary = restart.summary;
             task.updatedAt = new Date().toISOString();
           }
           // #1337: every branch above that newly pauses a task owes its owner
           // one notice. The group save below records that together with the pause.
-          if (task.state === "paused_recoverable" && savedState !== "paused_recoverable") {
+          const pause = walk.taskPause(task);
+          if (pause !== undefined) {
             task.restorePauseNotice = restorePauseNotice(group, task, {
-              // Finding the next step would run Git again beside that child.
-              route: gatedTaskIds.has(task.taskId) ? "conflict" : liveGit ? undefined : await this.restoredTaskRoute(group, task),
-              kind: savedState === "stopped_for_application_exit" || savedState === "queued" ? "stopped" : "lost",
+              route: pause.route === "conflict" ? "conflict"
+                : pause.route === "unknown" ? undefined : await this.restoredTaskRoute(group, task),
+              kind: pause.kind,
               inPlaceContinuation: hasQueuedInPlaceContinuation(task),
-              ...(task.restoreRecoveryUnverified === true
-                ? { unverified: evidence.taskRecoveryFailures.get(task.taskId) ?? "recovery verification failed" } : {}),
+              ...(pause.unverified !== undefined ? { unverified: pause.unverified } : {}),
             });
           }
         }
-        if (!restoreIsCurrent()) return;
+        if (!proceed()) return;
         // #781: normalize dead artifact references before this group's restore
         // save, so a collected wave root is never re-persisted forever.
-        const normalized = await this.normalizeCollectedTaskReferences(group, gatedTaskIds);
-        for (const operationId of normalized.operationIds) normalizedOperations.add(operationId);
-        evidence.normalizedClaimants.push(...normalized.claimants);
-        if (!restoreIsCurrent()) return;
+        walk.groupNormalized(await this.normalizeCollectedTaskReferences(group, gatedTaskIds));
+        if (!proceed()) return;
         this.groups.set(group.executionId, group);
-        groupForDurabilityNotice = group;
         try {
           await this.save(group);
         } catch (error) {
-          // The authenticated group and its activity state are already in
-          // memory. A failed durability refresh leaves cleanup ownership
-          // uncertain, but does not erase that independently classified
-          // activity census.
-          restoreAccounted = false;
-          durabilityFailure = error;
-          durabilityFailed = true;
-          // #781: the attached root is present in memory, so no reference
-          // comparison can see this; the shared result reports it directly so a
-          // consumer that trusts the result (rather than the notice) still
-          // keeps the record closed.
-          evidence.groupSaveFailures.set(resolve(root), messageOf(error));
+          // The authenticated group and its activity state are already in memory;
+          // only its durability is in doubt.
+          unsaved = { group, error };
+          walk.groupNotSaved(root, messageOf(error));
         }
       } catch (error) {
         // #781: an absent directory and a failed read are different facts, and
@@ -2479,138 +2158,74 @@ export class BackgroundExecutionController {
         // stay "not verified absent", exactly as the artifact-cleanup
         // ownership guard treats them. Nothing here deletes or adopts anything.
         const positivelyAbsent = await isExecutionPathPositivelyAbsent(root);
-        // A positively absent root is work cleanup already accounted for, not
-        // an unresolved read: a snapshot of nothing but verified-collected
-        // groups keeps a known cleanup ownership (zero) instead of unknown.
-        if (!positivelyAbsent) restoreAccounted = false;
-        try {
-          evidence.groupOutcomes.set(resolve(root), positivelyAbsent
-            ? { state: "absent" }
-            : { state: "unavailable", detail: messageOf(error) });
-        } catch {
-          // An unresolvable path string is classified by the shared rule itself.
-        }
-        // A claimed root that could not be read attached no group, so it is not
-        // current-runtime work and cannot make the activity channel unknown: it
-        // remains a cleanup-ownership obligation only. A group still live in
-        // memory at that exact root, however, can no longer have its durable
-        // record vouched for, so activity stays unverified (never a fabricated
-        // zero) until a later readiness observation reauthenticates it.
-        if ([...this.groups.values()].some((group) => {
-          try {
-            return resolve(group.root) === resolve(root);
-          } catch {
-            return true;
-          }
-        })) restoreActivityAccounted = false;
-        if (!restoreIsCurrent()) return;
-        // #781: a root verified gone is collected work, not a failed read: the
-        // shared restore result reports it as reconciled and consumers decide
-        // from that. It never reaches the failure notifier — whose callback is
-        // awaited, so a rejecting sink would otherwise turn a benign case into
-        // a rejected restore. A root that exists but cannot be read keeps its
-        // full failure diagnostic.
-        if (!positivelyAbsent) {
+        const announce = walk.groupNotAttached(root, {
+          positivelyAbsent,
+          reason: messageOf(error),
+          stillLive: [...this.groups.values()].some((group) => {
+            try {
+              return resolve(group.root) === resolve(root);
+            } catch {
+              return true;
+            }
+          }),
+        });
+        if (!proceed()) return;
+        // #781: this callback is awaited, so a rejecting sink rejects the
+        // restore. A root verified gone must never reach it.
+        if (announce) {
           await notify?.(`review gate: background execution was not restored (${root}): ${messageOf(error)}`);
         }
       }
-      if (durabilityFailed && groupForDurabilityNotice
-        && restoreIsCurrent() && this.groups.get(groupForDurabilityNotice.executionId) === groupForDurabilityNotice) {
+      if (unsaved !== undefined && this.ownsRestore(owner) && this.groups.get(unsaved.group.executionId) === unsaved.group) {
         try {
-          await notify?.(`review gate: background execution was restored in memory but could not be durably saved (${root}): ${messageOf(durabilityFailure)}`);
+          await notify?.(`review gate: background execution was restored in memory but could not be durably saved (${root}): ${messageOf(unsaved.error)}`);
         } catch (error) {
-          // A broken diagnostic sink must not downgrade authenticated activity;
-          // retain the pre-existing rejection semantics after final accounting.
-          durabilityNoticeFailed = true;
-          durabilityNoticeError = error;
+          walk.noticeRejected(error);
         }
       }
     }
-    const restoredOperations = new Set(
-      [...this.groups.values()].flatMap((group) => group.tasks.map((task) => task.bundle?.operationId).filter((value): value is string => Boolean(value))),
-    );
-    // #781: a settled task's bundle whose wave root is positively absent was
-    // normalized off that task's record above. That operation is already
-    // accounted for as collected completed work, so the legacy-adoption pass
-    // below must not attempt — and announce — a recovery that can no longer
-    // exist. This is the walk's own accounting set, not a second record.
-    for (const operationId of normalizedOperations) restoredOperations.add(operationId);
-    // #781: the same shared classification the result reports decides whether a
-    // bundle is still worth adopting. A bundle already proven collected (its
-    // wave root positively absent, no surviving unsettled claimant, and no
-    // still-required gate) is accounted for instead of re-attempted, so a
-    // recovery that can no longer exist never announces a failure. Surviving or
-    // unverified bundles keep the full adoption attempt and its diagnostic.
-    const adoptionLiveState = this.restoreLiveState(gatedTaskIds, evidence.normalizedClaimants);
-    // #781: canonical adoption still attaches the group and saves it, but its
-    // association publication is deferred here. Pi's callback can write the
-    // sidecar immediately, so publishing mid-walk would let an interruption
-    // persist a snapshot that still lacks the gates this restore is about to
-    // install — or a reference the shared rule is about to keep required.
-    let deferredAdoptionPublication = false;
+    const claims = walk.groupsWalked([...this.groups.values()]
+      .flatMap((group) => group.tasks.map((task) => task.bundle?.operationId).filter((value): value is string => Boolean(value))));
+    // #781: the shared rule the result reports also decides whether a bundle is
+    // still worth adopting. Surviving or unverified bundles keep the full
+    // adoption attempt and its diagnostic.
+    const adoptionLiveState = this.restoreLiveState(claims);
     for (const bundle of associations.bundles) {
-      if (!restoreIsCurrent()) return;
-      if (restoredOperations.has(bundle.operationId)) continue;
+      if (!proceed()) return;
+      if (!walk.bundleOutstanding(bundle)) continue;
       await this.input.faults?.restoreAdopting?.({ kind: "restore", executionId: bundle.operationId });
       const collected = await inspectCollectedBundleReference(bundle, adoptionLiveState);
       // The probe awaits. A detach that completed meanwhile captured a new
       // epoch, and adopting now would attach and publish this old task under
       // the new owner — a write the later reconciliation can only report, not
       // undo.
-      if (!restoreIsCurrent()) return;
-      if (collected.collected) {
-        restoredOperations.add(bundle.operationId);
-        continue;
-      }
+      if (!proceed()) return;
+      if (!walk.bundleInspected(bundle, collected)) continue;
       try {
         await this.resolveOrAdoptTask(undefined, undefined, bundle, {
-          publishAdoption: async () => { deferredAdoptionPublication = true; },
+          publishAdoption: async () => walk.deferAdoptionPublication(),
           restoring: true,
         });
-        restoredOperations.add(bundle.operationId);
+        walk.bundleAdopted(bundle);
       } catch (error) {
-        // An unadopted legacy bundle is a retained cleanup-ownership reference,
-        // not current-runtime activity: it attached no live task, so the
-        // activity channel stays exactly as its own live state determines.
-        restoreAccounted = false;
-        // #781: a failed adoption can still leave the group and task attached
-        // in memory, so the live snapshot matches this incoming reference and a
-        // later identity check would read it as restored. Recorded before the
-        // notice, and consulted by the shared classification.
         const detail = messageOf(error);
-        evidence.bundleAdoptionFailures.set(executionBundleIdentity(bundle), detail);
-        if (!restoreIsCurrent()) return;
+        walk.bundleNotAdopted(bundle, detail);
+        if (!proceed()) return;
         await notify?.(`review gate: legacy execution bundle was not adopted (${bundle.operationId}): ${detail}`);
       }
     }
-    if (!restoreIsCurrent()) return;
+    if (!proceed()) return;
     // #25 multi-target: recover every outstanding gate (the snapshot's,
     // reconciled with drained changes above). Each gate re-blocks its own
     // root; restore's reservations are released only after this.
-    for (const persisted of incoming.values()) {
-      this.setConflictGate({ ...persisted, paths: [...persisted.paths] });
-    }
-    this.pool = new ExecutorPoolScheduler(resolvedWorkerResources(this.input.config));
+    for (const gate of walk.bundlesWalked()) this.setConflictGate(cloneConflictGate(gate));
+    this.dispatch.replacePool();
     this.rebuildRecentActivity();
     this.updateIndicator();
-    // Only an unbroken restore authoritatively accounts for this controller's
-    // owned set. Any failed/unadopted association keeps execution OWNERSHIP
-    // UNKNOWN (never zero) until an authoritative re-establishment. The
-    // activity-intent channel is re-established from its own completeness: a
-    // task record whose state was read is observed activity even when its
-    // cleanup-association recovery failed, so a known stopped task reports zero
-    // activity while ownership stays unknown; only a genuinely unreadable
-    // group or unobserved admission keeps activity unknown.
-    if (this.startAdmissions > 0 || this.recoveryAdmissions > 0
-      || this.continuationAdmissions.size > 0 || this.pendingForceMerges.size > 0) {
-      restoreAccounted = false;
-      restoreActivityAccounted = false;
-    }
     // Activity is re-established from the current runtime's own state alone. No
     // retained historical reference, prior runtime result, or non-authoritative
-    // association fallback may keep it unknown: a restoration that admitted or
-    // resumed nothing is a known zero, and real new work counts normally.
-    if (restoreActivityAccounted && !this.ownedActivity.retired && this.activitySourceActive()) {
+    // association fallback may keep it unknown.
+    if (walk.gatesInstalled(this.restoreAdmissionsOpen()) && !this.ownedActivity.retired && this.activitySourceActive()) {
       // The restore already reconciled this incarnation's exact intent tokens
       // from the authenticated live state (every attached group is saved), so
       // completeness is a genuine lifecycle fact here. Nothing is fabricated:
@@ -2620,34 +2235,43 @@ export class BackgroundExecutionController {
     // #781: the walk reached its end, so the shared classification is computed
     // from what it established — inside this restore's own owner lifetime,
     // before the handoff is released, and never after a superseding generation.
-    await this.reconcileRestore(associations, evidence, ownerRestore, restoreEpoch, gatedTaskIds);
-    if (!restoreIsCurrent()) return;
-    // #781: cleanup ownership settles only after the current-generation shared
-    // result exists, and only when that result declares the record complete.
-    // The walk alone can account for every reference it could reach and still
-    // leave one unresolved (an existing wave no live record claims), which must
-    // never resolve ownership to a zero this runtime cannot vouch for. The
-    // activity-intent channel above stays independent of this decision.
-    if (restoreAccounted && evidence.result !== undefined && evidence.result.value.recovery.complete
-      && options.authoritative !== false && !this.ownedActivity.retired
-      && this.startAdmissions === 0 && this.recoveryAdmissions === 0
-      && this.continuationAdmissions.size === 0 && this.pendingForceMerges.size === 0) {
-      this.ownedActivity.resolveUncertainty();
-    } else {
-      this.ownedActivity.markUncertain();
-    }
-    // #781: the deferred adoption publication happens only now — after every
-    // incoming gate is installed and only when the shared result declares the
-    // record complete — and still under this restore's own ownership.
-    if (deferredAdoptionPublication && evidence.result !== undefined && evidence.result.value.recovery.complete) {
-      await this.publishAssociations(restoreIsCurrent);
-      if (!restoreIsCurrent()) return;
+    await this.reconcileRestore(associations, walk, claims, owner);
+    if (!proceed()) return;
+    const decision = walk.finish({
+      authoritative: options.authoritative !== false,
+      sourceRetired: this.ownedActivity.retired,
+      admissionsOpen: this.restoreAdmissionsOpen(),
+    });
+    if (decision.ownershipKnown) this.ownedActivity.resolveUncertainty();
+    else this.ownedActivity.markUncertain();
+    // #781: every incoming gate is installed by now, and the publication is still
+    // made under this restore's own ownership.
+    if (decision.publishAdoption) {
+      await this.publishAssociations(() => this.ownsRestore(owner));
+      if (!proceed()) return;
     }
     this.signalActivityReadiness();
     // The final pump is the sole exception to the restore fence. Passing the
     // exact owner token prevents a superseding restore from inheriting it.
-    void this.pump(ownerRestore);
-    if (durabilityNoticeFailed) throw durabilityNoticeError;
+    void this.dispatch.pump(owner.restore);
+    if (decision.rejection) throw decision.rejection.error;
+  }
+
+  /** Queue a system continuation for a task the prior application's exit stopped. */
+  private queueRestartContinuation(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, instructions: string, summary: string): void {
+    const instructionId = `application-resume-${randomUUID()}`;
+    task.pendingContinuation = { instructions, instructionId };
+    task.commands.push({
+      instructionId,
+      action: "continue",
+      actor: "system",
+      text: instructions,
+      status: "queued",
+      createdAt: new Date().toISOString(),
+    });
+    transitionTask(group, task, "queued", "restore");
+    task.summary = summary;
+    task.updatedAt = new Date().toISOString();
   }
 
   /** #1337: what this newly paused task can really do next. Changes nothing. */
@@ -2723,10 +2347,7 @@ export class BackgroundExecutionController {
    * runtime no longer holds inline, because normal compaction evicts settled
    * work while its authenticated archive can still retain salvage evidence.
    */
-  private restoreLiveState(
-    gatedTaskIds: ReadonlySet<string>,
-    normalizedClaimants: readonly { readonly taskId: string; readonly waveKey: string }[] = [],
-  ): ExecutionRestoreLiveState {
+  private restoreLiveState(claims: RestoreWalkClaims): ExecutionRestoreLiveState {
     const groups = [...this.groups.values()];
     return {
       tasks: groups.flatMap((group) => group.tasks),
@@ -2737,33 +2358,9 @@ export class BackgroundExecutionController {
         executionId: group.executionId,
         taskId: task.taskId,
       }))),
-      gatedTaskIds,
-      // #781: this walk's own authenticated pre-normalization claimants.
-      normalizedTaskClaimants: normalizedClaimants,
-      hasArchivedTasks: groups.some((group) => (group.settledArchivedCount ?? 0) > 0
-        || (this.legacyArchiveHandles.get(group.executionId)?.entries.size ?? 0) > 0),
-      archiveClaimants: async (taskId) => {
-        const claimants: BackgroundTaskRecord[] = [];
-        for (const group of groups) {
-          if (group.tasks.some((task) => task.taskId === taskId)) continue;
-          const known = this.legacyArchiveHandles.get(group.executionId)?.entries.has(taskId);
-          if (!known && !group.settledArchivedCount) continue;
-          const task = await this.loadArchivedTask(group, taskId);
-          if (task !== undefined) claimants.push(task);
-          // An authenticated membership handle that will not read is an
-          // unverified owner, never proof that the reference was released.
-          else if (known) throw new Error("An authenticated archive handle could not be read.");
-          // #781: a modern evicted archive has no legacy membership handle, and
-          // the exact-handle reader reports `undefined` for an obscured path just
-          // as for a verified-absent one (a dangling symlink at the archive path
-          // surfaces as ENOENT). Only positive absence at that validated exact
-          // path may mean "no claimant"; otherwise the reference stays required.
-          else if (!await ownedTaskArchiveIsPositivelyAbsent(group.root, taskId)) {
-            throw new Error("An evicted task archive could not be read and its absence is not verified.");
-          }
-        }
-        return claimants;
-      },
+      ...claims,
+      hasArchivedTasks: groups.some((group) => this.journal.hasArchived(group)),
+      archiveClaimants: (taskId) => this.journal.archiveClaimants(groups, taskId),
     };
   }
 
@@ -2812,11 +2409,11 @@ export class BackgroundExecutionController {
     this.startAdmissions += 1;
     this.censusRevision += 1;
     this.signalHostAdmissionOpened();
-    const reserved: WorkerReservations = [];
+    const reserved = this.dispatch.reservation();
     try {
       return await this.startAdmitted(tasks, kind, workspace, options, reserved);
     } finally {
-      this.releaseReservations(reserved);
+      reserved.release();
       this.startAdmissions -= 1;
       this.censusRevision += 1;
       this.signalActivityReadiness();
@@ -2828,7 +2425,7 @@ export class BackgroundExecutionController {
     kind: BackgroundTaskKind,
     workspace: string | undefined,
     options: ScheduledStartOptions | undefined,
-    reserved: WorkerReservations,
+    reserved: WorkerReservation,
   ): Promise<BackgroundInspection> {
     const evidencePolicy = captureWorkerReviewEvidencePolicy(effectiveReviewEvidenceSettings(this.input.config), kind);
     const detachEpoch = this.detachEpoch;
@@ -2875,7 +2472,7 @@ export class BackgroundExecutionController {
       );
     }
     // #673: before any filesystem resource exists, so a refusal leaves nothing.
-    if (options?.models) this.reserveChosenWorkers(kind, resolvedWorkerRoute(config, kind), options.models, reserved);
+    if (options?.models) reserved.take(kind, resolvedWorkerRoute(config, kind), options.models);
     // #220 pass-1: the in-place workspace may contain the system temp tree;
     // place the group's artifact root OUTSIDE the selected directory (or fail
     // closed at start when no writable outside location exists). The kind is
@@ -2938,7 +2535,7 @@ export class BackgroundExecutionController {
     this.groups.set(executionId, group);
     bindApplicationSession(group, this.input.applicationSession);
     logTasksAdmitted(group, group.tasks);
-    this.assignReservations(group.tasks, reserved);
+    this.recordChosenWorkers(group.tasks, reserved);
     // Issue #222: register the launch-notice gate before the group becomes
     // schedulable, so even a task that settles while this start call is still
     // finishing cannot deliver a result wake before the notice.
@@ -2948,9 +2545,9 @@ export class BackgroundExecutionController {
       await this.publishAssociations();
     } finally {
       // Attached work is admitted: like queued work, it outlives a failed save.
-      this.launchReserved(group);
+      this.dispatch.launchReserved(group);
     }
-    void this.pump();
+    void this.dispatch.pump();
     return this.inspect(executionId);
   }
 
@@ -3000,26 +2597,6 @@ export class BackgroundExecutionController {
     return group.sessionCwd ?? group.cwd;
   }
 
-  /** Composite archive-handle key: archive metadata is scoped per execution. */
-  private archiveHandleKey(executionId: string, taskId: string): string {
-    return `${executionId}:${taskId}`;
-  }
-
-  /** Execution-scoped view of the archive-reuse metadata for one group. */
-  private priorArchivesFor(group: BackgroundExecutionGroup): Map<string, PriorArchiveRecord> {
-    // Review pass 4: inspect only the target group's bounded inline tasks via
-    // composite-key lookups — routine save work never scales with the archive
-    // metadata of unrelated attached executions.
-    const priorArchives = new Map<string, PriorArchiveRecord>();
-    for (const task of group.tasks) {
-      const entry = this.archivedTasks.get(this.archiveHandleKey(group.executionId, task.taskId));
-      if (entry?.executionId === group.executionId) {
-        priorArchives.set(task.taskId, entry);
-      }
-    }
-    return priorArchives;
-  }
-
   /**
    * Finding 15: fail closed at the unsettled admission cap. Shared by
    * SubtasksAdd, archived-task reactivation, and recovery adoption into an
@@ -3037,26 +2614,6 @@ export class BackgroundExecutionController {
     }
   }
 
-  /** Authentication handles for lazily loading one of this group's archives. */
-  private archivedTaskAuth(group: BackgroundExecutionGroup, taskId: string): {
-    executionId: string;
-    archiveIntegritySha256?: string;
-    legacyArchiveIntegritySha256?: string;
-  } {
-    const bound = this.archivedTasks.get(this.archiveHandleKey(group.executionId, taskId));
-    const legacy = this.legacyArchiveHandles.get(group.executionId)?.entries.get(taskId);
-    // Finding 15 (review pass 2): the two hashes authenticate DIFFERENT
-    // archive generations. A bound handle matches the current execution-bound
-    // version-2 archive; a legacy handle matches only the superseded
-    // version-1 document. Applying a legacy hash to a rewritten archive would
-    // break a stable handle after re-admission and re-settlement.
-    return {
-      executionId: group.executionId,
-      archiveIntegritySha256: bound?.integritySha256,
-      legacyArchiveIntegritySha256: legacy?.integritySha256,
-    };
-  }
-
   /**
    * True when the task handle resolves to a settled record owned by one of
    * this controller's executions: inline settled, execution-bound archive, or
@@ -3069,21 +2626,13 @@ export class BackgroundExecutionController {
       const inline = group.tasks.find((candidate) => candidate.taskId === taskId);
       if (inline && isArchivableTaskState(inline.state)) return group.executionId;
       try {
-        if (await this.loadArchivedTask(group, taskId)) return group.executionId;
+        if (await this.journal.loadArchived(group, taskId)) return group.executionId;
       } catch {
         // Not provably ours (tampered/foreign archive): adoption proceeds and
         // the archive integrity problem surfaces on exact inspection instead.
       }
     }
     return undefined;
-  }
-
-  /**
-   * Lazily load and integrity-check a settled task archive for an exact
-   * handle, authenticated against this execution's membership metadata.
-   */
-  private loadArchivedTask(group: BackgroundExecutionGroup, taskId: string): Promise<BackgroundTaskRecord | undefined> {
-    return readOwnedTaskArchive(group.root, taskId, this.archivedTaskAuth(group, taskId));
   }
 
   async add(
@@ -3130,17 +2679,17 @@ export class BackgroundExecutionController {
     // them back nor cancels them, and they dispatch and wake as any Add does.
     // #673: everything from the reservation to the attachment is synchronous
     // and only the guard can fail between them.
-    const reserved: WorkerReservations = [];
+    const reserved = this.dispatch.reservation();
     try {
-      if (options?.models) this.reserveChosenWorkers(group.kind, this.routeForGroup(group), options.models, reserved);
+      if (options?.models) reserved.take(group.kind, this.routeForGroup(group), options.models);
       requireEffectGuard(effectGuard, EFFECT_GUARD_ADD_REVOKED);
     } catch (error) {
-      this.releaseReservations(reserved);
+      reserved.release();
       throw error;
     }
     group.tasks.push(...created);
     logTasksAdmitted(group, created);
-    this.assignReservations(created, reserved);
+    this.recordChosenWorkers(created, reserved);
     group.totalTaskCount = (group.totalTaskCount ?? group.tasks.length - created.length) + created.length;
     group.updatedAt = new Date().toISOString();
     // Issue #222: a non-model-initiated add registers its launch-notice gate
@@ -3150,9 +2699,9 @@ export class BackgroundExecutionController {
     try {
       await this.save(group);
     } finally {
-      this.launchReserved(group);
+      this.dispatch.launchReserved(group);
     }
-    void this.pump();
+    void this.dispatch.pump();
     // The inspection carries the whole execution inventory; the exact newly
     // assigned ids let the original Add card identify its own tasks.
     return { ...this.inspect(group.executionId), addedTaskIds: created.map((task) => task.taskId) };
@@ -3161,115 +2710,29 @@ export class BackgroundExecutionController {
   /** #673: the models a task may name right now. Reads only; reserves nothing. */
   modelInventory(): SubtaskModelInventory {
     const config = this.input.config;
-    const running = (entryId: string) => this.pool.activeCount(entryId);
+    const { configuredWorkerLimit, activeWorkers } = this.dispatch.capacity();
     return {
       enabled: subtaskModelSelectionEnabled(config),
-      configuredWorkerLimit: this.workerLimit(),
-      activeWorkers: this.occupiedWorkers(),
+      configuredWorkerLimit,
+      activeWorkers,
       roles: (["execute", "research"] as const).map((kind) => ({
         kind,
-        models: subtaskModelChoices(resolvedWorkerRoute(config, kind), running),
+        models: this.dispatch.modelChoices(resolvedWorkerRoute(config, kind)),
       })),
     };
   }
 
-  /**
-   * #673: take a worker lease and a session slot for every task that names a
-   * model, or refuse the whole call. Synchronous, so the answer cannot change
-   * between the check and the reservation. The caller owns `reserved` and
-   * releases whatever did not launch.
-   */
-  private reserveChosenWorkers(
-    kind: BackgroundTaskKind,
-    route: readonly ExecutorPoolEntry[],
-    models: readonly (string | undefined)[],
-    reserved: WorkerReservations,
-  ): void {
-    const chosen = models.filter((model) => model !== undefined);
-    if (chosen.length === 0) return;
-    if (!subtaskModelSelectionEnabled(this.input.config)) {
-      throw new SubtaskModelRefusal(`${SUBTASK_MODEL_SELECTION_OFF} Nothing was started or queued.`);
+  /** #673: bind each reserved worker to its task and record the choice, in the turn the task is attached. */
+  private recordChosenWorkers(tasks: readonly BackgroundTaskRecord[], reserved: WorkerReservation): void {
+    for (const { task, entry } of reserved.bind(tasks)) {
+      task.requestedModel = workerModelName(entry.selection);
+      task.executorEntryId = entry.entryId;
     }
-    const choices = subtaskModelChoices(route, (entryId) => this.pool.activeCount(entryId));
-    const workers = { active: this.occupiedWorkers(), limit: this.workerLimit() };
-    for (const model of chosen) {
-      if (!choices.some((choice) => choice.model === model)) {
-        throw subtaskModelRefusal({ type: "unknown", model }, kind, choices, workers);
-      }
-    }
-    if (workers.active + chosen.length > workers.limit) {
-      throw subtaskModelRefusal({ type: "session-full", requested: chosen.length }, kind, choices, workers);
-    }
-    for (const [index, model] of models.entries()) {
-      if (model === undefined) continue;
-      const entry = route.find((candidate) => workerModelName(candidate.selection) === model)!;
-      const lease = this.pool.tryAcquireRouteEntry(entry.entryId, route);
-      if (!lease) {
-        const requested = chosen.filter((candidate) => candidate === model).length;
-        throw subtaskModelRefusal({ type: "model-full", model, requested }, kind, choices, workers);
-      }
-      this.workerReservations.add(lease);
-      reserved[index] = lease;
-    }
-  }
-
-  /** Bind each reserved lease to its task in the same turn the task is attached. */
-  private assignReservations(tasks: readonly BackgroundTaskRecord[], reserved: WorkerReservations): void {
-    reserved.forEach((lease, index) => {
-      const task = tasks[index]!;
-      task.requestedModel = workerModelName(lease.entry.selection);
-      task.executorEntryId = lease.entry.entryId;
-      this.reservedLaunches.set(task.taskId, lease);
-    });
-  }
-
-  /** Launch this group's reserved tasks, except any stopped or detached while it was saved. */
-  private launchReserved(group: BackgroundExecutionGroup): void {
-    let released = false;
-    for (const task of group.tasks) {
-      const lease = this.reservedLaunches.get(task.taskId);
-      if (lease === undefined) continue;
-      this.reservedLaunches.delete(task.taskId);
-      if (!this.workerReservations.delete(lease)) continue;
-      if (this.shuttingDown || this.groups.get(group.executionId) !== group || task.state !== "queued") {
-        lease.release();
-        released = true;
-        continue;
-      }
-      task.lastRuntimeConfigDigest = configDigest(this.input.config);
-      this.launch(group, task, lease);
-    }
-    if (released) void this.pump();
-  }
-
-  /** Give back leases that never reached a launch. A launched lease is no longer reserved. */
-  private releaseReservations(reserved: WorkerReservations): void {
-    let released = false;
-    reserved.forEach((lease) => {
-      if (!this.workerReservations.delete(lease)) return;
-      lease.release();
-      released = true;
-    });
-    if (released) void this.pump();
-  }
-
-  private workerLimit(): number {
-    return this.input.config.execution?.maxWorkers ?? 4;
-  }
-
-  /** Session worker slots in use: running workers plus held leases. */
-  private occupiedWorkers(): number {
-    return this.active + this.workerReservations.size;
-  }
-
-  /** Whether a queued task already has its worker. */
-  private hasAssignedWorker(task: BackgroundTaskRecord): boolean {
-    return this.runtimes.has(task.taskId) || this.reservedLaunches.has(task.taskId);
   }
 
   private queuedDispatchState(task: BackgroundTaskRecord): "assigned_starting" | "waiting_for_capacity" | undefined {
     if (task.state !== "queued") return undefined;
-    return this.hasAssignedWorker(task) ? "assigned_starting" : "waiting_for_capacity";
+    return this.dispatch.isAssigned(task.taskId) ? "assigned_starting" : "waiting_for_capacity";
   }
 
   inspect(executionId?: string, taskId?: string, offset?: number, lines?: number): BackgroundInspection {
@@ -3312,7 +2775,7 @@ export class BackgroundExecutionController {
     if (evidence) {
       if (!taskId) throw new Error("Evidence inspection requires a known taskId.");
       const task = group.tasks.find((candidate) => candidate.taskId === taskId)
-        ?? await this.loadArchivedTask(group, taskId);
+        ?? await this.journal.loadArchived(group, taskId);
       if (!task) throw new Error(`Unknown task ${taskId}.`);
       // One coherent read: confined artifact scan and selector navigation over
       // the same snapshot. Confinement and cursor checks are unchanged; any
@@ -3321,7 +2784,7 @@ export class BackgroundExecutionController {
     }
     for (const task of group.tasks.filter((task) => !taskId || task.taskId === taskId)) {
       if (group.kind !== "execute" || !task.waveRoot || isArchivableTaskState(task.state)
-        || isActiveTaskState(task.state) || this.runtimes.has(task.taskId) || this.pendingForceMerges.has(task.taskId)) continue;
+        || isActiveTaskState(task.state) || this.dispatch.isRunning(task.taskId) || this.pendingForceMerges.has(task.taskId)) continue;
       // #682: with a guard, the backfill's first task update runs only for a
       // caller still current after recovery's awaits; a revoked caller records
       // neither the backfill nor a refusal activity, and saves nothing. A
@@ -3351,7 +2814,7 @@ export class BackgroundExecutionController {
       if (taskId) task = group.tasks.find((candidate) => candidate.taskId === taskId);
     } catch (error) {
       if (!taskId) throw error;
-      const archived = await this.loadArchivedTask(group, taskId);
+      const archived = await this.journal.loadArchived(group, taskId);
       if (!archived) throw error;
       inspection = this.buildInspection(group, [archived], offset, lines);
       task = archived;
@@ -3410,21 +2873,19 @@ export class BackgroundExecutionController {
       conflictGate: conflictGate
         ? cloneConflictGate(conflictGate)
         : undefined,
-      tasks: selected.map((task) => ({
-        ...cloneTask(task),
-        timing: taskTiming(task),
-        dispatchState: this.queuedDispatchState(task),
-        activity: task.activity.slice(offset === undefined ? Math.max(0, task.activity.length - count) : from, offset === undefined ? undefined : from + count),
-        artifactDir: this.durableArtifactDirOf(group, task),
-        liveControl: this.runtimes.get(task.taskId)?.control
-          ? {
-              adapter: this.runtimes.get(task.taskId)!.control!.adapter,
-              generation: this.runtimes.get(task.taskId)!.control!.generation,
-              protocol: this.runtimes.get(task.taskId)!.control!.protocol,
-              ...this.runtimes.get(task.taskId)!.control!.capabilities,
-            }
-          : undefined,
-      })),
+      tasks: selected.map((task) => {
+        const control = this.dispatch.run(task.taskId)?.control;
+        return {
+          ...cloneTask(task),
+          timing: taskTiming(task),
+          dispatchState: this.queuedDispatchState(task),
+          activity: task.activity.slice(offset === undefined ? Math.max(0, task.activity.length - count) : from, offset === undefined ? undefined : from + count),
+          artifactDir: this.durableArtifactDirOf(group, task),
+          liveControl: control
+            ? { adapter: control.adapter, generation: control.generation, protocol: control.protocol, ...control.capabilities }
+            : undefined,
+        };
+      }),
     };
   }
 
@@ -3567,8 +3028,7 @@ export class BackgroundExecutionController {
     const named = executionId === undefined ? undefined : this.resolveGroup(executionId);
     const owners = (named ? [named] : [...this.groups.values()]).filter((group) =>
       group.tasks.some((task) => task.taskId === taskId)
-      || this.archivedTasks.has(this.archiveHandleKey(group.executionId, taskId))
-      || this.legacyArchiveHandles.get(group.executionId)?.entries.has(taskId));
+      || this.journal.handleIds(group.executionId).has(taskId));
     if (owners.length === 1) return owners[0]!;
     if (named) throw new Error(`Task ${taskId} does not belong to execution ${named.executionId}.`);
     throw new Error(owners.length === 0
@@ -3582,7 +3042,7 @@ export class BackgroundExecutionController {
   reviewActivityRevision(): number | undefined {
     if (this.ownerTransitionInFlight() || this.shuttingDown || this.startAdmissions > 0
       || this.recoveryAdmissions > 0 || this.continuationAdmissions.size > 0
-      || this.pendingForceMerges.size > 0 || this.runtimes.size > 0) return undefined;
+      || this.pendingForceMerges.size > 0 || this.dispatch.runningTaskIds().length > 0) return undefined;
     return this.censusRevision;
   }
 
@@ -3729,7 +3189,7 @@ export class BackgroundExecutionController {
       transitionTask(group, task, "queued", "follow-up");
       this.addActivity(task, "continue", `In-place continuation admitted (${input.instructionId}): the same workspace is reused without a captured base or checkpoint; prior writes remain.`);
       await this.save(group);
-      void this.pump();
+      void this.dispatch.pump();
       return this.inspect(group.executionId, task.taskId);
     }
     if (task.restoreRecoveryUnverified === true) {
@@ -3778,12 +3238,7 @@ export class BackgroundExecutionController {
     // bundle-less or duplicate continuation leaves counts and state exactly
     // as they were.
     if (isArchivableTaskState(task.state)) this.assertUnsettledAdmissionCapacity(group, 1);
-    if (archiveOnly) {
-      group.tasks.push(task);
-      // The archive-only representation is being retired: re-admitting a
-      // settled task moves it back inline, so the aggregate must follow.
-      group.settledArchivedCount = Math.max(0, (group.settledArchivedCount ?? 0) - 1);
-    }
+    if (archiveOnly) this.journal.readmit(group, task);
     task.bundle = { ...bundle };
     delete task.restoreRecoveryUnverified;
     task.pendingContinuation = { instructions: input.instructions, instructionId: input.instructionId };
@@ -3797,7 +3252,7 @@ export class BackgroundExecutionController {
     });
     transitionTask(group, task, "queued", "follow-up");
     await this.save(group);
-    void this.pump();
+    void this.dispatch.pump();
     return this.inspect(group.executionId, task.taskId);
   }
 
@@ -3854,7 +3309,7 @@ export class BackgroundExecutionController {
     transitionTask(group, task, "queued", "follow-up");
     this.addActivity(task, "continue", `Explicit in-place continuation admitted (${input.instructionId}); the retained worktree is reused without a verified checkpoint.`);
     await this.save(group);
-    void this.pump();
+    void this.dispatch.pump();
     return this.inspect(group.executionId, task.taskId);
   }
 
@@ -3930,7 +3385,7 @@ export class BackgroundExecutionController {
     }
     // #682: same synchronous turn as the epoch check and the mutation it fences.
     requireEffectGuard(effectGuard, EFFECT_GUARD_CONTINUE_REVOKED);
-    if (isActiveTaskState(task.state) || this.runtimes.has(task.taskId)) throw new Error(`Task ${task.taskId} is already active.`);
+    if (isActiveTaskState(task.state) || this.dispatch.isRunning(task.taskId)) throw new Error(`Task ${task.taskId} is already active.`);
     if (this.pendingForceMerges.has(task.taskId)) throw new Error(`Task ${task.taskId} has a force-merge in progress.`);
   }
 
@@ -4228,7 +3683,7 @@ export class BackgroundExecutionController {
         const matches = known.filter(({ group }) => !executionId || executionId === group.executionId);
         if (matches.length !== 1) throw new Error("Recovery bundle task/execution ownership mismatch or ambiguous target.");
         const target = matches[0]!;
-        if (this.runtimes.has(target.task.taskId) || isActiveTaskState(target.task.state)
+        if (this.dispatch.isRunning(target.task.taskId) || isActiveTaskState(target.task.state)
           || this.pendingForceMerges.has(target.task.taskId)) throw new Error("Recovery task still has a live or queued writer.");
         if (deferUnverifiedRestoreRecovery && target.task.restoreRecoveryUnverified === true) return target;
         await this.recoverTaskAssociation(target.group, target.task, bundle, { checkEvidence: !restoring });
@@ -4248,7 +3703,7 @@ export class BackgroundExecutionController {
         // duplicate continuation never mutates bounded inline state or
         // aggregates.
         const group = this.resolveGroup(executionId);
-        const archived = await this.loadArchivedTask(group, taskId);
+        const archived = await this.journal.loadArchived(group, taskId);
         if (!archived) throw error;
         const existing = group.tasks.find((candidate) => candidate.taskId === taskId);
         if (bundle) await this.recoverTaskAssociation(group, existing ?? archived, bundle, { checkEvidence: !restoring });
@@ -4412,7 +3867,7 @@ export class BackgroundExecutionController {
       if (missing.length === 0) break;
       const unknown: string[] = [];
       for (const taskId of missing) {
-        const record = await this.loadArchivedTask(group, taskId);
+        const record = await this.journal.loadArchived(group, taskId);
         if (record) archived.set(taskId, record);
         else unknown.push(taskId);
       }
@@ -4499,7 +3954,7 @@ export class BackgroundExecutionController {
 
   /** Whether a steer recorded now has an executor startup or live turn to reach. */
   private canAcceptSteering(task: BackgroundTaskRecord): boolean {
-    const runtime = this.runtimes.get(task.taskId);
+    const runtime = this.dispatch.run(task.taskId);
     return task.state === "queued"
       || (runtime !== undefined && (runtime.control !== undefined || ["capturing", "running", "reviewing"].includes(task.state)));
   }
@@ -4526,7 +3981,7 @@ export class BackgroundExecutionController {
   private async deliverRecordedSteer(
     group: BackgroundExecutionGroup, task: BackgroundTaskRecord, command: BackgroundCommandRecord,
   ): Promise<void> {
-    const runtime = this.runtimes.get(task.taskId);
+    const runtime = this.dispatch.run(task.taskId);
     const control = runtime?.control;
     if (!runtime || !control) {
       if (this.canAcceptSteering(task)) return;
@@ -4640,7 +4095,7 @@ export class BackgroundExecutionController {
     // A force-merge waiting for source workspace access has no runtime, but it
     // must still be quiesceable: cancel it instead of blocking or failing.
     const pendingMerge = this.pendingForceMerges.get(task.taskId);
-    if (pendingMerge && !pendingMerge.acquired && !this.runtimes.has(task.taskId)) {
+    if (pendingMerge && !pendingMerge.acquired && !this.dispatch.isRunning(task.taskId)) {
       const command: BackgroundCommandRecord = {
         instructionId: input.instructionId,
         action: "interrupt",
@@ -4668,7 +4123,7 @@ export class BackgroundExecutionController {
       }
       return this.persistStoppedTask(group, task, command);
     }
-    const runtime = this.runtimes.get(task.taskId);
+    const runtime = this.dispatch.run(task.taskId);
     if (!runtime && task.state !== "queued") throw new Error(`Task ${task.taskId} has no live or queued writer to interrupt.`);
     const command: BackgroundCommandRecord = {
       instructionId: input.instructionId,
@@ -4713,11 +4168,7 @@ export class BackgroundExecutionController {
       persistenceErrors.push(error);
     }
     let transportMessage = "No verified adapter interrupt was available; terminated the owned executor process group.";
-    let transport: Promise<ExecutorInteractionAcknowledgement> | undefined;
-    if (runtime.control?.capabilities.interrupt) {
-      transport = runtime.control.interrupt();
-    }
-    runtime.abort.abort(new Error(input.mode));
+    const transport = runtime.stop(new Error(input.mode));
     if (transport) {
       try {
         const acknowledgement = await transport;
@@ -4728,7 +4179,7 @@ export class BackgroundExecutionController {
         this.addActivity(task, "interrupt", transportMessage);
       }
     }
-    await runtime.promise;
+    await runtime.settled;
     // #310: runtime settlement is not proof of quiescence. When the executor
     // could not verify its owned process shutdown, the operation keeps its
     // owner lease; never acknowledge quiescence or merge over a possibly
@@ -4737,7 +4188,7 @@ export class BackgroundExecutionController {
     // operation record exists, so the runtime's recorded diagnostic is consulted
     // first and routes through this same failed-interrupt path: the command stays
     // unacknowledged and an interrupt_with_merge never proceeds to the merge.
-    const captureCloseUnconfirmed = runtime.captureCloseUnconfirmed;
+    const captureCloseUnconfirmed = runtime.unconfirmedClose;
     const unverifiedWriter = captureCloseUnconfirmed ?? await this.unverifiedWriterAfterInterrupt(group, task, runtime);
     if (unverifiedWriter) {
       command.status = "failed";
@@ -4808,9 +4259,9 @@ export class BackgroundExecutionController {
    * confirmed its exit. An earlier run's incident does not affect this one.
    */
   private async unverifiedWriterAfterInterrupt(
-    group: BackgroundExecutionGroup, task: BackgroundTaskRecord, runtime = this.runtimes.get(task.taskId),
+    group: BackgroundExecutionGroup, task: BackgroundTaskRecord, runtime: WorkerRun | undefined = this.dispatch.run(task.taskId),
   ): Promise<string | undefined> {
-    if (runtime?.captureCloseUnconfirmed) return runtime.captureCloseUnconfirmed;
+    if (runtime?.unconfirmedClose) return runtime.unconfirmedClose;
     const artifactDir = this.durableArtifactDirOf(group, task);
     if (!artifactDir) return undefined;
     let record: OperationRecord;
@@ -4943,7 +4394,7 @@ export class BackgroundExecutionController {
     }
     if (group.kind === "research") throw new Error("Research tasks have reports, not mergeable checkpoints; force-merge is unavailable.");
     if (this.continuationAdmissions.has(task.taskId)) throw new Error(`Task ${task.taskId} has a continuation admission in progress.`);
-    if (this.runtimes.has(task.taskId) || isActiveTaskState(task.state)) {
+    if (this.dispatch.isRunning(task.taskId) || isActiveTaskState(task.state)) {
       throw new Error(`Task ${task.taskId} still has a live or queued writer; interrupt and await acknowledgement before force-merge.`);
     }
     const duplicate = task.commands.find((command) => command.instructionId === input.instructionId);
@@ -5764,7 +5215,7 @@ export class BackgroundExecutionController {
         for (const task of group.tasks) {
           if (!isActiveTaskState(task.state)) continue;
           transitionTask(group, task, "stopped_for_application_exit", "shutdown");
-          task.summary = this.runtimes.has(task.taskId)
+          task.summary = this.dispatch.isRunning(task.taskId)
             ? "Stopping executor for application shutdown."
             : "Queued task stopped before dispatch for application shutdown.";
           task.updatedAt = new Date().toISOString();
@@ -5773,28 +5224,21 @@ export class BackgroundExecutionController {
         // remaining groups or the abort/settlement phase below.
         await attempt(() => this.save(group));
       }
-      for (const runtime of [...this.runtimes.values()]) {
-        try {
-          runtime.abort.abort(new Error("session_shutdown"));
-        } catch (error) {
-          this.recordShutdownFailure(error);
-        }
-      }
-      await Promise.allSettled([...this.runtimes.values()].map((runtime) => runtime.promise));
+      await this.dispatch.stopAll("session_shutdown", (error) => this.recordShutdownFailure(error));
       await Promise.allSettled([...this.pendingForceMerges.values()].map((pending) => pending.done));
       // #682: a markClean already committing validated clearance settles under
       // this owner before cleanup and final persistence, so a cleared gate is
       // never left installed (and persisted) for a group cleanup then removes.
       // New and post-validation markClean calls are refused while shutting down.
       await attempt(() => this.drainOwnerCommits());
-      await attempt(() => this.quiesceSaveTails());
+      await attempt(() => this.journal.quiesce());
       await attempt(() => this.cleanupSettledArtifacts((error) => {
         this.recordShutdownFailure(error);
       }));
       // cleanupSettledArtifacts may itself save; quiesce again so shutdown alone
       // guarantees no save-tail entries remain (settled tails prune themselves,
       // but the prune callback can still be queued when cleanup returns).
-      await attempt(() => this.quiesceSaveTails());
+      await attempt(() => this.journal.quiesce());
       try {
         this.updateIndicator();
       } catch (error) {
@@ -5814,31 +5258,6 @@ export class BackgroundExecutionController {
     } finally {
       if (this.shutdownFailureState === state) this.shutdownFailureState = undefined;
     }
-  }
-
-  /**
-   * L9: wait for every pending save tail so all required durable writes have
-   * quiesced (each settled tail also prunes itself), then drop any remaining
-   * tail bookkeeping. Must only be called once no further saves for the
-   * affected groups can be started, so clearing cannot strand an in-flight
-   * write or let a later write overtake an earlier one.
-   */
-  private async quiesceSaveTails(onQuiesced?: () => void): Promise<void> {
-    for (;;) {
-      const entries = [...this.saveTails.entries()];
-      if (entries.length === 0) break;
-      await Promise.all(entries.map(([, tail]) => tail.catch(() => undefined)));
-      // Delete each awaited tail by exact identity so the loop makes progress
-      // even if a settled tail never ran its own self-prune callback.
-      for (const [executionId, tail] of entries) {
-        if (this.saveTails.get(executionId) === tail) this.saveTails.delete(executionId);
-      }
-    }
-    this.saveTails.clear();
-    // Run lifecycle finalization in the same synchronous turn as the final
-    // empty check, leaving no gap in which an attached group could start a
-    // save that would register a tail only after quiescence ended.
-    onQuiesced?.();
   }
 
   async cleanupSettledArtifacts(onSaveError?: (error: unknown) => void): Promise<void> {
@@ -5899,17 +5318,7 @@ export class BackgroundExecutionController {
         // never acted on destructively. Recovery archives themselves are
         // deleted with the group exactly as before; this scan never deletes
         // them early.
-        const archiveDir = join(group.root, "tasks");
-        for (const entry of await readdir(archiveDir).catch(() => [] as string[])) {
-          if (!entry.endsWith(".json") || entry === "index.json") continue;
-          let archived: BackgroundTaskRecord | undefined;
-          try {
-            archived = await this.loadArchivedTask(group, entry.slice(0, -".json".length));
-          } catch {
-            // Unauthenticated archives grant no wave cleanup authority.
-            continue;
-          }
-          if (!archived) continue;
+        for await (const archived of this.journal.authenticatedArchives(group)) {
           if (salvageEvidenceRequiresRetention(archived)) {
             archivedRetention = true;
             continue;
@@ -5944,12 +5353,7 @@ export class BackgroundExecutionController {
         // Finding 15: retire every archive handle owned by the removed group,
         // including handles for tasks whose records were already evicted to
         // their compacted archives, and its membership-index bookkeeping.
-        this.legacyArchiveHandles.delete(executionId);
-        for (const [taskId, entry] of this.archivedTasks) {
-          if (entry.executionId === executionId || settled.some((task) => task.taskId === taskId)) {
-            this.archivedTasks.delete(taskId);
-          }
-        }
+        this.journal.forget(executionId);
       } else if (settled.length > 0) {
         try {
           await this.save(group);
@@ -6035,7 +5439,7 @@ export class BackgroundExecutionController {
       // its synchronous empty-tail clearance (no extra await gap before the
       // finalizer in which another operation could attach work).
       if (this.ownerCommits.size > 0) await this.drainOwnerCommits();
-      await this.quiesceSaveTails(() => {
+      await this.journal.quiesce(() => {
         if (this.detachEpoch === epoch) beforeClear?.();
         // Capture ownership admitted or launched while save tails drained,
         // before clearing the maps that provide its exact liveness evidence.
@@ -6043,33 +5447,26 @@ export class BackgroundExecutionController {
         const outstandingOwnedWork = [...this.groups.values()]
           .some((group) => group.tasks.some((task) => this.taskOwnsUnsettledWork(task)))
           || [...this.activeTasks.values()].some(({ task }) => this.taskOwnsUnsettledWork(task));
-        const outstandingIntent = this.runtimes.size > 0 || this.pendingForceMerges.size > 0
+        const outstandingIntent = this.dispatch.runningTaskIds().length > 0 || this.pendingForceMerges.size > 0
           || this.continuationAdmissions.size > 0 || this.startAdmissions > 0
           || [...this.groups.values()].some((group) => group.tasks.some((task) =>
-            task.state !== "queued" && isActiveTaskState(task.state) && !this.runtimes.has(task.taskId)));
+            task.state !== "queued" && isActiveTaskState(task.state) && !this.dispatch.isRunning(task.taskId)));
         this.groups.clear();
         this.activeTasks.clear();
-        this.runtimes.clear();
         this.pendingForceMerges.clear();
         // #682: crossed clearances were drained above; calls still queued or
         // validating belong to the detached owner and refuse on their epoch,
         // so the next owner's clearances never wait behind them.
         this.markCleanTail = Promise.resolve();
         this.censusRevision += 1;
-        this.archivedTasks.clear();
-        this.legacyArchiveHandles.clear();
+        this.journal.forgetAll();
         // Issue #222: no pending launch-notice gate survives detach; a later
         // session's notifications are never held behind this session's notice.
         this.wakes.clearLaunchNoticeGates();
         this.wakes.clearReviewWakes();
         this.recentActivity = [];
-        this.active = 0;
-        for (const lease of this.workerReservations) lease.release();
-        this.workerReservations.clear();
-        this.reservedLaunches.clear();
+        this.dispatch.retire();
         this.shuttingDown = false;
-        this.pumpRequested = false;
-        this.pumpRequestedRestore = undefined;
         // #25 multi-target: release every outstanding root's block; the
         // persisted snapshot re-blocks each gate on restore.
         this.conflictGates.clear();
@@ -6119,11 +5516,7 @@ export class BackgroundExecutionController {
    * and nothing is re-routed, re-spawned, or retried. #1442: a save that fails
    * is reported in that notice and does not undo the failure.
    */
-  private async failScheduledRoute(
-    queued: QueuedTask,
-    epoch: number,
-    restoreFinalOwner?: symbol,
-  ): Promise<void> {
+  private async failScheduledRoute(queued: DispatchRequest, owner: DispatchOwner): Promise<void> {
     const resource = queued.group.scheduledWorkerResourceId!;
     const message = `Scheduled task ${queued.group.scheduledTaskId ?? queued.group.executionId} cannot run: pinned worker resource ${resource} no longer resolves in /review-settings. The due occurrence was skipped; fix the entry or its worker choice, and inspect the active tasks before re-dispatching.`;
     let failed = 0;
@@ -6159,10 +5552,10 @@ export class BackgroundExecutionController {
       // owner changes. Only this not-yet-started notice is owner-bound. The
       // final restore pump carries its own token; shutdown alone is not an
       // owner change.
-      const noticeOwnerCurrent = this.detachEpoch === epoch
+      const noticeOwnerCurrent = this.detachEpoch === owner.epoch
         && this.detaching === 0
         && this.groups.get(queued.group.executionId) === queued.group
-        && (this.activeOwnerRestore === undefined || this.activeOwnerRestore === restoreFinalOwner);
+        && (this.activeOwnerRestore === undefined || this.activeOwnerRestore === owner.restore);
       if (noticeOwnerCurrent) {
         try {
           await this.input.notify?.([`review gate: ${message}${unsaved}`, ...runtimes].join("\n"));
@@ -6173,13 +5566,52 @@ export class BackgroundExecutionController {
     }
   }
 
-  /** Still attached, queued and without a worker, after any await in the scheduler. */
-  private awaitsDispatch({ group, task }: QueuedTask): boolean {
-    return this.groups.get(group.executionId) === group && task.state === "queued" && !this.hasAssignedWorker(task);
+  /**
+   * A failure during shutdown, detach, or a restore owner handoff ends a
+   * dispatch pass. The final restore pump carries its exact owner token: it may
+   * run after the gates are installed, but a superseding restore stays fenced.
+   */
+  private ownsDispatch({ epoch, restore }: DispatchOwner): boolean {
+    return !this.shuttingDown && this.detaching === 0 && this.detachEpoch === epoch
+      && (this.activeOwnerRestore === undefined || this.activeOwnerRestore === restore);
+  }
+
+  /**
+   * Record what changed since this task's earlier run, or nothing when it will
+   * run as it did. Dispatch makes the record durable, shows it, and only then
+   * launches.
+   */
+  private launchNotice(
+    request: DispatchRequest,
+    entry: ExecutorPoolEntry,
+    preferredEntryId: string | undefined,
+    settingsDigest: string,
+  ): LaunchNotice | undefined {
+    const { group, task } = request;
+    const settingsChanged = Boolean(
+      task.pendingContinuation
+      && task.lastRuntimeConfigDigest
+      && task.lastRuntimeConfigDigest !== settingsDigest,
+    );
+    const executorChanged = Boolean(preferredEntryId && entry.entryId !== preferredEntryId);
+    if (!settingsChanged && !executorChanged) return undefined;
+    const warning = executorChanged && !task.pendingContinuation
+      ? `Current /review-settings no longer offer ${task.requestedModel}, the model chosen for ${task.taskId}; starting it with ${workerModelName(entry.selection)} instead.`
+      : executorChanged
+      ? `Current /review-settings no longer selects prior executor ${preferredEntryId}; restarting ${task.taskId} with ${entry.entryId} from its durable checkpoint may change behavior.`
+      : `Current /review-settings differ from the settings used by the prior ${task.taskId} run; the restart will use the current values and may behave differently.`;
+    task.summary = warning;
+    this.addActivity(task, "configuration", warning);
+    return {
+      save: () => this.save(group),
+      show: () => this.input.notify?.(`review gate: ${warning}`),
+      notShown: (error) => this.addActivity(task, "configuration", `The settings-change warning was saved but could not be shown: ${messageOf(error)}`),
+      notSaved: (error) => this.reportUnsavedDispatchWarning(request, error),
+    };
   }
 
   /** #1442: say why a task was passed over. Best effort: its save just failed. */
-  private async reportUnsavedDispatchWarning({ task }: QueuedTask, error: unknown): Promise<void> {
+  private async reportUnsavedDispatchWarning({ task }: DispatchRequest, error: unknown): Promise<void> {
     const message = `Task ${task.taskId} was not started and stays queued because its settings-change warning could not be saved: ${messageOf(error)}. It is considered again the next time queued tasks are checked, for example when another task finishes.`;
     task.summary = message;
     this.addActivity(task, "configuration", message);
@@ -6228,170 +5660,15 @@ export class BackgroundExecutionController {
       .filter((run) => run.tasks.length > 0);
   }
 
-  private async pump(restoreFinalOwner?: symbol): Promise<void> {
-    if (this.shuttingDown || this.detaching > 0) return;
-    if (this.pumping) {
-      this.pumpRequested = true;
-      if (restoreFinalOwner !== undefined) this.pumpRequestedRestore = restoreFinalOwner;
-      return;
-    }
-    this.pumping = true;
-    // #1442: tasks this pass left queued because their warning was not saved.
-    // A later pass considers them again; nothing schedules one for them.
-    const passedOver = new Set<BackgroundTaskRecord>();
-    const epoch = this.detachEpoch;
-    // A failure during shutdown, detach, or a restore owner handoff ends the
-    // pass. The final restore pump carries its exact owner token: it may run
-    // after the gates are installed, but a superseding restore remains fenced.
-    const stopping = () => this.shuttingDown || this.detaching > 0 || this.detachEpoch !== epoch
-      || (this.activeOwnerRestore !== undefined && this.activeOwnerRestore !== restoreFinalOwner);
-    const dispatchable = (
-      queued: QueuedTask,
-      pendingContinuation: BackgroundTaskRecord["pendingContinuation"],
-    ): boolean => !stopping()
-      && this.awaitsDispatch(queued)
-      && queued.task.pendingContinuation === pendingContinuation;
-    try {
-      const maxWorkers = this.workerLimit();
-      while (this.occupiedWorkers() < maxWorkers) {
-        let launched = false;
-        for (const queued of this.queuedTasks()) {
-          // An earlier task in this list may have awaited.
-          if (passedOver.has(queued.task) || !this.awaitsDispatch(queued)) continue;
-          if (stopping()) return;
-          const pendingContinuation = queued.task.pendingContinuation;
-          let route = this.routeForGroup(queued.group);
-          if (route.length === 0) {
-            // Issue #26: an ordinary group with no global route keeps the
-            // existing silent-skip behavior; a scheduled group with a PINNED
-            // resource that no longer resolves fails closed instead of
-            // queueing forever — each queued task gets one actionable failure.
-            if (queued.group.scheduledWorkerResourceId !== undefined) {
-              await this.failScheduledRoute(queued, epoch, restoreFinalOwner);
-              if (stopping()) return;
-            }
-            continue;
-          }
-          const requiredEntry = pendingContinuation
-            ? await continuationEntryId(queued.task).catch(() => undefined)
-            // #673: a chosen model whose launch an application exit cut short.
-            : queued.task.requestedModel !== undefined ? queued.task.executorEntryId : undefined;
-          // That lookup awaited: re-check the owner and task before routing or
-          // acquiring a lease, including when the lookup succeeded.
-          if (!dispatchable(queued, pendingContinuation)) {
-            if (stopping()) return;
-            continue;
-          }
-          if (pendingContinuation) route = this.routeForGroup(queued.group);
-          if (this.occupiedWorkers() >= this.workerLimit()) break;
-          const lease = requiredEntry && route.some((entry) => entry.entryId === requiredEntry)
-            ? this.pool.tryAcquireRouteEntry(requiredEntry, route)
-            : this.pool.tryAcquireRoute(route);
-          if (!lease) continue;
-          this.workerReservations.add(lease);
-          let leaseHeld = true;
-          const release = () => {
-            if (!leaseHeld) return;
-            leaseHeld = false;
-            this.workerReservations.delete(lease);
-            lease.release();
-          };
-          try {
-            if (!dispatchable(queued, pendingContinuation)) {
-              if (stopping()) return;
-              continue;
-            }
-            const currentConfigDigest = configDigest(this.input.config);
-            const settingsChanged = Boolean(
-              queued.task.pendingContinuation
-              && queued.task.lastRuntimeConfigDigest
-              && queued.task.lastRuntimeConfigDigest !== currentConfigDigest,
-            );
-            const executorChanged = Boolean(requiredEntry && lease.entry.entryId !== requiredEntry);
-            if (settingsChanged || executorChanged) {
-              const warning = executorChanged && !pendingContinuation
-                ? `Current /review-settings no longer offer ${queued.task.requestedModel}, the model chosen for ${queued.task.taskId}; starting it with ${workerModelName(lease.entry.selection)} instead.`
-                : executorChanged
-                ? `Current /review-settings no longer selects prior executor ${requiredEntry}; restarting ${queued.task.taskId} with ${lease.entry.entryId} from its durable checkpoint may change behavior.`
-                : `Current /review-settings differ from the settings used by the prior ${queued.task.taskId} run; the restart will use the current values and may behave differently.`;
-              queued.task.summary = warning;
-              this.addActivity(queued.task, "configuration", warning);
-              // The warning must be durable before the task starts.
-              try {
-                await this.save(queued.group);
-              } catch (error) {
-                // Release before reporting so other eligible work can use the
-                // slot while this task is passed over for this pass.
-                release();
-                if (stopping()) return;
-                passedOver.add(queued.task);
-                if (dispatchable(queued, pendingContinuation)) {
-                  await this.reportUnsavedDispatchWarning(queued, error);
-                  if (stopping()) return;
-                }
-                continue;
-              }
-              // A successful save can cross a detach or shutdown too. Do not
-              // show a stale warning or carry the lease into another owner.
-              if (!dispatchable(queued, pendingContinuation)) {
-                if (stopping()) return;
-                continue;
-              }
-              // Showing it is best effort. Capture a failure until after the
-              // same owner/dispatchability check used for a successful display.
-              let displayFailed = false;
-              let displayError: unknown;
-              try {
-                await this.input.notify?.(`review gate: ${warning}`);
-              } catch (error) {
-                displayFailed = true;
-                displayError = error;
-              }
-              if (!dispatchable(queued, pendingContinuation)) {
-                if (stopping()) return;
-                continue;
-              }
-              if (displayFailed) {
-                this.addActivity(queued.task, "configuration", `The settings-change warning was saved but could not be shown: ${messageOf(displayError)}`);
-              }
-            }
-            // Every await above can have terminalized this task, replaced its
-            // pending work, or detached its group. Re-check immediately before
-            // transferring the lease to launch; the inner finally releases it
-            // on every other exit.
-            if (!dispatchable(queued, pendingContinuation)) {
-              if (stopping()) return;
-              continue;
-            }
-            this.workerReservations.delete(lease);
-            queued.task.lastRuntimeConfigDigest = currentConfigDigest;
-            this.launch(queued.group, queued.task, lease);
-            leaseHeld = false;
-            launched = true;
-            break;
-          } finally {
-            release();
-          }
-        }
-        if (!launched) break;
-      }
-    } finally {
-      this.pumping = false;
-      // A request that survives a completed detach belongs to the current
-      // owner: detach clears earlier ones. The new pass captures its own epoch.
-      if (this.pumpRequested && !this.shuttingDown && this.detaching === 0) {
-        const requestedRestore = this.pumpRequestedRestore ?? restoreFinalOwner;
-        this.pumpRequested = false;
-        this.pumpRequestedRestore = undefined;
-        void this.pump(requestedRestore);
-      }
-    }
-  }
-
-  private launch(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, lease: ExecutorPoolLease): void {
-    const abort = new AbortController();
-    this.active += 1;
-    const executionActiveBeforeLaunch = group.tasks.filter((candidate) => this.runtimes.has(candidate.taskId)).length;
+  /**
+   * Record one launch on its task and start the task's lifecycle runner. The
+   * returned promise covers the runner and the durable handling of its failure;
+   * dispatch owns the slot around it.
+   */
+  private executeWorker(launch: WorkerLaunch): Promise<void> {
+    const { group, task, lease, abort, startedAt } = launch;
+    task.lastRuntimeConfigDigest = launch.settingsDigest;
+    const executionActiveBeforeLaunch = group.tasks.filter((candidate) => this.dispatch.isRunning(candidate.taskId)).length;
     group.peakConcurrency = Math.max(group.peakConcurrency ?? 0, executionActiveBeforeLaunch + 1);
     task.executorEntryId = lease.entry.entryId;
     // #673: a chosen model is reported beside the current worker from launch on.
@@ -6400,19 +5677,18 @@ export class BackgroundExecutionController {
     }
     // #467: a capture rejection describes one prior launch attempt only.
     task.captureRejection = undefined;
-    // #237: per-kind lifecycle runners (research/in-place/wave) receive only
-    // their narrow capability slices; the controller keeps admission, runtime
-    // registration, lease lifecycle, and handleLaunchRejection terminalization.
-    // The optional lifecycleRunner seam substitutes only the runner itself.
-    const startedAt = new Date().toISOString();
     const queuedAt = task.stateHistory?.at(-1)?.at;
     logTaskEvent(group, task, {
       event: "subtask.launch",
       outcome: "started",
       reason: task.pendingContinuation ? "follow-up" : "initial",
-      count: this.active,
+      count: launch.runningWorkers,
       waitMs: queuedAt === undefined ? undefined : Math.max(0, Date.parse(startedAt) - Date.parse(queuedAt)),
     });
+    // #237: per-kind lifecycle runners (research/in-place/wave) receive only
+    // their narrow capability slices; the controller keeps admission and
+    // handleLaunchRejection terminalization, and dispatch keeps the run and its
+    // lease. The optional lifecycleRunner seam substitutes only the runner itself.
     const run = () => this.input.lifecycleRunner
       ? this.input.lifecycleRunner(group, task, abort, lease)
       : group.kind === "research"
@@ -6426,44 +5702,23 @@ export class BackgroundExecutionController {
           : task.pendingContinuation
             ? runWaveTaskContinuation(group, task, abort, lease, this.waveDeps)
             : runWaveTaskFresh(group, task, abort, lease, this.waveDeps);
-    let settled = false;
     const epoch = this.detachEpoch;
     const ownsGroup = () => this.ownerEpochCurrent(epoch) && this.groups.get(group.executionId) === group;
-    const active = () => !settled && !abort.signal.aborted && ownsGroup();
+    const active = () => launch.isRunning() && ownsGroup();
     // Corrections, retries and failover reuse this launch. Only a new launch
     // (including a continuation) takes a fresh settings snapshot.
     const messagesEnabled = this.input.workerMessagesEnabled?.() ?? workerMessagesEnabled(this.input.config);
     const reportedUnavailable = new Set<string>();
-    const lifecycle = withWatchObserver(
+    return withWatchObserver(
       (source, payload) => this.wakes.observeWatch(group.executionId, task.taskId, source, payload),
       () => withWorkerMessages((adapter) => {
         if (!messagesEnabled || !active()) return undefined;
         return this.wakes.workerChannel(group, task, adapter, active, ownsGroup,
           this.input.workerMessageDeliveryCurrent?.(), reportedUnavailable);
       }, run),
-      () => !settled && !abort.signal.aborted && this.groups.get(group.executionId) === group
+      () => launch.isRunning() && this.groups.get(group.executionId) === group
         && this.wakes.watchesEvents(group.executionId, task.taskId),
-    );
-    const promise = lifecycle
-      .catch((error) => this.handleLaunchRejection(group, task, error))
-      .finally(() => {
-        settled = true;
-        // executeWave/continuation owns normal lease release. This is idempotent
-        // and covers failures before ownership was handed down.
-        lease.release();
-        this.runtimes.delete(task.taskId);
-        this.censusRevision += 1;
-        // The owned executor runtime actually settled: reconcile its token
-        // against the remaining ownership (state, force-merge, operation).
-        this.syncOwnedTask(task);
-        this.active = Math.max(0, this.active - 1);
-        this.updateIndicator();
-        this.signalActivityReadiness();
-        void this.pump();
-      });
-    this.runtimes.set(task.taskId, { abort, promise, startedAt, controlStatus: "pending" });
-    this.censusRevision += 1;
-    this.updateIndicator();
+    ).catch((error) => this.handleLaunchRejection(group, task, error));
   }
 
   private async handleLaunchRejection(
@@ -6486,15 +5741,15 @@ export class BackgroundExecutionController {
     // awaiting, ahead of the executor operation-record fallback, which cannot
     // exist yet when capture itself failed.
     // #1202: the same holds for a review capture's killed Git child.
-    const runtime = this.runtimes.get(task.taskId);
+    const runtime = this.dispatch.run(task.taskId);
     if (runtime && (isWaveChildCloseUnconfirmedError(error) || isCleanupUnconfirmed(error))) {
-      runtime.captureCloseUnconfirmed = messageOf(error);
+      runtime.reportUnconfirmedClose(messageOf(error));
     }
     // A later ordinary failure does not settle a child this run already reported.
     const closeUnconfirmed = isWaveChildCloseUnconfirmedError(error) || isCleanupUnconfirmed(error)
-      || runtime?.captureCloseUnconfirmed !== undefined;
+      || runtime?.unconfirmedClose !== undefined;
     // Nor does it replace the report of that child.
-    const reported = runtime?.captureCloseUnconfirmed, cause = messageOf(error);
+    const reported = runtime?.unconfirmedClose, cause = messageOf(error);
     const message = reported && !cause.includes(reported) ? `${reported}; then: ${cause}` : cause;
     if (preserved) {
       this.failUndeliveredSteering(task, "Task reached a terminal state before the queued steering instruction was delivered; the terminal outcome is preserved.");
@@ -6539,7 +5794,7 @@ export class BackgroundExecutionController {
     }
     // A later bookkeeping rejection cannot turn the same gate into a
     // second conflict notification. The flag belongs only to this launch.
-    if (task.state === "conflicted" && runtime?.conflictWakeSent) return;
+    if (task.state === "conflicted" && runtime?.conflictNotified) return;
     if (preserved || !task.interruptionMode) {
       try {
         const wakeKind = task.state === "conflicted" ? "failure" : preserved ? "completion" : "failure";
@@ -6797,7 +6052,7 @@ export class BackgroundExecutionController {
   private async flushQueuedSteering(
     group: BackgroundExecutionGroup,
     task: BackgroundTaskRecord,
-    runtime: RuntimeTaskHandle,
+    runtime: WorkerRunReports,
     control: ExecutorLiveControl,
     through?: BackgroundCommandRecord,
   ): Promise<void> {
@@ -6825,7 +6080,7 @@ export class BackgroundExecutionController {
         const generation = task.generation;
         try {
           const acknowledgement = await control.steer(command.text, command.instructionId, command.interrupt === true ? { interrupt: true } : undefined);
-          if (task.generation !== generation || this.runtimes.get(task.taskId) !== runtime || task.state === "landed") {
+          if (task.generation !== generation || this.dispatch.run(task.taskId) !== runtime || task.state === "landed") {
             command.status = "failed";
             command.error = "Steering acknowledgement arrived after the targeted task generation ended.";
           } else {
@@ -6932,7 +6187,7 @@ export class BackgroundExecutionController {
    * PIDs or processes.
    */
   private taskOwnsUnsettledWork(task: BackgroundTaskRecord): boolean {
-    return taskOwnsUnsettledWork(task, this.runtimes.has(task.taskId), this.pendingForceMerges.has(task.taskId));
+    return taskOwnsUnsettledWork(task, this.dispatch.isRunning(task.taskId), this.pendingForceMerges.has(task.taskId));
   }
 
   /** Acquire/release one task's owned-work token to match its unsettled ownership. */
@@ -6980,31 +6235,12 @@ export class BackgroundExecutionController {
     }
   }
 
-  private queuedTasks(): QueuedTask[] {
-    return [...this.activeTasks.values()].filter(({ task }) =>
-      task.state === "queued" && !this.hasAssignedWorker(task));
-  }
-
   private schedulingSnapshot(group: BackgroundExecutionGroup, releasingTask?: BackgroundTaskRecord): BackgroundSchedulingSnapshot {
-    const configuredWorkerLimit = this.workerLimit();
-    const releasingEntryId = releasingTask && this.runtimes.has(releasingTask.taskId)
-      ? releasingTask.executorEntryId
-      : undefined;
-    const releasingActiveWorker = releasingEntryId ? 1 : 0;
-    const activeWorkers = Math.max(0, this.occupiedWorkers() - releasingActiveWorker);
-    const pool = this.pool.capacitySnapshot(releasingEntryId);
-    const availableWorkerSlots = Math.max(0, configuredWorkerLimit - activeWorkers);
     return {
-      configuredWorkerLimit,
-      configuredPoolCapacity: pool.totalCapacity,
-      activeWorkers,
-      activePoolLeases: pool.activeLeases,
-      availableWorkerSlots,
-      availablePoolSlots: pool.availableSlots,
-      estimatedImmediatelyAvailableSlots: Math.min(availableWorkerSlots, pool.availableSlots),
+      ...this.dispatch.capacity(releasingTask),
       dispatchPending: group.tasks.filter((task) => this.queuedDispatchState(task) === "waiting_for_capacity").length,
       dispatchAssigned: group.tasks.filter((task) => this.queuedDispatchState(task) === "assigned_starting").length,
-      globallyDispatchPending: this.queuedTasks().length,
+      globallyDispatchPending: this.dispatch.waiting().length,
     };
   }
 
@@ -7060,152 +6296,15 @@ export class BackgroundExecutionController {
 
   private async save(group: BackgroundExecutionGroup): Promise<PersistedGroupRevision> {
     try {
-      return await this.saveGroup(group);
+      if (this.groups.get(group.executionId) !== group) {
+        throw new Error(`Execution ${group.executionId} was detached before it could be saved.`);
+      }
+      this.censusRevision += 1;
+      return await this.journal.save(group);
     } catch (error) {
       this.recordShutdownFailure(error);
       throw error;
     }
-  }
-
-  private async saveGroup(group: BackgroundExecutionGroup): Promise<PersistedGroupRevision> {
-    if (this.groups.get(group.executionId) !== group) {
-      throw new Error(`Execution ${group.executionId} was detached before it could be saved.`);
-    }
-    this.censusRevision += 1;
-    // Everything up to the tail registration is synchronous: once save() has
-    // been entered, its tail is registered before any other code can run, so
-    // quiescing the tail map can never miss a save that is already in flight.
-    group.revision += 1;
-    group.updatedAt = new Date().toISOString();
-    // Group/archive serialization (archive selection and reuse, integrity
-    // hashing, exact JSON shapes) is delegated to the group store; this method
-    // keeps the attachment guard, revision bookkeeping, fault seam, and L9
-    // save-tail ordering. Archive-reuse metadata is scoped per execution and
-    // pending legacy membership handles are persisted via the authenticated
-    // archive index before the manifest drops their references. State
-    // mutations always precede save(), so the active-task index is
-    // synchronized in this synchronous section: widget and scheduler reads
-    // never traverse settled history.
-    this.syncActiveTasks(group);
-    this.wakes.retireSettledTaskWatches(group);
-    // Owned-work observation: reflect this group's authoritative active set in
-    // the process-local registry (inert unless the reporter opted in).
-    this.reconcileOwnedActivity(group);
-    const priorArchives = this.priorArchivesFor(group);
-    const legacyHandles = this.legacyArchiveHandles.get(group.executionId);
-    const pendingLegacyHandles = legacyHandles && !legacyHandles.persisted ? legacyHandles.entries : undefined;
-    const serialized = serializeGroupSnapshot(group, priorArchives, pendingLegacyHandles);
-    // Size of the pending legacy set serialized into this save's index body
-    // (the map is live and may be retired further by earlier chained tails).
-    const legacySizeAtSerialize = pendingLegacyHandles ? pendingLegacyHandles.size : -1;
-    let returnedSnapshot = serialized.snapshot;
-    // Freeze the hook context with the snapshot it guards; the hook itself
-    // still runs inside the serialized chain so it can gate the write.
-    const faultContext: BackgroundFaultContext = {
-      executionId: group.executionId,
-      taskStates: group.tasks.map((candidate) => candidate.state),
-    };
-    const prior = this.saveTails.get(group.executionId) ?? Promise.resolve();
-    const next = prior.then(async () => {
-      // The fault hook runs inside the serialized chain, immediately before
-      // this save's durable writes; a throwing hook rejects `next` while the
-      // registered tail (its caught twin) still settles and prunes itself.
-      await this.input.faults?.save?.(faultContext);
-      // Review pass 2: a continuation may reactivate an evicted candidate
-      // after this save was serialized but before its durable tail ran. Never
-      // persist a manifest that evicts a task that is no longer settled: the
-      // recomputation is bounded (inline state) and keeps the persisted
-      // aggregates truthful.
-      let effective = serialized;
-      if (serialized.evictedTaskIds.some((taskId) => {
-        const candidate = group.tasks.find((item) => item.taskId === taskId);
-        return candidate !== undefined && !isArchivableTaskState(candidate.state);
-      })) {
-        effective = serializeGroupSnapshot(group, priorArchives, pendingLegacyHandles);
-      }
-      await writeGroupSnapshot(group.root, effective);
-      for (const archive of effective.archiveWrites) {
-        this.archivedTasks.set(this.archiveHandleKey(group.executionId, archive.taskId), {
-          updatedAt: archive.updatedAt,
-          integritySha256: archive.integritySha256,
-          executionId: group.executionId,
-        });
-      }
-      if (effective.archiveIndexWrite) {
-        // The membership index now durably covers these legacy handles — as
-        // long as the durable set still matches what this save serialized.
-        // Review pass 4: a concurrent chained tail may retire entries this
-        // tail's pre-captured index body still lists; a size drift (entries
-        // only ever shrink) marks the index stale so the next save rewrites
-        // it instead of leaving persisted=true over an inexact index.
-        if (legacyHandles) {
-          legacyHandles.persisted = legacyHandles.entries.size === legacySizeAtSerialize;
-        }
-      }
-      // Review pass 3: retire the legacy handle of every task the manifest now
-      // durably holds inline — AFTER the durable write, so a crash between the
-      // index and manifest renames leaves the old index still vouching for the
-      // (still archive-only) task. The retirement only marks the index stale;
-      // the next save rewrites it without the retired entries, and stale
-      // entries are harmless in the meantime because legacy hashes never
-      // authenticate version-2 archives.
-      if (legacyHandles) {
-        for (const task of group.tasks) {
-          if (legacyHandles.entries.delete(task.taskId)) legacyHandles.persisted = false;
-        }
-      }
-      // Finding 15 compaction runs only after the durable write succeeded:
-      // settled tasks evicted from the bounded inline window keep their
-      // independently addressed, execution-bound archive files, their
-      // archive-reuse handles are retired, and the live settledArchivedCount
-      // advances by the number of records actually spliced out (a delta, so a
-      // concurrent re-admission decrement between serialization and this tail
-      // can never be clobbered). Recovery wave roots are deliberately kept:
-      // the archived record retains its continuation bundle pointing into that
-      // root, so exact-handle continuation must be able to rehydrate its
-      // checkpoint; wave-root retirement stays with the explicit
-      // cleanupSettledArtifacts lifecycle. A failed write leaves the inline
-      // record untouched, so the next save recomputes the same eviction.
-      if (effective.evictedTaskIds.length > 0) {
-        let evictedNow = 0;
-        for (const taskId of effective.evictedTaskIds) {
-          const index = group.tasks.findIndex((candidate) => candidate.taskId === taskId);
-          if (index < 0) continue;
-          // A continuation may have reactivated this task after serialization:
-          // never splice a task that is no longer settled.
-          if (!isArchivableTaskState(group.tasks[index]!.state)) continue;
-          evictedNow += 1;
-          group.tasks.splice(index, 1);
-          this.archivedTasks.delete(this.archiveHandleKey(group.executionId, taskId));
-          // Retention note: the evicted record's wave root (and any research
-          // report under it) intentionally outlives compaction so the archived
-          // continuation bundle stays rehydratable; wave-root retirement stays
-          // with the explicit cleanup lifecycle, never with compaction.
-        }
-        group.settledArchivedCount = (group.settledArchivedCount ?? 0) + evictedNow;
-      }
-      returnedSnapshot = effective.snapshot;
-    });
-    const tail = next.catch(() => undefined);
-    this.saveTails.set(group.executionId, tail);
-    // L9: prune the tail once it settles so the map stays bounded. The prune
-    // fires only while this exact promise is still the registered tail, so an
-    // older save can never delete a newer tail: the caller-visible `next`
-    // promise still propagates failures, and later saves keep chaining on the
-    // registered tail, preserving write ordering.
-    void tail.then(() => {
-      if (this.saveTails.get(group.executionId) === tail) this.saveTails.delete(group.executionId);
-      this.signalActivityReadiness();
-    });
-    await next;
-    return {
-      // Review pass 3: reflects the snapshot actually durably written when the
-      // tail had to re-serialize (a serialized eviction target was reactivated).
-      revision: returnedSnapshot.revision,
-      updatedAt: returnedSnapshot.updatedAt,
-      peakConcurrency: returnedSnapshot.peakConcurrency ?? 0,
-      integritySha256: returnedSnapshot.integritySha256,
-    };
   }
 
   private async publishAssociations(isCurrent?: () => boolean): Promise<void> {

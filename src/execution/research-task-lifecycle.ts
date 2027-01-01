@@ -6,9 +6,9 @@
  * the narrow lifecycle capabilities it uses (persistence, wake/activity,
  * dispatch provenance, indicator, live config/executor, steering).
  *
- * The controller keeps admission, dispatch, groups/task records (passed by
- * reference), runtimes/leases, save/steering tails, command transitions, and
- * fault-hook ownership; this module owns the research lifecycle sequencing
+ * The controller keeps admission, groups/task records (passed by reference),
+ * save/steering tails, command transitions, and fault-hook ownership; worker
+ * dispatch keeps runs and leases; this module owns the research lifecycle sequencing
  * including its own progress pipeline (dispatch capture → transition →
  * activity → identity → save → persisted-snapshot sync → wake → indicator)
  * with its exact persistence-failure disclosure.
@@ -203,8 +203,7 @@ async function runResearchWorker(
     onLiveControl: (control: ExecutorLiveControl | undefined) => {
       const runtime = deps.live.runtime(task.taskId);
       if (!runtime) return;
-      runtime.control = control;
-      runtime.controlStatus = control ? "registered" : "closed";
+      runtime.setControl(control);
       if (control) void deps.steering.flushQueued(group, task, runtime, control).catch((error) => {
         void deps.notify(`review gate: queued research steering delivery failed: ${messageOf(error)}`);
       });

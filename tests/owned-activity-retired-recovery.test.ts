@@ -38,6 +38,7 @@ import {
   boundedScalingConfig,
   initGitRepo,
   settleOldestUnsettled,
+  simulateRun,
 } from "./helpers/background-controller-fixtures";
 
 const EMPTY_ASSOCIATIONS = { waveRoots: [], bundles: [], groupRoots: [] };
@@ -912,7 +913,7 @@ test("detach recaptures a force-merge admitted while save tails drain", async ()
     const internals = old as unknown as {
       groups: Map<string, BackgroundExecutionGroup>;
       save(group: BackgroundExecutionGroup): Promise<unknown>;
-      saveTails: Map<string, Promise<void>>;
+      journal: { tails: Map<string, Promise<void>> };
       recoverTaskAssociation(...args: unknown[]): Promise<unknown>;
       pendingForceMerges: Map<string, unknown>;
     };
@@ -941,7 +942,7 @@ test("detach recaptures a force-merge admitted while save tails drain", async ()
 
     let releaseSaveTail!: () => void;
     const saveTail = new Promise<void>((resolve) => { releaseSaveTail = resolve; });
-    internals.saveTails.set(group.executionId, saveTail);
+    internals.journal.tails.set(group.executionId, saveTail);
     const detached = old.detach(); // Initial inventory is captured; quiescence now waits on saveTail.
 
     let releaseRecovery!: () => void;
@@ -1189,12 +1190,11 @@ test("lost runtime and force-merge owners remain unknown instead of being suppre
       const started = await old.start([{ title: lostOwner, instructions: "work", acceptanceCriteria: ["done"] }]);
       const internals = old as unknown as {
         groups: Map<string, BackgroundExecutionGroup>;
-        runtimes: Map<string, unknown>;
         pendingForceMerges: Map<string, unknown>;
       };
       const group = internals.groups.get(started.executionId)!;
       const task: BackgroundTaskRecord = group.tasks[0]!;
-      if (lostOwner === "runtime") internals.runtimes.set(task.taskId, {});
+      if (lostOwner === "runtime") simulateRun(old, task.taskId);
       else internals.pendingForceMerges.set(task.taskId, {});
       await old.detach();
       assert.equal(ownedActivitySnapshot().backgroundTasks, null);

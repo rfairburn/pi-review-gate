@@ -67,10 +67,10 @@ import {
   type HostActivityCensusRead,
 } from "../src/execution/background-controller";
 import { readGroup } from "../src/execution/background-group-store";
-import type { ExecutorPoolScheduler } from "../src/execution/executor-pool";
 import { createState } from "../src/state";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { EMPTY_ASSOCIATIONS, FixtureAdmission, SUBTASK_TOOL_NAMES, managedToolFixture, queuedTask } from "./managed-tool-fixtures";
+import { dispatchInternals, simulateRun } from "./helpers/background-controller-fixtures";
 import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 
 const UUID_B = "1d6f2b9e-3c4a-4e5f-9a0b-1c2d3e4f5a6b";
@@ -186,7 +186,7 @@ async function hostManager(
   manager.sync();
   // Admitted settings become live and replace the test-only `maxWorkers = 0`,
   // so the fixture also holds the one worker slot for as long as it lives.
-  const { pool } = (manager as unknown as { controller: { pool: ExecutorPoolScheduler } }).controller;
+  const { pool } = dispatchInternals((manager as unknown as { controller: object }).controller);
   assert.ok(pool.tryAcquire(), "the fixture holds the only worker slot");
   const ownedRoots = new Set<string>();
   const collectRoots = () => {
@@ -279,7 +279,7 @@ function exactResolver(
 type ControllerInternals = {
   groups: Map<string, { tasks: Array<{ taskId: string; definition: { executorToolCatalog?: { allowedToolCatalog: string[] } } }> }>;
   readonly startAdmissions: number;
-  readonly saveTails: ReadonlyMap<string, Promise<void>>;
+  readonly journal: { readonly pending: boolean };
 };
 const controllerOf = (host: HostManager) => (host.manager as unknown as { controller: ControllerInternals }).controller;
 
@@ -1671,7 +1671,7 @@ test("#823 native Pi and the managed MCP lane distinguish acknowledgement from a
       const executionId = surface === "Pi"
         ? ((await pi.piExecute("SubtasksStart")("start", startArgs("parity"), undefined, undefined, {})).details as Record<string, string>).executionId!
         : await host.startDirect("parity");
-      const { controller } = manager as unknown as { controller: OwnedController & Pick<BackgroundExecutionController, "setFaultHooks"> & { runtimes: Map<string, unknown> } };
+      const { controller } = manager as unknown as { controller: OwnedController & Pick<BackgroundExecutionController, "setFaultHooks"> };
       const task = controller.groups.get(executionId)!.tasks[0]!;
       const args = { executionId, taskId: task.taskId, instructions: "change course", instructionId: "steer-once" };
       const invoke = () => surface === "Pi"
@@ -1679,13 +1679,13 @@ test("#823 native Pi and the managed MCP lane distinguish acknowledgement from a
         : delegate.callTool(lane.context, { name: "SubtasksSteer", arguments: args });
       let deliveries = 0;
       // Synthetic transport only. No executor starts in these fixtures.
-      controller.runtimes.set(task.taskId, { control: {
+      simulateRun(controller, task.taskId, {
         capabilities: { steer: true, interrupt: false },
         steer: async () => {
           deliveries++;
           return { status: "acknowledged", message: "accepted" };
         },
-      } });
+      });
       controller.setFaultHooks({ save() {
         if (task.commands.at(-1)?.status === "acknowledged") throw new Error("ENOSPC writing execution.json");
       } });
@@ -1702,7 +1702,7 @@ test("#823 native Pi and the managed MCP lane distinguish acknowledgement from a
         assert.deepEqual(commandsOf(task, "steer"), ["acknowledged"]);
         assert.equal(deliveries, 1);
       } finally {
-        controller.runtimes.delete(task.taskId);
+        dispatchInternals(controller).runs.delete(task.taskId);
         controller.setFaultHooks(undefined);
       }
     }
@@ -2130,7 +2130,7 @@ function observeCensus(host: HostManager, census: HostActivityCensus) {
   const controller = controllerOf(host);
   const signalled: Array<Promise<CensusObservation>> = [];
   const unsubscribe = census.subscribe(() => {
-    const pending = controller.startAdmissions > 0 || controller.saveTails.size > 0;
+    const pending = controller.startAdmissions > 0 || controller.journal.pending;
     signalled.push(census.read().then((read) => ({ pending, read })));
   });
   return {

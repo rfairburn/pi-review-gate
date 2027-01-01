@@ -30,6 +30,9 @@ interface Waiter {
   abort?: () => void;
 }
 
+/** What a running wave or continuation may ask of the pool it was launched from. */
+export type ExecutorFailoverPool = Pick<ExecutorPoolScheduler, "tryAcquire" | "acquireAfterRoute">;
+
 /** Ordered, capacity-aware leases shared by background execution groups. */
 export class ExecutorPoolScheduler {
   private readonly running = new Map<string, number>();

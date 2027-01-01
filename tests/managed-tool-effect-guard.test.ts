@@ -60,7 +60,7 @@ import {
 import { readGroup } from "../src/execution/background-group-store";
 import { notificationDeliveryUnavailableProse } from "../src/execution/subtask-notifications";
 import { createState } from "../src/state";
-import { setupInterruptedMergeTask, waitFor } from "./helpers/background-controller-fixtures";
+import { dispatchInternals, setupInterruptedMergeTask, waitFor } from "./helpers/background-controller-fixtures";
 import {
   EMPTY_ASSOCIATIONS,
   FixtureAdmission,
@@ -600,8 +600,7 @@ test("Inspect: real checkpoint recovery calls the guard before its update; a rev
   const scenario = await setupInterruptedMergeTask("effect-guard-inspect");
   const { controller, started, taskId } = scenario;
   try {
-    const internals = controller as unknown as { runtimes: Map<string, unknown> };
-    await waitFor(() => !internals.runtimes.has(taskId));
+    await waitFor(() => !dispatchInternals(controller).runs.has(taskId));
     const snapshot = () => {
       const task = controller.inspect(started.executionId, taskId).tasks[0]!;
       return JSON.stringify({ bundle: task.bundle, result: task.result, summary: task.summary, updatedAt: task.updatedAt, activity: task.activity });
@@ -816,8 +815,8 @@ test("Continue: real checkpoint recovery calls the guard before its update; a re
   const scenario = await setupInterruptedMergeTask("effect-guard-continue");
   const { controller, started, taskId } = scenario;
   try {
-    const internals = controller as unknown as { runtimes: Map<string, unknown>; groups: Map<string, { tasks: Array<Record<string, any>> }> };
-    await waitFor(() => !internals.runtimes.has(taskId));
+    const internals = controller as unknown as { groups: Map<string, { tasks: Array<Record<string, any>> }> };
+    await waitFor(() => !dispatchInternals(controller).runs.has(taskId));
     const task = internals.groups.get(started.executionId)!.tasks.find((candidate) => candidate.taskId === taskId)!;
     // Without an in-memory continuation bundle, strict Continue runs the real
     // recovery, which re-derives it from the retained operation record.

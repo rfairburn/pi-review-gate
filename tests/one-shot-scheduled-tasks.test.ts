@@ -22,7 +22,7 @@ import { ScheduledOrchestratorTurnTracker } from "../src/scheduling/orchestrator
 import { getSchedulerRuntime, resetSchedulerRuntimeForTests } from "../src/scheduling/runtime";
 import { captureScheduledAlreadyRun, persistReviewSettings, replaceConfig, updateReviewGateConfig, type ReviewSettingsSelection } from "../src/settings/persistence";
 import { createState } from "../src/state";
-import { awaitBounded, controllerInternals, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { awaitBounded, controllerInternals, dispatchInternals, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
 
 const MINUTE = 60_000;
 
@@ -512,7 +512,7 @@ test("a continuation of an already-started scheduled execution never re-consumes
     );
     const taskId = started.tasks[0]!.taskId;
     const internals = controllerInternals(fx.controller);
-    const runtimes = (fx.controller as unknown as { runtimes: Map<string, unknown> }).runtimes;
+    const runtimes = dispatchInternals(fx.controller).runs;
     const task = () => internals.groups.get(started.executionId)!.tasks.find((candidate) => candidate.taskId === taskId)!;
 
     // The first actual delivery consumes the one-shot entry.

@@ -8,9 +8,9 @@
  * tolerated landed bookkeeping included, admission and durable state excluded
  * (those never leave the controller).
  *
- * The controller keeps admission, dispatch, groups/task records (passed by
- * reference), runtimes/leases, save/steering tails, command transitions, gate
- * installation, and fault-hook ownership; this module owns the wave lifecycle
+ * The controller keeps admission, groups/task records (passed by reference),
+ * save/steering tails, command transitions, gate installation, and fault-hook
+ * ownership; worker dispatch keeps runs and leases; this module owns the wave lifecycle
  * sequencing including its two progress pipelines, each verbatim with its own
  * save/error/activity/wake ordering (the continuation pipeline keeps its
  * swallowed persistence errors unchanged).
@@ -162,8 +162,7 @@ export async function runWaveTaskFresh(
     onLiveControl: (_taskId, control) => {
       const runtime = deps.live.runtime(task.taskId);
       if (!runtime) return;
-      runtime.control = control;
-      runtime.controlStatus = control ? "registered" : "closed";
+      runtime.setControl(control);
       if (control) void deps.steering.flushQueued(group, task, runtime, control).catch((error) => {
         void deps.notify(`review gate: queued steering delivery failed: ${messageOf(error)}`);
       });
@@ -203,15 +202,15 @@ export async function runWaveTaskFresh(
       // notification after that validated landing.
       if (task.state === "conflicted") {
         await deps.wake.wake(task, "failure", deps.gates.criticalPrompt(conflictGate)!);
-        const runtime = deps.live.runtime(task.taskId);
-        if (runtime) runtime.conflictWakeSent = true;
+        deps.live.runtime(task.taskId)?.markConflictNotified();
       }
       return { materialized: true };
     },
   });
   task.result = result;
-  const runtime = deps.live.runtime(task.taskId);
-  if (runtime) runtime.captureCloseUnconfirmed ??= result.cleanupUnconfirmed;
+  if (result.cleanupUnconfirmed !== undefined) {
+    deps.live.runtime(task.taskId)?.reportUnconfirmedClose(result.cleanupUnconfirmed, { keepEarlier: true });
+  }
   await applySettledExecutorIdentity(task);
   const undeliveredSteering = deps.steering.failUndelivered(task, "The executor turn ended before the queued steering instruction reached a verified transport.");
   const worker = result.taskResults[0];
@@ -270,7 +269,7 @@ export async function runWaveTaskFresh(
       task.summary = conflictGate
         ? `Merge conflict requires immediate resolution: ${conflictGate.paths.join(", ")}.`
         : finalRecheckConflictNotice(task, false);
-      if (!conflictGate && !deps.live.runtime(task.taskId)?.conflictWakeSent) failureNotice = task.summary;
+      if (!conflictGate && !deps.live.runtime(task.taskId)?.conflictNotified) failureNotice = task.summary;
     }
   } else if (result.phase === "aborted" || (worker?.status === "cancelled" && task.interruptionMode)) {
     transitionTask(group, task, task.interruptionMode ? "interrupted" : "paused_recoverable", task.interruptionMode ? "interrupted" : "cancelled");
@@ -353,8 +352,7 @@ export async function runWaveTaskContinuation(
       onLiveControl: (control) => {
         const runtime = deps.live.runtime(task.taskId);
         if (!runtime) return;
-        runtime.control = control;
-        runtime.controlStatus = control ? "registered" : "closed";
+        runtime.setControl(control);
         if (control) void deps.steering.flushQueued(group, task, runtime, control).catch((error) => {
           void deps.notify(`review gate: queued steering delivery failed: ${messageOf(error)}`);
         });
@@ -406,8 +404,7 @@ export async function runWaveTaskContinuation(
         // conflict notification while this callback is settling.
         if (task.state === "conflicted") {
           await deps.wake.wake(task, "failure", deps.gates.criticalPrompt(conflictGate)!);
-          const runtime = deps.live.runtime(task.taskId);
-          if (runtime) runtime.conflictWakeSent = true;
+          deps.live.runtime(task.taskId)?.markConflictNotified();
         }
         return { materialized: true };
       },
@@ -417,8 +414,7 @@ export async function runWaveTaskContinuation(
     // The last checkpoint check reports a possibly live child instead of throwing. An interrupt must see it.
     const { cleanupUnconfirmed, error: checkError } = result.inspection.checkpointVerification;
     const liveGit = cleanupUnconfirmed ? checkError : undefined;
-    const runtime = deps.live.runtime(task.taskId);
-    if (runtime) runtime.captureCloseUnconfirmed ??= liveGit;
+    if (liveGit !== undefined) deps.live.runtime(task.taskId)?.reportUnconfirmedClose(liveGit, { keepEarlier: true });
     if (task.result && liveGit) task.result.cleanupUnconfirmed = liveGit;
     const warnings = [...(result.landingWarnings ?? []), ...(result.worktreeWarning ? [result.worktreeWarning] : [])];
     if (task.result && warnings.length) task.result.infrastructureWarnings = warnings;
@@ -472,7 +468,7 @@ export async function runWaveTaskContinuation(
         task.summary = conflictGate
           ? `Merge conflict requires immediate resolution: ${conflictGate.paths.join(", ")}.`
           : finalRecheckConflictNotice(task, true);
-        if (!conflictGate && !deps.live.runtime(task.taskId)?.conflictWakeSent) failureNotice = task.summary;
+        if (!conflictGate && !deps.live.runtime(task.taskId)?.conflictNotified) failureNotice = task.summary;
         // The conflict notice went out before this check got stuck.
         else if (liveGit) failureNotice = `Task ${task.taskId} still has a merge conflict. ${warnings.join(" ")}`;
       }
@@ -490,8 +486,7 @@ export async function runWaveTaskContinuation(
     command.error = messageOf(error);
     if (isCleanupUnconfirmed(error)) {
       // Recorded now, because a failed save below would replace this error.
-      const runtime = deps.live.runtime(task.taskId);
-      if (runtime) runtime.captureCloseUnconfirmed = messageOf(error);
+      deps.live.runtime(task.taskId)?.reportUnconfirmedClose(messageOf(error));
       // The stopped turn changed the operation record, so the next continuation needs its new revision.
       const record = await readOperationRecord(join(task.waveRoot!, "artifacts", task.taskId, "operation.json")).catch(() => undefined);
       if (record) task.bundle = createReattachmentBundle(record, task.waveRoot!);
@@ -520,7 +515,7 @@ function recordUnconfirmedCleanup(task: BackgroundTaskRecord, deps: WaveLifecycl
   if (!worker?.cleanupUnconfirmed || !runtime) return;
   // An incident the error does not name belongs to an earlier run.
   const incident = worker.incidents?.find(({ cleanupUnconfirmed }) => cleanupUnconfirmed && worker.error?.includes(cleanupUnconfirmed));
-  runtime.captureCloseUnconfirmed = incident?.cleanupUnconfirmed ?? worker.error ?? worker.summary;
+  runtime.reportUnconfirmedClose(incident?.cleanupUnconfirmed ?? worker.error ?? worker.summary);
 }
 
 function preserveWorkerEvidenceWarnings(task: BackgroundTaskRecord): void {

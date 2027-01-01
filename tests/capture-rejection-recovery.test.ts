@@ -9,6 +9,7 @@ import { normalizeConfig } from "../src/config";
 import { EXECUTION_TOOL_NAMES, ExecutionToolManager } from "../src/execution/tool";
 import { buildWakeFailureDiagnostic, captureRejectionSummary } from "../src/execution/subtask-notifications";
 import { newTask, transitionTaskState } from "../src/execution/task-state";
+import { dispatchInternals } from "./helpers/background-controller-fixtures";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import type { BackgroundExecutionGroup } from "../src/execution/background-group-store";
 import { captureWaveBase, WaveCaptureError } from "../src/execution/wave-repository";
@@ -382,7 +383,7 @@ test("registered SubtasksStart: real over-budget capture is a typed pre-start fa
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
     assert.deepEqual(await launches(), [], "no executor process ever started for the rejected captures");
     assert.equal(groups().size, 2, "no automatic replacement, conversion, or retry was launched");
-    assert.equal((manager as unknown as { controller: { runtimes: Map<string, unknown> } }).controller.runtimes.size, 0);
+    assert.equal(dispatchInternals((manager as unknown as { controller: object }).controller).runs.size, 0);
 
     // 2. Model-equivalent explicit choice 1: a workspace whose actual capture
     //    root excludes the triggering path launches and lands normally.

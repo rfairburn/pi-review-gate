@@ -31,7 +31,7 @@ import type {
   BackgroundExecutionGroup,
   BackgroundTaskRecord,
 } from "../src/execution/background-controller";
-import type { ExecutorPoolLease, ExecutorPoolScheduler } from "../src/execution/executor-pool";
+import type { ExecutorPoolLease } from "../src/execution/executor-pool";
 import { runWaveTaskContinuation, runWaveTaskFresh, type WaveLifecycleDeps } from "../src/execution/wave-task-lifecycle";
 import { captureWorkerReviewEvidencePolicy } from "../src/execution/review-evidence-policy";
 import { transitionTaskState } from "../src/execution/task-state";
@@ -45,7 +45,7 @@ import { configDigest } from "../src/session-state";
 import { replaceConfig } from "../src/settings/persistence";
 import { createState, type ReviewGateState } from "../src/state";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
-import { waitFor } from "./helpers/background-controller-fixtures";
+import { dispatchInternals, waitFor } from "./helpers/background-controller-fixtures";
 import { EMPTY_ASSOCIATIONS, SUBTASK_TOOL_NAMES, queuedTask } from "./managed-tool-fixtures";
 
 const SENTINEL = "SNAPSHOT-SENTINEL-7f3c1e9a";
@@ -329,7 +329,7 @@ test("#1266 a changed per-resource limit applies from the same Add, including to
       assert.equal(started.isError, false, started.content[0].text);
       const executionId = started.details.executionId as string;
       await waitFor(() => h.launches.length === 1);
-      const { pool } = h.controller as unknown as { pool: ExecutorPoolScheduler };
+      const { pool } = dispatchInternals(h.controller);
       const fallback = () => resolvedExecutorPool(h.live).filter((entry) => entry.entryId === "fallback");
       const held = [pool.tryAcquireRoute(fallback()), pool.tryAcquireRoute(fallback())];
       assert.ok(held[0] && held[1], "the fallback is full at its limit of 2");

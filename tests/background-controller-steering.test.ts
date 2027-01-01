@@ -8,8 +8,8 @@ import {
 } from "../src/execution/background-controller";
 import { normalizeConfig } from "../src/config";
 import { createState } from "../src/state";
-import type { ExecutorLiveControl } from "../src/execution/types";
 import {
+  dispatchInternals,
   initExecutorFixtureRepo,
   initGitRepo,
   setupInterruptedMergeTask,
@@ -34,8 +34,8 @@ test("#823 execution.json contention after live acknowledgement never resends th
   let attempts = 0;
   const deliveries: string[] = [];
   try {
-    const runtime = (controller as unknown as { runtimes: Map<string, { control?: ExecutorLiveControl }> }).runtimes.get(taskId)!;
-    runtime.control = {
+    const runtime = dispatchInternals(controller).runs.get(taskId)!;
+    runtime.setControl({
       adapter: "test-binary", generation: 1, capabilities: { steer: true, interrupt: false },
       steer: async (_, id) => {
         deliveries.push(id);
@@ -44,7 +44,7 @@ test("#823 execution.json contention after live acknowledgement never resends th
         return { status: "acknowledged", message: "accepted" };
       },
       interrupt: async () => ({ status: "acknowledged", message: "unused" }),
-    };
+    });
     t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
       if (args[1] === manifest && failures > 0) {
         attempts++;
@@ -188,11 +188,11 @@ workerResources: { "default": { selection: { source: "external", id: "slow" }, m
     }]);
     const taskId = started.tasks[0]!.taskId;
     await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "running");
-    const runtime = (controller as unknown as { runtimes: Map<string, { control?: ExecutorLiveControl }> }).runtimes.get(taskId);
+    const runtime = dispatchInternals(controller).runs.get(taskId);
     assert.ok(runtime, "a dispatched task registers a runtime before live-control injection");
     const watches = armBothWatches(controller, started.executionId, taskId);
     const delivered: Array<{ interrupt?: boolean }> = [];
-    runtime.control = {
+    runtime.setControl({
       adapter: "test-binary",
       generation: 1,
       capabilities: { steer: true, interrupt: false },
@@ -203,7 +203,7 @@ workerResources: { "default": { selection: { source: "external", id: "slow" }, m
         return { status: "failed" as const, message: "The active test-binary transport cannot interrupt an in-flight turn for steering." };
       },
       interrupt: async () => ({ status: "acknowledged" as const, message: "unused" }),
-    };
+    });
     await assert.rejects(
       controller.steer({
         executionId: started.executionId,
@@ -274,11 +274,11 @@ workerResources: { "default": { selection: { source: "external", id: "slow" }, m
     }]);
     const taskId = started.tasks[0]!.taskId;
     await waitFor(() => controller!.inspect(started.executionId, taskId).tasks[0]?.state === "running");
-    const runtime = (controller as unknown as { runtimes: Map<string, { control?: ExecutorLiveControl }> }).runtimes.get(taskId);
+    const runtime = dispatchInternals(controller).runs.get(taskId);
     assert.ok(runtime, "a dispatched task registers a runtime before live-control injection");
     const watches = armBothWatches(controller, started.executionId, taskId);
     const delivered: Array<[string, string, { interrupt?: boolean } | undefined]> = [];
-    runtime.control = {
+    runtime.setControl({
       adapter: "test-binary",
       generation: 1,
       capabilities: { steer: true, interrupt: false },
@@ -287,7 +287,7 @@ workerResources: { "default": { selection: { source: "external", id: "slow" }, m
         return { status: "acknowledged" as const, message: "steered" };
       },
       interrupt: async () => ({ status: "acknowledged" as const, message: "unused" }),
-    };
+    });
     const inspection = await controller.steer({
       executionId: started.executionId,
       taskId,

@@ -2301,6 +2301,8 @@ jobs:
         # #1288: a real open read handle makes Windows refuse the rename.
         timeout-minutes: 3
         run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^#1288 " dist-test/tests/settings-config-write-publication.test.js
+      - name: Background persistence, dispatch and recovery (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/arch-background.test.js
       - name: Controller interrupted force-merge ownership handoff (native)
         # The manifest parser strips quotes, so match the title's apostrophe with \x27.
         timeout-minutes: 5

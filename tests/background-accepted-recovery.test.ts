@@ -15,13 +15,13 @@ import { transitionTaskState } from "../src/execution/task-state";
 import { createTestSignedManifest } from "../src/execution/wave-landing";
 import { createState } from "../src/state";
 import type { ExecutionAssociationsSnapshot } from "../src/session-state";
-import type { SubtaskEventMessage } from "./helpers/background-controller-fixtures";
+import { dispatchInternals, type SubtaskEventMessage } from "./helpers/background-controller-fixtures";
 import { buildOrCopyRepository } from "./helpers/repository-copies";
 
 const exec = promisify(execFile);
 const git = async (root: string, ...args: string[]) => (await exec("git", args, { cwd: root })).stdout.trim();
 const internals = (controller: BackgroundExecutionController) => controller as unknown as {
-  groups: Map<string, BackgroundExecutionGroup>; runtimes: Map<string, unknown>;
+  groups: Map<string, BackgroundExecutionGroup>;
 };
 async function waitFor(predicate: () => boolean): Promise<void> {
   const deadline = Date.now() + 30_000;
@@ -101,7 +101,7 @@ execution: {
   const controller = make(true);
   const started = await controller.start([{ title: "reviewed recovery", instructions: "Write accepted to base.txt", acceptanceCriteria: ["exact candidate reviewed twice"] }]);
   const taskId = started.tasks[0]!.taskId;
-  await waitFor(() => controller.inspect(started.executionId).tasks[0]?.state === "failed" && !internals(controller).runtimes.size);
+  await waitFor(() => controller.inspect(started.executionId).tasks[0]?.state === "failed" && !dispatchInternals(controller).runs.size);
   assert.equal(faults, 1);
   const task = controller.inspect(started.executionId).tasks[0]!;
   const bundle = (await inspectOperation(task.bundle!)).bundle;
@@ -272,7 +272,7 @@ test("accepted continuation handoff survives preparation failure and force-lands
     const before = f.controller.inspect(f.started.executionId).tasks[0]!.result!.taskResults[0]!.acceptedCommitSha;
     await f.controller.continueTask({ executionId: f.started.executionId, taskId: f.taskId,
       instructions: "NEXT_CANDIDATE", instructionId: "new-candidate", actor: "user" });
-    await waitFor(() => !internals(f.controller).runtimes.size
+    await waitFor(() => !dispatchInternals(f.controller).runs.size
       && f.controller.inspect(f.started.executionId).tasks[0]?.state === "failed");
     const task = f.controller.inspect(f.started.executionId).tasks[0]!;
     assert.notEqual(task.result!.taskResults[0]!.acceptedCommitSha, before);
@@ -544,7 +544,7 @@ const assertUnverifiedRestart = (
   assert.equal(command.status, "queued", "the command is neither consumed nor replaced");
   assert.equal(command.deliveredAt, undefined);
   assert.equal(task.bundle?.operationId, f.bundle.operationId, "the durable bundle survives for inspection");
-  assert.equal(internals(restored).runtimes.size, 0, "no executor is launched for an unverified restart");
+  assert.equal(dispatchInternals(restored).runs.size, 0, "no executor is launched for an unverified restart");
   return task;
 };
 
@@ -562,7 +562,7 @@ test("a restored queued strict continuation with an unverified checkpoint is pau
     assert.match(result.recovery.reasons[0]!.detail, /not verified/);
     assertUnverifiedRestart(restored, group, f);
     await new Promise((done) => setTimeout(done, 50));
-    assert.equal(internals(restored).runtimes.size, 0, "the scheduler never picks the paused task up");
+    assert.equal(dispatchInternals(restored).runs.size, 0, "the scheduler never picks the paused task up");
     assert.equal(restored.inspect(group.executionId).tasks[0]!.state, "paused_recoverable");
   } finally { await f.cleanup(); }
 });
@@ -640,7 +640,7 @@ test("a restored queued strict continuation with a verified checkpoint but a fai
     );
     assertUnverifiedRestart(restored, group, f);
     await new Promise((done) => setTimeout(done, 50));
-    assert.equal(internals(restored).runtimes.size, 0, "the scheduler never picks the paused task up");
+    assert.equal(dispatchInternals(restored).runs.size, 0, "the scheduler never picks the paused task up");
     assert.equal(restored.inspect(group.executionId).tasks[0]!.state, "paused_recoverable");
   } finally { await f.cleanup(); }
 });
@@ -686,7 +686,7 @@ test("a stopped task backfills verified accepted evidence without attempting con
     assert.ok(task.result?.taskResults[0]?.acceptedCommitSha,
       "the verified accepted evidence is backfilled instead of skipped");
     await new Promise((done) => setTimeout(done, 50));
-    assert.equal(internals(restored).runtimes.size, 0, "no executor is launched for a task paused for landing");
+    assert.equal(dispatchInternals(restored).runs.size, 0, "no executor is launched for a task paused for landing");
   } finally { await f.cleanup(); }
 });
 
@@ -896,7 +896,7 @@ async function landingInterrupted(forged: boolean, landedBefore = false): Promis
     // Attempt Continue before asserting either notice: the baseline must
     // exercise recovery rather than failing only on wording.
     await restored.continueTask({ ...request, instructionId: "recover", instructions: "NEXT_CANDIDATE" });
-    await waitFor(() => restored.inspect(group.executionId).tasks[0]!.state !== "queued" && !internals(restored).runtimes.size);
+    await waitFor(() => restored.inspect(group.executionId).tasks[0]!.state !== "queued" && !dispatchInternals(restored).runs.size);
     const settled = restored.inspect(group.executionId).tasks[0]!;
     assert.equal(settled.state, "landed", settled.error ?? settled.summary);
     assert.equal(await readFile(destination, "utf8"), "next\n");
@@ -1006,7 +1006,7 @@ async function crashInterrupted({ kind = "execute", fallback = true, toolOnly = 
         { const fs = require("node:fs"), path = ${JSON.stringify(started)};
           fs.writeFileSync(path + ".new", JSON.stringify({ root: group.root, executionId: group.executionId })); fs.renameSync(path + ".new", path);
           if (${followUp}) { const task = () => controller.inspect(group.executionId).tasks[0];
-            const timer = setInterval(() => { if (task().state !== "landed" || controller.runtimes.size) return; clearInterval(timer);
+            const timer = setInterval(() => { if (task().state !== "landed" || controller.dispatch.runningTaskIds().length) return; clearInterval(timer);
               fs.writeFileSync(${JSON.stringify(attempted)}, "");
               controller.continueTask({ executionId: group.executionId, taskId: task().taskId, actor: "model", instructionId: "more", instructions: "Add more" }); }, 20); } });
       setTimeout(() => { for (const { executionId } of controller.list()) for (const task of controller.inspect(executionId).tasks) console.error(task.state, task.error ?? task.summary);
@@ -1101,7 +1101,7 @@ async function crashInterrupted({ kind = "execute", fallback = true, toolOnly = 
           bundle: createReattachmentBundle(current, saved.waveRoot!),
         });
         await waitFor(() => controller.inspect(executionId).tasks[0]!.state !== "queued"
-          && !internals(controller).runtimes.size);
+          && !dispatchInternals(controller).runs.size);
         const failedTaskState = controller.inspect(executionId).tasks[0]!.state;
         assert.ok(failedTaskState === "failed" || failedTaskState === "paused_recoverable",
           `the first Continue stops recoverably, not as a queued task: ${failedTaskState}`);
@@ -1146,7 +1146,7 @@ async function crashInterrupted({ kind = "execute", fallback = true, toolOnly = 
         assert.equal((await controller.markClean()).cleared, true);
       }
       await waitFor(() => controller.inspect(executionId).tasks[0]!.state !== "queued"
-        && !internals(controller).runtimes.size);
+        && !dispatchInternals(controller).runs.size);
       const settled = controller.inspect(executionId).tasks[0]!;
       assert.equal(settled.state, "landed", settled.error ?? settled.summary);
       assert.equal(await readFile(join(root, "base.txt"), "utf8"), manual ? "first\n" : "second\n");
@@ -1224,7 +1224,7 @@ async function crashInterrupted({ kind = "execute", fallback = true, toolOnly = 
         await writeFile(resultPath!, originalResult!);
       }
       assert.deepEqual(await snapshot(), before, "refusal leaves task, operation and files unchanged");
-      assert.equal(internals(first).runtimes.size, 0);
+      assert.equal(dispatchInternals(first).runs.size, 0);
     }
     await first.detach();
 
@@ -1235,7 +1235,7 @@ async function crashInterrupted({ kind = "execute", fallback = true, toolOnly = 
     if (act === "replace") {
       const added = await second.add(executionId, [{ title: "replacement", instructions: "Finish base.txt", acceptanceCriteria: ["finished"] }]);
       const replacement = added.tasks.find((task) => task.taskId !== saved.taskId)!.taskId;
-      await waitFor(() => second.inspect(executionId, replacement).tasks[0]!.state !== "queued" && !internals(second).runtimes.size);
+      await waitFor(() => second.inspect(executionId, replacement).tasks[0]!.state !== "queued" && !dispatchInternals(second).runs.size);
       const settled = second.inspect(executionId, replacement).tasks[0]!;
       assert.equal(settled.state, "reported", settled.error ?? settled.summary);
       assert.equal(await readFile(join(root, "base.txt"), "utf8"), "unfinished\nfinished\n");
@@ -1331,7 +1331,7 @@ async function crashInterrupted({ kind = "execute", fallback = true, toolOnly = 
       return;
     }
     await second.continueTask({ ...request, instructionId: "in-place", inPlace: true });
-    await waitFor(() => second.inspect(executionId).tasks[0]!.state !== "queued" && !internals(second).runtimes.size);
+    await waitFor(() => second.inspect(executionId).tasks[0]!.state !== "queued" && !dispatchInternals(second).runs.size);
     const settled = second.inspect(executionId).tasks[0]!;
     assert.equal(settled.state, "landed", settled.error ?? settled.summary);
     assert.equal(await readFile(join(root, "base.txt"), "utf8"), "unfinished\nfinished\n", "the interrupted edit was kept");
@@ -1514,7 +1514,7 @@ test("a strict continuation with missing task metadata keeps its command across 
         assert.deepEqual(after.pendingContinuation, before.pendingContinuation);
         assert.equal(await readFile(manifestPath, "utf8"), saved, "refused admission does not save partial recovery");
       }
-      assert.equal(internals(restored).runtimes.size, 0, "the dispatcher never consumes a continuation that cannot run");
+      assert.equal(dispatchInternals(restored).runs.size, 0, "the dispatcher never consumes a continuation that cannot run");
       await restored.detach();
     }
 
@@ -1555,6 +1555,6 @@ test("a queued legacy operation without durable writer ownership keeps its conti
     );
     assertUnverifiedRestart(restored, group, f);
     await new Promise((done) => setTimeout(done, 50));
-    assert.equal(internals(restored).runtimes.size, 0, "the dispatcher never clears the pending instruction");
+    assert.equal(dispatchInternals(restored).runs.size, 0, "the dispatcher never clears the pending instruction");
   } finally { await f.cleanup(); }
 });

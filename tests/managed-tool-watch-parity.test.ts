@@ -38,7 +38,7 @@ import {
   type ManagedToolFixture,
   type ManagedToolFixtureOptions,
 } from "./managed-tool-fixtures";
-import { controllerInternals, settleOldestUnsettled } from "./helpers/background-controller-fixtures";
+import { controllerInternals, dispatchInternals, settleOldestUnsettled, simulateRun } from "./helpers/background-controller-fixtures";
 
 const WATCH = "SubtasksWatch";
 const WATCH_EVENT = "[pi-review-subtask-watch]";
@@ -566,11 +566,10 @@ test("#867 steering never cancels a watch, whether it is applied, fails, or sett
   try {
     const { executionId, a, b } = await startSiblings(fixture);
     const controller = controllerOf(fixture);
-    const { runtimes } = controller as unknown as { runtimes: Map<string, unknown> };
     const task = controllerInternals(controller).groups.get(executionId)!.tasks.find((candidate) => candidate.taskId === a)!;
     let answer: () => { status: string; message: string } | Promise<{ status: string; message: string }> = () => ({ status: "acknowledged", message: "steered" });
     task.state = "running";
-    runtimes.set(a, { control: { adapter: "test", generation: 1, capabilities: { steer: true, interrupt: false }, steer: async () => answer() } });
+    simulateRun(controller, a, { adapter: "test", generation: 1, capabilities: { steer: true, interrupt: false }, steer: async () => answer() });
     await withMockTimers(async () => {
       for (const [id, params] of [["group", { executionId }], ["task", { taskId: a }]] as const) {
         assert.equal((await piWatch(fixture, id, { ...params, after: "10m" })).isError, false, id);
@@ -616,7 +615,7 @@ test("#867 steering never cancels a watch, whether it is applied, fails, or sett
           `${stopped}: the execution's and the sibling's watches stay armed`);
       }
     });
-    runtimes.delete(a);
+    dispatchInternals(controller).runs.delete(a);
     task.state = "queued";
   } finally {
     await fixture.dispose();

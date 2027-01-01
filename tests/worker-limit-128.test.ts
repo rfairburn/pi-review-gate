@@ -35,7 +35,7 @@ import { transitionTaskState } from "../src/execution/task-state";
 import { ExecutionToolManager } from "../src/execution/tool";
 import { validateSelection } from "../src/settings/validation";
 import { createState } from "../src/state";
-import { initGitRepo, settleOldestUnsettled, waitFor } from "./helpers/background-controller-fixtures";
+import { dispatchInternals, initGitRepo, settleOldestUnsettled, waitFor } from "./helpers/background-controller-fixtures";
 
 type ExecuteTool = (
   id: string,
@@ -80,7 +80,7 @@ function workerConfig(options: {
 }
 
 function poolOf(controller: BackgroundExecutionController): ExecutorPoolScheduler {
-  return (controller as unknown as { pool: ExecutorPoolScheduler }).pool;
+  return dispatchInternals(controller).pool;
 }
 
 function controllerOf(manager: ExecutionToolManager): BackgroundExecutionController {

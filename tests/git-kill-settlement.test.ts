@@ -33,7 +33,7 @@ import {
 } from "../src/git-checkpoint";
 import { runReview } from "../src/review";
 import { createState } from "../src/state";
-import { waitFor } from "./helpers/background-controller-fixtures";
+import { dispatchInternals, waitFor } from "./helpers/background-controller-fixtures";
 import { holdGit } from "./helpers/held-git";
 import { reportedTeardown } from "./helpers/reported-teardown";
 
@@ -524,7 +524,7 @@ test("#1321 a failed task reports a stuck worktree cleanup when its save fails",
     await controller.shutdown().catch(() => undefined);
     await controller.detach().catch(() => undefined);
   });
-  const saves = controller as unknown as { save(group: unknown): Promise<unknown>; runtimes: Map<string, unknown> };
+  const saves = controller as unknown as { save(group: unknown): Promise<unknown> };
   const save = saves.save.bind(controller);
   const { closed } = holdGit(t, / worktree remove /);
   let task: { state: string; error?: string } | undefined, failures = 0;
@@ -534,7 +534,7 @@ test("#1321 a failed task reports a stuck worktree cleanup when its save fails",
     return save(group);
   });
   const group = await controller.start([{ title: "fails", instructions: "fail", acceptanceCriteria: ["done"] }]);
-  await waitFor(() => !saves.runtimes.has(group.tasks[0]!.taskId));
+  await waitFor(() => !dispatchInternals(controller).runs.has(group.tasks[0]!.taskId));
   assert.ok(failures > 0, "the last save failed");
   assert.match(task?.error ?? "", /cleanup_unconfirmed.*the save failed/);
   await closed();
@@ -552,8 +552,7 @@ test("#1321 a continued task reports a stuck commit-tree when its save fails, an
   const group = await controller.start([{ title: "adds", instructions: "add a file", acceptanceCriteria: ["done"] }]);
   const taskId = group.tasks[0]!.taskId;
   const task = () => controller.inspect(group.executionId, taskId).tasks[0]!;
-  const { runtimes } = controller as unknown as { runtimes: Map<string, unknown> };
-  const stopped = () => waitFor(() => !runtimes.has(taskId));
+  const stopped = () => waitFor(() => !dispatchInternals(controller).runs.has(taskId));
   const again = (instructionId: string) => controller.continueTask({ executionId: group.executionId, taskId, instructions: "again", instructionId, actor: "model" });
   await stopped();
   assert.equal(task().state, "paused_recoverable");

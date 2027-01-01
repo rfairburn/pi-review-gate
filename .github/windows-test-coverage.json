@@ -3558,6 +3558,13 @@
         "owner protected settings that become unavailable after publication fail delete exposure closed, live"
       ]
     },
+    "tests/ownership-destinations.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Outgoing peer connections and retirement.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/arch-receiving.test.ts": {
       "triage": "a",
       "reason": "Peer receiving authority and listener lifecycle tests run in full on Windows.",

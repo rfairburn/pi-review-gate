@@ -3966,6 +3966,13 @@
         }
       ]
     },
+    "tests/ownership-reporter.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Reporter request admission and settlement.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/session-host-reporter.test.ts": {
       "triage": "a",
       "reason": "Named-pipe socket path on win32 (L210, 3184, 3319) and a win32 open-flag branch (L4682/L4855).",

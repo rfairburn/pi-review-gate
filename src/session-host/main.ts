@@ -74,13 +74,12 @@ import {
   type NativeIoInputKind,
   type NativeIoInputSource,
 } from "./network/session-content-protocol";
-import {
-  isOwnerCloseFacts,
-  type OwnerCloseFacts,
-  type OwnerCloseRequest,
-  type PeerCloseController,
-  type PeerCloseResult,
-  type PeerCoordinatorWithClose,
+import type {
+  OwnerCloseFacts,
+  OwnerCloseRequest,
+  PeerCloseController,
+  PeerCloseResult,
+  PeerCoordinatorWithClose,
 } from "./network/peer-close";
 import type {
   OwnerRecoverFacts, OwnerRecoverRequest, PeerRecoverController, PeerRecoverResult,
@@ -249,6 +248,12 @@ import {
   type RemoteSavedEntryIntent,
   type RemoteSavedOperationsSidebar,
 } from "./remote-saved-operations";
+import {
+  REMOTE_CLOSE_BUSY_MESSAGE,
+  REMOTE_CLOSE_UNSUPPORTED_MESSAGE,
+  RemoteCloseTracker,
+  type RemoteCloseAttempt,
+} from "./remote-close-tracker";
 import type { TerminalFrame, TerminalInputModes, TerminalMouseReportingRequest } from "./terminal-surface";
 import type { NativeClipboardEvent } from "./native-clipboard";
 import type { NativeCliClipboardEvent } from "./instances";
@@ -451,10 +456,6 @@ const REMOTE_CLOSE_NO_RUN_MESSAGE =
   "That remote session's owner run was not observed; no close was requested";
 const REMOTE_CLOSE_NO_PROCESS_MESSAGE =
   "That remote session has no owned process to stop; no close was requested";
-const REMOTE_CLOSE_UNSUPPORTED_MESSAGE =
-  "This host cannot ask another host to close a session";
-const REMOTE_CLOSE_BUSY_MESSAGE =
-  "That remote session already has a close in progress";
 const REMOTE_CLOSE_DIALOG_CHANGED_MESSAGE =
   "The remote close confirmation changed or is not displayed; review it again";
 const REMOTE_CLOSE_TARGET_GONE_MESSAGE =
@@ -846,31 +847,6 @@ interface CreateOnPeerAttempt {
    * attempt uses, re-proved by every `stillCurrent`, and never dropped.
    */
   readonly createWorkspace?: true | WorkspaceClone;
-}
-
-/** One bounded remote Close attempt, frozen for its notices and its marker. */
-interface RemoteCloseAttempt {
-  readonly hostId: string;
-  readonly hostRunId: string;
-  readonly rowId: string;
-  /** Bounded display title of the row this attempt was about. */
-  readonly title: string;
-  /** True only for a deliberately confirmed request. */
-  readonly confirmed: boolean;
-  /** True only when this side's drawn facts positively showed complete idleness. */
-  readonly cachedIdle: boolean;
-}
-
-/**
- * A bounded, ephemeral per-target reminder that the owner reported it was not
- * idle after an unconfirmed request this side believed was idle. It never
- * authorizes anything and never sets `confirmed` by itself: the next deliberate
- * request for the same owner run/row must be confirmed on a WRITTEN dialog.
- */
-interface RemoteCloseConfirmationMarker {
-  readonly hostId: string;
-  readonly hostRunId: string;
-  readonly rowId: string;
 }
 
 function sameMouseAuthorization(a: MouseFramePresentation, b: MouseFramePresentation): boolean {
@@ -2104,14 +2080,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let pendingCreatedRemote:
     | { readonly hostId: string; readonly hostRunId: string; readonly rowId: string }
     | undefined;
-  /** Remote targets with a close request already on its way to the owner. */
-  const remoteCloseAttempts = new Set<string>();
-  /**
-   * Per-target owner-confirmation reminders (never authority). The observed
-   * roster/run/host identity bounds this set; there is deliberately no fixed
-   * cap that could evict a still-valid target's reminder.
-   */
-  const remoteCloseMarkers = new Map<string, RemoteCloseConfirmationMarker>();
+  /** In-flight remote closes and owner-confirmation reminders (never authority). */
+  const remoteCloseTracker = new RemoteCloseTracker();
   /**
    * Advances on every terminal geometry change. A remote-close highlight receipt
    * carries the epoch it was written in, so a reflow (even one that returns to
@@ -2853,7 +2823,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     if (positionsChanged || rosterOmissions !== undefined) persistRoster();
     // A reminder this host can positively see no longer applies is dropped here;
     // nothing is opened, retried, or confirmed by this reconciliation.
-    reconcileRemoteCloseMarkers(snapshot);
+    remoteCloseTracker.reconcile(snapshot);
     // The freshly created row's own roster event ends its awaiting fact: from here
     // the coordinator's ordinary roster reconciliation owns the retained
     // selection. A complete observation without that host/run/row is positive
@@ -9122,14 +9092,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     }
   }
 
-  function remoteCloseTargetKey(target: {
-    readonly hostId: string;
-    readonly hostRunId: string;
-    readonly rowId: string;
-  }): string {
-    return JSON.stringify([target.hostId, target.hostRunId, target.rowId]);
-  }
-
   /**
    * The ONE written-highlight gate for a remote Close. It proves, by value, that
    * the frame the writer actually committed drew this exact owner row as its
@@ -9232,136 +9194,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     // The owner already told this host that this exact row was not idle after an
     // unconfirmed request this host believed idle, so the cached idle projection
     // is not enough: the next deliberate request is confirmed on a written dialog.
-    if (remoteCloseMarkers.has(remoteCloseTargetKey({
+    if (remoteCloseTracker.needsConfirmation({
       hostId: drawn.hostId,
       hostRunId: drawn.hostRunId,
       rowId: drawn.rowId,
-    }))) return "confirmation";
+    })) return "confirmation";
     return "direct";
-  }
-
-  /** Fixed, truthful notice for one settled owner result (never a retry claim). */
-  function remoteCloseResultNotice(attempt: RemoteCloseAttempt, result: PeerCloseResult): string | undefined {
-    if (result.kind === "owner-result") {
-      const facts: OwnerCloseFacts | undefined = isOwnerCloseFacts(result.facts) ? result.facts : undefined;
-      if (facts === undefined) return remoteCloseUnknownNotice(attempt);
-      switch (facts.kind) {
-        case "removed":
-          return `Remote session removed by its host: ${attempt.title}`;
-        case "stopped-retained":
-          return `Remote session stopped but its host kept the row: ${attempt.title}`;
-        case "confirmation-required":
-          return `The remote host needs confirmation before stopping that session: ${attempt.title}`;
-        case "unconfirmed":
-          return `The remote host could not confirm stopping that session; the row is retained: ${attempt.title}`;
-        case "refused":
-          return `The remote host did not accept that close; nothing was stopped: ${attempt.title}`;
-        case "busy":
-          return `${REMOTE_CLOSE_BUSY_MESSAGE}: ${attempt.title}`;
-        case "unknown":
-          return remoteCloseUnknownNotice(attempt);
-      }
-    }
-    if (result.kind === "not-sent") {
-      switch (result.reason) {
-        case "capability-unsupported":
-          return REMOTE_CLOSE_UNSUPPORTED_MESSAGE;
-        case "not-ready":
-          return `That destination is not ready; no close was sent: ${attempt.title}`;
-        case "invalid-request":
-          return `The close request could not be represented; nothing was sent: ${attempt.title}`;
-        case "target-unavailable":
-          return `That remote session is no longer addressable; no close was sent: ${attempt.title}`;
-        case "busy":
-          return `${REMOTE_CLOSE_BUSY_MESSAGE}: ${attempt.title}`;
-        case "row-limit":
-          return `Too many remote closes are already in progress; no close was sent: ${attempt.title}`;
-      }
-    }
-    return remoteCloseUnknownNotice(attempt);
-  }
-
-  function remoteCloseUnknownNotice(attempt: RemoteCloseAttempt): string {
-    return `The remote close result is unknown; nothing was re-sent: ${attempt.title}`;
-  }
-
-  /**
-   * Records one settled owner fact without touching any local row, manager,
-   * slot, task, or saved conversation. The owner's own roster projection is the
-   * only thing that can remove or retain a remote row, so this only reports and
-   * maintains the bounded confirmation reminder.
-   */
-  function applyRemoteCloseResult(attempt: RemoteCloseAttempt, result: PeerCloseResult): void {
-    const target = { hostId: attempt.hostId, hostRunId: attempt.hostRunId, rowId: attempt.rowId };
-    const facts = result.kind === "owner-result" && isOwnerCloseFacts(result.facts)
-      ? result.facts
-      : undefined;
-    if (facts?.kind === "confirmation-required") {
-      // Only this explicit owner fact, and only after an unconfirmed request this
-      // side believed was idle, arms the next deliberate confirmation. The marker
-      // never confirms anything by itself and never opens a dialog on its own.
-      if (!attempt.confirmed && attempt.cachedIdle) markRemoteCloseConfirmationRequired(target);
-    } else if (facts !== undefined) {
-      clearRemoteCloseMarker(target);
-    }
-    const notice = remoteCloseResultNotice(attempt, result);
-    if (notice !== undefined) sidebar?.showError(notice);
-  }
-
-  function markRemoteCloseConfirmationRequired(target: RemoteCloseConfirmationMarker): void {
-    const key = remoteCloseTargetKey(target);
-    if (remoteCloseMarkers.has(key)) return;
-    remoteCloseMarkers.set(key, {
-      hostId: target.hostId,
-      hostRunId: target.hostRunId,
-      rowId: target.rowId,
-    });
-  }
-
-  function clearRemoteCloseMarker(target: {
-    readonly hostId: string;
-    readonly hostRunId: string;
-    readonly rowId: string;
-  }): void {
-    remoteCloseMarkers.delete(remoteCloseTargetKey(target));
-  }
-
-  /**
-   * Drops reminders this host can positively see no longer apply: its owner
-   * host is gone from a complete observation, its owner run was replaced (even
-   * while that run's rows are unavailable), its row is gone from that run, or
-   * the row settled. Positive absence and settlement are the ONLY reasons to
-   * prune; the observed hosts/runs/rows themselves bound the set, so an older
-   * target's still-valid reminder is never silently discarded to make room. An
-   * unobserved roster (null rows) on the SAME run is not evidence either way
-   * and leaves its reminder alone.
-   */
-  function reconcileRemoteCloseMarkers(snapshot: PeerUiSnapshot): void {
-    if (remoteCloseMarkers.size === 0) return;
-    const hosts = snapshot.hosts;
-    if (hosts === null) return;
-    for (const [key, marker] of [...remoteCloseMarkers]) {
-      const host = hosts.find((candidate) => candidate.id === marker.hostId);
-      if (host === undefined) {
-        // A complete observation without this destination: positively gone.
-        remoteCloseMarkers.delete(key);
-        continue;
-      }
-      // The owner-run fence applies even while the rows are unavailable: a
-      // reconnect's `rows: null, hostRunId: null` or a replaced run can never
-      // inherit the previous run's reminder.
-      if ((host.roster.hostRunId ?? null) !== marker.hostRunId) {
-        remoteCloseMarkers.delete(key);
-        continue;
-      }
-      const rows = host.roster.rows;
-      if (rows === null) continue;
-      const row = rows.find((candidate) => candidate.id === marker.rowId);
-      if (row === undefined || row.lifecycle === "exited"
-        || (row.lifecycle === "error" && row.hasLiveProcess === false)) {
-        remoteCloseMarkers.delete(key);
-      }
-    }
   }
 
   /**
@@ -9371,13 +9209,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
    * unknown outcome rather than a not-sent or cancelled claim.
    */
   function startRemoteClose(attempt: RemoteCloseAttempt, controller: PeerCloseController): void {
-    const key = remoteCloseTargetKey(attempt);
-    if (remoteCloseAttempts.has(key)) {
+    const key = remoteCloseTracker.begin(attempt);
+    if (key === undefined) {
       sidebar?.showError(REMOTE_CLOSE_BUSY_MESSAGE);
       scheduleRedraw();
       return;
     }
-    remoteCloseAttempts.add(key);
     void (async () => {
       let result: PeerCloseResult;
       try {
@@ -9394,9 +9231,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       } catch {
         result = { kind: "unknown" };
       }
-      remoteCloseAttempts.delete(key);
+      remoteCloseTracker.end(key);
       if (shutdownRequested) return;
-      applyRemoteCloseResult(attempt, result);
+      const notice = remoteCloseTracker.recordResult(attempt, result);
+      sidebar?.showError(notice);
       reconcileLayout(true);
       scheduleRedraw();
     })();
@@ -9466,7 +9304,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       scheduleRedraw();
       return;
     }
-    clearRemoteCloseMarker(target);
+    remoteCloseTracker.clearConfirmation(target);
     startRemoteClose({
       hostId: target.hostId,
       hostRunId: target.hostRunId,
@@ -9520,7 +9358,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
       return;
     }
     const target = { hostId: drawn.hostId, hostRunId: action.hostRunId, rowId: drawn.rowId };
-    if (remoteCloseAttempts.has(remoteCloseTargetKey(target))) {
+    if (remoteCloseTracker.isInFlight(target)) {
       activeSidebar.showError(REMOTE_CLOSE_BUSY_MESSAGE);
       scheduleRedraw();
       return;
@@ -11117,8 +10955,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "failed" | 
     try { sidebar?.cancelReviewSettings(); } catch { /* teardown continues */ }
     // Ephemeral per-target reminders never outlive this host run. An in-flight
     // close already handed to the owner is never re-sent or cancelled here.
-    remoteCloseMarkers.clear();
-    remoteCloseAttempts.clear();
+    remoteCloseTracker.clear();
     // Remote Saved: every receipt, preparation, and unsent read is dropped and the
     // epoch retires any admitted-but-unsent intent. A request already handed to
     // the coordinator is never cancelled, re-sent, or claimed stopped here.

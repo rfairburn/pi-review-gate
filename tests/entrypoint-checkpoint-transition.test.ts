@@ -22,7 +22,7 @@ import {
 import {
   beginAgentRun, completeActiveExchange, createState, recordReviewerFeedbackAndArmExchange, rememberUserRequest,
   setReviewWindowCheckpointBaseline,
-  type ActiveReviewExchange, type ReviewExchangeContext, type ReviewGateState,
+  type ActiveReviewExchange, type ReviewExchangeContext, type ReviewGateState, type UnifiedReviewBaseline,
 } from "../src/state";
 import * as gateState from "../src/state";
 import { SessionStateStore } from "../src/session-state";
@@ -747,6 +747,51 @@ function reviewerConfig(marker: string, retainBundles: "never" | "always" = "nev
   });
 }
 
+/** Stage 1: a fresh fixture root no Git discovery escapes, and a reviewer whose
+ * launch would be recorded there. Undone by `cleanupGitLoss`. */
+async function openGitLossRoot(label: string, retainBundles: "never" | "always" = "never") {
+  const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
+  const root = await mkdtemp(join(tmpdir(), `prg-${label}-`));
+  process.env.GIT_CEILING_DIRECTORIES = root;
+  const marker = join(root, "reviewer-ran");
+  const config = reviewerConfig(marker, retainBundles);
+  return { priorCeiling, root, marker, config };
+}
+
+async function cleanupGitLoss(f: { priorCeiling: string | undefined; root: string }): Promise<void> {
+  await rm(f.root, { recursive: true, force: true });
+  if (f.priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+  else process.env.GIT_CEILING_DIRECTORIES = f.priorCeiling;
+}
+
+/** Stage 2: the workspace by its canonical path, holding the before-state and no
+ * repository yet. */
+async function createStoryWorkspace(root: string): Promise<string> {
+  await mkdir(join(root, "workspace"));
+  const cwd = await realpath(join(root, "workspace"));
+  await writeFile(join(cwd, "story.txt"), original);
+  return cwd;
+}
+
+/** Stage 3: the repository whose metadata the caller removes only after capture. */
+async function seedGitRepository(cwd: string): Promise<void> {
+  await gitIn(cwd, "init", "-q");
+  await gitIn(cwd, "add", ".");
+  await gitIn(cwd, "commit", "-qm", "seed");
+}
+
+/** Stage 4: a live run whose window is armed on `baseline`. A caller that needs a
+ * specific exchange baseline assigns it itself. */
+function armGitLossWindow(baseline: UnifiedReviewBaseline) {
+  const state = createState();
+  rememberUserRequest(state, "edit after the Git metadata is removed");
+  beginAgentRun(state);
+  setReviewWindowCheckpointBaseline(state, baseline);
+  const window = state.reviewWindow!;
+  const exchange = window.activeExchange!;
+  return { state, window, exchange };
+}
+
 for (const snapshotFailureFallback of [false, true]) {
   const fallback = snapshotFailureFallback ? "On" : "Off";
   test(`a Git-loss transition never overwrites a distinct sound baseline (fallback ${fallback})`, { timeout: 40000 }, async () => {
@@ -756,15 +801,9 @@ for (const snapshotFailureFallback of [false, true]) {
     // the window's cumulative basis stays the distinct sound raw descriptor.
     // A loss proved for the exchange alone never transfers that basis.
     for (const lostGitAsBefore of [false, true]) {
-      const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-      const root = await mkdtemp(join(tmpdir(), "prg-gitloss-mixed-"));
-      process.env.GIT_CEILING_DIRECTORIES = root;
-      const marker = join(root, "reviewer-ran");
-      const config = reviewerConfig(marker);
+      const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-mixed");
       try {
-        await mkdir(join(root, "workspace"));
-        const cwd = await realpath(join(root, "workspace"));
-        await writeFile(join(cwd, "story.txt"), original);
+        const cwd = await createStoryWorkspace(root);
         // A sound cumulative raw baseline for this workspace…
         const rawCapture = await captureReviewCheckpoint(cwd, `raw-${randomUUID()}`, { scope });
         assert.equal(rawCapture.status, "ok", JSON.stringify(rawCapture));
@@ -772,20 +811,13 @@ for (const snapshotFailureFallback of [false, true]) {
         const rawBaseline = { kind: "checkpoint" as const, descriptor: rawCapture.value, cwd, capturedAt: new Date().toISOString() };
         // …then the workspace gains its own repository and a distinct live Git
         // baseline is armed in it, which is the descriptor that will be lost.
-        await gitIn(cwd, "init", "-q");
-        await gitIn(cwd, "add", ".");
-        await gitIn(cwd, "commit", "-qm", "seed");
+        await seedGitRepository(cwd);
         const gitCapture = await captureReviewCheckpoint(cwd, `git-${randomUUID()}`, { scope });
         assert.equal(gitCapture.status, "ok", JSON.stringify(gitCapture));
         if (gitCapture.status !== "ok") return;
         assert.equal(gitCapture.value.kind, "git");
         const gitBaseline = { kind: "checkpoint" as const, descriptor: gitCapture.value, cwd, capturedAt: new Date().toISOString() };
-        const state = createState();
-        rememberUserRequest(state, "edit after the Git metadata is removed");
-        beginAgentRun(state);
-        setReviewWindowCheckpointBaseline(state, rawBaseline);
-        const window = state.reviewWindow!;
-        const exchange = window.activeExchange!;
+        const { window, exchange } = armGitLossWindow(rawBaseline);
         exchange.baseline = gitBaseline;
         await rm(join(cwd, ".git"), { recursive: true, force: true });
         await writeFile(join(cwd, "story.txt"), afterTransition);
@@ -809,9 +841,7 @@ for (const snapshotFailureFallback of [false, true]) {
         assert.equal(await readFile(marker, "utf8").catch(() => ""), "", "no reviewer runs on a refused transition");
         assert.deepEqual(window.evidence.reviewEvidenceNotes ?? [], [], "a refused transition records no gap note");
       } finally {
-        await rm(root, { recursive: true, force: true });
-        if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-        else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+        await cleanupGitLoss({ priorCeiling, root });
       }
     }
   });
@@ -824,29 +854,16 @@ for (const snapshotFailureFallback of [false, true]) {
     // fields confer no live-arm provenance, so its loss was never established:
     // the run keeps its existing fail-closed disposition and nothing is
     // re-baselined.
-    const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-    const root = await mkdtemp(join(tmpdir(), "prg-gitloss-clone-"));
-    process.env.GIT_CEILING_DIRECTORIES = root;
+    const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-clone");
     const scope = testCheckpointScope(disposableAgentDir(), `gitloss-clone-${fallback}`);
-    const marker = join(root, "reviewer-ran");
-    const config = reviewerConfig(marker);
     try {
-      await mkdir(join(root, "workspace"));
-      const cwd = await realpath(join(root, "workspace"));
-      await writeFile(join(cwd, "story.txt"), original);
-      await gitIn(cwd, "init", "-q");
-      await gitIn(cwd, "add", ".");
-      await gitIn(cwd, "commit", "-qm", "seed");
+      const cwd = await createStoryWorkspace(root);
+      await seedGitRepository(cwd);
       const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
       assert.equal(captured.status, "ok", JSON.stringify(captured));
       if (captured.status !== "ok") return;
       const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-      const state = createState();
-      rememberUserRequest(state, "edit after the Git metadata is removed");
-      beginAgentRun(state);
-      setReviewWindowCheckpointBaseline(state, baseline);
-      const window = state.reviewWindow!;
-      const exchange = window.activeExchange!;
+      const { window, exchange } = armGitLossWindow(baseline);
       exchange.baseline = { kind: "checkpoint", descriptor: structuredClone(captured.value), cwd, capturedAt: new Date().toISOString() };
       await rm(join(cwd, ".git"), { recursive: true, force: true });
       await writeFile(join(cwd, "story.txt"), afterTransition);
@@ -867,9 +884,7 @@ for (const snapshotFailureFallback of [false, true]) {
       assert.deepEqual(await rawRecords(scope), [], "no replacement checkpoint is written");
       assert.equal(await readFile(marker, "utf8").catch(() => ""), "", "no reviewer runs");
     } finally {
-      await rm(root, { recursive: true, force: true });
-      if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-      else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+      await cleanupGitLoss({ priorCeiling, root });
     }
   });
 }
@@ -877,29 +892,16 @@ for (const snapshotFailureFallback of [false, true]) {
 for (const snapshotFailureFallback of [false, true]) {
   const fallback = snapshotFailureFallback ? "On" : "Off";
   test(`a Git-loss baseline substituted during the Git-loss warning is refused (fallback ${fallback})`, { timeout: 20000 }, async () => {
-    const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-    const root = await mkdtemp(join(tmpdir(), "prg-gitloss-notify-"));
-    process.env.GIT_CEILING_DIRECTORIES = root;
+    const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-notify");
     const scope = testCheckpointScope(disposableAgentDir(), `gitloss-notify-${fallback}`);
-    const marker = join(root, "reviewer-ran");
-    const config = reviewerConfig(marker);
     try {
-      await mkdir(join(root, "workspace"));
-      const cwd = await realpath(join(root, "workspace"));
-      await writeFile(join(cwd, "story.txt"), original);
-      await gitIn(cwd, "init", "-q");
-      await gitIn(cwd, "add", ".");
-      await gitIn(cwd, "commit", "-qm", "seed");
+      const cwd = await createStoryWorkspace(root);
+      await seedGitRepository(cwd);
       const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
       assert.equal(captured.status, "ok", JSON.stringify(captured));
       if (captured.status !== "ok") return;
       const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-      const state = createState();
-      rememberUserRequest(state, "edit after the Git metadata is removed");
-      beginAgentRun(state);
-      setReviewWindowCheckpointBaseline(state, baseline);
-      const window = state.reviewWindow!;
-      const exchange = window.activeExchange!;
+      const { state, window, exchange } = armGitLossWindow(baseline);
       exchange.baseline = baseline;
       await rm(join(cwd, ".git"), { recursive: true, force: true });
       // A genuinely sound raw descriptor, armed only once the repository is gone:
@@ -955,9 +957,7 @@ for (const snapshotFailureFallback of [false, true]) {
       assert.deepEqual(await rawRecords(scope), recordsBefore, "the staged replacement record is released");
       assert.equal(await readFile(marker, "utf8").catch(() => ""), "", "no reviewer is invoked");
     } finally {
-      await rm(root, { recursive: true, force: true });
-      if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-      else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+      await cleanupGitLoss({ priorCeiling, root });
     }
   });
 }
@@ -965,29 +965,16 @@ for (const snapshotFailureFallback of [false, true]) {
 for (const snapshotFailureFallback of [false, true]) {
   const fallback = snapshotFailureFallback ? "On" : "Off";
   test(`a Git-loss run never adopts an exchange armed during baseline verification (fallback ${fallback})`, { timeout: 20000 }, async () => {
-    const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-    const root = await mkdtemp(join(tmpdir(), "prg-gitloss-rearm-"));
-    process.env.GIT_CEILING_DIRECTORIES = root;
+    const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-rearm");
     const scope = testCheckpointScope(disposableAgentDir(), `gitloss-rearm-${fallback}`);
-    const marker = join(root, "reviewer-ran");
-    const config = reviewerConfig(marker);
     try {
-      await mkdir(join(root, "workspace"));
-      const cwd = await realpath(join(root, "workspace"));
-      await writeFile(join(cwd, "story.txt"), original);
-      await gitIn(cwd, "init", "-q");
-      await gitIn(cwd, "add", ".");
-      await gitIn(cwd, "commit", "-qm", "seed");
+      const cwd = await createStoryWorkspace(root);
+      await seedGitRepository(cwd);
       const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
       assert.equal(captured.status, "ok", JSON.stringify(captured));
       if (captured.status !== "ok") return;
       const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-      const state = createState();
-      rememberUserRequest(state, "edit after the Git metadata is removed");
-      beginAgentRun(state);
-      setReviewWindowCheckpointBaseline(state, baseline);
-      const window = state.reviewWindow!;
-      const exchange = window.activeExchange!;
+      const { state, window, exchange } = armGitLossWindow(baseline);
       exchange.baseline = baseline;
       await rm(join(cwd, ".git"), { recursive: true, force: true });
       await writeFile(join(cwd, "story.txt"), afterTransition);
@@ -1024,37 +1011,22 @@ for (const snapshotFailureFallback of [false, true]) {
       assert.deepEqual(await rawRecords(scope), recordsBefore, "no replacement checkpoint is captured");
       assert.equal(await readFile(marker, "utf8").catch(() => ""), "", "no reviewer is invoked");
     } finally {
-      await rm(root, { recursive: true, force: true });
-      if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-      else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+      await cleanupGitLoss({ priorCeiling, root });
     }
   });
 }
 
 test("a Git-loss settlement never completes an exchange armed after its ownership check", { timeout: 20000 }, async () => {
-  const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-  const root = await mkdtemp(join(tmpdir(), "prg-gitloss-late-"));
-  process.env.GIT_CEILING_DIRECTORIES = root;
+  const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-late");
   const scope = testCheckpointScope(disposableAgentDir(), "gitloss-late");
-  const marker = join(root, "reviewer-ran");
-  const config = reviewerConfig(marker);
   try {
-    await mkdir(join(root, "workspace"));
-    const cwd = await realpath(join(root, "workspace"));
-    await writeFile(join(cwd, "story.txt"), original);
-    await gitIn(cwd, "init", "-q");
-    await gitIn(cwd, "add", ".");
-    await gitIn(cwd, "commit", "-qm", "seed");
+    const cwd = await createStoryWorkspace(root);
+    await seedGitRepository(cwd);
     const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
     assert.equal(captured.status, "ok", JSON.stringify(captured));
     if (captured.status !== "ok") return;
     const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-    const state = createState();
-    rememberUserRequest(state, "edit after the Git metadata is removed");
-    beginAgentRun(state);
-    setReviewWindowCheckpointBaseline(state, baseline);
-    const window = state.reviewWindow!;
-    const exchange = window.activeExchange!;
+    const { state, window, exchange } = armGitLossWindow(baseline);
     exchange.baseline = baseline;
     await rm(join(cwd, ".git"), { recursive: true, force: true });
     await writeFile(join(cwd, "story.txt"), afterTransition);
@@ -1096,36 +1068,21 @@ test("a Git-loss settlement never completes an exchange armed after its ownershi
     assert.deepEqual(await rawRecords(scope), recordsBefore, "the staged replacement record is released");
     assert.equal(await readFile(marker, "utf8").catch(() => ""), "", "no reviewer is invoked");
   } finally {
-    await rm(root, { recursive: true, force: true });
-    if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-    else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+    await cleanupGitLoss({ priorCeiling, root });
   }
 });
 
 test("a Git-loss settlement never promotes against another owner's completion", { timeout: 20000 }, async () => {
-  const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-  const root = await mkdtemp(join(tmpdir(), "prg-gitloss-foreign-"));
-  process.env.GIT_CEILING_DIRECTORIES = root;
+  const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-foreign");
   const scope = testCheckpointScope(disposableAgentDir(), "gitloss-foreign");
-  const marker = join(root, "reviewer-ran");
-  const config = reviewerConfig(marker);
   try {
-    await mkdir(join(root, "workspace"));
-    const cwd = await realpath(join(root, "workspace"));
-    await writeFile(join(cwd, "story.txt"), original);
-    await gitIn(cwd, "init", "-q");
-    await gitIn(cwd, "add", ".");
-    await gitIn(cwd, "commit", "-qm", "seed");
+    const cwd = await createStoryWorkspace(root);
+    await seedGitRepository(cwd);
     const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
     assert.equal(captured.status, "ok", JSON.stringify(captured));
     if (captured.status !== "ok") return;
     const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-    const state = createState();
-    rememberUserRequest(state, "edit after the Git metadata is removed");
-    beginAgentRun(state);
-    setReviewWindowCheckpointBaseline(state, baseline);
-    const window = state.reviewWindow!;
-    const exchange = window.activeExchange!;
+    const { window, exchange } = armGitLossWindow(baseline);
     exchange.baseline = baseline;
     await rm(join(cwd, ".git"), { recursive: true, force: true });
     await writeFile(join(cwd, "story.txt"), afterTransition);
@@ -1165,36 +1122,21 @@ test("a Git-loss settlement never promotes against another owner's completion", 
     assert.deepEqual(await rawRecords(scope), recordsBefore, "the staged replacement record is released");
     assert.equal(await readFile(marker, "utf8").catch(() => ""), "", "no reviewer is invoked");
   } finally {
-    await rm(root, { recursive: true, force: true });
-    if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-    else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+    await cleanupGitLoss({ priorCeiling, root });
   }
 });
 
 test("a Git-loss Tools-only fallback without a verified replacement is staged until its guarded completion", { timeout: 20000 }, async () => {
-  const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-  const root = await mkdtemp(join(tmpdir(), "prg-gitloss-noreplacement-"));
-  process.env.GIT_CEILING_DIRECTORIES = root;
+  const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-noreplacement");
   const scope = testCheckpointScope(disposableAgentDir(), "gitloss-noreplacement");
-  const marker = join(root, "reviewer-ran");
-  const config = reviewerConfig(marker);
   try {
-    await mkdir(join(root, "workspace"));
-    const cwd = await realpath(join(root, "workspace"));
-    await writeFile(join(cwd, "story.txt"), original);
-    await gitIn(cwd, "init", "-q");
-    await gitIn(cwd, "add", ".");
-    await gitIn(cwd, "commit", "-qm", "seed");
+    const cwd = await createStoryWorkspace(root);
+    await seedGitRepository(cwd);
     const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
     assert.equal(captured.status, "ok", JSON.stringify(captured));
     if (captured.status !== "ok") return;
     const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-    const state = createState();
-    rememberUserRequest(state, "edit after the Git metadata is removed");
-    beginAgentRun(state);
-    setReviewWindowCheckpointBaseline(state, baseline);
-    const window = state.reviewWindow!;
-    const exchange = window.activeExchange!;
+    const { state, window, exchange } = armGitLossWindow(baseline);
     exchange.baseline = baseline;
     await rm(join(cwd, ".git"), { recursive: true, force: true });
     await writeFile(join(cwd, "story.txt"), afterTransition);
@@ -1234,36 +1176,21 @@ test("a Git-loss Tools-only fallback without a verified replacement is staged un
     assert.equal(window.baseline, baseline, "the Tools-only basis is never promoted over the window's basis");
     assert.equal(await readFile(marker, "utf8").catch(() => ""), "", "no reviewer is invoked");
   } finally {
-    await rm(root, { recursive: true, force: true });
-    if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-    else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+    await cleanupGitLoss({ priorCeiling, root });
   }
 });
 
 test("a cancelled Git-loss Tools-only fallback with no replacement rolls back its completed exchange", { timeout: 20000 }, async (t) => {
-  const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-  const root = await mkdtemp(join(tmpdir(), "prg-gitloss-cancel-rollback-"));
-  process.env.GIT_CEILING_DIRECTORIES = root;
+  const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-cancel-rollback");
   const scope = testCheckpointScope(disposableAgentDir(), "gitloss-cancel-rollback");
-  const marker = join(root, "reviewer-ran");
-  const config = reviewerConfig(marker);
   try {
-    await mkdir(join(root, "workspace"));
-    const cwd = await realpath(join(root, "workspace"));
-    await writeFile(join(cwd, "story.txt"), original);
-    await gitIn(cwd, "init", "-q");
-    await gitIn(cwd, "add", ".");
-    await gitIn(cwd, "commit", "-qm", "seed");
+    const cwd = await createStoryWorkspace(root);
+    await seedGitRepository(cwd);
     const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
     assert.equal(captured.status, "ok", JSON.stringify(captured));
     if (captured.status !== "ok") return;
     const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-    const state = createState();
-    rememberUserRequest(state, "edit after the Git metadata is removed");
-    beginAgentRun(state);
-    setReviewWindowCheckpointBaseline(state, baseline);
-    const window = state.reviewWindow!;
-    const exchange = window.activeExchange!;
+    const { state, window, exchange } = armGitLossWindow(baseline);
     exchange.baseline = baseline;
     // Outstanding evidence and a bundle directory put the run on the unreviewed
     // artifact-synchronization path, whose await is where the cancellation lands.
@@ -1318,9 +1245,7 @@ test("a cancelled Git-loss Tools-only fallback with no replacement rolls back it
     assert.equal(exchange.baseline, baseline, "the restored exchange keeps its own basis");
     assert.equal(await readFile(marker, "utf8").catch(() => ""), "", "no reviewer is invoked");
   } finally {
-    await rm(root, { recursive: true, force: true });
-    if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-    else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+    await cleanupGitLoss({ priorCeiling, root });
   }
 });
 
@@ -1625,31 +1550,18 @@ for (const snapshotFailureFallback of [false, true]) {
   for (const deferred of [false, true]) {
     const when = deferred ? "after the warning returns" : "during the warning";
   test(`a cancellation at the Git-loss warning releases the replacement and keeps the original exchange (fallback ${fallback}, aborted ${when})`, { timeout: 20000 }, async () => {
-    const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-    const root = await mkdtemp(join(tmpdir(), "prg-gitloss-abort-"));
-    process.env.GIT_CEILING_DIRECTORIES = root;
+    const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-abort");
     const scope = testCheckpointScope(disposableAgentDir(), `gitloss-abort-${fallback}`);
-    const marker = join(root, "reviewer-ran");
-    const config = reviewerConfig(marker);
     try {
-      await mkdir(join(root, "workspace"));
-      const cwd = await realpath(join(root, "workspace"));
-      await writeFile(join(cwd, "story.txt"), original);
-      await gitIn(cwd, "init", "-q");
-      await gitIn(cwd, "add", ".");
-      await gitIn(cwd, "commit", "-qm", "seed");
+      const cwd = await createStoryWorkspace(root);
+      await seedGitRepository(cwd);
       // A real live arm in this process: the loss classifier only acts on the
       // exact descriptor this capture bound to the workspace identity.
       const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
       assert.equal(captured.status, "ok", JSON.stringify(captured));
       if (captured.status !== "ok") return;
       const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-      const state = createState();
-      rememberUserRequest(state, "edit after the Git metadata is removed");
-      beginAgentRun(state);
-      setReviewWindowCheckpointBaseline(state, baseline);
-      const window = state.reviewWindow!;
-      const exchange = window.activeExchange!;
+      const { window, exchange } = armGitLossWindow(baseline);
       const limits = { maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes };
       const write = { toolName: "write", toolInput: { path: "story.txt", content: afterTransition } };
       await recordToolCallEvidence({ state: window.evidence, cwd, ...write, snapshotOptions: limits, exchangeSequence: exchange.sequence });
@@ -1693,9 +1605,7 @@ for (const snapshotFailureFallback of [false, true]) {
       assert.ok(notices.some((notice) => /warning/i.test(notice) && /Git/i.test(notice) && /lost|unavailable/i.test(notice)),
         "the loss warning is delivered before the cancellation");
     } finally {
-      await rm(root, { recursive: true, force: true });
-      if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-      else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+      await cleanupGitLoss({ priorCeiling, root });
     }
   });
   }
@@ -1704,29 +1614,16 @@ for (const snapshotFailureFallback of [false, true]) {
 for (const snapshotFailureFallback of [false, true]) {
   const fallback = snapshotFailureFallback ? "On" : "Off";
   test(`a string-reason cancellation during the replacement's per-file refresh follows the aborted lifecycle (fallback ${fallback})`, { timeout: 20000 }, async (t) => {
-    const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-    const root = await mkdtemp(join(tmpdir(), "prg-gitloss-refresh-"));
-    process.env.GIT_CEILING_DIRECTORIES = root;
+    const { priorCeiling, root, marker, config } = await openGitLossRoot("gitloss-refresh");
     const scope = testCheckpointScope(disposableAgentDir(), `gitloss-refresh-${fallback}`);
-    const marker = join(root, "reviewer-ran");
-    const config = reviewerConfig(marker);
     try {
-      await mkdir(join(root, "workspace"));
-      const cwd = await realpath(join(root, "workspace"));
-      await writeFile(join(cwd, "story.txt"), original);
-      await gitIn(cwd, "init", "-q");
-      await gitIn(cwd, "add", ".");
-      await gitIn(cwd, "commit", "-qm", "seed");
+      const cwd = await createStoryWorkspace(root);
+      await seedGitRepository(cwd);
       const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
       assert.equal(captured.status, "ok", JSON.stringify(captured));
       if (captured.status !== "ok") return;
       const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-      const state = createState();
-      rememberUserRequest(state, "edit after the Git metadata is removed");
-      beginAgentRun(state);
-      setReviewWindowCheckpointBaseline(state, baseline);
-      const window = state.reviewWindow!;
-      const exchange = window.activeExchange!;
+      const { window, exchange } = armGitLossWindow(baseline);
       const limits = { maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes };
       const write = { toolName: "write", toolInput: { path: "story.txt", content: afterTransition } };
       await recordToolCallEvidence({ state: window.evidence, cwd, ...write, snapshotOptions: limits, exchangeSequence: exchange.sequence });
@@ -1767,9 +1664,7 @@ for (const snapshotFailureFallback of [false, true]) {
       assert.deepEqual(await rawRecords(scope), [], "the private raw replacement is released, not orphaned");
       assert.equal(await readFile(marker, "utf8").catch(() => ""), "", "no reviewer launches for a cancelled settlement");
     } finally {
-      await rm(root, { recursive: true, force: true });
-      if (priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-      else process.env.GIT_CEILING_DIRECTORIES = priorCeiling;
+      await cleanupGitLoss({ priorCeiling, root });
     }
   });
 }
@@ -1782,27 +1677,14 @@ for (const snapshotFailureFallback of [false, true]) {
  * settles with no verified replacement at all.
  */
 async function gitLossFixture(label: string, retainBundles: "never" | "always" = "never") {
-  const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
-  const root = await mkdtemp(join(tmpdir(), `prg-${label}-`));
-  process.env.GIT_CEILING_DIRECTORIES = root;
+  const { priorCeiling, root, marker, config } = await openGitLossRoot(label, retainBundles);
   const scope = testCheckpointScope(disposableAgentDir(), label);
-  const marker = join(root, "reviewer-ran");
-  const config = reviewerConfig(marker, retainBundles);
-  await mkdir(join(root, "workspace"));
-  const cwd = await realpath(join(root, "workspace"));
-  await writeFile(join(cwd, "story.txt"), original);
-  await gitIn(cwd, "init", "-q");
-  await gitIn(cwd, "add", ".");
-  await gitIn(cwd, "commit", "-qm", "seed");
+  const cwd = await createStoryWorkspace(root);
+  await seedGitRepository(cwd);
   const captured = await captureReviewCheckpoint(cwd, `window-${randomUUID()}`, { scope });
   if (captured.status !== "ok") throw new Error(`git arm failed: ${JSON.stringify(captured)}`);
   const baseline = { kind: "checkpoint" as const, descriptor: captured.value, cwd, capturedAt: new Date().toISOString() };
-  const state = createState();
-  rememberUserRequest(state, "edit after the Git metadata is removed");
-  beginAgentRun(state);
-  setReviewWindowCheckpointBaseline(state, baseline);
-  const window = state.reviewWindow!;
-  const exchange = window.activeExchange!;
+  const { state, window, exchange } = armGitLossWindow(baseline);
   exchange.baseline = baseline;
   // Moved aside, never deleted: a settlement that is refused must still be able
   // to retry against the ORIGINAL before-state once the metadata is readable.
@@ -1811,12 +1693,6 @@ async function gitLossFixture(label: string, retainBundles: "never" | "always" =
   await assert.rejects(gitIn(cwd, "rev-parse", "--show-toplevel"), "the Git metadata really is gone");
   await writeFile(join(cwd, "story.txt"), afterTransition);
   return { priorCeiling, root, cwd, scope, marker, config, state, window, exchange, baseline, savedGit };
-}
-
-async function cleanupGitLoss(f: Awaited<ReturnType<typeof gitLossFixture>>): Promise<void> {
-  await rm(f.root, { recursive: true, force: true });
-  if (f.priorCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-  else process.env.GIT_CEILING_DIRECTORIES = f.priorCeiling;
 }
 
 for (const snapshotFailureFallback of [false, true]) {

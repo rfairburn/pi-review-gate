@@ -1688,14 +1688,21 @@ async function prepareApplication(options) {
         writeError("pi-review-gate: could not publish this launch's consumer lease; the prepared generation was not published.\n");
         return { mode: "failed", status: 1, stage: "lease" };
       }
-      publishedMarker = buildApplicationMarker({
-        packageRoot,
-        agentDir,
-        mode,
-        preparedRoot,
-        sourceIdentity,
-      });
-      writeMarker(stateRoot, MARKER_NAME, publishedMarker, MAX_APPLICATION_MARKER_BYTES);
+      try {
+        publishedMarker = buildApplicationMarker({
+          packageRoot,
+          agentDir,
+          mode,
+          preparedRoot,
+          sourceIdentity,
+        });
+        writeMarker(stateRoot, MARKER_NAME, publishedMarker, MAX_APPLICATION_MARKER_BYTES);
+      } catch (error) {
+        // Marker publication failed after leasing the new root. Release only
+        // that lease, without replacing the error that caused the failure.
+        try { lease.release(); } catch { /* preserve the original marker error */ }
+        throw error;
+      }
       // The completed generation is now receipted, leased, and published, so this
       // producer's in-flight protection can settle before reclamation runs (which
       // needs the cache admission entry this producer has been holding).

@@ -858,6 +858,42 @@ test("failed and racing preparations never publish current state", async () => {
   assert.equal(existsSync(markerPath(raced.agentDir)), false);
 });
 
+test("a marker rename failure releases only the new consumer lease", async (t) => {
+  const fixture = makeSourcePackage("marker-rename-lease");
+  const first = await prepareWith(fixture);
+  assert.equal(first.mode, "prepared");
+  assert.ok(first.lease && first.preparedRoot);
+  t.after(() => first.lease?.release());
+  const stateRoot = prepare.applicationStateRoot(fixture.agentDir);
+  const marker = markerPath(fixture.agentDir);
+  const previousMarker = readFileSync(marker);
+  const consumers = join(stateRoot, "consumers");
+  const previousLeaseNames = readdirSync(consumers);
+  assert.equal(previousLeaseNames.length, 1, "the first generation has one consumer lease");
+
+  writeFileSync(join(fixture.root, "src", "index.ts"), "export const value = 22;\n", "utf8");
+
+  const fsModule = requireCjs("node:fs") as typeof import("node:fs");
+  const originalRename = fsModule.renameSync;
+  const injected = Object.assign(new Error("injected current.json rename EIO"), { code: "EIO" });
+  t.mock.method(fsModule, "renameSync", (from: string, to: string) => {
+    if (to === marker) throw injected;
+    return originalRename(from, to);
+  });
+  try {
+    await assert.rejects(prepareWith(fixture), (error) => error === injected, "the original marker failure is preserved");
+  } finally {
+    t.mock.restoreAll();
+  }
+
+  assert.deepEqual(readFileSync(marker), previousMarker, "the previous marker is byte-identical");
+  assert.deepEqual(readdirSync(consumers), previousLeaseNames, "only the previous consumer lease remains");
+  const leaseRecord = JSON.parse(readFileSync(join(consumers, previousLeaseNames[0]), "utf8"));
+  assert.equal(leaseRecord.pid, process.pid, "the remaining lease belongs to this process");
+  assert.equal(leaseRecord.root, first.preparedRoot, "the remaining lease names the previous generation");
+  assert.deepEqual([...prepare.leasedRoots(stateRoot).roots], [first.preparedRoot]);
+});
+
 test("concurrent callers run one producer and adopt its completed state", async () => {
   const fixture = makeSourcePackage("prepare-concurrent");
   let release: (() => void) | undefined;

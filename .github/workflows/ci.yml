@@ -3293,6 +3293,7 @@ jobs:
           --test-name-pattern="^a transiently refused stale lock removal is retried on the poll cadence$"
           --test-name-pattern="^a removed stale lock is acquired immediately without a wait budget$"
           --test-name-pattern="^a live owner that replaces a stale lock during a refused removal is honored$"
+          --test-name-pattern="^a marker rename failure releases only the new consumer lease$"
           dist-test/tests/prepare-application.test.js
       # #833: the artifact-root escape refusal now plants its outside tree with
       # the shared directory-link helper — a real Windows junction here, where

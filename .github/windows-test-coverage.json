@@ -2294,6 +2294,13 @@
       "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost", "absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen", "remote New checks the workspace in Main's real owner before publishing any row", "legacy toggle conflicts open the shortcut editor with safe defaults", "Main local Host resources requests fresh samples on open and Refresh", "Main remote Host resources refreshes through the negotiated owner resync"],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$", "^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$", "^remote New checks the workspace in Main\\x27s real owner before publishing any row$", "^legacy toggle conflicts open the shortcut editor with safe defaults$", "Host resources"] }]
     },
+    "tests/arch-sidebar.test.ts": {
+      "triage": "a",
+      "reason": "Sidebar Saved and Network interactions run in full on Windows.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/session-host-sidebar.test.ts": {
       "triage": "a",
       "reason": "Exercise Host resources menu and pane behavior with the sidebar harness, including remote owner selection and missing measurements.",

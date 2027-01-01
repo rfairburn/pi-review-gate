@@ -1,8 +1,8 @@
 /**
- * Local text rules for the sidebar's Network forms: the listen draft suggested
- * from one settings snapshot and the data-shape errors for typed fields. The
- * module is pure and imports nothing from the sidebar, which keeps the drafts,
- * routing, and every action; the coordinator stays the admission authority.
+ * Local text rules for the sidebar's Network forms: display bounds, the listen
+ * draft suggested from one settings snapshot, and the data-shape errors for
+ * typed fields. The module is pure; `sidebar-peer-drafts` keeps the drafts these
+ * rules judge, and the coordinator stays the admission authority.
  */
 import type { PeerUiSettings } from "./peer-ui-protocol";
 import { PEER_PORT_MAX } from "./sidebar-dto-fields";
@@ -10,6 +10,8 @@ import { countCodePoints, sanitizeBounded, sanitizeCellText } from "./sidebar-te
 
 export const PEER_LABEL_MAX_CODEPOINTS = 256;
 export const PEER_ADDRESS_MAX_CODEPOINTS = 256;
+export const PEER_FINGERPRINT_MAX_CODEPOINTS = 256;
+export const PEER_ENDPOINT_MAX_CODEPOINTS = 512;
 /** Explicit listen-port text admitted locally; the coordinator revalidates. */
 const PEER_PORT_MIN = 1;
 /**

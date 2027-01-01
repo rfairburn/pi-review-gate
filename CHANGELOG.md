@@ -15,6 +15,70 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.411]
+
+- Release the new consumer lease if publishing the application marker fails,
+  so the unused generation is not kept alive by a failed launch. Existing
+  leases stay in place.
+
+- Capture the launcher and session host coordination lock’s identity before
+  publishing it, so a failed identity lookup cannot strand a live lock and
+  leave other launchers waiting. The host also leaves a replacement lock
+  alone if the file identity changes during launcher handoff.
+
+- Make the overlapping manual and automatic review test wait for the
+  automatic review to reach the window claim instead of assuming a fixed
+  delay is long enough.
+
+- Reject incomplete Git output when a salvage command times out just as Git
+  exits. A lost file listing no longer looks like a deletion, and a lost
+  source check no longer credits pre-existing commits to the worker.
+
+- Read the first Claude completion record when a new transcript appears
+  before an earlier missing-file result arrives. The stale result no longer
+  withdraws background counts.
+
+- Keep the session worker limit in force when a worker from a previous session
+  finishes after the new session has started work.
+
+- Separate background execution storage, worker dispatch and restore decisions
+  so each owns its state and ordering rules. Keep durable actions and session
+  ownership checks in the controller.
+
+- Give interactive browser sessions one lifecycle owner from admission to
+  shutdown, including operation ordering, idle expiry and teardown failures.
+
+- Keep each browser tab's navigation history and traversal logic together.
+  BrowserHistory retains its existing entry limits, generation markers, and
+  navigation behavior.
+
+- Group Claude transcript title selection and read coverage in one ledger. Title precedence, publication timing, and session resets are unchanged.
+
+- Separate execution failure snapshots from tool dispatch. Target selection,
+  bounded task details, and landing warnings retain their existing behavior.
+
+- Share Git-loss setup and teardown in checkpoint transition tests while keeping each scenario’s evidence and assertions explicit.
+
+- Separate terminal pointer handling and written-frame checks from session host
+  coordination. Keep gestures bound to the displayed layout and require the
+  same feature-specific checks before acting on a written frame.
+
+- Separate Pi conversation tracking, process shutdown and native review
+  evidence so each follows the lifetime of the resource it describes.
+  Keep row and launch-resource coordination in the instance manager.
+
+- Separate native CLI argument planning and restore validation from process launch. Provider options and refusal rules are unchanged.
+
+- Give the peer listener, incoming channel bindings and receiving grants one
+  lifecycle owner. Keep routing and saved preferences in the coordinator.
+
+- Keep remote Close reminders and in-flight requests together while leaving confirmation and dispatch with the session host.
+
+- Keep setup child supervision separate from application staging and build policy. Cleanup confirmation, output limits, and termination timing are unchanged.
+
+- Give Saved and Network their own sidebar components for editing, selection
+  and confirmation. Keep focus and navigation shared across the sidebar.
+
 ## [0.1.0-dev.410]
 
 - End a shortened candidate review patch at its last complete character. A

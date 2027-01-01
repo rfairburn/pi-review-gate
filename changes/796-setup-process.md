@@ -1,1 +1,0 @@
-- Keep setup child supervision separate from application staging and build policy. Cleanup confirmation, output limits, and termination timing are unchanged.

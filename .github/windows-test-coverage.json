@@ -3672,6 +3672,13 @@
         "a preferences publication refuses a substituted destination and never overwrites it"
       ]
     },
+    "tests/ownership-exchanges.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Roster bridge Saved and review settings exchanges.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/session-host-network-roster-bridge.test.ts": {
       "triage": "a",
       "reason": "The roster protocol, including recovery offers and requests, on native Windows (#922).",

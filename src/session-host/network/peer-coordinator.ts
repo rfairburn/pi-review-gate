@@ -10,6 +10,9 @@
  * - the outgoing side (see `peer-destinations.ts`, which owns every connection to
  *   another host, direct or routed, its roster viewer and last observation, and its
  *   reconnect timers), which this coordinator borrows through leases and views;
+ * - the one selected outgoing content stream (see `peer-content-stream.ts`, which
+ *   owns the selection, its attempts, endpoint, native input gate, and retirement),
+ *   which this coordinator tells about lost connections, rosters, and shutdown;
  * - the exact live consent handles (an incoming {@link PeerPairingRequest} or the
  *   first-use server-key approval) that an opaque DTO id maps onto;
  * - the protected preferences document (hosting intent, Auto, bell, saved
@@ -53,14 +56,15 @@
  * attached to the SAME owning-host service the roster metadata bridge already uses;
  * without a content source the listener keeps refusing content upgrades. Outgoing
  * content is globally singular: at most ONE destination, owner run, and owner row is
- * selected at a time, over ONE dedicated content channel with ONE reconciler task
- * and ONE latest intent/viewport, while every other connected host keeps metadata
- * only. Selecting content never pairs, never creates an identity, never prompts for
- * or replaces a pin, never implicitly connects or retries, and never disposes the
- * borrowed destination client. Every new resource is registered through the existing
- * owned-work tracking and retired through the existing bounded settlement graph, so
- * an unconfirmed content or inbound-binding retirement stays the sticky, ownership-
- * retaining failure it already is instead of becoming a fabricated clean close.
+ * selected at a time, over ONE dedicated content channel with ONE reconciler task and
+ * ONE latest intent/viewport, all owned by `peer-content-stream.ts`, while every
+ * other connected host keeps metadata only. Selecting content never pairs, never
+ * creates an identity, never prompts for or replaces a pin, never implicitly connects
+ * or retries, and never disposes the borrowed destination client. Every new resource
+ * is registered through the existing owned-work tracking and retired through the
+ * existing bounded settlement graph, so an unconfirmed content or inbound-binding
+ * retirement stays the sticky, ownership-retaining failure it already is instead of
+ * becoming a fabricated clean close.
  *
  * The one owner-routed Close controller (see `peer-close.ts`) rides that SAME
  * already-connected metadata viewer under the same verified pin and destination
@@ -161,7 +165,6 @@
 import { randomUUID } from "node:crypto";
 
 import type { OwningHostService } from "../owning-host-service";
-import type { TerminalInputModes } from "../terminal-surface";
 import type {
 	PeerUiCommand,
 	PeerUiHost,
@@ -198,22 +201,7 @@ import {
 } from "./peer-destinations";
 export { DEFAULT_AUTO_RECONNECT_DELAYS_MS } from "./peer-destinations";
 import { PeerReceiving, peerHandleFor, type ListenerFailure } from "./peer-receiving";
-import {
-	DEFAULT_SESSION_CONTENT_BOUNDS,
-	nativeIoSourceEquals,
-	type NativeIoCompletedCopy,
-	type NativeIoInputKind,
-	type NativeIoInputSource,
-	type NativeIoSource,
-	type SessionContentSnapshot,
-} from "./session-content-protocol";
-import {
-	attachSessionContentViewer,
-	isSessionContentViewerError,
-	type NativeInputNotSentReason,
-	type NativeInputSendResult,
-	type SessionContentViewer,
-} from "./session-content-client";
+import { attachSessionContentViewer } from "./session-content-client";
 import {
 	createSessionContentHost,
 	type SessionContentHost,
@@ -222,18 +210,10 @@ import {
 import type {
 	PeerContentController,
 	PeerContentObservation,
-	PeerContentReason,
-	PeerContentState,
-	PeerContentTarget,
-	PeerContentViewport,
 	PeerCoordinatorWithContent,
-	PeerNativeCopyReceipt,
-	PeerNativeInputRequest,
-	PeerNativeInputTarget,
 	PeerNativeIoCallbacks,
-	PeerSelectedContent,
-	PeerViewerNativeInputPolicy,
 } from "./peer-content";
+import { PeerContentStream } from "./peer-content-stream";
 import type { OwnerCloseHandler, PeerCloseController, PeerCloseResult, PeerCloseTarget, PeerCoordinatorWithClose } from "./peer-close";
 import type { OwnerRecoverHandler, PeerRecoverController, PeerRecoverResult, PeerRecoverTarget } from "./peer-recover";
 import {
@@ -328,7 +308,6 @@ import {
 	type PeerStorageRepairReport,
 } from "./peer-storage-remediation";
 import {
-	isPeerTransportError,
 	isValidPeerLabel,
 	peerError,
 	type PeerTransportBounds,
@@ -796,23 +775,6 @@ export interface PeerCoordinatorOptions {
 }
 
 /**
- * One live outgoing content endpoint, plus the lease on the connection it was
- * opened over. The lease is retained precisely so publication can revalidate it
- * after each await: an endpoint may only publish while that exact connection, its
- * pin, and this side's identity are still the ones it started with.
- */
-interface ContentEndpoint {
-	/** The selection intent this endpoint was opened for. */
-	readonly epoch: number;
-	/** The exact tuple this endpoint may accept content for. */
-	readonly target: PeerContentTarget;
-	readonly channel: PeerByteChannel;
-	readonly viewer: SessionContentViewer;
-	/** The borrowed connection, which this endpoint must never close. */
-	readonly lease: DestinationLease;
-}
-
-/**
  * The owner-side content endpoint's options plus its own explicit native IO
  * enable. That flag is the sibling owner-endpoint option this coordinator is
  * allowed to forward (nothing else about that endpoint changes here), and it is
@@ -821,36 +783,6 @@ interface ContentEndpoint {
 type OwnerContentHostOptions = Parameters<typeof createSessionContentHost>[0] & {
 	readonly nativeIo?: boolean;
 };
-
-/**
- * One whole, descriptive native input target of an endpoint's own currently
- * published stream. Descriptive facts only: never a permission or a grant.
- */
-interface NativeInputFacts {
-	readonly target: PeerNativeInputTarget;
-}
-
-/** The single global content selection and its honest display state. */
-interface ContentSelection {
-	/** The deliberate target; kept while unavailable, null only when nothing is selected. */
-	desired: PeerContentTarget | null;
-	/** Bumped by every replacement so a superseded attempt can never publish. */
-	epoch: number;
-	/**
-	 * The epoch whose real network attempt is SPENT and must not be silently
-	 * retried. Cleared by a new selection and by any genuine reachability
-	 * transition (connection loss or a roster that stopped holding the target),
-	 * so an existing recovery may restore the same deliberate target once, while
-	 * ordinary repeated roster updates never restart a failed stream.
-	 */
-	spentEpoch: number | null;
-	state: PeerContentState;
-	reason: PeerContentReason | null;
-	view: PeerSelectedContent | undefined;
-	endpoint: ContentEndpoint | null;
-	/** Bounded retirement of the previous endpoint, still owned and undecided. */
-	retirement: Promise<void> | null;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -863,59 +795,6 @@ function parsePeerPortText(value: string, allowZero: boolean): number | null {
 	if (!Number.isInteger(port) || port < 0 || port > 65_535) return null;
 	if (port === 0 && !allowZero) return null;
 	return port;
-}
-
-/** A viewport dimension this endpoint can actually ask the owner for. */
-function isContentDimension(value: unknown, max: number): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= max;
-}
-
-/**
- * Validate and copy one requested selection. Nothing is ever inferred here: a
- * target this contract cannot represent is refused as an invalid selection rather
- * than partially adopted, defaulted to a local row, or matched to a sibling.
- */
-function normalizeContentTarget(value: unknown): PeerContentTarget | null {
-	if (!isRecord(value)) return null;
-	const { hostId, hostRunId, rowId, selectionGeneration, cols, rows } = value;
-	if (typeof hostId !== "string" || hostId.length === 0) return null;
-	if (typeof hostRunId !== "string" || hostRunId.length === 0) return null;
-	if (typeof rowId !== "string" || rowId.length === 0) return null;
-	if (
-		typeof selectionGeneration !== "number"
-		|| !Number.isSafeInteger(selectionGeneration)
-		|| selectionGeneration < 0
-	) return null;
-	if (!isContentDimension(cols, DEFAULT_SESSION_CONTENT_BOUNDS.maxCols)) return null;
-	if (!isContentDimension(rows, DEFAULT_SESSION_CONTENT_BOUNDS.maxRows)) return null;
-	return Object.freeze({
-		hostId,
-		hostRunId,
-		rowId,
-		selectionGeneration,
-		cols,
-		rows,
-	});
-}
-
-function copyContentTarget(target: PeerContentTarget): PeerContentTarget {
-	return Object.freeze({
-		hostId: target.hostId,
-		hostRunId: target.hostRunId,
-		rowId: target.rowId,
-		selectionGeneration: target.selectionGeneration,
-		cols: target.cols,
-		rows: target.rows,
-	});
-}
-
-function sameContentTarget(left: PeerContentTarget, right: PeerContentTarget): boolean {
-	return left.hostId === right.hostId
-		&& left.hostRunId === right.hostRunId
-		&& left.rowId === right.rowId
-		&& left.selectionGeneration === right.selectionGeneration
-		&& left.cols === right.cols
-		&& left.rows === right.rows;
 }
 
 /**
@@ -1215,232 +1094,6 @@ function isAbortSignalLike(value: unknown): value is AbortSignal {
 		&& typeof record.removeEventListener === "function";
 }
 
-/**
- * Map one failed content-channel open onto a fixed code. A content open never
- * asks a human: its per-connection server-key approver rejects, so a missing or
- * changed key is reported as such and nothing is retried or re-prompted.
- */
-function contentOpenReason(error: unknown): PeerContentReason {
-	if (!isPeerTransportError(error)) return "open-failed";
-	switch (error.code) {
-		case "PEER_KEY_CHANGED":
-		case "PEER_KEY_MISMATCH":
-			return "key-changed";
-		case "PEER_KEY_REJECTED":
-		case "PEER_KEY_CANCELLED":
-		case "PEER_KEY_APPROVER_FAILED":
-			return "key-unavailable";
-		case "APP_REFUSED":
-			return error.statusCode === 403 ? "not-authorized" : "open-failed";
-		default:
-			return "open-failed";
-	}
-}
-
-/** Map one retired content viewer failure onto a fixed code. */
-function contentViewerReason(error: unknown): PeerContentReason {
-	if (isSessionContentViewerError(error)) {
-		switch (error.code) {
-			case "refused":
-				return "owner-refused";
-			case "timeout":
-				return "subscription-timeout";
-			case "protocol-violation":
-				return "protocol-violation";
-			case "send-failed":
-				return "send-failed";
-			case "transfer-failed":
-				return "transfer-failed";
-			case "channel-closed":
-			case "unavailable":
-				return "content-lost";
-			case "stopped":
-				return "connection-lost";
-		}
-	}
-	return contentOpenReason(error);
-}
-
-/** One fixed, truthful pre-delegate refusal; never a claim that nothing happened later. */
-function nativeInputNotSent(reason: NativeInputNotSentReason): NativeInputSendResult {
-	return { status: "not-sent", reason };
-}
-
-/**
- * Exact structural equality of two observed input-mode sets. Geometry, text, and
- * viewport sequences are deliberately absent: ordinary output never invalidates
- * an otherwise identical written source, while a mode change does.
- */
-function nativeInputModesEqual(left: TerminalInputModes, right: TerminalInputModes): boolean {
-	return left.kittyFlags === right.kittyFlags
-		&& left.applicationCursorKeys === right.applicationCursorKeys
-		&& left.applicationKeypad === right.applicationKeypad
-		&& left.bracketedPaste === right.bracketedPaste
-		&& left.mouseTracking === right.mouseTracking
-		&& left.modifyOtherKeys === right.modifyOtherKeys
-		&& left.mouseEncoding === right.mouseEncoding;
-}
-
-/**
- * Whether two publications describe a DIFFERENT native input target: the written
- * source or the observed modes changed, including an A -> B -> A return. Text,
- * geometry, transfer, and sequence changes alone never count, so ordinary
- * output keeps typing eligible.
- */
-function nativeInputTargetChanged(
-	previous: SessionContentSnapshot["meta"],
-	next: SessionContentSnapshot["meta"],
-): boolean {
-	const before = previous.inputSource;
-	const after = next.inputSource;
-	const sourceChanged = before === undefined || before === null || after === undefined || after === null
-		? before !== after
-		: !nativeIoSourceEquals(before, after);
-	return sourceChanged || !nativeInputModesEqual(previous.inputModes, next.inputModes);
-}
-
-/**
- * Normalize one caller-supplied source into this process's own plain immutable
- * copy. The caller's object is arbitrary code: every field is read once, so a
- * getter cannot hand one value to a comparison and another to a write.
- */
-function readNativeIoSourceValue(value: unknown): NativeIoInputSource | null {
-	if (!isRecord(value)) return null;
-	if (Object.prototype.hasOwnProperty.call(value, "phase")) {
-		// The tuple-less variants: a Pi startup phase, or a hosted provider CLI row.
-		// Neither may carry a tuple key at all, and a native CLI source also names its
-		// one recorded backend.
-		const phase = value.phase;
-		const nativeCli = phase === "native-cli";
-		if (!nativeCli && phase !== "startup") return null;
-		const backend = value.backend;
-		if (nativeCli && backend !== "claude" && backend !== "codex") return null;
-		if (Object.prototype.hasOwnProperty.call(value, "nativeSession")) return null;
-		const startupGeometry = value.geometry;
-		if (!isRecord(startupGeometry)) return null;
-		const startupRunId = value.hostRunId;
-		const startupRowId = value.sessionId;
-		const startupCols = startupGeometry.cols;
-		const startupRows = startupGeometry.rows;
-		const startupRevision = startupGeometry.revision;
-		const startupViewerRevision = value.viewerRevision;
-		const startupToken = value.sourceToken;
-		if (typeof startupRunId !== "string" || typeof startupRowId !== "string") return null;
-		if (typeof startupCols !== "number" || typeof startupRows !== "number"
-			|| typeof startupRevision !== "number") return null;
-		if (typeof startupViewerRevision !== "number" || typeof startupToken !== "string") return null;
-		if (nativeCli) {
-			return Object.freeze({
-				hostRunId: startupRunId,
-				sessionId: startupRowId,
-				phase: "native-cli" as const,
-				backend: backend as "claude" | "codex",
-				geometry: Object.freeze({ cols: startupCols, rows: startupRows, revision: startupRevision }),
-				viewerRevision: startupViewerRevision,
-				sourceToken: startupToken,
-			});
-		}
-		return Object.freeze({
-			hostRunId: startupRunId,
-			sessionId: startupRowId,
-			phase: "startup" as const,
-			geometry: Object.freeze({ cols: startupCols, rows: startupRows, revision: startupRevision }),
-			viewerRevision: startupViewerRevision,
-			sourceToken: startupToken,
-		});
-	}
-	const native = value.nativeSession;
-	const geometry = value.geometry;
-	if (!isRecord(native) || !isRecord(geometry)) return null;
-	const hostRunId = value.hostRunId;
-	const sessionId = value.sessionId;
-	const nativeSessionId = native.sessionId;
-	const nativeEpoch = native.epoch;
-	const cols = geometry.cols;
-	const rows = geometry.rows;
-	const geometryRevision = geometry.revision;
-	const viewerRevision = value.viewerRevision;
-	const sourceToken = value.sourceToken;
-	if (typeof hostRunId !== "string" || typeof sessionId !== "string") return null;
-	if (typeof nativeSessionId !== "string" || typeof nativeEpoch !== "number") return null;
-	if (typeof cols !== "number" || typeof rows !== "number" || typeof geometryRevision !== "number") return null;
-	if (typeof viewerRevision !== "number" || typeof sourceToken !== "string") return null;
-	const conversation: NativeIoSource = Object.freeze({
-		hostRunId,
-		sessionId,
-		nativeSession: Object.freeze({ sessionId: nativeSessionId, epoch: nativeEpoch }),
-		geometry: Object.freeze({ cols, rows, revision: geometryRevision }),
-		viewerRevision,
-		sourceToken,
-	});
-	return conversation;
-}
-
-function isMouseTrackingModeValue(value: unknown): value is TerminalInputModes["mouseTracking"] {
-	return value === "none" || value === "x10" || value === "vt200" || value === "drag" || value === "any";
-}
-
-function isModifyOtherKeysValue(value: unknown): value is TerminalInputModes["modifyOtherKeys"] {
-	return value === 0 || value === 1 || value === 2;
-}
-
-function isMouseEncodingValue(value: unknown): value is TerminalInputModes["mouseEncoding"] {
-	return value === "default" || value === "sgr" || value === "sgr-pixels";
-}
-
-function isNativeIoInputKindValue(value: unknown): value is NativeIoInputKind {
-	return value === "keyboard" || value === "paste" || value === "mouse";
-}
-
-/** One validated input-mode set read exactly once from the caller's object. */
-function readInputModesValue(value: unknown): TerminalInputModes | null {
-	if (!isRecord(value)) return null;
-	const kittyFlags = value.kittyFlags;
-	const applicationCursorKeys = value.applicationCursorKeys;
-	const applicationKeypad = value.applicationKeypad;
-	const bracketedPaste = value.bracketedPaste;
-	const mouseTracking = value.mouseTracking;
-	const modifyOtherKeys = value.modifyOtherKeys;
-	const mouseEncoding = value.mouseEncoding;
-	if (typeof kittyFlags !== "number") return null;
-	if (typeof applicationCursorKeys !== "boolean") return null;
-	if (typeof applicationKeypad !== "boolean") return null;
-	if (typeof bracketedPaste !== "boolean") return null;
-	if (!isMouseTrackingModeValue(mouseTracking)) return null;
-	if (!isModifyOtherKeysValue(modifyOtherKeys)) return null;
-	if (!isMouseEncodingValue(mouseEncoding)) return null;
-	return Object.freeze({
-		kittyFlags,
-		applicationCursorKeys,
-		applicationKeypad,
-		bracketedPaste,
-		mouseTracking,
-		modifyOtherKeys,
-		mouseEncoding,
-	});
-}
-
-/**
- * Normalize one caller request into plain immutable facts. A malformed value is
- * `null` and is a refusal, never a thrown or rejected call from this seam.
- */
-function readNativeInputRequest(value: unknown): PeerNativeInputRequest | null {
-	if (!isRecord(value)) return null;
-	const hostId = value.hostId;
-	const selectionGeneration = value.selectionGeneration;
-	const subscriptionId = value.subscriptionId;
-	const source = readNativeIoSourceValue(value.source);
-	const inputModes = readInputModesValue(value.inputModes);
-	const kind = value.kind;
-	const text = value.text;
-	if (typeof hostId !== "string" || typeof subscriptionId !== "string") return null;
-	if (typeof selectionGeneration !== "number" || !Number.isSafeInteger(selectionGeneration)) return null;
-	if (source === null || inputModes === null) return null;
-	if (!isNativeIoInputKindValue(kind)) return null;
-	if (typeof text !== "string") return null;
-	return Object.freeze({ hostId, selectionGeneration, subscriptionId, source, inputModes, kind, text });
-}
-
 class OwnedPeerCoordinator implements
 	PeerCoordinatorWithContent,
 	PeerCoordinatorWithClose,
@@ -1515,30 +1168,6 @@ class OwnedPeerCoordinator implements
 	readonly #consentWindowMs: number;
 	readonly #preferencesPermissions: PeerStatePermissionPolicy;
 	readonly #peerStatePermissions: PeerStatePermissionPolicy | undefined;
-	/**
-	 * The caller's optional native IO proof/observation seam, or null for the exact
-	 * legacy display-only coordinator. It is immutable for the whole lifecycle:
-	 * there is no setter, registry, lease, or per-endpoint copy of it.
-	 */
-	readonly #nativeIo: PeerNativeIoCallbacks | null;
-	/**
-	 * Monotonic semantic invalidation of the native input target. It advances only
-	 * when a publication changes the written source or the observed input modes, so
-	 * an exact A -> B -> A change inside caller code is detectable by comparison and
-	 * never revived by present equality. Ordinary output does not advance it. An
-	 * actual change of this viewer's remote input/copy preference advances it too,
-	 * so a preference Off -> On return inside caller code also never revives an
-	 * admission.
-	 */
-	#nativeInputGeneration = 0;
-	/**
-	 * The effective viewer-side remote input/copy preference last applied, and its
-	 * monotonic change generation. Both move ONLY together, synchronously, at the
-	 * single place this coordinator's preferences or lifecycle change, so every
-	 * actual change — including Off -> On — is a new generation.
-	 */
-	#viewerInputEffective = false;
-	#viewerInputGeneration = 0;
 
 	/**
 	 * One-shot nudges of the in-flight bounded waits for an ALREADY RUNNING automatic
@@ -1565,37 +1194,10 @@ class OwnedPeerCoordinator implements
 	 * this coordinator hands it a receiver, which happens only for an actual listener.
 	 */
 	#contentHost: SessionContentHost | null = null;
-	/**
-	 * Sticky content-retirement uncertainty. A content endpoint whose bounded local
-	 * retirement could not be positively confirmed stays owned by this lifecycle:
-	 * shutdown rejects instead of reporting a settled close, and a transport-level
-	 * channel close is never taken as proof that the endpoint's own resources are gone.
-	 */
-	#contentCleanupUnconfirmed = false;
-	/** Abort signal of the ONE pending content-channel open, if any. */
-	#contentAbort: AbortController | null = null;
-	readonly #content: ContentSelection = {
-		desired: null,
-		epoch: 0,
-		spentEpoch: null,
-		state: "none",
-		reason: null,
-		view: undefined,
-		endpoint: null,
-		retirement: null,
-	};
-	/** True while the ONE content reconciler task is running. */
-	#contentPumping = false;
-	/** True when the newest intent still needs a reconciler pass (latest-only work). */
-	#contentDirty = false;
-	readonly #contentController: PeerContentController = {
-		selectContent: (target: PeerContentTarget | null): void => this.#selectContent(target),
-		updateContentViewport: (viewport: PeerContentViewport): void => this.#updateContentViewport(viewport),
-		readContent: (): PeerContentObservation => this.#readContent(),
-		readNativeInputTarget: (): PeerNativeInputTarget | undefined => this.#readNativeInputTarget(),
-		sendNativeInput: (request: PeerNativeInputRequest): Promise<NativeInputSendResult> => this.#sendNativeInput(request),
-		readViewerNativeInputPolicy: (): PeerViewerNativeInputPolicy => this.#readViewerNativeInputPolicy(),
-	};
+	/** Sticky: the incoming content endpoint could not confirm every release at shutdown. */
+	#contentHostUnconfirmed = false;
+	/** The one selected outgoing content stream, its input gate, and its retirement. */
+	readonly #contentStream: PeerContentStream;
 	/**
 	 * The ONE owner-routed Close controller: a property of this coordinator rather
 	 * than a second manager, needing no selection, viewer, lease, or on-demand
@@ -1687,11 +1289,17 @@ class OwnedPeerCoordinator implements
 			?? ((remediation) => assessPeerStorageProtection(remediation));
 		this.#storageRepair = hooks.storageRemediation?.repair
 			?? ((remediation) => repairPeerStorageProtection(remediation));
-		// Both callbacks were validated together at construction admission; a missing
-		// option keeps the exact legacy display-only coordinator.
-		this.#nativeIo = options.nativeIo === undefined
-			? null
-			: Object.freeze({ authorizeInput: options.nativeIo.authorizeInput, onCopy: options.nativeIo.onCopy });
+		this.#contentStream = new PeerContentStream({
+			borrow: (id) => this.#destinations.borrow(id),
+			attachViewer: attachSessionContentViewer,
+			get wrapChannel() { return options.testHooks?.wrapClientChannel; },
+			// Snapshot the validated pair at construction, but look up the display
+			// observer at publication and the test channel wrapper at each open.
+			get nativeIo() { return options.nativeIo; },
+			viewerInputEnabled: () => this.#viewerInputEnabledNow(),
+			trackWork: (work) => void this.#track(work),
+			get changed() { return options.onContentChange; },
+		});
 		// Validated at construction admission: only a real `true` opts in.
 		this.#savedViewer = options.savedViewer === true;
 		this.#consents = new PeerConsents({
@@ -1763,12 +1371,12 @@ class OwnedPeerCoordinator implements
 			storageRefused: (error) => this.#noteStorageRefusal("trust", error, true),
 			trackRetirement: (retirement) => this.#trackNetworkRetirement(retirement),
 			trackWork: (work) => void this.#track(work),
-			connectionLost: (id) => this.#contentLostHost(id, "connection-lost"),
+			connectionLost: (id) => this.#contentStream.connectionLost(id),
 			// A projection is the only thing that can make a deliberate selection reachable
 			// again: an existing Auto reconnect that brings the SAME exact owner run and row
 			// back may restore that one selection, and a projection that no longer holds it
 			// stops claiming content. Nothing here connects, retries, pairs, or retargets.
-			observationChanged: (id) => this.#reconcileContentWithRoster(id),
+			observationChanged: (id) => this.#contentStream.observationChanged(id),
 			// Re-publish so a recorded storage refusal's repair state reflects the
 			// now-settled attempt instead of a stale "busy".
 			attemptReleased: () => {
@@ -1799,7 +1407,7 @@ class OwnedPeerCoordinator implements
 	 * connected destination whose current roster really holds that run and row.
 	 */
 	get content(): PeerContentController {
-		return this.#contentController;
+		return this.#contentStream.controller;
 	}
 
 	/**
@@ -2019,10 +1627,11 @@ class OwnedPeerCoordinator implements
 		this.#closed = true;
 		this.#receiving.latchClosed();
 		this.#destinations.latchClosed();
+		this.#contentStream.latchClosed();
 		this.#messaging.abort();
 		// A closing coordinator forwards nothing: the viewer preference is now
 		// effectively Off, which is an actual change for any in-flight admission.
-		this.#noteViewerInputPolicy();
+		this.#contentStream.noteInputPolicy();
 		// A closing owner exposes no remote deletion either: the existing bindings
 		// are told before teardown retires them, so no delete proof spans the close.
 		this.#noteRemoteHistoryPolicy();
@@ -2174,7 +1783,7 @@ class OwnedPeerCoordinator implements
 			const hostOptions: OwnerContentHostOptions = {
 				source: this.#options.contentSource,
 				authorizePeer: (peerKey) => this.#receiving.mayEnter(peerKey),
-				...(this.#nativeIo === null ? {} : { nativeIo: true }),
+				...(this.#contentStream.supportsNativeIo ? { nativeIo: true } : {}),
 			};
 			try {
 				this.#contentHost = createSessionContentHost(hostOptions);
@@ -2216,7 +1825,7 @@ class OwnedPeerCoordinator implements
 		// The selected content stream is local state too: its display clears and its
 		// endpoint is retired before the first await, so no continuation can publish a
 		// view after close has latched admission.
-		this.#clearContentForShutdown();
+		this.#contentStream.stop();
 		this.#destinations.releaseRoutes();
 		this.#routes?.close();
 		this.#routes = null;
@@ -2255,7 +1864,7 @@ class OwnedPeerCoordinator implements
 				this.#contentHost = null;
 			} else {
 				confirmed = false;
-				this.#contentCleanupUnconfirmed = true;
+				this.#contentHostUnconfirmed = true;
 			}
 		}
 
@@ -2286,8 +1895,8 @@ class OwnedPeerCoordinator implements
 			confirmed
 			&& this.#receiving.read().settled
 			&& this.#destinations.read().settled
-			&& !this.#contentCleanupUnconfirmed
-			&& this.#content.endpoint === null
+			&& !this.#contentHostUnconfirmed
+			&& this.#contentStream.read().settled
 			&& this.#bridge === null
 			&& this.#contentHost === null
 			&& this.#consents.size === 0;
@@ -3709,913 +3318,6 @@ class OwnedPeerCoordinator implements
 		}
 	}
 
-	// ------------------------------------------------------ selected content lane
-
-	/**
-	 * Immutable copy of the single global content observation. The published viewport
-	 * itself is the endpoint's own deep-frozen object and is handed over unchanged.
-	 */
-	#readContent(): PeerContentObservation {
-		const selection = this.#content;
-		const view = selection.view;
-		return Object.freeze({
-			target: selection.desired === null ? null : copyContentTarget(selection.desired),
-			state: selection.state,
-			view: view === undefined
-				? undefined
-				: Object.freeze({
-					hostId: view.hostId,
-					selectionGeneration: view.selectionGeneration,
-					snapshot: view.snapshot,
-				}),
-			reason: selection.reason,
-		});
-	}
-
-	/**
-	 * Hand the current observation to the advisory content callback. It is display
-	 * only — it cannot steal focus or selection — and a callback that throws is
-	 * contained here rather than allowed to gate content state.
-	 */
-	#publishContent(): void {
-		const callback = this.#options.onContentChange;
-		if (callback === undefined) return;
-		try {
-			callback(this.#readContent());
-		} catch {
-			// The observation is advisory; the state it describes already landed.
-		}
-	}
-
-	#selectContent(target: PeerContentTarget | null): void {
-		// Admission is latched by close(): a later selection is inert.
-		if (this.#closed) return;
-		const selection = this.#content;
-		if (target === null) {
-			// Local sessions and passive viewing select nothing. Clearing is immediate and
-			// queues no remote notice beyond this endpoint's own bounded retirement.
-			this.#replaceContentIntent({ desired: null, state: "none", reason: null });
-			return;
-		}
-		const next = normalizeContentTarget(target);
-		if (next === null) {
-			// An unusable selection is reported, never guessed at: no local row, no
-			// sibling destination, and no partial adoption of the fields that did look
-			// representable.
-			this.#replaceContentIntent({ desired: null, state: "unavailable", reason: "invalid-selection" });
-			return;
-		}
-		const desired = selection.desired;
-		if (desired !== null && next.selectionGeneration < desired.selectionGeneration) {
-			// A stale generation from a superseded UI selection changes nothing at all.
-			return;
-		}
-		if (desired !== null && sameContentTarget(desired, next)) {
-			// Re-selecting the identical target is a no-op. It never tears down and
-			// reopens a live stream, and it is never a disguised retry of a stream that
-			// already failed or was lost: only a new selection or a fresh roster
-			// observation of the already-selected target can start another attempt.
-			return;
-		}
-		this.#replaceContentIntent({ desired: next, state: "connecting", reason: null });
-	}
-
-	/**
-	 * Replace the intent synchronously: the current view is gone, a pending open is
-	 * abandoned, and the previous endpoint's bounded retirement is registered before
-	 * this call returns, so a late acknowledgement for the old target can never
-	 * resurrect it and one click can never queue unbounded work.
-	 */
-	#replaceContentIntent(next: {
-		desired: PeerContentTarget | null;
-		state: PeerContentState;
-		reason: PeerContentReason | null;
-	}): void {
-		const selection = this.#content;
-		selection.epoch += 1;
-		selection.spentEpoch = null;
-		selection.desired = next.desired;
-		selection.view = undefined;
-		selection.state = next.state;
-		selection.reason = next.reason;
-		this.#retireContentEndpoint();
-		this.#publishContent();
-		if (next.desired !== null) this.#requestContentPump();
-	}
-
-	#updateContentViewport(viewport: PeerContentViewport): void {
-		if (this.#closed) return;
-		const selection = this.#content;
-		const desired = selection.desired;
-		if (desired === null) return;
-		if (!isRecord(viewport)) return;
-		if (viewport.selectionGeneration !== desired.selectionGeneration) return;
-		if (
-			!isContentDimension(viewport.cols, DEFAULT_SESSION_CONTENT_BOUNDS.maxCols)
-			|| !isContentDimension(viewport.rows, DEFAULT_SESSION_CONTENT_BOUNDS.maxRows)
-		) return;
-		if (viewport.cols === desired.cols && viewport.rows === desired.rows) return;
-		// Latest-only: the newest size replaces the pending one, and an endpoint that is
-		// not attached yet picks these dimensions up when it attaches. No per-resize
-		// promise, and no re-derivation of the owner's canonical geometry.
-		selection.desired = Object.freeze({ ...desired, cols: viewport.cols, rows: viewport.rows });
-		const endpoint = selection.endpoint;
-		if (endpoint !== null && endpoint.epoch === selection.epoch) {
-			try {
-				endpoint.viewer.resize(viewport.cols, viewport.rows);
-			} catch {
-				// An endpoint that already retired ignores a resize; an invalid size was
-				// refused above. Either way nothing accumulates and nothing restarts.
-			}
-		}
-		this.#publishContent();
-	}
-
-	/**
-	 * Ask the ONE content reconciler for a pass over the NEWEST intent.
-	 *
-	 * There is exactly one reconciler task per coordinator, independent of the
-	 * selection epoch. Replacing a selection never starts a second task: it marks
-	 * the work dirty, aborts the superseded open, and registers the superseded
-	 * endpoint's bounded retirement, and the running task joins that retirement and
-	 * then consumes only the newest intent. An arbitrary burst of selections
-	 * therefore produces at most one outstanding reconciler and one outstanding
-	 * open, never a promise per click waiting on the same retirement.
-	 */
-	#requestContentPump(): void {
-		if (this.#closed || this.#tearingDown) return;
-		this.#contentDirty = true;
-		if (this.#contentPumping) return;
-		this.#contentPumping = true;
-		// The reconciler is owned tracked work that never rejects into the harness: an
-		// unexpected fault can leave local resources whose release cannot be proven,
-		// so it becomes sticky content-cleanup uncertainty instead of an unhandled
-		// rejection or a claim of a settled close.
-		const pass = this.#runContentPump().then(
-			(): undefined => undefined,
-			(): undefined => {
-				this.#contentCleanupUnconfirmed = true;
-				return undefined;
-			},
-		);
-		void this.#track(pass);
-	}
-
-	/**
-	 * The one tracked reconciler task. It stays the single owner of content work until
-	 * nothing is dirty any more, so every pass it runs is inside the promise shutdown
-	 * awaits, and a request that landed while a pass was unwinding still gets its pass.
-	 */
-	async #runContentPump(): Promise<void> {
-		try {
-			for (;;) {
-				await this.#reconcileContent();
-				if (!this.#contentDirty || this.#closed || this.#tearingDown) return;
-			}
-		} finally {
-			this.#contentPumping = false;
-		}
-	}
-
-	/**
-	 * The single reconciler loop. Each pass works on the newest intent only, and a
-	 * pass re-runs when a newer intent landed while it was awaiting, so supersession
-	 * converges on the latest selection instead of stacking attempts.
-	 */
-	async #reconcileContent(): Promise<void> {
-		while (this.#contentDirty) {
-			this.#contentDirty = false;
-			if (this.#closed || this.#tearingDown) return;
-			const selection = this.#content;
-			const epoch = selection.epoch;
-			if (selection.desired === null) return;
-			// Already streaming this exact intent, or its real attempt is spent: no
-			// second stream and no silent retry until a new selection or a genuine
-			// reachability transition re-arms the intent.
-			if (selection.endpoint !== null && selection.endpoint.epoch === epoch) continue;
-			if (selection.spentEpoch === epoch) continue;
-			const retiring = selection.retirement;
-			if (retiring !== null) {
-				// One superseded endpoint retires (bounded by its own deadline) before
-				// another subscription is installed, so replacements can never stack.
-				try {
-					await retiring;
-				} catch {
-					// The retirement recorded its own uncertainty; nothing is retried here.
-				}
-				if (this.#closed || this.#tearingDown) return;
-				// Superseded while joining: loop and consume the newest intent instead.
-				if (selection.epoch !== epoch) {
-					this.#contentDirty = true;
-					continue;
-				}
-				if (selection.desired === null) return;
-				if (selection.spentEpoch === epoch) continue;
-				if (selection.endpoint !== null && selection.endpoint.epoch === epoch) continue;
-			}
-			await this.#openContentAttempt(epoch);
-			if (this.#closed || this.#tearingDown) return;
-			// A replacement that landed during the attempt is handled by the next pass.
-			if (selection.epoch !== epoch) this.#contentDirty = true;
-		}
-	}
-
-	/** True only while this intent still owns the single content selection. */
-	#contentIntentCurrent(epoch: number): boolean {
-		return !this.#closed && !this.#tearingDown && this.#content.epoch === epoch;
-	}
-
-	/**
-	 * Revalidate everything an ALREADY opened endpoint was authorized against. A
-	 * live endpoint may publish only while the exact connection it borrowed is still
-	 * open, the roster still holds the exact run and row, the remembered pin still
-	 * matches the live metadata key, and this side still holds the identity that
-	 * connection proves. This is the after-await half of the same fence, not a second,
-	 * weaker one.
-	 */
-	#contentEndpointFence(endpoint: ContentEndpoint): PeerContentReason | null {
-		if (!endpoint.lease.connected()) return "connection-lost";
-		const refusal = this.#contentTargetFence(endpoint.lease, endpoint.target);
-		if (refusal !== null) return refusal;
-		if (!peerKeysEqual(endpoint.channel.peerKey, endpoint.lease.peerKey)) return "key-changed";
-		return null;
-	}
-
-	/** Clear and retire the current endpoint because an authority fence failed. */
-	#contentFenceFailed(epoch: number, refusal: PeerContentReason): void {
-		this.#setContentUnavailable(epoch, refusal, false);
-	}
-
-	/**
-	 * Everything that must hold on a borrowed connection before a content channel may
-	 * be opened or used for a target: a complete CURRENT roster whose exact owner run
-	 * contains the exact owner row, a remembered pin equal to the key the live metadata
-	 * channel actually proved, and this side's current identity matching that
-	 * connection. Every failure is a fixed reason with no fallback selection.
-	 */
-	#contentTargetFence(lease: DestinationLease, target: PeerContentTarget): PeerContentReason | null {
-		const roster = lease.observation();
-		if (roster.state !== "current" || roster.rows === null) return "roster-unavailable";
-		if (roster.hostRunId === null) return "roster-unavailable";
-		if (roster.hostRunId !== target.hostRunId) return "run-changed";
-		if (!roster.rows.some((row) => row.id === target.rowId)) return "row-unavailable";
-		return lease.keyRefusal() ?? lease.identityRefusal();
-	}
-
-	/**
-	 * Open ONE content endpoint for one intent. Every fact the attempt depends on is
-	 * checked before and re-checked after each await, so a superseded or falsified
-	 * attempt attaches nothing, a late channel is closed instead, and a live endpoint
-	 * keeps proving the same fences before it publishes anything.
-	 *
-	 * The bounded retirement of a superseded endpoint is joined by the reconciler
-	 * loop, never here, so this function is the only outstanding open at a time.
-	 */
-	async #openContentAttempt(epoch: number): Promise<void> {
-		const selection = this.#content;
-		if (!this.#contentIntentCurrent(epoch)) return;
-		let target = selection.desired;
-		if (target === null) return;
-		const lease = this.#destinations.borrow(target.hostId);
-		const refusal = lease === null ? "destination-unavailable" : this.#contentTargetFence(lease, target);
-		if (lease === null || refusal !== null) {
-			this.#setContentUnavailable(epoch, refusal ?? "destination-unavailable", true);
-			return;
-		}
-		// A genuinely reachable retained target is opening now. Do not publish a
-		// stale missing-row refusal while its first viewport is still awaited.
-		// This changes no authority, attempt ownership, or retry/rearm decision.
-		selection.state = "connecting";
-		selection.reason = null;
-		const abort = new AbortController();
-		this.#contentAbort = abort;
-		let channel: PeerByteChannel;
-		try {
-			// A routed connection opens its content stream at once, and that answer is used
-			// without giving up the turn.
-			const opening = lease.openContent(abort.signal);
-			channel = opening instanceof Promise ? await opening : opening;
-		} catch (error) {
-			if (this.#contentAbort === abort) this.#contentAbort = null;
-			if (!this.#contentIntentCurrent(epoch)) return;
-			this.#setContentUnavailable(epoch, contentOpenReason(error), false);
-			return;
-		}
-		if (this.#contentAbort === abort) this.#contentAbort = null;
-		const abandon = async (reason: PeerContentReason): Promise<void> => {
-			// A late channel for a superseded intent is closed, never attached, and the
-			// reconciler stays occupied until that bounded LOCAL close settles: an
-			// abandoned channel is still owned work, so the pump must never consume a
-			// replacement intent or subscribe elsewhere while it is outstanding. The close
-			// is tracked, and an unconfirmed close stays a real failure.
-			const closing = (async (): Promise<void> => {
-				try {
-					await channel.close();
-				} catch {
-					this.#contentCleanupUnconfirmed = true;
-				}
-			})();
-			if (this.#contentIntentCurrent(epoch)) this.#setContentUnavailable(epoch, reason, false);
-			await this.#track(closing);
-		};
-		const wrapChannel = this.#options.testHooks?.wrapClientChannel;
-		if (wrapChannel !== undefined) {
-			// Fixture-only: this content lane is one more already-authenticated outgoing
-			// channel of the same borrowed client, so a controlled test peer can be
-			// substituted for it. Production callers pass nothing and the verified
-			// channel is used exactly as received; a refused substitution attaches
-			// nothing and reports the same fixed open failure as a refused upgrade.
-			try {
-				channel = wrapChannel(channel);
-			} catch {
-				await abandon("open-failed");
-				return;
-			}
-		}
-		// Re-check every fence after the await, including the latest viewport intent, the
-		// exact connection this attempt borrowed, and the exact TLS identity the content
-		// channel actually proved.
-		target = selection.desired;
-		if (target === null) {
-			await abandon("destination-unavailable");
-			return;
-		}
-		// A lost or replaced connection is its own honest reason: the target fence can
-		// still succeed on what the destination shows now while the connection this
-		// attempt was authorized against is gone, and that attempt must never attach.
-		if (!lease.addressed() || !lease.connected()) {
-			await abandon("connection-lost");
-			return;
-		}
-		const refusalAfter = this.#contentTargetFence(lease, target);
-		if (refusalAfter !== null) {
-			await abandon(refusalAfter);
-			return;
-		}
-		if (!this.#contentIntentCurrent(epoch)) {
-			await abandon("connection-lost");
-			return;
-		}
-		if (channel.lane !== "content" || !peerKeysEqual(channel.peerKey, lease.peerKey)) {
-			await abandon("key-changed");
-			return;
-		}
-		let live: ContentEndpoint | null = null;
-		let viewer: SessionContentViewer;
-		const nativeIo = this.#nativeIo;
-		try {
-			viewer = attachSessionContentViewer({
-				channel,
-				hostRunId: target.hostRunId,
-				sessionId: target.rowId,
-				cols: target.cols,
-				rows: target.rows,
-				onSnapshot: (snapshot): void => {
-					if (live !== null) this.#onContentSnapshot(live, snapshot);
-				},
-				// The optional native IO capability is offered only for an explicit
-				// callback binding, and each callback re-proves THIS endpoint before it
-				// answers. `live` is assigned immediately after attach, so no input or
-				// copy can be admitted against a half-built endpoint.
-				...(nativeIo === null
-					? {}
-					: {
-						nativeIo: {
-							authorizeInput: (expected: NativeIoInputSource): boolean => (
-								live !== null && this.#authorizeNativeInput(live, expected)
-							),
-							onCopy: (copy: NativeIoCompletedCopy): void => {
-								if (live !== null) this.#routeNativeCopy(live, copy);
-							},
-						},
-					}),
-			});
-		} catch {
-			// Attaching refused before a handler was installed: only this channel is closed.
-			await abandon("owner-refused");
-			return;
-		}
-		// The endpoint carries the lease it was opened against, so every later
-		// publication can re-prove it instead of trusting this await's snapshot of the
-		// world.
-		live = Object.freeze({
-			epoch,
-			target,
-			channel,
-			viewer,
-			lease,
-		});
-		selection.endpoint = live;
-		const retired = (): void => {
-			if (live !== null) this.#onContentEndpointClosed(live);
-		};
-		void viewer.closed.then(retired, retired);
-		this.#publishContent();
-		try {
-			await viewer.ready;
-		} catch (error) {
-			if (!this.#contentIntentCurrent(epoch) || selection.endpoint !== live) return;
-			this.#setContentUnavailable(epoch, contentViewerReason(error), false);
-			return;
-		}
-		if (!this.#contentIntentCurrent(epoch) || selection.endpoint !== live) return;
-		// Readiness is an await too: the pin, this side's identity, the borrowed
-		// connection, and the roster fence are all re-proved before anything is
-		// announced as current.
-		const staleAuthority = this.#contentEndpointFence(live);
-		if (staleAuthority !== null) {
-			this.#contentFenceFailed(epoch, staleAuthority);
-			return;
-		}
-		// `ready` is this viewer's exact `subscribed` acknowledgement. It never means a
-		// frame was written, observed, or rendered: `current` requires a complete view.
-		if (selection.view !== undefined) selection.state = "current";
-		selection.reason = null;
-		this.#publishContent();
-	}
-
-	/**
-	 * Record that the deliberate target cannot currently be streamed.
-	 *
-	 * `reachable` says whether the refusal happened BEFORE this endpoint ever touched
-	 * the network (the target simply was not reachable yet, so a later roster
-	 * observation of the SAME target may complete the one selection), or after a real
-	 * channel/viewer attempt (which is never silently retried: the attempt stays
-	 * spent until the operator selects again or the destination reconnects).
-	 */
-	#setContentUnavailable(epoch: number, reason: PeerContentReason, reachable: boolean): void {
-		if (!this.#contentIntentCurrent(epoch)) return;
-		const selection = this.#content;
-		selection.spentEpoch = reachable ? null : epoch;
-		selection.view = undefined;
-		selection.state = "unavailable";
-		selection.reason = reason;
-		this.#retireContentEndpoint();
-		this.#publishContent();
-	}
-
-	/**
-	 * Publish, or refuse to publish, one viewport handed over by the live endpoint.
-	 *
-	 * A view becomes `current` only while the endpoint still proves every authority
-	 * fact it was opened against: an identity or pin that went missing, a lost or
-	 * replaced destination connection, or a roster that no longer holds the exact run
-	 * and row all stop publication immediately, with the endpoint retired and no stale
-	 * frame kept up as a substitute.
-	 */
-	#onContentSnapshot(endpoint: ContentEndpoint, snapshot: SessionContentSnapshot | undefined): void {
-		const selection = this.#content;
-		// Only the endpoint this coordinator still owns can publish a view.
-		if (selection.endpoint !== endpoint || selection.epoch !== endpoint.epoch) return;
-		if (
-			snapshot !== undefined
-			&& (snapshot.meta.hostRunId !== endpoint.target.hostRunId
-				|| snapshot.meta.sessionId !== endpoint.target.rowId)
-		) {
-			// The endpoint validates its own tuple; this is a second fence, not a filter:
-			// content that is not the selected run and row is never displayed.
-			selection.view = undefined;
-			selection.state = "unavailable";
-			selection.reason = "protocol-violation";
-			selection.spentEpoch = endpoint.epoch;
-			this.#retireContentEndpoint();
-			this.#publishContent();
-			return;
-		}
-		if (snapshot === undefined) {
-			// The endpoint cleared its published view while still selected: content is no
-			// longer current, and nothing older is kept up as a substitute.
-			selection.view = undefined;
-			selection.state = "unavailable";
-			selection.reason = "content-lost";
-			selection.spentEpoch = endpoint.epoch;
-			this.#retireContentEndpoint();
-			this.#publishContent();
-			return;
-		}
-		const staleAuthority = this.#contentEndpointFence(endpoint);
-		if (staleAuthority !== null) {
-			// The stream can no longer prove the authority it was opened under, so this
-			// viewport is not published even though it is well-formed: the view clears
-			// synchronously and the endpoint retires with the fixed refusal reason.
-			selection.view = undefined;
-			selection.state = "unavailable";
-			selection.reason = staleAuthority;
-			selection.spentEpoch = endpoint.epoch;
-			this.#retireContentEndpoint();
-			this.#publishContent();
-			return;
-		}
-		// A publication that changes the written source or the observed modes starts a
-		// new input lifetime, EVEN when the change is restored (A -> B -> A) before the
-		// next protected write. Caller code can do exactly that from inside its own
-		// proof, so the generation — never a snapshot object, text, or present equality —
-		// is what proves the request was admitted against the current lifetime.
-		const previousMeta = selection.view?.snapshot.meta;
-		if (this.#nativeIo !== null && previousMeta !== undefined
-			&& nativeInputTargetChanged(previousMeta, snapshot.meta)) {
-			this.#nativeInputGeneration += 1;
-		}
-		selection.view = Object.freeze({
-			hostId: endpoint.target.hostId,
-			selectionGeneration: endpoint.target.selectionGeneration,
-			snapshot,
-		});
-		selection.state = "current";
-		selection.reason = null;
-		this.#publishContent();
-	}
-
-	/**
-	 * The endpoint reported its own retirement. Its `closed` settles only after the
-	 * local channel close settled, so this is confirmation of LOCAL cleanup and never a
-	 * claim about the remote owner.
-	 */
-	#onContentEndpointClosed(endpoint: ContentEndpoint): void {
-		const selection = this.#content;
-		if (selection.endpoint !== endpoint) return;
-		selection.endpoint = null;
-		if (this.#closed || this.#tearingDown || selection.epoch !== endpoint.epoch) return;
-		selection.view = undefined;
-		selection.state = "unavailable";
-		selection.reason = "connection-lost";
-		// The attempt for this intent is spent: a content channel that died is never
-		// silently reopened. Only a new selection, or the destination's existing
-		// automatic reconnect producing a new run observation, restores the stream.
-		selection.spentEpoch = endpoint.epoch;
-		this.#publishContent();
-	}
-
-	/**
-	 * Retire the current content endpoint as bounded, tracked, owned work. A
-	 * content-only retirement never disposes the borrowed destination client, never
-	 * touches the metadata channel, and never waits for a remote acknowledgement. An
-	 * unconfirmed settlement is sticky: shutdown rejects instead of claiming a settled
-	 * close, and a closed transport is never taken as proof the endpoint released its
-	 * own resources.
-	 */
-	#retireContentEndpoint(): void {
-		const selection = this.#content;
-		const endpoint = selection.endpoint;
-		const abort = this.#contentAbort;
-		selection.endpoint = null;
-		this.#contentAbort = null;
-		if (abort !== null) {
-			try {
-				abort.abort();
-			} catch {
-				// The attempt already settled.
-			}
-		}
-		if (endpoint === null) return;
-		const previous = selection.retirement;
-		const retirement = (async (): Promise<void> => {
-			const results = await Promise.allSettled([
-				...(previous === null ? [] : [previous]),
-				endpoint.viewer.stop(),
-			]);
-			if (results.some((result) => result.status === "rejected")) {
-				this.#contentCleanupUnconfirmed = true;
-			}
-		})();
-		selection.retirement = retirement;
-		void this.#track(retirement);
-		const release = (): void => {
-			if (selection.retirement === retirement) selection.retirement = null;
-		};
-		void retirement.then(release, release);
-	}
-
-	/* ------------------------------------------------------------------ *
-	 * Native input / text copy (optional, bound to the ONE current endpoint)
-	 * ------------------------------------------------------------------ */
-
-	/**
-	 * True only while this exact endpoint still owns the single current selection
-	 * and every authority fact it was opened against still holds. This is the same
-	 * fence the publishing path uses, never a second or weaker one, and it reads no
-	 * metadata, token, or snapshot object identity.
-	 */
-	#nativeIoEndpointCurrent(endpoint: ContentEndpoint): boolean {
-		const selection = this.#content;
-		if (selection.endpoint !== endpoint) return false;
-		if (selection.epoch !== endpoint.epoch) return false;
-		if (!this.#contentIntentCurrent(endpoint.epoch)) return false;
-		return this.#contentEndpointFence(endpoint) === null;
-	}
-
-	/**
-	 * The endpoint's own complete, currently published native IO facts, described
-	 * immutably: this selection's saved destination handle and generation, this
-	 * endpoint's own subscription id, and the exact source and input modes the
-	 * publisher wrote for the currently published view. Nothing is derived from a
-	 * newer target and nothing here is authority.
-	 */
-	#nativeInputFacts(endpoint: ContentEndpoint): NativeInputFacts | null {
-		const viewer = endpoint.viewer;
-		// A legacy endpoint with no native IO primitives simply offers none: its
-		// display behavior is untouched and no input or copy is ever described.
-		if (typeof viewer.readNativeInputSource !== "function") return null;
-		// The coordinator's own currently published view, carried unmodified: it is
-		// the exact endpoint's complete viewport, and it is cleared the moment it stops
-		// being current.
-		const view = this.#content.view;
-		if (view === undefined) return null;
-		if (view.hostId !== endpoint.target.hostId) return null;
-		if (view.selectionGeneration !== endpoint.target.selectionGeneration) return null;
-		const meta = view.snapshot.meta;
-		if (meta.subscriptionId !== viewer.subscriptionId) return null;
-		if (meta.hostRunId !== endpoint.target.hostRunId || meta.sessionId !== endpoint.target.rowId) return null;
-		const published = meta.inputSource;
-		if (published === undefined || published === null) return null;
-		// The endpoint's own negotiated, descriptive source must be the SAME semantic
-		// source as the published view's; no text, object, or sequence identity is
-		// involved, so ordinary output never blocks typing.
-		const source = viewer.readNativeInputSource();
-		if (source === undefined) return null;
-		if (!nativeIoSourceEquals(source, published)) return null;
-		return Object.freeze({
-			target: Object.freeze({
-				hostId: endpoint.target.hostId,
-				selectionGeneration: endpoint.target.selectionGeneration,
-				subscriptionId: viewer.subscriptionId,
-				source: published,
-				inputModes: meta.inputModes,
-			}),
-		});
-	}
-
-	/**
-	 * The composed per-write input gate handed to the existing viewer endpoint. It
-	 * runs for EVERY protected input write that endpoint makes, so it combines this
-	 * coordinator's current selection/peer/pin/run/row/destination fences with the
-	 * caller's dynamic written-source proof, and re-proves the fences AFTER that
-	 * proof returns because it is arbitrary caller code that may reenter.
-	 */
-	#authorizeNativeInput(endpoint: ContentEndpoint, expected: NativeIoInputSource): boolean {
-		const nativeIo = this.#nativeIo;
-		if (nativeIo === null) return false;
-		// THIS viewer's current remote input/copy preference, re-proved for every
-		// protected write rather than read once at startup.
-		if (!this.#viewerInputEnabledNow()) return false;
-		if (!this.#nativeIoEndpointCurrent(endpoint)) return false;
-		const before = this.#nativeInputFacts(endpoint);
-		if (before === null) return false;
-		// The endpoint hands over its own current published source; it must be the
-		// exact source of this whole target, never a newer or older one.
-		if (!nativeIoSourceEquals(expected, before.target.source)) return false;
-		// Captured before caller code runs: a proof that publishes another source and
-		// restores it (A -> B -> A), or turns the preference Off and On again, must
-		// not leave this write looking admitted.
-		const generation = this.#nativeInputGeneration;
-		let allowed: boolean;
-		try {
-			allowed = nativeIo.authorizeInput(before.target) === true;
-		} catch {
-			return false;
-		}
-		if (!allowed) return false;
-		// The proof may have resized, switched selection or focus, revoked a pin,
-		// replaced the destination, changed the preference, or published a different
-		// source and still returned `true`. Its answer is never trusted: re-prove
-		// everything, including the semantic source and the observed modes, without
-		// comparing snapshot objects or sequences (ordinary output must not block
-		// typing).
-		if (!this.#viewerInputEnabledNow()) return false;
-		if (!this.#nativeIoEndpointCurrent(endpoint)) return false;
-		if (generation !== this.#nativeInputGeneration) return false;
-		const after = this.#nativeInputFacts(endpoint);
-		if (after === null) return false;
-		if (!nativeIoSourceEquals(expected, after.target.source)) return false;
-		return nativeInputModesEqual(before.target.inputModes, after.target.inputModes);
-	}
-
-	/**
-	 * Descriptive facts for the caller, never permission and never a proof: this is
-	 * PURE description of the one current endpoint, so the caller's own dynamic
-	 * proof may call it again from inside that proof without recursing.
-	 */
-	#readNativeInputTarget(): PeerNativeInputTarget | undefined {
-		if (this.#nativeIo === null) return undefined;
-		// While this viewer's remote input/copy is Off there is no target to describe.
-		if (!this.#viewerInputEnabledNow()) return undefined;
-		const endpoint = this.#content.endpoint;
-		if (endpoint === null) return undefined;
-		if (!this.#nativeIoEndpointCurrent(endpoint)) return undefined;
-		const facts = this.#nativeInputFacts(endpoint);
-		return facts === null ? undefined : facts.target;
-	}
-
-	/**
-	 * Submit one caller-normalized input to the SAME viewer endpoint that published
-	 * the target. The caller's own expected source and modes are what the wire
-	 * carries: this method never substitutes the owner's current facts for them and
-	 * never retargets one stream's input onto another. Everything that can be proven
-	 * before a write is proven before the delegate is invoked; once it is invoked, an
-	 * unknown outcome stays `unknown` instead of a false `not-sent`.
-	 */
-	async #sendNativeInput(request: PeerNativeInputRequest): Promise<NativeInputSendResult> {
-		const nativeIo = this.#nativeIo;
-		if (nativeIo === null) return nativeInputNotSent("not-negotiated");
-		const expected = ((): PeerNativeInputRequest | null => {
-			try {
-				return readNativeInputRequest(request);
-			} catch {
-				// A hostile getter, revoked proxy, or otherwise throwing argument is a
-				// refusal, never a rejected call from this seam.
-				return null;
-			}
-		})();
-		if (expected === null) return nativeInputNotSent("invalid-input");
-		// This viewer's own remote input/copy preference: Off refuses before anything
-		// is handed to the endpoint, without touching the connection or the owner.
-		if (!this.#viewerInputEnabledNow()) return nativeInputNotSent("unauthorized");
-		const endpoint = this.#content.endpoint;
-		// Feature-detect the endpoint's own optional primitives: an older endpoint
-		// keeps its exact display behavior and simply cannot accept input.
-		if (endpoint === null
-			|| typeof endpoint.viewer.sendInput !== "function"
-			|| typeof endpoint.viewer.readNativeInputSource !== "function") {
-			return nativeInputNotSent("not-negotiated");
-		}
-		if (!this.#nativeIoEndpointCurrent(endpoint)) return nativeInputNotSent("not-ready");
-		const before = this.#nativeInputFacts(endpoint);
-		if (before === null) return nativeInputNotSent("not-ready");
-		// The caller's expectation must BE this endpoint's current target, field by
-		// field. A different host handle, generation, subscription, source, or mode set
-		// is a stale or foreign request, never something to reinterpret.
-		if (expected.hostId !== before.target.hostId
-			|| expected.selectionGeneration !== before.target.selectionGeneration
-			|| expected.subscriptionId !== before.target.subscriptionId
-			|| !nativeIoSourceEquals(expected.source, before.target.source)) {
-			return nativeInputNotSent("stale-source");
-		}
-		if (!nativeInputModesEqual(expected.inputModes, before.target.inputModes)) {
-			return nativeInputNotSent("stale-modes");
-		}
-		// Captured BEFORE the caller's proof runs: that callback is arbitrary code and
-		// may publish another source and restore it again before returning.
-		const generation = this.#nativeInputGeneration;
-		let allowed: boolean;
-		try {
-			allowed = nativeIo.authorizeInput(before.target) === true;
-		} catch {
-			return nativeInputNotSent("unauthorized");
-		}
-		if (!allowed) return nativeInputNotSent("unauthorized");
-		// Reentry may have turned this viewer's preference Off, or replaced the
-		// selection, the source, or the modes while the caller's proof ran: nothing is
-		// handed to the endpoint for facts that moved.
-		if (!this.#viewerInputEnabledNow()) return nativeInputNotSent("unauthorized");
-		if (!this.#nativeIoEndpointCurrent(endpoint)) return nativeInputNotSent("stale-source");
-		// A source lifetime or preference that changed at all — including A -> B -> A
-		// or Off -> On, which present equality cannot see — invalidates this admission
-		// before anything is written.
-		if (generation !== this.#nativeInputGeneration) return nativeInputNotSent("stale-source");
-		const after = this.#nativeInputFacts(endpoint);
-		if (after === null) return nativeInputNotSent("not-ready");
-		if (!nativeIoSourceEquals(expected.source, after.target.source)) {
-			return nativeInputNotSent("stale-source");
-		}
-		if (!nativeInputModesEqual(expected.inputModes, after.target.inputModes)) {
-			return nativeInputNotSent("stale-modes");
-		}
-		try {
-			// The endpoint re-proves its own state, this exact source/modes pair, and this
-			// composed gate immediately before every protected write; the caller's own
-			// expected source and modes are what it is asked to write.
-			return await endpoint.viewer.sendInput({
-				source: expected.source,
-				inputModes: expected.inputModes,
-				kind: expected.kind,
-				text: expected.text,
-			});
-		} catch {
-			// The delegate was invoked, so bytes may already exist: never report a false
-			// "nothing happened", and never retry, replay, reconnect, or re-grant.
-			return { status: "unknown" };
-		}
-	}
-
-	/**
-	 * Forward one atomically assembled copy to the caller's callback ONLY while it is
-	 * still this coordinator's current endpoint, selection, subscription, and exact
-	 * published source. There is no dispatch-order heuristic, broadcast, OSC 52
-	 * emission, local clipboard write, or owner-local fallback: a copy that cannot
-	 * prove all of that is dropped, and a throwing callback is contained.
-	 */
-	#routeNativeCopy(endpoint: ContentEndpoint, copy: NativeIoCompletedCopy): void {
-		const nativeIo = this.#nativeIo;
-		if (nativeIo === null) return;
-		// While this viewer's remote input/copy is Off a completed copy is dropped
-		// here: no clipboard write is requested. Nothing is cancelled on the owner.
-		if (!this.#viewerInputEnabledNow()) return;
-		if (!this.#nativeIoEndpointCurrent(endpoint)) return;
-		if (copy.subscriptionId !== endpoint.viewer.subscriptionId) return;
-		const facts = this.#nativeInputFacts(endpoint);
-		if (facts === null) return;
-		// Exact semantic equality of the WHOLE source, checked once more on the
-		// completed data: a source change while the pages arrived never hands an
-		// older copy to a newer view, and an A -> B -> A return never revives it.
-		if (!nativeIoSourceEquals(copy.source, facts.target.source)) return;
-		const receipt: PeerNativeCopyReceipt = Object.freeze({
-			subscriptionId: copy.subscriptionId,
-			copyId: copy.copyId,
-			sequence: copy.sequence,
-			source: copy.source,
-			dispatchId: copy.dispatchId,
-			event: copy.event,
-			hostId: endpoint.target.hostId,
-			selectionGeneration: endpoint.target.selectionGeneration,
-		});
-		try {
-			nativeIo.onCopy(receipt);
-		} catch {
-			// The caller's own clipboard/focus proof and any OS write stay its business;
-			// nothing is retried, replayed, or fallen back to here.
-		}
-	}
-
-	/**
-	 * A destination that lost its connection cannot carry content either. The
-	 * authorized view is cleared and its endpoint retired immediately; the deliberate
-	 * selection itself is kept as an honest `unavailable` so an existing automatic
-	 * recovery may restore exactly that target. Removal preserves the old target too;
-	 * a re-added destination has a different local id and cannot inherit it.
-	 */
-	#contentLostHost(hostId: string, reason: PeerContentReason, removed = false): void {
-		const selection = this.#content;
-		if (selection.desired === null || selection.desired.hostId !== hostId) return;
-		// A genuine connection loss is a reachability transition, so it re-arms the
-		// deliberate selection even when content was ALREADY unavailable because an
-		// earlier attempt failed. Without the epoch bump here, a later current roster
-		// for the same run and row would be rejected as "already attempted" and the
-		// existing automatic reconnect could never restore the selected target.
-		const rearm = selection.endpoint !== null
-			|| selection.state !== "unavailable"
-			|| selection.reason !== reason
-			|| selection.spentEpoch !== null
-			|| removed;
-		selection.epoch += 1;
-		selection.spentEpoch = null;
-		selection.view = undefined;
-		selection.state = "unavailable";
-		selection.reason = reason;
-		this.#retireContentEndpoint();
-		if (rearm) this.#publishContent();
-	}
-
-	/** Close owns the selection too: it is cleared before the first await. */
-	#clearContentForShutdown(): void {
-		const selection = this.#content;
-		selection.epoch += 1;
-		selection.spentEpoch = null;
-		selection.desired = null;
-		selection.view = undefined;
-		selection.state = "none";
-		selection.reason = null;
-		this.#contentDirty = false;
-		this.#retireContentEndpoint();
-		this.#publishContent();
-	}
-
-	/**
-	 * Re-check the one deliberate selection against a fresh roster. Restoring content
-	 * requires the SAME target on a connection that already exists; losing the exact
-	 * run or row stops claiming content. Never a new connection, never a different row,
-	 * and never a rewritten target.
-	 *
-	 * A reachable target hands the work to the single reconciler, which decides
-	 * whether the newest intent still needs an attempt. A target that stopped being
-	 * reachable is re-armed (epoch bumped, spent attempt cleared) even when content is
-	 * already unavailable, so row-loss recovery does not depend on whether the content
-	 * channel or the metadata roster noticed first, while an unchanged repeat
-	 * projection never restarts a spent network attempt.
-	 */
-	#reconcileContentWithRoster(hostId: string): void {
-		if (this.#closed || this.#tearingDown) return;
-		const selection = this.#content;
-		const desired = selection.desired;
-		if (desired === null || desired.hostId !== hostId) return;
-		const lease = this.#destinations.borrow(hostId);
-		const refusal = lease === null
-			? "destination-unavailable" as const
-			: this.#contentTargetFence(lease, desired);
-		if (refusal === null) {
-			this.#requestContentPump();
-			return;
-		}
-		const streaming = selection.endpoint !== null || selection.state === "current";
-		if (!streaming && selection.reason === refusal && selection.spentEpoch === null) return;
-		selection.epoch += 1;
-		selection.spentEpoch = null;
-		selection.view = undefined;
-		selection.state = "unavailable";
-		selection.reason = refusal;
-		this.#retireContentEndpoint();
-		this.#publishContent();
-	}
-
 	#logAcceptedConnection(channel: PeerByteChannel): void {
 		const ids = { peerId: channel.peerKey.keyId, ownerId: this.#currentIdentity()?.key.keyId };
 		const openedAt = performance.now();
@@ -4965,7 +3667,7 @@ class OwnedPeerCoordinator implements
 		this.#destinations.retire(hostId);
 		// The unavailable selection is preserved under its old destination id. Re-adding
 		// this endpoint creates a different id and must never retarget that selection.
-		if (!this.#destinations.hasRoute(hostId)) this.#contentLostHost(hostId, "connection-lost", true);
+		if (!this.#destinations.hasRoute(hostId)) this.#contentStream.connectionLost(hostId, true);
 		// Forgetting this side's remembered server key is local only. It never
 		// revokes the other host's receiving grant and never stops its sessions.
 		const store = this.#trustStore;
@@ -5016,7 +3718,7 @@ class OwnedPeerCoordinator implements
 	#applyPreferences(next: PeerPreferences | null): void {
 		this.#preferences = next;
 		this.#configureRoutes();
-		this.#noteViewerInputPolicy();
+		this.#contentStream.noteInputPolicy();
 		this.#noteRemoteHistoryPolicy();
 		this.#noteRemoteReviewSettingsPolicy();
 	}
@@ -5078,30 +3780,6 @@ class OwnedPeerCoordinator implements
 		return preferences !== null && preferences.viewerNativeInputEnabled === true;
 	}
 
-	/**
-	 * Record an actual effective change of the viewer preference. Each change —
-	 * On -> Off and Off -> On alike — advances its own generation AND the native
-	 * input generation, so an admission captured before it can never complete and
-	 * a later return to the same value never revives it.
-	 */
-	#noteViewerInputPolicy(): void {
-		const enabled = this.#viewerInputEnabledNow();
-		if (enabled === this.#viewerInputEffective) return;
-		this.#viewerInputEffective = enabled;
-		this.#viewerInputGeneration += 1;
-		this.#nativeInputGeneration += 1;
-	}
-
-	#readViewerNativeInputPolicy(): PeerViewerNativeInputPolicy {
-		// Re-derived on every read: a lifecycle latch that has not been recorded yet
-		// still reads Off, and never as a stale On.
-		this.#noteViewerInputPolicy();
-		return Object.freeze({
-			enabled: this.#viewerInputEffective && this.#nativeIo !== null,
-			generation: this.#viewerInputGeneration,
-		});
-	}
-
 	#savePreferences(
 		next: PeerPreferences,
 		options: { applyOnFailure?: boolean; policyField?: "remoteReviewSettingsEnabled" | "bidirectionalSyncEnabled" | "relayHostsEnabled" | "allowHostRelay" | "interSessionCommunicationEnabled" } = {},
@@ -5145,7 +3823,7 @@ class OwnedPeerCoordinator implements
 				this.#applyPreferences(value);
 			}
 			// Change-only: a usable handle with an unchanged policy notifies nothing.
-			this.#noteViewerInputPolicy();
+			this.#contentStream.noteInputPolicy();
 			this.#noteRemoteHistoryPolicy();
 			this.#noteRemoteReviewSettingsPolicy();
 			this.#transientNotice = NOTICE.preferencesUnsaved;
@@ -5250,8 +3928,7 @@ class OwnedPeerCoordinator implements
 		if (!this.#receiving.read().quiescent) return false;
 		// A connection or inbound binding that is still closing owns state too.
 		if (this.#pendingNetworkRetirements.size > 0) return false;
-		if (this.#contentCleanupUnconfirmed) return false;
-		if (this.#content.endpoint !== null || this.#content.retirement !== null || this.#contentAbort !== null) return false;
+		if (this.#contentHostUnconfirmed || !this.#contentStream.read().quiescent) return false;
 		return this.#destinations.read().quiescent;
 	}
 
@@ -5372,7 +4049,7 @@ class OwnedPeerCoordinator implements
 			this.#storageAssessmentFailed = false;
 			this.#transientNotice = null;
 			// Network is unavailable from here on: both live policies fail closed.
-			this.#noteViewerInputPolicy();
+			this.#contentStream.noteInputPolicy();
 			this.#noteRemoteHistoryPolicy();
 			this.#noteRemoteReviewSettingsPolicy();
 		} else {

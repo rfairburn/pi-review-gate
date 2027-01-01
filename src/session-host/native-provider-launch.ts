@@ -5,6 +5,7 @@ import type {
 	NativeOwnedCodexBackendObservationSource,
 	OwnedCodexBackendFactory,
 } from "./instances";
+import type { InstanceProcessSettlement } from "./instance-process";
 import {
 	NATIVE_CODEX_OWNED_PROFILE_UNSUPPORTED_CODE,
 	NativeClaudeDaemonRestoreError,
@@ -20,7 +21,6 @@ import type {
 } from "./native-codex-backend";
 import type { RelayedOwnedCodexBackendLaunchRequest } from "./native-codex-owned-composite";
 import type { NativeCodexRootToolEvidenceSink } from "./native-codex-root-item-evidence";
-import type { NativeCodexTuiRootCallbackFactsReader } from "./native-codex-tui-root-facts";
 import { isNativeConversationId } from "./native-conversation";
 import type { NativeHookArtifactLease, NativeHookLaunchOutcome } from "./native-hook-launch-prep";
 import { prepareNativeInitialPrompt, type NativeInitialPromptLease } from "./native-initial-prompt";
@@ -39,10 +39,10 @@ import type { OwnedConptyReaderSettlement } from "./windows-conpty-reader";
  * hands over, and the owned Codex backend's startup handoff. It decides when each of
  * them is adopted, and when it is safe to release.
  *
- * `InstanceManager` keeps everything else: row admission, the PTY and its exit, every
- * stop ladder, and the observation lifetime of a run. This module never signals a
- * process; it can only ask a backend's own lease to stop. It stores its facts on the
- * manager's row and run records, so there is one source of truth for both.
+ * `InstanceProcess` owns the PTY, its exit, and its stop ladder. `InstanceManager` keeps
+ * everything else: row admission and the observation lifetime of a run. This module never
+ * signals a process; it can only ask a backend's own lease to stop. It stores its facts on
+ * the manager's row and run records, so there is one source of truth for both.
  */
 
 /** The launch-artifact facts of one observed run; the manager owns the run itself. */
@@ -67,12 +67,12 @@ export interface NativeProviderLaunchRun {
 	artifactsReleased: boolean;
 }
 
-/** The launch facts of one row; the manager owns the row, its PTY, and its admission. */
+/** The launch facts of one row; the manager owns the row and its admission. */
 export interface NativeProviderLaunchRow {
 	readonly id: string;
 	readonly workspace: string;
-	readonly pty?: unknown;
-	readonly ptyExited: boolean;
+	/** Settlement only: this owner never reaches, signals, or waits for the PTY. */
+	readonly process: InstanceProcessSettlement;
 	readonly nativeResumeConversationId?: string;
 	readonly claudeAttachRouting?: unknown;
 	readonly nativeRestoreWait?: { readonly controller: AbortController };
@@ -167,9 +167,6 @@ export interface OwnedNativeCodexBackendResource {
 	 * value and handed to this run's observer as-is. Never published anywhere else.
 	 */
 	observationSource?: NativeOwnedCodexBackendObservationSource;
-	/** Owner-private; never forwarded to the status observer. */
-	reviewTurnSignal?: (threadId: string, turnId: string) => AbortSignal | undefined;
-	reviewCallbackFacts?: NativeCodexTuiRootCallbackFactsReader["callbackFacts"];
 	/** True only after THIS lease's readiness fulfilled. */
 	ready: boolean;
 	/** True only after THIS lease's own positive settlement. */
@@ -708,7 +705,7 @@ export class NativeProviderLaunchOwner<Row extends NativeProviderLaunchRow, Run 
 			// The source is still armed and its child may still be reading.
 			return;
 		}
-		if (record.pty !== undefined && !record.ptyExited) {
+		if (record.process.phase() === "live") {
 			// A live or unsettled child may still need the files it was told to read.
 			return;
 		}
@@ -718,7 +715,7 @@ export class NativeProviderLaunchOwner<Row extends NativeProviderLaunchRow, Run 
 			// unsettled record preserves the files until that backend's own settlement.
 			return;
 		}
-		if (record.claudeAttachRouting !== undefined && record.pty !== undefined
+		if (record.claudeAttachRouting !== undefined && record.process.phase() === "exited"
 			&& (run.mcpLane?.claudeContinuity?.monitoringDaemon === true || (run.mcpLane?.claudeContinuity?.forks.size ?? 0) > 0)) {
 			// The background job can outlive this client and still read the launch files.
 			return;
@@ -774,7 +771,7 @@ export class NativeProviderLaunchOwner<Row extends NativeProviderLaunchRow, Run 
 	#releaseInitialPrompt(record: Row): void {
 		const owned = record.nativeInitialPrompt;
 		if (owned === undefined || owned.released) return;
-		if (!owned.abandoned && (record.pty === undefined || !record.ptyExited)) return;
+		if (!owned.abandoned && record.process.phase() !== "exited") return;
 		if (ownsUnsettledCodexBackend(record)) return;
 		owned.released = true;
 		const settlement = owned.readerSettlement;

@@ -7,7 +7,8 @@ import type { NativeCliBackend } from "./session-backend";
 /**
  * The private checkpoint directory of one native review lane (#736): its creation, its
  * ownership record, and its identity-checked removal. `InstanceManager` decides whether
- * a launch prepares one, who has consumed it, and when it is removed.
+ * a launch prepares one and removes one that no lane consumed;
+ * ./native-review-evidence-owner removes a consumed one once its lane is disposed.
  */
 
 /** The two row facts a checkpoint is created from, read when the creation reads them. */

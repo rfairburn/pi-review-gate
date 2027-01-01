@@ -50,8 +50,8 @@ export interface ViewerInputOwnerRow {
 	readonly lastNativeSession?: SessionHostNativeSession;
 	readonly registration?: ViewerInputOwnerRegistration;
 	readonly registrationReleased: boolean;
-	readonly pty?: unknown;
-	readonly ptyExited: boolean;
+	/** True while the row's child was spawned and has not been observed to exit. */
+	readonly processLive: boolean;
 	readonly lifecycle: "starting" | "alive" | "exited" | "error";
 	readonly stopAdmissionClosed: boolean;
 	readonly startupInputOpen: boolean;
@@ -531,7 +531,7 @@ export class ViewerInputOwner {
 		if (registration === undefined || record.registrationReleased) {
 			return { ok: false, reason: "row-unavailable" };
 		}
-		if (record.pty === undefined || record.ptyExited || record.lifecycle !== "alive" || record.stopAdmissionClosed) {
+		if (!record.processLive || record.lifecycle !== "alive" || record.stopAdmissionClosed) {
 			return { ok: false, reason: "row-unavailable" };
 		}
 		if (record.nativeSession === null) {
@@ -561,7 +561,7 @@ export class ViewerInputOwner {
 		if (context.isDisposed() || context.isStopping()) {
 			return { ok: false, reason: "disposed" };
 		}
-		if (record.pty === undefined || record.ptyExited || record.lifecycle !== "alive"
+		if (!record.processLive || record.lifecycle !== "alive"
 			|| record.stopAdmissionClosed || record.surface === undefined) {
 			return { ok: false, reason: "row-unavailable" };
 		}

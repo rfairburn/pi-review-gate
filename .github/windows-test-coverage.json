@@ -4327,6 +4327,13 @@
       "via": "tests/helpers/shared-windows-acl-helper.ts",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
+    "tests/ownership-main.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Session host roster reconciliation and persistence.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/arch-presentation.test.ts": {
       "triage": "a",
       "reason": "Session host pointer routing and display authorization run in full on Windows.",

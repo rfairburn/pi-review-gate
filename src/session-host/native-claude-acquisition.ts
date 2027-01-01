@@ -122,16 +122,16 @@
  *    THIS controller's generation and read attempt, so a re-read is idempotent
  *    and a stale callback is fenceable. It is never presented as, and cannot
  *    become, proof of a native conversation identity.
- * 6. Counts are what this process is known to be running. One set holds every task and
- *    shell, whoever launched it, in the per-run {@link NativeClaudeBackgroundLedger}
- *    and, for agents, {@link NativeClaudeAgentLifetime}. Three things move it:
+ * 6. Counts are what this process is known to be running. One set holds every task,
+ *    shell, and agent, whoever launched it: the per-run {@link NativeClaudeBackgroundCensus}.
+ *    This controller only decides which evidence is this run's. Three things move it:
  *    - a start: a launch result, an agent's own start, a persisted agent launch, or
  *      output from a Monitor;
  *    - an end: a persisted completion, failure, or stop, Claude's own notice that a
  *      Monitor ended, or a successful `TaskStop`;
  *    - a complete list: the `background_tasks` array on `Stop` and `SubagentStop`. It
  *      covers the whole session, so it corrects everything recorded before it, and is
- *      the one repair for anything missed. See {@link #applyList}.
+ *      the one repair for anything missed.
  *    Each start or end means the same whatever this run holds, so one that is late,
  *    repeated, or about work never seen changes no exact count.
  *
@@ -334,24 +334,14 @@ import { dirname, isAbsolute } from "node:path";
 
 import { isRecord } from "../record-guard";
 import { isNativeConversationId } from "./native-conversation";
+import type { NativeClaudeAgentEnd, NativeClaudeAgentLifetimeMark } from "./native-claude-agent-lifetime";
+import { isValidNativeClaudeBackgroundMemberId } from "./native-claude-background";
 import {
-  NativeClaudeAgentLifetime,
-  type NativeClaudeAgentEnd,
-  type NativeClaudeAgentLifetimeMark,
-  type NativeClaudeAgentLifetimeOutcome,
-} from "./native-claude-agent-lifetime";
-import {
-  NativeClaudeBackgroundLedger,
-  NATIVE_CLAUDE_BACKGROUND_KINDS,
-  isValidNativeClaudeBackgroundMemberId,
-  isNativeClaudeBackgroundKind,
-  readNativeClaudeBackgroundLaunch,
-  readNativeClaudeBackgroundMembers,
-  type NativeClaudeBackgroundCoverage,
-  type NativeClaudeBackgroundKind,
-  type NativeClaudeBackgroundMember,
-  type NativeClaudeBackgroundOutcome,
-} from "./native-claude-background";
+  NativeClaudeBackgroundCensus,
+  statesBackgroundCensus,
+  type NativeClaudeBackgroundChange,
+  type NativeClaudePositionedBackgroundChange,
+} from "./native-claude-background-census";
 import type { NativeReviewBackgroundReading, NativeReviewBackgroundRequest } from "./instances";
 import {
   classifyNativeClaudeStopSummary,
@@ -369,7 +359,7 @@ import {
 } from "./native-jsonl-tail";
 import { NativeClaudeTitleLedger, type NativeClaudeTitleFacts } from "./native-claude-title-ledger";
 import { nativePeerModel } from "./native-peer-model";
-import { nativeHookMonotonicMs, type ClaudeStatusLineObservation, type NativeHookBackgroundCounts,
+import { nativeHookMonotonicMs, type ClaudeStatusLineObservation,
   type NativeHookCallbackFailureReason, type NativeHookEvent, type NativeHookFailure } from "./native-hook-protocol";
 import { isValidNativeDisplayName } from "./protocol";
 import { type NativeCliBackend } from "./session-backend";
@@ -617,7 +607,7 @@ interface WindowScan {
   readonly compaction: AutoCompactionMatch["stage"] | null;
   readonly contradictsCompaction: boolean;
   /** Every background start and end this window records, in file order. */
-  readonly changes: readonly PositionedMembershipChange[];
+  readonly changes: readonly NativeClaudePositionedBackgroundChange[];
   /**
    * True when the window carried a positively observed ROOT FOREGROUND row: a
    * persisted human PROMPT row or a root `assistant` model row. This is the only
@@ -801,30 +791,6 @@ const MAX_TASK_NOTIFICATION_BYTES = 256 * 1024;
 /** Bounded tag value: an id or a status token, never a body. */
 const MAX_TASK_NOTIFICATION_VALUE_BYTES = 64;
 
-/** Bound on the agents whose latest hook is remembered. Forgetting one only makes its lists correct less. */
-const MAX_LIST_LANES = 1024;
-
-/**
- * Bound on the child tool-request identities remembered for replay suppression.
- * This is a memory bound on request ids, not on work: forgetting one costs that
- * request's deduplication and nothing else, and it never caps what may be alive.
- */
-const MAX_SEEN_CHILD_REQUEST_KEYS = 4096;
-
-/** Key of one child-scoped tool edge in the bounded seen-request memory. */
-function childRequestKey(agentId: string, hookEventName: string, toolUseId: string | null, launchId = ""): string {
-  return `${agentId}\u0000${hookEventName}\u0000${toolUseId ?? ""}\u0000${launchId}`;
-}
-
-/**
- * Private per-run ledger scope tokens. One controller observes exactly one owned
- * run, so a process-unique token is exactly that run's scope: it is never
- * published, never a provider field, and never derived from a native session id,
- * which lets the host's launch-time baseline stand before the provider ever
- * names a conversation.
- */
-let ledgerScopeSequence = 0;
-
 /** Bounded terminal candidates per window: more than this is a source we cannot rank. */
 const MAX_TERMINAL_CANDIDATES = 8;
 
@@ -991,34 +957,8 @@ export class NativeClaudeAcquisitionController {
   readonly #titles = new NativeClaudeTitleLedger();
 
   readonly #reducer = new NativeClaudeStatusReducer();
-  /** This run's live background membership census. Never published as ownership. */
-  readonly #ledger = new NativeClaudeBackgroundLedger();
-  /** This run's private ledger scope token; never crosses an observation. */
-  readonly #ledgerScope: string;
-  /**
-   * This run's LIVE agent census: which agent identities are alive, including the
-   * ones no in-flight snapshot lists any more. It is unioned DISTINCT with the
-   * ledger's generic non-shell task members at publication, so one agent is one
-   * task whether or not the provider currently lists it, and a shell the agent
-   * launched stays a shell and is never counted twice.
-   */
-  readonly #agents = new NativeClaudeAgentLifetime();
-
-  /**
-   * Child-scoped tool results already consumed, keyed by agent identity, hook
-   * event, and the provider's own per-request id. Replay suppression only: it
-   * decides nothing about whether an agent is alive, and forgetting an entry costs
-   * that request's deduplication and nothing else.
-   */
-  readonly #seenChildRequests = new Set<string>();
-
-  /**
-   * Requests whose definitive close this projection has consumed — its own
-   * `PostToolUse`, or a failed question close the reducer accepted for that exact
-   * owned request. A request is issued once and answered once, so its identity is
-   * tombstoned: no later edge naming it is ever newer work.
-   */
-  readonly #settledChildRequests = new Set<string>();
+  /** What this run's process is known to be running. Never published as ownership. */
+  readonly #census: NativeClaudeBackgroundCensus;
 
   /**
    * One named child transcript per agent identity this run's own `SubagentStop`
@@ -1127,26 +1067,6 @@ export class NativeClaudeAcquisitionController {
    * call claiming it is refused.
    */
   #baselineRetired = false;
-  /**
-   * Last reported ROOT `Stop` count totals, which carry no member identities.
-   * They publish only while the membership ledger has no exact set, and any
-   * membership edge clears them. Null is unknown, never zero. They are stated
-   * category by category: a snapshot whose own membership could not be keyed for
-   * one category states no last-reported number for THAT category, because a
-   * count the observer cannot attribute to a member cannot be defended against
-   * the next edge of that kind. The other category keeps its number.
-   */
-  #snapshotCounts: NativeClaudeBackgroundCoverage | null = null;
-  /**
-   * For the root ("") and each agent: how far this run's own clocks had moved when that
-   * lane's latest hook arrived. A list the same lane sends next was built after it, so
-   * the list knows about everything recorded up to here.
-   */
-  readonly #lanes = new Map<string, { readonly work: number; readonly agents: number }>();
-  /** Why this step withdrew coverage, consumed by the snapshot it leads to. */
-  #withdrawal: NativeClaudeCountWithdrawalReason | null = null;
-  /** Counts conversation boundaries, which drop what this run was tracking. */
-  #scopeRevision = 0;
   /** The latest transcript read that actually started. */
   #tailRead: Promise<void> = Promise.resolve();
 
@@ -1187,7 +1107,7 @@ export class NativeClaudeAcquisitionController {
     this.#maxTailBytes = options.maxTailBytes;
     this.#maxLineBytes = options.maxLineBytes ?? MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES;
     this.#watchFile = typeof options.watchFile === "function" ? options.watchFile : defaultWatchFile;
-    this.#ledgerScope = `native-claude-run-${++ledgerScopeSequence}`;
+    this.#census = new NativeClaudeBackgroundCensus();
     this.#workspace = typeof options.workspace === "string" && options.workspace !== "" ? options.workspace : null;
     this.#onConversationIdentity = typeof options.onConversationIdentity === "function"
       ? options.onConversationIdentity
@@ -1233,7 +1153,7 @@ export class NativeClaudeAcquisitionController {
   #acceptHook(event: NativeHookEvent, rejectedBackgroundSnapshot: boolean, reconfirmRootStartIdentity = false): void {
     if (this.#disposed) return;
     if (!isRecord(event) || event.backend !== this.#backend) return;
-    this.#withdrawal = null;
+    this.#census.beginStep();
     // This observation-only event is not conversation or launch-baseline proof.
     if (this.#restoreAwaitingProof && event.hook_event_name === "PreCompact") return;
 
@@ -1337,7 +1257,7 @@ export class NativeClaudeAcquisitionController {
         || hookEventName === "PostToolUse"
         || hookEventName === "PostToolUseFailure")) {
       const settledRequestId = readToken((event as { tool_use_id?: unknown }).tool_use_id);
-      if (settledRequestId !== null && this.#settledChildRequests.has(settledRequestId)) return;
+      if (settledRequestId !== null && this.#census.isSettledRequest(settledRequestId)) return;
     }
 
     // PreCompact observes the existing scope only: it cannot adopt or rebind it,
@@ -1454,7 +1374,7 @@ export class NativeClaudeAcquisitionController {
       && reduction.outcome === "applied"
       && reduction.reason === "question-request-closed") {
       const requestId = readToken((event as { tool_use_id?: unknown }).tool_use_id);
-      if (requestId !== null) this.#rememberSettledChildRequest(requestId);
+      if (requestId !== null) this.#census.settleRequest(requestId);
     }
 
     if (!restoreProof && this.#restoredBaseline === "proved") {
@@ -1477,10 +1397,7 @@ export class NativeClaudeAcquisitionController {
       && (nextPath === null || this.#transcriptPath === null || nextPath === this.#transcriptPath)
       && (eventSession === null || !isValidNativeClaudeBackgroundMemberId(readToken(agentId)))) {
       this.#baselineRetired = true;
-      this.#withdrawal = "agent-uncertain";
-      this.#ensureLedgerScope();
-      this.#ledger.noteCoverageGap(this.#ledgerScope, ["task"]);
-      this.#snapshotCounts = null;
+      this.#census.noteUnidentifiedAgentStart();
       this.#syncWatcher();
       if (this.#shouldRead()) void this.#readTail();
       this.#emit();
@@ -1602,11 +1519,7 @@ export class NativeClaudeAcquisitionController {
       // question is covered (an unkeyable `AskUserQuestion`, an unreadable tool name),
       // not a hand-picked list of reasons.
       if (reduction.childCensusHoleId !== undefined) {
-        this.#agents.observeAgentActivity(
-          this.#ledgerScope,
-          reduction.childCensusHoleId,
-          this.#markNow(),
-        );
+        this.#census.reopenAgentWindow(reduction.childCensusHoleId, this.#markNow());
       }
       this.#syncWatcher();
       if (this.#shouldRead()) void this.#readTail();
@@ -1656,8 +1569,7 @@ export class NativeClaudeAcquisitionController {
     }
 
     if (admitted && sameScope && isRoot && hookEventName === "Stop") {
-      this.#armTerminalRead(readToken(event.prompt_id),
-        readNativeClaudeBackgroundMembers(event) !== null || readBackgroundCounts(event) !== null);
+      this.#armTerminalRead(readToken(event.prompt_id), statesBackgroundCensus(event));
     } else if (admitted && sameScope && isRoot && hookEventName === "Interrupt") {
       this.#armInterruptProbe(readToken(event.prompt_id));
     } else if (admitted && sameScope && isRoot && (hookEventName === "StopFailure" || hookEventName === "SessionEnd")) {
@@ -1801,8 +1713,7 @@ export class NativeClaudeAcquisitionController {
       this.#acceptHook({ ...boundary, backend: failure.backend }, true);
       return;
     }
-    this.#withdrawal = `hook-${failure.reason}`;
-    this.#hookLaneFailure("hook-failure");
+    this.#hookLaneFailure(failure.reason);
     this.#fenceStatusLineTitle();
     // The lost event may have been a root boundary that replaced the conversation,
     // so the proved identity can no longer be stated as current while live. Once
@@ -1908,13 +1819,12 @@ export class NativeClaudeAcquisitionController {
 
   /**
    * Mint the owner's launch baseline for a restored run whose proof is current.
-   * The ledger must still be unbound — nothing of this run's membership has been
+   * The census must still be unobserved — nothing of this run's membership has been
    * observed — so a census this run already tracks is never reset to zero.
    * Returns whether it was applied; publication is the caller's.
    */
   #mintRestoredBaseline(): boolean {
-    if (this.#ledger.snapshot().scopeToken !== null || this.#snapshotCounts !== null) return false;
-    return this.#mintOwnedBaseline();
+    return this.#census.isUnobserved() && this.#mintOwnedBaseline();
   }
 
   /**
@@ -1932,12 +1842,7 @@ export class NativeClaudeAcquisitionController {
     // of its own: that is a positively observed zero for this run, not a
     // reconstruction, and any later ROOT `Stop` snapshot, task transition, scope
     // change, or lane loss replaces or withdraws it on its own evidence.
-    // The membership ledger gets the same vouch from the same evidence: this is
-    // the ONE place a KNOWN-EMPTY census is minted, and it is minted on this run's
-    // own private scope token, so a later provider `SessionStart` that binds a
-    // session id can neither reset it nor have it re-minted over live work.
-    this.#ledger.initializeFreshOwnedRun(this.#ledgerScope);
-    this.#snapshotCounts = { tasks: 0, shells: 0 };
+    this.#census.startOwnedRun();
     return true;
   }
 
@@ -1956,15 +1861,8 @@ export class NativeClaudeAcquisitionController {
     this.#baselineRetired = true;
     this.#retire();
     // An explicit withdrawal is the caller taking back every claim, including the
-    // hook-payload snapshot it last saw published.
-    this.#snapshotCounts = null;
-    // The census goes unknown on this run's own scope; the scope itself stays
-    // bound, because recovery is new evidence, never a freshly minted baseline.
-    this.#withdrawal = "invalidated";
-    this.#ledger.noteCoverageGap(this.#ledgerScope);
-    // An explicit withdrawal does not end an agent: each stays counted until the next
-    // complete list decides it, as after any other loss.
-    this.#agents.noteCoverageGap(this.#ledgerScope);
+    // counts it last saw published. Recovery is new evidence, never a fresh baseline.
+    this.#census.noteLaneLoss("invalidated");
     this.#reducer.invalidate();
     this.#emit();
   }
@@ -1986,14 +1884,10 @@ export class NativeClaudeAcquisitionController {
     this.#startupVouched = false;
     this.#baselineRetired = true;
     this.#retire();
-    this.#snapshotCounts = null;
-    // The run is over: retire the ledger scope outright. Nothing is carried into a
-    // later run, and this call never mints a fresh status-capture authority.
-    this.#ledger.retireScope(this.#ledgerScope);
-    this.#agents.retireScope(this.#ledgerScope);
+    // The run is over. Nothing is carried into a later run, and this call never mints
+    // a fresh status-capture authority.
+    this.#census.retire();
     this.#childLanes.clear();
-    this.#seenChildRequests.clear();
-    this.#settledChildRequests.clear();
     this.#sessionId = null;
     this.#transcriptPath = null;
     this.#titles.forgetTitles();
@@ -2443,16 +2337,8 @@ export class NativeClaudeAcquisitionController {
       this.#resetScope(sessionId, transcriptPath, "rebound", compaction);
       // The host's own launch vouches this process's empty baseline across its own
       // start notice, so the run does not blink through unknown while the provider
-      // reports the boundary the host already knows — but only while the ledger
-      // STILL states that exact empty census. A category it already lost to an
-      // untracked launch is not restored by a vouch the host minted on work it
-      // never saw, and a partial pair must not be republished as a whole one.
-      const baselineCoverage = this.#ledger.coverage();
-      if (this.#startupVouched
-        && baselineCoverage.tasks === 0
-        && baselineCoverage.shells === 0) {
-        this.#snapshotCounts = { tasks: 0, shells: 0 };
-      }
+      // reports the boundary the host already knows.
+      if (this.#startupVouched) this.#census.restateOwnedBaseline();
       return;
     }
     if (this.#sessionId !== null && sessionId !== null && sessionId !== this.#sessionId) return;
@@ -2492,11 +2378,8 @@ export class NativeClaudeAcquisitionController {
 
   /**
    * Drop every fact derived from the conversation being replaced: no Ready, cursor, or
-   * title crosses. Background work is not such a fact. It belongs to the process, which
-   * `/clear`, `/resume`, and compaction leave running along with every shell, Monitor,
-   * and agent it holds, so a `rebound` scope keeps the whole set and the next complete
-   * list corrects it. Only an `ended` one, where the process itself is exiting, drops
-   * the agents and withdraws whatever was still running.
+   * title crosses. Background work is not such a fact: it belongs to the process, and the
+   * census decides what each kind of boundary does to it.
    */
   #resetScope(
     sessionId: string | null,
@@ -2516,19 +2399,9 @@ export class NativeClaudeAcquisitionController {
     // identity and cursor. Continue reading membership from that cursor,
     // including unread ends below the new question/foreground cutoff.
     this.#continuousMembership = compaction !== undefined
-      && this.#holdsBackgroundWork();
+      && this.#census.holdsWork();
     if (this.#continuousMembership) return;
-    this.#scopeRevision += 1;
-    this.#snapshotCounts = null;
-    if (boundary === "rebound") {
-      this.#agents.rebindSource(this.#ledgerScope);
-    } else {
-      if (this.#holdsBackgroundWork()) {
-        this.#ledger.noteCoverageGap(this.#ledgerScope);
-        this.#withdrawal = "conversation-changed";
-      }
-      this.#agents.clearAgents(this.#ledgerScope);
-    }
+    this.#census.crossConversation(boundary);
     // A named child transcript belongs to the conversation this boundary replaces.
     // Its cursor and identity describe that file in that conversation, and neither
     // survives a rebound transcript or a new session.
@@ -2612,20 +2485,8 @@ export class NativeClaudeAcquisitionController {
   // --- native background membership ----------------------------------------
 
   /**
-   * Feed this run's ROOT background membership edges to the ledger, and keep the
-   * identity-free totals snapshot honest alongside it.
-   *
-   * - A `PostToolUse` that actually launched background work adds one member, whoever
-   *   ran it. A `PreToolUse` intent, a failed launch, and a foreground agent add none.
-   * - A successful `TaskStop` ends the one member it names, whoever ran it. An
-   *   agent's end stays with its own lifetime evidence.
-   * - A `Stop` or a `SubagentStop` carrying `background_members` is a complete list of
-   *   this session's running work, and corrects everything recorded before it: see
-   *   {@link #applyList}.
-   * - A root `Stop` carrying only totals replaces the last-reported snapshot; absent
-   *   or unreadable totals are unknown, never a retained number and never a zero. A
-   *   category whose totals disagree with the exact set, or that holds a member the
-   *   provider could not key (`background_unidentified_kinds`), withdraws alone.
+   * Hand one hook to the background census, as evidence of this run or of nobody, and
+   * settle the question holes of every agent it ended.
    */
   #noteMembership(
     event: NativeHookEvent,
@@ -2634,315 +2495,65 @@ export class NativeClaudeAcquisitionController {
     rejectedBackgroundSnapshot = false,
   ): void {
     if (!isRoot) {
-      this.#withdrawal ??= "no-exact-census";
-      this.#noteAgentEdge(event, hookEventName);
+      this.#noteChildMembership(event, hookEventName);
       return;
     }
-    this.#noteRootMembership(event, hookEventName, rejectedBackgroundSnapshot);
-    this.#noteLane("");
-  }
-
-  #noteRootMembership(
-    event: NativeHookEvent,
-    hookEventName: string,
-    rejectedBackgroundSnapshot: boolean,
-  ): void {
-    if (hookEventName === "PostToolUse") {
-      this.#withdrawal ??= "no-exact-census";
-      this.#noteStopped(event);
-      const launch = readNativeClaudeBackgroundLaunch(event);
-      if (launch === null) return;
-      this.#noteStarted(launch);
-      return;
+    if (hookEventName === "Stop") {
+      // The provider's own snapshot is now the authority on this run's membership:
+      // the launch-time baseline vouch is spent, and the numbers come from here on.
+      this.#startupVouched = false;
+      // A list refused whole withdraws the census and nothing else. The foreground, the
+      // input claim, this run's scope admission, and the armed terminal read are facts
+      // this boundary did not lose, and they stay.
+      if (rejectedBackgroundSnapshot) this.#baselineRetired = true;
     }
-    if (hookEventName !== "Stop") return;
-
-    // The provider's own snapshot is now the authority on this run's membership:
-    // the launch-time baseline vouch is spent, and the numbers come from here on.
-    this.#startupVouched = false;
-    // A change of conversation in this same step already withdrew first.
-    this.#withdrawal ??= rejectedBackgroundSnapshot ? "snapshot-rejected" : "snapshot-incomplete";
-    // This root `Stop`'s OWN snapshot was refused whole by the selector, so there
-    // is no array to read: the census withdraws to unknown — the ledger's coverage
-    // hole opens and the last reported totals go with it, and no partial projection
-    // survives. That is the whole withdrawal this one observed boundary is entitled
-    // to. The foreground, the input claim, this run's scope admission, and the
-    // armed terminal read are facts this boundary did not lose, and they stay.
-    if (rejectedBackgroundSnapshot) {
-      this.#baselineRetired = true;
-      this.#ensureLedgerScope();
-      this.#ledger.noteCoverageGap(this.#ledgerScope);
-      this.#snapshotCounts = null;
-      return;
-    }
-    const members = readNativeClaudeBackgroundMembers(event);
-    if (members !== null) {
-      this.#applyList(members, "", null, this.#markNow());
-      return;
-    }
-    const totals = readBackgroundCounts(event);
-    const kindGaps = readNativeClaudeBackgroundKindGaps(event);
-    // A category the provider could not key states no last-reported number for
-    // that category; the categories it did key still do.
-    this.#snapshotCounts = totals === null
-      ? null
-      : {
-        tasks: kindGaps.includes("task") ? null : totals.tasks,
-        shells: kindGaps.includes("shell") ? null : totals.shells,
-      };
-    const holes = new Set<NativeClaudeBackgroundKind>(kindGaps);
-    if (totals !== null) {
-      const coverage = this.#ledger.coverage();
-      if (coverage.tasks !== null && coverage.tasks !== totals.tasks) holes.add("task");
-      if (coverage.shells !== null && coverage.shells !== totals.shells) holes.add("shell");
-    }
-    if (holes.size > 0) this.#ledger.noteCoverageGap(this.#ledgerScope, [...holes]);
-  }
-
-  /** Remember how much this run knew when `lane`'s latest hook arrived. */
-  #noteLane(lane: string): void {
-    this.#lanes.delete(lane);
-    this.#lanes.set(lane, { work: this.#ledger.revision, agents: this.#agents.revision });
-    const oldest = this.#lanes.keys().next();
-    if (this.#lanes.size > MAX_LIST_LANES && !oldest.done) this.#lanes.delete(oldest.value);
+    this.#noteAgentEnds(this.#census.observeRootHook({
+      event,
+      ownsSession: this.#sessionId !== null && readToken(event.session_id) === this.#sessionId,
+      refusedSnapshot: rejectedBackgroundSnapshot,
+      readMark: () => this.#markNow(),
+    }));
   }
 
   /**
-   * Correct this run's work from one complete list, sent by `lane`. Whatever was lost
-   * before it, both counts are exact again.
+   * Hand one child hook to the census.
    *
-   * Hooks from different agents can overtake each other, so a list is only certain to
-   * know what was recorded when its own lane's previous hook arrived. Work recorded
-   * after that stands until the next list. A lane with no previous hook, such as one of
-   * Claude's own side agents, can add work and state both counts, but it ends nothing.
+   * It is fenced on what actually identifies this owned run rather than on any turn
+   * clock: the hook must carry a usable agent identity and name THIS run's bound root
+   * session (the provider carries the root session id on every child hook), and when it
+   * names a transcript path it must name this run's bound root file, not a child file.
+   * The global root prompt journal is deliberately not consulted: Claude reuses the root
+   * journal's `prompt_id` for a woken agent long after the root turn that minted it
+   * ended, so prompt equality can neither admit nor refuse an agent edge.
    */
-  #applyList(
-    members: readonly NativeClaudeBackgroundMember[],
-    lane: string,
-    self: string | null,
-    mark: NativeClaudeAgentLifetimeMark | null,
-  ): void {
-    this.#ensureLedgerScope();
-    const known = this.#lanes.get(lane);
-    this.#ledger.applyCompleteSnapshot(this.#ledgerScope, members, known?.work ?? 0, self);
-    const running = new Set(this.#ledger.snapshot().members.map((member) => member.id));
-    this.#agents.reconcile(this.#ledgerScope, running, known?.agents ?? 0, self, mark);
-    this.#snapshotCounts = null;
-  }
-
-  /** Record one start. A repeat, or a start for work that already ended, changes nothing. */
-  #noteStarted(member: NativeClaudeBackgroundMember): NativeClaudeBackgroundOutcome {
-    this.#ensureLedgerScope();
-    const observation = this.#ledger.observeStarted(this.#ledgerScope, member);
-    if (observation.reason === "capacity") this.#withdrawal = "launch-untracked";
-    if (observation.outcome !== "ignored") this.#invalidateSnapshotKinds([member.kind]);
-    return observation;
-  }
-
-  /**
-   * Record one end, for a member, for an agent, or for whatever agent owned it. An id
-   * this run never saw start counted for nothing, so its end moves no exact count; it
-   * is remembered so that a late launch hook cannot count finished work.
-   */
-  #noteEnded(id: string, mark: NativeClaudeAgentLifetimeMark | null, end: NativeClaudeAgentEnd): boolean {
-    this.#ensureLedgerScope();
-    const kind = this.#ledger.snapshot().members.find((member) => member.id === id)?.kind
-      ?? (this.#agents.knowsAgent(id) ? "task" : undefined);
-    const settled = this.#ledger.observeSettled(this.#ledgerScope, id, this.#agents.knowsAgent(id));
-    // Last-reported totals name no member, so an end this run cannot place reaches both.
-    if (settled.reason !== "duplicate-settle") this.#invalidateSnapshotKinds(kind === undefined ? [] : [kind]);
-    const lifetime = this.#agents.observeSettled(this.#ledgerScope, id, mark, end);
-    this.#noteAgentEnds(lifetime);
-    return lifetime.changed || settled.reason !== "duplicate-settle";
-  }
-
-  /** Record the member one successful `TaskStop` ended. */
-  #noteStopped(event: NativeHookEvent): void {
-    const stopped = event.background_stopped;
-    if (stopped === undefined || this.#agents.knowsAgent(stopped)
-      || this.#sessionId === null || readToken(event.session_id) !== this.#sessionId) return;
-    this.#noteEnded(stopped, null, "stopped");
-  }
-
-  /** Record one persisted start or end. */
-  #applyMembershipChange(change: PositionedMembershipChange, mark: NativeClaudeAgentLifetimeMark | null): boolean {
-    if (change.end !== undefined) return this.#noteEnded(change.id, mark, change.end);
-    // Only agents and Monitors are started from a row, and both are tasks.
-    return this.#noteStarted({ id: change.id, kind: "task" }).outcome !== "ignored";
-  }
-
-  /** True while anything this run counts is still running. */
-  #holdsBackgroundWork(): boolean {
-    return this.#ledger.snapshot().members.length > 0 || this.#agents.liveIds().length > 0;
-  }
-
-  /**
-   * Feed this run's LIVE agent census from the child lane.
-   *
-   * Every edge here is fenced on what actually identifies this owned run rather
-   * than on any turn clock: the child hook must name THIS run's bound root
-   * session (the provider carries the root session id on every child hook), and
-   * when it names a transcript path it must name this run's bound root file, not
-   * a child file. The global root prompt journal is deliberately not consulted:
-   * Claude reuses the root journal's `prompt_id` for a woken agent long after the
-   * root turn that minted it ended, so prompt equality can neither admit nor
-   * refuse an agent edge. The controller instance itself is the row, PTY
-   * incarnation, and current run; the scope token it mints is what the projection
-   * fences on, and a scope boundary clears it.
-   *
-   * What is admitted:
-   * - `SubagentStart` is the ONE edge that makes an agent identity known, and it
-   *   is what puts a live agent into the counted set.
-   * - a child `PreToolUse` is a further execution edge for an identity already
-   *   known, and reopens an id whose window had closed. A `PostToolUse` is one only
-   *   when its request was not observed, the agent's evidence has a gap, or it
-   *   launched background work; otherwise it is no newer than its request.
-   * - a child `PostToolUse` whose own result positively launched background work
-   *   is BOTH an execution edge and the only proof that this agent owns that
-   *   member. The launched member then joins the run's census exactly like a
-   *   root-launched one (a background shell a child started is still a shell of
-   *   this session), and it is recorded as owned, which is what turns the agent's
-   *   later turn boundary into a park instead of a death.
-   * - `SubagentStop` closes the turn. It is per-turn, never a death: whether it
-   *   ends the agent depends on whether the agent still owned anything running. Its
-   *   list is the whole session's, exactly like the root's, so it corrects the set too.
-   *
-   * What is refused: an unusable identity, an event naming another conversation or a
-   * child transcript, and any event while no root scope is bound. An agent this run
-   * never saw start has no lifetime here, but the work it launches or stops is this
-   * session's work and is counted like any other.
-   */
-  #noteAgentEdge(event: NativeHookEvent, hookEventName: string): void {
+  #noteChildMembership(event: NativeHookEvent, hookEventName: string): void {
     const agentId = readToken((event as { agent_id?: unknown }).agent_id);
-    if (agentId === null) return;
-    if (this.#sessionId === null) return;
-    if (readToken((event as { session_id?: unknown }).session_id) !== this.#sessionId) return;
     const eventPath = readToken((event as { transcript_path?: unknown }).transcript_path);
-    if (eventPath !== null && this.#transcriptPath !== null && eventPath !== this.#transcriptPath) return;
-    // One position per event, taken from the bound root transcript this run reads.
-    // It is what lets a completion record be fenced against the execution window
-    // that produced it instead of the window that happened to consume it.
-    const mark = this.#markNow();
-
-    this.#noteChildMembership(event, hookEventName, agentId, mark);
-    this.#noteLane(agentId);
-  }
-
-  #noteChildMembership(
-    event: NativeHookEvent,
-    hookEventName: string,
-    agentId: string,
-    mark: NativeClaudeAgentLifetimeMark | null,
-  ): void {
-    if (hookEventName === "SubagentStart") {
-      this.#agents.observeAgentStart(this.#ledgerScope, agentId, mark);
+    if (agentId === null
+      || this.#sessionId === null
+      || readToken((event as { session_id?: unknown }).session_id) !== this.#sessionId
+      || (eventPath !== null && this.#transcriptPath !== null && eventPath !== this.#transcriptPath)) {
+      this.#census.observeChildHook({ owned: false });
       return;
     }
-    if (hookEventName === "PreToolUse") {
-      if (!this.#unseenChildRequest(event, agentId)) return;
-      this.#agents.observeAgentActivity(this.#ledgerScope, agentId, mark);
-      return;
-    }
-    if (hookEventName === "PostToolUse") {
-      // A replayed child result is not a newer execution edge. One tool request
-      // is issued once, so a result this projection already consumed for this
-      // identity describes work it has already accounted for: it neither reopens a
-      // closed window nor re-attributes a member that has since settled. It is
-      // dropped BEFORE anything is admitted, so replay cannot resurrect an ended
-      // agent or hand it ownership of a member that ended long ago.
-      if (!this.#unseenChildRequest(event, agentId)) return;
-      this.#noteStopped(event);
-      const launch = readNativeClaudeBackgroundLaunch(event);
-      if (launch === null) {
-        // This result may land after the turn boundary its own request preceded.
-        this.#agents.observeAgentResult(this.#ledgerScope, agentId, this.#sawChildRequest(event, agentId), mark);
-        return;
-      }
-      this.#agents.observeAgentActivity(this.#ledgerScope, agentId, mark);
-      // A child's background shell is a shell of this run, not somebody else's.
-      const observation = this.#noteStarted(launch);
-      // A launch the LEDGER refuses because that member already settled is not
-      // fresh ownership: the child's own end landed before its launch edge did, so
-      // this result is late and cannot make a settled member live-owned again.
-      if (observation.reason === "late-start-after-settle") return;
-      this.#agents.observeOwnership(this.#ledgerScope, agentId, launch.id, mark);
-      return;
-    }
-    if (hookEventName === "SubagentStop") {
-      // `null` here means the boundary carried no readable membership array, so
-      // this observer cannot show the agent owned nothing and claims no end.
-      const members = readNativeClaudeBackgroundMembers(event);
-      const inFlight = members === null ? null : members.map((member) => member.id);
-      if (members !== null) this.#applyList(members, agentId, agentId, mark);
-      this.#agents.observeTurnEnd(this.#ledgerScope, agentId, inFlight, mark);
-      this.#bindChildTranscript(event, agentId);
-      return;
-    }
+    this.#noteAgentEnds(this.#census.observeChildHook({
+      owned: true,
+      event,
+      agentId,
+      requestId: readToken((event as { tool_use_id?: unknown }).tool_use_id),
+      // One position per event, taken from the bound root transcript this run reads.
+      // It is what lets a completion record be fenced against the execution window
+      // that produced it instead of the window that happened to consume it.
+      mark: this.#markNow(),
+    }));
+    if (hookEventName === "SubagentStop") this.#bindChildTranscript(event, agentId);
   }
 
-  /**
-   * True once for each child-scoped tool edge of one request of one identity.
-   * `tool_use_id` is the provider's own per-request identity and a request is
-   * issued exactly once, so a repeat of the same identity is the same result
-   * arriving twice — never newer work, and never a reason to reopen a window.
-   * `PreToolUse` and `PostToolUse` of one request share an id, so the event name
-   * is part of the key.
-   *
-   * Omitting `tool_use_id` is permitted by the protocol, so it cannot mean "one
-   * request per agent per event": two genuinely different launches that happen to
-   * arrive without one would collapse into each other, and the second member would
-   * never reach membership or ownership — an exact count that is simply wrong. When
-   * there is no request identity, the validated background launch's OWN identity is
-   * used as the discriminator instead, because the provider keys each launched
-   * member exactly once. A launch-less edge with no request identity at all has
-   * nothing to key on and shares the one fallback slot; that costs it a window
-   * reopen and nothing else.
-   */
-  #unseenChildRequest(event: NativeHookEvent, agentId: string): boolean {
-    const toolUseId = readToken((event as { tool_use_id?: unknown }).tool_use_id);
-    // A consumed result tombstones its request: the provider answers a call only
-    // after it, so ANY later edge naming that id — a replayed result, or even that
-    // request's own `PreToolUse` arriving out of order — is older or duplicate
-    // evidence about a request that already finished.
-    if (toolUseId !== null && this.#settledChildRequests.has(toolUseId)) return false;
-    // Only a launch that independently validates carries a member identity worth
-    // keying on, and a request id already excludes the need for one.
-    const launchId = toolUseId === null
-      ? readNativeClaudeBackgroundLaunch(event)?.id ?? ""
-      : "";
-    const key = childRequestKey(agentId, event.hook_event_name, toolUseId, launchId);
-    if (this.#seenChildRequests.has(key)) return false;
-    this.#seenChildRequests.add(key);
-    if (event.hook_event_name === "PostToolUse" && toolUseId !== null) {
-      this.#rememberSettledChildRequest(toolUseId);
-    }
-    while (this.#seenChildRequests.size > MAX_SEEN_CHILD_REQUEST_KEYS) {
-      const oldest = this.#seenChildRequests.values().next();
-      if (oldest.done) break;
-      this.#seenChildRequests.delete(oldest.value);
-    }
-    return true;
-  }
-
-  /** True when this result's own `PreToolUse` was observed. Without a request id, nothing links them. */
-  #sawChildRequest(event: NativeHookEvent, agentId: string): boolean {
-    const toolUseId = readToken((event as { tool_use_id?: unknown }).tool_use_id);
-    return toolUseId !== null && this.#seenChildRequests.has(childRequestKey(agentId, "PreToolUse", toolUseId));
-  }
-
-  /**
-   * Tombstone one child request this projection has now definitively settled, and
-   * keep that memory bounded exactly like the seen-edge cache beside it. Both of a
-   * request's definitive ends reach here: its own `PostToolUse`, and a failed close
-   * the reducer accepted for that exact owned request.
-   */
-  #rememberSettledChildRequest(requestId: string): void {
-    this.#settledChildRequests.add(requestId);
-    while (this.#settledChildRequests.size > MAX_SEEN_CHILD_REQUEST_KEYS) {
-      const oldest = this.#settledChildRequests.values().next();
-      if (oldest.done) break;
-      this.#settledChildRequests.delete(oldest.value);
-    }
+  /** Record one end the transcript states; true when it changed what this run holds. */
+  #settleBackground(id: string, mark: NativeClaudeAgentLifetimeMark | null, end: NativeClaudeAgentEnd): boolean {
+    const settlement = this.#census.settle(id, mark, end);
+    this.#noteAgentEnds(settlement.endedAgentIds);
+    return settlement.changed;
   }
 
   /**
@@ -2956,7 +2567,7 @@ export class NativeClaudeAcquisitionController {
     offset: number,
   ): NativeClaudeAgentLifetimeMark | null {
     if (identity === null) return null;
-    return { sourceToken: `${identity.dev}:${identity.ino}`, offset };
+    return { sourceToken: sourceTokenOf(identity), offset };
   }
 
   /**
@@ -2984,7 +2595,7 @@ export class NativeClaudeAcquisitionController {
    * work into that agent.
    */
   #bindChildTranscript(event: NativeHookEvent, agentId: string): void {
-    if (!this.#agents.knowsAgent(agentId)) return;
+    if (!this.#census.knowsAgent(agentId)) return;
     const childPath = readToken((event as { agent_transcript_path?: unknown }).agent_transcript_path);
     if (childPath === null) return;
     const existing = this.#childLanes.get(agentId);
@@ -3078,7 +2689,7 @@ export class NativeClaudeAcquisitionController {
         // names the agent that received it — and no position is needed, because
         // settling a member is monotone. The lifetime still refuses to read this as
         // the agent's own end.
-        if (this.#noteEnded(routed, null, "finished")) this.#emit();
+        if (this.#settleBackground(routed, null, "finished")) this.#emit();
       }
     } finally {
       // A stale generation never commits. A new request for the very same
@@ -3112,7 +2723,7 @@ export class NativeClaudeAcquisitionController {
     this.#reportGap(reason);
     if (reason === "unavailable" && neverRead) return;
     this.#childLanes.delete(agentId);
-    this.#agents.observeAgentGap(this.#ledgerScope, agentId);
+    this.#census.noteAgentGap(agentId);
     this.#emit();
   }
 
@@ -3129,87 +2740,17 @@ export class NativeClaudeAcquisitionController {
   }
 
   /**
-   * Hand the reducer the identities whose ACTUAL end one lifetime operation just
+   * Hand the reducer the identities whose ACTUAL end one census operation just
    * established. A child's own question-census gap is that child's, and the only
    * thing that can end it is that child's own definitive end: a turn boundary that
    * only parked it, another child's end, and every root-side recovery say nothing
-   * about it. The handover is owner-bound by construction — the projection refused
+   * about it. The handover is owner-bound by construction — the census refused
    * every edge that did not name this run's own scope, and it reports an end only
    * for an identity its OWN start edge established in this run — so a foreign,
    * stale, or replayed record can never reach a child claim here.
    */
-  #noteAgentEnds(outcome: NativeClaudeAgentLifetimeOutcome): void {
-    if (outcome.endedIds.length === 0) return;
-    for (const agentId of outcome.endedIds) this.#reducer.noteAgentExecutionEnd(agentId);
-  }
-
-  /**
-   * Bind the ledger to this run before its first membership edge. A run the host
-   * launched already holds a positively known empty baseline; any other run is
-   * ADOPTED, which tracks members but publishes nothing until a complete root
-   * snapshot proves the census whole — a mid-stream join never claims the empty
-   * set it did not observe from the beginning.
-   */
-  #ensureLedgerScope(): void {
-    if (this.#ledger.snapshot().scopeToken === null) this.#ledger.adoptRootSession(this.#ledgerScope);
-  }
-
-  /**
-   * Withdraw the last-reported totals snapshot CATEGORY by CATEGORY, for exactly
-   * the categories a proven membership edge contradicts. A category no edge
-   * touched keeps its last-reported number; an edge that proves membership change
-   * without naming a category withdraws both, because a hole nobody can attribute
-   * is a hole in the whole census. This never invents a number for the withdrawn
-   * category and never lets the surviving one stand for the pair.
-   */
-  #invalidateSnapshotKinds(kinds: readonly NativeClaudeBackgroundKind[]): void {
-    const totals = this.#snapshotCounts;
-    if (totals === null) return;
-    const tasks = kinds.length === 0 || kinds.includes("task") ? null : totals.tasks;
-    const shells = kinds.length === 0 || kinds.includes("shell") ? null : totals.shells;
-    this.#snapshotCounts = tasks === null && shells === null ? null : { tasks, shells };
-  }
-
-  /**
-   * The pair this controller may publish: the ledger's exact live census whenever
-   * membership is known, otherwise the last ROOT `Stop` totals snapshot,
-   * otherwise unknown — decided CATEGORY by CATEGORY. A category with a hole
-   * publishes `null` even when the other category publishes an exact number, so a
-   * task-side evidence loss can never erase a known shell census or the other way
-   * round. Every membership edge clears the totals, so the two sources never
-   * contradict each other and an unknown census never falls back to a number that
-   * edge already contradicted.
-   *
-   * The TASK category is the DISTINCT UNION of two things that answer different
-   * questions: the ledger's generic non-shell in-flight members (what the
-   * provider's own census currently lists — agents, monitors, workflows, and
-   * anything else the provider does not label a shell), and this run's LIVE agent
-   * identities, which include the agents no in-flight snapshot lists any more
-   * because they have parked, are waiting to be woken, or have ended their final
-   * turn without their end being established yet. An id counted by both is ONE
-   * task, never two, and a background shell an agent launched stays in SHELLS and
-   * is never added to tasks. The union only ever applies to an exact ledger
-   * census: a last-reported totals snapshot is the provider's own stated number
-   * for a scope whose live set this observer cannot state, and blending an agent
-   * lifetime count into it would present a mixed provenance as one exact figure.
-   *
-   * A last-reported totals snapshot is kept ONLY where this observer holds no agent to
-   * reconcile it against: nothing in a total says whether it includes that agent.
-   *
-   * An agent whose evidence has a gap still counts. Either its own next hook or the
-   * next complete list settles it, and until then "still running" is the last thing
-   * this run knows about it. Only a hole in the set itself makes a count unknown.
-   */
-  #publishedCounts(): NativeClaudeBackgroundCoverage {
-    const coverage = this.#ledger.coverage();
-    const totals = this.#snapshotCounts;
-    const shells = coverage.shells ?? totals?.shells ?? null;
-    const agents = this.#agents.liveIds();
-    if (coverage.tasks === null) return { tasks: agents.length > 0 ? null : totals?.tasks ?? null, shells };
-    const members = this.#ledger.snapshot().members;
-    const taskIds = new Set(members.filter((member) => member.kind === "task").map((member) => member.id));
-    for (const id of agents) taskIds.add(id);
-    return { tasks: taskIds.size, shells };
+  #noteAgentEnds(endedAgentIds: readonly string[]): void {
+    for (const agentId of endedAgentIds) this.#reducer.noteAgentExecutionEnd(agentId);
   }
 
   /**
@@ -3251,30 +2792,7 @@ export class NativeClaudeAcquisitionController {
       if (!current()) return foreign;
     }
 
-    const tasks = new Set<string>();
-    const shells = new Set<string>();
-    const add = (id: string, kind: NativeClaudeBackgroundKind): void => {
-      if (!tasks.has(id) && !shells.has(id)) (kind === "shell" ? shells : tasks).add(id);
-    };
-    for (const member of this.#ledger.snapshot().members) add(member.id, member.kind);
-    for (const member of listed) if (!this.#hasEnded(member.id)) add(member.id, member.kind);
-    const inFlight = tasks.size + shells.size;
-    for (const id of this.#agents.liveIds()) add(id, "task");
-    const running = tasks.size + shells.size;
-    const lost = this.#ledger.lostCoverage();
-    const tasksUnproved = running === 0 && lost.tasks;
-    const shellsUnproved = running === 0 && lost.shells;
-    const waiting = running - inFlight;
-    return {
-      tasks: tasksUnproved ? null : tasks.size,
-      shells: shellsUnproved ? null : shells.size,
-      revision: `${this.#ledgerScope}:${this.#scopeRevision + this.#ledger.startRevision + this.#agents.startRevision}`,
-      ...(tasksUnproved || shellsUnproved
-        ? { detail: "background work this session started may still be active, but its state could not be confirmed" }
-        : waiting > 0
-          ? { detail: `${waiting} agent(s) are waiting to continue or have not been collected yet` }
-          : {}),
-    };
+    return this.#census.reviewReading(listed);
   }
 
   /**
@@ -3334,12 +2852,6 @@ export class NativeClaudeAcquisitionController {
     // disproves the chain, so a hidden or still-partial row is no proof.
     if (result.oversizedLines !== 0 || result.trailingPartial) return false;
     return scanQueuedReviewPrompt(result.records, session, previous, next, prompt);
-  }
-
-  /** True when this run positively saw this id end and does not hold it active again. */
-  #hasEnded(id: string): boolean {
-    if (this.#agents.knowsAgent(id)) return !this.#agents.snapshot().agents.some((agent) => agent.id === id);
-    return this.#ledger.hasFinished(this.#ledgerScope, id);
   }
 
   // --- reading: terminal witness and published-state monitoring -------------
@@ -3403,7 +2915,7 @@ export class NativeClaudeAcquisitionController {
       || this.#hasPublishedCounts()
       // Keep an established read lane alive for ends that would otherwise
       // be stranded by a withdrawal. Never replay an unbound prior history.
-      || (this.#cursor !== null && this.#holdsBackgroundWork())
+      || (this.#cursor !== null && this.#census.holdsWork())
       || this.#idlePublished()
       || this.#reducer.openQuestionRequestIds().length > 0
       || this.#childHoleIsResolvableFromTranscript();
@@ -3418,7 +2930,7 @@ export class NativeClaudeAcquisitionController {
    */
   #childHoleIsResolvableFromTranscript(): boolean {
     for (const childId of this.#reducer.openChildCensusHoles()) {
-      if (this.#agents.knowsAgent(childId)) return true;
+      if (this.#census.knowsAgent(childId)) return true;
     }
     return false;
   }
@@ -3429,7 +2941,7 @@ export class NativeClaudeAcquisitionController {
    * read is what can still settle or correct the exact half.
    */
   #hasPublishedCounts(): boolean {
-    const counts = this.#publishedCounts();
+    const counts = this.#census.counts();
     return counts.tasks !== null || counts.shells !== null;
   }
 
@@ -3474,12 +2986,7 @@ export class NativeClaudeAcquisitionController {
       // An ordinary Stop following a retired compact match may bind a new
       // file. The old cursor and any unseen lifetime ends cannot cross it.
       this.#continuousMembership = false;
-      this.#withdrawal = "transcript-replaced";
-      this.#agents.noteCoverageGap(this.#ledgerScope);
-      if (!hasCensus) {
-        this.#ledger.noteCoverageGap(this.#ledgerScope);
-        this.#snapshotCounts = null;
-      }
+      this.#census.noteSourceReplaced(hasCensus);
     }
     this.#armed = {
       hasCensus,
@@ -3511,7 +3018,7 @@ export class NativeClaudeAcquisitionController {
   async #readEndsBelowBarrier(identity: NativeJsonlFileIdentity, barrier: number): Promise<void> {
     const from = this.#cursor ?? 0;
     const sessionId = this.#sessionId;
-    if (from >= barrier || !this.#holdsBackgroundWork()) return;
+    if (from >= barrier || !this.#census.holdsWork()) return;
     if (this.#identity?.dev !== identity.dev || this.#identity.ino !== identity.ino) return;
     let result: Awaited<ReturnType<typeof readNativeJsonlTail>>;
     try {
@@ -3544,7 +3051,7 @@ export class NativeClaudeAcquisitionController {
       if (!isRecord(parsed)) continue;
       const change = readMembershipChange(parsed, sessionId);
       if (change?.end === undefined) continue;
-      if (this.#noteEnded(change.id, this.#markAt(identity, recordStart), change.end)) changed = true;
+      if (this.#settleBackground(change.id, this.#markAt(identity, recordStart), change.end)) changed = true;
     }
     if (changed) this.#emit();
   }
@@ -3726,11 +3233,8 @@ export class NativeClaudeAcquisitionController {
     // positively states that it has no background work yet: this is an observed
     // zero for this scope, not a reconstruction, and every later count source
     // (a newer ROOT `Stop` snapshot, a transition row, a scope change, a hook-lane
-    // loss) replaces or withdraws it exactly like any other snapshot. It is a
-    // totals-level claim, not a minted census: only the host's own spawn may seed
-    // the ledger's known-empty set, so a run observed from outside keeps these
-    // corroborated zeros until its first complete membership snapshot.
-    this.#snapshotCounts = { tasks: 0, shells: 0 };
+    // loss) replaces or withdraws it exactly like any other snapshot.
+    this.#census.stateCorroboratedEmpty();
     // Only now, with the probe, the generation, and the reducer's own fresh-start
     // confirmation all still agreeing that this read describes the current scope, do
     // its titles become this scope's facts. A read that finished after a rebind or an
@@ -4355,16 +3859,12 @@ export class NativeClaudeAcquisitionController {
         // Background work, one row at a time and in file order. A command that finishes
         // while the row sits `Ready`, or with a question open, moves the count on its
         // own row instead of waiting for the next list.
-        if (scan.changes.length > 0) this.#withdrawal = "no-exact-census";
-        for (const change of scan.changes) {
-          const mark = this.#markAt(readIdentity, change.offset);
-          if (change.end === undefined
-            && carried && armedFor?.hasCensus === true && change.offset < armedFor.byteOffset) {
-            // The newer `Stop` list already names anything this row started.
-            continue;
-          }
-          this.#applyMembershipChange(change, mark);
-        }
+        this.#noteAgentEnds(this.#census.applyRecorded(
+          scan.changes,
+          sourceTokenOf(readIdentity),
+          // The newer `Stop` list already names anything a row below its barrier started.
+          carried && armedFor?.hasCensus === true ? armedFor.byteOffset : null,
+        ));
         // Position and closed row kind, not the batch, decide a witness. Only a
         // root model row that STARTS AFTER the window's first root-summary
         // candidate can contradict that witness. While a terminal pass is armed
@@ -4572,7 +4072,7 @@ export class NativeClaudeAcquisitionController {
     // it doesn't give earlier rows fresh membership or question authority, even
     // after a newer root hook retired the foreground match.
     const censusFloor = Math.max(witnessFloor ?? 0, compactStartOffset);
-    const changes: PositionedMembershipChange[] = [];
+    const changes: NativeClaudePositionedBackgroundChange[] = [];
     let foregroundWork = false;
     let newRootPromptWork = false;
     let unreportedPromptWork = false;
@@ -4852,18 +4352,13 @@ export class NativeClaudeAcquisitionController {
    * degradation the reducer states axis by axis, never a transport loss, and it
    * must not cost the run its session admission or its live background census.
    */
-  #hookLaneFailure(reason: NativeClaudeAcquisitionGapReason): void {
+  #hookLaneFailure(reason: NativeHookCallbackFailureReason): void {
     this.#resumeRelayStartedAtMs = undefined;
     this.#startupVouched = false;
     this.#baselineRetired = true;
     this.#retire();
-    this.#snapshotCounts = null;
-    // Every start edge comes from this lane, so a loss of it is a hole in the set: both
-    // counts are unknown until the next complete list. An agent it already holds is
-    // kept meanwhile, because a gap is not a death.
-    this.#ledger.noteCoverageGap(this.#ledgerScope);
-    this.#agents.noteCoverageGap(this.#ledgerScope);
-    this.#reportGap(reason);
+    this.#census.noteLaneLoss(`hook-${reason}`);
+    this.#reportGap("hook-failure");
     this.#reducer.invalidate();
     this.#emit();
   }
@@ -4883,7 +4378,7 @@ export class NativeClaudeAcquisitionController {
     compactionContinuityLost = (this.#activeCompaction()?.stage ?? "pre-start") !== "pre-start",
     justListed = false,
   ): void {
-    const countsBefore = this.#publishedCounts();
+    const countsBefore = this.#census.counts();
     const hadCompactionCoverage = this.#autoCompaction !== null || this.#identity !== null;
     // Losing the read lane does not undo a newer prompt already seen on this binding.
     const compactionPromptSeen = this.#compactionPromptSeen;
@@ -4896,23 +4391,12 @@ export class NativeClaudeAcquisitionController {
     // through compaction until fresh root work or a terminal witness replaces it.
     if (hadCompactionCoverage) this.#autoCompaction = { stage: "gap" };
     this.#reportGap(reason);
-    // This file is where most ends are read, so losing part of it while work is running
-    // can hide one: the counts it can reach are unknown until the next complete list. With nothing
-    // running there is no end to hide, and a list that arrived with this very loss
-    // already states the whole set. A file that has never been read held nothing.
-    if (!justListed && this.#holdsBackgroundWork()) {
-      // Work an agent launched is held here too, so agents alone can only hide a task's end.
-      const kinds: readonly NativeClaudeBackgroundKind[] = this.#ledger.snapshot().members.length > 0 ? [] : ["task"];
-      this.#ledger.noteCoverageGap(this.#ledgerScope, kinds);
-      this.#invalidateSnapshotKinds(kinds);
-      if (reason !== "unbound-transcript" && (reason !== "unavailable" || this.#transcriptSeen())) {
-        this.#agents.noteCoverageGap(this.#ledgerScope);
-      }
-    }
-    // A loss only explains a count it removed itself.
-    const countsAfter = this.#publishedCounts();
-    if ((countsBefore.tasks !== null && countsAfter.tasks === null)
-      || (countsBefore.shells !== null && countsAfter.shells === null)) this.#withdrawal = `transcript-${reason}`;
+    this.#census.noteTranscriptLoss(reason, {
+      countsBefore,
+      justListed,
+      // A file that has never been read held nothing that could say an agent ended.
+      agentsAffected: reason !== "unbound-transcript" && (reason !== "unavailable" || this.#transcriptSeen()),
+    });
     // Only the claim this lane supported goes unknown. The authenticated hook
     // lane still vouches the run's foreground, its question census, and its
     // scope, so a transcript this controller cannot read must not cost the row
@@ -4974,7 +4458,7 @@ export class NativeClaudeAcquisitionController {
   #emit(): void {
     if (this.#disposed) return;
     const foreground = this.#reducer.snapshot();
-    const counts = this.#publishedCounts();
+    const counts = this.#census.counts();
     const snapshot: NativeClaudeAcquisitionSnapshot = {
       busy: foreground.busy,
       pendingInput: foreground.pendingInput,
@@ -4984,8 +4468,7 @@ export class NativeClaudeAcquisitionController {
       support: NATIVE_CLAUDE_ACQUISITION_SUPPORT,
     };
     const previous = this.#last;
-    const reason = this.#withdrawal ?? "unattributed";
-    this.#withdrawal = null;
+    const reason = this.#census.takeWithdrawalReason();
     if (snapshotsEqual(previous, snapshot)) return;
     this.#last = snapshot;
     this.#reportWithdrawal(previous, snapshot, reason);
@@ -5019,6 +4502,11 @@ function sameExistingDirectory(left: string, right: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** One transcript file's identity, as the token that makes two positions comparable. */
+function sourceTokenOf(identity: NativeJsonlFileIdentity): string {
+  return `${identity.dev}:${identity.ino}`;
 }
 
 function mapTailFailure(reason: NativeJsonlTailFailureReason): NativeClaudeAcquisitionGapReason {
@@ -5235,17 +4723,6 @@ function readRootConversationTitle(
   return null;
 }
 
-/** One background start (no `end`) or end that a persisted row records. */
-interface MembershipChange {
-  readonly id: string;
-  readonly end?: NativeClaudeAgentEnd;
-}
-
-/** A change with the byte offset of its row, which fences an agent's own end. */
-interface PositionedMembershipChange extends MembershipChange {
-  readonly offset: number;
-}
-
 /**
  * The one background start or end a persisted root row records, or null.
  *
@@ -5265,7 +4742,7 @@ interface PositionedMembershipChange extends MembershipChange {
 function readMembershipChange(
   parsed: Record<string, unknown>,
   boundSessionId: string | null,
-): MembershipChange | null {
+): NativeClaudeBackgroundChange | null {
   if (!isRootMembershipRow(parsed, boundSessionId)) return null;
   if (parsed.type === "queue-operation") {
     if (parsed.operation !== NATIVE_QUEUE_ENQUEUE) return null;
@@ -5307,7 +4784,7 @@ const MONITOR_END_NOTICE = new RegExp(
  * output can stand in for either. A command can still print an end notice's exact words;
  * the count is then one low until the next complete list, which names the Monitor again.
  */
-function readTaskNotice(content: unknown): MembershipChange | null {
+function readTaskNotice(content: unknown): NativeClaudeBackgroundChange | null {
   const envelope = singleTaskEnvelope(content);
   if (envelope === null) return null;
   const body = envelope.search(/<(?:event|summary)>/);
@@ -5862,42 +5339,6 @@ function readToken(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed === "" ? null : trimmed;
-}
-
-/**
- * One ROOT `Stop` payload's own count snapshot, or unknown. Absent or unreadable
- * stays unknown: a missing or malformed snapshot is never turned into a 0/0 that
- * the provider did not state.
- */
-function readBackgroundCounts(event: NativeHookEvent): NativeHookBackgroundCounts | null {
-  const counts = (event as { background_counts?: unknown }).background_counts;
-  if (!isRecord(counts)) return null;
-  const tasks = counts.tasks;
-  const shells = counts.shells;
-  if (typeof tasks !== "number" || typeof shells !== "number") return null;
-  if (!Number.isSafeInteger(tasks) || !Number.isSafeInteger(shells) || tasks < 0 || shells < 0) return null;
-  return { tasks, shells };
-}
-
-/**
- * The closed count categories this run's own ROOT `Stop` snapshot says it held an
- * active member of WITHOUT a usable id. Empty when the snapshot carried no such
- * claim. A present-but-unreadable claim names nothing, which is the widest
- * reading: this lane withdraws every category rather than guessing which half of
- * its census a malformed gap statement was talking about.
- */
-function readNativeClaudeBackgroundKindGaps(
-  event: NativeHookEvent,
-): readonly NativeClaudeBackgroundKind[] {
-  const raw = (event as { background_unidentified_kinds?: unknown }).background_unidentified_kinds;
-  if (raw === undefined) return [];
-  if (!Array.isArray(raw) || raw.length === 0) return [...NATIVE_CLAUDE_BACKGROUND_KINDS];
-  const kinds: NativeClaudeBackgroundKind[] = [];
-  for (const entry of raw) {
-    if (!isNativeClaudeBackgroundKind(entry)) return [...NATIVE_CLAUDE_BACKGROUND_KINDS];
-    if (!kinds.includes(entry)) kinds.push(entry);
-  }
-  return kinds;
 }
 
 function snapshotsEqual(

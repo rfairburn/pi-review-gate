@@ -2392,6 +2392,13 @@
         }
       ]
     },
+    "tests/ownership-census.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Claude background evidence and count withdrawal.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/session-host-native-claude-acquisition.test.ts": {
       "triage": "a",
       "reason": "The six transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement, and draining the accepted prompt's recorded monitoring reads — whose settled, gap-free commit proves the original file's identity was accepted — so the single rename onto the now-unheld path cannot collide with them. The two local-command cases check that a command's rows are carried across reads by that same file identity, and that genuine work after them still counts. The running-work case checks that work already counted survives each way a session changes its transcript, and that its end is read from the new file. The cases #790 added or changed run too; the others still run in the Linux full suite.",

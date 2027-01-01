@@ -1055,6 +1055,8 @@ jobs:
       - name: Direct Git clone and failure handling
         timeout-minutes: 3
         run: node --test dist-test/tests/session-host-workspace-clone.test.js
+      - name: Reporter request admission and settlement (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/ownership-reporter.test.js
       - name: Instance processes, Pi conversations and native review evidence (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/arch-instances.test.js
       # #833: twenty session-instance cases run natively on this Windows

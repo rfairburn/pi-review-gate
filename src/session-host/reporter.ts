@@ -44,7 +44,6 @@
 
 import net from "node:net";
 import { NativePersistenceTracker, parseNativePersistenceReceipt, readNativePersistence, type NativePersistenceReceipt } from "./native-persistence";
-import { randomUUID, timingSafeEqual } from "node:crypto";
 import { extractContext, extractToolName, registerHook, type HookHandler } from "../pi";
 import {
   activateOwnedActivity,
@@ -63,10 +62,10 @@ import {
   getSessionHostTitleColumns,
   primeSessionHostStartupMetadata,
 } from "./startup-request";
-import {
-  stageSessionHostPayload,
-  type StagedSessionHostPayload,
-} from "./payload";
+import { tokenMatches, type ReporterOutbound } from "./reporter-calls";
+import { ReporterHostsCalls } from "./reporter-hosts-calls";
+import { ReporterPeerCalls, type PeerSender } from "./reporter-peer-calls";
+import { ReporterSpawnCalls, type SpawnPayloadCustody } from "./reporter-spawn-calls";
 import { observeApplicationEvents, type ObservedEvent } from "./application-events";
 import {
   HOST_BOOTSTRAP_ENV,
@@ -81,28 +80,10 @@ import {
   isValidNativeSessionFile,
   isValidRenameName,
   hasCompleteSessionIdle,
-  requiresRoutedSessionSpawn,
   parseBootstrap,
-  parseHostsRequest,
-  parseSpawnRequest,
-  parsePeerListRequest,
-  parsePeerSendRequest,
-  sessionSpawnOutcomeKind,
   SESSION_MESSAGING_CAPABILITY,
-  SESSION_MESSAGING_MODE,
-  SessionPeerListAssembler,
   type SessionHostPeerDeliverRequest,
   type SessionHostPeerDeliverResult,
-  type SessionHostPeerListResult,
-  type SessionHostPeerSendResult,
-  SESSION_HOSTS_DISCOVERY_MODE,
-  SESSION_SPAWN_ROUTING_MODE,
-  SESSION_SPAWN_CREATE_WORKSPACE_MODE,
-  SESSION_SPAWN_CLONE_WORKSPACE_MODE,
-  SessionHostsResultAssembler,
-  type SessionHostHostsResult,
-  type SessionHostsInspection,
-  type SessionHostsUnavailableReason,
   sanitizeActivityLine,
   type SessionHostBootstrap,
   type SessionHostActivityRequest,
@@ -116,19 +97,9 @@ import {
   type SessionHostShutdownRequest,
   type SessionHostStatus,
   type SessionSpawnInput,
-  type SessionSpawnOutcome,
 } from "./protocol";
 import { isRecord } from "../record-guard";
-import { parseWorkspaceCreation } from "./workspace-creation";
-import {
-  SESSION_PEER_TIMEOUT_MS,
-  isSessionPeerSend,
-  type SessionPeerClient,
-  type SessionPeerListing,
-  type SessionPeerResult,
-  type SessionPeerSend,
-} from "./session-peer";
-import { deliverSessionPeerMessageToPi, isPiWorkerRuntime, readPiModelId } from "./session-peer-pi";
+import { deliverSessionPeerMessageToPi, readPiModelId } from "./session-peer-pi";
 
 declare const module: {
   exports: unknown;
@@ -265,6 +236,16 @@ function discardOutstandingSpawnPayloads(): void {
   owned.clear();
 }
 
+/** The spawn calls decide when a prompt's fate is definite; the lifetime above stays process-wide. */
+const spawnPayloadCustody: SpawnPayloadCustody = Object.freeze({
+  retain: (requestId: string, discard: () => void): void => {
+    outstandingSpawnPayloads().set(requestId, discard);
+  },
+  release: (requestId: string): void => {
+    outstandingSpawnPayloads().delete(requestId);
+  },
+});
+
 /** Diagnostics waiting for an idle connection; the oldest is dropped (and counted) beyond this. */
 const MAX_PENDING_APPLICATION_EVENTS = 256;
 const APPLICATION_EVENT_OUTBOX_KEY = Symbol.for("pi-review-gate.session-host.application-event-outbox.v1");
@@ -289,31 +270,15 @@ function applicationEventOutbox(instanceId: string): ApplicationEventOutbox {
 const DEFAULT_RECONNECT_DELAY_MS = 1_000;
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 3;
 const CONNECT_TIMEOUT_MS = 3_000;
-const DEFAULT_SESSION_SPAWN_TIMEOUT_MS = 65_000;
-/**
- * Caller wait for one explicit clone request (issue #857): above the broker's
- * 375000ms clone deadline, so the broker's own bounded answer arrives first.
- */
-const DEFAULT_SESSION_SPAWN_CLONE_TIMEOUT_MS = 390_000;
 /** Single bounded fallback if a gate restore never reaches its completion boundary. */
 const STARTUP_RESTORE_DEADLINE_MS = 15_000;
 /** Encoded rename/shutdown replies waiting outside Node's bounded writable buffer. */
 const MAX_QUEUED_RENAME_ACKS = 4;
 const MAX_CONCURRENT_SHUTDOWN_REQUESTS = 1;
 const MAX_RECENT_SHUTDOWN_REQUEST_IDS = 64;
-const MAX_CONCURRENT_SPAWN_REQUESTS = 2;
-const MAX_RECENT_SPAWN_REQUEST_IDS = 64;
 const MAX_CONCURRENT_ACTIVITY_REQUESTS = 2;
-const MAX_CONCURRENT_HOSTS_REQUESTS = 2;
-const MAX_RECENT_HOSTS_REQUEST_IDS = 64;
-/** Caller deadline for one read-only discovery answer; above the broker's own deadline. */
-const DEFAULT_SESSION_HOSTS_TIMEOUT_MS = 10_000;
 const MAX_RECENT_ACTIVITY_REQUEST_IDS = 64;
-const MAX_CONCURRENT_PEER_REQUESTS = 2;
-const MAX_RECENT_PEER_REQUEST_IDS = 64;
 const MAX_RECENT_PEER_DELIVERIES = 64;
-/** Caller deadline for one SessionPeers list/send answer; above the broker's own deadline. */
-const DEFAULT_SESSION_PEER_TIMEOUT_MS = SESSION_PEER_TIMEOUT_MS + 2_000;
 
 export interface SessionHostReporterOptions {
   /** Test seam: reconnect delay. Production default is 1000ms. */
@@ -453,12 +418,6 @@ function readNativeSession(context: unknown): NativeSessionRead | undefined {
   } catch {
     return undefined;
   }
-}
-
-function tokenMatches(candidate: string, expected: string): boolean {
-  const left = Buffer.from(candidate, "utf8");
-  const right = Buffer.from(expected, "utf8");
-  return left.length === right.length && timingSafeEqual(left, right);
 }
 
 /** Pure fail-closed predicate used immediately before and after the public rename setter. */
@@ -677,42 +636,6 @@ interface ReporterHandle {
   spawnCapability?: SessionHostSpawnCapability;
 }
 
-interface PendingHostsCall {
-  readonly socket: net.Socket;
-  readonly generation: number;
-  readonly assembler: SessionHostsResultAssembler;
-  readonly resolve: (inspection: SessionHostsInspection) => void;
-  readonly timer: NodeJS.Timeout;
-  readonly signal?: AbortSignal;
-  readonly abortListener?: () => void;
-}
-
-interface PendingPeerCall {
-  readonly kind: "list" | "send";
-  readonly socket: net.Socket;
-  readonly generation: number;
-  readonly resolve: (value: SessionPeerListing | SessionPeerResult) => void;
-  readonly timer: NodeJS.Timeout;
-  readonly assembler: SessionPeerListAssembler | undefined;
-  readonly signal?: AbortSignal;
-  readonly abortListener?: () => void;
-}
-
-const UNAVAILABLE_PEER_LISTING: SessionPeerListing = Object.freeze({ outcome: "unavailable", peers: Object.freeze([]) });
-
-interface PendingSpawnCall {
-  readonly socket: net.Socket;
-  readonly generation: number;
-  readonly resolve: (outcome: SessionSpawnOutcome) => void;
-  readonly timer: NodeJS.Timeout;
-  /** Identity-checked ownership of the staged prompt until the host consumes it. */
-  readonly discard: () => void;
-  /** True only for an explicit clone request: the one request a `cloneFailure` reason may answer. */
-  readonly clone: boolean;
-  readonly signal?: AbortSignal;
-  readonly abortListener?: () => void;
-}
-
 function createReporter(
   pi: unknown,
   sticky: StickyState,
@@ -790,15 +713,7 @@ function createReporter(
   const pendingShutdownRequestIds = new Set<string>();
   const pendingActivityRequestIds = new Set<string>();
   const recentActivityRequestIds = new Set<string>();
-  const pendingSpawnCalls = new Map<string, PendingSpawnCall>();
-  const recentSpawnRequestIds = new Set<string>();
-  const pendingHostsCalls = new Map<string, PendingHostsCall>();
-  const recentHostsRequestIds = new Set<string>();
-  const pendingPeerCalls = new Map<string, PendingPeerCall>();
-  const recentPeerRequestIds = new Set<string>();
   const recentPeerDeliveries = new Map<string, SessionHostPeerDeliverResult>();
-  /** Opt-in SessionPeers messaging, fixed by the immutable host-issued bootstrap marker. */
-  const messagingEnabled = bootstrap.sessionMessaging === SESSION_MESSAGING_MODE;
   const recentShutdownRequests = new Map<string, {
     expectedSessionId: string;
     expectedSessionEpoch: number;
@@ -1093,352 +1008,19 @@ function createReporter(
     }
   };
 
-  const rememberSpawnRequestId = (requestId: string): void => {
-    recentSpawnRequestIds.delete(requestId);
-    recentSpawnRequestIds.add(requestId);
-    while (recentSpawnRequestIds.size > MAX_RECENT_SPAWN_REQUEST_IDS) {
-      const oldest = recentSpawnRequestIds.values().next().value as string | undefined;
-      if (oldest === undefined) break;
-      recentSpawnRequestIds.delete(oldest);
-    }
-  };
-
-  const settleSpawnCall = (
-    requestId: string,
-    pending: PendingSpawnCall,
-    outcome: SessionSpawnOutcome,
-  ): boolean => {
-    if (pendingSpawnCalls.get(requestId) !== pending) return false;
-    pendingSpawnCalls.delete(requestId);
-    clearTimeout(pending.timer);
-    if (pending.signal && pending.abortListener) {
-      pending.signal.removeEventListener("abort", pending.abortListener);
-    }
-    // A definite acknowledgement settles payload transfer: failed/started
-    // removes the ownership handle (a started host already consumed the file).
-    // Unknown sends retain inode-checked ownership through reconnect/reload
-    // until terminal shutdown or process exit.
-    if (sessionSpawnOutcomeKind(outcome) !== "unknown") {
-      pending.discard();
-      outstandingSpawnPayloads().delete(requestId);
-    }
-    rememberSpawnRequestId(requestId);
-    try {
-      pending.resolve(outcome);
-    } catch {
-      // A cancelled/stale model callback cannot affect the transport.
-    }
-    return true;
-  };
-
-  const settleSpawnCallsForConnection = (
-    candidate: net.Socket,
-    generation: number | undefined,
-    outcome: SessionSpawnOutcome = "unknown",
-  ): void => {
-    for (const [requestId, pending] of [...pendingSpawnCalls]) {
-      if (pending.socket === candidate && (generation === undefined || pending.generation === generation)) {
-        settleSpawnCall(requestId, pending, outcome);
-      }
-    }
-  };
-
-  // Advertise and enforce the same capabilities before staging any payload.
-  const routing = bootstrap.spawnRouting === SESSION_SPAWN_ROUTING_MODE;
-  const canCreate = routing && bootstrap.spawnCreateWorkspace === SESSION_SPAWN_CREATE_WORKSPACE_MODE;
-  const canClone = canCreate && bootstrap.spawnCloneWorkspace === SESSION_SPAWN_CLONE_WORKSPACE_MODE;
-
-  const requestSessionSpawn = (input: SessionSpawnInput, signal?: AbortSignal): Promise<SessionSpawnOutcome> => {
-    if (signal?.aborted || shutdownRequested || !active || connecting || !socket || socket.destroyed) {
-      return Promise.resolve("failed"); // Definitely not sent: no child was requested.
-    }
-    if (pendingSpawnCalls.size >= MAX_CONCURRENT_SPAWN_REQUESTS) return Promise.resolve("failed");
-    const payloadDir = bootstrap.payloadDir;
-    if (typeof payloadDir !== "string" || payloadDir.length === 0) {
-      // No host-owned payload namespace: withhold long-prompt delivery rather
-      // than falling back to an inline (bounded) prompt frame.
-      return Promise.resolve("failed");
-    }
-
-    let fields: SessionSpawnInput;
-    try {
-      const { workspace, title, prompt, host, kind, createWorkspace } = input;
-      fields = { workspace, title, prompt, host, kind, createWorkspace: parseWorkspaceCreation(createWorkspace) };
-    } catch {
-      return Promise.resolve("failed");
-    }
-    if (typeof fields.prompt !== "string" || fields.prompt.length === 0 || fields.prompt.includes("\0")) {
-      return Promise.resolve("failed");
-    }
-    const creation = fields.createWorkspace;
-    const clone = typeof creation === "object";
-    const routed = requiresRoutedSessionSpawn(fields);
-    if ((routed && !routing) || (creation && !canCreate) || (clone && !canClone)) {
-      return Promise.resolve("failed");
-    }
-    let staged: StagedSessionHostPayload;
-    try {
-      // JSON preserves the exact JavaScript text (including lone surrogates)
-      // that a raw UTF-8 encoding would replace.
-      staged = stageSessionHostPayload(payloadDir, JSON.stringify(fields.prompt));
-    } catch {
-      return Promise.resolve("failed"); // Nothing reached the wire.
-    }
-    const requestId = randomUUID();
-    const requestCandidate: unknown = {
-      version: 1,
-      type: routed ? "spawn_routed_request" : "spawn_request",
-      instanceId: bootstrap.instanceId,
-      generation: bootstrap.generation,
-      token: bootstrap.token,
-      requestId,
-      workspace: fields.workspace,
-      title: fields.title,
-      payload: staged.descriptor,
-      ...(fields.host === undefined ? {} : { host: fields.host }),
-      ...(fields.kind === undefined ? {} : { kind: fields.kind }),
-      ...(creation === undefined ? {} : { createWorkspace: creation }),
-    };
-    const validated = parseSpawnRequest(requestCandidate);
-    if (!validated) {
-      staged.discard(); // Definitely not sent.
-      return Promise.resolve("failed");
-    }
-    let frame: string;
-    try {
-      frame = encodeFrame(validated);
-    } catch {
-      staged.discard(); // Transport bounds reject before sending.
-      return Promise.resolve("failed");
-    }
-
-    const candidate = socket;
-    const generation = sessionGeneration;
-    return new Promise<SessionSpawnOutcome>((resolve) => {
-      let pending!: PendingSpawnCall;
-      const timer = setTimeout(() => settleSpawnCall(requestId, pending, "unknown"), Math.max(
-        0,
-        clone
-          ? options.cloneSpawnTimeoutMs ?? DEFAULT_SESSION_SPAWN_CLONE_TIMEOUT_MS
-          : options.spawnTimeoutMs ?? DEFAULT_SESSION_SPAWN_TIMEOUT_MS,
-      ));
-      timer.unref?.();
-      const abortListener = signal ? () => settleSpawnCall(requestId, pending, "unknown") : undefined;
-      pending = {
-        socket: candidate,
-        generation,
-        resolve,
-        timer,
-        discard: staged.discard,
-        clone,
-        ...(signal ? { signal } : {}),
-        ...(abortListener ? { abortListener } : {}),
-      };
-      pendingSpawnCalls.set(requestId, pending);
-      outstandingSpawnPayloads().set(requestId, staged.discard);
-      if (signal && abortListener) signal.addEventListener("abort", abortListener, { once: true });
-      if (signal?.aborted) {
-        settleSpawnCall(requestId, pending, "failed"); // Still before the synchronous write.
-        return;
-      }
-      if (!active || shutdownRequested || generation !== sessionGeneration || candidate !== socket || candidate.destroyed) {
-        // Still before the write: the broker cannot have seen it.
-        settleSpawnCall(requestId, pending, "failed");
-        return;
-      }
-      // Once socket.write is accepted, cancellation/disconnect is unknown:
-      // the host may already be reading or have created the child. Requests are
-      // never replayed. The broker owns successful payload consumption; an
-      // unread staged file stays until that host-owned namespace is released.
-      // A synchronous write refusal accepted nothing, so its still-owned file
-      // is discarded while the launch outcome stays conservatively unknown.
-      if (!tryWriteFrame(frame)) {
-        staged.discard();
-        outstandingSpawnPayloads().delete(requestId);
-        settleSpawnCall(requestId, pending, "unknown");
-      }
-    });
-  };
-
-  const hostsUnavailable = (reason: SessionHostsUnavailableReason): SessionHostsInspection =>
-    Object.freeze({ outcome: "unavailable", reason });
-
-  const settleHostsCall = (requestId: string, pending: PendingHostsCall, inspection: SessionHostsInspection): boolean => {
-    if (pendingHostsCalls.get(requestId) !== pending) return false;
-    pendingHostsCalls.delete(requestId);
-    clearTimeout(pending.timer);
-    if (pending.signal && pending.abortListener) pending.signal.removeEventListener("abort", pending.abortListener);
-    recentHostsRequestIds.delete(requestId);
-    recentHostsRequestIds.add(requestId);
-    while (recentHostsRequestIds.size > MAX_RECENT_HOSTS_REQUEST_IDS) {
-      const oldest = recentHostsRequestIds.values().next().value as string | undefined;
-      if (oldest === undefined) break;
-      recentHostsRequestIds.delete(oldest);
-    }
-    try {
-      pending.resolve(inspection);
-    } catch {
-      // A cancelled/stale model callback cannot affect the transport.
-    }
-    return true;
-  };
-
-  const settleHostsCallsForConnection = (candidate: net.Socket, generation: number | undefined): void => {
-    for (const [requestId, pending] of [...pendingHostsCalls]) {
-      if (pending.socket === candidate && (generation === undefined || pending.generation === generation)) {
-        settleHostsCall(requestId, pending, hostsUnavailable("disconnected"));
-      }
-    }
-  };
-
-  /**
-   * One read-only SessionHosts inspection on the current authenticated
-   * connection. Never connects, reconnects, launches, or retries; any timeout,
-   * cancellation, disconnect, or malformed reply is "unavailable", which is
-   * never a claim that no hosts exist.
-   */
-  const requestSessionHosts = (signal?: AbortSignal): Promise<SessionHostsInspection> => {
-    if (signal?.aborted) return Promise.resolve(hostsUnavailable("cancelled"));
-    if (bootstrap.sessionHosts !== SESSION_HOSTS_DISCOVERY_MODE || bootstrap.spawnRouting !== SESSION_SPAWN_ROUTING_MODE) {
-      return Promise.resolve(hostsUnavailable("host-unavailable"));
-    }
-    if (shutdownRequested || !active || connecting || !socket || socket.destroyed) {
-      return Promise.resolve(hostsUnavailable("not-connected"));
-    }
-    if (pendingHostsCalls.size >= MAX_CONCURRENT_HOSTS_REQUESTS) return Promise.resolve(hostsUnavailable("busy"));
-    const requestId = randomUUID();
-    const request = parseHostsRequest({
-      version: 1,
-      type: "hosts_request",
-      instanceId: bootstrap.instanceId,
-      generation: bootstrap.generation,
-      token: bootstrap.token,
-      requestId,
-    });
-    if (!request) return Promise.resolve(hostsUnavailable("protocol"));
-    let frame: string;
-    try {
-      frame = encodeFrame(request);
-    } catch {
-      return Promise.resolve(hostsUnavailable("protocol"));
-    }
-    const candidate = socket;
-    const generation = sessionGeneration;
-    return new Promise<SessionHostsInspection>((resolve) => {
-      let pending!: PendingHostsCall;
-      const timer = setTimeout(
-        () => settleHostsCall(requestId, pending, hostsUnavailable("timeout")),
-        Math.max(0, options.hostsTimeoutMs ?? DEFAULT_SESSION_HOSTS_TIMEOUT_MS),
-      );
-      timer.unref?.();
-      const abortListener = signal ? () => settleHostsCall(requestId, pending, hostsUnavailable("cancelled")) : undefined;
-      pending = {
-        socket: candidate,
-        generation,
-        assembler: new SessionHostsResultAssembler(requestId),
-        resolve,
-        timer,
-        ...(signal ? { signal } : {}),
-        ...(abortListener ? { abortListener } : {}),
-      };
-      pendingHostsCalls.set(requestId, pending);
-      if (signal && abortListener) signal.addEventListener("abort", abortListener, { once: true });
-      if (signal?.aborted) {
-        settleHostsCall(requestId, pending, hostsUnavailable("cancelled"));
-        return;
-      }
-      if (!active || shutdownRequested || generation !== sessionGeneration || candidate !== socket || candidate.destroyed) {
-        settleHostsCall(requestId, pending, hostsUnavailable("not-connected"));
-        return;
-      }
-      if (!tryWriteFrame(frame)) settleHostsCall(requestId, pending, hostsUnavailable("disconnected"));
-    });
-  };
-
-  /** Routes one authenticated discovery page; false means the connection was closed for a protocol violation. */
-  const processHostsResult = (candidate: net.Socket, generation: number, page: SessionHostHostsResult): boolean => {
-    if (page.instanceId !== bootstrap.instanceId || page.generation !== bootstrap.generation
-      || !tokenMatches(page.token, bootstrap.token)) {
-      candidate.destroy();
-      return false;
-    }
-    const pending = pendingHostsCalls.get(page.requestId);
-    if (!pending) {
-      if (recentHostsRequestIds.has(page.requestId)) return true; // Late page after timeout/cancellation.
-      candidate.destroy();
-      return false;
-    }
-    if (pending.socket !== candidate || pending.generation !== generation) {
-      settleHostsCall(page.requestId, pending, hostsUnavailable("protocol"));
-      candidate.destroy();
-      return false;
-    }
-    const step = pending.assembler.accept(page);
-    if (step.status === "pending") return true;
-    if (step.status === "complete") {
-      settleHostsCall(page.requestId, pending, Object.freeze({ outcome: "complete", snapshot: step.snapshot }));
-      return true;
-    }
-    if (step.status === "unavailable") {
-      settleHostsCall(page.requestId, pending, hostsUnavailable("host-unavailable"));
-      return true;
-    }
-    // Out-of-order, inconsistent, duplicate, or over-bound pages: never partial.
-    settleHostsCall(page.requestId, pending, hostsUnavailable("protocol"));
-    candidate.destroy();
-    return false;
-  };
-
   // ------------------------------------------------------------------
-  // SessionPeers / SessionSend messaging (issue #1020; opt-in grant only)
+  // Outgoing requests. Each operation owns its calls from admission to
+  // settlement; the reporter lends it only the live connection and, for
+  // messaging, proof of the sending conversation.
   // ------------------------------------------------------------------
-
-  const rememberPeerRequestId = (requestId: string): void => {
-    recentPeerRequestIds.delete(requestId);
-    recentPeerRequestIds.add(requestId);
-    while (recentPeerRequestIds.size > MAX_RECENT_PEER_REQUEST_IDS) {
-      const oldest = recentPeerRequestIds.values().next().value as string | undefined;
-      if (oldest === undefined) break;
-      recentPeerRequestIds.delete(oldest);
-    }
-  };
-
-  const settlePeerCall = (
-    requestId: string,
-    pending: PendingPeerCall,
-    value: SessionPeerListing | SessionPeerResult,
-  ): boolean => {
-    if (pendingPeerCalls.get(requestId) !== pending) return false;
-    pendingPeerCalls.delete(requestId);
-    clearTimeout(pending.timer);
-    if (pending.signal && pending.abortListener) pending.signal.removeEventListener("abort", pending.abortListener);
-    rememberPeerRequestId(requestId);
-    try {
-      pending.resolve(value);
-    } catch {
-      // A cancelled/stale model callback cannot affect the transport.
-    }
-    return true;
-  };
-
-  /** After the write a lost send may have been delivered (unknown); a lost listing is unavailable. */
-  const peerLost = (pending: PendingPeerCall): SessionPeerListing | SessionPeerResult =>
-    pending.kind === "list" ? UNAVAILABLE_PEER_LISTING : "unknown";
-
-  const settlePeerCallsForConnection = (candidate: net.Socket, generation: number | undefined): void => {
-    for (const [requestId, pending] of [...pendingPeerCalls]) {
-      if (pending.socket === candidate && (generation === undefined || pending.generation === generation)) {
-        settlePeerCall(requestId, pending, peerLost(pending));
-      }
-    }
-  };
 
   /**
    * The sender's exact current conversation, only when the host has (or will,
    * in stream order) observe that same tuple in an already-written status.
    */
-  const provenSenderTuple = (): { sessionId: string; sessionEpoch: number } | undefined => {
-    if (startupStatusPending || drainPending || !contextModeIsTui(currentContext)) return undefined;
+  const provenSenderTuple = (): PeerSender | undefined => {
+    // A shutdown still being decided already refuses to speak for this conversation.
+    if (shutdownInProgress || startupStatusPending || drainPending || !contextModeIsTui(currentContext)) return undefined;
     refreshNativeSession(currentContext);
     if (!nativeSession || !lastSnapshot || !snapshotQueued) return undefined;
     const observed = lastSnapshot.nativeSession;
@@ -1448,137 +1030,23 @@ function createReporter(
     return { sessionId: nativeSession.sessionId, sessionEpoch: nativeSession.epoch };
   };
 
-  /**
-   * One SessionPeers call on the current authenticated connection. Never
-   * connects, reconnects, or retries. Before the write every failure is
-   * definite (`unavailable`/`refused`); afterwards a deadline, cancellation,
-   * or disconnect is `unknown` for a send and `unavailable` for a listing.
-   */
-  const requestPeerCall = (
-    kind: "list" | "send",
-    send: SessionPeerSend | undefined,
-    signal: AbortSignal | undefined,
-  ): Promise<SessionPeerListing | SessionPeerResult> => {
-    const notSent: SessionPeerListing | SessionPeerResult = kind === "list" ? UNAVAILABLE_PEER_LISTING : "unavailable";
-    try {
-      if (signal?.aborted) return Promise.resolve(notSent);
-    } catch {
-      return Promise.resolve(notSent);
-    }
-    if (!messagingEnabled || isPiWorkerRuntime()) {
-      return Promise.resolve(kind === "list" ? { outcome: "refused", peers: [] } : "refused");
-    }
-    if (shutdownRequested || shutdownInProgress || !active || connecting || !socket || socket.destroyed) {
-      return Promise.resolve(notSent);
-    }
-    if (pendingPeerCalls.size >= MAX_CONCURRENT_PEER_REQUESTS) return Promise.resolve(notSent);
-    const sender = provenSenderTuple();
-    if (!sender) return Promise.resolve(notSent);
-    const requestId = randomUUID();
-    const base = {
-      version: 1,
-      instanceId: bootstrap.instanceId,
-      generation: bootstrap.generation,
-      token: bootstrap.token,
-      requestId,
-      senderSessionId: sender.sessionId,
-      senderSessionEpoch: sender.sessionEpoch,
-    };
-    const request = kind === "list"
-      ? parsePeerListRequest({ ...base, type: "peer_list_request" })
-      : parsePeerSendRequest({ ...base, type: "peer_send_request", send });
-    if (!request) return Promise.resolve(kind === "list" ? UNAVAILABLE_PEER_LISTING : "refused");
-    let frame: string;
-    try {
-      frame = encodeFrame(request);
-    } catch {
-      return Promise.resolve(kind === "list" ? UNAVAILABLE_PEER_LISTING : "refused");
-    }
-    const candidate = socket;
-    const generation = sessionGeneration;
-    return new Promise<SessionPeerListing | SessionPeerResult>((resolve) => {
-      let pending!: PendingPeerCall;
-      const timer = setTimeout(
-        () => settlePeerCall(requestId, pending, peerLost(pending)),
-        Math.max(0, options.peerTimeoutMs ?? DEFAULT_SESSION_PEER_TIMEOUT_MS),
-      );
-      timer.unref?.();
-      const abortListener = signal ? () => settlePeerCall(requestId, pending, peerLost(pending)) : undefined;
-      pending = {
-        kind,
-        socket: candidate,
-        generation,
-        resolve,
-        timer,
-        assembler: kind === "list" ? new SessionPeerListAssembler(requestId) : undefined,
-        ...(signal ? { signal } : {}),
-        ...(abortListener ? { abortListener } : {}),
-      };
-      pendingPeerCalls.set(requestId, pending);
-      if (signal && abortListener) signal.addEventListener("abort", abortListener, { once: true });
-      if (signal?.aborted || !active || shutdownRequested || generation !== sessionGeneration
-        || candidate !== socket || candidate.destroyed) {
-        settlePeerCall(requestId, pending, notSent); // Still before the write.
-        return;
-      }
-      // A synchronous write refusal accepted nothing.
-      if (!tryWriteFrame(frame)) settlePeerCall(requestId, pending, notSent);
-    });
+  const outbound: ReporterOutbound = {
+    ready: () => active && !shutdownRequested && !connecting && socket !== undefined && !socket.destroyed,
+    link: () => socket && { socket, generation: sessionGeneration },
+    live: (link) => active && !shutdownRequested && link.generation === sessionGeneration
+      && socket !== undefined && link.socket === socket && !socket.destroyed,
+    write: tryWriteFrame,
   };
+  const spawnCalls = new ReporterSpawnCalls(bootstrap, outbound, spawnPayloadCustody, options);
+  const hostsCalls = new ReporterHostsCalls(bootstrap, outbound, () => options.hostsTimeoutMs);
+  const peerCalls = new ReporterPeerCalls(bootstrap, { ...outbound, provenSender: provenSenderTuple }, () => options.peerTimeoutMs);
+  const messagingEnabled = peerCalls.granted;
 
-  const messagingClient: SessionPeerClient = Object.freeze({
-    peers: (signal?: AbortSignal): Promise<SessionPeerListing> =>
-      requestPeerCall("list", undefined, signal) as Promise<SessionPeerListing>,
-    send: (input: SessionPeerSend, signal?: AbortSignal): Promise<SessionPeerResult> => {
-      let candidate: unknown;
-      try {
-        // Copy exactly the three contract fields once; extra caller keys never reach the wire.
-        candidate = { hostId: input.hostId, sessionId: input.sessionId, message: input.message };
-      } catch {
-        return Promise.resolve("refused");
-      }
-      if (!isSessionPeerSend(candidate)) return Promise.resolve("refused");
-      return requestPeerCall("send", candidate, signal) as Promise<SessionPeerResult>;
-    },
-  });
-
-  /** Routes one authenticated list page or send result; false means the connection was closed. */
-  const processPeerResult = (
-    candidate: net.Socket,
-    generation: number,
-    message: SessionHostPeerListResult | SessionHostPeerSendResult,
-  ): boolean => {
-    if (message.instanceId !== bootstrap.instanceId || message.generation !== bootstrap.generation
-      || !tokenMatches(message.token, bootstrap.token)) {
-      candidate.destroy();
-      return false;
-    }
-    const pending = pendingPeerCalls.get(message.requestId);
-    if (!pending) {
-      if (recentPeerRequestIds.has(message.requestId)) return true; // Late reply after timeout/cancellation.
-      candidate.destroy();
-      return false;
-    }
-    const expectedKind = message.type === "peer_list_result" ? "list" : "send";
-    if (pending.socket !== candidate || pending.generation !== generation || pending.kind !== expectedKind) {
-      settlePeerCall(message.requestId, pending, peerLost(pending));
-      candidate.destroy();
-      return false;
-    }
-    if (message.type === "peer_send_result") {
-      settlePeerCall(message.requestId, pending, message.result);
-      return true;
-    }
-    const step = pending.assembler!.accept(message);
-    if (step.status === "pending") return true;
-    if (step.status === "done") {
-      settlePeerCall(message.requestId, pending, step.listing);
-      return true;
-    }
-    // Out-of-order, inconsistent, or over-bound pages: never a partial listing.
-    settlePeerCall(message.requestId, pending, UNAVAILABLE_PEER_LISTING);
-    candidate.destroy();
-    return false;
+  /** Calls written on a lost connection can never be answered; each operation settles its own. */
+  const settleCallsOn = (lost: net.Socket, generation?: number): void => {
+    spawnCalls.disconnected(lost, generation);
+    hostsCalls.disconnected(lost, generation);
+    peerCalls.disconnected(lost, generation);
   };
 
   /** Writes one bounded control reply, queueing behind backpressure within the shared bound. */
@@ -1703,9 +1171,7 @@ function createReporter(
     inboundBuffer = Buffer.alloc(0);
     if (socket) {
       const stale = socket;
-      settleSpawnCallsForConnection(stale, undefined, "unknown");
-      settleHostsCallsForConnection(stale, undefined);
-      settlePeerCallsForConnection(stale, undefined);
+      settleCallsOn(stale);
       socket = undefined;
       stale.removeAllListeners();
       try {
@@ -1823,9 +1289,7 @@ function createReporter(
     candidate.on("close", () => {
       candidate.setTimeout(0);
       if (candidate !== socket) return;
-      settleSpawnCallsForConnection(candidate, generation, "unknown");
-      settleHostsCallsForConnection(candidate, generation);
-      settlePeerCallsForConnection(candidate, generation);
+      settleCallsOn(candidate, generation);
       socket = undefined;
       connecting = false;
       drainPending = false;
@@ -2752,37 +2216,14 @@ function createReporter(
       candidate.destroy(); // Reporter accepts only authenticated host commands.
       return false;
     }
-    if (message.type === "spawn_result") {
-      if (message.instanceId !== bootstrap.instanceId || message.generation !== bootstrap.generation) {
-        candidate.destroy();
-        return false;
-      }
-      const pending = pendingSpawnCalls.get(message.requestId);
-      if (!pending) {
-        if (recentSpawnRequestIds.has(message.requestId)) return true; // Late result after timeout/cancellation.
-        candidate.destroy();
-        return false;
-      }
-      if (pending.socket !== candidate || pending.generation !== generation) {
-        candidate.destroy();
-        return false;
-      }
-      // A confirmed launch may carry the started child's public address; a
-      // definite failure of a clone request (only) may carry its fixed reason. A
-      // reason on any other request is dropped, never the failure itself.
-      settleSpawnCall(message.requestId, pending, message.address !== undefined
-        ? Object.freeze({ outcome: "started" as const, address: Object.freeze({ ...message.address }) })
-        : message.cloneFailure !== undefined && pending.clone
-          ? Object.freeze({ outcome: "failed" as const, cloneFailure: message.cloneFailure })
-          : message.outcome);
-      return !candidate.destroyed;
-    }
-    if (message.type === "hosts_result") {
-      return processHostsResult(candidate, generation, message) && !candidate.destroyed;
-    }
-    if (messagingEnabled && (message.type === "peer_list_result" || message.type === "peer_send_result")) {
-      return processPeerResult(candidate, generation, message) && !candidate.destroyed;
-    }
+    const link = { socket: candidate, generation };
+    const answered = message.type === "spawn_result" ? spawnCalls.accept(link, message)
+      : message.type === "hosts_result" ? hostsCalls.accept(link, message)
+      : messagingEnabled && (message.type === "peer_list_result" || message.type === "peer_send_result")
+        ? peerCalls.accept(link, message)
+      : undefined;
+    if (answered === false) candidate.destroy(); // A reply no call of ours can own is a protocol failure.
+    if (answered !== undefined) return answered && !candidate.destroyed;
     if (messagingEnabled && message.type === "peer_deliver_request") {
       processPeerDeliver(candidate, generation, message);
       return !candidate.destroyed;
@@ -2948,16 +2389,16 @@ function createReporter(
   const spawnCapability: SessionHostSpawnCapability | undefined = bootstrap.payloadDir === undefined
     ? undefined
     : Object.freeze({
-      spawn: requestSessionSpawn,
+      spawn: (input: SessionSpawnInput, signal?: AbortSignal) => spawnCalls.spawn(input, signal),
       // 0 is deliberately invalid: without a host-issued visible-layout budget
       // the model-visible tool must not invent a constant width recommendation.
       titleColumns: titleColumns ?? 0,
-      routing,
-      ...(canCreate ? { createWorkspace: true } : {}),
-      ...(canClone ? { cloneWorkspace: true } : {}),
-      ...(routing && bootstrap.sessionHosts === SESSION_HOSTS_DISCOVERY_MODE ? { inspectHosts: requestSessionHosts } : {}),
+      routing: spawnCalls.routing,
+      ...(spawnCalls.createsWorkspace ? { createWorkspace: true } : {}),
+      ...(spawnCalls.clonesWorkspace ? { cloneWorkspace: true } : {}),
+      ...(hostsCalls.offered ? { inspectHosts: (signal?: AbortSignal) => hostsCalls.inspect(signal) } : {}),
       // SessionPeers/SessionSend exists only under the host's opt-in grant.
-      ...(messagingEnabled ? { messaging: messagingClient } : {}),
+      ...(messagingEnabled ? { messaging: peerCalls.client } : {}),
     });
 
   const teardown = (): void => {

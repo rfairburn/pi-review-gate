@@ -123,20 +123,33 @@ const LITERAL_PATHS = { GIT_LITERAL_PATHSPECS: "1" };
 
 async function gitOut(repoPath: string, args: readonly string[], env?: Record<string, string>): Promise<string> {
   try {
-    // Some callers write: a private index, or objects such as those of `add` and `write-tree`.
-    const { stdout } = await settleWritingChild(execFileAsync(
+    const running = execFileAsync(
       "git",
       ["-C", repoPath, ...args],
       { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: SALVAGE_GIT_TIMEOUT_MS, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...env } },
-    ));
-    return stdout;
+    );
+    // At the time limit Node drops unread output, then kills. A child that had already exited still
+    // succeeds, with `child.killed` false, so remember the attempt: its output may be incomplete.
+    const { child } = running;
+    const kill = child.kill;
+    let killAttempted = false;
+    child.kill = (signal) => { killAttempted = true; return kill.call(child, signal); };
+    try {
+      // Some callers write: a private index, or objects such as those of `add` and `write-tree`.
+      const { stdout } = await settleWritingChild(running);
+      if (!killAttempted) return stdout;
+    } finally {
+      child.kill = kill;
+    }
   } catch (error) {
     if (isCleanupUnconfirmed(error)) throw error;
     const { stderr: output, killed, code } = error as { stderr?: string; killed?: boolean; code?: unknown };
-    if (killed && code === null) throw new Error(`git ${args[0]} timed out after ${SALVAGE_GIT_TIMEOUT_MS / 1_000} seconds`);
-    const stderr = output?.trim();
-    throw new Error(stderr ? `git ${args[0]} failed: ${stderr}` : `git ${args[0]} failed`);
+    if (!killed || code !== null) {
+      const stderr = output?.trim();
+      throw new Error(stderr ? `git ${args[0]} failed: ${stderr}` : `git ${args[0]} failed`);
+    }
   }
+  throw new Error(`git ${args[0]} timed out after ${SALVAGE_GIT_TIMEOUT_MS / 1_000} seconds`);
 }
 
 export async function treeShaOf(repoPath: string, commitSha: string): Promise<string> {

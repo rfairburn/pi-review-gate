@@ -2,19 +2,20 @@
  * Narrow per-kind lifecycle capability types for the extracted task runners
  * (research / in-place / wave), #237. Types only — every capability is
  * implemented live by the background controller, whose durable state
- * (groups/task records, runtimes and leases, save/steering tails, command
- * transitions, gate installation) never leaves it. Capability objects hold no
- * state and are never cached by the runners: the narrow interfaces exist so
- * each runner receives exactly the authority it uses (no universal host bag),
- * while all mutable truth stays in the controller and is passed by reference.
+ * (groups/task records, save/steering tails, command transitions, gate
+ * installation) never leaves it, or by ./worker-dispatch for runs and leases.
+ * Capability objects hold no state and are never cached by the runners: the
+ * narrow interfaces exist so each runner receives exactly the authority it uses
+ * (no universal host bag), while all mutable truth stays with its owner.
  */
 import type { ExecutorPoolEntry, ReviewGateConfig } from "../config";
-import type { ExecutorPoolAssignment, ExecutorPoolLease, ExecutorPoolScheduler } from "./executor-pool";
+import type { ExecutorFailoverPool, ExecutorPoolAssignment, ExecutorPoolLease } from "./executor-pool";
 import type { BackgroundExecutionGroup } from "./background-group-store";
 import type { BackgroundCommandRecord, BackgroundTaskRecord } from "./task-state";
 import type { ConflictGate } from "./conflict-gate-store";
 import type { ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
 import type { SubtaskWakeKind } from "./subtask-notifications";
+import type { WorkerRunReports } from "./worker-dispatch";
 
 /** The save() result shape the runners observe for persisted-snapshot sync. */
 export interface PersistedGroupRevision {
@@ -35,30 +36,6 @@ export type WakeKind = SubtaskWakeKind;
 export interface EventSnapshot {
   group: BackgroundExecutionGroup;
   task: BackgroundTaskRecord;
-}
-
-/**
- * The controller's registered runtime handle for one dispatched task, passed
- * and mutated by reference (live-control bookkeeping happens on this object).
- */
-export interface RuntimeTaskHandle {
-  abort: AbortController;
-  promise: Promise<void>;
-  /** ISO start of this run; separates its incidents from an earlier run's. */
-  startedAt?: string;
-  control?: ExecutorLiveControl;
-  controlStatus: "pending" | "registered" | "closed";
-  /**
-   * #815: capture can leave an owned Git child whose close was never confirmed
-   * BEFORE any executor operation record exists, so the operation-record
-   * fallback in `settleInterrupt` cannot see it. The launch rejection records
-   * the diagnostic here and the interrupt consults it before that fallback.
-   * #1202: a review capture's Git child that never confirmed its exit is
-   * recorded here too, from a launch rejection or a settled worker result.
-   */
-  captureCloseUnconfirmed?: string;
-  /** A materialized gate already notified the owner during this launch. */
-  conflictWakeSent?: boolean;
 }
 
 /** Durable save and association publication (the controller's tail orderings). */
@@ -108,12 +85,12 @@ export interface LifecycleConfig {
   admittedPiCommand?(group: BackgroundExecutionGroup): string | undefined;
 }
 
-/** Live executor scheduling: the pool object and live route derivation. */
+/** Live executor scheduling: failover leases and live route derivation. */
 export interface LifecycleExecutor {
   /** Live dispatch route for one group (scheduled pin resolution). */
   routeOf(group: BackgroundExecutionGroup): ExecutorPoolEntry[];
-  /** The controller's pool scheduling object (replaced on restore). */
-  pool(): ExecutorPoolScheduler;
+  /** The current worker pool; a wave keeps the one it started with (replaced on restore). */
+  pool(): ExecutorFailoverPool;
   /** Pool failover acquisition for worker-lifecycle runners. */
   acquireAfterRoute(current: ExecutorPoolAssignment, routeOf: () => ExecutorPoolEntry[], signal: AbortSignal): Promise<ExecutorPoolLease | undefined>;
 }
@@ -130,12 +107,15 @@ export interface LifecycleSteering {
   failUndelivered(task: BackgroundTaskRecord, reason: string): BackgroundCommandRecord[];
   failUndeliveredContinuation(task: BackgroundTaskRecord, reason: string): BackgroundCommandRecord[];
   acknowledgeInterrupt(task: BackgroundTaskRecord): Promise<void>;
-  flushQueued(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, runtime: RuntimeTaskHandle, control: ExecutorLiveControl): Promise<void>;
+  flushQueued(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, runtime: WorkerRunReports, control: ExecutorLiveControl): Promise<void>;
 }
 
-/** Live-control registry (the controller's runtime map, projected narrowly). */
+/**
+ * The run registered for a task right now (./worker-dispatch), for reports only.
+ * Undefined before its launch is registered and after it settled or detached.
+ */
 export interface LifecycleLiveControl {
-  runtime(taskId: string): RuntimeTaskHandle | undefined;
+  runtime(taskId: string): WorkerRunReports | undefined;
 }
 
 /**

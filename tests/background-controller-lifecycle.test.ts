@@ -16,6 +16,7 @@ import {
   awaitBounded,
   boundedScalingConfig,
   controllerInternals,
+  dispatchInternals,
   initExecutorFixtureRepo,
   initGitRepo,
   settleOldestUnsettled,
@@ -382,7 +383,7 @@ test("research tasks report without review or landing and quarantine accidental 
 
     // Research has a retained operation/capture, not an execute-wave manifest.
     // Its own returned bundle must still support explicit continuation.
-    await waitFor(() => (controller as unknown as { runtimes: Map<string, unknown> }).runtimes.size === 0);
+    await waitFor(() => dispatchInternals(controller).runs.size === 0);
     await assert.rejects(access(join(clean.waveRoot!, "wave-manifest.json")), /ENOENT/);
     const continueResearch = (bundle = clean.bundle!) => controller.continueTask({
       executionId: started.executionId, taskId: clean.taskId, bundle,

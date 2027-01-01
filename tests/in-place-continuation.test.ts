@@ -27,7 +27,7 @@ import { transitionTaskState } from "../src/execution/task-state";
 import { executeWave } from "../src/execution/wave-controller";
 import { readWaveCaptureRecord } from "../src/execution/wave-repository";
 import { createState } from "../src/state";
-import { controllerInternals, initExecutorFixtureRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { controllerInternals, dispatchInternals, initExecutorFixtureRepo, waitFor } from "./helpers/background-controller-fixtures";
 
 const execFileAsync = promisify(execFile);
 
@@ -492,7 +492,7 @@ test("controller in-place admission is explicit, gated, idempotent, and repeatab
     const executionId = started.executionId;
     const taskId = started.tasks[0]!.taskId;
     const task = () => controllerInternals(controller).groups.get(executionId)!.tasks.find((candidate) => candidate.taskId === taskId)!;
-    const idle = () => !(controller as unknown as { runtimes: Map<string, unknown> }).runtimes.has(taskId);
+    const idle = () => !dispatchInternals(controller).runs.has(taskId);
     await waitFor(() => task().state === "paused_recoverable" && idle(), 30_000);
     const worktree = await realpath(join(task().waveRoot!, "workers", taskId));
     const recordPath = join(task().waveRoot!, "artifacts", taskId, "operation.json");
@@ -634,7 +634,7 @@ async function admittedUndispatchedFixture(unique: string, instructionId: string
   const executionId = started.executionId;
   const taskId = started.tasks[0]!.taskId;
   const task = () => controllerInternals(controller).groups.get(executionId)!.tasks.find((candidate) => candidate.taskId === taskId)!;
-  const idle = () => !(controller as unknown as { runtimes: Map<string, unknown> }).runtimes.has(taskId);
+  const idle = () => !dispatchInternals(controller).runs.has(taskId);
   await waitFor(() => task().state === "paused_recoverable" && idle(), 30_000);
   const worktree = await realpath(join(task().waveRoot!, "workers", taskId));
   // Hold the admitted continuation undispatched: no worker capacity.
@@ -731,7 +731,7 @@ test("restore fails closed and preserves the admitted in-place instruction when 
       false,
       "no strict auto-resume was queued behind the preserved instruction",
     );
-    await waitFor(() => !(restored as unknown as { runtimes: Map<string, unknown> }).runtimes.has(setup.taskId), 10_000);
+    await waitFor(() => !dispatchInternals(restored!).runs.has(setup.taskId), 10_000);
     assert.equal((await readLog(setup.fixture.log)).length, 1, "no executor ran after the refused restore");
     assert.equal(await git(setup.worktree, "symbolic-ref", "-q", "HEAD"), "refs/heads/in-place-attached", "the folder was never touched by the gate");
   } finally {
@@ -780,7 +780,7 @@ test("restore refuses an admitted in-place continuation while the operation stil
       false,
       "no strict auto-resume was queued while the writer is live",
     );
-    await waitFor(() => !(restored as unknown as { runtimes: Map<string, unknown> }).runtimes.has(setup.taskId), 10_000);
+    await waitFor(() => !dispatchInternals(restored!).runs.has(setup.taskId), 10_000);
     assert.equal((await readLog(setup.fixture.log)).length, 1, "no executor ran while the writer was live");
   } finally {
     await restored?.shutdown().catch(() => undefined);
@@ -919,7 +919,7 @@ test("restore verifies a persisted queued in-place continuation before dispatch 
       "the session was told the association could not be re-verified",
     );
     await new Promise<void>((done) => setTimeout(done, 250));
-    const runtimes = (restored as unknown as { runtimes: Map<string, unknown> }).runtimes;
+    const runtimes = dispatchInternals(restored).runs;
     assert.equal(runtimes.size, 0, "no executor started for the refused in-place restart");
     assert.equal((await readLog(setup.fixture.log)).length, 1, "the executor never ran after the refused restore");
     assert.equal(await git(setup.worktree, "symbolic-ref", "-q", "HEAD"), "refs/heads/in-place-attached-queued",
@@ -989,7 +989,7 @@ test("restore pauses a stopped admitted in-place continuation whose persisted co
       "the session was told the gate refused the in-place restart",
     );
     await new Promise<void>((done) => setTimeout(done, 250));
-    assert.equal((restored as unknown as { runtimes: Map<string, unknown> }).runtimes.size, 0,
+    assert.equal(dispatchInternals(restored).runs.size, 0,
       "no executor started behind the outstanding gate");
     assert.equal((await readLog(setup.fixture.log)).length, 1, "the executor never ran");
   } finally {
@@ -1021,7 +1021,7 @@ test("restore pauses a persisted queued in-place continuation whose persisted co
       .find((candidate) => candidate.taskId === setup.taskId)!;
     assertGatedInPlaceRestart(result, task, "in-place-gated-queued-1");
     await new Promise<void>((done) => setTimeout(done, 250));
-    assert.equal((restored as unknown as { runtimes: Map<string, unknown> }).runtimes.size, 0,
+    assert.equal(dispatchInternals(restored).runs.size, 0,
       "the scheduler never dispatched the gated continuation");
     assert.equal((await readLog(setup.fixture.log)).length, 1, "no executor started behind the outstanding gate");
   } finally {
@@ -1094,7 +1094,7 @@ async function assertInPlaceMissingTaskMetadata(unique: string, instructionId: s
       "the session was told this task's association could not be re-established",
     );
     await new Promise<void>((done) => setTimeout(done, 250));
-    assert.equal((restored as unknown as { runtimes: Map<string, unknown> }).runtimes.size, 0,
+    assert.equal(dispatchInternals(restored).runs.size, 0,
       "no executor started for a continuation whose metadata could not be read");
     assert.equal((await readLog(setup.fixture.log)).length, 1, "the executor never ran after the refused restore");
     assert.ok(existsSync(join(waveRoot, "workers", setup.taskId)), "the retained folder was never touched");

@@ -49,7 +49,7 @@ import {
   type ReattachmentBundle,
 } from "./operation-record";
 import type { WaveManifest, WaveManifestTask, WaveTaskResult } from "./wave-controller";
-import { ExecutorPoolScheduler, type ExecutorPoolLease } from "./executor-pool";
+import { ExecutorPoolScheduler, type ExecutorFailoverPool, type ExecutorPoolLease } from "./executor-pool";
 import { acquireWaveOwner, heartbeatWaveOwner, inspectWaveOwner, releaseWaveOwner } from "./wave-owner";
 import type { ContinuationProgressUpdate, ExecutorLiveControl } from "./types";
 import { settleReadOnlyChild, settleWritingChild } from "../capture";
@@ -391,7 +391,7 @@ async function runContinuation(resolved: Awaited<ReturnType<typeof resolveOperat
   signal?: AbortSignal;
   onUpdate?: (update: ContinuationProgressUpdate) => void;
   executorAssignment?: ExecutorPoolLease;
-  executorPool?: ExecutorPoolScheduler;
+  executorPool?: ExecutorFailoverPool;
   onLiveControl?: (control: ExecutorLiveControl | undefined) => void;
   takeDeferredSteering?: () => Promise<Array<{ instruction: string; instructionId: string }>>;
   onWorkerSettled?: (lifecycle: WaveWorkerLifecycleResult) => void | Promise<void>;

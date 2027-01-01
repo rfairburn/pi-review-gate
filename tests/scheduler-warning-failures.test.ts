@@ -10,10 +10,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { normalizeConfig } from "../src/config";
 import { BackgroundExecutionController, type BackgroundExecutionGroup } from "../src/execution/background-controller";
-import type { ExecutorPoolScheduler } from "../src/execution/executor-pool";
 import { transitionTaskState } from "../src/execution/task-state";
 import { createState } from "../src/state";
-import { controllerInternals, waitFor } from "./helpers/background-controller-fixtures";
+import { controllerInternals, dispatchInternals, waitFor } from "./helpers/background-controller-fixtures";
 
 const SETTINGS_WARNING = /^review gate: Current \/review-settings differ from the settings used by the prior /;
 const NOT_SAVED = /stays queued because its settings-change warning could not be saved: injected save failure/;
@@ -96,11 +95,7 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
       return worker.promise;
     },
   });
-  const internals = controller as unknown as {
-    pumping: boolean;
-    pool: ExecutorPoolScheduler;
-    workerReservations: Set<unknown>;
-  };
+  const dispatch = dispatchInternals(controller);
   const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
   process.on("unhandledRejection", onUnhandled);
   const fixture: Fixture = {
@@ -119,10 +114,10 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
     },
     settle: (title) => running.get(title)!.resolve(),
     group: (executionId) => controllerInternals(controller).groups.get(executionId)!,
-    leases: () => internals.pool.capacitySnapshot().activeLeases,
-    reservations: () => internals.workerReservations.size,
+    leases: () => dispatch.pool.capacitySnapshot().activeLeases,
+    reservations: () => dispatch.claims.size,
     idle: async () => {
-      await waitFor(() => !internals.pumping, 10_000);
+      await waitFor(() => !dispatch.pumping, 10_000);
       // Unhandled rejections are reported after the microtask queue drains.
       await new Promise((resolve) => setTimeout(resolve, 20));
     },
@@ -588,7 +583,6 @@ for (const saveOutcome of ["saved", "rejected"] as const) {
       const originalGroup = fixture.group(scheduled);
       const snapshot = { waveRoots: [], bundles: [], groupRoots: [originalGroup.root] };
       const internals = controller as unknown as {
-        pumping: boolean;
         activityRestores: number;
       };
       const input = controller as unknown as {
@@ -631,7 +625,7 @@ for (const saveOutcome of ["saved", "rejected"] as const) {
         void restoring.catch(() => undefined);
         releaseFirstSave.resolve();
         await waitFor(() => reconcilingReached, 5_000);
-        await waitFor(() => !internals.pumping, 5_000);
+        await waitFor(() => !dispatchInternals(controller).pumping, 5_000);
 
         assert.deepEqual(invalidPinNotices(fixture.notices), [],
           "the outgoing owner must not receive an invalid-pin notice after the owner transition");

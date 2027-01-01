@@ -44,7 +44,7 @@ import type { ExecutorLiveControl, SubtaskProgressUpdate } from "./types";
 import type { SubtaskReviewReport } from "../review-report";
 import { SerialWriter } from "./serial-writer";
 import type { ExecutionIncident, OperationDiagnostics, ReattachmentBundle, RecoveryCheckpoint } from "./operation-record";
-import { ExecutorPoolScheduler, type ExecutorPoolLease } from "./executor-pool";
+import { ExecutorPoolScheduler, type ExecutorFailoverPool, type ExecutorPoolLease } from "./executor-pool";
 import { acquireWaveOwner, heartbeatWaveOwner, releaseWaveOwner } from "./wave-owner";
 import { sourceMutationCoordinator } from "./source-mutation-lease";
 import { validateSafeId } from "./wave-validation";
@@ -239,7 +239,7 @@ export interface WaveControllerInput {
   /** Stable externally assigned task ids. Defaults to task-0, task-1, ... */
   taskIds?: string[];
   /** Shared capacity scheduler used by background execution groups. */
-  executorPool?: ExecutorPoolScheduler;
+  executorPool?: ExecutorFailoverPool;
   /** Capacity already reserved by the caller for the first dispatched tasks. */
   initialExecutorLeases?: ExecutorPoolLease[];
   /** Called while holding the source lease when landing detects conflicts.

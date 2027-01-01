@@ -8,9 +8,9 @@
  * workspace) and is passed in as a projection so the authoritative derivation
  * has one home.
  *
- * The controller keeps admission, dispatch, groups/task records (passed by
- * reference), runtimes/leases, save/steering tails, command transitions, and
- * fault-hook ownership; this module owns the in-place lifecycle sequencing
+ * The controller keeps admission, groups/task records (passed by reference),
+ * save/steering tails, command transitions, and fault-hook ownership; worker
+ * dispatch keeps runs and leases; this module owns the in-place lifecycle sequencing
  * including its own progress pipeline (dispatch capture → transition →
  * activity → identity → save → persisted-snapshot sync → wake → indicator)
  * with its exact persistence-failure disclosure.
@@ -167,8 +167,7 @@ async function runInPlaceTaskWorker(
       onLiveControl: (control) => {
         const runtime = deps.live.runtime(task.taskId);
         if (!runtime) return;
-        runtime.control = control;
-        runtime.controlStatus = control ? "registered" : "closed";
+        runtime.setControl(control);
         if (control) void deps.steering.flushQueued(group, task, runtime, control).catch((error) => {
           void deps.notify(`review gate: queued in-place steering delivery failed: ${messageOf(error)}`);
         });
@@ -272,8 +271,9 @@ export async function finishInPlaceTask(
     lastExecutorTurn: result.lastExecutorTurn,
   };
   task.bundle = undefined;
-  const runtime = deps.live.runtime(task.taskId);
-  if (result.cleanupUnconfirmed && runtime) runtime.captureCloseUnconfirmed = result.attributionError;
+  if (result.cleanupUnconfirmed && result.attributionError !== undefined) {
+    deps.live.runtime(task.taskId)?.reportUnconfirmedClose(result.attributionError);
+  }
   const undelivered = deps.steering.failUndelivered(task, "The in-place task ended before queued steering reached a verified transport.");
   // #220/PR226: model-facing completion prose is concise positive fact —
   // the recorded delta and the observed external paths as separate named

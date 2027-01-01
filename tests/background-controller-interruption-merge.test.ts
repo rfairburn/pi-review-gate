@@ -15,6 +15,7 @@ import { ConflictGateStore, type ConflictGate } from "../src/execution/conflict-
 import { operationOwnershipStatus, operationRecordPath, readOperationRecord } from "../src/execution/operation-record";
 import { denyProcessGroupSignals, mockRootPid, readMockEvents, writeMockClaudeCli } from "./helpers/claude-mock-cli";
 import {
+  dispatchInternals,
   initExecutorFixtureRepo,
   initGitRepo,
   setupFaultScenario,
@@ -468,11 +469,11 @@ workerResources: { "default": { selection: { source: "external", id: "restore-fa
 
     // Re-enable the dispatcher: the unverified task must stay out of the queue
     // and its executor must never launch.
-    const internals = restored as unknown as { runtimes: Map<string, unknown>; pump: () => Promise<void> };
+    const dispatch = dispatchInternals(restored);
     config.execution!.maxWorkers = 1;
-    await internals.pump();
+    await dispatch.pump();
     await waitFor(() => true);
-    assert.equal(internals.runtimes.size, 0, "no continuation runtime is registered");
+    assert.equal(dispatch.runs.size, 0, "no continuation runtime is registered");
     assert.equal(restored.inspect(started.executionId).tasks[0]!.state, "paused_recoverable");
     await assert.rejects(readFile(join(root, "executor-ran.txt"), "utf8"), /ENOENT/, "no continuation executor may launch");
 
@@ -550,11 +551,8 @@ workerResources: { "default": { selection: { source: "external", id: "queued-con
     // window, before launch() has registered a runtime, so the scheduler must
     // discard its stale selection instead of launching a fresh run.
     config.execution!.maxWorkers = 1;
-    const internals = controller as unknown as {
-      pump: () => Promise<void>;
-      runtimes: Map<string, unknown>;
-    };
-    const pumpPromise = internals.pump();
+    const dispatch = dispatchInternals(controller);
+    const pumpPromise = dispatch.pump();
     await controller.interrupt({
       executionId: started.executionId,
       taskId,
@@ -563,7 +561,7 @@ workerResources: { "default": { selection: { source: "external", id: "queued-con
       actor: "user",
     });
     await pumpPromise;
-    assert.equal(internals.runtimes.has(taskId), false, "an interrupted scheduler selection must not launch");
+    assert.equal(dispatch.runs.has(taskId), false, "an interrupted scheduler selection must not launch");
 
     const after = controller.inspect(started.executionId).tasks[0]!;
     assert.equal(after.state, "interrupted");
@@ -671,9 +669,9 @@ test("launch rejection cleanup terminalizes undelivered queued continuations and
 
     // No continuation executor launch occurred during any cleanup branch: the
     // runtime registry stays empty and no worker slot was ever taken.
-    const internalsAfter = controller as unknown as { runtimes: Map<string, unknown>; active: number };
-    assert.equal(internalsAfter.runtimes.has(task.taskId), false);
-    assert.equal(internalsAfter.active, 0);
+    const dispatch = dispatchInternals(controller);
+    assert.equal(dispatch.runs.has(task.taskId), false);
+    assert.equal(dispatch.active, 0);
     assert.equal(task.executorEntryId, executorEntryIdBeforeCleanup);
     await controller.shutdown();
   } finally {
@@ -716,7 +714,7 @@ workerResources: { "default": { selection: { source: "external", id: "predispatc
     executionRoot = started.root;
     const associations = original.associations();
     assert.equal(original.inspect(started.executionId).tasks[0]!.state, "queued", "the fixture task is really queued before detach");
-    assert.equal((original as unknown as { runtimes: Map<string, unknown> }).runtimes.size, 0, "no original runtime is registered before detach");
+    assert.equal(dispatchInternals(original).runs.size, 0, "no original runtime is registered before detach");
     await original.detach();
 
     // The restored controller is fully enabled from construction onward.
@@ -744,9 +742,8 @@ workerResources: { "default": { selection: { source: "external", id: "predispatc
     await controller.restore(associations);
     const internals = controller as unknown as {
       groups: Map<string, BackgroundExecutionGroup>;
-      runtimes: Map<string, unknown>;
-      pump: () => Promise<void>;
     };
+    const dispatch = dispatchInternals(controller);
     const task = internals.groups.get(started.executionId)!.tasks[0]!;
     assert.equal(task.state, "paused_recoverable", "a queued task with a failed recovery path is paused, never dispatchable");
     assert.equal(task.bundle?.operationId, "op-predispatch", "the recorded bundle is preserved for inspection");
@@ -754,9 +751,9 @@ workerResources: { "default": { selection: { source: "external", id: "predispatc
 
     // The dispatcher is fully enabled: an unverified task must not be picked up,
     // must register no runtime, and must never launch its executor.
-    await internals.pump();
+    await dispatch.pump();
     await waitFor(() => true);
-    assert.equal(internals.runtimes.size, 0, "no continuation runtime is registered");
+    assert.equal(dispatch.runs.size, 0, "no continuation runtime is registered");
     assert.equal(internals.groups.get(started.executionId)!.tasks[0]!.state, "paused_recoverable");
     await assert.rejects(readFile(join(root, "executor-ran.txt"), "utf8"), /ENOENT/, "no continuation executor may launch");
 
@@ -806,11 +803,10 @@ test("interrupt_with_merge never acknowledges or merges a Claude writer whose ow
     const started = await controller.start([{ title: "unverified shutdown", instructions: "work", acceptanceCriteria: ["none"] }]);
     const taskId = started.tasks[0]!.taskId;
     const internals = controller as unknown as {
-      runtimes: Map<string, { control?: { capabilities: { interrupt: boolean } } }>;
       groups: Map<string, BackgroundExecutionGroup>;
     };
     await waitForAsync(async () => (await readMockEvents(marker)).includes("user:1"));
-    await waitFor(() => internals.runtimes.get(taskId)?.control?.capabilities.interrupt === true);
+    await waitFor(() => dispatchInternals(controller!).runs.get(taskId)?.control?.capabilities.interrupt === true);
     rootPid = mockRootPid(await readMockEvents(marker));
     assert.ok(rootPid !== undefined);
     blocked.add(rootPid);

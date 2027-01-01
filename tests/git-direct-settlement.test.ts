@@ -36,7 +36,7 @@ import {
 } from "../src/review-checkpoint";
 import { ReviewEvidenceCaptureFailure } from "../src/review-evidence";
 import { createState } from "../src/state";
-import { controllerInternals, waitFor } from "./helpers/background-controller-fixtures";
+import { controllerInternals, dispatchInternals, waitFor } from "./helpers/background-controller-fixtures";
 import { holdGit } from "./helpers/held-git";
 import { reportedTeardown } from "./helpers/reported-teardown";
 
@@ -514,7 +514,7 @@ async function pausedTask(t: TestContext) {
   const { executionId, tasks } = await controller.start(TASKS);
   const taskId = tasks[0]!.taskId;
   const taskOf = (owner: BackgroundExecutionController) => controllerInternals(owner).groups.get(executionId)!.tasks.find((task) => task.taskId === taskId)!;
-  const idle = () => !(controller as unknown as { runtimes: Map<string, unknown> }).runtimes.has(taskId);
+  const idle = () => !dispatchInternals(controller).runs.has(taskId);
   await waitFor(idle);
   const turnCount = () => readFileSync(turns, "utf8").split("\n").length - 1;
   return { root, config, controller, make, messages, events, pass: () => writeFile(passes, ""), executionId, taskId, taskOf, idle, turnCount };

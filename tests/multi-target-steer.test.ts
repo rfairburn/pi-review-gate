@@ -14,7 +14,7 @@ import { renderSubtaskResultExpanded } from "../src/execution/subtask-result-exp
 import { codexRelayToolTimeoutMs } from "../src/session-host/native-mcp-relay";
 import { projectClaudeManagedToolInput, projectClaudeManagedToolResult } from "../src/session-host/native-review-managed-evidence";
 import type { ExecutorInteractionAcknowledgement, ExecutorSteerOptions } from "../src/execution/types";
-import { settleOldestUnsettled, waitFor } from "./helpers/background-controller-fixtures";
+import { dispatchInternals, settleOldestUnsettled, simulateRun, waitFor } from "./helpers/background-controller-fixtures";
 import { assertManagedEnvelope, managedToolFixture, queuedTask, type ManagedToolFixture } from "./managed-tool-fixtures";
 
 // #1371: one SubtasksSteer call for several tasks of an execution group. The
@@ -27,7 +27,7 @@ type Transport = (instructions: string, instructionId: string, options?: Executo
 async function groupOf(titles: string[]) {
   const fixture = await managedToolFixture();
   const controller = (fixture.manager as unknown as { controller: BackgroundExecutionController }).controller;
-  const internals = controller as unknown as { groups: Map<string, BackgroundExecutionGroup>; runtimes: Map<string, unknown> };
+  const internals = controller as unknown as { groups: Map<string, BackgroundExecutionGroup> };
   const started = await fixture.piExecute("SubtasksStart")("start", { tasks: titles.map(queuedTask) }, undefined, undefined, {});
   assert.equal(started.isError, false, JSON.stringify(started.content));
   const group = internals.groups.get(started.details.executionId)!;
@@ -41,21 +41,21 @@ async function groupOf(titles: string[]) {
     run(index: number, transport?: Transport, steerable = true) {
       const task = group.tasks[index]!;
       task.state = "running";
-      internals.runtimes.set(task.taskId, { control: {
+      simulateRun(controller, task.taskId, {
         adapter: "simulated", generation: task.generation, capabilities: { steer: steerable, interrupt: true },
         steer: async (instructions: string, instructionId: string, options?: ExecutorSteerOptions) => {
           deliveries.push({ taskId: task.taskId, instructions, ...(options ? { options } : {}) });
           return transport ? transport(instructions, instructionId, options) : { status: "acknowledged", message: "accepted" };
         },
         interrupt: async () => ({ status: "acknowledged", message: "unused" }),
-      } });
+      });
       return task;
     },
     steer: (params: Record<string, unknown>, id = "steer-call") => fixture.piExecute("SubtasksSteer")(id, params, undefined, undefined, {}),
     async close() {
       controller.setFaultHooks(undefined);
       for (const task of group.tasks) {
-        if (internals.runtimes.delete(task.taskId)) task.state = "queued";
+        if (dispatchInternals(controller).runs.delete(task.taskId)) task.state = "queued";
       }
       await fixture.dispose();
     },
@@ -301,9 +301,9 @@ test("a selected task that finished long ago is skipped, and a caller revoked du
     const recorded = h.group.tasks.find((task) => task.state === "landed")!;
     recorded.commands.push({ instructionId: "earlier", action: "steer", actor: "model", text: "go", status: "acknowledged", createdAt: new Date().toISOString() });
     // Listing the first archived id evicts the second one during its lookup.
-    const internals = h.controller as unknown as { loadArchivedTask(group: BackgroundExecutionGroup, taskId: string): Promise<unknown> };
-    const load = internals.loadArchivedTask.bind(h.controller);
-    internals.loadArchivedTask = async (group, taskId) => {
+    const { journal } = h.controller as unknown as { journal: { loadArchived(group: BackgroundExecutionGroup, taskId: string): Promise<unknown> } };
+    const load = journal.loadArchived.bind(journal);
+    journal.loadArchived = async (group, taskId) => {
       const record = await load(group, taskId);
       if (taskId === old && group.tasks.includes(recorded)) {
         recorded.updatedAt = new Date().toISOString();

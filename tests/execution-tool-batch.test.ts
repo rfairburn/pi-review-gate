@@ -19,7 +19,7 @@ import { createExecutorToolCatalog, type ExecutorToolCatalog } from "../src/exec
 import { createState } from "../src/state";
 import { NativeToolCallPreflight } from "../src/tool-call-preflight";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
-import { initGitRepo } from "./helpers/background-controller-fixtures";
+import { dispatchInternals, initGitRepo } from "./helpers/background-controller-fixtures";
 
 const executionToolNames = [
   "SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksWatch", "SubtasksContinue",
@@ -435,8 +435,8 @@ function controllerGroups(manager: ExecutionToolManager): Map<string, LivenessGr
  * Live lifecycle runtimes for one manager. Zero means every admitted worker
  * has settled, so teardown cannot abort a runtime that is still launching.
  */
-function controllerRuntimes(manager: ExecutionToolManager): Map<string, { executionId?: string }> {
-  return (manager as unknown as { controller: { runtimes: Map<string, { executionId?: string }> } }).controller.runtimes;
+function controllerRuntimes(manager: ExecutionToolManager): ReadonlyMap<string, unknown> {
+  return dispatchInternals((manager as unknown as { controller: object }).controller).runs;
 }
 
 test("SubtasksStart liveness covers queued/reviewing work, unidentifiable legacy identity, and settled groups", async () => {

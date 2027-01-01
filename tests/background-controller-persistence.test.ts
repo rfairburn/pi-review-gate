@@ -637,13 +637,13 @@ workerResources: { "default": { selection: { source: "external", id: "tail-fake"
     config.execution!.maxWorkers = 0;
     const controller = new BackgroundExecutionController({ pi: {}, config, state: createState(), cwd: () => root });
     const internals = () => controller as unknown as {
-      saveTails: Map<string, Promise<void>>;
+      journal: { tails: Map<string, Promise<void>> };
       groups: Map<string, BackgroundExecutionGroup>;
     };
     const settle = () => new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 0));
     const started = await controller.start([{ title: "tail base", instructions: "work", acceptanceCriteria: ["done"] }]);
     await settle();
-    assert.equal(internals().saveTails.size, 0, "a settled save tail must prune itself");
+    assert.equal(internals().journal.tails.size, 0, "a settled save tail must prune itself");
 
     // Overlapping saves chain onto the registered tail: the older tail must
     // never delete a newer one, and every write must land in revision order.
@@ -654,7 +654,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-fake"
     ]);
     assert.equal(additions.length, 3);
     await settle();
-    assert.equal(internals().saveTails.size, 0, "overlapping settled tails must all prune");
+    assert.equal(internals().journal.tails.size, 0, "overlapping settled tails must all prune");
     const group = internals().groups.get(started.executionId)!;
     const persisted = JSON.parse(await readFile(join(started.root, "execution.json"), "utf8")) as {
       revision: number;
@@ -665,7 +665,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-fake"
 
     await controller.shutdown();
     await controller.detach();
-    assert.equal(internals().saveTails.size, 0, "shutdown and detach must leave no stale save-tail entries");
+    assert.equal(internals().journal.tails.size, 0, "shutdown and detach must leave no stale save-tail entries");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -694,7 +694,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-fail-
     config.execution!.maxWorkers = 0;
     const controller = new BackgroundExecutionController({ pi: {}, config, state: createState(), cwd: () => root });
     const internals = () => controller as unknown as {
-      saveTails: Map<string, Promise<void>>;
+      journal: { tails: Map<string, Promise<void>> };
       groups: Map<string, BackgroundExecutionGroup>;
     };
     const settle = () => new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 0));
@@ -706,7 +706,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-fail-
     });
     const started = await controller.start([{ title: "failure base", instructions: "work", acceptanceCriteria: ["done"] }]);
     await settle();
-    assert.equal(internals().saveTails.size, 0);
+    assert.equal(internals().journal.tails.size, 0);
 
     failSaves = true;
     await assert.rejects(
@@ -715,13 +715,13 @@ workerResources: { "default": { selection: { source: "external", id: "tail-fail-
       "a save failure must remain visible to its caller",
     );
     await settle();
-    assert.equal(internals().saveTails.size, 0, "a failed tail must also prune instead of lingering");
+    assert.equal(internals().journal.tails.size, 0, "a failed tail must also prune instead of lingering");
 
     failSaves = false;
     const recovered = await controller.add(started.executionId, [{ title: "recovered", instructions: "y", acceptanceCriteria: ["y"] }]);
     assert.equal(recovered.tasks.length, 3);
     await settle();
-    assert.equal(internals().saveTails.size, 0);
+    assert.equal(internals().journal.tails.size, 0);
     const group = internals().groups.get(started.executionId)!;
     const persisted = JSON.parse(await readFile(join(started.root, "execution.json"), "utf8")) as {
       revision: number;
@@ -732,7 +732,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-fail-
 
     await controller.shutdown();
     await controller.detach();
-    assert.equal(internals().saveTails.size, 0);
+    assert.equal(internals().journal.tails.size, 0);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -761,7 +761,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-detac
     config.execution!.maxWorkers = 0;
     const controller = new BackgroundExecutionController({ pi: {}, config, state: createState(), cwd: () => root });
     const internals = () => controller as unknown as {
-      saveTails: Map<string, Promise<void>>;
+      journal: { tails: Map<string, Promise<void>> };
       groups: Map<string, BackgroundExecutionGroup>;
     };
     const settle = () => new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 0));
@@ -770,9 +770,9 @@ workerResources: { "default": { selection: { source: "external", id: "tail-detac
     for (let round = 0; round < 3; round += 1) {
       const started = await controller.start([{ title: `round ${round}`, instructions: "work", acceptanceCriteria: ["done"] }]);
       await settle();
-      assert.equal(internals().saveTails.size, 0);
+      assert.equal(internals().journal.tails.size, 0);
       await controller.detach();
-      assert.equal(internals().saveTails.size, 0, "detach must leave no save-tail entries");
+      assert.equal(internals().journal.tails.size, 0, "detach must leave no save-tail entries");
       assert.equal(controller.list().length, 0);
       assert.equal(internals().groups.size, 0);
     }
@@ -786,7 +786,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-detac
     await assert.rejects(startingDuringDetach, /shutdown or controller detach/);
     await detachDuringStart;
     await settle();
-    assert.equal(internals().saveTails.size, 0);
+    assert.equal(internals().journal.tails.size, 0);
     assert.equal(internals().groups.size, 0);
 
     // A later detach must supersede a restore already awaiting its own
@@ -801,7 +801,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-detac
     await Promise.all([restoring, supersedingDetach]);
     await settle();
     assert.equal(internals().groups.size, 0);
-    assert.equal(internals().saveTails.size, 0);
+    assert.equal(internals().journal.tails.size, 0);
 
     // The attachment guard rejects saves through a stale group reference.
     const stale = await controller.start([{ title: "stale ref", instructions: "work", acceptanceCriteria: ["done"] }]);
@@ -812,7 +812,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-detac
       () => (controller as unknown as { save: (group: BackgroundExecutionGroup) => Promise<unknown> }).save(staleGroup),
       /was detached before it could be saved/,
     );
-    assert.equal(internals().saveTails.size, 0);
+    assert.equal(internals().journal.tails.size, 0);
 
     // An operation invoked right after detach must not register a save in any
     // await gap between the final empty-tail check and group removal; saves
@@ -827,7 +827,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-detac
     await detachingEmptyMap;
     await settle();
     assert.equal(racedSaveHooks, 0, "no save may start after detach's final empty-tail check");
-    assert.equal(internals().saveTails.size, 0);
+    assert.equal(internals().journal.tails.size, 0);
     assert.equal(internals().groups.size, 0);
     controller.setFaultHooks(undefined);
 
@@ -847,7 +847,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-detac
     });
     const pendingAdd = controller.add(gated.executionId, [{ title: "late writer", instructions: "z", acceptanceCriteria: ["z"] }]);
     await settle();
-    assert.equal(internals().saveTails.size, 1, "the in-flight save's tail must be registered while it writes");
+    assert.equal(internals().journal.tails.size, 1, "the in-flight save's tail must be registered while it writes");
     let detached = false;
     const detaching = controller.detach().then(() => { detached = true; });
     await settle();
@@ -858,7 +858,7 @@ workerResources: { "default": { selection: { source: "external", id: "tail-detac
     await detaching;
     controller.setFaultHooks(undefined);
     await settle();
-    assert.equal(internals().saveTails.size, 0, "detach must clear tail bookkeeping once writes quiesce");
+    assert.equal(internals().journal.tails.size, 0, "detach must clear tail bookkeeping once writes quiesce");
     assert.equal(internals().groups.size, 0);
 
     // Shutdown must also wait for a registered in-flight tail: gate the save
@@ -873,17 +873,17 @@ workerResources: { "default": { selection: { source: "external", id: "tail-detac
     const shuttingDown = controller.shutdown().then(() => { shutdownDone = true; });
     await settle();
     assert.equal(shutdownDone, false, "shutdown must wait for the in-flight registered save tail");
-    assert.equal(internals().saveTails.size, 1, "the gated save's tail must be registered while in flight");
+    assert.equal(internals().journal.tails.size, 1, "the gated save's tail must be registered while in flight");
     releaseSave();
     controller.setFaultHooks(undefined);
     await shuttingDown;
-    assert.equal(internals().saveTails.size, 0, "shutdown must leave no save-tail entries after writes quiesce");
+    assert.equal(internals().journal.tails.size, 0, "shutdown must leave no save-tail entries after writes quiesce");
     const persisted = JSON.parse(await readFile(join(resumed.root, "execution.json"), "utf8")) as {
       tasks: Array<{ state: string }>;
     };
     assert.equal(persisted.tasks[0]?.state, "stopped_for_application_exit", "the gated shutdown save must land in order");
     await controller.detach();
-    assert.equal(internals().saveTails.size, 0);
+    assert.equal(internals().journal.tails.size, 0);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1970,16 +1970,17 @@ test("archive-reuse metadata for a save comes only from that group's bounded inl
     // up: one phantom entry attributed to A for a task A never held, and one
     // foreign entry for B.
     const internals = controllerInternals(controller);
-    const cache = internals.archivedTasks as Map<string, { updatedAt: string; integritySha256: string; executionId?: string }>;
+    const handlesOf = (executionId: string) => internals.journal.residency.get(executionId)!.bound;
     const bogus = { updatedAt: "2024-01-01T00:00:00.000Z", integritySha256: "f".repeat(64) };
-    cache.set(`${startedA.executionId}:task-phantom`, { ...bogus, executionId: startedA.executionId });
-    cache.set(`${startedB.executionId}:task-foreign`, { ...bogus, executionId: startedB.executionId });
+    handlesOf(startedA.executionId).set("task-phantom", { ...bogus });
+    handlesOf(startedB.executionId).set("task-foreign", { ...bogus });
 
     const groupA = internals.groups.get(startedA.executionId)!;
     const groupB = internals.groups.get(startedB.executionId)!;
-    const priorArchivesOf = (controller as unknown as {
-      priorArchivesFor(g: BackgroundExecutionGroup): Map<string, unknown>;
-    }).priorArchivesFor.bind(controller);
+    const { journal } = controller as unknown as {
+      journal: { priorArchivesFor(g: BackgroundExecutionGroup): Map<string, unknown> };
+    };
+    const priorArchivesOf = journal.priorArchivesFor.bind(journal);
     const priorA = priorArchivesOf(groupA);
     assert.deepEqual(
       [...priorA.keys()].sort(),

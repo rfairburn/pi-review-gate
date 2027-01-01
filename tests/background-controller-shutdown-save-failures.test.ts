@@ -12,7 +12,7 @@ import {
 import { normalizeConfig } from "../src/config";
 import { transitionTaskState } from "../src/execution/task-state";
 import { createState } from "../src/state";
-import { controllerInternals, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { controllerInternals, dispatchInternals, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
 
 interface ControlledWorker {
   abort: AbortController;
@@ -147,7 +147,7 @@ test("#1415 shutdown attempts every group save and still settles workers after a
       assert.equal(worker.abortCount, 1);
       assert.equal(worker.settled, true);
     }
-    assert.equal((fixture.controller as unknown as { runtimes: Map<string, unknown> }).runtimes.size, 0);
+    assert.equal(dispatchInternals(fixture.controller).runs.size, 0);
     assert.equal((await savedTask(first.root, first.tasks[0]!.taskId)).state, "stopped_for_application_exit");
     assert.equal((await savedTask(second.root, second.tasks[0]!.taskId)).state, "stopped_for_application_exit");
 
@@ -216,10 +216,7 @@ test("#1415 interrupt keeps merge blocked and never acknowledges an unverified w
     const taskId = started.tasks[0]!.taskId;
     await waitFor(() => fixture.workers.has(taskId));
     const task = controllerInternals(fixture.controller).groups.get(started.executionId)!.tasks[0]!;
-    const runtime = (fixture.controller as unknown as {
-      runtimes: Map<string, { captureCloseUnconfirmed?: string }>;
-    }).runtimes.get(taskId)!;
-    runtime.captureCloseUnconfirmed = "injected unverified writer";
+    dispatchInternals(fixture.controller).runs.get(taskId)!.reportUnconfirmedClose("injected unverified writer");
     let rejected = false;
     let finalRejected = false;
     fixture.controller.setFaultHooks({
@@ -294,8 +291,8 @@ test("#1415 shutdown reports a synchronous save rejection during launch settleme
     const worker = fixture.workers.get(taskId)!;
     assert.equal(worker.abortCount, 1);
     assert.equal(worker.settled, true);
-    assert.equal((fixture.controller as unknown as { runtimes: Map<string, unknown> }).runtimes.size, 0);
-    assert.equal((fixture.controller as unknown as { saveTails: Map<string, unknown> }).saveTails.size, 0);
+    assert.equal(dispatchInternals(fixture.controller).runs.size, 0);
+    assert.equal((fixture.controller as unknown as { journal: { tails: Map<string, unknown> } }).journal.tails.size, 0);
   } finally {
     internals.syncActiveTasks = originalSyncActiveTasks;
     await fixture.cleanup();

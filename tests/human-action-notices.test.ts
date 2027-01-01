@@ -9,7 +9,7 @@ import { BackgroundExecutionController } from "../src/execution/background-contr
 import type { ExecutorLiveControl } from "../src/execution/types";
 import { EXECUTION_TOOL_NAMES, ExecutionToolManager } from "../src/execution/tool";
 import { createState } from "../src/state";
-import { awaitBounded, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { awaitBounded, dispatchInternals, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
 
 // Production registered commands + real controller/persistence, recording only
 // the host message boundary. These are dispatch proofs, not native model proof.
@@ -81,19 +81,17 @@ const timer=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(hold)})){clearIn
 }
 
 function liveControl(h: Awaited<ReturnType<typeof harness>>, taskId: string, steer: ExecutorLiveControl["steer"]) {
-  const runtimes = (h.controller as unknown as { runtimes: Map<string, { control?: ExecutorLiveControl }> }).runtimes;
-  const runtime = runtimes.get(taskId);
-  assert.ok(runtime);
-  runtime.control = { adapter: "run-as-binary", generation: 1, capabilities: { steer: true, interrupt: true },
-    steer, interrupt: async () => ({ status: "acknowledged", message: "unused" }) };
+  const run = dispatchInternals(h.controller).runs.get(taskId);
+  assert.ok(run);
+  run.setControl({ adapter: "run-as-binary", generation: 1, capabilities: { steer: true, interrupt: true },
+    steer, interrupt: async () => ({ status: "acknowledged", message: "unused" }) });
 }
 
 /** Captures only the owned executor runtime promises through the controller's
- *  test-only private runtimes seam, immediately before an explicit mid-test
+ *  test-only dispatch seam, immediately before an explicit mid-test
  *  detach, so close can bounded-await their settlement before root removal. */
 function captureDetachedRuntimes(h: Awaited<ReturnType<typeof harness>>): void {
-  const runtimes = (h.controller as unknown as { runtimes: Map<string, { promise: Promise<void> }> }).runtimes;
-  for (const runtime of runtimes.values()) h.detachedRuntimes.push(runtime.promise);
+  for (const run of dispatchInternals(h.controller).runs.values()) h.detachedRuntimes.push(run.settled);
 }
 
 for (const destination of ["new", "existing"] as const) {

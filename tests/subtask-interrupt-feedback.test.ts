@@ -19,7 +19,7 @@ import { SUBTASK_INTERRUPT_FEEDBACK_CUSTOM_TYPE } from "../src/execution/interru
 import { sourceMutationCoordinator } from "../src/execution/source-mutation-lease";
 import { EXECUTION_TOOL_NAMES, ExecutionToolManager } from "../src/execution/tool";
 import { createState } from "../src/state";
-import { controllerInternals, initExecutorFixtureRepo, initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
+import { controllerInternals, dispatchInternals, initExecutorFixtureRepo, initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
 
 const execFileAsync = promisify(execFile);
 const INTENT = "User intent: interrupted by user; do not restart without authorization.";
@@ -579,7 +579,7 @@ async function startResearch(h: Harness, titles: string[]): Promise<{ executionI
   const started = result.details as BackgroundInspection;
   assert.equal(started.kind, "research");
   const taskIds = started.tasks.map((task) => task.taskId);
-  const runtimes = (h.controller as unknown as { runtimes: Map<string, { control?: unknown }> }).runtimes;
+  const runtimes = dispatchInternals(h.controller).runs;
   await waitFor(() => runtimes.get(taskIds[0]!)?.control !== undefined, 30_000);
   assert.equal(h.controller.inspect(started.executionId, taskIds[0]).tasks[0]?.state, "running");
   return { executionId: started.executionId, taskIds };

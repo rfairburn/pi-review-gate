@@ -15,6 +15,7 @@ import {
 import { inspectOperation } from "../src/execution/operation-actions";
 import { createState } from "../src/state";
 import {
+  dispatchInternals,
   failureEvents,
   type SubtaskEventMessage,
   waitFor,
@@ -135,7 +136,7 @@ async function waitForState(
 }
 
 async function waitForRuntimeIdle(controller: BackgroundExecutionController): Promise<void> {
-  await waitFor(() => (controller as unknown as { runtimes: Map<string, unknown> }).runtimes.size === 0, 30_000);
+  await waitFor(() => dispatchInternals(controller).runs.size === 0, 30_000);
 }
 
 async function waitForConflict(

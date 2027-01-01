@@ -43,7 +43,7 @@ import {
   type OwnedActivityIntentRefresh,
   __test as ownedActivityTest,
 } from "../src/session-host/owned-activity";
-import { boundedScalingConfig, initGitRepo, settleOldestUnsettled } from "./helpers/background-controller-fixtures";
+import { boundedScalingConfig, dispatchInternals, initGitRepo, settleOldestUnsettled, simulateRun } from "./helpers/background-controller-fixtures";
 
 type IntentObservation = { active: number | null; owned: number | null };
 const observed: IntentObservation[] = [];
@@ -1025,7 +1025,6 @@ test("a detached controller with an unsettled runtime never reports a false zero
     });
     const internals = controller as unknown as {
       groups: Map<string, BackgroundExecutionGroup>;
-      runtimes: Map<string, { abort: AbortController; promise: Promise<void>; controlStatus: "pending" }>;
       activityIntentTokens?: unknown;
       activityIntentUncertain?: unknown;
       currentActivityCensusInFlight?: unknown;
@@ -1035,16 +1034,11 @@ test("a detached controller with an unsettled runtime never reports a false zero
     const started = await controller.start([{ title: "detached runtime", instructions: "work", acceptanceCriteria: ["done"] }]);
     const group = internals.groups.get(started.executionId)!;
     const task = group.tasks[0]!;
-    // A genuinely live owned runtime that never settles: the executor handle is
-    // registered exactly as launch() does, and the task record names it.
+    // A live owned runtime that never settles, and a task record that names it.
     transitionTaskState(task, "running");
-    internals.runtimes.set(task.taskId, {
-      abort: new AbortController(),
-      promise: new Promise<void>(() => undefined),
-      controlStatus: "pending",
-    });
+    simulateRun(controller, task.taskId);
     await internals.save(group);
-    assert.equal(internals.runtimes.has(task.taskId), true, "a live owned runtime is held unsettled");
+    assert.equal(dispatchInternals(controller).runs.has(task.taskId), true, "a live owned runtime is held unsettled");
     assert.equal(activeActivitySnapshot().activeTasks, 1);
 
     await controller.detach();

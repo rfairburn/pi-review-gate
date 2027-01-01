@@ -619,10 +619,7 @@ test("a salvage-retaining task evicted from the inline window still protects its
     const started = await seed.start([{ title: "salvage retained history", instructions: "seed", acceptanceCriteria: ["done"] }]);
     const executionId = started.executionId;
     const taskId = started.tasks[0]!.taskId;
-    const seedInternals = controllerInternals(seed) as ReturnType<typeof controllerInternals> & {
-      archivedTasks: Map<string, { integritySha256: string; updatedAt: string }>;
-      legacyArchiveHandles: Map<string, { entries: Map<string, { integritySha256: string; updatedAt: string }>; persisted: boolean }>;
-    };
+    const seedInternals = controllerInternals(seed);
     const group = seedInternals.groups.get(executionId)!;
     const task = group.tasks.find((candidate) => candidate.taskId === taskId)!;
     // A force-merge salvage whose ambiguous paths still anchor retained source
@@ -650,13 +647,13 @@ test("a salvage-retaining task evicted from the inline window still protects its
     // Compaction: the settled record leaves the group's inline window and
     // survives only as its authenticated archive, discoverable by exact handle
     // through the durable membership index the production writer just wrote.
-    const handle = seedInternals.archivedTasks.get(`${executionId}:${taskId}`) as
-      { integritySha256: string; updatedAt: string } | undefined;
+    const residency = seedInternals.journal.residency.get(executionId);
+    const handle = residency?.bound.get(taskId);
     assert.ok(handle, "the settled task has a genuine production-written archive handle");
-    seedInternals.legacyArchiveHandles.set(executionId, {
+    residency!.legacy = {
       entries: new Map([[taskId, { integritySha256: handle!.integritySha256, updatedAt: handle!.updatedAt }]]),
-      persisted: false,
-    });
+      indexed: false,
+    };
     const seedGroup = seedInternals.groups.get(executionId)!;
     await seedInternals.save(seedGroup);
     const bundle = seedGroup.tasks.find((candidate) => candidate.taskId === taskId)!.bundle!;
@@ -682,9 +679,9 @@ test("a salvage-retaining task evicted from the inline window still protects its
     // reader the shared rule consults.
     const internals = restored as unknown as {
       groups: Map<string, object>;
-      loadArchivedTask: (group: object, taskId: string) => Promise<BackgroundTaskRecord | undefined>;
+      journal: { loadArchived: (group: object, taskId: string) => Promise<BackgroundTaskRecord | undefined> };
     };
-    const archived = await internals.loadArchivedTask(internals.groups.get(executionId)!, taskId);
+    const archived = await internals.journal.loadArchived(internals.groups.get(executionId)!, taskId);
     assert.equal(archived?.taskId, taskId, "the compacted task remains readable from its archive");
     assert.equal(archived?.waveRoot, waveRoot);
     assert.ok(archived?.commands.some((command) => command.action === "force_merge"),
@@ -728,9 +725,7 @@ test("an evicted modern archive with an obscured leaf keeps its wave and bundle 
     const started = await seed.start([{ title: "compacted salvage history", instructions: "seed", acceptanceCriteria: ["done"] }]);
     const executionId = started.executionId;
     const taskId = started.tasks[0]!.taskId;
-    const seedInternals = controllerInternals(seed) as ReturnType<typeof controllerInternals> & {
-      archivedTasks: Map<string, { integritySha256: string; updatedAt: string }>;
-    };
+    const seedInternals = controllerInternals(seed);
     const group = seedInternals.groups.get(executionId)!;
     const task = group.tasks.find((candidate) => candidate.taskId === taskId)!;
     task.waveRoot = waveRoot;
@@ -755,7 +750,7 @@ test("an evicted modern archive with an obscured leaf keeps its wave and bundle 
 
     // Modern compaction: the settled record leaves the inline window and is
     // discoverable only by exact task handle — no legacy membership handle.
-    assert.ok(seedInternals.archivedTasks.get(`${executionId}:${taskId}`),
+    assert.ok(seedInternals.journal.residency.get(executionId)?.bound.get(taskId),
       "precondition: the production writer archived the evicted task");
     const seedGroup = seedInternals.groups.get(executionId)!;
     await seedInternals.save(seedGroup);

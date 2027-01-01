@@ -32,7 +32,7 @@ import { createState } from "../src/state";
 import { transitionTaskState } from "../src/execution/task-state";
 import { WaveChildCloseUnconfirmedError } from "../src/execution/wave-repository";
 import { killedChildUnconfirmed } from "../src/checkpoint/errors";
-import { initExecutorFixtureRepo, initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
+import { dispatchInternals, initExecutorFixtureRepo, initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
 import { hangGit } from "./helpers/stuck-git";
 
 const CLOSE_DIAGNOSTIC
@@ -251,8 +251,7 @@ test("#1306 a later ordinary failure does not turn an unconfirmed Git child into
     pi: {}, config: interruptConfig(), state: createState(), cwd: () => root,
     lifecycleRunner: (group, task, abort) => run(group, task, abort).catch((error: unknown) => {
       // What a worker result with an unconfirmed Git child records on its runtime.
-      const { runtimes } = controller as unknown as { runtimes: Map<string, { captureCloseUnconfirmed?: string }> };
-      runtimes.get(task.taskId)!.captureCloseUnconfirmed = killedChildUnconfirmed("exit").message;
+      dispatchInternals(controller).runs.get(task.taskId)!.reportUnconfirmedClose(killedChildUnconfirmed("exit").message);
       setImmediate(() => states.push(task.state));
       throw error;
     }),

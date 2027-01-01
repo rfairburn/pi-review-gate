@@ -3,7 +3,7 @@
  *
  * Every harness reaches these through the one controller, so the choices, the
  * refusals, and the reported models are identical for native Pi and MCP
- * callers. This module only reads and formats: the controller owns the checks
+ * callers. This module only reads and formats: ./worker-dispatch owns the checks
  * and the reservation of a worker slot.
  */
 import type { ExecutorPoolEntry, ExecutorSelection } from "../config";
